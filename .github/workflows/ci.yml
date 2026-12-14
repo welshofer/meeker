@@ -116,10 +116,10 @@ jobs:
 
       - name: Build Meeker iOS app & MeekerWidgets extension (unsigned)
         run: |
-          set -o pipefail
           xcodebuild \
             -project ios/Meeker.xcodeproj \
             -scheme Meeker \
             -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO \
-            build | tail -n 80
+            -quiet \
+            build

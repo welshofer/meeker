@@ -63,6 +63,7 @@ private struct DuoHingeProbeRepresentable: UIViewRepresentable {
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = false
 
+        #if compiler(>=6.4)
         if #available(iOS 27.1, *) {
             let interaction = UIHingeInteraction { [weak state] _, update in
                 MainActor.assumeIsolated {
@@ -89,6 +90,7 @@ private struct DuoHingeProbeRepresentable: UIViewRepresentable {
             }
             view.addInteraction(interaction)
         }
+        #endif
         return view
     }
 
