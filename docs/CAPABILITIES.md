@@ -95,26 +95,32 @@ Start with fast grounded search (`Brief`, `Deep Dive`, or `Compare` modes), then
 
 ---
 
-## 4. Executive Google Slides Studio (Nano Banana Powered)
+## 4. Executive Google Slides Studio v2 (Nano Banana + Vision QA Powered)
 
-Turn any completed **White Paper** — or even a standard **Research Brief** — into a gorgeous, editable native **Google Slides** presentation saved straight to your Google Drive in one tap:
+Turn any completed **White Paper** — or even a standard **Research Brief** — into a boardroom-grade, editable native **Google Slides** presentation saved straight to your Google Drive in one tap (or via Live Voice):
 
 - **Works Immediately with Narrow `drive.file` Scope:** Uses Google Slides API v1 (`slides.googleapis.com`) authorized under your existing `drive.file` OAuth scope — zero extra re-login or broad Drive permissions required.
-- **Executive Storyboard Architect (`gemini-3.1-pro-preview`):** Distills the paper into **10–12 punchy slides** enforcing McKinsey-style action titles (complete takeaway headlines, never vague labels), zero walls of text, varied slide rhythm, and conversational presenter **Speaker Notes** written directly into every slide's native Google Slides notes pane.
-- **10 Distinct Pixel-Exact Widescreen 16:9 Layouts (`720 × 405 pt`):**
-  1. `cover` — Dark hero canvas, editorial eyebrow pill, display headline, metadata bar, and framed Nano Banana 3 cover artwork.
-  2. `executive_summary` — Shaded thesis callout bar + 4 elevated KPI metric cards with oversized colored figures.
-  3. `section_divider` — High-contrast chapter break with oversized chapter numeral (`01`, `02`) and Nano Banana ambient visual.
-  4. `split_visual_right` — Left bold-lead-in narrative bullets + callout box; right framed Nano Banana visual or rasterized chart.
-  5. `split_visual_left` — Mirrored visual rhythm with hero artwork on the left and structured insights on the right.
-  6. `full_visual_showcase` — Center-stage 16:9 Nano Banana Pro architecture diagram or flagship chart + dark takeaway footer strip.
-  7. `three_pillars` — Three elevated rounded cards with top accent caps, numbered `01/02/03` badges, and impact tags.
-  8. `comparison_table` — Native editable Google Slides `createTable` with themed header row, alternating tint stripes, and synthesis banner.
-  9. `recommendations_roadmap` — Horizontal timeline rail + 3–4 phased milestone cards with horizons, action bullets, and impact pills.
-  10. `closing_takeaways` — Dark high-contrast closing summary pairing 3 numbered takeaways with a curated Verified Sources panel.
-- **Hybrid Nano Banana + Chart Visual Engine:** Generates **3–4 brand-new bespoke slide visuals in parallel** (`Nano Banana 3` at `4:3`/`16:9`, `Nano Banana Pro` for diagrams) + rasterizes existing SVG data charts to crisp 1800px PNGs, fits every image to exact binary pixel aspect ratio (zero stretching or clipping), and embeds via 256-bit short-lived ephemeral tokens automatically purged upon completion.
-- **5 Native Google Font Themes:** Switch theme inline right on the Slides card (`Editorial` Playfair Display + DM Sans, `Consulting` Inter, `Academic` Merriweather + Source Sans 3, `Technical` Space Grotesk + Inter, `Minimalist` Plus Jakarta Sans + Inter).
-- **Auto-Filed in Drive + Push Notification:** Files the deck into **`Meeker Presentations`** in your Google Drive, polls cleanly in the background if you close the sheet, notifies you when ready, and offers one-tap **Open in Google Slides** and **Drive** folder links.
+- **4 Narrative Deck Modes:** Pick the exact storytelling style inline on the Slides card (or ask Live Voice): **`Strategy Deck`** (11–13 slides, full McKinsey SCQA arc), **`Executive Brief`** (8–10 slides, concise boardroom memo), **`Keynote Visual`** (10–12 slides, Apple/TED breathing room), or **`Technical Deep-Dive`** (11–13 slides, architecture & benchmarks).
+- **Two-Pass SCQA Architect + Editorial Critic (`gemini-3.1-pro-preview` + `gemini-3.8-flash`):** Pass 1 builds an answer-first SCQA story arc and a unified **Visual Art Bible**; Pass 2 runs a ruthless editorial audit that checks horizontal title logic, trims word bloat into native **Speaker Notes**, eliminates repeated metrics and consecutive duplicate layouts, and guarantees dark visual breather pacing.
+- **15 Distinct Pixel-Exact Widescreen 16:9 Layouts (`720 × 405 pt`):**
+  1. `cover` — Edge-to-edge full-bleed `3:4` Nano Banana 3 right hero panel, sleek vertical accent seam, bold display headline, and metadata bar.
+  2. `executive_summary` — Elevated thesis card with inset accent ribbon + 3–4 elevated KPI cards with oversized colored figures.
+  3. `big_stat_spotlight` — Monumental `68pt` single hero metric card paired with sharp "Why It Matters" insights and bottom takeaway bar.
+  4. `two_column_contrast` — Side-by-side "Before vs. After" / "Legacy vs. Target" elevated cards separated by a crisp circular `VS` badge.
+  5. `quote_insight` — Dramatic dark breathing-room pull-quote slide with oversized editorial quotation mark and attribution.
+  6. `two_by_two_matrix` — Strategic 2×2 framework with labeled X/Y axes and highlighted "Winning Zone" quadrant.
+  7. `process_chevron_flow` — 4–5 stage horizontal architecture/value-chain flow using native Google Slides `CHEVRON` headers and metric pills.
+  8. `section_divider` — High-contrast dark chapter break with `56pt` monospaced numeral and full-bleed right ambient artwork.
+  9. `split_visual_right` — Hanging-indent projection bullets (`12–13pt`) paired with a borderless canvas-matched chart or Nano Banana visual.
+  10. `split_visual_left` — Mirrored visual rhythm with borderless chart/art on the left and structured insights on the right.
+  11. `full_visual_showcase` — Center-stage 16:9 Nano Banana Pro architecture diagram or flagship waterfall/trend chart + dark takeaway footer strip.
+  12. `three_pillars` — Three borderless elevated cards with subtle faux-elevation shadows, inset rounded accent pills, `01/02/03` badges, and impact tags.
+  13. `comparison_table` — Economist/FT-grade borderless native table (transparent outer & vertical borders, crisp horizontal row hairlines, auto right-aligned numeric columns, and highlighted recommended column).
+  14. `recommendations_roadmap` — Horizontal timeline rail + 3–4 phased milestone cards with horizons, hanging-indent action items, and impact pills.
+  15. `closing_takeaways` — Dark high-contrast finale pairing 3 numbered takeaways with a **Verified Sources** panel featuring **real clickable URL hyperlinks**.
+- **Cohesive Visual Art Bible + On-Demand 2400px SVG Charts:** Every Nano Banana 3 / Pro visual shares the deck's unified Visual Art Bible and matches the exact slide theme canvas hex; any slide (even from a quick Research Brief) can render crisp on-demand **2400px PNG vector charts** (`bar`, `horizontalBar`, `line`, `donut`, and **cost/value `waterfall` bridges**) via 256-bit short-lived ephemeral tokens auto-purged upon completion.
+- **Automated Multimodal Vision QA Loop:** After rendering slides & visuals, Meeker fetches live PNG thumbnails via `presentations.pages.getThumbnail`, inspects them in one Gemini Vision call for clipped/overflowing text, and applies surgical `batchUpdate` typography polish automatically.
+- **5 Native Google Font Themes + Drive Auto-Filing:** Switch theme & mode inline (`Editorial`, `Consulting`, `Academic`, `Technical`, `Minimalist`), auto-file into **`Meeker Presentations`**, poll cleanly in the background, notify when ready, and open with one tap.
 
 ---
 

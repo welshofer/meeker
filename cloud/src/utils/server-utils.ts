@@ -502,7 +502,7 @@ export function buildOpenApiSpec(model: string) {
       "/api/research/reports/{reportId}/html": { get: { summary: "Render standalone print-ready HTML white paper with inlined visuals and selected publication style" } },
       "/api/research/reports/{reportId}/bundle.zip": { get: { summary: "Download portable ZIP archive containing Markdown, standalone HTML, and all visual assets" } },
       "/api/research/reports/{reportId}/google-doc": { post: { summary: "Export white paper with inline rasterized charts and Nano Banana visuals directly into Google Docs + Google Drive" } },
-      "/api/research/reports/{reportId}/google-slides": { post: { summary: "Start async Executive Google Slides Studio job (10–12 native widescreen slides, bespoke Nano Banana visuals, speaker notes, auto-filed in Meeker Presentations)" } },
+      "/api/research/reports/{reportId}/google-slides": { post: { summary: "Start async Executive Google Slides Studio v2 job (15 native widescreen layouts, 4 Deck Modes, 2-pass SCQA critic, Visual Art Bible, on-demand 2400px charts incl. waterfall, Multimodal Vision QA, speaker notes, auto-filed in Meeker Presentations)" } },
       "/api/research/reports/{reportId}/audio": { post: { summary: "Start async full-paper multi-chapter M4A (AAC-LC) audiobook narration job via Gemini TTS + ffmpeg" } },
       "/api/research/reports/{reportId}/audio/download": { get: { summary: "Download rendered fast-start M4A full-paper audiobook for offline playback" } },
       "/api/account/merge-anonymous": { post: { summary: "Migrate anonymous Firebase sessions, action items, white papers, and memories into a signed-in Google account" } },

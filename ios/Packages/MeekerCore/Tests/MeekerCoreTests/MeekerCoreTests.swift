@@ -2629,4 +2629,71 @@ struct MeekerCoreTests {
         #expect(fetchedPrefs.reportStyle == .consulting)
         #expect(fetchedPrefs.enableHaptics == false)
     }
+
+    @Test("SlideDeckMode decodes cleanly and startWhitePaperGoogleSlides transmits deckMode & parses QA metadata")
+    func slideDeckModeAndSlidesV2Payload() async throws {
+        // 1. Enum round-trip & metadata sanity
+        for mode in SlideDeckMode.allCases {
+            let encoded = try JSONEncoder().encode(mode)
+            let decoded = try JSONDecoder().decode(SlideDeckMode.self, from: encoded)
+            #expect(decoded == mode)
+            #expect(!mode.displayName.isEmpty)
+            #expect(!mode.shortName.isEmpty)
+            #expect(!mode.slideRangeLabel.isEmpty)
+            #expect(!mode.iconName.isEmpty)
+        }
+
+        // 2. Legacy WhitePaperReport JSON lacking googleSlidesMode / googleSlidesQaFixes decodes safely
+        let legacyReportJSON = Data(#"{"id":"wp_old","userId":"u1","actionItemId":"a1","query":"Q","title":"Legacy Report","abstract":"A","markdown":"Body","sources":[],"assets":[],"style":"editorial","engine":"adk","status":"completed","stageLabel":"Done","progressPercent":100,"wordCount":400,"estimatedReadMinutes":2,"createdAt":"2026-12-13T00:00:00Z","updatedAt":"2026-12-13T00:00:00Z"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(WhitePaperReport.self, from: legacyReportJSON)
+        #expect(decodedLegacy.googleSlidesMode == nil)
+        #expect(decodedLegacy.googleSlidesQaFixes == nil)
+
+        // 3. startWhitePaperGoogleSlides sends deckMode in JSON body and decodes mode + QA fixes
+        final class SlidesV2StubProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var lastBodyText: String = ""
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url ?? URL(string: "https://meeker.example.run.app")!
+                if let body = request.httpBody {
+                    Self.lastBodyText = String(data: body, encoding: .utf8) ?? ""
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 1024)
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(&buf, maxLength: buf.count)
+                        if read > 0 { data.append(buf, count: read) } else { break }
+                    }
+                    Self.lastBodyText = String(data: data, encoding: .utf8) ?? ""
+                }
+                let resJSON = Data(#"{"ok":true,"report":{"id":"wp_v2","userId":"u1","actionItemId":"a1","query":"Q","title":"Slides V2","abstract":"A","markdown":"Body","sources":[],"assets":[],"style":"consulting","engine":"adk","status":"completed","stageLabel":"Done","progressPercent":100,"wordCount":1200,"estimatedReadMinutes":6,"googleSlidesStyle":"consulting","googleSlidesMode":"keynote","googleSlidesCount":11,"googleSlidesVisualCount":5,"googleSlidesQaFixes":2,"googleSlidesStatus":"completed","googleSlidesUrl":"https://docs.google.com/presentation/d/abc/edit","createdAt":"2026-12-13T00:00:00Z","updatedAt":"2026-12-13T00:00:00Z"}}"#.utf8)
+                let resp = HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: resJSON)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SlidesV2StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", googleAccessToken: "ya29.fake", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+        let report = try await client.startWhitePaperGoogleSlides(
+            reportId: "wp_v2",
+            style: .consulting,
+            deckMode: .keynote,
+            force: true
+        )
+        #expect(SlidesV2StubProtocol.lastBodyText.contains("\"deckMode\":\"keynote\""))
+        #expect(SlidesV2StubProtocol.lastBodyText.contains("\"style\":\"consulting\""))
+        #expect(report.googleSlidesMode == .keynote)
+        #expect(report.googleSlidesQaFixes == 2)
+        #expect(report.hasCompletedGoogleSlides)
+    }
 }

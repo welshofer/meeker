@@ -248,6 +248,7 @@ struct ResearchReportSheet: View {
     @State private var exportError: String?
     @State private var googleSlidesError: String?
     @State private var selectedSlidesStyleOverride: ReportStyle?
+    @State private var selectedSlidesDeckModeOverride: SlideDeckMode?
     @State private var fullAudioError: String?
     @State private var copiedBanner = false
     @State private var copiedSummary = false
@@ -275,6 +276,10 @@ struct ResearchReportSheet: View {
 
     private var chosenSlidesStyle: ReportStyle {
         selectedSlidesStyleOverride ?? slidesReport?.googleSlidesStyle ?? activeStyle
+    }
+
+    private var chosenSlidesDeckMode: SlideDeckMode {
+        selectedSlidesDeckModeOverride ?? slidesReport?.googleSlidesMode ?? .strategy
     }
 
     private var isWhitePaperCompleted: Bool {
@@ -1385,16 +1390,19 @@ struct ResearchReportSheet: View {
         let visualCount = wp?.googleSlidesVisualCount ?? 0
         let currentStatus = wp?.googleSlidesStatus ?? .queued
         let stages: [(String, WhitePaperSlidesStatus)] = [
-            ("Storyboard", .planning),
-            ("Nano Banana", .illustrating),
-            ("Slides API", .building),
+            ("SCQA & Critic", .planning),
+            ("Art & Charts", .illustrating),
+            ("Slides & QA", .building),
         ]
 
         let visualSuffix = visualCount > 0 ? " · \(visualCount) visuals" : ""
         let styleLabel = (wp?.googleSlidesStyle ?? chosenSlidesStyle).shortName
+        let modeLabel = (wp?.googleSlidesMode ?? chosenSlidesDeckMode).shortName
+        let qaCount = wp?.googleSlidesQaFixes ?? 0
+        let qaSuffix = qaCount > 0 ? " · Vision QA" : ""
         let subtitleText = hasCompleted
-            ? "\(slideCount) slides\(visualSuffix) · \(styleLabel) theme · Speaker notes"
-            : "Auto-create a 10–12 slide presentation with designed layouts, bespoke Nano Banana visuals, tables & speaker notes."
+            ? "\(slideCount) slides\(visualSuffix) · \(modeLabel) · \(styleLabel)\(qaSuffix)"
+            : "15 executive layouts, 2-pass SCQA critic, Nano Banana Art Bible, on-demand charts & Multimodal Vision QA."
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
@@ -1424,34 +1432,63 @@ struct ResearchReportSheet: View {
 
                 Spacer(minLength: 4)
 
-                // Quick theme switcher pill for slides deck
+                // Quick Deck Mode & Theme switcher pills for slides deck
                 if !isRunning {
-                    Menu {
-                        ForEach(ReportStyle.allCases, id: \.self) { st in
-                            Button {
-                                MeekerHaptics.lightTap()
-                                selectedSlidesStyleOverride = st
-                            } label: {
-                                if st == chosenSlidesStyle {
-                                    Label(st.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(st.displayName)
+                    HStack(spacing: 5) {
+                        Menu {
+                            ForEach(SlideDeckMode.allCases) { mode in
+                                Button {
+                                    MeekerHaptics.lightTap()
+                                    selectedSlidesDeckModeOverride = mode
+                                } label: {
+                                    if mode == chosenSlidesDeckMode {
+                                        Label("\(mode.displayName) (\(mode.slideRangeLabel))", systemImage: "checkmark")
+                                    } else {
+                                        Text("\(mode.displayName) (\(mode.slideRangeLabel))")
+                                    }
                                 }
                             }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: chosenSlidesDeckMode.iconName)
+                                    .font(.system(size: 9))
+                                Text(chosenSlidesDeckMode.shortName)
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(slidesGold.opacity(0.13), in: Capsule())
+                            .foregroundStyle(slidesGold)
                         }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "paintbrush.pointed.fill")
-                                .font(.system(size: 9))
-                            Text(chosenSlidesStyle.shortName)
-                                .font(.system(size: 10, weight: .semibold))
+                        .accessibilityLabel("Choose Google Slides deck mode")
+
+                        Menu {
+                            ForEach(ReportStyle.allCases, id: \.self) { st in
+                                Button {
+                                    MeekerHaptics.lightTap()
+                                    selectedSlidesStyleOverride = st
+                                } label: {
+                                    if st == chosenSlidesStyle {
+                                        Label(st.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(st.displayName)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "paintbrush.pointed.fill")
+                                    .font(.system(size: 9))
+                                Text(chosenSlidesStyle.shortName)
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .foregroundStyle(.secondary)
                         }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
-                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Choose Google Slides theme")
                     }
-                    .accessibilityLabel("Choose Google Slides theme")
                 }
 
                 if hasCompleted && !isRunning {
@@ -1564,6 +1601,7 @@ struct ResearchReportSheet: View {
         let targetItem = liveItem
         let targetWP = isWhitePaperCompleted ? whitePaper : nil
         let style = chosenSlidesStyle
+        let deckMode = chosenSlidesDeckMode
         Task {
             defer { isStartingGoogleSlides = false }
             do {
@@ -1572,6 +1610,7 @@ struct ResearchReportSheet: View {
                     for: targetItem,
                     report: targetWP,
                     style: style,
+                    deckMode: deckMode,
                     force: force
                 )
             } catch {

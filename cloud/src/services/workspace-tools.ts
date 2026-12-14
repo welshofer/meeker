@@ -458,6 +458,29 @@ export async function gslidesGetSlideNotesIds(
   return out;
 }
 
+/**
+ * Fetches a rendered PNG thumbnail of a single slide via Google Slides API v1 (`presentations.pages.getThumbnail`)
+ * for automated Multimodal Vision QA (overflow, collision, and typography density inspection).
+ */
+export async function gslidesGetPageThumbnail(
+  token: string,
+  presentationId: string,
+  pageObjectId: string,
+  size: "SMALL" | "MEDIUM" | "LARGE" = "MEDIUM",
+): Promise<{ contentUrl: string; width: number; height: number }> {
+  const url = `https://slides.googleapis.com/v1/presentations/${encodeURIComponent(presentationId)}/pages/${encodeURIComponent(pageObjectId)}/thumbnail?thumbnailProperties.mimeType=PNG&thumbnailProperties.thumbnailSize=${size}`;
+  const data = await googleGet(url, token, 20_000);
+  const contentUrl = String(data?.contentUrl || "");
+  if (!contentUrl) {
+    throw new Error(`No thumbnail contentUrl returned for slide ${pageObjectId}`);
+  }
+  return {
+    contentUrl,
+    width: Number(data?.width || 800),
+    height: Number(data?.height || 450),
+  };
+}
+
 const eventSchema = z.object({
   title: z.string().min(1),
   description: z.string().optional(),

@@ -824,6 +824,7 @@ const FullAudioSchema = z.object({
 
 const GoogleSlidesSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  deckMode: z.enum(["executive", "strategy", "keynote", "technical"]).optional(),
   accessToken: z.string().min(10).optional(),
   force: z.boolean().optional(),
   fallbackReport: FallbackWhitePaperSchema.optional(),
@@ -852,6 +853,7 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, async (req, r
       googleAccessToken: token,
       publicBaseUrl,
       style: data.style,
+      deckMode: data.deckMode,
       force: data.force,
       fallbackReport: data.fallbackReport,
     });

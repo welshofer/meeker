@@ -441,16 +441,18 @@ public struct MeekerAPIClient: Sendable {
         }
     }
 
-    /// Starts an executive Google Slides deck build (multi-layout 16:9 presentation + bespoke Nano Banana
-    /// visuals + speaker notes) saved automatically into the user's Google Slides / Drive.
+    /// Starts an executive Google Slides Studio v2 deck build (15 curated 16:9 layouts, 2-pass SCQA critic,
+    /// Visual Art Bible + Nano Banana artwork, on-demand 2400px charts, Vision QA, and speaker notes).
     public func startWhitePaperGoogleSlides(
         reportId: String,
         style: ReportStyle? = nil,
+        deckMode: SlideDeckMode? = nil,
         force: Bool = false,
         fallbackReport: WhitePaperReport? = nil
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let style: String?
+            let deckMode: String?
             let accessToken: String?
             let force: Bool
             let fallbackReport: FallbackWhitePaperPayload?
@@ -459,6 +461,7 @@ public struct MeekerAPIClient: Sendable {
         let body = try JSONEncoder().encode(
             Req(
                 style: style?.rawValue,
+                deckMode: deckMode?.rawValue,
                 accessToken: settings.googleAccessToken,
                 force: force,
                 fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)

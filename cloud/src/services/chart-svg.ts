@@ -4,7 +4,16 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import type { ReportStyle } from "../types";
 
-export type ChartKind = "bar" | "horizontalBar" | "line" | "donut";
+export type ChartKind = "bar" | "horizontalBar" | "line" | "donut" | "waterfall";
+
+export interface ChartRenderOptions {
+  /** Override outer SVG canvas background (e.g. matching a slide theme's canvasBgHex seamlessly). */
+  canvasBgHex?: string;
+  /** Omit outer card border & rounded frame for clean borderless slide embedding. */
+  borderless?: boolean;
+  /** Show top colored accent bar (default true; set false for borderless slide charts). */
+  showTopRule?: boolean;
+}
 
 export interface ChartDataPoint {
   label: string;
@@ -216,8 +225,14 @@ function niceUpperBound(maxVal: number): number {
 export function renderPublicationChartSVG(
   spec: PublicationChartSpec,
   style: ReportStyle = "editorial",
+  opts?: ChartRenderOptions,
 ): string {
-  const pal = REPORT_STYLE_PALETTES[style] || REPORT_STYLE_PALETTES.editorial;
+  const basePal = REPORT_STYLE_PALETTES[style] || REPORT_STYLE_PALETTES.editorial;
+  const pal: StylePalette = opts?.canvasBgHex
+    ? { ...basePal, bg: opts.canvasBgHex, cardBg: opts.canvasBgHex }
+    : basePal;
+  const borderless = Boolean(opts?.borderless);
+  const showTopRule = opts?.showTopRule !== undefined ? opts.showTopRule : !borderless;
   const W = 920;
   const H = 520;
   const title = truncateLabel(spec.title || "Quantitative Analysis", 74);
@@ -225,23 +240,31 @@ export function renderPublicationChartSVG(
   const source = spec.sourceNote ? truncateLabel(spec.sourceNote, 114) : "";
 
   const headerLines: string[] = [
-    `<rect x="0" y="0" width="${W}" height="${H}" rx="12" fill="${pal.cardBg}" stroke="${pal.border}" stroke-width="1.2"/>`,
-    `<rect x="0" y="0" width="${W}" height="5" rx="2" fill="${pal.primary}"/>`,
-    `<text x="36" y="42" font-family="${escXml(pal.fontHeading)}" font-size="20" font-weight="700" fill="${pal.title}">${escXml(title)}</text>`,
+    borderless
+      ? `<rect x="0" y="0" width="${W}" height="${H}" fill="${pal.cardBg}"/>`
+      : `<rect x="0" y="0" width="${W}" height="${H}" rx="12" fill="${pal.cardBg}" stroke="${pal.border}" stroke-width="1.2"/>`,
   ];
+  if (showTopRule) {
+    headerLines.push(`<rect x="0" y="0" width="${W}" height="5" rx="2" fill="${pal.primary}"/>`);
+  }
+  headerLines.push(
+    `<text x="36" y="${borderless ? 36 : 42}" font-family="${escXml(pal.fontHeading)}" font-size="21" font-weight="700" fill="${pal.title}">${escXml(title)}</text>`,
+  );
   if (subtitle) {
     headerLines.push(
-      `<text x="36" y="65" font-family="${escXml(pal.fontBody)}" font-size="13" fill="${pal.subtitle}">${escXml(subtitle)}</text>`,
+      `<text x="36" y="${borderless ? 59 : 65}" font-family="${escXml(pal.fontBody)}" font-size="13.5" fill="${pal.subtitle}">${escXml(subtitle)}</text>`,
     );
   }
-  const plotTop = subtitle ? 92 : 74;
-  const plotBottom = H - (source ? 56 : 38);
+  const plotTop = subtitle ? (borderless ? 86 : 92) : (borderless ? 68 : 74);
+  const plotBottom = H - (source ? 54 : 36);
 
   let bodySvg = "";
   if (spec.kind === "line" && spec.series && spec.series.length > 0 && spec.categories && spec.categories.length >= 2) {
     bodySvg = renderLineChart(spec.categories, spec.series, spec.unit, pal, W, plotTop, plotBottom);
   } else if (spec.kind === "donut" && spec.points && spec.points.length >= 2) {
     bodySvg = renderDonutChart(spec.points, spec.unit, pal, W, plotTop, plotBottom);
+  } else if (spec.kind === "waterfall" && spec.points && spec.points.length >= 2) {
+    bodySvg = renderWaterfallChart(spec.points, spec.unit, pal, W, plotTop, plotBottom);
   } else if (spec.kind === "horizontalBar" && spec.points && spec.points.length > 0) {
     bodySvg = renderHorizontalBarChart(spec.points, spec.unit, pal, W, plotTop, plotBottom);
   } else {
@@ -512,6 +535,122 @@ function renderDonutChart(
   return out.join("\n");
 }
 
+function renderWaterfallChart(
+  points: ChartDataPoint[],
+  unit: string | undefined,
+  pal: StylePalette,
+  W: number,
+  top: number,
+  bottom: number,
+): string {
+  const safePts = points.filter(p => Number.isFinite(p.value)).slice(0, 8);
+  if (safePts.length < 2) return "";
+
+  const left = 86;
+  const right = W - 40;
+  const chartW = right - left;
+  const chartH = bottom - top - 52;
+
+  // Build cumulative bridge segments: first bar and highlighted/final "total"/"net" bar anchor to 0.
+  interface BarSeg {
+    label: string;
+    startVal: number;
+    endVal: number;
+    rawVal: number;
+    isTotal: boolean;
+  }
+  const segs: BarSeg[] = [];
+  let running = 0;
+  safePts.forEach((p, idx) => {
+    const lower = p.label.toLowerCase();
+    const isLast = idx === safePts.length - 1;
+    const isExplicitTotal = Boolean(p.highlight) || (isLast && /\b(total|net|final|target|end|outcome|result)\b/.test(lower));
+    if (idx === 0) {
+      running = p.value;
+      segs.push({ label: p.label, startVal: 0, endVal: p.value, rawVal: p.value, isTotal: true });
+    } else if (isExplicitTotal) {
+      // If the caller supplied the resulting total directly (close to running) or a positive anchor, draw from 0 -> value
+      const endVal = p.value !== 0 ? p.value : running;
+      running = endVal;
+      segs.push({ label: p.label, startVal: 0, endVal, rawVal: endVal, isTotal: true });
+    } else {
+      const prev = running;
+      running = prev + p.value;
+      segs.push({ label: p.label, startVal: prev, endVal: running, rawVal: p.value, isTotal: false });
+    }
+  });
+
+  const allExtremes = segs.flatMap(s => [0, s.startVal, s.endVal]);
+  const rawMax = Math.max(...allExtremes, 1);
+  const rawMin = Math.min(...allExtremes, 0);
+  const maxVal = niceUpperBound(rawMax * 1.08);
+  const minVal = rawMin < 0 ? -niceUpperBound(Math.abs(rawMin) * 1.1) : 0;
+  const span = Math.max(1e-6, maxVal - minVal);
+  const yOf = (v: number) => top + chartH * (1 - (v - minVal) / span);
+  const out: string[] = [];
+
+  // Horizontal gridlines & y-axis labels
+  for (let i = 0; i <= 4; i++) {
+    const frac = i / 4;
+    const val = minVal + span * frac;
+    const y = yOf(val);
+    out.push(`<line x1="${left}" y1="${y.toFixed(1)}" x2="${right}" y2="${y.toFixed(1)}" stroke="${pal.grid}" stroke-width="1"/>`);
+    out.push(`<text x="${left - 10}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-family="${escXml(pal.fontBody)}" font-size="11.5" fill="${pal.axis}">${escXml(formatNumber(val, unit))}</text>`);
+  }
+  const zeroY = yOf(0);
+  out.push(`<line x1="${left}" y1="${zeroY.toFixed(1)}" x2="${right}" y2="${zeroY.toFixed(1)}" stroke="${pal.axis}" stroke-width="1.3"/>`);
+
+  const slotW = chartW / segs.length;
+  const barW = Math.min(72, Math.max(26, slotW * 0.54));
+  const maxCharsPerLine = Math.max(11, Math.min(20, Math.floor((slotW - 8) / 6.7)));
+  const positiveFill = "#0F766E";
+  const negativeFill = "#DC2626";
+
+  segs.forEach((seg, idx) => {
+    const x = left + idx * slotW + (slotW - barW) / 2;
+    const yTop = Math.min(yOf(seg.startVal), yOf(seg.endVal));
+    const yBot = Math.max(yOf(seg.startVal), yOf(seg.endVal));
+    const h = Math.max(3, yBot - yTop);
+    const fill = seg.isTotal
+      ? pal.primary
+      : seg.rawVal >= 0
+        ? positiveFill
+        : negativeFill;
+
+    // Dotted bridge connector from previous bar's end level
+    if (idx > 0) {
+      const prevEndY = yOf(segs[idx - 1].endVal);
+      const prevRightX = left + (idx - 1) * slotW + (slotW + barW) / 2;
+      out.push(`<line x1="${prevRightX.toFixed(1)}" y1="${prevEndY.toFixed(1)}" x2="${x.toFixed(1)}" y2="${prevEndY.toFixed(1)}" stroke="${pal.muted}" stroke-width="1.2" stroke-dasharray="3,3"/>`);
+    }
+
+    out.push(`<rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="4.5" fill="${fill}" opacity="0.93"/>`);
+
+    const signedLabel = seg.isTotal
+      ? formatNumber(seg.rawVal, unit)
+      : `${seg.rawVal >= 0 ? "+" : "-"}${formatNumber(Math.abs(seg.rawVal), unit)}`;
+    const labelY = seg.rawVal < 0 && !seg.isTotal
+      ? Math.min(top + chartH - 4, yBot + 14)
+      : Math.max(top + 12, yTop - 7);
+    out.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="12" font-weight="700" fill="${seg.isTotal ? pal.title : fill}">${escXml(signedLabel)}</text>`);
+
+    const wrapped = wrapLabelLines(seg.label, maxCharsPerLine, 2);
+    out.push(renderWrappedText({
+      x: x + barW / 2,
+      y: top + chartH + 20,
+      lines: wrapped,
+      lineHeight: 14,
+      anchor: "middle",
+      fontFamily: pal.fontBody,
+      fontSize: 11.5,
+      fontWeight: seg.isTotal ? 700 : 500,
+      fill: pal.axis,
+    }));
+  });
+
+  return out.join("\n");
+}
+
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const bar = renderPublicationChartSVG({
     kind: "bar",
@@ -558,5 +697,19 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     ],
   }, "consulting");
   assert.ok(longLabels.includes("Gemini 3.8 Flash") && longLabels.includes("Gemini 4 Neon") && !longLabels.includes("Gemini 3.8 Fl…"));
+
+  const waterfall = renderPublicationChartSVG({
+    kind: "waterfall",
+    title: "Inference Cost Bridge ($/M tokens)",
+    unit: "$",
+    points: [
+      { label: "Baseline", value: 12 },
+      { label: "Prompt Cache", value: -4.2 },
+      { label: "Flash Routing", value: -3.5 },
+      { label: "Guardrails", value: 0.7 },
+      { label: "Net Cost", value: 5.0, highlight: true },
+    ],
+  }, "consulting", { canvasBgHex: "#F7FAFC", borderless: true });
+  assert.ok(waterfall.includes("-$4.2") && waterfall.includes("+$0.7") && waterfall.includes("stroke-dasharray=\"3,3\"") && waterfall.includes("fill=\"#F7FAFC\"") && !waterfall.includes("stroke=\"#CBD5E1\""));
   console.log("chart-svg self-check ✓");
 }

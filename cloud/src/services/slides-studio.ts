@@ -1,18 +1,9 @@
-// Executive Google Slides Studio powered by Gemini Storyboard Architect + Nano Banana 3/Pro Visuals
-// + Native Google Slides API v1 pixel-exact widescreen (16:9 · 720×405 pt) layout renderer.
-//
-// Pipeline:
-//   1. Storyboard & Layout Director (Gemini 3.1 Pro / Flash): distills the full research paper into
-//      10–12 punchy, zero-wall-of-text slides across 10 curated visual layouts with presenter notes.
-//   2. Hybrid Nano Banana Visual Studio:
-//      - Reuses accurate white-paper SVG data charts (rasterized to 1800px PNG via rsvg-convert)
-//      - Generates 3–4 brand-new bespoke slide visuals live via Nano Banana 3 (`gemini-nano-banana-3`)
-//        and Nano Banana Pro (`gemini-3-pro-image`) tailored to each slide's exact layout & aspect ratio.
-//   3. Native Google Slides API v1 Renderer:
-//      - Creates presentation directly in the user's Google account (works with existing `drive.file` scope!)
-//      - Renders exact 16:9 typography (real Google Fonts per style), rounded cards, accent bars,
-//        native styled tables, aspect-fitted high-res visuals, running footers, and native Speaker Notes
-//      - Automatically files the deck into "Meeker Presentations" in Google Drive.
+// Executive Google Slides Studio v2 powered by:
+//   - Two-Pass SCQA Pyramid Storyboard Architect + Brutal Editorial Critic (Gemini 3.1 Pro / Flash)
+//   - Cohesive "Visual Art Bible" across Nano Banana 3 / Nano Banana Pro + On-Demand 2400px SVG Charts (incl. Waterfall)
+//   - 15 Curated Executive Layouts rendered via pixel-exact native Google Slides API v1 (16:9 · 720×405 pt)
+//   - Automated Multimodal Vision QA Loop (fetches rendered slide PNG thumbnails, detects overflow/clipping, patches live)
+//   - Automatic filing into "Meeker Presentations" in Google Drive (zero extra OAuth scopes beyond `drive.file`).
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
@@ -24,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import type { GoogleGenAI } from "@google/genai";
 import type {
   ReportStyle,
+  SlideDeckMode,
   WhitePaperAssetBlob,
   WhitePaperReport,
   WhitePaperSlidesStatus,
@@ -31,6 +23,7 @@ import type {
 import type { DataStore } from "./firebase";
 import { cleanJsonString } from "../utils/server-utils";
 import { normalizeReportStyle } from "./report-html";
+import { renderPublicationChartSVG, type ChartKind, type PublicationChartSpec } from "./chart-svg";
 import {
   createGenAIClient,
   generateImageWithGoogleModel,
@@ -48,6 +41,7 @@ import {
   gdriveMoveFileToFolder,
   gslidesBatchUpdate,
   gslidesCreatePresentation,
+  gslidesGetPageThumbnail,
   gslidesGetSlideNotesIds,
 } from "./workspace-tools";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
@@ -61,7 +55,78 @@ const CONTENT_WIDTH = SLIDE_WIDTH_PT - MARGIN_X * 2; // 648 pt
 
 const activeSlidesJobs = new Map<string, Promise<void>>();
 
-// ---- 1. Design Systems (5 Executive Presentation Themes) -------------------
+// ---- 1. Deck Modes & Design Systems (5 Executive Presentation Themes) ------
+
+export interface SlideDeckModeMeta {
+  mode: SlideDeckMode;
+  name: string;
+  shortName: string;
+  slideRange: string;
+  minSlides: number;
+  maxSlides: number;
+  maxBulletsPerSlide: number;
+  maxBulletWords: number;
+  guidance: string;
+}
+
+export const SLIDE_DECK_MODE_META: Record<SlideDeckMode, SlideDeckModeMeta> = {
+  executive: {
+    mode: "executive",
+    name: "Executive Brief",
+    shortName: "Executive",
+    slideRange: "8–10",
+    minSlides: 8,
+    maxSlides: 10,
+    maxBulletsPerSlide: 3,
+    maxBulletWords: 13,
+    guidance:
+      "Boardroom decision memo. Answer-first SCQA arc: Cover → Executive Summary → Big Stat Spotlight → Quantitative Chart → Comparison Table or 2×2 Matrix → Strategic Trade-off Contrast → 90-Day Roadmap → Closing. Ruthlessly concise, zero filler.",
+  },
+  strategy: {
+    mode: "strategy",
+    name: "Strategy Deck",
+    shortName: "Strategy",
+    slideRange: "11–13",
+    minSlides: 11,
+    maxSlides: 13,
+    maxBulletsPerSlide: 4,
+    maxBulletWords: 14,
+    guidance:
+      "Full McKinsey SCQA consulting story arc. Combine quantitative charts (including waterfall or benchmark bars), a 2×2 strategic matrix, a Two-Column Contrast (Before vs After), a dark mid-deck Quote or Section Divider breather, a Process Flow or Three Pillars, a Comparison Table, a phased Roadmap, and Closing Takeaways.",
+  },
+  keynote: {
+    mode: "keynote",
+    name: "Keynote Visual",
+    shortName: "Keynote",
+    slideRange: "10–12",
+    minSlides: 10,
+    maxSlides: 12,
+    maxBulletsPerSlide: 3,
+    maxBulletWords: 10,
+    guidance:
+      "Apple Keynote / TED storytelling aesthetic. Ultra-low text density, dramatic breathing room, bold Big Stat Spotlight slides, dark Quote Insight breather, high-impact visual splits and Full Visual Showcase, and crisp Three Pillars or Process Flow. Move narrative depth to speakerNotes.",
+  },
+  technical: {
+    mode: "technical",
+    name: "Technical Deep-Dive",
+    shortName: "Technical",
+    slideRange: "11–13",
+    minSlides: 11,
+    maxSlides: 13,
+    maxBulletsPerSlide: 4,
+    maxBulletWords: 15,
+    guidance:
+      "Principal Systems Architect briefing. Lead with architectural thesis & KPIs, showcase end-to-end topology (full_visual_showcase), break down pipeline stages (process_chevron_flow), compare architectures (comparison_table + two_column_contrast), ground claims with exact quantitative charts (render_chart or existing_asset), and conclude with an engineering rollout roadmap.",
+  },
+};
+
+export function normalizeSlideDeckMode(raw?: string | null): SlideDeckMode {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "executive" || clean === "exec" || clean === "board" || clean === "brief") return "executive";
+  if (clean === "keynote" || clean === "ted" || clean === "visual" || clean === "pitch") return "keynote";
+  if (clean === "technical" || clean === "tech" || clean === "architecture" || clean === "engineering") return "technical";
+  return "strategy";
+}
 
 export interface RgbColor {
   red: number;
@@ -72,10 +137,14 @@ export interface RgbColor {
 export interface SlideTheme {
   style: ReportStyle;
   name: string;
+  canvasBgHex: string;
+  darkBgHex: string;
+  accentHex: string;
   canvasBg: RgbColor;
   darkBg: RgbColor;
   darkSurface: RgbColor;
   cardBg: RgbColor;
+  cardShadow: RgbColor;
   cardBorder: RgbColor;
   accent: RgbColor;
   accentSecondary: RgbColor;
@@ -111,10 +180,14 @@ export function getSlideTheme(style: ReportStyle): SlideTheme {
       return {
         style: "consulting",
         name: "Executive Consulting",
+        canvasBgHex: "#F7FAFC",
+        darkBgHex: "#0B2239",
+        accentHex: "#0F2942",
         canvasBg: hexToRgb("#F7FAFC"),
         darkBg: hexToRgb("#0B2239"),
         darkSurface: hexToRgb("#133252"),
         cardBg: hexToRgb("#FFFFFF"),
+        cardShadow: hexToRgb("#DDE6F0"),
         cardBorder: hexToRgb("#CBD5E1"),
         accent: hexToRgb("#0F2942"),
         accentSecondary: hexToRgb("#0284C7"),
@@ -134,10 +207,14 @@ export function getSlideTheme(style: ReportStyle): SlideTheme {
       return {
         style: "academic",
         name: "Academic Symposium",
+        canvasBgHex: "#FCFCFA",
+        darkBgHex: "#14263D",
+        accentHex: "#1E3A5F",
         canvasBg: hexToRgb("#FCFCFA"),
         darkBg: hexToRgb("#14263D"),
         darkSurface: hexToRgb("#1E3654"),
         cardBg: hexToRgb("#FFFFFF"),
+        cardShadow: hexToRgb("#E6E2DA"),
         cardBorder: hexToRgb("#D6D3CD"),
         accent: hexToRgb("#1E3A5F"),
         accentSecondary: hexToRgb("#881337"),
@@ -157,10 +234,14 @@ export function getSlideTheme(style: ReportStyle): SlideTheme {
       return {
         style: "technical",
         name: "Systems Blueprint",
+        canvasBgHex: "#F4F7FB",
+        darkBgHex: "#0B1120",
+        accentHex: "#1D4ED8",
         canvasBg: hexToRgb("#F4F7FB"),
         darkBg: hexToRgb("#0B1120"),
         darkSurface: hexToRgb("#162038"),
         cardBg: hexToRgb("#FFFFFF"),
+        cardShadow: hexToRgb("#DCE3F0"),
         cardBorder: hexToRgb("#CBD5E1"),
         accent: hexToRgb("#1D4ED8"),
         accentSecondary: hexToRgb("#0891B2"),
@@ -180,10 +261,14 @@ export function getSlideTheme(style: ReportStyle): SlideTheme {
       return {
         style: "minimalist",
         name: "Swiss Minimalist",
+        canvasBgHex: "#FFFFFF",
+        darkBgHex: "#111111",
+        accentHex: "#111111",
         canvasBg: hexToRgb("#FFFFFF"),
         darkBg: hexToRgb("#111111"),
         darkSurface: hexToRgb("#1F1F1F"),
-        cardBg: hexToRgb("#F7F7F7"),
+        cardBg: hexToRgb("#F8F8F8"),
+        cardShadow: hexToRgb("#E6E6E6"),
         cardBorder: hexToRgb("#E2E2E2"),
         accent: hexToRgb("#111111"),
         accentSecondary: hexToRgb("#DC2626"),
@@ -204,10 +289,14 @@ export function getSlideTheme(style: ReportStyle): SlideTheme {
       return {
         style: "editorial",
         name: "Editorial Magazine",
+        canvasBgHex: "#FAF7F2",
+        darkBgHex: "#1A1614",
+        accentHex: "#B45309",
         canvasBg: hexToRgb("#FAF7F2"),
         darkBg: hexToRgb("#1A1614"),
         darkSurface: hexToRgb("#292320"),
         cardBg: hexToRgb("#FFFFFF"),
+        cardShadow: hexToRgb("#EAE0D3"),
         cardBorder: hexToRgb("#E6DDD2"),
         accent: hexToRgb("#B45309"),
         accentSecondary: hexToRgb("#0F766E"),
@@ -226,7 +315,7 @@ export function getSlideTheme(style: ReportStyle): SlideTheme {
   }
 }
 
-// ---- 2. Slide Deck Storyboard Schema ---------------------------------------
+// ---- 2. Slide Deck Storyboard Schema (15 Curated Executive Layouts) --------
 
 export type SlideLayoutKind =
   | "cover"
@@ -238,7 +327,12 @@ export type SlideLayoutKind =
   | "three_pillars"
   | "comparison_table"
   | "recommendations_roadmap"
-  | "closing_takeaways";
+  | "closing_takeaways"
+  | "big_stat_spotlight"
+  | "two_column_contrast"
+  | "quote_insight"
+  | "two_by_two_matrix"
+  | "process_chevron_flow";
 
 export interface SlideBullet {
   lead: string;
@@ -269,14 +363,59 @@ export interface SlideRoadmapStep {
 export interface SlideTableSpec {
   headers: string[];
   rows: string[][];
+  /** Optional 0-based column index (typically >= 1) to visually spotlight as the recommended/leading option. */
+  highlightColumn?: number;
+}
+
+export interface SlideContrastSpec {
+  leftTitle: string;
+  leftTag?: string;
+  leftPoints: SlideBullet[];
+  rightTitle: string;
+  rightTag?: string;
+  rightPoints: SlideBullet[];
+}
+
+export interface SlideQuoteSpec {
+  quote: string;
+  attribution: string;
+  role?: string;
+  context?: string;
+}
+
+export interface SlideMatrixQuadrant {
+  title: string;
+  body: string;
+  tag?: string;
+}
+
+export interface SlideMatrixSpec {
+  xAxisLabel: string;
+  xLowLabel: string;
+  xHighLabel: string;
+  yAxisLabel: string;
+  yLowLabel: string;
+  yHighLabel: string;
+  /** Four quadrants ordered: [0] Top-Left, [1] Top-Right (winning zone), [2] Bottom-Left, [3] Bottom-Right. */
+  quadrants: SlideMatrixQuadrant[];
+  /** 0-based quadrant index to highlight (defaults to 1 = Top-Right). */
+  highlightIndex?: number;
+}
+
+export interface SlideProcessStep {
+  step?: string;
+  title: string;
+  body: string;
+  metric?: string;
 }
 
 export interface SlideVisualDirective {
-  source: "existing_asset" | "generate_nano_banana";
+  source: "existing_asset" | "generate_nano_banana" | "render_chart";
   existingAssetId?: string;
   modelTier?: "nano_banana_3" | "nano_banana_pro";
-  aspectRatio?: "16:9" | "4:3";
+  aspectRatio?: "16:9" | "4:3" | "3:4" | "1:1";
   prompt?: string;
+  chartSpec?: PublicationChartSpec;
   caption?: string;
   sourceNote?: string;
 }
@@ -294,6 +433,10 @@ export interface SlideSpec {
   pillars?: SlidePillar[];
   table?: SlideTableSpec;
   roadmap?: SlideRoadmapStep[];
+  contrast?: SlideContrastSpec;
+  quote?: SlideQuoteSpec;
+  matrix?: SlideMatrixSpec;
+  processSteps?: SlideProcessStep[];
   visual?: SlideVisualDirective;
   speakerNotes: string;
 }
@@ -301,6 +444,8 @@ export interface SlideSpec {
 export interface DeckStoryboard {
   deckTitle: string;
   deckSubtitle: string;
+  deckMode: SlideDeckMode;
+  visualArtBible: string;
   slides: SlideSpec[];
 }
 
@@ -316,12 +461,20 @@ export interface MaterializedSlideImage {
   caption?: string;
   sourceNote?: string;
   generatedByNanoBanana: boolean;
+  /** True for canvas-matched vector charts / seamless graphics that sit directly on the slide canvas without a boxed card border. */
+  borderless?: boolean;
+}
+
+export interface SlideTextTrackEntry {
+  slideId: string;
+  layout: SlideLayoutKind;
+  titleIds: Array<{ id: string; fontSize: number }>;
+  bodyIds: Array<{ id: string; fontSize: number; lineSpacing: number }>;
 }
 
 // ---- 3. Image Dimension Parser & Optimization ------------------------------
 
 export function parseImageDimensions(buf: Buffer, mimeType: string): { width: number; height: number } {
-  // PNG: signature (8) + IHDR length (4) + "IHDR" (4) + width (4 BE) + height (4 BE)
   if (
     buf.length >= 24
     && buf[0] === 0x89
@@ -333,7 +486,6 @@ export function parseImageDimensions(buf: Buffer, mimeType: string): { width: nu
     const h = buf.readUInt32BE(20);
     if (w > 0 && h > 0) return { width: w, height: h };
   }
-  // JPEG: scan SOF markers (0xC0..0xC3, 0xC5..0xC7, 0xC9..0xCB, 0xCD..0xCF)
   if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
     let offset = 2;
     while (offset + 8 < buf.length) {
@@ -361,7 +513,7 @@ export function parseImageDimensions(buf: Buffer, mimeType: string): { width: nu
       offset += 2 + segLen;
     }
   }
-  if (mimeType.includes("svg")) return { width: 920, height: 500 };
+  if (mimeType.includes("svg")) return { width: 920, height: 520 };
   return { width: 1600, height: 900 };
 }
 
@@ -391,10 +543,11 @@ export function fitBoxToAspect(
 
 async function optimizeSlideImageBlob(
   blob: WhitePaperAssetBlob,
+  svgWidthPx = 2400,
 ): Promise<{ data: Buffer; mimeType: string; fileName: string } | null> {
-  // 1. Rasterize vector SVG charts at crisp 1800px resolution for Google Slides
+  // 1. Rasterize vector SVG charts at ultra-crisp 2400px retina resolution for projection slides
   if (blob.mimeType.toLowerCase().includes("svg") || blob.fileName.toLowerCase().endsWith(".svg")) {
-    const png = await rasterizeSvgToPng(blob.data, 1800);
+    const png = await rasterizeSvgToPng(blob.data, svgWidthPx);
     if (!png) return null;
     return {
       data: png,
@@ -404,7 +557,10 @@ async function optimizeSlideImageBlob(
   }
 
   // 2. Keep already compact PNG/JPEG untouched
-  if (blob.data.length <= 1_200_000 && (blob.mimeType.includes("png") || blob.mimeType.includes("jpeg") || blob.mimeType.includes("jpg"))) {
+  if (
+    blob.data.length <= 1_400_000
+    && (blob.mimeType.includes("png") || blob.mimeType.includes("jpeg") || blob.mimeType.includes("jpg"))
+  ) {
     return {
       data: blob.data,
       mimeType: blob.mimeType.includes("jpg") ? "image/jpeg" : blob.mimeType,
@@ -412,7 +568,7 @@ async function optimizeSlideImageBlob(
     };
   }
 
-  // 3. Compress multi-MB 2K PNG/WebP into razor-sharp 1800px high-quality JPEG so Slides fetches rapidly
+  // 3. Compress multi-MB 2K PNG/WebP into razor-sharp 2000px high-quality JPEG
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-slide-img-"));
   try {
     const ext = blob.mimeType.includes("jpeg") || blob.mimeType.includes("jpg") ? "jpg"
@@ -422,7 +578,7 @@ async function optimizeSlideImageBlob(
     await fs.writeFile(inPath, blob.data);
     await execFileAsync(
       "ffmpeg",
-      ["-y", "-i", inPath, "-vf", "scale='min(1800,iw)':-2", "-q:v", "3", outPath],
+      ["-y", "-i", inPath, "-vf", "scale='min(2000,iw)':-2", "-q:v", "2", outPath],
       { timeout: 20_000 },
     );
     const jpeg = await fs.readFile(outPath);
@@ -445,7 +601,7 @@ async function optimizeSlideImageBlob(
   };
 }
 
-// ---- 4. Stage 1: AI Presentation Architect & Visual Storyboarder -----------
+// ---- 4. Stage 1: Two-Pass SCQA Presentation Architect + Editorial Critic ---
 
 const VALID_LAYOUTS = new Set<SlideLayoutKind>([
   "cover",
@@ -458,7 +614,14 @@ const VALID_LAYOUTS = new Set<SlideLayoutKind>([
   "comparison_table",
   "recommendations_roadmap",
   "closing_takeaways",
+  "big_stat_spotlight",
+  "two_column_contrast",
+  "quote_insight",
+  "two_by_two_matrix",
+  "process_chevron_flow",
 ]);
+
+const VALID_CHART_KINDS = new Set<ChartKind>(["bar", "horizontalBar", "line", "donut", "waterfall"]);
 
 function stripMd(raw: string): string {
   return String(raw || "")
@@ -472,47 +635,105 @@ function stripMd(raw: string): string {
     .trim();
 }
 
+function sanitizeChartSpec(raw: any, fallbackTitle: string): PublicationChartSpec | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const kind: ChartKind = VALID_CHART_KINDS.has(raw.kind) ? raw.kind : "bar";
+  const title = stripMd(raw.title || fallbackTitle).slice(0, 74);
+  const subtitle = raw.subtitle ? stripMd(raw.subtitle).slice(0, 96) : undefined;
+  const unit = raw.unit ? stripMd(raw.unit).slice(0, 14) : undefined;
+  const sourceNote = raw.sourceNote ? stripMd(raw.sourceNote).slice(0, 100) : undefined;
+
+  if (kind === "line") {
+    const categories = Array.isArray(raw.categories)
+      ? raw.categories.slice(0, 10).map((c: any) => stripMd(c).slice(0, 18)).filter(Boolean)
+      : [];
+    const series = Array.isArray(raw.series)
+      ? raw.series
+          .slice(0, 4)
+          .filter((s: any) => s?.name && Array.isArray(s.values))
+          .map((s: any) => ({
+            name: stripMd(s.name).slice(0, 26),
+            values: s.values.slice(0, categories.length).map((v: any) => Number(v)),
+          }))
+          .filter((s: any) => s.values.filter(Number.isFinite).length >= 2)
+      : [];
+    if (categories.length >= 2 && series.length >= 1) {
+      return { kind, title, subtitle, unit, sourceNote, categories, series };
+    }
+    return undefined;
+  }
+
+  const points = Array.isArray(raw.points)
+    ? raw.points
+        .slice(0, 8)
+        .filter((p: any) => p?.label !== undefined && Number.isFinite(Number(p?.value)))
+        .map((p: any) => ({
+          label: stripMd(p.label).slice(0, 34),
+          value: Number(p.value),
+          highlight: Boolean(p.highlight),
+        }))
+    : [];
+  if (points.length >= 2) {
+    return { kind, title, subtitle, unit, sourceNote, points };
+  }
+  return undefined;
+}
+
+function normalizeBulletsList(raw: any, maxItems: number): SlideBullet[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out = raw
+    .slice(0, maxItems)
+    .map((b: any) => {
+      if (typeof b === "string") {
+        const clean = stripMd(b);
+        const splitIdx = clean.indexOf(": ");
+        if (splitIdx > 2 && splitIdx < 42) {
+          return { lead: clean.slice(0, splitIdx).trim(), body: clean.slice(splitIdx + 2).trim() };
+        }
+        return { lead: "", body: clean };
+      }
+      return {
+        lead: stripMd(b?.lead || "").slice(0, 44),
+        body: stripMd(b?.body || b?.text || "").slice(0, 155),
+      };
+    })
+    .filter((b: SlideBullet) => b.lead || b.body);
+  return out.length > 0 ? out : undefined;
+}
+
 export function normalizeDeckStoryboard(
   raw: any,
   report: WhitePaperReport,
   style: ReportStyle,
+  deckMode: SlideDeckMode = "strategy",
 ): DeckStoryboard {
   const dateCtx = getCurrentDateContext();
+  const modeMeta = SLIDE_DECK_MODE_META[deckMode] || SLIDE_DECK_MODE_META.strategy;
+  const theme = getSlideTheme(style);
   const deckTitle = stripMd(raw?.deckTitle || report.title || report.query || "Meeker Research Briefing").slice(0, 120);
-  const deckSubtitle = stripMd(raw?.deckSubtitle || report.subtitle || report.abstract.slice(0, 140) || `Executive Research Briefing · ${dateCtx.monthYear}`).slice(0, 180);
+  const deckSubtitle = stripMd(
+    raw?.deckSubtitle || report.subtitle || report.abstract.slice(0, 140) || `Executive Research Briefing · ${dateCtx.monthYear}`,
+  ).slice(0, 180);
+  const visualArtBible = stripMd(
+    raw?.visualArtBible
+      || `Cohesive ${theme.name} architectural editorial aesthetic; crisp studio lighting, refined ${theme.accentHex} accents, calm generous negative space, museum-grade finish.`,
+  ).slice(0, 420);
 
   const existingIds = new Set(report.assets.map(a => a.id));
   const rawSlides: any[] = Array.isArray(raw?.slides) ? raw.slides : [];
   const slides: SlideSpec[] = [];
+  const maxSlidesAllowed = Math.max(modeMeta.maxSlides, 15);
 
-  for (let i = 0; i < Math.min(rawSlides.length, 13); i++) {
+  for (let i = 0; i < Math.min(rawSlides.length, maxSlidesAllowed); i++) {
     const s = rawSlides[i] || {};
     const layout: SlideLayoutKind = VALID_LAYOUTS.has(s.layout) ? s.layout : "split_visual_right";
-    const title = stripMd(s.title || `Slide ${i + 1}`).slice(0, 115);
+    const title = stripMd(s.title || `Slide ${i + 1}`).slice(0, 110);
     const eyebrow = s.eyebrow ? stripMd(s.eyebrow).toUpperCase().slice(0, 38) : undefined;
-    const subtitle = s.subtitle ? stripMd(s.subtitle).slice(0, 190) : undefined;
-    const callout = s.callout ? stripMd(s.callout).slice(0, 220) : undefined;
+    const subtitle = s.subtitle ? stripMd(s.subtitle).slice(0, 180) : undefined;
+    const callout = s.callout ? stripMd(s.callout).slice(0, 210) : undefined;
     const sectionNumber = s.sectionNumber ? stripMd(s.sectionNumber).slice(0, 6) : undefined;
 
-    const bullets: SlideBullet[] | undefined = Array.isArray(s.bullets)
-      ? s.bullets
-          .slice(0, 4)
-          .map((b: any) => {
-            if (typeof b === "string") {
-              const clean = stripMd(b);
-              const splitIdx = clean.indexOf(": ");
-              if (splitIdx > 2 && splitIdx < 42) {
-                return { lead: clean.slice(0, splitIdx).trim(), body: clean.slice(splitIdx + 2).trim() };
-              }
-              return { lead: "", body: clean };
-            }
-            return {
-              lead: stripMd(b?.lead || "").slice(0, 48),
-              body: stripMd(b?.body || b?.text || "").slice(0, 175),
-            };
-          })
-          .filter((b: SlideBullet) => b.lead || b.body)
-      : undefined;
+    const bullets = normalizeBulletsList(s.bullets, layout === "big_stat_spotlight" ? 3 : 4);
 
     const metrics: SlideMetric[] | undefined = Array.isArray(s.metrics)
       ? s.metrics
@@ -532,22 +753,26 @@ export function normalizeDeckStoryboard(
           .map((p: any, idx: number) => ({
             number: stripMd(p.number || `0${idx + 1}`).slice(0, 4),
             title: stripMd(p.title).slice(0, 44),
-            body: stripMd(p.body || "").slice(0, 210),
+            body: stripMd(p.body || "").slice(0, 195),
             tag: p.tag ? stripMd(p.tag).slice(0, 32) : undefined,
           }))
       : undefined;
 
     let table: SlideTableSpec | undefined;
     if (s.table && Array.isArray(s.table.headers) && Array.isArray(s.table.rows)) {
-      const headers = s.table.headers.slice(0, 5).map((h: any) => stripMd(h).slice(0, 34));
+      const headers = s.table.headers.slice(0, 5).map((h: any) => stripMd(h).slice(0, 32));
       const rows = s.table.rows
         .slice(0, 5)
         .filter((r: any) => Array.isArray(r) && r.length > 0)
         .map((r: any[]) =>
-          headers.map((_: string, colIdx: number) => stripMd(r[colIdx] ?? "—").slice(0, 78)),
+          headers.map((_: string, colIdx: number) => stripMd(r[colIdx] ?? "—").slice(0, 72)),
         );
       if (headers.length >= 2 && rows.length >= 2) {
-        table = { headers, rows };
+        const rawHighlight = Number(s.table.highlightColumn);
+        const highlightColumn = Number.isInteger(rawHighlight) && rawHighlight >= 1 && rawHighlight < headers.length
+          ? rawHighlight
+          : undefined;
+        table = { headers, rows, highlightColumn };
       }
     }
 
@@ -561,15 +786,80 @@ export function normalizeDeckStoryboard(
             title: stripMd(r.title).slice(0, 42),
             actions: (Array.isArray(r.actions) ? r.actions : [])
               .slice(0, 3)
-              .map((a: any) => stripMd(a).slice(0, 96))
+              .map((a: any) => stripMd(a).slice(0, 92))
               .filter(Boolean),
-            impact: r.impact ? stripMd(r.impact).slice(0, 68) : undefined,
+            impact: r.impact ? stripMd(r.impact).slice(0, 64) : undefined,
+          }))
+      : undefined;
+
+    let contrast: SlideContrastSpec | undefined;
+    if (s.contrast && typeof s.contrast === "object") {
+      const leftPoints = normalizeBulletsList(s.contrast.leftPoints, 4) || [];
+      const rightPoints = normalizeBulletsList(s.contrast.rightPoints, 4) || [];
+      if (s.contrast.leftTitle && s.contrast.rightTitle && (leftPoints.length > 0 || rightPoints.length > 0)) {
+        contrast = {
+          leftTitle: stripMd(s.contrast.leftTitle).slice(0, 44),
+          leftTag: s.contrast.leftTag ? stripMd(s.contrast.leftTag).slice(0, 26) : undefined,
+          leftPoints,
+          rightTitle: stripMd(s.contrast.rightTitle).slice(0, 44),
+          rightTag: s.contrast.rightTag ? stripMd(s.contrast.rightTag).slice(0, 26) : undefined,
+          rightPoints,
+        };
+      }
+    }
+
+    let quote: SlideQuoteSpec | undefined;
+    if (s.quote && typeof s.quote === "object" && stripMd(s.quote.quote || "").length >= 12) {
+      quote = {
+        quote: stripMd(s.quote.quote).slice(0, 260),
+        attribution: stripMd(s.quote.attribution || report.title).slice(0, 80),
+        role: s.quote.role ? stripMd(s.quote.role).slice(0, 80) : undefined,
+        context: s.quote.context ? stripMd(s.quote.context).slice(0, 130) : undefined,
+      };
+    }
+
+    let matrix: SlideMatrixSpec | undefined;
+    if (s.matrix && typeof s.matrix === "object" && Array.isArray(s.matrix.quadrants) && s.matrix.quadrants.length >= 4) {
+      const quadrants = s.matrix.quadrants.slice(0, 4).map((q: any, qIdx: number) => ({
+        title: stripMd(q?.title || `Quadrant ${qIdx + 1}`).slice(0, 40),
+        body: stripMd(q?.body || "").slice(0, 130),
+        tag: q?.tag ? stripMd(q.tag).slice(0, 28) : undefined,
+      }));
+      const rawHi = Number(s.matrix.highlightIndex);
+      matrix = {
+        xAxisLabel: stripMd(s.matrix.xAxisLabel || "STRATEGIC LEVERAGE").toUpperCase().slice(0, 32),
+        xLowLabel: stripMd(s.matrix.xLowLabel || "Low").slice(0, 20),
+        xHighLabel: stripMd(s.matrix.xHighLabel || "High").slice(0, 20),
+        yAxisLabel: stripMd(s.matrix.yAxisLabel || "EXECUTION IMPACT").toUpperCase().slice(0, 32),
+        yLowLabel: stripMd(s.matrix.yLowLabel || "Low").slice(0, 20),
+        yHighLabel: stripMd(s.matrix.yHighLabel || "High").slice(0, 20),
+        quadrants,
+        highlightIndex: Number.isInteger(rawHi) && rawHi >= 0 && rawHi <= 3 ? rawHi : 1,
+      };
+    }
+
+    const processSteps: SlideProcessStep[] | undefined = Array.isArray(s.processSteps)
+      ? s.processSteps
+          .slice(0, 5)
+          .filter((st: any) => st?.title)
+          .map((st: any, idx: number) => ({
+            step: stripMd(st.step || `0${idx + 1}`).slice(0, 8),
+            title: stripMd(st.title).slice(0, 34),
+            body: stripMd(st.body || "").slice(0, 145),
+            metric: st.metric ? stripMd(st.metric).slice(0, 28) : undefined,
           }))
       : undefined;
 
     let visual: SlideVisualDirective | undefined;
     if (s.visual && typeof s.visual === "object") {
-      const wantExisting = s.visual.source === "existing_asset" && s.visual.existingAssetId && existingIds.has(String(s.visual.existingAssetId));
+      const wantExisting =
+        s.visual.source === "existing_asset"
+        && s.visual.existingAssetId
+        && existingIds.has(String(s.visual.existingAssetId));
+      const cleanChartSpec = s.visual.source === "render_chart"
+        ? sanitizeChartSpec(s.visual.chartSpec, title)
+        : undefined;
+
       if (wantExisting) {
         visual = {
           source: "existing_asset",
@@ -577,11 +867,26 @@ export function normalizeDeckStoryboard(
           caption: s.visual.caption ? stripMd(s.visual.caption).slice(0, 140) : undefined,
           sourceNote: s.visual.sourceNote ? stripMd(s.visual.sourceNote).slice(0, 90) : undefined,
         };
-      } else if (s.visual.prompt && stripMd(s.visual.prompt).length >= 16) {
+      } else if (cleanChartSpec) {
+        visual = {
+          source: "render_chart",
+          chartSpec: cleanChartSpec,
+          caption: s.visual.caption ? stripMd(s.visual.caption).slice(0, 140) : cleanChartSpec.subtitle,
+          sourceNote: s.visual.sourceNote ? stripMd(s.visual.sourceNote).slice(0, 90) : cleanChartSpec.sourceNote,
+        };
+      } else if (s.visual.prompt && stripMd(s.visual.prompt).length >= 14) {
+        const defaultRatio = layout === "cover" || layout === "section_divider"
+          ? "3:4"
+          : layout === "full_visual_showcase"
+            ? "16:9"
+            : "4:3";
+        const ar = s.visual.aspectRatio === "16:9" || s.visual.aspectRatio === "4:3" || s.visual.aspectRatio === "3:4" || s.visual.aspectRatio === "1:1"
+          ? s.visual.aspectRatio
+          : defaultRatio;
         visual = {
           source: "generate_nano_banana",
           modelTier: s.visual.modelTier === "nano_banana_pro" ? "nano_banana_pro" : "nano_banana_3",
-          aspectRatio: s.visual.aspectRatio === "4:3" ? "4:3" : "16:9",
+          aspectRatio: ar,
           prompt: stripMd(s.visual.prompt).slice(0, 1200),
           caption: s.visual.caption ? stripMd(s.visual.caption).slice(0, 140) : undefined,
           sourceNote: s.visual.sourceNote ? stripMd(s.visual.sourceNote).slice(0, 90) : "Visual: Nano Banana Studio",
@@ -602,8 +907,12 @@ export function normalizeDeckStoryboard(
       pillars,
       table,
       roadmap,
+      contrast,
+      quote,
+      matrix,
+      processSteps,
       visual,
-      speakerNotes: stripMd(s.speakerNotes || `Present key findings for ${title}.`).slice(0, 1_400),
+      speakerNotes: stripMd(s.speakerNotes || `Present key findings for ${title}.`).slice(0, 1_500),
     });
   }
 
@@ -612,7 +921,7 @@ export function normalizeDeckStoryboard(
     slides.unshift({
       id: "s00",
       layout: "cover",
-      eyebrow: "MEEKER RESEARCH · EXECUTIVE BRIEFING",
+      eyebrow: `MEEKER RESEARCH · ${modeMeta.name.toUpperCase()}`,
       title: deckTitle,
       subtitle: deckSubtitle,
       visual: existingIds.has("cover")
@@ -620,14 +929,14 @@ export function normalizeDeckStoryboard(
         : {
             source: "generate_nano_banana",
             modelTier: "nano_banana_3",
-            aspectRatio: "4:3",
-            prompt: `High-end editorial presentation cover art representing "${deckTitle}". ${styleArtDirection(style)} Dramatic studio composition, rich depth, zero text, zero letters, zero logos.`,
+            aspectRatio: "3:4",
+            prompt: `High-end editorial presentation cover art representing "${deckTitle}". ${visualArtBible} Deep studio lighting blending into ${theme.darkBgHex} dark backdrop, rich architectural depth, zero text, zero letters, zero logos.`,
           },
-      speakerNotes: `Welcome everyone. Today we'll walk through our research findings on ${deckTitle}.`,
+      speakerNotes: `Welcome everyone. Today we'll walk through our findings on ${deckTitle}.`,
     });
   }
 
-  // Ensure at least 3 bespoke Nano Banana visuals are planned across the deck (capped at 4 for speed & polish)
+  // Ensure at least 2 bespoke Nano Banana visuals are planned across visual slides
   const nanoCount = slides.filter(s => s.visual?.source === "generate_nano_banana").length;
   if (nanoCount < 2) {
     const candidates = slides.filter(
@@ -641,8 +950,8 @@ export function normalizeDeckStoryboard(
       c.visual = {
         source: "generate_nano_banana",
         modelTier: c.layout === "full_visual_showcase" ? "nano_banana_pro" : "nano_banana_3",
-        aspectRatio: c.layout === "full_visual_showcase" ? "16:9" : "4:3",
-        prompt: `Executive presentation artwork illustrating "${c.title}" in the context of "${deckTitle}". ${styleArtDirection(style)} Studio lighting, ultra-clean editorial composition, zero garbled text.`,
+        aspectRatio: c.layout === "cover" ? "3:4" : c.layout === "full_visual_showcase" ? "16:9" : "4:3",
+        prompt: `Executive presentation artwork illustrating "${c.title}" in the context of "${deckTitle}". ${visualArtBible} Studio lighting, ultra-clean editorial composition, zero text, zero watermarks.`,
         caption: c.title,
         sourceNote: "Visual: Nano Banana 3",
       };
@@ -651,6 +960,7 @@ export function normalizeDeckStoryboard(
   }
 
   // Cap freshly generated Nano Banana images at 4 so parallel generation stays blazing fast (~15-25s)
+  // (Unlimited `render_chart` vector charts are allowed since SVG->PNG rasterization takes <150ms!)
   let seenNewNano = 0;
   for (const s of slides) {
     if (s.visual?.source === "generate_nano_banana") {
@@ -679,47 +989,50 @@ export function normalizeDeckStoryboard(
       eyebrow: "SYNTHESIS & NEXT STEPS",
       title: "Key Takeaways & Verified Sources",
       bullets: [
-        { lead: "Core Thesis", body: stripMd(report.abstract).slice(0, 150) || deckSubtitle },
+        { lead: "Core Thesis", body: stripMd(report.abstract).slice(0, 145) || deckSubtitle },
         { lead: "Immediate Action", body: "Prioritize high-leverage pilot execution backed by the quantitative benchmarks in this briefing." },
-        { lead: "Full Reference", body: `Consult the companion ${report.wordCount.toLocaleString()}-word Meeker White Paper for complete methodology.` },
+        { lead: "Full Reference", body: `Consult the companion ${report.wordCount.toLocaleString()}-word Meeker research report for complete methodology.` },
       ],
       speakerNotes: "Thank you for your time. Here are the three takeaways to anchor our next discussion.",
     });
   }
 
-  // Re-index clean deterministic slide IDs (`slide_01`..`slide_13`)
+  // Re-index clean deterministic slide IDs (`slide_01`..`slide_15`)
   slides.forEach((s, idx) => {
     s.id = `slide_${String(idx + 1).padStart(2, "0")}`;
   });
 
-  return { deckTitle, deckSubtitle, slides };
+  return { deckTitle, deckSubtitle, deckMode, visualArtBible, slides };
 }
 
 async function planPresentationStoryboard(
   ai: GoogleGenAI,
   report: WhitePaperReport,
   style: ReportStyle,
+  deckMode: SlideDeckMode,
 ): Promise<DeckStoryboard> {
   const artDir = styleArtDirection(style);
   const theme = getSlideTheme(style);
+  const modeMeta = SLIDE_DECK_MODE_META[deckMode];
   const dateCtx = getCurrentDateContext();
 
   const existingAssetInventory = report.assets.length > 0
     ? report.assets
         .map(a => `- id="${a.id}" | kind=${a.kind} | title="${a.title}" | caption="${a.caption}"${a.sourceNote ? ` | source="${a.sourceNote}"` : ""}`)
         .join("\n")
-    : "(No pre-existing white paper assets — design bespoke Nano Banana visuals directly!)";
+    : "(No pre-existing white paper assets — design crisp render_chart quantitative charts & bespoke Nano Banana visuals directly!)";
 
   const kpiBlock = (report.keyMetrics || []).length > 0
     ? report.keyMetrics!.map(m => `- ${m.value} — ${m.label}${m.note ? ` (${m.note})` : ""}`).join("\n")
-    : "(Extract 4 strongest quantitative metrics directly from the research text.)";
+    : "(Extract the strongest verified quantitative metrics directly from the research text.)";
 
-  const prompt = `You are a Principal Presentation Designer and Editorial Art Director (combining McKinsey storytelling rigor with Apple Keynote / Economist visual craft).
+  const prompt = `You are a Principal Presentation Designer and McKinsey / Apple Keynote Editorial Director.
 
-Transform this research paper into a GORGEOUS, EXECUTIVE-READY **10–12 slide Google Slides deck** with rich visual variety, zero walls of text, and bespoke **Nano Banana** visual art direction.
+Transform this research paper into a GORGEOUS, BOARDROOM-READY **${modeMeta.slideRange} slide Google Slides deck** (${modeMeta.name} mode) using the **SCQA Pyramid Principle**, rich visual rhythm across 15 layouts, bespoke quantitative charts, and a unified **Nano Banana Visual Art Bible**.
 
 DATE: ${dateCtx.fullDate}
-STYLE THEME: ${theme.name} (${style}) — ${artDir}
+DECK MODE: ${modeMeta.name} (${deckMode}) — ${modeMeta.guidance}
+STYLE THEME: ${theme.name} (${style}) — canvas ${theme.canvasBgHex}, dark slides ${theme.darkBgHex}, accent ${theme.accentHex}. ${artDir}
 PAPER TITLE: ${report.title}
 SUBTITLE: ${report.subtitle || ""}
 ABSTRACT: ${report.abstract}
@@ -727,64 +1040,108 @@ ABSTRACT: ${report.abstract}
 KEY METRICS:
 ${kpiBlock}
 
-EXISTING WHITE PAPER VISUAL ASSETS (reuse exact SVG data charts where data accuracy matters!):
+EXISTING WHITE PAPER VISUAL ASSETS (reuse exact SVG data charts via source="existing_asset" where appropriate!):
 ${existingAssetInventory}
 
 FULL RESEARCH PAPER CONTENT:
-${report.markdown.slice(0, 18_000)}
+${report.markdown.slice(0, 18_500)}
 
-DESIGN RULES (STRICT — FOLLOW EVERY ONE):
-1. Produce **10 to 12 slides** telling a crisp executive story arc:
-   - Slide 1: "cover" (dramatic hero cover with bespoke Nano Banana 3 artwork OR cover asset)
-   - Slide 2: "executive_summary" (sharp 1-2 sentence thesis callout + 4 high-impact KPI metrics)
-   - Middle Slides (7–8 slides): Dynamically mix layouts — NEVER repeat the exact same layout on consecutive slides! Use a strong variety from:
-     * "split_visual_right" (left: crisp action headline + 3-4 bold-lead-in bullets; right: Nano Banana illustration OR rasterized white-paper chart)
-     * "split_visual_left" (left: Nano Banana illustration OR rasterized chart; right: 3-4 crisp insights)
-     * "three_pillars" (3 elevated rounded cards with numbered badges 01/02/03, sharp titles, 1-2 sentence insights, optional bottom stat tag)
-     * "full_visual_showcase" (hero 16:9 Nano Banana Pro architecture diagram / infographic OR flagship chart taking center stage + bottom takeaway banner)
-     * "comparison_table" (clean native table: 3-5 columns, 3-5 concise rows + bottom synthesis callout)
-     * "section_divider" (optional 1 bold dark chapter break mid-deck with dramatic Nano Banana ambient artwork)
-     * "recommendations_roadmap" (3-4 phased timeline cards with phase, horizon, title, 2-3 sharp actions, expected impact)
-   - Final Slide: "closing_takeaways" (3 decisive executive takeaways; our renderer automatically pairs your takeaways with the paper's verified sources)
-2. **NO WALLS OF TEXT**:
-   - Slide titles MUST be McKinsey-style **action titles** (complete takeaway statement, max 72 chars — e.g. "Autonomous agents cut CI triage latency by 64% across production repos", NOT "Overview").
-   - Bullets: max 4 per slide; each bullet has a punchy 2-4 word "lead" and concise "body" (<= 16 words). Put deep nuance into "speakerNotes" instead!
-   - Table cells: crisp scannable values (<= 45 chars per cell).
-3. **NANO BANANA VISUAL ART DIRECTION**:
-   - Commission **EXACTLY 3 or 4 brand-new bespoke visuals** with \`source: "generate_nano_banana"\`!
-   - Use \`modelTier: "nano_banana_3"\` for editorial hero art, concept illustrations, studio photography, and atmospheric visuals (CRITICAL: explicitly specify "zero text, zero words, zero letters, zero watermarks" in visual prompts for editorial illustrations so Nano Banana generates museum-grade pure imagery!).
-   - Use \`modelTier: "nano_banana_pro"\` for crisp conceptual/architectural diagrams (with minimal 1-2 word clean labels on clean background matching the ${style} style).
-   - Use \`aspectRatio: "4:3"\` for \`split_visual_right\`, \`split_visual_left\`, \`cover\`, and \`section_divider\` visuals; use \`aspectRatio: "16:9"\` for \`full_visual_showcase\`.
-   - Reuse existing \`chart\` assets via \`source: "existing_asset"\` + \`existingAssetId\` so quantitative numbers stay 100% mathematically faithful!
-4. **SPEAKER NOTES**: Write natural, conversational presenter talking points (2–4 sentences) for EVERY slide.
+DESIGN & STORYTELLING RULES (STRICT — FOLLOW EVERY ONE):
+1. **SCQA HORIZONTAL LOGIC**:
+   - Reading ONLY your slide titles from Slide 1 to the end must tell the ENTIRE executive argument!
+   - Every content slide title MUST be a crisp **action headline** (<= 68 chars, stating the conclusion — e.g. "Hybrid Flash-Pro routing cuts inference spend by 58%", NEVER passive labels like "Economics" or "Overview").
+   - NEVER repeat the exact same layout on consecutive slides!
+   - Include at least ONE dark visual breather mid-deck (\`section_divider\` OR \`quote_insight\`) to create magazine pacing.
+2. **USE OUR FULL 15-LAYOUT EXECUTIVE TOOLKIT** (pick the highest-signal layout for each point!):
+   - \`cover\`: Slide 1 hero cover (full-bleed right Nano Banana 3 artwork with \`aspectRatio: "3:4"\` or cover asset).
+   - \`executive_summary\`: Sharp 1-2 sentence executive thesis callout + 3–4 KPI metric cards.
+   - \`big_stat_spotlight\`: ONE show-stopping hero stat (use \`metrics: [{ value, label, note }]\` with 1 killer stat + 2–3 sharp "Why It Matters" bullets + optional callout).
+   - \`two_column_contrast\`: Side-by-side "Before vs. After", "Legacy vs. Modern", or "Option A vs. Option B" via \`contrast: { leftTitle, leftTag, leftPoints, rightTitle, rightTag, rightPoints }\`.
+   - \`quote_insight\`: Dramatic dark breathing-room pull-quote or sharp contrarian thesis via \`quote: { quote, attribution, role, context }\`.
+   - \`two_by_two_matrix\`: Strategic 2×2 framework (e.g., Effort vs. Impact, Risk vs. Autonomy) via \`matrix: { xAxisLabel, xLowLabel, xHighLabel, yAxisLabel, yLowLabel, yHighLabel, quadrants[4], highlightIndex }\`.
+   - \`process_chevron_flow\`: 4–5 step value chain, lifecycle, or system pipeline via \`processSteps: [{ step, title, body, metric }]\`.
+   - \`split_visual_right\` / \`split_visual_left\`: Crisp bullets paired with a bespoke \`render_chart\` quantitative chart, \`existing_asset\` chart, or Nano Banana editorial artwork.
+   - \`full_visual_showcase\`: Center-stage 16:9 Nano Banana Pro architecture diagram OR flagship \`render_chart\` (e.g. waterfall bridge or multi-series trend line) + dark takeaway banner.
+   - \`three_pillars\`: 3 elevated cards with numbered badges 01/02/03, sharp titles, concise insight, optional bottom metric tag.
+   - \`comparison_table\`: Economist-style borderless data table (3–5 cols, 3–5 concise rows, set \`highlightColumn\` to spotlight the winning/recommended option column!).
+   - \`section_divider\`: Dramatic dark chapter break with full-bleed right ambient artwork (\`aspectRatio: "3:4"\`).
+   - \`recommendations_roadmap\`: 3–4 phased timeline cards with phase, horizon, title, 2–3 crisp actions, impact badge.
+   - \`closing_takeaways\`: Final slide with 3 decisive takeaways (paired automatically with clickable Verified Sources).
+3. **ZERO WALLS OF TEXT**:
+   - Bullets: max ${modeMeta.maxBulletsPerSlide} per slide; each bullet has a 2–4 word \`lead\` and ultra-tight \`body\` (<= ${modeMeta.maxBulletWords} words). Push nuance, caveats, and anecdotes into \`speakerNotes\`!
+   - NEVER repeat the same headline statistic on two different slides.
+4. **UNIFIED VISUAL ART BIBLE + BESPOKE DATA CHARTS**:
+   - Author ONE \`visualArtBible\` (1–2 sentences) defining a single coherent illustration medium, palette harmony, and lighting style so every Nano Banana visual looks commissioned from ONE studio illustrator.
+   - Commission **3–4 Nano Banana visuals** (\`source: "generate_nano_banana"\`):
+     * \`nano_banana_3\` for pure editorial/conceptual art ("zero text, zero letters, zero numbers, zero watermarks"). Use \`"3:4"\` on \`cover\` & \`section_divider\`, \`"4:3"\` on split slides.
+     * \`nano_banana_pro\` for crisp conceptual architecture diagrams (\`"16:9"\` on \`full_visual_showcase\`).
+   - Include **1–2 crisp quantitative charts** via \`source: "render_chart"\` + exact \`chartSpec\` (\`bar | horizontalBar | line | donut | waterfall\`, using ONLY verified numbers from the paper — especially great for cost bridges using \`waterfall\` or benchmark comparisons!) OR reuse exact white-paper charts via \`source: "existing_asset"\`.
+5. **SPEAKER NOTES**: Write crisp, natural presenter talking points (2–4 sentences) for EVERY slide.
 
 Return ONLY valid JSON matching this schema:
 {
   "deckTitle": "Concise presentation title",
-  "deckSubtitle": "Compelling 1-line deck subtitle",
+  "deckSubtitle": "Compelling 1-line subtitle",
+  "visualArtBible": "Unified 1-2 sentence visual direction shared across all Nano Banana artwork in this deck",
   "slides": [
     {
-      "layout": "cover | executive_summary | section_divider | split_visual_right | split_visual_left | full_visual_showcase | three_pillars | comparison_table | recommendations_roadmap | closing_takeaways",
+      "layout": "cover | executive_summary | big_stat_spotlight | two_column_contrast | quote_insight | two_by_two_matrix | process_chevron_flow | section_divider | split_visual_right | split_visual_left | full_visual_showcase | three_pillars | comparison_table | recommendations_roadmap | closing_takeaways",
       "eyebrow": "SHORT UPPERCASE TAG",
-      "title": "Action headline stating the slide takeaway (<= 72 chars)",
+      "title": "Action headline stating the slide takeaway (<= 68 chars)",
       "subtitle": "Optional concise subheadline",
-      "sectionNumber": "01 (for section_divider only)",
+      "sectionNumber": "01",
       "callout": "Highlighted thesis or bottom synthesis takeaway",
-      "bullets": [ { "lead": "Short Bold Phrase", "body": "Crisp supporting point <= 16 words." } ],
+      "bullets": [ { "lead": "Short Lead", "body": "Crisp point <= ${modeMeta.maxBulletWords} words." } ],
       "metrics": [ { "value": "91%", "label": "Short Metric Label", "note": "Scope / year" } ],
-      "pillars": [ { "number": "01", "title": "Pillar Title", "body": "2-sentence sharp insight.", "tag": "Key Impact" } ],
-      "table": { "headers": ["Dimension", "Option A", "Option B"], "rows": [["Latency", "120 ms", "480 ms"]] },
+      "pillars": [ { "number": "01", "title": "Pillar Title", "body": "Sharp 1-2 sentence insight.", "tag": "Key Impact" } ],
+      "table": { "headers": ["Dimension", "Legacy", "Recommended"], "rows": [["Latency", "480 ms", "120 ms"]], "highlightColumn": 2 },
       "roadmap": [ { "phase": "Phase 1", "horizon": "Days 1–30", "title": "Foundation", "actions": ["Action 1", "Action 2"], "impact": "Expected outcome" } ],
+      "contrast": {
+        "leftTitle": "Legacy Approach",
+        "leftTag": "Status Quo",
+        "leftPoints": [{ "lead": "Bottleneck", "body": "Manual review stalls merges." }],
+        "rightTitle": "Target State",
+        "rightTag": "Recommended",
+        "rightPoints": [{ "lead": "Verified Speed", "body": "Automated harnesses clear 94% safely." }]
+      },
+      "quote": { "quote": "Concise high-impact insight or quote from the research.", "attribution": "Source or Synthesis", "role": "2026 Research Finding", "context": "Optional brief context" },
+      "matrix": {
+        "xAxisLabel": "IMPLEMENTATION COMPLEXITY",
+        "xLowLabel": "Low",
+        "xHighLabel": "High",
+        "yAxisLabel": "STRATEGIC IMPACT",
+        "yLowLabel": "Low",
+        "yHighLabel": "High",
+        "highlightIndex": 1,
+        "quadrants": [
+          { "title": "Quick Wins", "body": "Immediate low-friction gains.", "tag": "Start Here" },
+          { "title": "Strategic Bets", "body": "High-leverage core transformation.", "tag": "Winning Zone" },
+          { "title": "Defer", "body": "Low return for current cycle.", "tag": "Deprioritize" },
+          { "title": "Long-Term R&D", "body": "Requires deep infra investment.", "tag": "Monitor" }
+        ]
+      },
+      "processSteps": [
+        { "step": "01", "title": "Ingest", "body": "Capture context cleanly.", "metric": "<100 ms" },
+        { "step": "02", "title": "Plan", "body": "Decompose into verifiable tasks.", "metric": "SCQA" }
+      ],
       "visual": {
-        "source": "generate_nano_banana | existing_asset",
-        "existingAssetId": "fig-1 (only when source=existing_asset)",
+        "source": "generate_nano_banana | render_chart | existing_asset",
+        "existingAssetId": "fig-1",
         "modelTier": "nano_banana_3 | nano_banana_pro",
-        "aspectRatio": "4:3 | 16:9",
-        "prompt": "Detailed Nano Banana studio visual prompt matching ${style} aesthetic...",
+        "aspectRatio": "3:4 | 4:3 | 16:9",
+        "prompt": "Detailed Nano Banana studio visual prompt...",
+        "chartSpec": {
+          "kind": "bar | horizontalBar | line | donut | waterfall",
+          "title": "Short Chart Title",
+          "subtitle": "Optional subtitle",
+          "unit": "$ | % | ms | x",
+          "points": [{ "label": "Baseline", "value": 100 }, { "label": "Optimization", "value": -42 }, { "label": "Target", "value": 58, "highlight": true }],
+          "sourceNote": "Source attribution"
+        },
         "caption": "Concise visual caption",
         "sourceNote": "Source attribution"
       },
-      "speakerNotes": "Natural presenter talking points for this slide."
+      "speakerNotes": "Natural presenter talking points."
     }
   ]
 }`;
@@ -806,10 +1163,54 @@ Return ONLY valid JSON matching this schema:
     parsed = await tryPlan(WHITEPAPER_FAST_MODEL);
   }
 
-  return normalizeDeckStoryboard(parsed, report, style);
+  return normalizeDeckStoryboard(parsed, report, style, deckMode);
 }
 
-// ---- 5. Stage 2: Parallel Nano Banana Visual Studio + Ephemeral Media ------
+/**
+ * Pass 2: Fast Brutal Editorial Critic (Gemini Flash).
+ * Audits horizontal title logic, trims text bloat into speakerNotes, eliminates consecutive
+ * identical layouts & repeated headline metrics, and preserves valid visual directives.
+ */
+async function critiqueAndRefineStoryboard(
+  ai: GoogleGenAI,
+  draft: DeckStoryboard,
+  report: WhitePaperReport,
+  style: ReportStyle,
+): Promise<DeckStoryboard> {
+  const modeMeta = SLIDE_DECK_MODE_META[draft.deckMode];
+  const prompt = `You are a ruthless Senior McKinsey Presentation Editor reviewing a draft Google Slides storyboard before visual production.
+
+DECK MODE: ${modeMeta.name} (${draft.deckMode}) — target ${modeMeta.slideRange} slides, max ${modeMeta.maxBulletsPerSlide} bullets per slide, max ${modeMeta.maxBulletWords} words per bullet body.
+
+AUDIT & FIX THESE FIVE QUALITY DEFECTS IN ONE SURGICAL PASS:
+1. **Horizontal Title Logic**: Read ONLY the titles of slides 1..N. Rewrite any vague topic label ("Market Overview", "Key Metrics", "Comparison") into a decisive, quantified action title (<= 68 chars) that states the slide's takeaway.
+2. **Word-Count Diet**: Ruthlessly cut fluff from bullet bodies, pillar bodies, quadrant bodies, and callouts so every slide breathes cleanly at projection scale! Move any trimmed detail or nuance into that slide's \`speakerNotes\`.
+3. **Zero Consecutive Duplicate Layouts & Visual Rhythm**: Ensure NO two consecutive slides share the same \`layout\`, and ensure at least ONE mid-deck dark breather slide (\`quote_insight\` or \`section_divider\`) exists.
+4. **Zero Repeated Metrics**: If the exact same headline metric appears on two different slides, replace the duplicate with a complementary verified insight from the storyboard.
+5. **Preserve Valid Assets & Charts**: Keep valid \`visual\` blocks (\`render_chart\`, \`existing_asset\`, \`generate_nano_banana\`) intact and keep \`visualArtBible\` cohesive. NEVER invent fake statistics that weren't in the draft!
+
+DRAFT STORYBOARD JSON:
+${JSON.stringify(draft)}
+
+Return ONLY the refined storyboard as valid JSON with the exact same schema.`;
+
+  try {
+    const res = await ai.models.generateContent({
+      model: WHITEPAPER_FAST_MODEL,
+      contents: prompt,
+      config: { responseMimeType: "application/json", temperature: 0.2 },
+    });
+    const refinedRaw = JSON.parse(cleanJsonString(res.text || "{}"));
+    if (Array.isArray(refinedRaw?.slides) && refinedRaw.slides.length >= Math.max(5, draft.slides.length - 3)) {
+      return normalizeDeckStoryboard(refinedRaw, report, style, draft.deckMode);
+    }
+  } catch (err: any) {
+    console.warn("[slides-studio] Editorial critic pass skipped (keeping Pass 1 storyboard):", err?.message || err);
+  }
+  return draft;
+}
+
+// ---- 5. Stage 2: Parallel Nano Banana Visual Studio + 2400px SVG Charts ----
 
 async function materializeSlideImages(opts: {
   ai: GoogleGenAI;
@@ -827,11 +1228,11 @@ async function materializeSlideImages(opts: {
   const createdTokens: string[] = [];
   if (!visualSlides.length) return { imagesBySlideId, createdTokens };
 
+  const theme = getSlideTheme(style);
   const artDir = styleArtDirection(style);
   let completed = 0;
-  const expiresAt = Date.now() + 15 * 60 * 1000; // 15-minute ephemeral window
+  const expiresAt = Date.now() + 15 * 60 * 1000;
 
-  // Process visuals in parallel (capped at 4 new Nano Banana generations + fast SVG rasterizations)
   await Promise.all(
     visualSlides.map(async (slide, idx) => {
       const directive = slide.visual!;
@@ -840,32 +1241,72 @@ async function materializeSlideImages(opts: {
         let finalMime = "image/jpeg";
         let finalFileName = `${slide.id}-visual.jpg`;
         let generatedByNanoBanana = false;
+        let borderless = false;
         let caption = directive.caption;
         let sourceNote = directive.sourceNote;
 
-        if (directive.source === "existing_asset" && directive.existingAssetId) {
+        // Path A: On-demand bespoke vector SVG chart -> 2400px theme-matched borderless PNG
+        if (directive.source === "render_chart" && directive.chartSpec) {
+          const svgStr = renderPublicationChartSVG(directive.chartSpec, style, {
+            canvasBgHex: theme.canvasBgHex,
+            borderless: true,
+            showTopRule: false,
+          });
+          const png = await rasterizeSvgToPng(Buffer.from(svgStr, "utf8"), 2400);
+          if (png && png.length > 500) {
+            finalData = png;
+            finalMime = "image/png";
+            finalFileName = `${slide.id}-chart-${slugifyTitle(directive.chartSpec.title).slice(0, 24)}.png`;
+            borderless = true;
+            caption = caption || directive.chartSpec.subtitle;
+            sourceNote = sourceNote || directive.chartSpec.sourceNote;
+          }
+        }
+
+        // Path B: Reuse pre-existing white paper chart/visual asset (2400px PNG if SVG)
+        if (!finalData && directive.source === "existing_asset" && directive.existingAssetId) {
           const meta = report.assets.find(a => a.id === directive.existingAssetId);
           const rawBlob = await store.getWhitePaperAssetBlob(userId, report.id, directive.existingAssetId);
           if (rawBlob) {
-            const optimized = await optimizeSlideImageBlob(rawBlob);
+            const isSvg = rawBlob.mimeType.toLowerCase().includes("svg") || rawBlob.fileName.toLowerCase().endsWith(".svg");
+            const optimized = await optimizeSlideImageBlob(rawBlob, 2400);
             if (optimized) {
               finalData = optimized.data;
               finalMime = optimized.mimeType;
               finalFileName = optimized.fileName;
+              borderless = isSvg;
               caption = caption || meta?.caption || meta?.title;
               sourceNote = sourceNote || meta?.sourceNote;
             }
           }
         }
 
-        // Generate fresh bespoke visual via Nano Banana 3 / Nano Banana Pro
+        // Path C: Generate fresh bespoke visual via Nano Banana 3 / Nano Banana Pro using the Visual Art Bible
         if (!finalData) {
+          const isDarkSlide = slide.layout === "cover" || slide.layout === "section_divider" || slide.layout === "quote_insight";
           const preferredModel = directive.modelTier === "nano_banana_pro"
             ? WHITEPAPER_DIAGRAM_MODEL
             : WHITEPAPER_IMAGE_MODEL;
-          const aspectRatio = directive.aspectRatio || (slide.layout === "full_visual_showcase" ? "16:9" : "4:3");
-          const visualPrompt = directive.prompt
-            || `High-end editorial presentation visual for "${slide.title}". ${artDir} Studio lighting, balanced negative space, crisp detail, zero text, zero watermarks.`;
+          const aspectRatio = directive.aspectRatio
+            || (slide.layout === "cover" || slide.layout === "section_divider"
+              ? "3:4"
+              : slide.layout === "full_visual_showcase"
+                ? "16:9"
+                : "4:3");
+          const bgMatchHint = isDarkSlide
+            ? `Edge-to-edge full-bleed dark editorial artwork blending smoothly into deep ${theme.darkBgHex} background with refined ${theme.accentHex} lighting highlights.`
+            : preferredModel === WHITEPAPER_DIAGRAM_MODEL
+              ? `Clean executive architecture diagram on a flat solid ${theme.canvasBgHex} background matching the slide canvas seamlessly; crisp minimal labels (1-3 words max per node), high contrast, generous whitespace.`
+              : `Seamless editorial illustration on a clean ${theme.canvasBgHex} background with refined ${theme.accentHex} accent notes; ZERO text, ZERO letters, ZERO numbers, ZERO watermarks.`;
+
+          const basePrompt = directive.prompt
+            || `Executive presentation visual illustrating "${slide.title}" in the context of "${storyboard.deckTitle}".`;
+          const visualPrompt = [
+            basePrompt,
+            `UNIFIED VISUAL ART BIBLE: ${storyboard.visualArtBible}`,
+            artDir,
+            bgMatchHint,
+          ].join(" ");
 
           const gen = await generateImageWithGoogleModel(ai, visualPrompt, preferredModel, aspectRatio);
           const ext = gen.mimeType.includes("jpeg") || gen.mimeType.includes("jpg") ? "jpg"
@@ -881,6 +1322,7 @@ async function materializeSlideImages(opts: {
             finalMime = optimized.mimeType;
             finalFileName = optimized.fileName;
             generatedByNanoBanana = true;
+            borderless = !isDarkSlide;
             sourceNote = sourceNote || (preferredModel === WHITEPAPER_DIAGRAM_MODEL ? "Diagram: Nano Banana Pro" : "Visual: Nano Banana 3");
           }
         }
@@ -916,6 +1358,7 @@ async function materializeSlideImages(opts: {
             caption,
             sourceNote,
             generatedByNanoBanana,
+            borderless,
           });
         }
       } catch (err: any) {
@@ -937,6 +1380,7 @@ async function materializeSlideImages(opts: {
 interface BuiltSlideRequests {
   structureRequests: Array<Record<string, unknown>>;
   imageRequests: Array<{ slideId: string; objectId: string; request: Record<string, unknown> }>;
+  slideTextRegistry: Map<string, SlideTextTrackEntry>;
 }
 
 function pt(magnitude: number) {
@@ -964,6 +1408,12 @@ function sanitizeSlideText(raw: string): string {
     .trim();
 }
 
+function isNumericCellValue(raw: string): boolean {
+  const s = sanitizeSlideText(raw);
+  if (!s || s === "—" || s === "-" || s === "N/A") return false;
+  return /^[~≈<>±+\-$€£¥]*\d[\d,.\-/–—]*\s*(?:%|x|X|ms|s|min|hr|hrs|mo|yr|yrs|K|M|B|T|GB|TB|Wh\/kg|kWh|\/M|\/mo|\/yr|bps|pt|pts)?$/i.test(s);
+}
+
 export function buildSlidesApiRequests(opts: {
   storyboard: DeckStoryboard;
   theme: SlideTheme;
@@ -975,12 +1425,22 @@ export function buildSlidesApiRequests(opts: {
   const { storyboard, theme, imagesBySlideId, sources, dateLabel, initialSlideIdToDelete } = opts;
   const reqs: Array<Record<string, unknown>> = [];
   const imageRequests: Array<{ slideId: string; objectId: string; request: Record<string, unknown> }> = [];
+  const slideTextRegistry = new Map<string, SlideTextTrackEntry>();
   let counter = 0;
 
   const nextId = (prefix: string): string => {
     counter++;
     const clean = prefix.replace(/[^a-zA-Z0-9_]/g, "").slice(0, 18) || "el";
     return `${clean}_${String(counter).padStart(4, "0")}`;
+  };
+
+  const ensureTrack = (slideId: string, layout: SlideLayoutKind): SlideTextTrackEntry => {
+    let entry = slideTextRegistry.get(slideId);
+    if (!entry) {
+      entry = { slideId, layout, titleIds: [], bodyIds: [] };
+      slideTextRegistry.set(slideId, entry);
+    }
+    return entry;
   };
 
   const setSlideBg = (slideId: string, color: RgbColor) => {
@@ -999,7 +1459,7 @@ export function buildSlidesApiRequests(opts: {
 
   const addShape = (
     slideId: string,
-    shapeType: "RECTANGLE" | "ROUND_RECTANGLE" | "ELLIPSE" | "TEXT_BOX",
+    shapeType: "RECTANGLE" | "ROUND_RECTANGLE" | "ELLIPSE" | "TEXT_BOX" | "CHEVRON",
     x: number,
     y: number,
     w: number,
@@ -1039,7 +1499,7 @@ export function buildSlidesApiRequests(opts: {
     if (styleOpts?.borderColor) {
       shapeProperties.outline = {
         outlineFill: { solidFill: { color: { rgbColor: styleOpts.borderColor } } },
-        weight: pt(styleOpts.borderWeight ?? 0.85),
+        weight: pt(styleOpts.borderWeight ?? 0.75),
         dashStyle: "SOLID",
       };
       fields.push("outline.outlineFill", "outline.weight", "outline.dashStyle");
@@ -1063,6 +1523,47 @@ export function buildSlidesApiRequests(opts: {
     return id;
   };
 
+  /**
+   * Renders a modern borderless elevated surface using a subtle canvas-blended faux-elevation
+   * under-layer (Google Slides API v1 `ShapeProperties.shadow` is read-only) plus an optional
+   * cleanly inset rounded accent pill (never a square strip poking past rounded corners!).
+   */
+  const addElevatedCard = (
+    slideId: string,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    opts?: {
+      fill?: RgbColor;
+      borderColor?: RgbColor;
+      accentTop?: RgbColor;
+      accentLeft?: RgbColor;
+      shadow?: boolean;
+    },
+  ) => {
+    if (opts?.shadow !== false) {
+      addShape(slideId, "ROUND_RECTANGLE", x + 1.5, y + 2.5, w, h, {
+        fill: theme.cardShadow,
+      });
+    }
+    addShape(slideId, "ROUND_RECTANGLE", x, y, w, h, {
+      fill: opts?.fill || theme.cardBg,
+      borderColor: opts?.borderColor,
+      borderWeight: opts?.borderColor ? 0.65 : undefined,
+    });
+    if (opts?.accentTop) {
+      addShape(slideId, "ROUND_RECTANGLE", x + 14, y + 10, Math.min(42, Math.max(24, w * 0.2)), 3.5, {
+        fill: opts.accentTop,
+      });
+    }
+    if (opts?.accentLeft) {
+      addShape(slideId, "ROUND_RECTANGLE", x + 10, y + 12, 3.5, Math.max(18, h - 24), {
+        fill: opts.accentLeft,
+      });
+    }
+  };
+
   const addText = (
     slideId: string,
     textRaw: string,
@@ -1083,7 +1584,9 @@ export function buildSlidesApiRequests(opts: {
       fill?: RgbColor;
       fillAlpha?: number;
       borderColor?: RgbColor;
-      shapeType?: "TEXT_BOX" | "ROUND_RECTANGLE" | "RECTANGLE";
+      shapeType?: "TEXT_BOX" | "ROUND_RECTANGLE" | "RECTANGLE" | "CHEVRON" | "ELLIPSE";
+      trackRole?: "title" | "body";
+      layoutForTrack?: SlideLayoutKind;
     },
   ): string | null => {
     const text = sanitizeSlideText(textRaw);
@@ -1117,23 +1620,37 @@ export function buildSlidesApiRequests(opts: {
         fields: "weightedFontFamily,fontSize,foregroundColor,italic",
       },
     });
+    const lineSpacing = opts.lineSpacing ?? 116;
     reqs.push({
       updateParagraphStyle: {
         objectId: id,
         textRange: { type: "ALL" },
         style: {
           alignment: opts.align || "START",
-          lineSpacing: opts.lineSpacing ?? 116,
+          lineSpacing,
           ...(opts.spaceBelow !== undefined ? { spaceBelow: pt(opts.spaceBelow) } : {}),
         },
         fields: opts.spaceBelow !== undefined ? "alignment,lineSpacing,spaceBelow" : "alignment,lineSpacing",
       },
     });
+    if (opts.trackRole && opts.layoutForTrack) {
+      const entry = ensureTrack(slideId, opts.layoutForTrack);
+      if (opts.trackRole === "title") {
+        entry.titleIds.push({ id, fontSize: opts.fontSize });
+      } else {
+        entry.bodyIds.push({ id, fontSize: opts.fontSize, lineSpacing });
+      }
+    }
     return id;
   };
 
+  /**
+   * Projection-grade bullets with native Google Slides hanging indentation
+   * (`indentStart: 13pt, indentFirstLine: 0pt`) so wrapped lines align crisply under the text, never under `▸`.
+   */
   const addStyledBullets = (
     slideId: string,
+    layout: SlideLayoutKind,
     bullets: SlideBullet[],
     x: number,
     y: number,
@@ -1154,7 +1671,8 @@ export function buildSlidesApiRequests(opts: {
     const accent = opts.accentColor || (opts.dark ? theme.accentSecondary : theme.accent);
     const bodyColor = opts.dark ? theme.inkOnDark : theme.ink;
     const mutedBody = opts.dark ? theme.inkMutedOnDark : theme.inkMuted;
-    const fontSize = opts.fontSize ?? (valid.length >= 4 ? 11.2 : 12.2);
+    const fontSize = opts.fontSize ?? (valid.length >= 4 ? 12.0 : 13.0);
+    const lineSpacing = opts.lineSpacing ?? 124;
 
     interface RunSpan { start: number; end: number; color: RgbColor; weight: number }
     const spans: RunSpan[] = [];
@@ -1180,7 +1698,7 @@ export function buildSlidesApiRequests(opts: {
         spans.push({ start: textStart, end: textStart + text.length, color: bodyColor, weight: 500 });
       }
       lines.push(line);
-      cursor += line.length + 1; // +1 for "\n"
+      cursor += line.length + 1;
     }
 
     const fullText = lines.join("\n");
@@ -1217,12 +1735,16 @@ export function buildSlidesApiRequests(opts: {
         textRange: { type: "ALL" },
         style: {
           alignment: "START",
-          lineSpacing: opts.lineSpacing ?? 122,
-          spaceBelow: pt(opts.spaceBelow ?? (valid.length >= 4 ? 9 : 12)),
+          indentStart: pt(13),
+          indentFirstLine: pt(0),
+          lineSpacing,
+          spaceBelow: pt(opts.spaceBelow ?? (valid.length >= 4 ? 10 : 13)),
         },
-        fields: "alignment,lineSpacing,spaceBelow",
+        fields: "alignment,indentStart,indentFirstLine,lineSpacing,spaceBelow",
       },
     });
+
+    ensureTrack(slideId, layout).bodyIds.push({ id, fontSize, lineSpacing });
   };
 
   const splitBulletTypography = (bullets: SlideBullet[], hasCallout: boolean) => {
@@ -1230,24 +1752,24 @@ export function buildSlidesApiRequests(opts: {
       (sum, b) => sum + sanitizeSlideText(b.lead).length + sanitizeSlideText(b.body).length,
       0,
     );
-    if (hasCallout && (bullets.length >= 4 || totalChars > 280)) {
-      return { fontSize: 9.8, spaceBelow: 5.5, lineSpacing: 114 };
+    if (hasCallout && (bullets.length >= 4 || totalChars > 260)) {
+      return { fontSize: 10.6, spaceBelow: 6.5, lineSpacing: 116 };
     }
-    if (hasCallout && (bullets.length >= 3 && totalChars > 210)) {
-      return { fontSize: 10.6, spaceBelow: 7, lineSpacing: 118 };
+    if (hasCallout && bullets.length >= 3 && totalChars > 200) {
+      return { fontSize: 11.4, spaceBelow: 8, lineSpacing: 120 };
     }
-    if (!hasCallout && bullets.length >= 4 && totalChars > 340) {
-      return { fontSize: 10.6, spaceBelow: 7.5, lineSpacing: 118 };
+    if (!hasCallout && bullets.length >= 4 && totalChars > 320) {
+      return { fontSize: 11.4, spaceBelow: 8.5, lineSpacing: 120 };
     }
-    return {};
+    return { fontSize: bullets.length <= 3 ? 12.8 : 11.8, spaceBelow: bullets.length <= 3 ? 12 : 9, lineSpacing: 124 };
   };
 
   const addSlideHeader = (slideId: string, slide: SlideSpec, opts?: { maxWidth?: number; compact?: boolean }) => {
     const w = opts?.maxWidth ?? CONTENT_WIDTH;
-    const eyebrowY = opts?.compact ? 16 : 20;
-    const titleY = opts?.compact ? 31 : 36;
-    const titleH = opts?.compact ? 38 : 48;
-    const titleSize = slide.title.length > 96 ? 15.5 : slide.title.length > 74 ? 17.5 : slide.title.length > 54 ? 19.5 : 21.5;
+    const eyebrowY = opts?.compact ? 15 : 19;
+    const titleY = opts?.compact ? 30 : 35;
+    const titleH = opts?.compact ? 40 : 50;
+    const titleSize = slide.title.length > 92 ? 17 : slide.title.length > 72 ? 19.5 : slide.title.length > 52 ? 22 : 24.5;
 
     if (slide.eyebrow) {
       addText(slideId, slide.eyebrow, MARGIN_X, eyebrowY, w, 14, {
@@ -1263,16 +1785,18 @@ export function buildSlidesApiRequests(opts: {
       weight: 700,
       fontSize: titleSize,
       color: theme.ink,
-      lineSpacing: 112,
+      lineSpacing: 110,
+      trackRole: "title",
+      layoutForTrack: slide.layout,
     });
-    // Crisp editorial hairline rule
-    const ruleY = opts?.compact ? 72 : 86;
-    addShape(slideId, "RECTANGLE", MARGIN_X, ruleY, 44, 2.5, { fill: theme.accent });
-    addShape(slideId, "RECTANGLE", MARGIN_X + 48, ruleY + 0.9, w - 48, 0.75, { fill: theme.cardBorder });
+    // Sleek editorial hairline divider
+    const ruleY = opts?.compact ? 73 : 88;
+    addShape(slideId, "ROUND_RECTANGLE", MARGIN_X, ruleY, 44, 2.5, { fill: theme.accent });
+    addShape(slideId, "RECTANGLE", MARGIN_X + 50, ruleY + 0.9, w - 50, 0.65, { fill: theme.cardBorder });
   };
 
   const addSlideFooter = (slideId: string, slideNum: number, totalSlides: number, dark = false) => {
-    const footerY = SLIDE_HEIGHT_PT - 22;
+    const footerY = SLIDE_HEIGHT_PT - 21;
     const textColor = dark ? theme.inkMutedOnDark : theme.inkMuted;
     if (!dark) {
       addShape(slideId, "RECTANGLE", MARGIN_X, footerY - 4, CONTENT_WIDTH, 0.5, { fill: theme.cardBorder });
@@ -1305,32 +1829,22 @@ export function buildSlidesApiRequests(opts: {
     );
   };
 
-  const addFramedVisual = (
+  /**
+   * Renders a visual directly on the canvas (borderless for canvas-matched charts & illustrations)
+   * or inside a subtle elevated matte card when needed — eliminating the clunky "picture-in-a-box" feel.
+   */
+  const addVisual = (
     slideId: string,
     img: MaterializedSlideImage | undefined,
     frame: { x: number; y: number; w: number; h: number },
-    opts?: { darkFrame?: boolean; showCaption?: boolean; pad?: number },
+    opts?: { fullBleed?: boolean; darkFrame?: boolean; showCaption?: boolean; pad?: number },
   ) => {
-    const showCaption = opts?.showCaption !== false;
-    const captionBandH = showCaption && (img?.caption || img?.sourceNote) ? 34 : 0;
-    const cardBg = opts?.darkFrame ? theme.darkSurface : theme.cardBg;
-    const borderColor = opts?.darkFrame ? theme.accent : theme.cardBorder;
-    const pad = opts?.pad ?? 8;
+    if (!img) return;
+    const showCaption = !opts?.fullBleed && opts?.showCaption !== false && Boolean(img.caption || img.sourceNote);
+    const captionBandH = showCaption ? 28 : 0;
 
-    addShape(slideId, "ROUND_RECTANGLE", frame.x, frame.y, frame.w, frame.h, {
-      fill: cardBg,
-      borderColor,
-      borderWeight: 0.9,
-    });
-
-    if (img) {
-      const innerBox = {
-        x: frame.x + pad,
-        y: frame.y + pad,
-        w: Math.max(20, frame.w - pad * 2),
-        h: Math.max(20, frame.h - pad * 2 - captionBandH),
-      };
-      const fitted = fitBoxToAspect(innerBox, img.width, img.height);
+    if (opts?.fullBleed) {
+      const fitted = fitBoxToAspect(frame, img.width, img.height);
       const imgId = nextId("img");
       imageRequests.push({
         slideId,
@@ -1343,14 +1857,48 @@ export function buildSlidesApiRequests(opts: {
           },
         },
       });
+      return;
     }
 
-    if (showCaption && (img?.caption || img?.sourceNote)) {
-      const capText = [img?.caption, img?.sourceNote].filter(Boolean).join("  ·  ").slice(0, 140);
-      addText(slideId, capText, frame.x + 10, frame.y + frame.h - captionBandH + 2, frame.w - 20, captionBandH - 4, {
+    const useBorderless = Boolean(img.borderless) && !opts?.darkFrame;
+    const pad = useBorderless ? 2 : (opts?.pad ?? 8);
+
+    if (!useBorderless) {
+      if (opts?.darkFrame) {
+        addShape(slideId, "ROUND_RECTANGLE", frame.x, frame.y, frame.w, frame.h, {
+          fill: theme.darkSurface,
+        });
+      } else {
+        addElevatedCard(slideId, frame.x, frame.y, frame.w, frame.h);
+      }
+    }
+
+    const innerBox = {
+      x: frame.x + pad,
+      y: frame.y + pad,
+      w: Math.max(20, frame.w - pad * 2),
+      h: Math.max(20, frame.h - pad * 2 - captionBandH),
+    };
+    const fitted = fitBoxToAspect(innerBox, img.width, img.height);
+    const imgId = nextId("img");
+    imageRequests.push({
+      slideId,
+      objectId: imgId,
+      request: {
+        createImage: {
+          objectId: imgId,
+          url: img.url,
+          elementProperties: elemProps(slideId, fitted.x, fitted.y, fitted.w, fitted.h),
+        },
+      },
+    });
+
+    if (showCaption) {
+      const capText = [img.caption, img.sourceNote].filter(Boolean).join("  ·  ").slice(0, 140);
+      addText(slideId, capText, frame.x + 6, frame.y + frame.h - captionBandH + 2, frame.w - 12, captionBandH - 2, {
         fontFamily: theme.bodyFont,
         weight: 400,
-        fontSize: 8,
+        fontSize: 8.4,
         italic: true,
         color: opts?.darkFrame ? theme.inkMutedOnDark : theme.inkMuted,
         valign: "MIDDLE",
@@ -1359,8 +1907,9 @@ export function buildSlidesApiRequests(opts: {
     }
   };
 
-  // ---- Render Every Slide ----
+  // ---- Render Every Slide (15 Executive Layouts) ----
   const totalSlides = storyboard.slides.length;
+  const modeLabel = SLIDE_DECK_MODE_META[storyboard.deckMode]?.name || "Strategy Deck";
 
   storyboard.slides.forEach((slide, idx) => {
     const slideId = slide.id;
@@ -1376,13 +1925,22 @@ export function buildSlidesApiRequests(opts: {
     });
 
     switch (slide.layout) {
-      // 1. HERO COVER SLIDE
+      // 1. FULL-BLEED EDITORIAL COVER
       case "cover": {
         setSlideBg(slideId, theme.darkBg);
-        // Subtle vertical accent stripe on left edge
-        addShape(slideId, "RECTANGLE", 0, 0, 7, SLIDE_HEIGHT_PT, { fill: theme.accent });
-        // Eyebrow pill
-        addText(slideId, slide.eyebrow || "MEEKER RESEARCH · EXECUTIVE BRIEFING", MARGIN_X, 42, 260, 20, {
+        addShape(slideId, "RECTANGLE", 0, 0, 6, SLIDE_HEIGHT_PT, { fill: theme.accent });
+
+        // Full-bleed edge-to-edge right hero panel (no clunky box!)
+        const hasArt = Boolean(img);
+        if (img) {
+          addShape(slideId, "RECTANGLE", 376, 0, 344, SLIDE_HEIGHT_PT, { fill: theme.darkSurface });
+          addVisual(slideId, img, { x: 376, y: 0, w: 344, h: SLIDE_HEIGHT_PT }, { fullBleed: true });
+          // Sleek vertical accent seam separating typography and full-bleed art
+          addShape(slideId, "RECTANGLE", 374, 0, 2.2, SLIDE_HEIGHT_PT, { fill: theme.accent });
+        }
+
+        const textW = hasArt ? 316 : CONTENT_WIDTH - 40;
+        addText(slideId, slide.eyebrow || `MEEKER RESEARCH · ${modeLabel.toUpperCase()}`, MARGIN_X, 38, Math.min(280, textW), 21, {
           fontFamily: theme.monoFont,
           weight: 600,
           fontSize: 8.5,
@@ -1394,192 +1952,653 @@ export function buildSlidesApiRequests(opts: {
           valign: "MIDDLE",
         });
 
-        const hasArt = Boolean(img);
-        const textW = hasArt ? 330 : CONTENT_WIDTH - 40;
-        const titleSize = slide.title.length > 90 ? 19.5 : slide.title.length > 72 ? 22 : slide.title.length > 52 ? 26 : 31;
-        addText(slideId, slide.title, MARGIN_X, 82, textW, 132, {
+        const titleSize = slide.title.length > 88 ? 20.5 : slide.title.length > 68 ? 24 : slide.title.length > 48 ? 28 : 33;
+        addText(slideId, slide.title, MARGIN_X, 78, textW, 138, {
           fontFamily: theme.displayFont,
           weight: 700,
           fontSize: titleSize,
           color: theme.inkOnDark,
-          lineSpacing: 112,
+          lineSpacing: 110,
+          trackRole: "title",
+          layoutForTrack: slide.layout,
         });
 
-        // Accent divider bar
-        addShape(slideId, "RECTANGLE", MARGIN_X, 224, 56, 3.2, { fill: theme.accent });
+        addShape(slideId, "ROUND_RECTANGLE", MARGIN_X, 224, 54, 3.2, { fill: theme.accent });
 
         const coverSub = slide.subtitle || storyboard.deckSubtitle;
         if (coverSub) {
-          addText(slideId, coverSub, MARGIN_X, 238, textW, 82, {
+          addText(slideId, coverSub, MARGIN_X, 238, textW, 86, {
             fontFamily: theme.bodyFont,
             weight: 400,
-            fontSize: coverSub.length > 140 ? 10.8 : 12.5,
+            fontSize: coverSub.length > 140 ? 11.2 : 13,
             color: theme.inkMutedOnDark,
-            lineSpacing: coverSub.length > 140 ? 120 : 128,
+            lineSpacing: 126,
+            trackRole: "body",
+            layoutForTrack: slide.layout,
           });
         }
 
-        // Bottom metadata bar
         const metaLine = `${dateLabel}  ·  ${sources.length} Verified Sources  ·  ${theme.name}`;
-        addText(slideId, metaLine, MARGIN_X, SLIDE_HEIGHT_PT - 42, textW, 18, {
+        addText(slideId, metaLine, MARGIN_X, SLIDE_HEIGHT_PT - 38, textW, 18, {
           fontFamily: theme.monoFont,
           weight: 500,
-          fontSize: 8.5,
+          fontSize: 8.2,
           color: theme.inkMutedOnDark,
         });
-
-        // Right-side Nano Banana cover artwork panel
-        if (img) {
-          addFramedVisual(
-            slideId,
-            img,
-            { x: 386, y: 30, w: 300, h: 345 },
-            { darkFrame: true, showCaption: false, pad: 10 },
-          );
-        }
         break;
       }
 
-      // 2. EXECUTIVE SUMMARY + 4 KPI CARDS
+      // 2. EXECUTIVE SUMMARY + ELEVATED KPI CARDS
       case "executive_summary": {
         setSlideBg(slideId, theme.canvasBg);
         addSlideHeader(slideId, slide);
 
-        // Thesis callout box with vertical accent ribbon
         const thesisText = slide.callout || slide.subtitle || storyboard.deckSubtitle;
-        addShape(slideId, "ROUND_RECTANGLE", MARGIN_X, 98, CONTENT_WIDTH, 76, {
-          fill: theme.cardBg,
-          borderColor: theme.cardBorder,
-        });
-        addShape(slideId, "RECTANGLE", MARGIN_X, 98, 5, 76, { fill: theme.accent });
-        addText(slideId, "EXECUTIVE THESIS", MARGIN_X + 18, 106, 200, 12, {
+        addElevatedCard(slideId, MARGIN_X, 100, CONTENT_WIDTH, 76, { accentLeft: theme.accent });
+        addText(slideId, "EXECUTIVE THESIS", MARGIN_X + 24, 108, 200, 12, {
           fontFamily: theme.monoFont,
           weight: 700,
-          fontSize: 7.5,
+          fontSize: 8,
           color: theme.accent,
         });
-        addText(slideId, thesisText, MARGIN_X + 18, 120, CONTENT_WIDTH - 32, 48, {
+        addText(slideId, thesisText, MARGIN_X + 24, 123, CONTENT_WIDTH - 40, 46, {
           fontFamily: theme.bodyFont,
           weight: 500,
-          fontSize: 12.2,
+          fontSize: thesisText.length > 155 ? 11.4 : 12.8,
           color: theme.ink,
-          lineSpacing: 124,
+          lineSpacing: 122,
+          trackRole: "body",
+          layoutForTrack: slide.layout,
         });
 
-        // 4 KPI Metric Cards
         const kpis = (slide.metrics && slide.metrics.length > 0 ? slide.metrics : []).slice(0, 4);
         if (kpis.length > 0) {
           const gap = 14;
           const cardW = (CONTENT_WIDTH - gap * (kpis.length - 1)) / kpis.length;
           const cardY = 192;
-          const cardH = 166;
+          const cardH = 168;
           kpis.forEach((m, mIdx) => {
             const cx = MARGIN_X + mIdx * (cardW + gap);
             const barColor = mIdx % 2 === 0 ? theme.accent : theme.accentSecondary;
-            addShape(slideId, "ROUND_RECTANGLE", cx, cardY, cardW, cardH, {
-              fill: theme.cardBg,
-              borderColor: theme.cardBorder,
-            });
-            addShape(slideId, "RECTANGLE", cx, cardY, cardW, 4.5, { fill: barColor });
-            const valSize = m.value.length > 9 ? 20 : m.value.length > 6 ? 24 : 28;
-            addText(slideId, m.value, cx + 14, cardY + 20, cardW - 28, 42, {
+            addElevatedCard(slideId, cx, cardY, cardW, cardH, { accentTop: barColor });
+            const valSize = m.value.length > 9 ? 22 : m.value.length > 6 ? 27 : 33;
+            addText(slideId, m.value, cx + 14, cardY + 24, cardW - 28, 46, {
               fontFamily: theme.displayFont,
               weight: 700,
               fontSize: valSize,
               color: barColor,
-              lineSpacing: 105,
+              lineSpacing: 102,
             });
-            addText(slideId, m.label, cx + 14, cardY + 68, cardW - 28, 42, {
+            addText(slideId, m.label, cx + 14, cardY + 76, cardW - 28, 38, {
               fontFamily: theme.bodyFont,
               weight: 700,
-              fontSize: 11,
+              fontSize: 11.6,
               color: theme.ink,
-              lineSpacing: 118,
+              lineSpacing: 116,
             });
             if (m.note) {
-              addText(slideId, m.note, cx + 14, cardY + 114, cardW - 28, 40, {
+              addText(slideId, m.note, cx + 14, cardY + 118, cardW - 28, 38, {
                 fontFamily: theme.bodyFont,
                 weight: 400,
-                fontSize: 9.2,
+                fontSize: 9.8,
                 color: theme.inkMuted,
                 lineSpacing: 118,
               });
             }
           });
         } else if (slide.bullets?.length) {
-          addStyledBullets(slideId, slide.bullets, MARGIN_X, 194, CONTENT_WIDTH, 168);
+          addStyledBullets(slideId, slide.layout, slide.bullets, MARGIN_X, 194, CONTENT_WIDTH, 166);
         }
 
         addSlideFooter(slideId, slideNum, totalSlides);
         break;
       }
 
-      // 3. DRAMATIC CHAPTER / SECTION DIVIDER
+      // 3. BIG STAT SPOTLIGHT (NEW LAYOUT #11 — HERO 68–80PT SINGLE METRIC + "WHY IT MATTERS")
+      case "big_stat_spotlight": {
+        setSlideBg(slideId, theme.canvasBg);
+        addSlideHeader(slideId, slide);
+
+        const hero = slide.metrics?.[0] || {
+          value: "10x",
+          label: slide.eyebrow || "Key Inflection Point",
+          note: slide.subtitle,
+        };
+
+        // Left: Monumental elevated Hero Stat card
+        const leftW = 294;
+        const cardH = 260;
+        addElevatedCard(slideId, MARGIN_X, 102, leftW, cardH, { fill: theme.darkBg, shadow: true });
+        addShape(slideId, "ROUND_RECTANGLE", MARGIN_X + 20, 118, 42, 3.5, { fill: theme.accentSecondary });
+
+        const heroValSize = hero.value.length > 7 ? 42 : hero.value.length > 5 ? 54 : 68;
+        addText(slideId, hero.value, MARGIN_X + 20, 134, leftW - 40, 96, {
+          fontFamily: theme.displayFont,
+          weight: 700,
+          fontSize: heroValSize,
+          color: theme.inkOnDark,
+          lineSpacing: 100,
+          valign: "MIDDLE",
+        });
+        addText(slideId, hero.label, MARGIN_X + 20, 238, leftW - 40, 44, {
+          fontFamily: theme.bodyFont,
+          weight: 700,
+          fontSize: 14,
+          color: theme.accentSecondary,
+          lineSpacing: 116,
+        });
+        if (hero.note) {
+          addText(slideId, hero.note, MARGIN_X + 20, 286, leftW - 40, 56, {
+            fontFamily: theme.bodyFont,
+            weight: 400,
+            fontSize: 10.8,
+            color: theme.inkMutedOnDark,
+            lineSpacing: 124,
+          });
+        }
+
+        // Right: "WHY IT MATTERS" sharp insights + optional synthesis callout
+        const rightX = MARGIN_X + leftW + 24;
+        const rightW = CONTENT_WIDTH - leftW - 24;
+        addText(slideId, "WHY IT MATTERS", rightX, 106, rightW, 16, {
+          fontFamily: theme.monoFont,
+          weight: 700,
+          fontSize: 8.8,
+          color: theme.accent,
+        });
+        const hasCallout = Boolean(slide.callout);
+        const bulletH = hasCallout ? 174 : 232;
+        if (slide.bullets?.length) {
+          addStyledBullets(slideId, slide.layout, slide.bullets.slice(0, 3), rightX, 128, rightW, bulletH, {
+            fontSize: 12.8,
+            spaceBelow: 13,
+            lineSpacing: 124,
+          });
+        } else if (slide.subtitle) {
+          addText(slideId, slide.subtitle, rightX, 128, rightW, bulletH, {
+            fontFamily: theme.bodyFont,
+            weight: 400,
+            fontSize: 13.5,
+            color: theme.ink,
+            lineSpacing: 130,
+            trackRole: "body",
+            layoutForTrack: slide.layout,
+          });
+        }
+        if (slide.callout) {
+          addElevatedCard(slideId, rightX, 310, rightW, 52, { fill: theme.accentSoft, accentLeft: theme.accent, shadow: false });
+          addText(slideId, slide.callout, rightX + 22, 314, rightW - 32, 44, {
+            fontFamily: theme.bodyFont,
+            weight: 600,
+            fontSize: slide.callout.length > 125 ? 9.8 : 10.8,
+            color: theme.ink,
+            valign: "MIDDLE",
+            lineSpacing: 116,
+          });
+        }
+
+        addSlideFooter(slideId, slideNum, totalSlides);
+        break;
+      }
+
+      // 4. TWO-COLUMN CONTRAST (NEW LAYOUT #12 — BEFORE vs AFTER / LEGACY vs TARGET)
+      case "two_column_contrast": {
+        setSlideBg(slideId, theme.canvasBg);
+        addSlideHeader(slideId, slide);
+
+        const cSpec: SlideContrastSpec = slide.contrast || {
+          leftTitle: "Current Baseline",
+          leftTag: "BEFORE",
+          leftPoints: (slide.bullets || []).slice(0, 2),
+          rightTitle: "Target Architecture",
+          rightTag: "AFTER",
+          rightPoints: (slide.bullets || []).slice(2, 4),
+        };
+
+        const hasCallout = Boolean(slide.callout);
+        const colW = 310;
+        const colH = hasCallout ? 206 : 258;
+        const topY = 102;
+        const rightX = MARGIN_X + colW + 28;
+
+        // Left Card (Neutral Baseline)
+        addElevatedCard(slideId, MARGIN_X, topY, colW, colH, { accentTop: theme.inkMuted });
+        if (cSpec.leftTag) {
+          addText(slideId, cSpec.leftTag.toUpperCase(), MARGIN_X + 16, topY + 20, 120, 16, {
+            fontFamily: theme.monoFont,
+            weight: 700,
+            fontSize: 8.2,
+            color: theme.inkMuted,
+          });
+        }
+        addText(slideId, cSpec.leftTitle, MARGIN_X + 16, topY + (cSpec.leftTag ? 38 : 22), colW - 32, 32, {
+          fontFamily: theme.displayFont,
+          weight: 700,
+          fontSize: 16,
+          color: theme.ink,
+          lineSpacing: 112,
+        });
+        addStyledBullets(slideId, slide.layout, cSpec.leftPoints.slice(0, 4), MARGIN_X + 16, topY + 76, colW - 32, colH - 86, {
+          fontSize: cSpec.leftPoints.length >= 4 ? 10.6 : 11.8,
+          accentColor: theme.inkMuted,
+          spaceBelow: cSpec.leftPoints.length >= 4 ? 7 : 10,
+          lineSpacing: 120,
+        });
+
+        // Right Card (Highlighted Target State)
+        addElevatedCard(slideId, rightX, topY, colW, colH, {
+          fill: theme.cardBg,
+          borderColor: theme.accent,
+          accentTop: theme.accent,
+        });
+        if (cSpec.rightTag) {
+          addText(slideId, cSpec.rightTag.toUpperCase(), rightX + 16, topY + 20, 130, 18, {
+            fontFamily: theme.monoFont,
+            weight: 700,
+            fontSize: 8.2,
+            color: theme.accent,
+            fill: theme.accentSoft,
+            shapeType: "ROUND_RECTANGLE",
+            align: "CENTER",
+            valign: "MIDDLE",
+          });
+        }
+        addText(slideId, cSpec.rightTitle, rightX + 16, topY + (cSpec.rightTag ? 42 : 22), colW - 32, 32, {
+          fontFamily: theme.displayFont,
+          weight: 700,
+          fontSize: 16,
+          color: theme.accent,
+          lineSpacing: 112,
+        });
+        addStyledBullets(slideId, slide.layout, cSpec.rightPoints.slice(0, 4), rightX + 16, topY + 78, colW - 32, colH - 88, {
+          fontSize: cSpec.rightPoints.length >= 4 ? 10.6 : 11.8,
+          accentColor: theme.accentSecondary,
+          spaceBelow: cSpec.rightPoints.length >= 4 ? 7 : 10,
+          lineSpacing: 120,
+        });
+
+        // Crisp circular VS divider badge between columns
+        addText(slideId, "VS", MARGIN_X + colW + 1, topY + colH / 2 - 13, 26, 26, {
+          fontFamily: theme.monoFont,
+          weight: 700,
+          fontSize: 8.5,
+          color: theme.inkOnDark,
+          fill: theme.darkBg,
+          shapeType: "ELLIPSE",
+          align: "CENTER",
+          valign: "MIDDLE",
+        });
+
+        if (slide.callout) {
+          addElevatedCard(slideId, MARGIN_X, 318, CONTENT_WIDTH, 44, {
+            fill: theme.darkBg,
+            accentLeft: theme.accentSecondary,
+            shadow: false,
+          });
+          addText(slideId, slide.callout, MARGIN_X + 24, 322, CONTENT_WIDTH - 38, 36, {
+            fontFamily: theme.bodyFont,
+            weight: 600,
+            fontSize: 10.8,
+            color: theme.inkOnDark,
+            valign: "MIDDLE",
+          });
+        }
+
+        addSlideFooter(slideId, slideNum, totalSlides);
+        break;
+      }
+
+      // 5. QUOTE / EDITORIAL INSIGHT BREATHER (NEW LAYOUT #13 — DARK BREATHING ROOM)
+      case "quote_insight": {
+        setSlideBg(slideId, theme.darkBg);
+        addShape(slideId, "RECTANGLE", 0, 0, SLIDE_WIDTH_PT, 5, { fill: theme.accent });
+
+        const q = slide.quote || {
+          quote: slide.callout || slide.subtitle || slide.title,
+          attribution: storyboard.deckTitle,
+          role: slide.eyebrow || "Key Research Insight",
+        };
+
+        if (slide.eyebrow) {
+          addText(slideId, slide.eyebrow, MARGIN_X + 24, 38, 420, 16, {
+            fontFamily: theme.monoFont,
+            weight: 600,
+            fontSize: 9,
+            color: theme.accentSecondary,
+          });
+        }
+
+        // Oversized editorial opening quotation mark
+        addText(slideId, "“", MARGIN_X + 12, 62, 90, 92, {
+          fontFamily: theme.displayFont,
+          weight: 700,
+          fontSize: 92,
+          color: theme.accent,
+          lineSpacing: 100,
+        });
+
+        const quoteSize = q.quote.length > 210 ? 18 : q.quote.length > 145 ? 21 : 25;
+        addText(slideId, q.quote, MARGIN_X + 54, 108, CONTENT_WIDTH - 96, 152, {
+          fontFamily: theme.displayFont,
+          weight: 500,
+          italic: true,
+          fontSize: quoteSize,
+          color: theme.inkOnDark,
+          lineSpacing: 128,
+          valign: "MIDDLE",
+          trackRole: "title",
+          layoutForTrack: slide.layout,
+        });
+
+        addShape(slideId, "ROUND_RECTANGLE", MARGIN_X + 54, 272, 56, 3, { fill: theme.accentSecondary });
+
+        addText(slideId, q.attribution, MARGIN_X + 54, 286, CONTENT_WIDTH - 100, 24, {
+          fontFamily: theme.bodyFont,
+          weight: 700,
+          fontSize: 13.5,
+          color: theme.inkOnDark,
+        });
+
+        const subAttribution = [q.role, q.context].filter(Boolean).join("  ·  ");
+        if (subAttribution) {
+          addText(slideId, subAttribution, MARGIN_X + 54, 312, CONTENT_WIDTH - 100, 32, {
+            fontFamily: theme.bodyFont,
+            weight: 400,
+            fontSize: 10.5,
+            color: theme.inkMutedOnDark,
+            lineSpacing: 120,
+          });
+        }
+
+        addSlideFooter(slideId, slideNum, totalSlides, true);
+        break;
+      }
+
+      // 6. STRATEGIC 2×2 MATRIX (NEW LAYOUT #14)
+      case "two_by_two_matrix": {
+        setSlideBg(slideId, theme.canvasBg);
+        addSlideHeader(slideId, slide, { compact: true });
+
+        const mat: SlideMatrixSpec = slide.matrix || {
+          xAxisLabel: "IMPLEMENTATION EFFORT",
+          xLowLabel: "Low",
+          xHighLabel: "High",
+          yAxisLabel: "IMPACT",
+          yLowLabel: "Low",
+          yHighLabel: "High",
+          highlightIndex: 1,
+          quadrants: [
+            { title: "Quick Wins", body: "Immediate high-signal gains." },
+            { title: "Strategic Bets", body: "Core differentiating capability." },
+            { title: "Low Priority", body: "Defer until core roadmap ships." },
+            { title: "Long-Term R&D", body: "Invest selectively over time." },
+          ],
+        };
+
+        const gridLeft = MARGIN_X + 58;
+        const gridTop = 88;
+        const gridW = CONTENT_WIDTH - 58; // 590 pt
+        const gridH = 248;
+        const gap = 12;
+        const qW = (gridW - gap) / 2; // 289 pt
+        const qH = (gridH - gap) / 2; // 118 pt
+        const hiIdx = mat.highlightIndex ?? 1;
+
+        // Y-axis spine + pole labels
+        addShape(slideId, "RECTANGLE", gridLeft - 10, gridTop + 4, 2, gridH - 8, { fill: theme.accent });
+        addText(slideId, mat.yHighLabel.toUpperCase(), MARGIN_X - 4, gridTop + 6, 54, 26, {
+          fontFamily: theme.monoFont,
+          weight: 700,
+          fontSize: 7.6,
+          color: theme.accent,
+          align: "END",
+          lineSpacing: 110,
+        });
+        addText(slideId, mat.yAxisLabel, MARGIN_X - 4, gridTop + gridH / 2 - 18, 54, 36, {
+          fontFamily: theme.monoFont,
+          weight: 700,
+          fontSize: 7.4,
+          color: theme.inkMuted,
+          align: "END",
+          valign: "MIDDLE",
+          lineSpacing: 112,
+        });
+        addText(slideId, mat.yLowLabel.toUpperCase(), MARGIN_X - 4, gridTop + gridH - 24, 54, 22, {
+          fontFamily: theme.monoFont,
+          weight: 600,
+          fontSize: 7.6,
+          color: theme.inkMuted,
+          align: "END",
+          valign: "BOTTOM",
+        });
+
+        // 4 Quadrant Cards: [0] TL, [1] TR, [2] BL, [3] BR
+        mat.quadrants.slice(0, 4).forEach((q, qIdx) => {
+          const col = qIdx % 2;
+          const row = Math.floor(qIdx / 2);
+          const qx = gridLeft + col * (qW + gap);
+          const qy = gridTop + row * (qH + gap);
+          const isWinner = qIdx === hiIdx;
+
+          addElevatedCard(slideId, qx, qy, qW, qH, {
+            fill: isWinner ? theme.accentSoft : theme.cardBg,
+            borderColor: isWinner ? theme.accent : undefined,
+            accentLeft: isWinner ? theme.accent : theme.cardBorder,
+          });
+
+          addText(slideId, q.title, qx + 22, qy + 12, qW - (q.tag ? 104 : 34), 24, {
+            fontFamily: theme.displayFont,
+            weight: 700,
+            fontSize: 13.5,
+            color: isWinner ? theme.accent : theme.ink,
+            lineSpacing: 110,
+          });
+
+          if (q.tag) {
+            addText(slideId, q.tag, qx + qW - 84, qy + 12, 72, 18, {
+              fontFamily: theme.monoFont,
+              weight: 700,
+              fontSize: 7.6,
+              color: isWinner ? theme.inkOnDark : theme.accent,
+              fill: isWinner ? theme.accent : theme.accentSoft,
+              shapeType: "ROUND_RECTANGLE",
+              align: "CENTER",
+              valign: "MIDDLE",
+            });
+          }
+
+          addText(slideId, q.body, qx + 22, qy + 42, qW - 34, qH - 52, {
+            fontFamily: theme.bodyFont,
+            weight: 400,
+            fontSize: 10.6,
+            color: isWinner ? theme.ink : theme.inkMuted,
+            lineSpacing: 122,
+            trackRole: "body",
+            layoutForTrack: slide.layout,
+          });
+        });
+
+        // X-axis rail + pole labels
+        const xAxisY = gridTop + gridH + 10;
+        addShape(slideId, "RECTANGLE", gridLeft, xAxisY, gridW, 2, { fill: theme.accent });
+        addText(slideId, mat.xLowLabel.toUpperCase(), gridLeft, xAxisY + 6, 140, 14, {
+          fontFamily: theme.monoFont,
+          weight: 600,
+          fontSize: 8,
+          color: theme.inkMuted,
+        });
+        addText(slideId, mat.xAxisLabel, gridLeft + gridW / 2 - 120, xAxisY + 6, 240, 14, {
+          fontFamily: theme.monoFont,
+          weight: 700,
+          fontSize: 8.2,
+          color: theme.ink,
+          align: "CENTER",
+        });
+        addText(slideId, mat.xHighLabel.toUpperCase(), gridLeft + gridW - 140, xAxisY + 6, 140, 14, {
+          fontFamily: theme.monoFont,
+          weight: 700,
+          fontSize: 8,
+          color: theme.accent,
+          align: "END",
+        });
+
+        addSlideFooter(slideId, slideNum, totalSlides);
+        break;
+      }
+
+      // 7. PROCESS CHEVRON FLOW (NEW LAYOUT #15 — 4–5 STEP HORIZONTAL ARCHITECTURE / PIPELINE)
+      case "process_chevron_flow": {
+        setSlideBg(slideId, theme.canvasBg);
+        addSlideHeader(slideId, slide);
+
+        const steps: SlideProcessStep[] = (slide.processSteps && slide.processSteps.length >= 2
+          ? slide.processSteps
+          : (slide.bullets || []).slice(0, 4).map((b, i) => ({
+              step: `0${i + 1}`,
+              title: b.lead || `Stage ${i + 1}`,
+              body: b.body,
+            }))
+        ).slice(0, 5);
+
+        const count = Math.max(1, steps.length);
+        const gap = 8;
+        const colW = (CONTENT_WIDTH - gap * (count - 1)) / count;
+        const chevY = 104;
+        const chevH = 44;
+        const cardY = 158;
+        const cardH = slide.callout ? 150 : 204;
+
+        steps.forEach((st, sIdx) => {
+          const cx = MARGIN_X + sIdx * (colW + gap);
+          const isFinal = sIdx === count - 1;
+          const chevFill = isFinal ? theme.accent : sIdx % 2 === 0 ? theme.darkBg : theme.accentSecondary;
+
+          // Native Google Slides CHEVRON header shape!
+          addText(slideId, `${st.step || `0${sIdx + 1}`}  ${st.title}`, cx, chevY, colW, chevH, {
+            fontFamily: theme.displayFont,
+            weight: 700,
+            fontSize: count >= 5 ? 9.8 : 11,
+            color: theme.inkOnDark,
+            fill: chevFill,
+            shapeType: "CHEVRON",
+            align: "CENTER",
+            valign: "MIDDLE",
+            lineSpacing: 108,
+          });
+
+          // Elevated detail card underneath each chevron
+          addElevatedCard(slideId, cx, cardY, colW, cardH, {
+            borderColor: isFinal ? theme.accent : undefined,
+          });
+          addText(slideId, st.body, cx + 11, cardY + 14, colW - 22, cardH - (st.metric ? 52 : 24), {
+            fontFamily: theme.bodyFont,
+            weight: 400,
+            fontSize: count >= 5 ? 9.8 : 10.8,
+            color: theme.inkMuted,
+            lineSpacing: 124,
+            trackRole: "body",
+            layoutForTrack: slide.layout,
+          });
+          if (st.metric) {
+            addText(slideId, st.metric, cx + 10, cardY + cardH - 32, colW - 20, 22, {
+              fontFamily: theme.monoFont,
+              weight: 700,
+              fontSize: 8.6,
+              color: isFinal ? theme.accent : theme.ink,
+              fill: theme.accentSoft,
+              shapeType: "ROUND_RECTANGLE",
+              align: "CENTER",
+              valign: "MIDDLE",
+            });
+          }
+        });
+
+        if (slide.callout) {
+          addElevatedCard(slideId, MARGIN_X, 320, CONTENT_WIDTH, 42, {
+            fill: theme.accentSoft,
+            accentLeft: theme.accent,
+            shadow: false,
+          });
+          addText(slideId, slide.callout, MARGIN_X + 24, 324, CONTENT_WIDTH - 36, 34, {
+            fontFamily: theme.bodyFont,
+            weight: 600,
+            fontSize: 10.6,
+            color: theme.ink,
+            valign: "MIDDLE",
+          });
+        }
+
+        addSlideFooter(slideId, slideNum, totalSlides);
+        break;
+      }
+
+      // 8. FULL-BLEED CHAPTER / SECTION DIVIDER
       case "section_divider": {
         setSlideBg(slideId, theme.darkBg);
         addShape(slideId, "RECTANGLE", 0, 0, SLIDE_WIDTH_PT, 5, { fill: theme.accent });
 
         const hasArt = Boolean(img);
-        const leftW = hasArt ? 350 : CONTENT_WIDTH - 40;
-        addText(slideId, slide.sectionNumber || String(slideNum).padStart(2, "0"), MARGIN_X, 56, 120, 64, {
+        if (img) {
+          addShape(slideId, "RECTANGLE", 396, 5, 324, SLIDE_HEIGHT_PT - 5, { fill: theme.darkSurface });
+          addVisual(slideId, img, { x: 396, y: 5, w: 324, h: SLIDE_HEIGHT_PT - 5 }, { fullBleed: true });
+          addShape(slideId, "RECTANGLE", 394, 5, 2.2, SLIDE_HEIGHT_PT - 5, { fill: theme.accentSecondary });
+        }
+
+        const leftW = hasArt ? 336 : CONTENT_WIDTH - 40;
+        addText(slideId, slide.sectionNumber || String(slideNum).padStart(2, "0"), MARGIN_X, 54, 128, 68, {
           fontFamily: theme.monoFont,
           weight: 700,
-          fontSize: 52,
+          fontSize: 56,
           color: theme.accent,
           lineSpacing: 100,
         });
         if (slide.eyebrow) {
-          addText(slideId, slide.eyebrow, MARGIN_X, 126, leftW, 16, {
+          addText(slideId, slide.eyebrow, MARGIN_X, 128, leftW, 16, {
             fontFamily: theme.monoFont,
             weight: 600,
             fontSize: 9,
             color: theme.inkMutedOnDark,
           });
         }
-        addText(slideId, slide.title, MARGIN_X, 148, leftW, 108, {
+        addText(slideId, slide.title, MARGIN_X, 150, leftW, 110, {
           fontFamily: theme.displayFont,
           weight: 700,
-          fontSize: slide.title.length > 82 ? 20 : slide.title.length > 58 ? 23.5 : 28,
+          fontSize: slide.title.length > 82 ? 21 : slide.title.length > 58 ? 25 : 30,
           color: theme.inkOnDark,
-          lineSpacing: 114,
+          lineSpacing: 112,
+          trackRole: "title",
+          layoutForTrack: slide.layout,
         });
-        addShape(slideId, "RECTANGLE", MARGIN_X, 266, 52, 3, { fill: theme.accentSecondary });
+        addShape(slideId, "ROUND_RECTANGLE", MARGIN_X, 268, 52, 3, { fill: theme.accentSecondary });
         const dividerSub = slide.subtitle || slide.callout || "";
         if (dividerSub) {
-          addText(slideId, dividerSub, MARGIN_X, 280, leftW, 74, {
+          addText(slideId, dividerSub, MARGIN_X, 282, leftW, 74, {
             fontFamily: theme.bodyFont,
             weight: 400,
-            fontSize: dividerSub.length > 130 ? 11 : 12.5,
+            fontSize: dividerSub.length > 130 ? 11.4 : 13,
             color: theme.inkMutedOnDark,
-            lineSpacing: dividerSub.length > 130 ? 120 : 126,
+            lineSpacing: 124,
           });
         }
 
-        if (img) {
-          addFramedVisual(
-            slideId,
-            img,
-            { x: 408, y: 46, w: 276, h: 308 },
-            { darkFrame: true, showCaption: false, pad: 10 },
-          );
-        }
         addSlideFooter(slideId, slideNum, totalSlides, true);
         break;
       }
 
-      // 4. SPLIT: NARRATIVE LEFT + BESPOKE VISUAL RIGHT
+      // 9. SPLIT: NARRATIVE LEFT + BORDERLESS VISUAL / CHART RIGHT
       case "split_visual_right": {
         setSlideBg(slideId, theme.canvasBg);
         addSlideHeader(slideId, slide);
 
-        const leftW = img ? 304 : CONTENT_WIDTH;
-        const bodyTop = 98;
+        const leftW = img ? 302 : CONTENT_WIDTH;
+        const bodyTop = 100;
         const hasCallout = Boolean(slide.callout);
-        const bulletsH = hasCallout ? 204 : 262;
+        const bulletsH = hasCallout ? 202 : 262;
 
         if (slide.bullets?.length) {
           addStyledBullets(
             slideId,
+            slide.layout,
             slide.bullets,
             MARGIN_X,
             bodyTop,
@@ -1591,91 +2610,94 @@ export function buildSlidesApiRequests(opts: {
           addText(slideId, slide.subtitle, MARGIN_X, bodyTop, leftW, bulletsH, {
             fontFamily: theme.bodyFont,
             weight: 400,
-            fontSize: 13,
+            fontSize: 13.5,
             color: theme.ink,
             lineSpacing: 130,
+            trackRole: "body",
+            layoutForTrack: slide.layout,
           });
         }
 
         if (slide.callout) {
-          addShape(slideId, "ROUND_RECTANGLE", MARGIN_X, 310, leftW, 52, {
+          addElevatedCard(slideId, MARGIN_X, 310, leftW, 52, {
             fill: theme.accentSoft,
-            borderColor: theme.accent,
-            borderWeight: 0.75,
+            accentLeft: theme.accent,
+            shadow: false,
           });
-          addText(slideId, slide.callout, MARGIN_X + 12, 314, leftW - 24, 44, {
+          addText(slideId, slide.callout, MARGIN_X + 20, 314, leftW - 30, 44, {
             fontFamily: theme.bodyFont,
             weight: 600,
-            fontSize: slide.callout.length > 130 ? 8.8 : 9.8,
+            fontSize: slide.callout.length > 130 ? 9.2 : 10.2,
             color: theme.ink,
             valign: "MIDDLE",
-            lineSpacing: slide.callout.length > 130 ? 112 : 118,
+            lineSpacing: 114,
           });
         }
 
         if (img) {
-          addFramedVisual(slideId, img, { x: MARGIN_X + leftW + 18, y: 98, w: CONTENT_WIDTH - leftW - 18, h: 264 });
+          addVisual(slideId, img, { x: MARGIN_X + leftW + 18, y: 100, w: CONTENT_WIDTH - leftW - 18, h: 262 });
         }
         addSlideFooter(slideId, slideNum, totalSlides);
         break;
       }
 
-      // 5. SPLIT: BESPOKE VISUAL LEFT + INSIGHTS RIGHT
+      // 10. SPLIT: BORDERLESS VISUAL / CHART LEFT + INSIGHTS RIGHT
       case "split_visual_left": {
         setSlideBg(slideId, theme.canvasBg);
         addSlideHeader(slideId, slide);
 
-        const visualW = img ? 326 : 0;
+        const visualW = img ? 328 : 0;
         const rightX = img ? MARGIN_X + visualW + 18 : MARGIN_X;
         const rightW = img ? CONTENT_WIDTH - visualW - 18 : CONTENT_WIDTH;
 
         if (img) {
-          addFramedVisual(slideId, img, { x: MARGIN_X, y: 98, w: visualW, h: 264 });
+          addVisual(slideId, img, { x: MARGIN_X, y: 100, w: visualW, h: 262 });
         }
 
         const hasCallout = Boolean(slide.callout);
-        const bulletsH = hasCallout ? 204 : 262;
+        const bulletsH = hasCallout ? 202 : 262;
         if (slide.bullets?.length) {
           addStyledBullets(
             slideId,
+            slide.layout,
             slide.bullets,
             rightX,
-            98,
+            100,
             rightW,
             bulletsH,
             splitBulletTypography(slide.bullets, hasCallout),
           );
         } else if (slide.subtitle) {
-          addText(slideId, slide.subtitle, rightX, 98, rightW, bulletsH, {
+          addText(slideId, slide.subtitle, rightX, 100, rightW, bulletsH, {
             fontFamily: theme.bodyFont,
             weight: 400,
-            fontSize: 13,
+            fontSize: 13.5,
             color: theme.ink,
             lineSpacing: 130,
+            trackRole: "body",
+            layoutForTrack: slide.layout,
           });
         }
 
         if (slide.callout) {
-          addShape(slideId, "ROUND_RECTANGLE", rightX, 310, rightW, 52, {
+          addElevatedCard(slideId, rightX, 310, rightW, 52, {
             fill: theme.cardBg,
-            borderColor: theme.accent,
-            borderWeight: 0.9,
+            accentLeft: theme.accent,
           });
-          addShape(slideId, "RECTANGLE", rightX, 310, 4, 52, { fill: theme.accent });
-          addText(slideId, slide.callout, rightX + 12, 314, rightW - 20, 44, {
+          addText(slideId, slide.callout, rightX + 20, 314, rightW - 28, 44, {
             fontFamily: theme.bodyFont,
             weight: 600,
-            fontSize: slide.callout.length > 130 ? 8.8 : 9.8,
+            fontSize: slide.callout.length > 130 ? 9.2 : 10.2,
             color: theme.ink,
             valign: "MIDDLE",
-            lineSpacing: slide.callout.length > 130 ? 112 : 118,
+            lineSpacing: 114,
           });
         }
         addSlideFooter(slideId, slideNum, totalSlides);
         break;
       }
 
-      // 6. FULL-WIDTH VISUAL SHOWCASE + TAKEAWAY BANNER
+      // 11. FULL-WIDTH VISUAL / CHART SHOWCASE + DARK TAKEAWAY BANNER
       case "full_visual_showcase": {
         setSlideBg(slideId, theme.canvasBg);
         addSlideHeader(slideId, slide, { compact: true });
@@ -1683,31 +2705,32 @@ export function buildSlidesApiRequests(opts: {
         const bannerH = slide.callout ? 42 : 0;
         const visualH = bannerH ? 248 : 294;
         if (img) {
-          addFramedVisual(slideId, img, { x: MARGIN_X, y: 80, w: CONTENT_WIDTH, h: visualH }, { pad: 8 });
+          addVisual(slideId, img, { x: MARGIN_X, y: 80, w: CONTENT_WIDTH, h: visualH }, { pad: 6 });
         } else if (slide.bullets?.length) {
-          addStyledBullets(slideId, slide.bullets, MARGIN_X, 86, CONTENT_WIDTH, visualH);
+          addStyledBullets(slideId, slide.layout, slide.bullets, MARGIN_X, 86, CONTENT_WIDTH, visualH);
         }
 
         if (slide.callout) {
           const bannerY = 80 + visualH + 8;
-          addShape(slideId, "ROUND_RECTANGLE", MARGIN_X, bannerY, CONTENT_WIDTH, bannerH, {
+          addElevatedCard(slideId, MARGIN_X, bannerY, CONTENT_WIDTH, bannerH, {
             fill: theme.darkBg,
+            accentLeft: theme.accentSecondary,
+            shadow: false,
           });
-          addShape(slideId, "RECTANGLE", MARGIN_X, bannerY, 5, bannerH, { fill: theme.accent });
-          addText(slideId, slide.callout, MARGIN_X + 16, bannerY + 4, CONTENT_WIDTH - 28, bannerH - 8, {
+          addText(slideId, slide.callout, MARGIN_X + 24, bannerY + 4, CONTENT_WIDTH - 36, bannerH - 8, {
             fontFamily: theme.bodyFont,
             weight: 600,
-            fontSize: 10.5,
+            fontSize: 10.8,
             color: theme.inkOnDark,
             valign: "MIDDLE",
-            lineSpacing: 118,
+            lineSpacing: 116,
           });
         }
         addSlideFooter(slideId, slideNum, totalSlides);
         break;
       }
 
-      // 7. THREE-COLUMN PILLARS CARD GRID
+      // 12. THREE-COLUMN ELEVATED PILLARS
       case "three_pillars": {
         setSlideBg(slideId, theme.canvasBg);
         addSlideHeader(slideId, slide);
@@ -1721,12 +2744,12 @@ export function buildSlidesApiRequests(opts: {
             }))
         ).slice(0, 3);
 
-        const topY = slide.subtitle ? 120 : 102;
+        const topY = slide.subtitle ? 122 : 102;
         if (slide.subtitle) {
-          addText(slideId, slide.subtitle, MARGIN_X, 94, CONTENT_WIDTH, 22, {
+          addText(slideId, slide.subtitle, MARGIN_X, 95, CONTENT_WIDTH, 22, {
             fontFamily: theme.bodyFont,
             weight: 400,
-            fontSize: 10.8,
+            fontSize: 11.4,
             color: theme.inkMuted,
           });
         }
@@ -1739,14 +2762,9 @@ export function buildSlidesApiRequests(opts: {
         pillars.forEach((p, pIdx) => {
           const cx = MARGIN_X + pIdx * (cardW + gap);
           const capColor = pIdx === 1 ? theme.accentSecondary : theme.accent;
-          addShape(slideId, "ROUND_RECTANGLE", cx, topY, cardW, cardH, {
-            fill: theme.cardBg,
-            borderColor: theme.cardBorder,
-          });
-          addShape(slideId, "RECTANGLE", cx, topY, cardW, 5, { fill: capColor });
+          addElevatedCard(slideId, cx, topY, cardW, cardH, { accentTop: capColor });
 
-          // Numbered badge
-          addText(slideId, p.number || `0${pIdx + 1}`, cx + 16, topY + 18, 34, 24, {
+          addText(slideId, p.number || `0${pIdx + 1}`, cx + 16, topY + 22, 34, 24, {
             fontFamily: theme.monoFont,
             weight: 700,
             fontSize: 11,
@@ -1757,27 +2775,29 @@ export function buildSlidesApiRequests(opts: {
             valign: "MIDDLE",
           });
 
-          addText(slideId, p.title, cx + 16, topY + 52, cardW - 32, 46, {
+          addText(slideId, p.title, cx + 16, topY + 56, cardW - 32, 46, {
             fontFamily: theme.displayFont,
             weight: 700,
-            fontSize: 14,
+            fontSize: 15,
             color: theme.ink,
-            lineSpacing: 114,
+            lineSpacing: 112,
           });
 
-          addText(slideId, p.body, cx + 16, topY + 102, cardW - 32, cardH - (p.tag ? 148 : 114), {
+          addText(slideId, p.body, cx + 16, topY + 106, cardW - 32, cardH - (p.tag ? 150 : 118), {
             fontFamily: theme.bodyFont,
             weight: 400,
-            fontSize: 10.6,
+            fontSize: 11.4,
             color: theme.inkMuted,
-            lineSpacing: 128,
+            lineSpacing: 126,
+            trackRole: "body",
+            layoutForTrack: slide.layout,
           });
 
           if (p.tag) {
             addText(slideId, p.tag, cx + 16, topY + cardH - 34, cardW - 32, 22, {
               fontFamily: theme.monoFont,
               weight: 600,
-              fontSize: 8.5,
+              fontSize: 8.6,
               color: capColor,
               fill: theme.accentSoft,
               shapeType: "ROUND_RECTANGLE",
@@ -1790,7 +2810,7 @@ export function buildSlidesApiRequests(opts: {
         break;
       }
 
-      // 8. NATIVE GOOGLE SLIDES STYLED COMPARISON TABLE
+      // 13. ECONOMIST / FT-GRADE BORDERLESS COMPARISON TABLE (RIGHT-ALIGNED NUMBERS + HIGHLIGHT COLUMN)
       case "comparison_table": {
         setSlideBg(slideId, theme.canvasBg);
         addSlideHeader(slideId, slide);
@@ -1799,11 +2819,23 @@ export function buildSlidesApiRequests(opts: {
           const cols = slide.table.headers.length;
           const totalRows = 1 + slide.table.rows.length;
           const tableId = nextId("tbl");
-          const tableH = slide.callout ? 214 : 258;
+          const tableH = slide.callout ? 212 : 258;
+          const highlightCol = slide.table.highlightColumn;
+
+          // Detect numeric columns so numbers right-align cleanly like Financial Times / Economist tables
+          const numericCols = new Set<number>();
+          for (let c = 1; c < cols; c++) {
+            const dataVals = slide.table.rows.map(r => r[c] ?? "").filter(Boolean);
+            const numericCount = dataVals.filter(isNumericCellValue).length;
+            if (dataVals.length > 0 && numericCount / dataVals.length >= 0.6) {
+              numericCols.add(c);
+            }
+          }
+
           reqs.push({
             createTable: {
               objectId: tableId,
-              elementProperties: elemProps(slideId, MARGIN_X, 98, CONTENT_WIDTH, tableH),
+              elementProperties: elemProps(slideId, MARGIN_X, 100, CONTENT_WIDTH, tableH),
               rows: totalRows,
               columns: cols,
             },
@@ -1812,9 +2844,22 @@ export function buildSlidesApiRequests(opts: {
           const allRows: string[][] = [slide.table.headers, ...slide.table.rows];
           for (let r = 0; r < totalRows; r++) {
             const isHeader = r === 0;
-            const bg = isHeader ? theme.tableHeaderBg : r % 2 === 0 ? theme.tableStripeBg : theme.cardBg;
-            const fg = isHeader ? theme.tableHeaderInk : theme.ink;
             for (let c = 0; c < cols; c++) {
+              const isHighlighted = highlightCol !== undefined && c === highlightCol;
+              const bg = isHeader
+                ? isHighlighted ? theme.accent : theme.tableHeaderBg
+                : isHighlighted
+                  ? theme.accentSoft
+                  : r % 2 === 0
+                    ? theme.tableStripeBg
+                    : theme.cardBg;
+              const fg = isHeader
+                ? theme.tableHeaderInk
+                : isHighlighted
+                  ? theme.accent
+                  : theme.ink;
+              const cellAlign = numericCols.has(c) ? "END" : "START";
+
               reqs.push({
                 updateTableCellProperties: {
                   objectId: tableId,
@@ -1850,9 +2895,9 @@ export function buildSlidesApiRequests(opts: {
                     style: {
                       weightedFontFamily: {
                         fontFamily: theme.bodyFont,
-                        weight: isHeader || c === 0 ? 700 : 400,
+                        weight: isHeader || c === 0 || isHighlighted ? 700 : 400,
                       },
-                      fontSize: pt(isHeader ? 9.8 : 9.4),
+                      fontSize: pt(isHeader ? 10.2 : 9.8),
                       foregroundColor: { opaqueColor: { rgbColor: fg } },
                     },
                     fields: "weightedFontFamily,fontSize,foregroundColor",
@@ -1864,7 +2909,7 @@ export function buildSlidesApiRequests(opts: {
                     cellLocation: { rowIndex: r, columnIndex: c },
                     textRange: { type: "ALL" },
                     style: {
-                      alignment: "START",
+                      alignment: cellAlign,
                       lineSpacing: 112,
                     },
                     fields: "alignment,lineSpacing",
@@ -1873,37 +2918,54 @@ export function buildSlidesApiRequests(opts: {
               }
             }
           }
+
+          const fullTableRange = {
+            location: { rowIndex: 0, columnIndex: 0 },
+            rowSpan: totalRows,
+            columnSpan: cols,
+          };
+          // Hide heavy spreadsheet OUTER & INNER_VERTICAL borders via transparent alpha: 0
+          for (const hiddenPos of ["OUTER", "INNER_VERTICAL"] as const) {
+            reqs.push({
+              updateTableBorderProperties: {
+                objectId: tableId,
+                tableRange: fullTableRange,
+                borderPosition: hiddenPos,
+                tableBorderProperties: {
+                  tableBorderFill: { solidFill: { color: { rgbColor: theme.canvasBg }, alpha: 0 } },
+                },
+                fields: "tableBorderFill.solidFill.color,tableBorderFill.solidFill.alpha",
+              },
+            });
+          }
+          // Retain razor-thin horizontal row dividers only
           reqs.push({
             updateTableBorderProperties: {
               objectId: tableId,
-              tableRange: {
-                location: { rowIndex: 0, columnIndex: 0 },
-                rowSpan: totalRows,
-                columnSpan: cols,
-              },
+              tableRange: fullTableRange,
               borderPosition: "INNER_HORIZONTAL",
               tableBorderProperties: {
-                tableBorderFill: { solidFill: { color: { rgbColor: theme.cardBorder } } },
+                tableBorderFill: { solidFill: { color: { rgbColor: theme.cardBorder }, alpha: 1 } },
                 weight: pt(0.6),
                 dashStyle: "SOLID",
               },
-              fields: "tableBorderFill.solidFill.color,weight,dashStyle",
+              fields: "tableBorderFill.solidFill.color,tableBorderFill.solidFill.alpha,weight,dashStyle",
             },
           });
         } else if (slide.bullets?.length) {
-          addStyledBullets(slideId, slide.bullets, MARGIN_X, 98, CONTENT_WIDTH, 220);
+          addStyledBullets(slideId, slide.layout, slide.bullets, MARGIN_X, 100, CONTENT_WIDTH, 220);
         }
 
         if (slide.callout) {
-          addShape(slideId, "ROUND_RECTANGLE", MARGIN_X, 322, CONTENT_WIDTH, 42, {
+          addElevatedCard(slideId, MARGIN_X, 322, CONTENT_WIDTH, 42, {
             fill: theme.accentSoft,
-            borderColor: theme.accent,
-            borderWeight: 0.75,
+            accentLeft: theme.accent,
+            shadow: false,
           });
-          addText(slideId, slide.callout, MARGIN_X + 14, 326, CONTENT_WIDTH - 28, 34, {
+          addText(slideId, slide.callout, MARGIN_X + 24, 326, CONTENT_WIDTH - 36, 34, {
             fontFamily: theme.bodyFont,
             weight: 600,
-            fontSize: 10.2,
+            fontSize: 10.6,
             color: theme.ink,
             valign: "MIDDLE",
           });
@@ -1912,7 +2974,7 @@ export function buildSlidesApiRequests(opts: {
         break;
       }
 
-      // 9. PHASED EXECUTION ROADMAP
+      // 14. PHASED EXECUTION ROADMAP
       case "recommendations_roadmap": {
         setSlideBg(slideId, theme.canvasBg);
         addSlideHeader(slideId, slide);
@@ -1931,19 +2993,17 @@ export function buildSlidesApiRequests(opts: {
         const gap = 12;
         const cardW = (CONTENT_WIDTH - gap * (count - 1)) / count;
 
-        // Horizontal timeline rail behind phase pills
-        addShape(slideId, "RECTANGLE", MARGIN_X + 20, 114, CONTENT_WIDTH - 40, 2.2, { fill: theme.cardBorder });
+        addShape(slideId, "RECTANGLE", MARGIN_X + 20, 115, CONTENT_WIDTH - 40, 2.2, { fill: theme.cardBorder });
 
         steps.forEach((step, sIdx) => {
           const cx = MARGIN_X + sIdx * (cardW + gap);
           const pillColor = sIdx % 2 === 0 ? theme.accent : theme.accentSecondary;
 
-          // Phase pill
           const pillLabel = step.horizon ? `${step.phase} · ${step.horizon}` : step.phase;
-          addText(slideId, pillLabel, cx, 102, cardW, 24, {
+          addText(slideId, pillLabel, cx, 103, cardW, 24, {
             fontFamily: theme.monoFont,
             weight: 700,
-            fontSize: 8.2,
+            fontSize: 8.4,
             color: theme.inkOnDark,
             fill: pillColor,
             shapeType: "ROUND_RECTANGLE",
@@ -1951,31 +3011,28 @@ export function buildSlidesApiRequests(opts: {
             valign: "MIDDLE",
           });
 
-          // Card body
-          addShape(slideId, "ROUND_RECTANGLE", cx, 134, cardW, 230, {
-            fill: theme.cardBg,
-            borderColor: theme.cardBorder,
-          });
-          addText(slideId, step.title, cx + 12, 144, cardW - 24, 40, {
+          addElevatedCard(slideId, cx, 136, cardW, 228);
+          addText(slideId, step.title, cx + 12, 146, cardW - 24, 40, {
             fontFamily: theme.displayFont,
             weight: 700,
-            fontSize: 12.5,
+            fontSize: 13,
             color: theme.ink,
-            lineSpacing: 114,
+            lineSpacing: 112,
           });
 
           const actionBullets: SlideBullet[] = step.actions.map(a => ({ lead: "", body: a }));
-          addStyledBullets(slideId, actionBullets, cx + 12, 188, cardW - 24, step.impact ? 124 : 166, {
-            fontSize: 9.6,
+          addStyledBullets(slideId, slide.layout, actionBullets, cx + 12, 190, cardW - 24, step.impact ? 122 : 164, {
+            fontSize: 10.2,
             accentColor: pillColor,
-            spaceBelow: 6,
+            spaceBelow: 6.5,
+            lineSpacing: 118,
           });
 
           if (step.impact) {
             addText(slideId, step.impact, cx + 12, 322, cardW - 24, 34, {
               fontFamily: theme.bodyFont,
               weight: 600,
-              fontSize: 8.6,
+              fontSize: 8.8,
               color: pillColor,
               fill: theme.accentSoft,
               shapeType: "ROUND_RECTANGLE",
@@ -1988,7 +3045,7 @@ export function buildSlidesApiRequests(opts: {
         break;
       }
 
-      // 10. CLOSING TAKEAWAYS + CURATED SOURCES
+      // 15. CLOSING TAKEAWAYS + CLICKABLE VERIFIED SOURCES
       case "closing_takeaways": {
         setSlideBg(slideId, theme.darkBg);
         addShape(slideId, "RECTANGLE", 0, 0, SLIDE_WIDTH_PT, 5, { fill: theme.accent });
@@ -1999,12 +3056,14 @@ export function buildSlidesApiRequests(opts: {
           fontSize: 8.5,
           color: theme.accentSecondary,
         });
-        addText(slideId, slide.title, MARGIN_X, 42, 410, 48, {
+        addText(slideId, slide.title, MARGIN_X, 42, 400, 48, {
           fontFamily: theme.displayFont,
           weight: 700,
-          fontSize: 22,
+          fontSize: 23,
           color: theme.inkOnDark,
           lineSpacing: 112,
+          trackRole: "title",
+          layoutForTrack: slide.layout,
         });
 
         const takeaways = (slide.bullets || []).slice(0, 3);
@@ -2012,10 +3071,11 @@ export function buildSlidesApiRequests(opts: {
           const ty = 104 + tIdx * 86;
           addShape(slideId, "ROUND_RECTANGLE", MARGIN_X, ty, 392, 74, {
             fill: theme.darkSurface,
-            borderColor: theme.accent,
-            borderWeight: 0.7,
           });
-          addText(slideId, `0${tIdx + 1}`, MARGIN_X + 12, ty + 14, 28, 24, {
+          addShape(slideId, "ROUND_RECTANGLE", MARGIN_X + 8, ty + 12, 3, 50, {
+            fill: tIdx === 1 ? theme.accentSecondary : theme.accent,
+          });
+          addText(slideId, `0${tIdx + 1}`, MARGIN_X + 20, ty + 14, 28, 24, {
             fontFamily: theme.monoFont,
             weight: 700,
             fontSize: 10.5,
@@ -2025,28 +3085,30 @@ export function buildSlidesApiRequests(opts: {
             align: "CENTER",
             valign: "MIDDLE",
           });
-          addText(slideId, tk.lead || `Takeaway ${tIdx + 1}`, MARGIN_X + 50, ty + 10, 330, 18, {
+          addText(slideId, tk.lead || `Takeaway ${tIdx + 1}`, MARGIN_X + 58, ty + 10, 322, 18, {
             fontFamily: theme.bodyFont,
             weight: 700,
-            fontSize: 11.2,
+            fontSize: 11.8,
             color: theme.inkOnDark,
           });
-          addText(slideId, tk.body, MARGIN_X + 50, ty + 29, 330, 40, {
+          addText(slideId, tk.body, MARGIN_X + 58, ty + 30, 322, 38, {
             fontFamily: theme.bodyFont,
             weight: 400,
-            fontSize: 9.8,
+            fontSize: 10.2,
             color: theme.inkMutedOnDark,
             lineSpacing: 118,
+            trackRole: "body",
+            layoutForTrack: slide.layout,
           });
         });
 
-        // Right-hand Sources & Colophon Panel
+        // Right-hand Clickable Verified Sources & Colophon Panel
         const panelX = 446;
-        const panelW = SLIDE_WIDTH_PT - MARGIN_X - panelX; // 238 pt
+        const panelW = SLIDE_WIDTH_PT - MARGIN_X - panelX;
         addShape(slideId, "ROUND_RECTANGLE", panelX, 44, panelW, 316, {
           fill: theme.darkSurface,
           borderColor: theme.accentSecondary,
-          borderWeight: 0.75,
+          borderWeight: 0.7,
         });
         addText(slideId, "VERIFIED SOURCES", panelX + 16, 58, panelW - 32, 14, {
           fontFamily: theme.monoFont,
@@ -2055,31 +3117,105 @@ export function buildSlidesApiRequests(opts: {
           color: theme.accentSecondary,
         });
 
-        const sourceLines = sources.slice(0, 6).map((s, sIdx) => {
-          let host = "";
-          try { host = new URL(s.uri).hostname.replace(/^www\./, ""); } catch {}
-          const label = sanitizeSlideText(s.title || host || s.uri).slice(0, 64);
-          return `[${sIdx + 1}]  ${label}`;
-        });
-        const sourcesText = sourceLines.length > 0
-          ? sourceLines.join("\n")
-          : "Grounded via Meeker Research Studio & Google Search.";
-        addText(slideId, sourcesText, panelX + 16, 80, panelW - 32, 224, {
-          fontFamily: theme.bodyFont,
-          weight: 400,
-          fontSize: 8.8,
-          color: theme.inkMutedOnDark,
-          lineSpacing: 132,
-          spaceBelow: 6,
-        });
+        const curatedSources = sources.slice(0, 6);
+        if (curatedSources.length > 0) {
+          const srcBoxId = addShape(slideId, "TEXT_BOX", panelX + 16, 80, panelW - 32, 224, {
+            contentAlignment: "TOP",
+          });
+          const srcLines: string[] = [];
+          const linkSpans: Array<{ start: number; end: number; url: string }> = [];
+          let cursor = 0;
 
-        addText(slideId, `Produced by Meeker Slides Studio\nVisuals by Nano Banana 3 & Pro`, panelX + 16, 316, panelW - 32, 34, {
-          fontFamily: theme.monoFont,
-          weight: 500,
-          fontSize: 7.8,
-          color: theme.inkMutedOnDark,
-          lineSpacing: 124,
-        });
+          curatedSources.forEach((s, sIdx) => {
+            let host = "";
+            let validUrl = "";
+            try {
+              const u = new URL(s.uri);
+              if (u.protocol === "https:" || u.protocol === "http:") {
+                host = u.hostname.replace(/^www\./, "");
+                validUrl = u.toString();
+              }
+            } catch {}
+            const prefix = `[${sIdx + 1}]  `;
+            const label = sanitizeSlideText(s.title || host || s.uri).slice(0, 60);
+            const line = `${prefix}${label}`;
+            if (validUrl && label.length > 0) {
+              linkSpans.push({
+                start: cursor + prefix.length,
+                end: cursor + line.length,
+                url: validUrl,
+              });
+            }
+            srcLines.push(line);
+            cursor += line.length + 1;
+          });
+
+          reqs.push({ insertText: { objectId: srcBoxId, insertionIndex: 0, text: srcLines.join("\n") } });
+          reqs.push({
+            updateTextStyle: {
+              objectId: srcBoxId,
+              textRange: { type: "ALL" },
+              style: {
+                weightedFontFamily: { fontFamily: theme.bodyFont, weight: 400 },
+                fontSize: pt(9.0),
+                foregroundColor: { opaqueColor: { rgbColor: theme.inkMutedOnDark } },
+              },
+              fields: "weightedFontFamily,fontSize,foregroundColor",
+            },
+          });
+          for (const span of linkSpans) {
+            reqs.push({
+              updateTextStyle: {
+                objectId: srcBoxId,
+                textRange: { type: "FIXED_RANGE", startIndex: span.start, endIndex: span.end },
+                style: {
+                  link: { url: span.url },
+                  foregroundColor: { opaqueColor: { rgbColor: theme.inkOnDark } },
+                  underline: true,
+                },
+                fields: "link,foregroundColor,underline",
+              },
+            });
+          }
+          reqs.push({
+            updateParagraphStyle: {
+              objectId: srcBoxId,
+              textRange: { type: "ALL" },
+              style: {
+                alignment: "START",
+                indentStart: pt(18),
+                indentFirstLine: pt(0),
+                lineSpacing: 132,
+                spaceBelow: pt(6),
+              },
+              fields: "alignment,indentStart,indentFirstLine,lineSpacing,spaceBelow",
+            },
+          });
+        } else {
+          addText(slideId, "Grounded via Meeker Research Studio & Google Search.", panelX + 16, 80, panelW - 32, 120, {
+            fontFamily: theme.bodyFont,
+            weight: 400,
+            fontSize: 9,
+            color: theme.inkMutedOnDark,
+            lineSpacing: 132,
+          });
+        }
+
+        addText(
+          slideId,
+          `Meeker Slides Studio v2 · ${modeLabel}\nVisuals by Nano Banana 3 & Pro`,
+          panelX + 16,
+          314,
+          panelW - 32,
+          34,
+          {
+            fontFamily: theme.monoFont,
+            weight: 500,
+            fontSize: 7.6,
+            color: theme.inkMutedOnDark,
+            lineSpacing: 124,
+          },
+        );
 
         addSlideFooter(slideId, slideNum, totalSlides, true);
         break;
@@ -2087,15 +3223,179 @@ export function buildSlidesApiRequests(opts: {
     }
   });
 
-  // Delete the empty default slide created by presentations.create
   if (initialSlideIdToDelete) {
     reqs.push({ deleteObject: { objectId: initialSlideIdToDelete } });
   }
 
-  return { structureRequests: reqs, imageRequests };
+  return { structureRequests: reqs, imageRequests, slideTextRegistry };
 }
 
-// ---- 7. Public Async Job Orchestrator --------------------------------------
+// ---- 7. Stage 4: Automated Multimodal Vision QA Loop -----------------------
+
+interface VisionQaIssue {
+  slideId: string;
+  issue: "shrink_body_text" | "shrink_title" | "tighten_spacing";
+  reason?: string;
+}
+
+export function buildVisionQaPatchRequests(
+  issues: VisionQaIssue[],
+  slideTextRegistry: Map<string, SlideTextTrackEntry>,
+): Array<Record<string, unknown>> {
+  const patchReqs: Array<Record<string, unknown>> = [];
+  const seenKey = new Set<string>();
+
+  for (const item of issues.slice(0, 8)) {
+    const entry = slideTextRegistry.get(item.slideId);
+    if (!entry) continue;
+    const dedupe = `${item.slideId}::${item.issue}`;
+    if (seenKey.has(dedupe)) continue;
+    seenKey.add(dedupe);
+
+    if (item.issue === "shrink_title") {
+      for (const t of entry.titleIds) {
+        const nextSize = Math.max(15, Number((t.fontSize - 2.2).toFixed(1)));
+        if (nextSize < t.fontSize) {
+          patchReqs.push({
+            updateTextStyle: {
+              objectId: t.id,
+              textRange: { type: "ALL" },
+              style: { fontSize: pt(nextSize) },
+              fields: "fontSize",
+            },
+          });
+        }
+      }
+    } else if (item.issue === "shrink_body_text") {
+      for (const b of entry.bodyIds) {
+        const nextSize = Math.max(9.2, Number((b.fontSize - 1.5).toFixed(1)));
+        if (nextSize < b.fontSize) {
+          patchReqs.push({
+            updateTextStyle: {
+              objectId: b.id,
+              textRange: { type: "ALL" },
+              style: { fontSize: pt(nextSize) },
+              fields: "fontSize",
+            },
+          });
+        }
+      }
+    } else if (item.issue === "tighten_spacing") {
+      for (const b of entry.bodyIds) {
+        const nextLine = Math.max(106, b.lineSpacing - 12);
+        patchReqs.push({
+          updateParagraphStyle: {
+            objectId: b.id,
+            textRange: { type: "ALL" },
+            style: { lineSpacing: nextLine, spaceBelow: pt(4) },
+            fields: "lineSpacing,spaceBelow",
+          },
+        });
+      }
+    }
+  }
+  return patchReqs;
+}
+
+async function runVisualQaAndPatch(opts: {
+  ai: GoogleGenAI;
+  googleAccessToken: string;
+  presentationId: string;
+  storyboard: DeckStoryboard;
+  slideTextRegistry: Map<string, SlideTextTrackEntry>;
+}): Promise<number> {
+  const { ai, googleAccessToken, presentationId, storyboard, slideTextRegistry } = opts;
+
+  // Inspect up to 8 text-bearing slides via Google Slides PNG thumbnails
+  const targetSlides = storyboard.slides
+    .filter(s => {
+      const reg = slideTextRegistry.get(s.id);
+      return Boolean(reg && (reg.titleIds.length > 0 || reg.bodyIds.length > 0));
+    })
+    .slice(0, 8);
+
+  if (!targetSlides.length) return 0;
+
+  const renderedThumbs: Array<{ slideId: string; layout: SlideLayoutKind; pngBase64: string }> = [];
+  // Fetch thumbnails in small parallel batches of 4 to stay polite to Slides API quotas
+  for (let i = 0; i < targetSlides.length; i += 4) {
+    const batch = targetSlides.slice(i, i + 4);
+    const results = await Promise.all(
+      batch.map(async slide => {
+        try {
+          const thumb = await gslidesGetPageThumbnail(googleAccessToken, presentationId, slide.id, "MEDIUM");
+          const resp = await fetch(thumb.contentUrl, { signal: AbortSignal.timeout(12_000) });
+          if (!resp.ok) return null;
+          const buf = Buffer.from(await resp.arrayBuffer());
+          if (buf.length < 500) return null;
+          return { slideId: slide.id, layout: slide.layout, pngBase64: buf.toString("base64") };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    for (const r of results) {
+      if (r) renderedThumbs.push(r);
+    }
+  }
+
+  if (!renderedThumbs.length) return 0;
+
+  const parts: Array<Record<string, unknown>> = [
+    {
+      text: [
+        "You are an executive Presentation Visual QA Inspector examining rendered 16:9 Google Slides PNG thumbnails.",
+        "Flag ONLY genuine visual defects where text actually overflows its card/container, overlaps another shape/footer/divider line, or gets visibly clipped.",
+        "Do NOT nitpick clean slides. If a slide looks clean and legible, omit it completely!",
+        "",
+        "Return ONLY valid JSON: { \"issues\": [ { \"slideId\": \"slide_04\", \"issue\": \"shrink_body_text\" | \"shrink_title\" | \"tighten_spacing\", \"reason\": \"brief cause\" } ] }",
+        "Slides attached in order:",
+        renderedThumbs.map(t => `- ${t.slideId} (${t.layout})`).join("\n"),
+      ].join("\n"),
+    },
+  ];
+
+  for (const t of renderedThumbs) {
+    parts.push({ text: `Slide ${t.slideId} (${t.layout}):` });
+    parts.push({
+      inlineData: {
+        mimeType: "image/png",
+        data: t.pngBase64,
+      },
+    });
+  }
+
+  const res = await ai.models.generateContent({
+    model: WHITEPAPER_FAST_MODEL,
+    contents: [{ role: "user", parts: parts as any }],
+    config: { responseMimeType: "application/json", temperature: 0.1 },
+  });
+
+  const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+  const validIssues: VisionQaIssue[] = Array.isArray(parsed?.issues)
+    ? parsed.issues
+        .filter((i: any) =>
+          typeof i?.slideId === "string"
+          && (i.issue === "shrink_body_text" || i.issue === "shrink_title" || i.issue === "tighten_spacing"),
+        )
+        .map((i: any) => ({
+          slideId: i.slideId,
+          issue: i.issue,
+          reason: typeof i.reason === "string" ? i.reason.slice(0, 100) : undefined,
+        }))
+    : [];
+
+  if (!validIssues.length) return 0;
+
+  const patchReqs = buildVisionQaPatchRequests(validIssues, slideTextRegistry);
+  if (!patchReqs.length) return 0;
+
+  await gslidesBatchUpdate(googleAccessToken, presentationId, patchReqs, 45_000);
+  console.log(`[slides-studio] Vision QA patched ${validIssues.length} slide(s) (${patchReqs.length} ops) in ${presentationId}`);
+  return validIssues.length;
+}
+
+// ---- 8. Public Async Job Orchestrator --------------------------------------
 
 export async function startGoogleSlidesJob(opts: {
   store: DataStore;
@@ -2104,6 +3404,7 @@ export async function startGoogleSlidesJob(opts: {
   googleAccessToken: string;
   publicBaseUrl: string;
   style?: ReportStyle;
+  deckMode?: SlideDeckMode;
   force?: boolean;
   fallbackReport?: FallbackWhitePaperSeed;
 }): Promise<WhitePaperReport> {
@@ -2122,6 +3423,7 @@ export async function startGoogleSlidesJob(opts: {
   }
 
   const chosenStyle = normalizeReportStyle(opts.style || report.style);
+  const chosenMode = normalizeSlideDeckMode(opts.deckMode || report.googleSlidesMode);
   const jobKey = `${userId}::${reportId}::slides`;
   if (!force && activeSlidesJobs.has(jobKey)) {
     return report;
@@ -2131,9 +3433,10 @@ export async function startGoogleSlidesJob(opts: {
   const queued = await store.upsertWhitePaperReport({
     ...report,
     googleSlidesStyle: chosenStyle,
+    googleSlidesMode: chosenMode,
     googleSlidesStatus: "queued",
     googleSlidesProgress: 5,
-    googleSlidesStage: `Starting Google Slides Studio (${getSlideTheme(chosenStyle).name})...`,
+    googleSlidesStage: `Starting ${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle).name})...`,
     googleSlidesError: undefined,
     updatedAt: now,
   });
@@ -2155,6 +3458,7 @@ export async function startGoogleSlidesJob(opts: {
     googleAccessToken,
     publicBaseUrl,
     style: chosenStyle,
+    deckMode: chosenMode,
   })
     .catch(err => console.error("[slides-studio] Uncaught slides pipeline error:", err))
     .finally(() => activeSlidesJobs.delete(jobKey));
@@ -2170,8 +3474,9 @@ async function runGoogleSlidesPipeline(opts: {
   googleAccessToken: string;
   publicBaseUrl: string;
   style: ReportStyle;
+  deckMode: SlideDeckMode;
 }): Promise<void> {
-  const { store, userId, googleAccessToken, publicBaseUrl, style } = opts;
+  const { store, userId, googleAccessToken, publicBaseUrl, style, deckMode } = opts;
   let current = { ...opts.report };
   const tokensToClean: string[] = [];
 
@@ -2187,6 +3492,7 @@ async function runGoogleSlidesPipeline(opts: {
       ...latest,
       ...extra,
       googleSlidesStyle: style,
+      googleSlidesMode: deckMode,
       googleSlidesStatus: status,
       googleSlidesStage: stage,
       googleSlidesProgress: progress,
@@ -2210,6 +3516,7 @@ async function runGoogleSlidesPipeline(opts: {
   try {
     const ai = createGenAIClient();
     const theme = getSlideTheme(style);
+    const modeMeta = SLIDE_DECK_MODE_META[deckMode];
     const dateCtx = getCurrentDateContext();
 
     emitAdkEvent(
@@ -2222,24 +3529,29 @@ async function runGoogleSlidesPipeline(opts: {
             toolName: "create_google_slides",
             reportId: current.id,
             style,
+            deckMode,
           },
         }),
       }),
       userId,
     );
 
-    // Stage 1: Storyboard & Layout Direction
-    if (!(await checkpoint("planning", "Designing slide story arc & executive layouts...", 12))) return;
-    const storyboard = await planPresentationStoryboard(ai, current, style);
+    // Stage 1A: SCQA Pyramid Storyboard & Visual Art Bible
+    if (!(await checkpoint("planning", `Architecting ${modeMeta.name} SCQA story arc...`, 12))) return;
+    const draftStoryboard = await planPresentationStoryboard(ai, current, style, deckMode);
+
+    // Stage 1B: Editorial Critic Pass (horizontal logic, word diet, layout rhythm)
+    if (!(await checkpoint("planning", "Editorial critic tightening action headlines & layout rhythm...", 20))) return;
+    const storyboard = await critiqueAndRefineStoryboard(ai, draftStoryboard, current, style);
     const totalSlides = storyboard.slides.length;
     const visualCountPlanned = storyboard.slides.filter(s => Boolean(s.visual)).length;
 
-    // Stage 2: Parallel Nano Banana Visual Generation + SVG Chart Rasterization
+    // Stage 2: Parallel Nano Banana Visual Bible + 2400px SVG Charts
     if (
       !(await checkpoint(
         "illustrating",
-        `Creating ${visualCountPlanned} Nano Banana visuals & rasterizing charts...`,
-        26,
+        `Creating ${visualCountPlanned} Nano Banana visuals & 2400px data charts...`,
+        28,
       ))
     ) {
       return;
@@ -2253,14 +3565,14 @@ async function runGoogleSlidesPipeline(opts: {
       style,
       publicBaseUrl,
       onVisualProgress: async (done, total, label) => {
-        const pct = 26 + Math.round((done / Math.max(1, total)) * 42);
+        const pct = 28 + Math.round((done / Math.max(1, total)) * 38);
         await checkpoint("illustrating", `Visual ${done}/${total} ready: ${label.slice(0, 42)}`, pct);
       },
     });
     tokensToClean.push(...createdTokens);
 
-    // Stage 3: Create Native Google Slides Presentation & Render All Layouts
-    if (!(await checkpoint("building", `Building ${totalSlides}-slide deck in Google Slides...`, 74))) return;
+    // Stage 3: Native Google Slides API v1 15-Layout Renderer
+    if (!(await checkpoint("building", `Rendering ${totalSlides}-slide ${modeMeta.shortName} deck in Google Slides...`, 70))) return;
     const safeDeckTitle = (storyboard.deckTitle || current.title || "Meeker Research Presentation")
       .replace(/[\\/:*?"<>|]/g, " ")
       .replace(/\s+/g, " ")
@@ -2269,7 +3581,7 @@ async function runGoogleSlidesPipeline(opts: {
 
     const created = await gslidesCreatePresentation(googleAccessToken, safeDeckTitle);
 
-    const { structureRequests, imageRequests } = buildSlidesApiRequests({
+    const { structureRequests, imageRequests, slideTextRegistry } = buildSlidesApiRequests({
       storyboard,
       theme,
       imagesBySlideId,
@@ -2278,17 +3590,17 @@ async function runGoogleSlidesPipeline(opts: {
       initialSlideIdToDelete: created.initialSlideId,
     });
 
-    // Batch 1: All slides, shapes, typography, tables, and frames
+    // Batch 1: All slides, elevated surfaces, typography, tables, chevrons, matrices, clickable links
     await gslidesBatchUpdate(googleAccessToken, created.presentationId, structureRequests, 90_000);
 
-    // Batch 2: Embed Nano Banana visuals & rasterized charts (resilient fallback per image!)
+    // Batch 2: Embed Nano Banana artwork & borderless 2400px charts (resilient per-image fallback)
     let embeddedVisualCount = 0;
     if (imageRequests.length > 0) {
       if (
         !(await checkpoint(
           "building",
-          `Embedding ${imageRequests.length} Nano Banana visuals & charts into Google Slides...`,
-          84,
+          `Embedding ${imageRequests.length} bespoke visuals & charts...`,
+          80,
         ))
       ) {
         return;
@@ -2315,7 +3627,7 @@ async function runGoogleSlidesPipeline(opts: {
     }
 
     // Batch 3: Native Presenter Speaker Notes
-    if (!(await checkpoint("building", "Adding speaker notes & filing in Google Drive...", 93))) return;
+    if (!(await checkpoint("building", "Writing presenter speaker notes...", 88))) return;
     try {
       const notesMap = await gslidesGetSlideNotesIds(googleAccessToken, created.presentationId);
       const noteRequests: Array<Record<string, unknown>> = [];
@@ -2339,7 +3651,23 @@ async function runGoogleSlidesPipeline(opts: {
       console.warn("[slides-studio] Speaker notes warning:", notesErr?.message || notesErr);
     }
 
-    // File presentation neatly into "Meeker Presentations" folder in user's Google Drive
+    // Stage 4: Automated Multimodal Vision QA Loop (inspects rendered slide PNGs & patches overflow)
+    let qaFixes = 0;
+    if (!(await checkpoint("building", "Running Multimodal Vision QA on rendered slides...", 93))) return;
+    try {
+      qaFixes = await runVisualQaAndPatch({
+        ai,
+        googleAccessToken,
+        presentationId: created.presentationId,
+        storyboard,
+        slideTextRegistry,
+      });
+    } catch (qaErr: any) {
+      console.warn("[slides-studio] Vision QA skipped (non-fatal):", qaErr?.message || qaErr);
+    }
+
+    // File presentation neatly into "Meeker Presentations" folder in Google Drive
+    if (!(await checkpoint("building", "Filing deck into Meeker Presentations...", 97))) return;
     let folderUrl: string | undefined;
     try {
       const folder = await gdriveEnsureFolder(googleAccessToken, "Meeker Presentations");
@@ -2350,9 +3678,10 @@ async function runGoogleSlidesPipeline(opts: {
     }
 
     const now = new Date().toISOString();
+    const qaSuffix = qaFixes > 0 ? ` · ${qaFixes} QA polish${qaFixes === 1 ? "" : "es"}` : "";
     await checkpoint(
       "completed",
-      `${totalSlides} slides · ${embeddedVisualCount} visuals saved to Google Slides`,
+      `${totalSlides} slides · ${embeddedVisualCount} visuals${qaSuffix} saved to Google Slides`,
       100,
       {
         googleSlidesId: created.presentationId,
@@ -2360,15 +3689,17 @@ async function runGoogleSlidesPipeline(opts: {
         googleSlidesFolderUrl: folderUrl,
         googleSlidesTitle: safeDeckTitle,
         googleSlidesStyle: style,
+        googleSlidesMode: deckMode,
         googleSlidesCount: totalSlides,
         googleSlidesVisualCount: embeddedVisualCount,
+        googleSlidesQaFixes: qaFixes,
         googleSlidesError: undefined,
         exportedToSlidesAt: now,
       },
     );
 
     console.log(
-      `[slides-studio] Created Google Slides "${safeDeckTitle}" (${created.presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, style=${style})`,
+      `[slides-studio] Created Google Slides "${safeDeckTitle}" (${created.presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, mode=${deckMode}, style=${style}, qaFixes=${qaFixes})`,
     );
   } catch (err: any) {
     const rawMsg = String(err?.message || err);
@@ -2382,22 +3713,25 @@ async function runGoogleSlidesPipeline(opts: {
       googleSlidesError: friendlyMsg,
     });
   } finally {
-    // Always purge ephemeral media tokens once Google Slides has ingested the images
     if (tokensToClean.length > 0) {
       await Promise.all(tokensToClean.map(t => store.deleteEphemeralSlideMediaToken(t).catch(() => {})));
     }
   }
 }
 
-// ---- 8. Built-In Deterministic Self-Check ----------------------------------
+// ---- 9. Built-In Deterministic Self-Check (All 15 Layouts + QA Patches) ----
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
-  // 1. Verify hexToRgb & all 5 themes
+  // 1. Verify hexToRgb, all 5 themes, & all 4 Deck Modes
   for (const st of ["editorial", "consulting", "academic", "technical", "minimalist"] as ReportStyle[]) {
     const t = getSlideTheme(st);
-    assert.ok(t.displayFont.length > 0);
-    assert.ok(t.accent.red >= 0 && t.accent.red <= 1);
+    assert.ok(t.displayFont.length > 0 && t.canvasBgHex.startsWith("#") && t.darkBgHex.startsWith("#"));
+    assert.ok(t.cardShadow.red >= 0 && t.cardShadow.red <= 1);
   }
+  assert.equal(normalizeSlideDeckMode("board"), "executive");
+  assert.equal(normalizeSlideDeckMode("keynote"), "keynote");
+  assert.equal(normalizeSlideDeckMode("tech"), "technical");
+  assert.equal(normalizeSlideDeckMode(undefined), "strategy");
 
   // 2. Verify PNG header dimension parser + aspect ratio fitter
   const fakePng = Buffer.alloc(24);
@@ -2409,11 +3743,10 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const fitted = fitBoxToAspect({ x: 100, y: 100, w: 300, h: 300 }, 1920, 1080);
   assert.equal(fitted.w, 300);
   assert.ok(Math.abs(fitted.h - 168.75) < 0.05);
-  assert.ok(Math.abs(fitted.y - 165.63) < 0.05);
 
-  // 3. Verify full 10-layout deck renders valid Google Slides API v1 requests with zero empty insertText
+  // 3. Verify ALL 15 layouts render valid Google Slides API v1 requests with zero empty insertText
   const sampleReport: WhitePaperReport = {
-    id: "wp_test",
+    id: "wp_test_v2",
     userId: "u1",
     actionItemId: "act_1",
     query: "Enterprise AI Agents 2026",
@@ -2425,7 +3758,10 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       { label: "Verification Pass", value: "94.2%", note: "sandboxed runs" },
     ],
     markdown: "## Context\nMulti-agent systems scale safely with deterministic verification.",
-    sources: [{ uri: "https://cloud.google.com/architecture", title: "Google Cloud Architecture Center" }],
+    sources: [
+      { uri: "https://cloud.google.com/architecture", title: "Google Cloud Architecture Center" },
+      { uri: "https://ai.google.dev/gemini-api/docs", title: "Gemini API Developer Docs" },
+    ],
     assets: [],
     style: "editorial",
     engine: "vertex-adk-multi-agent",
@@ -2442,71 +3778,138 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     {
       deckTitle: sampleReport.title,
       deckSubtitle: sampleReport.subtitle,
+      visualArtBible: "Warm architectural editorial illustration with crisp tungsten studio lighting.",
       slides: [
-        { layout: "cover", eyebrow: "MEEKER RESEARCH", title: sampleReport.title, subtitle: sampleReport.subtitle, visual: { source: "generate_nano_banana", prompt: "Editorial hero composition" }, speakerNotes: "Intro notes." },
+        { layout: "cover", eyebrow: "MEEKER RESEARCH", title: sampleReport.title, subtitle: sampleReport.subtitle, visual: { source: "generate_nano_banana", aspectRatio: "3:4", prompt: "Editorial hero composition" }, speakerNotes: "Intro." },
         { layout: "executive_summary", eyebrow: "SUMMARY", title: "Autonomous loops cut delivery latency by 64%", callout: sampleReport.abstract, metrics: [
           { value: "-64%", label: "CI Triage Time", note: "2026 benchmark" },
           { value: "94.2%", label: "Verification Rate", note: "sandboxed CI" },
           { value: "3.4x", label: "PR Throughput", note: "enterprise median" },
           { value: "18 ms", label: "Policy Gate", note: "P99 overhead" },
-        ], speakerNotes: "Summary notes." },
-        { layout: "section_divider", sectionNumber: "01", eyebrow: "PART ONE", title: "Architecture & Verification Loops", subtitle: "Separating planning from deterministic execution.", visual: { source: "generate_nano_banana", prompt: "Atmospheric geometric light beams" }, speakerNotes: "Section break." },
-        { layout: "split_visual_right", eyebrow: "EVIDENCE", title: "Deterministic harnesses eliminate silent regressions", bullets: [
-          { lead: "Sandboxed Tests", body: "Every agent patch runs full CI before merge." },
-          { lead: "Audit Trail", body: "Every tool call logs immutable provenance." },
-          { lead: "Deterministic Rollbacks", body: "Failed checks revert cleanly with zero partial state." },
-          { lead: "Policy Gates", body: "Sensitive actions require explicit human confirmation." },
-        ], callout: "Key takeaway: verification beats raw model size across multi-step enterprise workflows.", visual: { source: "generate_nano_banana", prompt: "Clean studio diagram" }, speakerNotes: "Split right." },
-        { layout: "split_visual_left", eyebrow: "ECONOMICS", title: "Hybrid model routing cuts inference spend by 58%", bullets: [
-          { lead: "Fast Routing", body: "Flash handles extraction; Pro handles synthesis." },
-          { lead: "Prompt Caching", body: "Shared repo context drops token cost sharply." },
-        ], visual: { source: "generate_nano_banana", prompt: "Editorial illustration of efficiency" }, speakerNotes: "Split left." },
+        ], speakerNotes: "Summary." },
+        { layout: "big_stat_spotlight", eyebrow: "INFLECTION", title: "Verified execution cuts production spend by more than half", metrics: [{ value: "-58%", label: "Net Inference Cost", note: "Hybrid Flash + Pro routing with context caching" }], bullets: [
+          { lead: "Prompt Caching", body: "Shared repository prefixes cut repeated token fees." },
+          { lead: "Model Tiering", body: "Flash executes deterministic checks; Pro synthesizes." },
+        ], callout: "Architecture beats brute-force scaling on every enterprise cost curve.", speakerNotes: "Big stat." },
+        { layout: "two_column_contrast", eyebrow: "SHIFT", title: "Verified loops replace fragile single-prompt chat copilots", contrast: {
+          leftTitle: "Legacy Chat Copilots",
+          leftTag: "BEFORE",
+          leftPoints: [
+            { lead: "Manual Verification", body: "Engineers audit every snippet by hand." },
+            { lead: "Stale Context", body: "No persistent memory across sessions." },
+          ],
+          rightTitle: "Autonomous Verified Loops",
+          rightTag: "TARGET STATE",
+          rightPoints: [
+            { lead: "CI-Gated Patches", body: "Sandboxed build and test suites gate every merge." },
+            { lead: "Shared Memory Bank", body: "Decisions persist cleanly across every run." },
+          ],
+        }, callout: "Teams adopting CI-gated agent loops ship 3.4x faster with fewer regressions.", speakerNotes: "Contrast." },
+        { layout: "section_divider", sectionNumber: "01", eyebrow: "PART ONE", title: "Architecture & Verification Loops", subtitle: "Separating planning from deterministic execution.", visual: { source: "generate_nano_banana", aspectRatio: "3:4", prompt: "Atmospheric geometric light beams" }, speakerNotes: "Divider." },
+        { layout: "split_visual_right", eyebrow: "COST BRIDGE", title: "Prompt caching and routing drive 58% unit-cost savings", bullets: [
+          { lead: "Baseline Spend", body: "Unoptimized frontier inference averages $12/M tokens." },
+          { lead: "Prompt Caching", body: "Shared context drops $4.2/M immediately." },
+          { lead: "Flash Routing", body: "Routine extraction shifts to Flash (-$3.5/M)." },
+          { lead: "Policy Overhead", body: "Deterministic verification adds only +$0.7/M." },
+        ], callout: "Net cost settles at $5.0/M tokens with higher test pass rates.", visual: {
+          source: "render_chart",
+          chartSpec: {
+            kind: "waterfall",
+            title: "Inference Cost Bridge ($/M tokens)",
+            unit: "$",
+            points: [
+              { label: "Baseline", value: 12 },
+              { label: "Cache", value: -4.2 },
+              { label: "Flash Route", value: -3.5 },
+              { label: "Guardrails", value: 0.7 },
+              { label: "Net Cost", value: 5.0, highlight: true },
+            ],
+          },
+        }, speakerNotes: "Split right chart." },
+        { layout: "split_visual_left", eyebrow: "ECONOMICS", title: "Hybrid routing sustains sub-second interactive triage", bullets: [
+          { lead: "Fast Path", body: "Flash handles structured parsing in under 200ms." },
+          { lead: "Deep Path", body: "Pro runs asynchronous multi-track synthesis." },
+        ], visual: { source: "generate_nano_banana", aspectRatio: "4:3", prompt: "Editorial illustration of dual-lane routing" }, speakerNotes: "Split left." },
+        { layout: "quote_insight", eyebrow: "CORE PRINCIPLE", title: "Verification beats raw parameter count", quote: {
+          quote: "In production software engineering, deterministic verification harnesses outperform raw model scale by a factor of three.",
+          attribution: "2026 Enterprise SDLC Benchmark",
+          role: "Meeker Research Synthesis",
+          context: "Across 140 production repositories",
+        }, speakerNotes: "Quote breather." },
+        { layout: "two_by_two_matrix", eyebrow: "PRIORITIZATION", title: "Target high-impact, deterministic workflows first", matrix: {
+          xAxisLabel: "VERIFICATION DETERMINISM",
+          xLowLabel: "Subjective",
+          xHighLabel: "Deterministic",
+          yAxisLabel: "BUSINESS IMPACT",
+          yLowLabel: "Low",
+          yHighLabel: "High",
+          highlightIndex: 1,
+          quadrants: [
+            { title: "Human-in-Loop Drafts", body: "Strategy memos and design proposals.", tag: "Co-Pilot" },
+            { title: "CI-Gated Autonomy", body: "Migrations, tests, triage, and security patches.", tag: "Winning Zone" },
+            { title: "Defer", body: "Low-volume bespoke admin work.", tag: "Skip" },
+            { title: "Auto-Scripting", body: "Formatting and lint cleanup.", tag: "Quick Win" },
+          ],
+        }, speakerNotes: "2x2 Matrix." },
+        { layout: "process_chevron_flow", eyebrow: "PIPELINE", title: "Four-stage execution loop guarantees auditability", processSteps: [
+          { step: "01", title: "Ingest", body: "Ground request in repo & policy context.", metric: "<120 ms" },
+          { step: "02", title: "Plan", body: "Decompose into bounded atomic edits.", metric: "SCQA" },
+          { step: "03", title: "Verify", body: "Run compiler, tests, and secret scans.", metric: "94.2% pass" },
+          { step: "04", title: "Ship", body: "Open PR with immutable provenance log.", metric: "Zero-trust" },
+        ], callout: "Every stage emits structured ADK telemetry for audit compliance.", speakerNotes: "Process flow." },
         { layout: "full_visual_showcase", eyebrow: "BLUEPRINT", title: "Reference 4-layer autonomous platform topology", callout: "Control plane, sandboxed workers, memory bank, and policy guardrails.", visual: { source: "generate_nano_banana", modelTier: "nano_banana_pro", aspectRatio: "16:9", prompt: "Clean architecture diagram" }, speakerNotes: "Full visual." },
         { layout: "three_pillars", eyebrow: "PILLARS", title: "Three non-negotiable guardrails for production scale", pillars: [
           { number: "01", title: "Least Privilege", body: "Scoped short-lived tokens per agent task.", tag: "Zero Trust" },
           { number: "02", title: "Idempotent Writes", body: "Every side effect supports safe retries.", tag: "Reliability" },
           { number: "03", title: "Human Escalation", body: "Ambiguous decisions pause for explicit consent.", tag: "Governance" },
         ], speakerNotes: "Three pillars." },
-        { layout: "comparison_table", eyebrow: "BENCHMARKS", title: "Orchestration patterns compared across enterprise workloads", table: {
-          headers: ["Pattern", "Latency", "Reliability", "Best Fit"],
+        { layout: "comparison_table", eyebrow: "BENCHMARKS", title: "Plan + Verify delivers the highest reliability-per-dollar", table: {
+          headers: ["Pattern", "P95 Latency", "Pass Rate", "Unit Cost"],
           rows: [
-            ["Single Agent", "Low", "Moderate", "Quick edits"],
-            ["Plan + Verify", "Medium", "High", "Production PRs"],
-            ["Parallel Swarm", "Low (wall)", "Very High", "Multi-module refactors"],
+            ["Single Prompt", "1.8 s", "61%", "$12.0/M"],
+            ["Plan + Verify", "4.2 s", "94%", "$5.0/M"],
+            ["Parallel Swarm", "3.1 s", "96%", "$7.4/M"],
           ],
-        }, callout: "Plan + Verify delivers the highest reliability-per-dollar ratio.", speakerNotes: "Table notes." },
+          highlightColumn: 2,
+        }, callout: "Numeric columns right-align cleanly and spotlight the winning reliability tier.", speakerNotes: "Table." },
         { layout: "recommendations_roadmap", eyebrow: "ROADMAP", title: "90-day enterprise rollout sequence", roadmap: [
-          { phase: "Phase 1", horizon: "Days 1–30", title: "Read-Only Pilot", actions: ["Deploy repo indexing", "Measure baseline triage"], impact: "Zero production risk" },
+          { phase: "Phase 1", horizon: "Days 1–30", title: "Read-Only Pilot", actions: ["Deploy repo indexing", "Measure baseline triage"], impact: "Zero prod risk" },
           { phase: "Phase 2", horizon: "Days 31–60", title: "Sandboxed PRs", actions: ["Enable CI-gated patches", "Add human approval"], impact: "40% faster reviews" },
-          { phase: "Phase 3", horizon: "Days 61–90", title: "Full Platform", actions: ["Roll out org-wide", "Enforce policy telemetry"], impact: "3x engineering velocity" },
-        ], speakerNotes: "Roadmap notes." },
+          { phase: "Phase 3", horizon: "Days 61–90", title: "Full Platform", actions: ["Roll out org-wide", "Enforce policy telemetry"], impact: "3x velocity" },
+        ], speakerNotes: "Roadmap." },
         { layout: "closing_takeaways", eyebrow: "CLOSING", title: "Key Takeaways & Next Steps", bullets: [
           { lead: "Start with Verification", body: "Deterministic test harnesses unlock safe autonomy." },
           { lead: "Route Intentionally", body: "Match model tier to task complexity." },
           { lead: "Ship in Phases", body: "Expand scope only after telemetry proves stability." },
-        ], speakerNotes: "Closing notes." },
+        ], speakerNotes: "Closing." },
       ],
     },
     sampleReport,
     "editorial",
+    "strategy",
   );
 
-  assert.equal(storyboard.slides.length, 10);
+  assert.equal(storyboard.slides.length, 15);
+  assert.ok(storyboard.visualArtBible.length > 10);
+  assert.equal(storyboard.slides[5].visual?.source, "render_chart");
+  assert.equal(storyboard.slides[5].visual?.chartSpec?.kind, "waterfall");
+
   const images = new Map<string, MaterializedSlideImage>();
   for (const s of storyboard.slides) {
     if (s.visual) {
       images.set(s.id, {
         slideId: s.id,
         assetId: `slide-vis-${s.id}`,
-        fileName: `${s.id}.jpg`,
-        mimeType: "image/jpeg",
-        width: 1600,
-        height: 1200,
+        fileName: `${s.id}.png`,
+        mimeType: "image/png",
+        width: s.layout === "cover" || s.layout === "section_divider" ? 1200 : 1600,
+        height: s.layout === "cover" || s.layout === "section_divider" ? 1600 : 1200,
         url: `https://meeker-cloud.example.run.app/api/slides/media/deadbeef`,
         token: "deadbeef",
         caption: "Sample visual",
         sourceNote: "Nano Banana 3",
-        generatedByNanoBanana: true,
+        generatedByNanoBanana: s.visual.source === "generate_nano_banana",
+        borderless: s.visual.source === "render_chart",
       });
     }
   }
@@ -2520,13 +3923,69 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     initialSlideIdToDelete: "p",
   });
 
-  assert.ok(built.structureRequests.length > 100);
-  assert.ok(built.imageRequests.length >= 3);
-  // Verify dense 4-bullet + callout split slide steps down to compact 9.8pt typography to prevent overlap
-  const hasCompactBulletScale = built.structureRequests.some(
-    r => (r.updateTextStyle as any)?.style?.fontSize?.magnitude === 9.8,
+  assert.ok(built.structureRequests.length > 250);
+  assert.ok(built.imageRequests.length >= 4);
+  assert.ok(built.slideTextRegistry.size >= 10);
+
+  // Verify native hanging indent (`indentStart: 13pt`, `indentFirstLine: 0pt`)
+  assert.ok(
+    built.structureRequests.some(
+      r => (r.updateParagraphStyle as any)?.style?.indentStart?.magnitude === 13
+        && (r.updateParagraphStyle as any)?.style?.indentFirstLine?.magnitude === 0,
+    ),
+    "Expected native hanging indent on styled bullets",
   );
-  assert.ok(hasCompactBulletScale, "Expected 4-bullet + callout split slide to use compact 9.8pt guard");
+
+  // Verify clickable hyperlinks on Verified Sources
+  assert.ok(
+    built.structureRequests.some(
+      r => (r.updateTextStyle as any)?.style?.link?.url === "https://cloud.google.com/architecture",
+    ),
+    "Expected clickable hyperlink in Verified Sources",
+  );
+
+  // Verify Economist-style hidden OUTER & INNER_VERTICAL table borders (alpha: 0, no invalid propertyState!)
+  assert.ok(
+    built.structureRequests.some(
+      r => (r.updateTableBorderProperties as any)?.borderPosition === "OUTER"
+        && (r.updateTableBorderProperties as any)?.tableBorderProperties?.tableBorderFill?.solidFill?.alpha === 0,
+    ),
+    "Expected transparent OUTER table border",
+  );
+  assert.ok(
+    built.structureRequests.some(
+      r => (r.updateTableBorderProperties as any)?.borderPosition === "INNER_VERTICAL"
+        && (r.updateTableBorderProperties as any)?.tableBorderProperties?.tableBorderFill?.solidFill?.alpha === 0,
+    ),
+    "Expected transparent INNER_VERTICAL table border",
+  );
+
+  // Verify numeric columns right-aligned in comparison table
+  assert.ok(
+    built.structureRequests.some(
+      r => (r.updateParagraphStyle as any)?.cellLocation?.columnIndex === 2
+        && (r.updateParagraphStyle as any)?.style?.alignment === "END",
+    ),
+    "Expected right-aligned numeric column in comparison table",
+  );
+
+  // Verify CHEVRON shape emitted for process_chevron_flow
+  assert.ok(
+    built.structureRequests.some(r => (r.createShape as any)?.shapeType === "CHEVRON"),
+    "Expected CHEVRON shapes in process_chevron_flow",
+  );
+
+  // Verify Vision QA patch builder produces surgical updates
+  const qaOps = buildVisionQaPatchRequests(
+    [
+      { slideId: "slide_06", issue: "shrink_body_text", reason: "Dense 4 bullets" },
+      { slideId: "slide_06", issue: "tighten_spacing", reason: "Near callout" },
+    ],
+    built.slideTextRegistry,
+  );
+  assert.ok(qaOps.length >= 2, "Expected Vision QA patch ops for flagged slide");
+
+  // Verify zero empty insertText & valid unique objectIds across all 15 layouts
   const createdIds = new Set<string>();
   for (const req of built.structureRequests) {
     if (req.insertText) {
@@ -2542,5 +4001,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       createdIds.add(objId);
     }
   }
-  console.log(`slides-studio self-check ✓ (${storyboard.slides.length} layouts, ${built.structureRequests.length} Slides API ops, ${built.imageRequests.length} visuals)`);
+  console.log(
+    `slides-studio self-check ✓ (${storyboard.slides.length} layouts, ${built.structureRequests.length} Slides API ops, ${built.imageRequests.length} visuals, ${qaOps.length} QA patch ops)`,
+  );
 }

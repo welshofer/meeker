@@ -2565,12 +2565,13 @@ final class MeekerAppModel {
         return nil
     }
 
-    /// Generates an executive 10–12 slide Google Slides deck with bespoke Nano Banana visuals,
-    /// designed layouts, tables, and presenter speaker notes, saved automatically to Google Slides.
+    /// Generates an executive Google Slides Studio v2 deck (15 curated 16:9 layouts, 2-pass SCQA critic,
+    /// Visual Art Bible + Nano Banana artwork, on-demand 2400px charts, Multimodal Vision QA & speaker notes).
     func startGoogleSlidesDeck(
         for item: ActionItem,
         report: WhitePaperReport? = nil,
         style: ReportStyle? = nil,
+        deckMode: SlideDeckMode? = nil,
         force: Bool = false
     ) async throws {
         if preferences.enableCompletionNotifications {
@@ -2625,6 +2626,7 @@ final class MeekerAppModel {
                 try await self.api.startWhitePaperGoogleSlides(
                     reportId: targetReportId,
                     style: chosenStyle,
+                    deckMode: deckMode,
                     force: force,
                     fallbackReport: fallbackSeed
                 )

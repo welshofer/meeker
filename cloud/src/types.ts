@@ -3,6 +3,7 @@
 export type AutonomyMode = "manual" | "consent" | "auto";
 export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
 export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist";
+export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
 export type WhitePaperAssetKind = "cover" | "chart" | "diagram" | "infographic" | "photo";
 export type WhitePaperJobStatus =
   | "queued"
@@ -88,8 +89,10 @@ export interface WhitePaperReport {
   googleSlidesFolderUrl?: string;
   googleSlidesTitle?: string;
   googleSlidesStyle?: ReportStyle;
+  googleSlidesMode?: SlideDeckMode;
   googleSlidesCount?: number;
   googleSlidesVisualCount?: number;
+  googleSlidesQaFixes?: number;
   googleSlidesStatus?: WhitePaperSlidesStatus;
   googleSlidesProgress?: number;
   googleSlidesStage?: string;

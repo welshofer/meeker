@@ -21,7 +21,7 @@ import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import { briefSlidesReportIdForItem, verifyAuthHeaders, type DataStore } from "./firebase";
 import { ingestTranscriptToMemoryBank, retrieveFromMemoryBank } from "./memory";
 import { normalizeReportStyle } from "./report-html";
-import { startGoogleSlidesJob } from "./slides-studio";
+import { normalizeSlideDeckMode, startGoogleSlidesJob } from "./slides-studio";
 import { extractUniqueGroundingSources, resolveGroundingSources } from "./whitepaper";
 import {
   detectCalendarConflicts,
@@ -332,7 +332,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "create_google_slides_deck",
     description:
-      "Turn any completed Meeker White Paper or Research Brief into a gorgeous 10–12 slide widescreen Google Slides presentation with bespoke Nano Banana visuals, rasterized charts, and presenter speaker notes, saved automatically to the user's Google Drive (Meeker Presentations folder). Use whenever the user asks to create slides, build a deck, or make a presentation from their research.",
+      "Turn any completed Meeker White Paper or Research Brief into an executive 16:9 Google Slides presentation across 15 curated layouts with bespoke Nano Banana visuals, on-demand quantitative charts, Multimodal Vision QA, and presenter speaker notes, saved automatically to Google Drive (Meeker Presentations). Use whenever the user asks to create slides, build a deck, or make a presentation from their research.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
@@ -344,6 +344,10 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         style: {
           type: Type.STRING,
           description: "Optional visual theme: editorial, consulting, academic, technical, or minimalist (defaults to the user's preferred style).",
+        },
+        deck_mode: {
+          type: Type.STRING,
+          description: "Optional narrative format: executive (8-10 slide boardroom brief), strategy (11-13 slide SCQA consulting deck, default), keynote (10-12 slide visual TED/Apple style), or technical (11-13 slide architecture & benchmarks deep-dive).",
         },
       },
     },
@@ -1479,6 +1483,11 @@ export async function executeLiveToolCall(
         ? args.style.trim()
         : matchedReport?.style || ctx.prefs.reportStyle,
     );
+    const requestedDeckMode = normalizeSlideDeckMode(
+      typeof args.deck_mode === "string" && args.deck_mode.trim()
+        ? args.deck_mode.trim()
+        : matchedReport?.googleSlidesMode,
+    );
     const publicBaseUrl = ctx.publicBaseUrl || process.env.PUBLIC_BASE_URL || "http://127.0.0.1:8080";
     const startSlides = ctx.startSlidesJob || startGoogleSlidesJob;
 
@@ -1490,6 +1499,7 @@ export async function executeLiveToolCall(
           googleAccessToken: token,
           publicBaseUrl,
           style: requestedStyle,
+          deckMode: requestedDeckMode,
         })
       : await (() => {
           const item = matchedItem!;
@@ -1507,6 +1517,7 @@ export async function executeLiveToolCall(
             googleAccessToken: token,
             publicBaseUrl,
             style: requestedStyle,
+            deckMode: requestedDeckMode,
             fallbackReport: {
               actionItemId: item.id,
               query: item.title,
@@ -2371,11 +2382,12 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       updatedAt: nowIso,
     });
 
-    const slideCalls: Array<{ reportId: string; style?: string; publicBaseUrl: string; hasFallback: boolean }> = [];
+    const slideCalls: Array<{ reportId: string; style?: string; deckMode?: string; publicBaseUrl: string; hasFallback: boolean }> = [];
     const mockStartSlides: typeof startGoogleSlidesJob = async opts => {
       slideCalls.push({
         reportId: opts.reportId,
         style: opts.style,
+        deckMode: opts.deckMode,
         publicBaseUrl: opts.publicBaseUrl,
         hasFallback: Boolean(opts.fallbackReport),
       });
@@ -2402,7 +2414,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       };
     };
 
-    const wpSlides = await executeLiveToolCall("create_google_slides_deck", { topic_query: "AI Agent Platforms", style: "technical" }, {
+    const wpSlides = await executeLiveToolCall("create_google_slides_deck", { topic_query: "AI Agent Platforms", style: "technical", deck_mode: "executive" }, {
       ...ctx,
       googleAccessToken: "ya29.test-token",
       publicBaseUrl: "https://example.run.app",
@@ -2411,6 +2423,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(wpSlides.status, "started");
     assert.equal(slideCalls[0].reportId, "wp_ai_agents");
     assert.equal(slideCalls[0].style, "technical");
+    assert.equal(slideCalls[0].deckMode, "executive");
     assert.equal(slideCalls[0].publicBaseUrl, "https://example.run.app");
     assert.equal(slideCalls[0].hasFallback, false);
 

@@ -205,6 +205,51 @@ public enum WhitePaperSlidesStatus: String, Codable, Hashable, Sendable {
     }
 }
 
+public enum SlideDeckMode: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case strategy
+    case executive
+    case keynote
+    case technical
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .strategy: return "Strategy Deck"
+        case .executive: return "Executive Brief"
+        case .keynote: return "Keynote Visual"
+        case .technical: return "Technical Deep-Dive"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .strategy: return "Strategy"
+        case .executive: return "Executive"
+        case .keynote: return "Keynote"
+        case .technical: return "Technical"
+        }
+    }
+
+    public var slideRangeLabel: String {
+        switch self {
+        case .strategy: return "11–13 slides · SCQA"
+        case .executive: return "8–10 slides · Boardroom"
+        case .keynote: return "10–12 slides · Visual"
+        case .technical: return "11–13 slides · Systems"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .strategy: return "rectangle.3.group.fill"
+        case .executive: return "briefcase.fill"
+        case .keynote: return "sparkles.tv.fill"
+        case .technical: return "cpu.fill"
+        }
+    }
+}
+
 public struct WhitePaperMetric: Codable, Hashable, Sendable, Identifiable {
     public var id: String { "\(label)-\(value)" }
     public var label: String
@@ -299,8 +344,10 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var googleSlidesFolderUrl: String?
     public var googleSlidesTitle: String?
     public var googleSlidesStyle: ReportStyle?
+    public var googleSlidesMode: SlideDeckMode?
     public var googleSlidesCount: Int?
     public var googleSlidesVisualCount: Int?
+    public var googleSlidesQaFixes: Int?
     public var googleSlidesStatus: WhitePaperSlidesStatus?
     public var googleSlidesProgress: Int?
     public var googleSlidesStage: String?
@@ -348,8 +395,10 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         googleSlidesFolderUrl: String? = nil,
         googleSlidesTitle: String? = nil,
         googleSlidesStyle: ReportStyle? = nil,
+        googleSlidesMode: SlideDeckMode? = nil,
         googleSlidesCount: Int? = nil,
         googleSlidesVisualCount: Int? = nil,
+        googleSlidesQaFixes: Int? = nil,
         googleSlidesStatus: WhitePaperSlidesStatus? = nil,
         googleSlidesProgress: Int? = nil,
         googleSlidesStage: String? = nil,
@@ -396,8 +445,10 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.googleSlidesFolderUrl = googleSlidesFolderUrl
         self.googleSlidesTitle = googleSlidesTitle
         self.googleSlidesStyle = googleSlidesStyle
+        self.googleSlidesMode = googleSlidesMode
         self.googleSlidesCount = googleSlidesCount
         self.googleSlidesVisualCount = googleSlidesVisualCount
+        self.googleSlidesQaFixes = googleSlidesQaFixes
         self.googleSlidesStatus = googleSlidesStatus
         self.googleSlidesProgress = googleSlidesProgress
         self.googleSlidesStage = googleSlidesStage
