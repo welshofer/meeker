@@ -24,13 +24,21 @@ final class EventKitBridge {
     func ensureCalendarAccess() async -> Bool {
         let status = EKEventStore.authorizationStatus(for: .event)
         if status == .fullAccess { return true }
-        return (try? await store.requestFullAccessToEvents()) ?? false
+        return await withCheckedContinuation { continuation in
+            Self.startRequestCalendarAccess(store: store) { granted in
+                continuation.resume(returning: granted)
+            }
+        }
     }
 
     func ensureRemindersAccess() async -> Bool {
         let status = EKEventStore.authorizationStatus(for: .reminder)
         if status == .fullAccess { return true }
-        return (try? await store.requestFullAccessToReminders()) ?? false
+        return await withCheckedContinuation { continuation in
+            Self.startRequestRemindersAccess(store: store) { granted in
+                continuation.resume(returning: granted)
+            }
+        }
     }
 
     /// Observes live changes in iOS Calendar & Reminders (including edits made in Apple's native apps
@@ -863,6 +871,24 @@ final class EventKitBridge {
             .filter { $0.score > 0 }
             .sorted { $0.score > $1.score }
             .first?.item
+    }
+
+    private nonisolated static func startRequestCalendarAccess(
+        store: EKEventStore,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        store.requestFullAccessToEvents { granted, _ in
+            completion(granted)
+        }
+    }
+
+    private nonisolated static func startRequestRemindersAccess(
+        store: EKEventStore,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        store.requestFullAccessToReminders { granted, _ in
+            completion(granted)
+        }
     }
 
     /// Invokes `EKEventStore.fetchReminders` from a `nonisolated` synchronous frame so the
