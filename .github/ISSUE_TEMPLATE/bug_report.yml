@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a crash, sync issue, voice/camera glitch, or backend error in Meeker
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please make sure you do **not** paste Firebase tokens, OAuth secrets, `GoogleService-Info.plist`, or personal Cloud Run URLs.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - iOS App (Voice Capture / Today / Memory / Settings)
+        - Live Voice & Camera Co-Pilot (/ws/live)
+        - Publication White Paper Studio
+        - Executive Google Slides Studio
+        - Full-Paper M4A Audiobook Studio
+        - Apple Reminders / Calendar Integration
+        - Widgets, Live Activities, or Siri Shortcuts
+        - Cloud Run Backend / Firestore / Terraform
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Meeker and navigate to...
+        2. Tap / say...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: iOS version, device model (e.g., iPhone 16 Pro / Simulator), Xcode version, and Cloud Run region.
+      placeholder: "iOS 18.4, iPhone 16 Pro, Xcode 16.2, Cloud Run us-central1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or ADK Event Output (Redacted)
+      description: Paste relevant sanitized console logs, Cloud Run errors, or ADK Event Stream entries.
+      render: shell

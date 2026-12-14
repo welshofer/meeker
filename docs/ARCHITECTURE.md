@@ -40,7 +40,7 @@ sequenceDiagram
     participant GL as Gemini Live (gemini-3.8-live)
 
     iOS->>CR: WebSocket connect + start (Firebase JWT, TZ, Apple Calendar & Reminders snapshot)
-    CR->>GL: Open Live session (system instruction: Today reminders + list directory + 13 NON_BLOCKING tools)
+    CR->>GL: Open Live session (system instruction: Today reminders + list directory + 14 NON_BLOCKING tools)
     loop Real-Time Duplex Media
         iOS->>CR: 16kHz PCM audio chunks + optional camera JPEG frames
         CR->>GL: Forward audio/video frames

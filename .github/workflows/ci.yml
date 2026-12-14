@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cloud-backend:
+    name: Cloud Run Backend (Typecheck, 18 Checks & Bundle)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloud/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & run deterministic backend self-checks
+        env:
+          TZ: UTC
+        run: npm run check
+
+      - name: Build production server bundle
+        run: npm run build
+
+  secret-hygiene:
+    name: Zero-Secret & Config Hygiene Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan tracked files for accidental secrets or local configs
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden_paths = {
+              "cloud/.env",
+              "firebase/.firebaserc",
+              "ios/Config/Local.xcconfig",
+              "ios/Meeker/Resources/GoogleService-Info.plist",
+              "terraform/terraform.tfvars",
+          }
+          forbidden_exts = (".p12", ".mobileprovision", ".pem", ".key", ".jks")
+
+          patterns = [
+              ("Google API Key", re.compile(r"AIzaSy[A-Za-z0-9_-]{25,}")),
+              ("Private Key Block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+              ("Google OAuth Client Secret", re.compile(r"GOCSPX-[A-Za-z0-9_-]{16,}")),
+              ("Google OAuth Access Token", re.compile(r"ya29\.[A-Za-z0-9._-]{30,}")),
+              ("Hardcoded Google OAuth Client ID", re.compile(r"\b\d{10,14}-[a-z0-9]{20,}\.apps\.googleusercontent\.com\b")),
+          ]
+
+          failures = []
+          for f in files:
+              if f in forbidden_paths or f.endswith(forbidden_exts):
+                  failures.append(f"Forbidden tracked file: {f}")
+                  continue
+              if f.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".zip", ".icns")):
+                  continue
+              try:
+                  with open(f, "r", encoding="utf-8", errors="ignore") as fh:
+                      content = fh.read()
+              except OSError:
+                  continue
+              for label, rx in patterns:
+                  if rx.search(content):
+                      failures.append(f"{label} detected in {f}")
+
+          if failures:
+              print("SECRET HYGIENE CHECK FAILED:")
+              for item in failures:
+                  print(f"  - {item}")
+              sys.exit(1)
+          print(f"Secret hygiene passed across {len(files)} tracked files.")
+          PY
+
+  ios-build-and-test:
+    name: iOS 18+ (MeekerCore Tests & Unsigned App/Widget Build)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Xcode & Swift versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run MeekerCore Swift unit test suite
+        working-directory: ios/Packages/MeekerCore
+        run: swift test
+
+      - name: Build Meeker iOS app & MeekerWidgets extension (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ios/Meeker.xcodeproj \
+            -scheme Meeker \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            build | tail -n 80

@@ -1,0 +1,34 @@
+name: Feature Request
+description: Propose a new voice tool, widget, research export format, or agent workflow for Meeker
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or workflow would this improve?
+      description: Describe the friction or everyday scenario you want Meeker to handle better.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should it work across iOS, Live Voice, Widgets, or the Google ADK backend?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Primary Component
+      options:
+        - iOS UI / Adaptive Split-Screen
+        - Live Voice & Vision Co-Pilot Tools
+        - White Paper / Google Slides / Audiobook Studio
+        - Widgets / Live Activities / Siri App Intents
+        - Apple Calendar / Reminders or Google Workspace
+        - Cloud Backend / OpenAPI / Deployment
+    validations:
+      required: true

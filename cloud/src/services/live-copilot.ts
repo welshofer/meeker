@@ -18,8 +18,10 @@ import {
 } from "@google/genai";
 import { askAgent, groundedSearcher } from "../agents/agents";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
-import { verifyAuthHeaders, type DataStore } from "./firebase";
+import { briefSlidesReportIdForItem, verifyAuthHeaders, type DataStore } from "./firebase";
 import { ingestTranscriptToMemoryBank, retrieveFromMemoryBank } from "./memory";
+import { normalizeReportStyle } from "./report-html";
+import { startGoogleSlidesJob } from "./slides-studio";
 import {
   detectCalendarConflicts,
   gcalCreateEvent,
@@ -37,7 +39,7 @@ import {
   splitTiers,
   type ResearchDepth,
 } from "../utils/server-utils";
-import type { ActionItemRecord, ActionPriority, LiveThinkingLevel, SessionRecord, UserPreferences } from "../types";
+import type { ActionItemRecord, ActionPriority, LiveThinkingLevel, ReportStyle, SessionRecord, UserPreferences } from "../types";
 
 export const CURATED_MEEKER_VOICES = [
   "Aoede",
@@ -323,6 +325,25 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         list_name: { type: Type.STRING, description: "Optional list name to disambiguate" },
       },
       required: ["title_query"],
+    },
+  },
+  {
+    name: "create_google_slides_deck",
+    description:
+      "Turn any completed Meeker White Paper or Research Brief into a gorgeous 10–12 slide widescreen Google Slides presentation with bespoke Nano Banana visuals, rasterized charts, and presenter speaker notes, saved automatically to the user's Google Drive (Meeker Presentations folder). Use whenever the user asks to create slides, build a deck, or make a presentation from their research.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic_query: {
+          type: Type.STRING,
+          description: "Title, keyword, or phrase matching which completed research paper or brief to turn into slides. Omit or pass 'latest' for the most recent research report.",
+        },
+        style: {
+          type: Type.STRING,
+          description: "Optional visual theme: editorial, consulting, academic, technical, or minimalist (defaults to the user's preferred style).",
+        },
+      },
     },
   },
 ];
@@ -655,6 +676,7 @@ export function buildLiveSystemInstruction(opts: {
   deviceReminders?: DeviceReminderSummary[];
   deviceReminderLists?: DeviceReminderListSummary[];
   defaultReminderListName?: string;
+  recentResearchTitles?: string[];
   cameraEnabled: boolean;
 }): string {
   const tz = opts.timeZone || "UTC";
@@ -753,6 +775,10 @@ export function buildLiveSystemInstruction(opts: {
         .join("\n")
     : "- No Apple Reminders due today.";
 
+  const recentResearchSummary = (opts.recentResearchTitles || []).length > 0
+    ? (opts.recentResearchTitles || []).slice(0, 6).map(t => `- ${t}`).join("\n")
+    : "- No completed research papers yet.";
+
   return [
     "You are Meeker Live Co-Pilot — a sharp, warm, low-latency personal chief of staff speaking with the user hands-free on iPhone.",
     `Current local date/time: ${localNowLabel} (Today is ${todayYmd}; Tomorrow is ${tomorrowYmd}; timezone: ${tz}).`,
@@ -772,6 +798,7 @@ export function buildLiveSystemInstruction(opts: {
     "- When calling a tool, acknowledge briefly if needed and let non-blocking tools run smoothly.",
     "- If schedule_event returns a conflict with a suggestedStartISO, tell the user clearly what overlaps and ask if they want the suggested free slot; once they say yes, call schedule_event again with that free slot (or resolve_conflict).",
     "- When you run_research, speak the concise 1–2 sentence takeaway aloud and mention the full formatted report & PDF are saved in their Research tab.",
+    "- GOOGLE SLIDES STUDIO: Whenever the user asks to turn a research paper or brief into slides or a presentation deck, call `create_google_slides_deck` with their topic (or omit topic_query for the latest paper) and confirm that Meeker is generating their Nano Banana slide deck in the background.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
       : "- If the user wants you to read a whiteboard, flyer, or receipt, remind them they can tap the Camera button below.",
@@ -784,6 +811,9 @@ export function buildLiveSystemInstruction(opts: {
     "",
     "USER'S TOP OPEN MEEKER TASKS:",
     tasksSummary,
+    "",
+    "USER'S RECENT RESEARCH PAPERS & BRIEFS (READY FOR GOOGLE SLIDES):",
+    recentResearchSummary,
   ].join("\n");
 }
 
@@ -834,6 +864,7 @@ interface LiveToolContext {
   userId: string;
   sessionId: string;
   googleAccessToken?: string;
+  publicBaseUrl?: string;
   prefs: UserPreferences;
   store: DataStore;
   emitToClient: (payload: Record<string, unknown>) => void;
@@ -844,6 +875,7 @@ interface LiveToolContext {
   deviceReminderLists?: DeviceReminderListSummary[];
   defaultReminderListName?: string;
   invokeDeviceTool?: (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  startSlidesJob?: typeof startGoogleSlidesJob;
 }
 
 export async function executeLiveToolCall(
@@ -1367,6 +1399,152 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "create_google_slides_deck") {
+    const token = ctx.googleAccessToken;
+    if (!token || token === "sandbox") {
+      return {
+        status: "auth_required",
+        error: "Connect your Google account in Meeker Settings so I can create and save Google Slides directly to your Google Drive.",
+      };
+    }
+
+    const rawTopic = String(args.topic_query || "").trim();
+    const wantLatest = !rawTopic || /^(latest|recent|last|newest|most recent)(\s+(paper|white\s*paper|report|research|brief))?$/i.test(rawTopic);
+    const needle = rawTopic.toLowerCase();
+    const needleTokens = needle.split(/\W+/).filter(t => t.length >= 3);
+
+    const scoreCandidate = (title: string, queryText?: string): number => {
+      if (wantLatest) return 1;
+      const hay = `${title} ${queryText || ""}`.toLowerCase();
+      if (hay.includes(needle)) return 100;
+      if (needleTokens.length === 0) return 0;
+      let hits = 0;
+      for (const tok of needleTokens) {
+        if (hay.includes(tok)) hits++;
+      }
+      return hits > 0 ? Math.round((hits / needleTokens.length) * 80) : 0;
+    };
+
+    const [reports, searchItems] = await Promise.all([
+      ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []),
+      ctx.store.listActionItems(ctx.userId, { kind: "searchQuery" }).catch(() => []),
+    ]);
+
+    const completedReports = reports
+      .filter(r => r.status === "completed")
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+
+    let matchedReport = wantLatest ? completedReports[0] : undefined;
+    let bestReportScore = wantLatest && matchedReport ? 1 : 0;
+    if (!wantLatest) {
+      for (const r of completedReports) {
+        const s = scoreCandidate(r.title, r.query);
+        if (s > bestReportScore) {
+          bestReportScore = s;
+          matchedReport = r;
+        }
+      }
+    }
+
+    const activeResearch = searchItems
+      .filter(i => i.status !== "dismissed" && i.status !== "undone" && Boolean((i.detailedAnswer || i.condensedAnswer || "").trim()))
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+
+    let matchedItem = !matchedReport && wantLatest ? activeResearch[0] : undefined;
+    let bestItemScore = matchedItem ? 1 : 0;
+    if (!wantLatest) {
+      for (const item of activeResearch) {
+        const s = scoreCandidate(item.title, item.condensedAnswer);
+        if (s > bestItemScore) {
+          bestItemScore = s;
+          matchedItem = item;
+        }
+      }
+      // Prefer a stronger action-item title match if the white paper match was weak
+      if (matchedItem && bestItemScore > bestReportScore) {
+        const linkedWp = matchedItem.whitePaperId
+          ? completedReports.find(r => r.id === matchedItem!.whitePaperId)
+          : undefined;
+        matchedReport = linkedWp;
+      } else if (matchedReport) {
+        matchedItem = undefined;
+      }
+    }
+
+    if (!matchedReport && !matchedItem) {
+      return {
+        status: "not_found",
+        error: rawTopic
+          ? `I couldn't find a completed research report matching "${rawTopic}". Ask me to research it first, and then I can turn it into Google Slides.`
+          : "You don't have a completed research report yet. Ask me to research a topic first, and I can build a Google Slides deck from it.",
+      };
+    }
+
+    const requestedStyle: ReportStyle = normalizeReportStyle(
+      typeof args.style === "string" && args.style.trim()
+        ? args.style.trim()
+        : matchedReport?.style || ctx.prefs.reportStyle,
+    );
+    const publicBaseUrl = ctx.publicBaseUrl || process.env.PUBLIC_BASE_URL || "http://127.0.0.1:8080";
+    const startSlides = ctx.startSlidesJob || startGoogleSlidesJob;
+
+    const queued = matchedReport
+      ? await startSlides({
+          store: ctx.store,
+          userId: ctx.userId,
+          reportId: matchedReport.id,
+          googleAccessToken: token,
+          publicBaseUrl,
+          style: requestedStyle,
+        })
+      : await (() => {
+          const item = matchedItem!;
+          const bodyParts = [
+            `# ${item.title}`,
+            item.condensedAnswer ? `## Executive Summary\n${item.condensedAnswer}` : "",
+            item.detailedAnswer || "",
+          ].filter(Boolean);
+          const markdown = bodyParts.join("\n\n").padEnd(48, " ");
+          const words = markdown.trim().split(/\s+/).filter(Boolean).length;
+          return startSlides({
+            store: ctx.store,
+            userId: ctx.userId,
+            reportId: briefSlidesReportIdForItem(item.id),
+            googleAccessToken: token,
+            publicBaseUrl,
+            style: requestedStyle,
+            fallbackReport: {
+              actionItemId: item.id,
+              query: item.title,
+              title: item.title,
+              abstract: item.condensedAnswer || item.title,
+              markdown,
+              sources: item.sources || [],
+              style: requestedStyle,
+              wordCount: words,
+              estimatedReadMinutes: Math.max(1, Math.round(words / 220)),
+            },
+          });
+        })();
+
+    const linkedActionId = queued.actionItemId || matchedItem?.id;
+    if (linkedActionId) {
+      const latestItem = await ctx.store.getActionItem(ctx.userId, linkedActionId).catch(() => null);
+      if (latestItem) {
+        ctx.touchedActionIds.add(latestItem.id);
+        ctx.emitToClient({ type: "action_upsert", item: latestItem });
+      }
+    }
+
+    return {
+      status: "started",
+      reportId: queued.id,
+      title: queued.title,
+      style: requestedStyle,
+      message: `Started building your ${requestedStyle} Google Slides deck for "${queued.title}" with bespoke Nano Banana visuals. It will appear in your Research tab and Meeker Presentations folder in Google Drive in about a minute.`,
+    };
+  }
+
   return { error: `Unknown tool: ${name}` };
 }
 
@@ -1396,7 +1574,12 @@ export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore)
     });
   });
 
-  wss.on("connection", (ws: WebSocket, _req: IncomingMessage, auth: { userId: string; googleAccessToken?: string }) => {
+  wss.on("connection", (ws: WebSocket, req: IncomingMessage, auth: { userId: string; googleAccessToken?: string }) => {
+    const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+    const rawProto = String(req.headers["x-forwarded-proto"] || "https").split(",")[0].trim();
+    const effectiveProto = rawHost.endsWith(".run.app") ? "https" : (rawProto || "http");
+    const publicBaseUrl = process.env.PUBLIC_BASE_URL
+      || (rawHost ? `${effectiveProto}://${rawHost}` : "http://127.0.0.1:8080");
     const sessionId = `sess_live_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
     let liveSession: Session | null = null;
     let isClosing = false;
@@ -1536,15 +1719,32 @@ export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore)
       const calMinISO = new Date(nowMs - 24 * 3_600_000).toISOString();
       const calMaxISO = new Date(nowMs + 14 * 24 * 3_600_000).toISOString();
 
-      const [prefs, allItems, googleCalEvents] = await Promise.all([
+      const [prefs, allItems, googleCalEvents, whitePapers] = await Promise.all([
         store.getPreferences(auth.userId),
         store.listActionItems(auth.userId),
         auth.googleAccessToken && auth.googleAccessToken !== "sandbox"
           ? gcalListEvents(auth.googleAccessToken, calMinISO, calMaxISO).catch(() => [])
           : Promise.resolve([]),
+        store.listWhitePaperReports(auth.userId, 10).catch(() => []),
       ]);
 
       const active = allItems.filter(i => i.status !== "dismissed" && i.status !== "undone");
+      const seenResearchTitles = new Set<string>();
+      const recentResearchTitles: string[] = [];
+      for (const wp of whitePapers.filter(r => r.status === "completed")) {
+        const t = wp.title.trim();
+        if (t && !seenResearchTitles.has(t.toLowerCase())) {
+          seenResearchTitles.add(t.toLowerCase());
+          recentResearchTitles.push(`${t} [White Paper${wp.googleSlidesUrl ? ", has Slides" : ""}]`);
+        }
+      }
+      for (const item of active.filter(i => i.kind === "searchQuery" && Boolean(i.detailedAnswer || i.condensedAnswer))) {
+        const t = item.title.trim();
+        if (t && !seenResearchTitles.has(t.toLowerCase())) {
+          seenResearchTitles.add(t.toLowerCase());
+          recentResearchTitles.push(`${t} [Research Brief]`);
+        }
+      }
       const upcomingEvents = active
         .filter(i => i.kind === "calendarEvent")
         .sort((a, b) => (a.start || "").localeCompare(b.start || ""));
@@ -1618,6 +1818,7 @@ export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore)
         deviceReminders,
         deviceReminderLists,
         defaultReminderListName,
+        recentResearchTitles,
         cameraEnabled: currentCameraEnabled,
       });
 
@@ -1649,6 +1850,7 @@ export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore)
         userId: auth.userId,
         sessionId,
         googleAccessToken: auth.googleAccessToken,
+        publicBaseUrl,
         prefs: { ...prefs, timeZone },
         store,
         emitToClient,
@@ -1964,7 +2166,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 13);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 14);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
@@ -2152,6 +2354,102 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(batchWrite.status, "created");
     assert.equal(batchWrite.count, 2);
     assert.equal(rpcCalls[0].tool, "create_apple_reminders");
+
+    // Verify create_google_slides_deck tool (auth check, white paper matching, and brief fallback hydration)
+    const noAuthSlides = await executeLiveToolCall("create_google_slides_deck", { topic_query: "latest" }, ctx);
+    assert.equal(noAuthSlides.status, "auth_required");
+
+    const nowIso = new Date().toISOString();
+    await store.upsertWhitePaperReport({
+      id: "wp_ai_agents",
+      userId: "u_live",
+      actionItemId: "act_research_1",
+      query: "Enterprise AI Agents 2026",
+      title: "Architecting Enterprise AI Agent Platforms",
+      abstract: "Multi-agent verification loops drive enterprise reliability.",
+      markdown: "## Context\nEnterprise multi-agent architectures require deterministic verification.",
+      sources: [{ uri: "https://cloud.google.com", title: "Google Cloud" }],
+      assets: [],
+      style: "consulting",
+      engine: "vertex-adk-multi-agent",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 2200,
+      estimatedReadMinutes: 10,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    const slideCalls: Array<{ reportId: string; style?: string; publicBaseUrl: string; hasFallback: boolean }> = [];
+    const mockStartSlides: typeof startGoogleSlidesJob = async opts => {
+      slideCalls.push({
+        reportId: opts.reportId,
+        style: opts.style,
+        publicBaseUrl: opts.publicBaseUrl,
+        hasFallback: Boolean(opts.fallbackReport),
+      });
+      return {
+        id: opts.reportId,
+        userId: opts.userId,
+        actionItemId: opts.fallbackReport?.actionItemId || "act_research_1",
+        query: opts.fallbackReport?.query || "Enterprise AI Agents 2026",
+        title: opts.fallbackReport?.title || "Architecting Enterprise AI Agent Platforms",
+        abstract: opts.fallbackReport?.abstract || "",
+        markdown: opts.fallbackReport?.markdown || "",
+        sources: [],
+        assets: [],
+        style: normalizeReportStyle(opts.style),
+        engine: "vertex-adk-multi-agent",
+        status: "completed",
+        stageLabel: "Complete",
+        progressPercent: 100,
+        wordCount: 2200,
+        estimatedReadMinutes: 10,
+        googleSlidesStatus: "queued",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+    };
+
+    const wpSlides = await executeLiveToolCall("create_google_slides_deck", { topic_query: "AI Agent Platforms", style: "technical" }, {
+      ...ctx,
+      googleAccessToken: "ya29.test-token",
+      publicBaseUrl: "https://example.run.app",
+      startSlidesJob: mockStartSlides,
+    });
+    assert.equal(wpSlides.status, "started");
+    assert.equal(slideCalls[0].reportId, "wp_ai_agents");
+    assert.equal(slideCalls[0].style, "technical");
+    assert.equal(slideCalls[0].publicBaseUrl, "https://example.run.app");
+    assert.equal(slideCalls[0].hasFallback, false);
+
+    // Fallback to completed searchQuery brief when no white paper matches
+    await store.upsertActionItem({
+      id: "act_brief_tokyo",
+      userId: "u_live",
+      sessionId: "sess_live_test",
+      kind: "searchQuery",
+      title: "Tokyo specialty coffee guide",
+      notes: "",
+      status: "completed",
+      condensedAnswer: "Glitch Coffee and Koffee Mameya lead Tokyo's single-origin pour-over scene.",
+      detailedAnswer: "## Overview\nJimbocho and Omotesando host Tokyo's finest minimalist espresso and hand-drip bars.",
+      sources: [{ uri: "https://example.com/tokyo-coffee", title: "Tokyo Coffee Guide" }],
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    const briefSlides = await executeLiveToolCall("create_google_slides_deck", { topic_query: "Tokyo coffee" }, {
+      ...ctx,
+      googleAccessToken: "ya29.test-token",
+      publicBaseUrl: "https://example.run.app",
+      startSlidesJob: mockStartSlides,
+    });
+    assert.equal(briefSlides.status, "started");
+    assert.equal(slideCalls[1].reportId, briefSlidesReportIdForItem("act_brief_tokyo"));
+    assert.equal(slideCalls[1].hasFallback, true);
 
     console.log("live-copilot.ts: all checks passed!");
   })();

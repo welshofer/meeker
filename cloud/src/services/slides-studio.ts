@@ -1145,6 +1145,7 @@ export function buildSlidesApiRequests(opts: {
       fontSize?: number;
       accentColor?: RgbColor;
       spaceBelow?: number;
+      lineSpacing?: number;
     } = {},
   ) => {
     const valid = bullets.filter(b => sanitizeSlideText(b.lead) || sanitizeSlideText(b.body));
@@ -1217,7 +1218,7 @@ export function buildSlidesApiRequests(opts: {
         textRange: { type: "ALL" },
         style: {
           alignment: "START",
-          lineSpacing: 122,
+          lineSpacing: opts.lineSpacing ?? 122,
           spaceBelow: pt(opts.spaceBelow ?? (valid.length >= 4 ? 9 : 12)),
         },
         fields: "alignment,lineSpacing,spaceBelow",
@@ -1225,12 +1226,29 @@ export function buildSlidesApiRequests(opts: {
     });
   };
 
+  const splitBulletTypography = (bullets: SlideBullet[], hasCallout: boolean) => {
+    const totalChars = bullets.reduce(
+      (sum, b) => sum + sanitizeSlideText(b.lead).length + sanitizeSlideText(b.body).length,
+      0,
+    );
+    if (hasCallout && (bullets.length >= 4 || totalChars > 280)) {
+      return { fontSize: 9.8, spaceBelow: 5.5, lineSpacing: 114 };
+    }
+    if (hasCallout && (bullets.length >= 3 && totalChars > 210)) {
+      return { fontSize: 10.6, spaceBelow: 7, lineSpacing: 118 };
+    }
+    if (!hasCallout && bullets.length >= 4 && totalChars > 340) {
+      return { fontSize: 10.6, spaceBelow: 7.5, lineSpacing: 118 };
+    }
+    return {};
+  };
+
   const addSlideHeader = (slideId: string, slide: SlideSpec, opts?: { maxWidth?: number; compact?: boolean }) => {
     const w = opts?.maxWidth ?? CONTENT_WIDTH;
     const eyebrowY = opts?.compact ? 16 : 20;
     const titleY = opts?.compact ? 31 : 36;
     const titleH = opts?.compact ? 38 : 48;
-    const titleSize = slide.title.length > 74 ? 17.5 : slide.title.length > 54 ? 19.5 : 21.5;
+    const titleSize = slide.title.length > 96 ? 15.5 : slide.title.length > 74 ? 17.5 : slide.title.length > 54 ? 19.5 : 21.5;
 
     if (slide.eyebrow) {
       addText(slideId, slide.eyebrow, MARGIN_X, eyebrowY, w, 14, {
@@ -1379,7 +1397,7 @@ export function buildSlidesApiRequests(opts: {
 
         const hasArt = Boolean(img);
         const textW = hasArt ? 330 : CONTENT_WIDTH - 40;
-        const titleSize = slide.title.length > 68 ? 24 : slide.title.length > 46 ? 28 : 32;
+        const titleSize = slide.title.length > 90 ? 19.5 : slide.title.length > 72 ? 22 : slide.title.length > 52 ? 26 : 31;
         addText(slideId, slide.title, MARGIN_X, 82, textW, 132, {
           fontFamily: theme.displayFont,
           weight: 700,
@@ -1391,13 +1409,14 @@ export function buildSlidesApiRequests(opts: {
         // Accent divider bar
         addShape(slideId, "RECTANGLE", MARGIN_X, 224, 56, 3.2, { fill: theme.accent });
 
-        if (slide.subtitle || storyboard.deckSubtitle) {
-          addText(slideId, slide.subtitle || storyboard.deckSubtitle, MARGIN_X, 238, textW, 82, {
+        const coverSub = slide.subtitle || storyboard.deckSubtitle;
+        if (coverSub) {
+          addText(slideId, coverSub, MARGIN_X, 238, textW, 82, {
             fontFamily: theme.bodyFont,
             weight: 400,
-            fontSize: 12.5,
+            fontSize: coverSub.length > 140 ? 10.8 : 12.5,
             color: theme.inkMutedOnDark,
-            lineSpacing: 128,
+            lineSpacing: coverSub.length > 140 ? 120 : 128,
           });
         }
 
@@ -1521,18 +1540,19 @@ export function buildSlidesApiRequests(opts: {
         addText(slideId, slide.title, MARGIN_X, 148, leftW, 108, {
           fontFamily: theme.displayFont,
           weight: 700,
-          fontSize: slide.title.length > 56 ? 24 : 28,
+          fontSize: slide.title.length > 82 ? 20 : slide.title.length > 58 ? 23.5 : 28,
           color: theme.inkOnDark,
           lineSpacing: 114,
         });
         addShape(slideId, "RECTANGLE", MARGIN_X, 266, 52, 3, { fill: theme.accentSecondary });
-        if (slide.subtitle || slide.callout) {
-          addText(slideId, slide.subtitle || slide.callout || "", MARGIN_X, 280, leftW, 74, {
+        const dividerSub = slide.subtitle || slide.callout || "";
+        if (dividerSub) {
+          addText(slideId, dividerSub, MARGIN_X, 280, leftW, 74, {
             fontFamily: theme.bodyFont,
             weight: 400,
-            fontSize: 12.5,
+            fontSize: dividerSub.length > 130 ? 11 : 12.5,
             color: theme.inkMutedOnDark,
-            lineSpacing: 126,
+            lineSpacing: dividerSub.length > 130 ? 120 : 126,
           });
         }
 
@@ -1559,7 +1579,15 @@ export function buildSlidesApiRequests(opts: {
         const bulletsH = hasCallout ? 204 : 262;
 
         if (slide.bullets?.length) {
-          addStyledBullets(slideId, slide.bullets, MARGIN_X, bodyTop, leftW, bulletsH);
+          addStyledBullets(
+            slideId,
+            slide.bullets,
+            MARGIN_X,
+            bodyTop,
+            leftW,
+            bulletsH,
+            splitBulletTypography(slide.bullets, hasCallout),
+          );
         } else if (slide.subtitle) {
           addText(slideId, slide.subtitle, MARGIN_X, bodyTop, leftW, bulletsH, {
             fontFamily: theme.bodyFont,
@@ -1579,10 +1607,10 @@ export function buildSlidesApiRequests(opts: {
           addText(slideId, slide.callout, MARGIN_X + 12, 314, leftW - 24, 44, {
             fontFamily: theme.bodyFont,
             weight: 600,
-            fontSize: 9.8,
+            fontSize: slide.callout.length > 130 ? 8.8 : 9.8,
             color: theme.ink,
             valign: "MIDDLE",
-            lineSpacing: 118,
+            lineSpacing: slide.callout.length > 130 ? 112 : 118,
           });
         }
 
@@ -1609,7 +1637,15 @@ export function buildSlidesApiRequests(opts: {
         const hasCallout = Boolean(slide.callout);
         const bulletsH = hasCallout ? 204 : 262;
         if (slide.bullets?.length) {
-          addStyledBullets(slideId, slide.bullets, rightX, 98, rightW, bulletsH);
+          addStyledBullets(
+            slideId,
+            slide.bullets,
+            rightX,
+            98,
+            rightW,
+            bulletsH,
+            splitBulletTypography(slide.bullets, hasCallout),
+          );
         } else if (slide.subtitle) {
           addText(slideId, slide.subtitle, rightX, 98, rightW, bulletsH, {
             fontFamily: theme.bodyFont,
@@ -1630,10 +1666,10 @@ export function buildSlidesApiRequests(opts: {
           addText(slideId, slide.callout, rightX + 12, 314, rightW - 20, 44, {
             fontFamily: theme.bodyFont,
             weight: 600,
-            fontSize: 9.8,
+            fontSize: slide.callout.length > 130 ? 8.8 : 9.8,
             color: theme.ink,
             valign: "MIDDLE",
-            lineSpacing: 118,
+            lineSpacing: slide.callout.length > 130 ? 112 : 118,
           });
         }
         addSlideFooter(slideId, slideNum, totalSlides);
@@ -2442,7 +2478,9 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         { layout: "split_visual_right", eyebrow: "EVIDENCE", title: "Deterministic harnesses eliminate silent regressions", bullets: [
           { lead: "Sandboxed Tests", body: "Every agent patch runs full CI before merge." },
           { lead: "Audit Trail", body: "Every tool call logs immutable provenance." },
-        ], callout: "Key takeaway: verification beats raw model size.", visual: { source: "generate_nano_banana", prompt: "Clean studio diagram" }, speakerNotes: "Split right." },
+          { lead: "Deterministic Rollbacks", body: "Failed checks revert cleanly with zero partial state." },
+          { lead: "Policy Gates", body: "Sensitive actions require explicit human confirmation." },
+        ], callout: "Key takeaway: verification beats raw model size across multi-step enterprise workflows.", visual: { source: "generate_nano_banana", prompt: "Clean studio diagram" }, speakerNotes: "Split right." },
         { layout: "split_visual_left", eyebrow: "ECONOMICS", title: "Hybrid model routing cuts inference spend by 58%", bullets: [
           { lead: "Fast Routing", body: "Flash handles extraction; Pro handles synthesis." },
           { lead: "Prompt Caching", body: "Shared repo context drops token cost sharply." },
@@ -2508,6 +2546,11 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
   assert.ok(built.structureRequests.length > 100);
   assert.ok(built.imageRequests.length >= 3);
+  // Verify dense 4-bullet + callout split slide steps down to compact 9.8pt typography to prevent overlap
+  const hasCompactBulletScale = built.structureRequests.some(
+    r => (r.updateTextStyle as any)?.style?.fontSize?.magnitude === 9.8,
+  );
+  assert.ok(hasCompactBulletScale, "Expected 4-bullet + callout split slide to use compact 9.8pt guard");
   const createdIds = new Set<string>();
   for (const req of built.structureRequests) {
     if (req.insertText) {

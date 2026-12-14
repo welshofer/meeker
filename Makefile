@@ -1,4 +1,4 @@
-.PHONY: help cloud-install cloud-dev cloud-build cloud-check memory-bank deploy ios-gen ios-test ios-build check
+.PHONY: help setup doctor cloud-install cloud-dev cloud-build cloud-check memory-bank deploy ios-gen ios-test ios-build check
 
 .DEFAULT_GOAL := help
 
@@ -6,6 +6,10 @@ help:
 	@echo "======================================================================"
 	@echo "                     MEEKER — iOS + CLOUD WORKFLOWS                   "
 	@echo "======================================================================"
+	@echo "Bootstrap & Diagnostics:"
+	@echo "  make setup          Copy missing local config templates (.env, Local.xcconfig, etc.)"
+	@echo "  make doctor         Verify toolchain and local Firebase / GCP / Xcode config"
+	@echo ""
 	@echo "Cloud Backend (Google ADK + Cloud Run + Firebase):"
 	@echo "  make cloud-install  Install cloud backend npm dependencies"
 	@echo "  make cloud-dev      Start local Cloud Run server on http://localhost:8080"
@@ -21,6 +25,12 @@ help:
 	@echo ""
 	@echo "All:"
 	@echo "  make check          Run cloud-check + cloud-build + ios-test + ios-build"
+
+setup:
+	chmod +x scripts/setup-local.sh && ./scripts/setup-local.sh
+
+doctor:
+	chmod +x scripts/setup-local.sh && ./scripts/setup-local.sh --doctor
 
 cloud-install:
 	cd cloud && npm install

@@ -40,18 +40,19 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini Live (`gem
   - Streams throttled JPEG frames straight to Gemini Live so you can point at whiteboards, event flyers, conference schedules, receipts, or handwritten lists and say *"Put all of those dates on my calendar"* or *"Add those ingredients to my grocery list"*.
   - Automatic session reconnection and clean teardown when entering/exiting camera mode repeatedly.
 - **Live Text Interjection:** Type silently mid-call when you can't speak aloud.
-- **13 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
+- **14 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
 
 | Tool Name | Where It Runs | What It Does |
 | :--- | :--- | :--- |
-| `get_calendar_schedule` | Cloud + Device Snapshot | Reads real multi-calendar schedule (Apple Calendar + Google Calendar) with exact local timezone math — never hallucinates UTC shifts. |
-| `schedule_calendar_event` | Cloud + Device Sync | Schedules timed or all-day events with automatic overlap/conflict detection. |
-| `create_task` | Cloud Firestore + Workspace | Creates prioritized Meeker tasks with due dates, notes, and `#tags`. |
-| `complete_task` | Cloud + Apple Reminders Fallback | Marks Meeker tasks (or matching Apple Reminders) completed or reopened. |
-| `delete_action` | Cloud + Apple Reminders Fallback | Permanently dismisses/deletes Meeker actions (or matching Apple Reminders) with monotonic tombstone sync. |
-| `search_web_and_save` | Cloud (Google Search) | Runs grounded Google Search, speaks a concise answer immediately, and saves the full cited research card to your `Today → Research` inbox. |
-| `generate_white_paper` | Cloud (White Paper Studio) | Launches a full publication-grade White Paper build directly from voice command. |
-| `recall_memory` | Cloud (Vertex AI Memory Bank) | Searches your persistent cross-session Second Brain memory and quotes past context accurately. |
+| `get_calendar_schedule` | Cloud + Device Snapshot | Reads real multi-calendar schedule (Apple Calendar + Google Calendar + Meeker Agenda) with exact local timezone math — never hallucinates UTC shifts. |
+| `schedule_event` | Cloud + Device Sync | Schedules timed or all-day events with automatic overlap/conflict detection and suggested free slots. |
+| `resolve_conflict` | Cloud + Device Sync | Reschedules an existing calendar event to a conflict-free time once the user confirms aloud. |
+| `create_task` | Cloud Firestore + Workspace | Creates prioritized Meeker tasks with due dates, notes, widget pinning, and `#tags`. |
+| `complete_task` | Cloud + Google Tasks | Marks existing Meeker tasks completed and syncs completion status back to Google Tasks. |
+| `delete_action` | Cloud + Google Workspace | Permanently dismisses/deletes Meeker tasks, calendar events, or research items with monotonic tombstone sync. |
+| `query_memory` | Cloud (Vertex AI Memory Bank) | Searches your persistent cross-session Second Brain memory and quotes past context accurately. |
+| `run_research` | Cloud (Google Search) | Runs grounded Google Search (`brief`, `deepDive`, or `compare`), speaks a concise answer immediately, and saves the full cited research card to your `Today → Research` inbox. |
+| `create_google_slides_deck` | Cloud (Google Slides Studio) | Turns any completed White Paper or Research Brief (or `"latest"`) into a 10–12 slide widescreen Google Slides deck with bespoke Nano Banana visuals and speaker notes, saved directly into `Meeker Presentations` in Google Drive. |
 | `list_apple_reminders` | **On-Device EventKit RPC** | Reads real Apple Reminders across **any** list (`Today`, `Reminders`, `Trader Joe's`, `Work`, etc.), filterable by list, due window, or keyword. |
 | `create_apple_reminders` | **On-Device EventKit RPC** | Atomically commits **1 to 40 reminders in a single `EKEventStore.commit()`** into any list (e.g., adding every ingredient from a recipe to your grocery list in one voice follow-up) with fuzzy apostrophe-safe list matching. |
 | `complete_apple_reminder` | **On-Device EventKit RPC** | Checks off or reopens any native Apple Reminder by fuzzy title & optional list name. |

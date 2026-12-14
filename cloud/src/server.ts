@@ -157,7 +157,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "1.4.0",
+  version: "1.5.0",
   store: store.backend,
   firebaseReady,
   model: MODEL,

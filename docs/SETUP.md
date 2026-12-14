@@ -14,10 +14,12 @@ Meeker ships with a deterministic offline parser, in-memory sandbox store, and u
 git clone https://github.com/welshofer/meeker.git
 cd meeker
 
+# Copy local gitignored config templates & run environment diagnostics
+make setup
+
 # Backend checks + local dev server (http://127.0.0.1:8080)
 make cloud-install
 make cloud-check
-cp cloud/.env.example cloud/.env
 make cloud-dev
 
 # In another terminal: Swift unit tests (60 tests) + iOS compile check

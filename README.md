@@ -6,6 +6,7 @@
 
 ### Native iOS 18+ Voice-to-Action Companion, Live Multimodal Co-Pilot, Research White Paper & Google Slides Studio — Powered by Google ADK, Gemini, Nano Banana, Vertex AI & Firebase
 
+[![CI](https://github.com/welshofer/meeker/actions/workflows/ci.yml/badge.svg)](https://github.com/welshofer/meeker/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-D97706?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/iOS-18%2B_%7C_Swift_6-0F2942?style=for-the-badge&logo=apple&logoColor=white)](ios/)
 [![Backend](https://img.shields.io/badge/Google_Cloud_Run-ADK_%2B_Vertex_AI-1D4ED8?style=for-the-badge&logo=googlecloud&logoColor=white)](cloud/)
@@ -105,7 +106,7 @@ Speak a messy brain dump, hold a real-time voice + camera conversation, ask a de
 | Pillar | What Meeker Does | Powered By |
 | :--- | :--- | :--- |
 | **Voice Capture Studio** | Real-time streaming dictation with live audio waveform monitor, on-device + Gemini Cloud STT, instant disfluency-safe proofreading, rolling outline summary, automatic Calendar / Task / Research extraction, undo snapshots, and quick templates. | Google ADK (`SequentialAgent` + `ParallelAgent`), Gemini 3.8 Flash, Cloud STT, `chrono-node` |
-| **Live Voice & Vision Co-Pilot** | Low-latency duplex voice conversation with echo-safe half-duplex gating, selectable Gemini voices (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`), live rear/front **Camera "Point & Organize"** (scan whiteboards, flyers, receipts), and **13 non-blocking live tools**. | Gemini Live API (`gemini-3.8-live`) over `/ws/live` WebSockets, Live Camera JPEG streaming |
+| **Live Voice & Vision Co-Pilot** | Low-latency duplex voice conversation with echo-safe half-duplex gating, selectable Gemini voices (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`), live rear/front **Camera "Point & Organize"** (scan whiteboards, flyers, receipts), and **14 non-blocking live tools** (Calendar, Tasks, Memory, Research, Apple Reminders RPC, and voice-triggered Google Slides). | Gemini Live API (`gemini-3.8-live`) over `/ws/live` WebSockets, Live Camera JPEG streaming |
 | **Publication White Paper Studio** | Upgrades any research question into a multi-thousand-word cited white paper with **6 parallel Google-Search-grounded research tracks**, **exact vector SVG charts**, **Nano Banana 3** editorial hero art & infographics, **Nano Banana Pro** architecture diagrams, **5 visual styles** (`Editorial`, `Consulting`, `Academic`, `Technical`, `Minimalist`), vector **PDF export**, and portable **Markdown + Assets `.zip`** bundles. | Gemini 3.1 Pro, Google Search Grounding, Nano Banana 3 (`gemini-nano-banana-3`), Nano Banana Pro (`gemini-3-pro-image`) |
 | **Full-Paper M4A Audiobook Studio** | Splits an entire white paper into natural spoken chapters (zero prompt leak, citation-scrubbed), synthesizes in parallel, stitches PCM with chapter pauses, and encodes portable fast-start **M4A (AAC-LC)** audiobooks for offline playback and device download. | Gemini 3.8 Flash TTS (`gemini-3.8-flash-tts`), `ffmpeg`, chunked Firestore / GCS binary storage |
 | **Executive Google Slides Studio** | Turns any White Paper or Research Brief into a **10–12 slide native widescreen (16:9) Google Slides deck** across **10 curated layouts** (Hero Cover, 4-KPI Summary, Section Divider, Split Visual L/R, Full Visual Showcase, 3 Pillars, Native Styled Table, Execution Roadmap, Closing Takeaways + Sources), **3–4 bespoke Nano Banana visuals**, rasterized SVG charts, native Google Fonts, and **Speaker Notes** — saved automatically into `Meeker Presentations` in Google Drive. | Gemini 3.1 Pro Storyboard Architect, Nano Banana 3 & Pro, Google Slides API v1, Google Drive API v3 |
@@ -139,7 +140,7 @@ flowchart TB
 
     subgraph CLOUD["Google Cloud Run (cloud/) — Express + TypeScript + @google/adk"]
         ORCH["ADK Orchestrator (SequentialAgent)<br/>Proofreader → Summarizer ∥ Intent Classifier → Chrono Resolver"]
-        LIVESRV["Live Co-Pilot Proxy (/ws/live)<br/>13 Non-Blocking Tools + Device EventKit RPC"]
+        LIVESRV["Live Co-Pilot Proxy (/ws/live)<br/>14 Non-Blocking Tools + Device EventKit RPC"]
         WPENG["White Paper Studio<br/>6-Track Search → 3.1 Pro Author → Nano Banana 3/Pro + SVG Charts"]
         SLIDES["Google Slides Studio<br/>Storyboard → Nano Banana Visuals → Slides API v1 + Speaker Notes"]
         AUDIO["Full-Paper Audio Studio<br/>Parallel Gemini TTS → PCM Stitch → ffmpeg M4A"]

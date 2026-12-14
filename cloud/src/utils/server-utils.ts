@@ -452,13 +452,15 @@ export function buildOpenApiSpec(model: string) {
     openapi: "3.1.0",
     info: {
       title: "Meeker Cloud Run API",
-      version: "1.3.0",
-      description: `Voice-to-action AI assistant backed by Google ADK, ${model}, Firestore, and Vertex AI Memory Bank. AI, Memory Bank, and Daily Briefing routes enforce per-user sliding-window rate limiting (X-RateLimit-Limit, X-RateLimit-Remaining, Retry-After), audio MIME/size bounds, configurable ALLOWED_ORIGINS CORS, and structured JSON 400/413 error responses.`,
+      version: "1.5.0",
+      description: `Voice-to-action AI assistant, Publication White Paper Studio, M4A Audiobook Narrator, and Executive Google Slides Studio backed by Google ADK, ${model}, Nano Banana 3/Pro, Firestore, and Vertex AI Memory Bank. AI, White Paper, Slides, Audio, Memory Bank, and Daily Briefing routes enforce per-user sliding-window rate limiting (X-RateLimit-Limit, X-RateLimit-Remaining, Retry-After), audio MIME/size bounds, configurable ALLOWED_ORIGINS CORS, and structured JSON 400/413 error responses.`,
     },
     paths: {
+      "/healthz": { get: { summary: "Lightweight Cloud Run health probe" } },
       "/api/health": { get: { summary: "Service health probe with version, uptimeSeconds, and memoryRssMb (unreserved on Cloud Run)" } },
-      "/api/config": { get: { summary: "Public client discovery configuration" } },
-      "/api/openapi.json": { get: { summary: "OpenAPI 3.1 service specification (v1.3.0)" } },
+      "/api/config": { get: { summary: "Public client discovery configuration (models, voices, White Paper & Live WebSocket settings)" } },
+      "/api/openapi.json": { get: { summary: "OpenAPI 3.1 service specification (v1.5.0)" } },
+      "/api/slides/media/{token}": { get: { summary: "Short-lived 256-bit ephemeral token image endpoint used by Google Slides API v1 during deck build (auto-purged after embed)" } },
       "/api/live": { post: { summary: "Streaming NDJSON voice-to-action pipeline (proof, summary, plan, synced) with timeout, JSON recovery & client-abort guards" } },
       "/api/analyze": { post: { summary: "Single-shot voice analysis with optional Google Calendar conflict check" } },
       "/api/transcribe-audio": { post: { summary: "Cloud STT / Gemini audio transcription with MIME allowlist, 14M-char base64 cap, and optional diarization" } },
@@ -468,6 +470,22 @@ export function buildOpenApiSpec(model: string) {
           summary: "Gemini Google Search grounded Q&A supporting depth modes (brief | deep | compare) with condensed + GFM detailed tiers",
         },
       },
+      "/api/research/{itemId}/whitepaper": {
+        post: {
+          summary: "Start async 6-track Publication White Paper Studio job (Deep Research + Nano Banana visuals + exact SVG charts)",
+        },
+      },
+      "/api/research/reports": { get: { summary: "List user white papers and Google Slides / Audiobook studio reports" } },
+      "/api/research/reports/{reportId}": { get: { summary: "Fetch white paper report status, markdown, key metrics, visual assets, Google Doc, Google Slides, and audio metadata" } },
+      "/api/research/reports/{reportId}/assets/{assetId}": { get: { summary: "Fetch a white paper vector SVG chart or Nano Banana visual asset" } },
+      "/api/research/reports/{reportId}/assets/{assetId}/regenerate": { post: { summary: "Regenerate a single white paper figure with optional custom art direction" } },
+      "/api/research/reports/{reportId}/html": { get: { summary: "Render standalone print-ready HTML white paper with inlined visuals and selected publication style" } },
+      "/api/research/reports/{reportId}/bundle.zip": { get: { summary: "Download portable ZIP archive containing Markdown, standalone HTML, and all visual assets" } },
+      "/api/research/reports/{reportId}/google-doc": { post: { summary: "Export white paper with inline rasterized charts and Nano Banana visuals directly into Google Docs + Google Drive" } },
+      "/api/research/reports/{reportId}/google-slides": { post: { summary: "Start async Executive Google Slides Studio job (10–12 native widescreen slides, bespoke Nano Banana visuals, speaker notes, auto-filed in Meeker Presentations)" } },
+      "/api/research/reports/{reportId}/audio": { post: { summary: "Start async full-paper multi-chapter M4A (AAC-LC) audiobook narration job via Gemini TTS + ffmpeg" } },
+      "/api/research/reports/{reportId}/audio/download": { get: { summary: "Download rendered fast-start M4A full-paper audiobook for offline playback" } },
+      "/api/account/merge-anonymous": { post: { summary: "Migrate anonymous Firebase sessions, action items, white papers, and memories into a signed-in Google account" } },
       "/api/memory/ingest": { post: { summary: "Rate-limited transcript ingest into Vertex AI Memory Bank" } },
       "/api/memory/retrieve": {
         get: { summary: "Rate-limited memory recall and synthesis from Vertex AI Memory Bank" },
@@ -477,12 +495,12 @@ export function buildOpenApiSpec(model: string) {
       "/api/widget/snapshot": { get: { summary: "Compact WidgetKit timeline snapshot with priority-aware task ranking and timezone-aware overdue/upcoming windows" } },
       "/api/widget/quick-capture": { post: { summary: "One-shot Siri / Widget capture with autonomy consent gate and search-aware spokenSummary" } },
       "/api/actions": {
-        get: { summary: "List user action items" },
+        get: { summary: "List user action items (hydrated with White Paper, Google Docs, Google Slides, and Audiobook statuses)" },
         post: { summary: "Create a manual action item supporting priority (low|normal|high|urgent) and #tags" },
       },
       "/api/actions/{id}": {
         patch: { summary: "Update allowlisted action item fields including priority, tags, pinned, dueDate, and status (strict schema validation)" },
-        delete: { summary: "Delete a user action item" },
+        delete: { summary: "Delete a user action item and clean up linked Google Workspace / white paper artifacts" },
       },
       "/api/actions/{id}/approve": {
         post: { summary: "Approve and execute an action item; supports optional research depth (brief | deep | compare) for searchQuery items" },
@@ -493,16 +511,17 @@ export function buildOpenApiSpec(model: string) {
       "/api/actions/{id}/undo": {
         post: { summary: "Undo a scheduled/created action item cleanly in Firestore with resilient workspaceWarning on expired OAuth tokens" },
       },
+      "/api/execute": { post: { summary: "Direct Google Workspace action executor for Calendar, Tasks, Drive, Docs, and Sheets" } },
       "/api/sessions": { get: { summary: "List archived voice capture sessions" } },
       "/api/sessions/{id}": {
         get: { summary: "Fetch a single voice capture session and its linked actions" },
-        patch: { summary: "Rename or update allowlisted session fields (title, ideasSummary, liveSummary) with strict Zod validation" },
-        delete: { summary: "Delete an archived voice capture session" },
+        patch: { summary: "Rename or update allowlisted session fields (title, ideasSummary, liveSummary, rawText, correctedText) with strict Zod validation" },
+        delete: { summary: "Delete an archived voice capture session with optional cascadeActions cleanup" },
       },
       "/api/daily-briefing": { get: { summary: "Rate-limited, timezone-aware AI daily focus briefing with pin/priority task ranking and conflict summary" } },
       "/api/tts/speak": { post: { summary: "Synthesize studio-grade WAV audio via Gemini 3.8 Flash TTS for Daily Briefings and Research Reports" } },
-      "/ws/live": { get: { summary: "Full-duplex WebSocket bridge to Gemini 4 Live (16kHz PCM in / 24kHz PCM out, 1 FPS camera frames, NON_BLOCKING workspace tools)" } },
-      "/api/preferences": { get: { summary: "Read user preferences" }, put: { summary: "Update autonomy, diarization, Apple sync, voiceName, liveThinkingLevel, timeZone, and enableHaptics preferences" } },
+      "/ws/live": { get: { summary: "Full-duplex WebSocket bridge to Gemini Live (16kHz PCM in / 24kHz PCM out, 1 FPS camera frames, 14 NON_BLOCKING workspace, Apple Reminders RPC & Google Slides tools)" } },
+      "/api/preferences": { get: { summary: "Read user preferences" }, put: { summary: "Update autonomy, diarization, Apple Calendar/Reminders sync, voiceName, liveThinkingLevel, reportStyle, notifications, timeZone, and enableHaptics preferences" } },
       "/api/adk/events": { get: { summary: "Inspect recent tenant-isolated ADK observability events" } },
       "/api/adk/events/clear": { post: { summary: "Clear ADK observability events scoped to authenticated user" } },
       "/api/adk/events/stream": { get: { summary: "Tenant-isolated Server-Sent Events stream of live ADK pipeline activity" } },
@@ -734,7 +753,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   );
   const spec = buildOpenApiSpec("gemini-3.8-flash");
   assert.equal(spec.openapi, "3.1.0");
-  assert.equal(spec.info.version, "1.3.0");
+  assert.equal(spec.info.version, "1.5.0");
   assert.ok(
     spec.paths["/api/health"]
       && spec.paths["/api/memory/stats"]
@@ -742,7 +761,14 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       && spec.paths["/api/actions/{id}/approve"]
       && spec.paths["/api/actions/{id}/undo"]
       && spec.paths["/api/sessions/{id}"]?.patch
-      && spec.paths["/api/adk/events/stream"],
+      && spec.paths["/api/adk/events/stream"]
+      && spec.paths["/api/research/{itemId}/whitepaper"]
+      && spec.paths["/api/research/reports/{reportId}/google-doc"]
+      && spec.paths["/api/research/reports/{reportId}/google-slides"]
+      && spec.paths["/api/research/reports/{reportId}/audio"]
+      && spec.paths["/api/research/reports/{reportId}/audio/download"]
+      && spec.paths["/api/slides/media/{token}"]
+      && spec.paths["/api/account/merge-anonymous"],
   );
 
   // Sliding-window rate limiter & bounded key eviction
