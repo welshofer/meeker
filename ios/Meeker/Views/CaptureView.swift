@@ -157,6 +157,9 @@ struct CaptureView: View {
     private var compactCaptureScroll: some View {
         ScrollView {
             VStack(spacing: 16) {
+                if !model.speech.isRecording && model.transcript.isEmpty {
+                    GuestSyncBanner(model: model)
+                }
                 voiceOrbHero
                 if let undoSnap = model.undoableCapture {
                     undoClearBanner(undoSnap)
@@ -209,6 +212,9 @@ struct CaptureView: View {
     private var duoTranscriptAndActionsPane: some View {
         ScrollView {
             VStack(spacing: 14) {
+                if !model.speech.isRecording && model.transcript.isEmpty {
+                    GuestSyncBanner(model: model)
+                }
                 if let undoSnap = model.undoableCapture {
                     undoClearBanner(undoSnap)
                 }

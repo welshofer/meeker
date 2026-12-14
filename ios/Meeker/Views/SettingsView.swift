@@ -15,12 +15,143 @@ struct SettingsView: View {
     @State private var diagnosticsRefreshTick = 0
     @State private var cachedPDFCount = 0
     @State private var showAdvancedBackend = false
+    @State private var showAdvancedOAuth = false
+    @State private var showSignOutConfirm = false
     @State private var showWidgetGuide = false
     @State private var notificationStatus: PermissionBadgeState = .notAsked
+
+    private var accountInitials: String {
+        let base = (model.cloudSettings.userDisplayName ?? model.cloudSettings.userEmail ?? "M")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = base.split(whereSeparator: { $0 == " " || $0 == "@" || $0 == "." })
+        let letters = parts.prefix(2).compactMap { $0.first.map(String.init) }.joined()
+        return letters.isEmpty ? "M" : letters.uppercased()
+    }
+
+    private var activeTasksCount: Int {
+        model.actionItems.filter { $0.status != .dismissed }.count
+    }
+
+    private var accountSummaryLine: String {
+        var bits = [
+            "\(model.sessions.count) session\(model.sessions.count == 1 ? "" : "s")",
+            "\(activeTasksCount) action\(activeTasksCount == 1 ? "" : "s")",
+        ]
+        if !model.whitePaperReports.isEmpty {
+            bits.append("\(model.whitePaperReports.count) report\(model.whitePaperReports.count == 1 ? "" : "s")")
+        }
+        if let tag = model.cloudSettings.shortAccountTag {
+            bits.append("ID \(tag)")
+        }
+        return bits.joined(separator: " · ")
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    if model.cloudSettings.isCloudAccountSignedIn {
+                        HStack(spacing: 12) {
+                            Text(accountInitials)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 40, height: 40)
+                                .background(MeekerTheme.orbGradient, in: Circle())
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(model.cloudSettings.userDisplayName ?? "Meeker Account")
+                                    .font(.subheadline.weight(.semibold))
+                                if let email = model.cloudSettings.userEmail, !email.isEmpty {
+                                    Text(email)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(accountSummaryLine)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            PillBadge("Synced", systemImage: "checkmark.icloud.fill", color: MeekerTheme.sage)
+                        }
+
+                        Label(
+                            "Signed in across all your devices with the same Google account (auto-restored via iCloud Keychain on your Apple devices).",
+                            systemImage: "iphone.and.ipad"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                        Button("Sign Out…", role: .destructive) {
+                            showSignOutConfirm = true
+                        }
+                    } else if model.cloudSettings.hasSplitBrainAuthMismatch {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(MeekerTheme.coral)
+                                Text("Cloud Sync Needs Reconnect")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                PillBadge("Local Guest UID", color: MeekerTheme.coral)
+                            }
+                            Text("Google Workspace is linked locally, but this device's Firebase session is still on a device-only guest ID. Reconnect once to sync with your other devices.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button {
+                            Task { await model.signInWithGoogle() }
+                        } label: {
+                            HStack {
+                                Label("Reconnect Google Account", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                                Spacer()
+                                if model.isSigningInWithGoogle { ProgressView() }
+                            }
+                        }
+                        .disabled(model.isSigningInWithGoogle)
+                    } else {
+                        HStack(spacing: 12) {
+                            Image(systemName: "person.crop.circle.badge.exclamationmark")
+                                .font(.title2)
+                                .foregroundStyle(MeekerTheme.amber)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Guest Mode (This Device Only)")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Sign in with Google to share your conversations, memory, tasks, white papers, and preferences across every device.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Button {
+                            Task { await model.signInWithGoogle() }
+                        } label: {
+                            HStack {
+                                Label("Sign in with Google to Sync", systemImage: "person.crop.circle.badge.checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                if model.isSigningInWithGoogle { ProgressView() }
+                            }
+                        }
+                        .tint(MeekerTheme.amber)
+                        .disabled(model.isSigningInWithGoogle)
+
+                        let needsManualCreds = model.cloudSettings.googleIosClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || model.cloudSettings.firebaseWebApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if needsManualCreds {
+                            oauthCredentialFields
+                        } else {
+                            DisclosureGroup("Advanced OAuth Credentials", isExpanded: $showAdvancedOAuth) {
+                                oauthCredentialFields
+                            }
+                            .font(.subheadline)
+                        }
+                    }
+                } header: {
+                    Text("Meeker Cloud Account & Cross-Device Sync")
+                } footer: {
+                    Text("Your Google sign-in is your unified Meeker identity across iPhone, iPad, and Widgets, and also authorizes Google Calendar, Tasks, Docs, Slides, and Drive (`drive.file` scope).")
+                }
+
                 Section {
                     HStack {
                         Image(systemName: model.cloudReachable ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
@@ -58,7 +189,7 @@ struct SettingsView: View {
                         Task {
                             await model.checkCloudHealthAndSync()
                             testingConnection = false
-                            model.showToast(model.cloudReachable ? "Connected to Meeker Cloud!" : "Could not reach server — using offline mode.")
+                            model.showToast(model.cloudReachable ? "Synced with Meeker Cloud!" : "Could not reach server — using offline mode.")
                         }
                     } label: {
                         HStack {
@@ -69,55 +200,6 @@ struct SettingsView: View {
                     }
                 } header: {
                     Text("Google Cloud Run Backend")
-                }
-
-                Section {
-                    if model.cloudSettings.isGoogleConnected {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.cloudSettings.userDisplayName ?? "Google Account")
-                                    .font(.subheadline.weight(.semibold))
-                                if let email = model.cloudSettings.userEmail {
-                                    Text(email).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            PillBadge("Online", color: MeekerTheme.sage)
-                        }
-                        Button("Disconnect Google Account", role: .destructive) {
-                            model.signOutGoogle()
-                        }
-                    } else {
-                        TextField("Google iOS OAuth Client ID", text: Binding(
-                            get: { model.cloudSettings.googleIosClientId },
-                            set: { val in
-                                model.cloudSettings.googleIosClientId = val
-                                SharedStore.shared.mutate { $0.cloudSettings.googleIosClientId = val }
-                            }
-                        ))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                        TextField("Firebase Web API Key (optional)", text: Binding(
-                            get: { model.cloudSettings.firebaseWebApiKey },
-                            set: { val in
-                                model.cloudSettings.firebaseWebApiKey = val
-                                SharedStore.shared.mutate { $0.cloudSettings.firebaseWebApiKey = val }
-                            }
-                        ))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                        Button {
-                            Task { await model.signInWithGoogle() }
-                        } label: {
-                            Label("Sign in with Google Workspace", systemImage: "person.crop.circle.badge.checkmark")
-                        }
-                    }
-                } header: {
-                    Text("Firebase & Google Workspace")
-                } footer: {
-                    Text("Authorizes Google Calendar, Google Tasks, and Google Drive (drive.file scope). Without signing in, Meeker works in Sandbox mode.")
                 }
 
                 Section {
@@ -431,6 +513,21 @@ struct SettingsView: View {
                     onClear: { Task { await model.clearAdkEvents() } }
                 )
             }
+            .confirmationDialog(
+                "Sign Out of Meeker?",
+                isPresented: $showSignOutConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Sign Out This Device Only", role: .destructive) {
+                    model.signOutGoogle(clearICloudSync: false)
+                }
+                Button("Sign Out All Synced Devices", role: .destructive) {
+                    model.signOutGoogle(clearICloudSync: true)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Your conversations, tasks, and memory stay safely stored in your cloud account. Signing out all devices also clears iCloud Keychain auto-sync.")
+            }
         }
     }
 
@@ -517,6 +614,29 @@ struct SettingsView: View {
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .keyboardType(.URL)
+    }
+
+    @ViewBuilder
+    private var oauthCredentialFields: some View {
+        TextField("Google iOS OAuth Client ID", text: Binding(
+            get: { model.cloudSettings.googleIosClientId },
+            set: { val in
+                model.cloudSettings.googleIosClientId = val
+                SharedStore.shared.mutate { $0.cloudSettings.googleIosClientId = val }
+            }
+        ))
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+
+        TextField("Firebase Web API Key (optional)", text: Binding(
+            get: { model.cloudSettings.firebaseWebApiKey },
+            set: { val in
+                model.cloudSettings.firebaseWebApiKey = val
+                SharedStore.shared.mutate { $0.cloudSettings.firebaseWebApiKey = val }
+            }
+        ))
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
     }
 
     private func refreshNotificationStatus() async {

@@ -49,6 +49,7 @@ struct MemoryView: View {
                 // Left Pane — Second Brain Console
                 ScrollView {
                     VStack(spacing: 16) {
+                        GuestSyncBanner(model: model, compactContext: "past conversations and Second Brain memory")
                         memoryEfficiencyCard
                         memoryQueryCard
                         if let answer = model.memoryAnswer {
@@ -74,6 +75,7 @@ struct MemoryView: View {
             } compact: {
                 ScrollView {
                     VStack(spacing: 18) {
+                        GuestSyncBanner(model: model, compactContext: "past conversations and Second Brain memory")
                         memoryEfficiencyCard
                         memoryQueryCard
                         if let answer = model.memoryAnswer {

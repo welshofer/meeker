@@ -627,6 +627,11 @@ export class InMemoryStore implements DataStore {
         }
       }
     }
+    const fromPrefs = this.prefs.get(fromUserId);
+    if (fromPrefs && !this.prefs.has(toUserId)) {
+      this.prefs.set(toUserId, { ...fromPrefs });
+    }
+
     return out;
   }
 
@@ -1206,6 +1211,16 @@ export class FirestoreStore implements DataStore {
       }
     }
 
+    // Carry over anonymous user preferences ONLY if the target account has no saved preferences yet.
+    const fromPrefsDoc = await fromRef.collection("settings").doc("preferences").get();
+    if (fromPrefsDoc.exists) {
+      const toPrefsRef = toRef.collection("settings").doc("preferences");
+      const toPrefsDoc = await toPrefsRef.get();
+      if (!toPrefsDoc.exists) {
+        await toPrefsRef.set(fromPrefsDoc.data()!);
+      }
+    }
+
     return out;
   }
 
@@ -1742,6 +1757,18 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(hydrated[1].googleSlidesCount, 10);
     assert.equal(hydrated[1].whitePaperId, undefined);
     assert.equal(hydrated[2].googleDocUrl, undefined);
+
+    // Verify mergeAccountData carries anonymous preferences only when target has none
+    await store.updatePreferences("anon_prefs_src", { autonomyMode: "auto", voiceName: "Kore", reportStyle: "technical" });
+    await store.mergeAccountData("anon_prefs_src", "google_prefs_dst");
+    const migratedPrefs = await store.getPreferences("google_prefs_dst");
+    assert.equal(migratedPrefs.voiceName, "Kore");
+    assert.equal(migratedPrefs.reportStyle, "technical");
+
+    await store.updatePreferences("anon_prefs_src2", { voiceName: "Fenrir" });
+    await store.mergeAccountData("anon_prefs_src2", "google_prefs_dst");
+    const preservedPrefs = await store.getPreferences("google_prefs_dst");
+    assert.equal(preservedPrefs.voiceName, "Kore", "Existing target account preferences must not be overwritten");
 
     console.log("firebase store self-check ✓");
   })();

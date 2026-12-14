@@ -652,9 +652,10 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: DailyBriefing.self)
     }
 
-    public func fetchSessions() async throws -> [MeekerSession] {
+    public func fetchSessions(limit: Int = 100) async throws -> [MeekerSession] {
         struct Res: Decodable { let sessions: [MeekerSession] }
-        let req = try makeRequest(path: "/api/sessions")
+        let clamped = max(1, min(100, limit))
+        let req = try makeRequest(path: "/api/sessions?limit=\(clamped)")
         return try await perform(req, as: Res.self).sessions
     }
 
@@ -662,6 +663,11 @@ public struct MeekerAPIClient: Sendable {
         struct Res: Decodable { let actionItems: [ActionItem] }
         let req = try makeRequest(path: "/api/actions")
         return try await perform(req, as: Res.self).actionItems
+    }
+
+    public func fetchPreferences() async throws -> UserPreferences {
+        let req = try makeRequest(path: "/api/preferences")
+        return try await perform(req, as: UserPreferences.self)
     }
 
     public func updatePreferences(_ prefs: UserPreferences) async throws -> UserPreferences {

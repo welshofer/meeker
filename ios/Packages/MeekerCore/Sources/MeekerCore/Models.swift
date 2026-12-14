@@ -1390,6 +1390,7 @@ public struct CloudSettings: Codable, Hashable, Sendable {
     public var firebaseWebApiKey: String
     public var sandboxMode: Bool
     public var lastSyncISO: String?
+    public var suppressAutoCloudIdentityRestore: Bool
 
     public init(
         serverURL: String = "http://127.0.0.1:8080",
@@ -1405,7 +1406,8 @@ public struct CloudSettings: Codable, Hashable, Sendable {
         googleIosClientId: String = "",
         firebaseWebApiKey: String = "",
         sandboxMode: Bool = true,
-        lastSyncISO: String? = nil
+        lastSyncISO: String? = nil,
+        suppressAutoCloudIdentityRestore: Bool = false
     ) {
         self.serverURL = serverURL
         self.userId = userId
@@ -1421,11 +1423,75 @@ public struct CloudSettings: Codable, Hashable, Sendable {
         self.firebaseWebApiKey = firebaseWebApiKey
         self.sandboxMode = sandboxMode
         self.lastSyncISO = lastSyncISO
+        self.suppressAutoCloudIdentityRestore = suppressAutoCloudIdentityRestore
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case serverURL, userId, userEmail, userDisplayName
+        case firebaseIdToken, firebaseRefreshToken, firebaseTokenExpiresAtISO
+        case googleAccessToken, googleRefreshToken, googleTokenExpiresAtISO
+        case googleIosClientId, firebaseWebApiKey, sandboxMode, lastSyncISO
+        case suppressAutoCloudIdentityRestore
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.serverURL = try c.decodeIfPresent(String.self, forKey: .serverURL) ?? "http://127.0.0.1:8080"
+        self.userId = try c.decodeIfPresent(String.self, forKey: .userId) ?? "sandbox_user"
+        self.userEmail = try c.decodeIfPresent(String.self, forKey: .userEmail)
+        self.userDisplayName = try c.decodeIfPresent(String.self, forKey: .userDisplayName)
+        self.firebaseIdToken = try c.decodeIfPresent(String.self, forKey: .firebaseIdToken)
+        self.firebaseRefreshToken = try c.decodeIfPresent(String.self, forKey: .firebaseRefreshToken)
+        self.firebaseTokenExpiresAtISO = try c.decodeIfPresent(String.self, forKey: .firebaseTokenExpiresAtISO)
+        self.googleAccessToken = try c.decodeIfPresent(String.self, forKey: .googleAccessToken)
+        self.googleRefreshToken = try c.decodeIfPresent(String.self, forKey: .googleRefreshToken)
+        self.googleTokenExpiresAtISO = try c.decodeIfPresent(String.self, forKey: .googleTokenExpiresAtISO)
+        self.googleIosClientId = try c.decodeIfPresent(String.self, forKey: .googleIosClientId) ?? ""
+        self.firebaseWebApiKey = try c.decodeIfPresent(String.self, forKey: .firebaseWebApiKey) ?? ""
+        self.sandboxMode = try c.decodeIfPresent(Bool.self, forKey: .sandboxMode) ?? true
+        self.lastSyncISO = try c.decodeIfPresent(String.self, forKey: .lastSyncISO)
+        self.suppressAutoCloudIdentityRestore = try c.decodeIfPresent(Bool.self, forKey: .suppressAutoCloudIdentityRestore) ?? false
     }
 
     public var isGoogleConnected: Bool {
         guard let token = googleAccessToken else { return false }
         return !token.isEmpty && token != "sandbox"
+    }
+
+    /// Embedded Firebase Auth provider from the active ID token (e.g. `"google.com"` vs `"anonymous"`).
+    public var firebaseSignInProvider: String? {
+        guard let token = firebaseIdToken, !token.isEmpty else { return nil }
+        return Self.decodeFirebaseSignInProvider(token)
+    }
+
+    /// True ONLY when this device is authenticated to a real cross-device Meeker Cloud account
+    /// (never true when the active Firebase JWT belongs to a device-local anonymous guest session).
+    public var isCloudAccountSignedIn: Bool {
+        if let provider = firebaseSignInProvider {
+            return provider != "anonymous"
+        }
+        let hasEmail = !(userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasFirebaseRefresh = !(firebaseRefreshToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return isGoogleConnected && hasEmail && hasFirebaseRefresh
+    }
+
+    /// True when the device is currently operating in an isolated per-device Guest / Anonymous session.
+    public var isGuestSession: Bool {
+        !isCloudAccountSignedIn
+    }
+
+    /// Detects legacy split-brain states where Google OAuth succeeded locally, but the Firebase JWT
+    /// remained stuck on a random device-local anonymous UID.
+    public var hasSplitBrainAuthMismatch: Bool {
+        isGoogleConnected && firebaseSignInProvider == "anonymous"
+    }
+
+    /// Compact 8-character identifier of the active cloud account so a user can confirm two devices
+    /// share the exact same Firestore bucket at a glance.
+    public var shortAccountTag: String? {
+        let trimmed = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "sandbox_user", trimmed != "local" else { return nil }
+        return String(trimmed.prefix(8))
     }
 
     /// True when the cached Firebase ID token is missing or within 5 minutes of expiring
@@ -1442,9 +1508,8 @@ public struct CloudSettings: Codable, Hashable, Sendable {
         return expDate.timeIntervalSince(now) <= 300
     }
 
-    /// Lightweight base64url JWT `exp` decoder so widgets and app never send an expired Firebase ID token
-    /// even if persisted metadata drifted from Keychain.
-    public static func decodeJWTExpiration(_ jwt: String) -> Date? {
+    /// Lightweight base64url JWT payload decoder (zero external dependencies).
+    public static func decodeJWTClaims(_ jwt: String) -> [String: Any]? {
         let segments = jwt.split(separator: ".")
         guard segments.count >= 2 else { return nil }
         var base64 = String(segments[1])
@@ -1458,6 +1523,32 @@ public struct CloudSettings: Codable, Hashable, Sendable {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
+        return json
+    }
+
+    /// Extracts Firebase Auth's `firebase.sign_in_provider` claim (`"google.com"`, `"anonymous"`, etc.).
+    public static func decodeFirebaseSignInProvider(_ jwt: String) -> String? {
+        guard let claims = decodeJWTClaims(jwt),
+              let fb = claims["firebase"] as? [String: Any],
+              let provider = fb["sign_in_provider"] as? String,
+              !provider.isEmpty else {
+            return nil
+        }
+        return provider
+    }
+
+    /// Extracts the canonical UID (`user_id` or `sub`) embedded in a Firebase ID token.
+    public static func decodeJWTSubject(_ jwt: String) -> String? {
+        guard let claims = decodeJWTClaims(jwt) else { return nil }
+        if let uid = claims["user_id"] as? String, !uid.isEmpty { return uid }
+        if let sub = claims["sub"] as? String, !sub.isEmpty { return sub }
+        return nil
+    }
+
+    /// Lightweight base64url JWT `exp` decoder so widgets and app never send an expired Firebase ID token
+    /// even if persisted metadata drifted from Keychain.
+    public static func decodeJWTExpiration(_ jwt: String) -> Date? {
+        guard let json = decodeJWTClaims(jwt) else { return nil }
         if let expNum = json["exp"] as? Double {
             return Date(timeIntervalSince1970: expNum)
         }

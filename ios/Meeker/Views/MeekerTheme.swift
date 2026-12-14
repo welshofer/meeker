@@ -152,3 +152,88 @@ struct PillBadge: View {
         .foregroundStyle(color)
     }
 }
+
+/// Non-intrusive identity continuity banner shown whenever this device is running in an isolated
+/// Guest / Anonymous session (or experienced a split-brain OAuth state), offering 1-tap Google
+/// Sign-In so conversations, memory, tasks, and white papers sync seamlessly across devices.
+struct GuestSyncBanner: View {
+    @Bindable var model: MeekerAppModel
+    var compactContext: String = "conversations, memory, and tasks"
+
+    private var shouldShow: Bool {
+        if model.cloudSettings.hasSplitBrainAuthMismatch { return true }
+        return model.cloudReachable
+            && model.cloudSettings.isGuestSession
+            && !model.dismissedGuestSyncBanner
+    }
+
+    var body: some View {
+        if shouldShow {
+            let isMismatch = model.cloudSettings.hasSplitBrainAuthMismatch
+            let accent = isMismatch ? MeekerTheme.coral : MeekerTheme.amber
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: isMismatch ? "exclamationmark.triangle.fill" : "person.crop.circle.badge.plus")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(accent)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isMismatch ? "Reconnect to Sync Cloud Account" : "Guest Session · This Device Only")
+                        .font(.subheadline.weight(.semibold))
+                    Text(
+                        isMismatch
+                            ? "Re-sign in with Google so this device shares your cloud memory and tasks."
+                            : "Sign in with Google to sync your \(compactContext) across all your devices."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    Task { await model.signInWithGoogle() }
+                } label: {
+                    if model.isSigningInWithGoogle {
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                    } else {
+                        Text(isMismatch ? "Reconnect" : "Sign In")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(accent)
+                .disabled(model.isSigningInWithGoogle)
+
+                if !isMismatch {
+                    Button {
+                        withAnimation(.snappy) {
+                            model.dismissedGuestSyncBanner = true
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .padding(6)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss sign-in prompt")
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(MeekerTheme.cardBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(accent.opacity(0.28), lineWidth: 1)
+                    )
+            )
+        }
+    }
+}

@@ -172,6 +172,7 @@ struct TodayInboxView: View {
                 // Left Pane — Executive Briefing & Bucket Rail
                 ScrollView {
                     VStack(spacing: 14) {
+                        GuestSyncBanner(model: model, compactContext: "tasks, schedule, and research library")
                         briefingHeroCard
                         if let focus = model.activeFocusSession {
                             focusTimerBanner(focus)
@@ -222,6 +223,7 @@ struct TodayInboxView: View {
             } compact: {
                 ScrollView {
                     VStack(spacing: 16) {
+                        GuestSyncBanner(model: model, compactContext: "tasks, schedule, and research library")
                         briefingHeroCard
                         if let focus = model.activeFocusSession {
                             focusTimerBanner(focus)

@@ -2498,4 +2498,135 @@ struct MeekerCoreTests {
         #expect(dismissed[0].googleSlidesUrl == nil)
         #expect(dismissed[0].fullAudioStatus == nil)
     }
+
+    @Test("CloudSettings decodes Firebase sign_in_provider, catches split-brain anonymous mismatch, and CloudIdentitySyncRecord round-trips")
+    func crossDeviceIdentityClaimsAndICloudSyncRecord() throws {
+        func makeJWT(payload: [String: Any]) throws -> String {
+            let headerData = try JSONSerialization.data(withJSONObject: ["alg": "RS256", "typ": "JWT"])
+            let bodyData = try JSONSerialization.data(withJSONObject: payload)
+            let b64: (Data) -> String = {
+                $0.base64EncodedString()
+                    .replacingOccurrences(of: "+", with: "-")
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: "=", with: "")
+            }
+            return "\(b64(headerData)).\(b64(bodyData)).sig"
+        }
+
+        let futureExp = Int(Date().addingTimeInterval(3600).timeIntervalSince1970)
+        let googleJWT = try makeJWT(payload: [
+            "user_id": "F3VbSOyI99999",
+            "exp": futureExp,
+            "firebase": ["sign_in_provider": "google.com"],
+        ])
+        let anonJWT = try makeJWT(payload: [
+            "user_id": "Sc3NDyxg11111",
+            "exp": futureExp,
+            "firebase": ["sign_in_provider": "anonymous"],
+        ])
+
+        #expect(CloudSettings.decodeFirebaseSignInProvider(googleJWT) == "google.com")
+        #expect(CloudSettings.decodeJWTSubject(googleJWT) == "F3VbSOyI99999")
+        #expect(CloudSettings.decodeFirebaseSignInProvider(anonJWT) == "anonymous")
+
+        // 1. Fresh anonymous guest device -> Guest Session, not synced
+        let guest = CloudSettings(userId: "Sc3NDyxg11111", firebaseIdToken: anonJWT)
+        #expect(guest.isGuestSession)
+        #expect(!guest.isCloudAccountSignedIn)
+        #expect(!guest.hasSplitBrainAuthMismatch)
+        #expect(guest.shortAccountTag == "Sc3NDyxg")
+
+        // 2. Legacy split-brain state (Google OAuth token present, but Firebase JWT still anonymous) -> flagged!
+        let splitBrain = CloudSettings(
+            userId: "Sc3NDyxg11111",
+            userEmail: "user@example.com",
+            firebaseIdToken: anonJWT,
+            googleAccessToken: "ya29.valid_google_token"
+        )
+        #expect(splitBrain.hasSplitBrainAuthMismatch)
+        #expect(splitBrain.isGuestSession)
+        #expect(!splitBrain.isCloudAccountSignedIn)
+
+        // 3. Verified Google Firebase account -> Synced across devices
+        let synced = CloudSettings(
+            userId: "F3VbSOyI99999",
+            userEmail: "user@example.com",
+            userDisplayName: "Alex Rivera",
+            firebaseIdToken: googleJWT,
+            firebaseRefreshToken: "fb-refresh-123",
+            googleAccessToken: "ya29.valid_google_token",
+            googleRefreshToken: "g-refresh-456",
+            sandboxMode: false
+        )
+        #expect(synced.isCloudAccountSignedIn)
+        #expect(!synced.isGuestSession)
+        #expect(!synced.hasSplitBrainAuthMismatch)
+        #expect(synced.shortAccountTag == "F3VbSOyI")
+
+        // 4. Backward compatibility: decoding legacy CloudSettings JSON missing suppressAutoCloudIdentityRestore defaults to false
+        let legacyJSON = Data(#"{"serverURL":"https://meeker.example.run.app","userId":"F3VbSOyI99999","sandboxMode":false}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(CloudSettings.self, from: legacyJSON)
+        #expect(decodedLegacy.suppressAutoCloudIdentityRestore == false)
+
+        // 5. CloudIdentitySyncRecord round-trip via InMemoryCloudIdentitySync
+        let syncStore = InMemoryCloudIdentitySync()
+        #expect(syncStore.read() == nil)
+        let record = CloudIdentitySyncRecord(
+            userId: "F3VbSOyI99999",
+            userEmail: "user@example.com",
+            userDisplayName: "Alex Rivera",
+            firebaseRefreshToken: "fb-refresh-123",
+            googleRefreshToken: "g-refresh-456",
+            serverURL: "https://meeker.example.run.app"
+        )
+        #expect(syncStore.write(record) == true)
+        #expect(syncStore.read() == record)
+        syncStore.delete()
+        #expect(syncStore.read() == nil)
+    }
+
+    @Test("MeekerAPIClient fetchSessions honors limit parameter and fetchPreferences decodes cloud settings")
+    func apiClientFetchSessionsAndPreferences() async throws {
+        final class IdentitySyncStubProtocol: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url ?? URL(string: "https://meeker.example.run.app")!
+                let urlStr = url.absoluteString
+                let data: Data
+                let code: Int
+                if urlStr.contains("/api/sessions") && urlStr.contains("limit=100") {
+                    code = 200
+                    data = Data(#"{"sessions":[{"id":"s1","userId":"u1","title":"Morning sync","rawText":"Hello","liveSummary":"","ideasSummary":"","actionItemIds":[],"wordCount":1,"createdAt":"2026-12-13T08:00:00Z","updatedAt":"2026-12-13T08:00:00Z"}]}"#.utf8)
+                } else if urlStr.contains("/api/preferences") {
+                    code = 200
+                    data = Data(#"{"autonomyMode":"auto","allowUncertain":true,"enableDiarization":true,"maxSpeakers":4,"syncAppleCalendar":true,"syncAppleReminders":true,"enableHaptics":false,"voiceName":"Kore","liveThinkingLevel":"MEDIUM","reportStyle":"consulting","timeZone":"America/Los_Angeles","updatedAt":"2026-12-13T18:00:00Z"}"#.utf8)
+                } else {
+                    code = 404
+                    data = Data()
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [IdentitySyncStubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+        let fetchedSessions = try await client.fetchSessions(limit: 100)
+        #expect(fetchedSessions.count == 1)
+        #expect(fetchedSessions[0].title == "Morning sync")
+
+        let fetchedPrefs = try await client.fetchPreferences()
+        #expect(fetchedPrefs.autonomyMode == .auto)
+        #expect(fetchedPrefs.voiceName == "Kore")
+        #expect(fetchedPrefs.reportStyle == .consulting)
+        #expect(fetchedPrefs.enableHaptics == false)
+    }
 }

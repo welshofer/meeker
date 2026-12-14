@@ -184,8 +184,9 @@ Turn any completed **White Paper** — or even a standard **Research Brief** —
 
 ---
 
-## 9. Sync Guarantees, Notifications, Observability & Backups
+## 9. Cross-Device Identity, Sync Guarantees, Notifications & Backups
 
+- **Unified Cross-Device Identity & iCloud Keychain Continuity:** Sign in with Google once to establish a canonical Firebase Auth identity shared across all your devices (syncing up to 100 conversations, all tasks/events, white papers, memory bank entries, and preferences via Firestore). On Apple devices signed into the same Apple ID, verified Google/Firebase refresh tokens automatically mirror via **iCloud Keychain (`kSecAttrSynchronizable`)** so newly installed iPhones/iPads auto-sign in on first launch — while Guest devices show a 1-tap Sign-In banner and seamlessly merge any guest captures into your account via `POST /api/account/merge-anonymous`.
 - **Single-Source-of-Truth Cloud Sync:** Authoritative Firestore reconciliation with monotonic `.dismissed` tombstones guarantees deleted items never resurrect across devices, widgets, or offline reconnects.
 - **Cross-Process `flock()` App Group Locking:** Eliminates race conditions between `Meeker.app` and `MeekerWidgets.appex` using POSIX file locks + monotonic `stateVersion` checks + persistent `OfflineMutationQueue`.
 - **Optional Local Completion Notifications:** Deep-linked Lock Screen & banner alerts (`meeker://research?id=...`) when long-running **White Papers**, **Research Briefs**, **Google Slides Decks**, or **Full-Paper Audiobooks** finish in the cloud.

@@ -219,17 +219,31 @@ final class GoogleAuthManager: NSObject, ASWebAuthenticationPresentationContextP
             profile = try? JSONDecoder().decode(Profile.self, from: profileData)
         }
 
-        // Optional Firebase Auth exchange via Identity Toolkit REST API.
+        // Exchange Google OIDC id_token for a canonical cross-device Firebase Auth session.
+        // Never silently swallow IdP errors when Firebase is configured — otherwise the device would
+        // remain stuck on an isolated anonymous UID while appearing signed into Google.
         var firebaseToken: String? = nil
         var firebaseRefresh: String? = nil
         var uid = profile?.sub ?? "google_user"
         let trimmedApiKey = firebaseWebApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedApiKey.isEmpty, let idToken = googleResp.id_token,
-           let fbUrl = Self.urlWithQuery(
-               "https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp",
-               items: [URLQueryItem(name: "key", value: trimmedApiKey)]
-           )
-        {
+        if !trimmedApiKey.isEmpty {
+            guard let idToken = googleResp.id_token, !idToken.isEmpty else {
+                throw NSError(
+                    domain: "MeekerAuth",
+                    code: 6,
+                    userInfo: [NSLocalizedDescriptionKey: "Google sign-in did not return an identity token required for Meeker Cloud sync."]
+                )
+            }
+            guard let fbUrl = Self.urlWithQuery(
+                "https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp",
+                items: [URLQueryItem(name: "key", value: trimmedApiKey)]
+            ) else {
+                throw NSError(
+                    domain: "MeekerAuth",
+                    code: 6,
+                    userInfo: [NSLocalizedDescriptionKey: "Invalid Firebase Identity Toolkit URL."]
+                )
+            }
             var fbReq = URLRequest(url: fbUrl, timeoutInterval: 15)
             fbReq.httpMethod = "POST"
             fbReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -242,17 +256,26 @@ final class GoogleAuthManager: NSObject, ASWebAuthenticationPresentationContextP
                 "returnIdpCredential": true,
                 "returnSecureToken": true,
             ]
-            fbReq.httpBody = try? JSONSerialization.data(withJSONObject: fbBody)
-            if let (fbData, fbResponse) = try? await URLSession.shared.data(for: fbReq),
-               let http = fbResponse as? HTTPURLResponse,
-               (200...299).contains(http.statusCode) {
-                struct FirebaseResp: Decodable { let idToken: String?; let refreshToken: String?; let localId: String? }
-                if let fb = try? JSONDecoder().decode(FirebaseResp.self, from: fbData) {
-                    firebaseToken = fb.idToken
-                    firebaseRefresh = fb.refreshToken
-                    if let localId = fb.localId { uid = localId }
-                }
+            fbReq.httpBody = try JSONSerialization.data(withJSONObject: fbBody)
+            let (fbData, fbResponse) = try await URLSession.shared.data(for: fbReq)
+            try Self.validateHTTPResponse(
+                fbResponse,
+                data: fbData,
+                fallbackMessage: "Firebase Cloud Account sign-in failed. Confirm Google Sign-In is enabled in your Firebase Authentication console.",
+                errorCode: 7
+            )
+            struct FirebaseResp: Decodable { let idToken: String?; let refreshToken: String?; let localId: String? }
+            let fb = try JSONDecoder().decode(FirebaseResp.self, from: fbData)
+            guard let idTok = fb.idToken, !idTok.isEmpty, let localId = fb.localId, !localId.isEmpty else {
+                throw NSError(
+                    domain: "MeekerAuth",
+                    code: 7,
+                    userInfo: [NSLocalizedDescriptionKey: "Firebase returned an incomplete Cloud Account session."]
+                )
             }
+            firebaseToken = idTok
+            firebaseRefresh = fb.refreshToken
+            uid = localId
         }
 
         return AuthTokens(

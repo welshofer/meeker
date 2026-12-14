@@ -69,6 +69,9 @@ final class MeekerAppModel {
     var activeFocusSession: FocusSessionState?
     var toastMessage: String?
     var isSavingDrive = false
+    var isSigningInWithGoogle = false
+    var dismissedGuestSyncBanner = false
+    var iCloudIdentityRestored = false
 
     private let store = SharedStore.shared
     private let wpCache = WhitePaperAssetCache.shared
@@ -436,10 +439,16 @@ final class MeekerAppModel {
             } catch {
                 remoteActions = nil
             }
-            async let remoteSessionsTask = try? api.fetchSessions()
+            async let remoteSessionsTask = try? api.fetchSessions(limit: 100)
             async let remoteStatsTask = try? api.fetchMemoryStats()
             async let remoteReportsTask = try? api.fetchWhitePaperReports(limit: 50)
-            let (remoteSessions, remoteStats, remoteReports) = await (remoteSessionsTask, remoteStatsTask, remoteReportsTask)
+            async let remotePrefsTask = try? api.fetchPreferences()
+            let (remoteSessions, remoteStats, remoteReports, remotePrefs) = await (
+                remoteSessionsTask,
+                remoteStatsTask,
+                remoteReportsTask,
+                remotePrefsTask
+            )
 
             if lastAppliedStoreVersion != preFetchVersion {
                 // User mutated state while GET was in flight — discard this stale snapshot and re-sync cleanly.
@@ -540,6 +549,9 @@ final class MeekerAppModel {
                     protectedSessionIds: protectedSessionIds
                 )
             }
+            if let remotePrefs {
+                mergeCloudPreferences(remotePrefs)
+            }
             let localStats = ActionSyncMerger.computeLocalMemoryStats(
                 sessions: sessions,
                 actionItems: actionItems,
@@ -621,6 +633,22 @@ final class MeekerAppModel {
             key = cloudSettings.firebaseWebApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard !key.isEmpty else { return }
+
+        // 1. Cross-device Apple continuity: if this device is still in Guest / Anonymous mode and the user
+        // hasn't explicitly signed out this device, automatically restore their verified Google Meeker
+        // identity from iCloud Keychain BEFORE creating or continuing a separate anonymous guest bucket.
+        if cloudSettings.isGuestSession && !cloudSettings.suppressAutoCloudIdentityRestore {
+            if await tryRestoreIdentityFromICloudKeychain(firebaseWebApiKey: key) {
+                return
+            }
+        }
+
+        // If already signed in with a verified non-anonymous account, keep iCloud Keychain seeded for
+        // any new iPhone/iPad installed under the same Apple ID.
+        if cloudSettings.isCloudAccountSignedIn {
+            mirrorCloudIdentityToICloudKeychainIfVerified()
+        }
+
         guard forceRefresh || cloudSettings.needsFirebaseTokenRefresh() else { return }
 
         let expiryISO = ISO8601DateFormatter().string(from: Date().addingTimeInterval(55 * 60))
@@ -631,6 +659,7 @@ final class MeekerAppModel {
                 cloudSettings.firebaseTokenExpiresAtISO = expiryISO
                 cloudSettings.userId = refreshed.userId
                 persistAndReloadWidgets()
+                mirrorCloudIdentityToICloudKeychainIfVerified()
                 return
             }
         }
@@ -645,6 +674,126 @@ final class MeekerAppModel {
                 persistAndReloadWidgets()
             }
         }
+    }
+
+    private func mirrorCloudIdentityToICloudKeychainIfVerified() {
+        guard cloudSettings.isCloudAccountSignedIn,
+              cloudSettings.firebaseSignInProvider != "anonymous",
+              let fbRefresh = cloudSettings.firebaseRefreshToken, !fbRefresh.isEmpty,
+              !cloudSettings.userId.isEmpty, cloudSettings.userId != "sandbox_user" else {
+            return
+        }
+        let existing = ICloudKeychainIdentitySync.shared.read()
+        if existing?.userId == cloudSettings.userId,
+           existing?.firebaseRefreshToken == fbRefresh,
+           existing?.googleRefreshToken == cloudSettings.googleRefreshToken,
+           existing?.userEmail == cloudSettings.userEmail {
+            return
+        }
+        let serverToSync: String? = {
+            let trimmed = cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("https://") else { return nil }
+            return trimmed
+        }()
+        let record = CloudIdentitySyncRecord(
+            userId: cloudSettings.userId,
+            userEmail: cloudSettings.userEmail,
+            userDisplayName: cloudSettings.userDisplayName,
+            firebaseRefreshToken: fbRefresh,
+            googleRefreshToken: cloudSettings.googleRefreshToken,
+            serverURL: serverToSync
+        )
+        _ = ICloudKeychainIdentitySync.shared.write(record)
+    }
+
+    private func tryRestoreIdentityFromICloudKeychain(firebaseWebApiKey: String) async -> Bool {
+        guard let synced = ICloudKeychainIdentitySync.shared.read(),
+              !synced.firebaseRefreshToken.isEmpty else {
+            return false
+        }
+
+        let previousAnonToken: String? = cloudSettings.firebaseSignInProvider == "anonymous"
+            ? cloudSettings.firebaseIdToken
+            : nil
+        let previousUserId = cloudSettings.userId
+
+        guard let refreshed = try? await GoogleAuthManager.shared.refreshFirebaseIdToken(
+            refreshToken: synced.firebaseRefreshToken,
+            firebaseWebApiKey: firebaseWebApiKey
+        ) else {
+            return false
+        }
+        guard CloudSettings.decodeFirebaseSignInProvider(refreshed.idToken) != "anonymous" else {
+            return false
+        }
+
+        let fbExpiryISO = ISO8601DateFormatter().string(from: Date().addingTimeInterval(55 * 60))
+        cloudSettings.firebaseIdToken = refreshed.idToken
+        cloudSettings.firebaseRefreshToken = refreshed.refreshToken
+        cloudSettings.firebaseTokenExpiresAtISO = fbExpiryISO
+        cloudSettings.userId = refreshed.userId
+        cloudSettings.userEmail = synced.userEmail ?? cloudSettings.userEmail
+        cloudSettings.userDisplayName = synced.userDisplayName ?? cloudSettings.userDisplayName
+        cloudSettings.sandboxMode = false
+        cloudSettings.suppressAutoCloudIdentityRestore = false
+
+        if let syncedURL = synced.serverURL, !syncedURL.isEmpty {
+            let currentURL = cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if currentURL.isEmpty || currentURL.contains("127.0.0.1") || currentURL.contains("localhost") {
+                cloudSettings.serverURL = syncedURL
+            }
+        }
+
+        if let gRefresh = synced.googleRefreshToken, !gRefresh.isEmpty {
+            cloudSettings.googleRefreshToken = gRefresh
+            if !cloudSettings.googleIosClientId.isEmpty,
+               let refreshedGoogle = try? await GoogleAuthManager.shared.refreshGoogleAccessToken(
+                   refreshToken: gRefresh,
+                   clientId: cloudSettings.googleIosClientId
+               ) {
+                cloudSettings.googleAccessToken = refreshedGoogle.accessToken
+                cloudSettings.googleTokenExpiresAtISO = ISO8601DateFormatter().string(
+                    from: Date().addingTimeInterval(TimeInterval(max(300, refreshedGoogle.expiresIn - 60)))
+                )
+            }
+        }
+
+        iCloudIdentityRestored = true
+        dismissedGuestSyncBanner = false
+        persistAndReloadWidgets()
+        mirrorCloudIdentityToICloudKeychainIfVerified()
+
+        if let anonToken = previousAnonToken, !anonToken.isEmpty, previousUserId != refreshed.userId {
+            try? await performAuthedCloudCall {
+                try await self.api.mergeAnonymousAccount(previousFirebaseIdToken: anonToken)
+            }
+        }
+
+        if let label = cloudSettings.userEmail ?? cloudSettings.userDisplayName {
+            showToast("Synced Meeker account (\(label)) via iCloud Keychain.")
+        }
+        return true
+    }
+
+    /// Merges cloud preferences into this device when remote settings are newer, while keeping
+    /// device-specific Apple hardware preferences (local timezone & local Reminders list ID) intact.
+    private func mergeCloudPreferences(_ remote: UserPreferences) {
+        let localDate = DateFormatting.parseISO(preferences.updatedAt) ?? .distantPast
+        let remoteDate = DateFormatting.parseISO(remote.updatedAt) ?? .distantPast
+        let localUntouched = sessions.isEmpty && actionItems.isEmpty
+        guard localUntouched || remoteDate > localDate else { return }
+
+        preferences.autonomyMode = remote.autonomyMode
+        preferences.allowUncertain = remote.allowUncertain
+        preferences.enableDiarization = remote.enableDiarization
+        preferences.maxSpeakers = remote.maxSpeakers
+        preferences.enableHaptics = remote.enableHaptics
+        preferences.enableCompletionNotifications = remote.enableCompletionNotifications
+        preferences.voiceName = remote.voiceName
+        preferences.liveThinkingLevel = remote.liveThinkingLevel
+        preferences.reportStyle = remote.reportStyle
+        preferences.updatedAt = remote.updatedAt
+        MeekerHaptics.isEnabled = preferences.enableHaptics
     }
 
     // MARK: - Deep Linking (from Interactive Widgets, Lock Screen, Control Center)
@@ -3162,14 +3311,25 @@ final class MeekerAppModel {
     }
 
     func signInWithGoogle() async {
+        guard !isSigningInWithGoogle else { return }
+        isSigningInWithGoogle = true
+        defer { isSigningInWithGoogle = false }
+
+        // Ensure bundled GoogleService-Info.plist defaults (CLIENT_ID + API_KEY) are loaded BEFORE OAuth
+        // so accounts:signInWithIdp always exchanges into the canonical cross-device Firebase UID.
+        loadBundledFirebasePlistDefaults()
+
         // Capture any active anonymous Firebase session before switching UIDs so we can
         // seamlessly carry over existing white papers, visuals, sessions, and actions.
-        let wasAnonymous = (cloudSettings.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let wasAnonymous = cloudSettings.firebaseSignInProvider == "anonymous"
+            || (cloudSettings.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         var previousAnonToken: String? = wasAnonymous ? cloudSettings.firebaseIdToken : nil
         let previousUserId = cloudSettings.userId
         if wasAnonymous, previousAnonToken == nil || cloudSettings.needsFirebaseTokenRefresh() {
             await ensureFirebaseAuthSession()
-            previousAnonToken = cloudSettings.firebaseIdToken
+            if cloudSettings.firebaseSignInProvider == "anonymous" {
+                previousAnonToken = cloudSettings.firebaseIdToken
+            }
         }
 
         do {
@@ -3188,15 +3348,17 @@ final class MeekerAppModel {
                 cloudSettings.firebaseTokenExpiresAtISO = ISO8601DateFormatter().string(from: Date().addingTimeInterval(55 * 60))
                 cloudSettings.userId = tokens.userId
             } else {
-                // If Google IdP -> Firebase exchange wasn't returned, keep/mint a verified Firebase session
-                // so Cloud Run never receives an unauthenticated call!
+                // Only reached when Firebase Web API Key is intentionally unconfigured (local sandbox mode).
                 cloudSettings.firebaseTokenExpiresAtISO = nil
                 await ensureFirebaseAuthSession(forceRefresh: true)
             }
             cloudSettings.userEmail = tokens.email
             cloudSettings.userDisplayName = tokens.displayName
             cloudSettings.sandboxMode = false
+            cloudSettings.suppressAutoCloudIdentityRestore = false
+            dismissedGuestSyncBanner = false
             persistAndReloadWidgets()
+            mirrorCloudIdentityToICloudKeychainIfVerified()
 
             if let anonToken = previousAnonToken, !anonToken.isEmpty,
                previousUserId != cloudSettings.userId {
@@ -3205,23 +3367,30 @@ final class MeekerAppModel {
                 }
             }
 
-            showToast("Connected as \(tokens.email ?? tokens.displayName ?? "Google user")!")
+            showToast("Signed in as \(tokens.email ?? tokens.displayName ?? "Google user") — syncing across devices!")
             await checkCloudHealthAndSync()
         } catch {
             showToast("Google sign-in: \(error.localizedDescription)")
         }
     }
 
-    func signOutGoogle() {
+    func signOutGoogle(clearICloudSync: Bool = false) {
+        if clearICloudSync {
+            ICloudKeychainIdentitySync.shared.delete()
+        }
         cloudSettings.googleAccessToken = nil
         cloudSettings.googleRefreshToken = nil
         cloudSettings.googleTokenExpiresAtISO = nil
         cloudSettings.firebaseIdToken = nil
         cloudSettings.firebaseRefreshToken = nil
         cloudSettings.firebaseTokenExpiresAtISO = nil
+        cloudSettings.userId = "sandbox_user"
         cloudSettings.userEmail = nil
         cloudSettings.userDisplayName = nil
         cloudSettings.sandboxMode = true
+        cloudSettings.suppressAutoCloudIdentityRestore = true
+        iCloudIdentityRestored = false
+        dismissedGuestSyncBanner = false
         // Clear cached account-scoped items so switching users never leaves cross-UID ghosts behind.
         actionItems = []
         sessions = []
@@ -3230,7 +3399,7 @@ final class MeekerAppModel {
         whitePaperAssetPayloads = [:]
         dailyBriefing = nil
         persistAndReloadWidgets(markLocalMutation: true)
-        showToast("Switched back to Sandbox Preview Mode.")
+        showToast(clearICloudSync ? "Signed out across all synced devices." : "Signed out on this device.")
     }
 
     func updatePreferences(_ mutatePrefs: (inout UserPreferences) -> Void) {

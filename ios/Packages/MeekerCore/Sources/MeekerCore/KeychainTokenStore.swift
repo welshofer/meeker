@@ -194,3 +194,153 @@ public final class InMemoryTokenBackend: SecureTokenBackend, @unchecked Sendable
         storage.removeValue(forKey: account)
     }
 }
+
+// MARK: - Cross-Device Apple Continuity via iCloud Keychain (kSecAttrSynchronizable)
+
+/// Compact authenticated Google/Firebase identity record synchronized across all of a user's
+/// Apple devices via iCloud Keychain (`kSecAttrSynchronizable = true`). Never stores anonymous
+/// guest tokens — only verified cross-device cloud accounts so a second iPhone or iPad restores
+/// the exact same Firestore memory, conversations, tasks, and white papers automatically on launch.
+public struct CloudIdentitySyncRecord: Codable, Equatable, Sendable {
+    public var userId: String
+    public var userEmail: String?
+    public var userDisplayName: String?
+    public var firebaseRefreshToken: String
+    public var googleRefreshToken: String?
+    public var serverURL: String?
+    public var updatedAtISO: String
+
+    public init(
+        userId: String,
+        userEmail: String? = nil,
+        userDisplayName: String? = nil,
+        firebaseRefreshToken: String,
+        googleRefreshToken: String? = nil,
+        serverURL: String? = nil,
+        updatedAtISO: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.userId = userId
+        self.userEmail = userEmail
+        self.userDisplayName = userDisplayName
+        self.firebaseRefreshToken = firebaseRefreshToken
+        self.googleRefreshToken = googleRefreshToken
+        self.serverURL = serverURL
+        self.updatedAtISO = updatedAtISO
+    }
+}
+
+public protocol CloudIdentitySyncBackend: Sendable {
+    func read() -> CloudIdentitySyncRecord?
+    @discardableResult func write(_ record: CloudIdentitySyncRecord) -> Bool
+    func delete()
+}
+
+/// iCloud Keychain-backed cross-device identity continuity store.
+/// Uses `kSecAttrSynchronizable = kCFBooleanTrue` + `kSecAttrAccessibleAfterFirstUnlock`
+/// (required by Apple Keychain for synchronizable items) and gracefully no-ops when iCloud Keychain
+/// is unavailable (e.g. Simulator or non-iCloud accounts).
+public final class ICloudKeychainIdentitySync: CloudIdentitySyncBackend, @unchecked Sendable {
+    public static let shared = ICloudKeychainIdentitySync()
+
+    private let service: String
+    private let account: String
+    private let lock = NSLock()
+
+    public init(
+        service: String = "com.meeker.app.icloud-identity",
+        account: String = "meeker.cloud.account.v1"
+    ) {
+        self.service = service
+        self.account = account
+    }
+
+    public func read() -> CloudIdentitySyncRecord? {
+        #if os(iOS)
+        lock.lock()
+        defer { lock.unlock() }
+        var query = baseQuery()
+        query[kSecReturnData as String] = kCFBooleanTrue
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let record = try? JSONDecoder().decode(CloudIdentitySyncRecord.self, from: data),
+              !record.userId.isEmpty,
+              !record.firebaseRefreshToken.isEmpty else {
+            return nil
+        }
+        return record
+        #else
+        return nil
+        #endif
+    }
+
+    @discardableResult
+    public func write(_ record: CloudIdentitySyncRecord) -> Bool {
+        #if os(iOS)
+        guard !record.userId.isEmpty,
+              !record.firebaseRefreshToken.isEmpty,
+              let data = try? JSONEncoder().encode(record) else {
+            return false
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        let query = baseQuery()
+        _ = SecItemDelete(query as CFDictionary)
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        return status == errSecSuccess
+        #else
+        return false
+        #endif
+    }
+
+    public func delete() {
+        #if os(iOS)
+        lock.lock()
+        defer { lock.unlock() }
+        _ = SecItemDelete(baseQuery() as CFDictionary)
+        #endif
+    }
+
+    private func baseQuery() -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanTrue as Any,
+        ]
+    }
+}
+
+public final class InMemoryCloudIdentitySync: CloudIdentitySyncBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: CloudIdentitySyncRecord?
+
+    public init(initial: CloudIdentitySyncRecord? = nil) {
+        self.current = initial
+    }
+
+    public func read() -> CloudIdentitySyncRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    @discardableResult
+    public func write(_ record: CloudIdentitySyncRecord) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        current = record
+        return true
+    }
+
+    public func delete() {
+        lock.lock()
+        defer { lock.unlock() }
+        current = nil
+    }
+}
