@@ -2,7 +2,8 @@
 // Used for /api/research/reports/:id/html and embedded inside portable .zip bundles.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import type { ReportStyle, WhitePaperAssetBlob, WhitePaperReport } from "../types";
+import type { BrandKit, ReportStyle, WhitePaperAssetBlob, WhitePaperReport } from "../types";
+import { BRAND_FONT_PRESETS, darkenHex, isValidHexColor, mixWithWhiteHex, sanitizeBrandKit } from "./brand-kit";
 
 export const VALID_REPORT_STYLES: readonly ReportStyle[] = [
   "editorial",
@@ -291,7 +292,7 @@ function renderMarkdownWithAssets(
   return out.join("\n");
 }
 
-function cssForStyle(style: ReportStyle): string {
+function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
   const palettes: Record<ReportStyle, {
     accent: string; accentSoft: string; accentBorder: string; ink: string; muted: string;
     headingFont: string; bodyFont: string; headerBg: string; headerInk: string; tableHeaderBg: string; tableHeaderInk: string;
@@ -338,8 +339,23 @@ function cssForStyle(style: ReportStyle): string {
       coverAlign: "left", h2Border: "1px solid #111111",
     },
   };
-  const p = palettes[style];
+  const baseP = palettes[style];
+  const bk = brandKit?.enabled ? sanitizeBrandKit(brandKit) : undefined;
+  const fontOverride = bk?.fontPreset ? BRAND_FONT_PRESETS[bk.fontPreset] : undefined;
   const isLightHeader = style === "academic" || style === "minimalist";
+  const p = bk && isValidHexColor(bk.primaryHex)
+    ? {
+        ...baseP,
+        accent: bk.primaryHex,
+        accentSoft: mixWithWhiteHex(bk.primaryHex, 0.08),
+        accentBorder: mixWithWhiteHex(bk.primaryHex, 0.28),
+        headerBg: isLightHeader ? baseP.headerBg : darkenHex(bk.primaryHex, 0.34),
+        tableHeaderBg: isLightHeader ? mixWithWhiteHex(bk.primaryHex, 0.12) : bk.primaryHex,
+        tableHeaderInk: isLightHeader ? "#111111" : "#FFFFFF",
+        h2Border: `1.5px solid ${bk.primaryHex}`,
+        ...(fontOverride ? { headingFont: fontOverride.cssDisplay, bodyFont: fontOverride.cssBody } : {}),
+      }
+    : baseP;
 
   return `
     * {
@@ -368,6 +384,14 @@ function cssForStyle(style: ReportStyle): string {
       border-bottom: ${isLightHeader ? `2.5px solid ${p.accent}` : "none"};
       text-align: ${p.coverAlign};
       margin-bottom: 22px;
+    }
+    .brand-logo-hdr {
+      max-height: 30px;
+      max-width: 140px;
+      object-fit: contain;
+      display: inline-block;
+      margin-bottom: 10px;
+      border-radius: 4px;
     }
     .kicker {
       font-size: 8.5pt;
@@ -547,8 +571,10 @@ export function renderWhitePaperStandaloneHTML(
   report: WhitePaperReport,
   blobs: WhitePaperAssetBlob[],
   styleOverride?: ReportStyle,
+  brandKit?: BrandKit,
 ): string {
   const style = normalizeReportStyle(styleOverride || report.style);
+  const bk = brandKit?.enabled ? sanitizeBrandKit(brandKit) : undefined;
   const blobMap = new Map<string, { uri: string; svgMarkup?: string }>();
 
   for (const b of blobs) {
@@ -590,17 +616,23 @@ export function renderWhitePaperStandaloneHTML(
       }).join("")}</ol></section>`
     : "";
 
+  const mastheadName = bk?.brandName ? bk.brandName.toUpperCase() : "MEEKER RESEARCH WHITE PAPER";
+  const brandLogoHtml = bk?.logoDataUrl
+    ? `<img class="brand-logo-hdr" src="${bk.logoDataUrl}" alt="${escapeHtml(bk.brandName)}" />`
+    : "";
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${escapeHtml(report.title)}</title>
-  <style>${cssForStyle(style)}</style>
+  <style>${cssForStyle(style, bk)}</style>
 </head>
 <body>
   <header class="cover-band">
-    <div class="kicker">MEEKER RESEARCH WHITE PAPER · ${escapeHtml(style.toUpperCase())}</div>
+    ${brandLogoHtml}
+    <div class="kicker">${escapeHtml(mastheadName)} · ${escapeHtml(style.toUpperCase())}</div>
     <h1 class="doc-title">${escapeHtml(report.title)}</h1>
     ${report.subtitle ? `<p class="doc-subtitle">${escapeHtml(report.subtitle)}</p>` : ""}
     <div class="doc-meta">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} visual figures · ${report.sources.length} verified sources</div>

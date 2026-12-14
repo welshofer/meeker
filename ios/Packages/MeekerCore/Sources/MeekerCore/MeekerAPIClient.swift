@@ -764,6 +764,180 @@ public struct MeekerAPIClient: Sendable {
         req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-Request-Id")
         return req
     }
+
+    // MARK: - Opt-In Shareable Web Reader Links
+
+    public func createReportShareLink(
+        reportId: String,
+        ttlDays: Int = 14,
+        includeSlidesLink: Bool = true,
+        includeAudio: Bool = true,
+        regenerate: Bool = false
+    ) async throws -> ReportShareLinkInfo {
+        struct Req: Encodable {
+            let ttlDays: Int
+            let includeSlidesLink: Bool
+            let includeAudio: Bool
+            let regenerate: Bool
+        }
+        struct Res: Decodable { let shareLink: ReportShareLinkInfo }
+        let body = try JSONEncoder().encode(
+            Req(ttlDays: ttlDays, includeSlidesLink: includeSlidesLink, includeAudio: includeAudio, regenerate: regenerate)
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/share",
+            method: "POST",
+            body: body,
+            timeout: 30
+        )
+        return try await perform(req, as: Res.self).shareLink
+    }
+
+    public func revokeReportShareLink(reportId: String) async throws {
+        struct Res: Decodable { let ok: Bool }
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/share",
+            method: "DELETE",
+            timeout: 20
+        )
+        _ = try await perform(req, as: Res.self)
+    }
+
+    // MARK: - Device Push Registration & Proactive Morning Briefings
+
+    public func registerPushDevice(
+        deviceId: String,
+        apnsToken: String? = nil,
+        environment: String = "production",
+        timeZone: String = TimeZone.current.identifier,
+        morningBriefingEnabled: Bool,
+        morningBriefingHour: Int,
+        morningBriefingMinute: Int
+    ) async throws {
+        struct Req: Encodable {
+            let deviceId: String
+            let apnsToken: String?
+            let environment: String
+            let timeZone: String
+            let morningBriefingEnabled: Bool
+            let morningBriefingHour: Int
+            let morningBriefingMinute: Int
+        }
+        struct Res: Decodable { let ok: Bool }
+        let body = try JSONEncoder().encode(
+            Req(
+                deviceId: deviceId,
+                apnsToken: apnsToken,
+                environment: environment,
+                timeZone: timeZone,
+                morningBriefingEnabled: morningBriefingEnabled,
+                morningBriefingHour: morningBriefingHour,
+                morningBriefingMinute: morningBriefingMinute
+            )
+        )
+        let req = try makeRequest(path: "/api/devices/register", method: "POST", body: body, timeout: 20)
+        _ = try await perform(req, as: Res.self)
+    }
+
+    public func sendTestBriefingPush() async throws -> TestBriefingPushResponse {
+        let req = try makeRequest(path: "/api/briefing/test-push", method: "POST", body: Data("{}".utf8), timeout: 30)
+        return try await perform(req, as: TestBriefingPushResponse.self)
+    }
+
+    // MARK: - Real-Time Live Meeting Mode Studio
+
+    public func startMeetingSession(title: String? = nil) async throws -> MeetingSession {
+        struct Req: Encodable { let title: String? }
+        struct Res: Decodable { let meeting: MeetingSession }
+        let body = try JSONEncoder().encode(Req(title: title))
+        let req = try makeRequest(path: "/api/meetings", method: "POST", body: body, timeout: 30)
+        return try await perform(req, as: Res.self).meeting
+    }
+
+    public func uploadMeetingChunk(
+        meetingId: String,
+        chunkIndex: Int,
+        startSeconds: Int,
+        durationSeconds: Int,
+        audioData: Data? = nil,
+        mimeType: String = "audio/wav",
+        transcriptText: String? = nil,
+        maxSpeakers: Int = 4
+    ) async throws -> MeetingChunkResponse {
+        struct Req: Encodable {
+            let chunkIndex: Int
+            let startSeconds: Int
+            let durationSeconds: Int
+            let audioBase64: String?
+            let mimeType: String?
+            let transcriptText: String?
+            let maxSpeakers: Int
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                chunkIndex: chunkIndex,
+                startSeconds: startSeconds,
+                durationSeconds: durationSeconds,
+                audioBase64: audioData?.base64EncodedString(),
+                mimeType: audioData != nil ? mimeType : nil,
+                transcriptText: transcriptText,
+                maxSpeakers: maxSpeakers
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/meetings/\(encodePathSegment(meetingId))/chunk",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: MeetingChunkResponse.self)
+    }
+
+    public func renameMeetingSpeakers(
+        meetingId: String,
+        speakerNames: [String: String]
+    ) async throws -> MeetingSession {
+        struct Req: Encodable { let speakerNames: [String: String] }
+        struct Res: Decodable { let meeting: MeetingSession }
+        let body = try JSONEncoder().encode(Req(speakerNames: speakerNames))
+        let req = try makeRequest(
+            path: "/api/meetings/\(encodePathSegment(meetingId))/speakers",
+            method: "PATCH",
+            body: body,
+            timeout: 20
+        )
+        return try await perform(req, as: Res.self).meeting
+    }
+
+    public func finalizeMeetingSession(
+        meetingId: String,
+        title: String? = nil
+    ) async throws -> MeetingFinalizeResponse {
+        struct Req: Encodable { let title: String? }
+        let body = try JSONEncoder().encode(Req(title: title))
+        let req = try makeRequest(
+            path: "/api/meetings/\(encodePathSegment(meetingId))/finalize",
+            method: "POST",
+            body: body,
+            timeout: 90
+        )
+        return try await perform(req, as: MeetingFinalizeResponse.self)
+    }
+}
+
+public struct MeetingChunkResponse: Codable, Sendable {
+    public var ok: Bool?
+    public var meeting: MeetingSession
+    public var newSegments: [MeetingSegment]
+    public var newActionItems: [ActionItem]
+}
+
+public struct MeetingFinalizeResponse: Codable, Sendable {
+    public var ok: Bool?
+    public var meeting: MeetingSession
+    public var session: MeekerSession
+    public var report: WhitePaperReport
+    public var actionItems: [ActionItem]
 }
 
 public struct ActionMutationResponse: Codable, Sendable {

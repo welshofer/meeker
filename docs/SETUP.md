@@ -22,7 +22,7 @@ make cloud-install
 make cloud-check
 make cloud-dev
 
-# In another terminal: Swift unit tests (60 tests) + iOS compile check
+# In another terminal: Swift unit tests (64 tests) + iOS compile check
 make ios-test
 make ios-build
 ```
@@ -140,6 +140,30 @@ What this deploys:
 ```bash
 curl -sS "https://<your-cloud-run-url>/api/health"
 ```
+
+#### Optional: Proactive Morning Briefings (Cloud Scheduler + Apple APNs)
+
+Meeker automatically schedules local iOS morning briefings via `UNCalendarNotificationTrigger` and `BGAppRefreshTask`. To enable cloud-driven remote push notifications when the app is terminated:
+
+1. Generate a random 32-byte cron secret and attach it to Cloud Run:
+   ```bash
+   CRON_SECRET="$(openssl rand -hex 32)"
+   gcloud run services update meeker-cloud \
+     --project="$PROJECT_ID" --region=us-central1 \
+     --update-env-vars="MEEKER_CRON_SECRET=$CRON_SECRET"
+   ```
+2. Create a 15-minute Cloud Scheduler HTTP job targeting `/api/cron/proactive-briefings`:
+   ```bash
+   gcloud services enable cloudscheduler.googleapis.com --project="$PROJECT_ID"
+   gcloud scheduler jobs create http meeker-morning-briefings \
+     --project="$PROJECT_ID" --location=us-central1 \
+     --schedule="*/15 * * * *" \
+     --uri="https://<your-cloud-run-url>/api/cron/proactive-briefings" \
+     --http-method=POST \
+     --headers="X-Meeker-Cron-Secret=$CRON_SECRET,Content-Type=application/json" \
+     --message-body="{}"
+   ```
+3. *(Optional)* To deliver native Apple APNs pushes directly from Cloud Run (using zero-dependency HTTP/2 ES256 signing), create an APNs Auth Key (`.p8`) in Apple Developer Portal and attach `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_PRIVATE_KEY` (base64 or PEM via Secret Manager), `APNS_BUNDLE_ID=com.meeker.app`, and `APNS_PRODUCTION=true` (for TestFlight/App Store builds; `false` for Xcode debug builds).
 
 ---
 

@@ -195,6 +195,29 @@ Turn any completed **White Paper** — or even a standard **Research Brief** —
 - **Unified Cross-Device Identity & iCloud Keychain Continuity:** Sign in with Google once to establish a canonical Firebase Auth identity shared across all your devices (syncing up to 100 conversations, all tasks/events, white papers, memory bank entries, and preferences via Firestore). On Apple devices signed into the same Apple ID, verified Google/Firebase refresh tokens automatically mirror via **iCloud Keychain (`kSecAttrSynchronizable`)** so newly installed iPhones/iPads auto-sign in on first launch — while Guest devices show a 1-tap Sign-In banner and seamlessly merge any guest captures into your account via `POST /api/account/merge-anonymous`.
 - **Single-Source-of-Truth Cloud Sync:** Authoritative Firestore reconciliation with monotonic `.dismissed` tombstones guarantees deleted items never resurrect across devices, widgets, or offline reconnects.
 - **Cross-Process `flock()` App Group Locking:** Eliminates race conditions between `Meeker.app` and `MeekerWidgets.appex` using POSIX file locks + monotonic `stateVersion` checks + persistent `OfflineMutationQueue`.
-- **Optional Local Completion Notifications:** Deep-linked Lock Screen & banner alerts (`meeker://research?id=...`) when long-running **White Papers**, **Research Briefs**, **Google Slides Decks**, or **Full-Paper Audiobooks** finish in the cloud.
+- **Proactive Morning Briefings & Smart Push Notifications:** Schedule a timezone-aware daily Morning Briefing time in **Settings** (`UNCalendarNotificationTrigger` + iOS `BGAppRefreshTask` + Cloud Scheduler `/api/cron/proactive-briefings` + native HTTP/2 Apple APNs ES256 provider & FCM fallback), plus deep-linked remote & local completion alerts (`meeker://research?id=...`) when long-running **White Papers**, **Research Briefs**, **Google Slides Decks**, or **Full-Paper Audiobooks** finish in the cloud.
 - **ADK Event Stream Telemetry:** Live in-app inspector showing real-time `@google/adk` agent steps, tool invocations, latencies, and model metadata.
 - **Zero-Secret JSON Backup Export:** Export your complete sessions, actions, preferences, and metadata as portable JSON while strictly stripping all Firebase & Google OAuth tokens.
+
+---
+
+## 10. Custom Brand Kit, Shareable Web Reader & Live Meeting Mode (v2.0)
+
+### Custom Brand Kit & Deck Templates (`Settings → Brand Kit`)
+- **Cross-Device Synced Identity:** Configure your **Brand Name**, **Primary**, **Accent**, and **Canvas Background** hex colors (with curated presets like *Executive Navy*, *Warm Editorial*, *Midnight Tech*, *Forest Sage*, and native iOS `ColorPicker`), **Typography Pairing** (`Editorial Serif`, `Consulting Sans`, `Technical Mono`, `Minimal Swiss`), **Default Deck Mode**, and an optional **Brand Logo** (`PhotosPicker`, auto-downscaled ≤ 256px PNG with strict server-side PNG/JPEG magic-byte validation).
+- **Live Mini Slide Preview:** Instant live preview card in Settings showing how your colors, typography, colophon, and logo compose onto a 16:9 slide.
+- **Unified Rendering Everywhere:** Automatically styles **Google Slides Studio v2** (theme palette, font pairing, colophon, and cover logo), **White Paper HTML / PDF** exports, and **SVG Vector Charts**.
+
+### Shareable Interactive Web Reader (`/r/:token` & `/r/:token/audio`)
+- **Opt-In Private-by-Default Sharing:** Reports remain 100% owner-private until you tap **Create Shareable Link** inside `ResearchReportSheet`. Generates a 256-bit cryptographically random revocable token (`1–90` day expiry; instant 1-tap **Revoke** invalidates the link immediately).
+- **Zero-JavaScript Security (`script-src 'none'`):** Serves a responsive dark/light editorial article locked behind a strict CSP, HSTS, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`, with zero user UIDs or internal IDs exposed in HTML or URLs.
+- **Rich Reading & Listening:** Collapsible CSS-only Table of Contents, inline vector SVG charts and Nano Banana visuals, HTTP `206 Partial Content` streaming audio player for the full-paper M4A audiobook, `ETag` / `If-None-Match` caching, and one-tap **Open in Google Slides** CTA.
+
+### Real-Time Live Meeting Mode (Diarized Meeting Studio)
+- **Constant-Memory Long-Meeting Recording (`MeetingCaptureEngine`):** Launches right from the **Capture** tab and streams bounded **25-second 16 kHz PCM16 WAV chunks** to `/api/meetings/:id/chunk`, deleting each temporary file immediately so even 90+ minute meetings stay at ~1 MB RAM.
+- **Live Diarization & Tap-to-Rename Speakers:** Automatically separates speakers (`Speaker 1`, `Speaker 2`, …), extracts live **Decisions**, **Open Questions**, and **Action Items** mid-meeting, and lets you tap any speaker chip to map `Speaker 1 → Maya` retroactively across the entire transcript.
+- **One-Tap Post-Meeting Minutes, Docs & Slides:** Ending a meeting compiles structured Executive Minutes into your **Sessions** + **Second Brain Memory Bank**, saves extracted action items to **Today**, and generates a `WhitePaperReport`-compatible recap ready for one-tap **Google Docs Minutes** or **Google Slides Recap Deck** export.
+
+### Security & Cellular Performance Hardening
+- **Native `zlib` Gzip Middleware:** Compresses JSON/HTML/SVG responses ≥ 1 KB on the fly (`Content-Encoding: gzip`, `Vary: Accept-Encoding`), cutting mobile bandwidth by 70–85% with zero extra runtime dependencies.
+- **Defense-in-Depth Headers & Auth:** `Strict-Transport-Security`, constant-time SHA-256 + `crypto.timingSafeEqual` cron secret validation, strict Firestore security rules (`shareLinks` & `briefing_schedules` Admin-SDK-only, strict `brandKit` schema/hex/size enforcement), and strict `brandKit` magic-byte logo checks.

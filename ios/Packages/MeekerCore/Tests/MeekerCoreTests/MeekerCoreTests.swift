@@ -2696,4 +2696,78 @@ struct MeekerCoreTests {
         #expect(report.googleSlidesQaFixes == 2)
         #expect(report.hasCompletedGoogleSlides)
     }
+
+    @Test("BrandKit, Share Links, Morning Briefing prefs, and Live Meeting Mode models & APIs round-trip cleanly")
+    func v2BrandKitSharePushAndMeetingStudio() async throws {
+        // 1. BrandKit hex validation & backward-compatible UserPreferences decoding
+        #expect(BrandKit.isValidHex("#0F2942"))
+        #expect(!BrandKit.isValidHex("javascript:alert(1)"))
+        #expect(!BrandKit.isValidHex("#123"))
+
+        let legacyPrefsJSON = Data(#"{"autonomyMode":"consent","allowUncertain":false,"enableDiarization":false,"maxSpeakers":2,"syncAppleCalendar":true,"syncAppleReminders":true,"timeZone":"America/Los_Angeles","updatedAt":"2026-12-13T00:00:00Z"}"#.utf8)
+        let decodedPrefs = try JSONDecoder().decode(UserPreferences.self, from: legacyPrefsJSON)
+        #expect(decodedPrefs.morningBriefingEnabled == false)
+        #expect(decodedPrefs.morningBriefingHour == 7)
+        #expect(decodedPrefs.morningBriefingMinute == 30)
+        #expect(decodedPrefs.brandKit == nil)
+
+        // 2. MeetingSegment timestamp formatting & distinctSpeakerIds
+        let seg1 = MeetingSegment(id: "s1", chunkIndex: 0, speakerId: "Speaker 1", speakerLabel: "Maya", startSeconds: 65, endSeconds: 95, text: "Let's ship v2.")
+        let seg2 = MeetingSegment(id: "s2", chunkIndex: 1, speakerId: "Speaker 2", speakerLabel: "Alex", startSeconds: 95, endSeconds: 125, text: "On it.")
+        let mtg = MeetingSession(id: "mtg_1", title: "Release Sync", segments: [seg1, seg2])
+        #expect(seg1.formattedTimestamp == "01:05")
+        #expect(mtg.distinctSpeakerIds == ["Speaker 1", "Speaker 2"])
+
+        // 3. API client round-trip for Share Link, Push Device Registration, and Meeting Session Start
+        final class V2StubProtocol: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url ?? URL(string: "https://meeker.example.run.app")!
+                let path = url.path
+                let code: Int
+                let data: Data
+                if path.hasSuffix("/share") && request.httpMethod == "POST" {
+                    code = 200
+                    data = Data(#"{"ok":true,"shareLink":{"token":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","reportId":"wp_1","createdAt":"2026-12-13T00:00:00Z","expiresAt":"2026-12-27T00:00:00Z","revoked":false,"viewCount":0,"includeSlidesLink":true,"includeAudio":true,"shareUrl":"https://meeker.example.run.app/r/abcdef"}}"#.utf8)
+                } else if path.hasSuffix("/devices/register") {
+                    code = 200
+                    data = Data(#"{"ok":true}"#.utf8)
+                } else if path.hasSuffix("/meetings") && request.httpMethod == "POST" {
+                    code = 201
+                    data = Data(#"{"ok":true,"meeting":{"id":"mtg_99","userId":"u1","title":"Design Review","status":"recording","speakerNames":{},"segments":[],"decisions":[],"openQuestions":[],"actionItemIds":[],"durationSeconds":0,"createdAt":"2026-12-13T00:00:00Z","updatedAt":"2026-12-13T00:00:00Z"}}"#.utf8)
+                } else {
+                    code = 404
+                    data = Data()
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [V2StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+        let share = try await client.createReportShareLink(reportId: "wp_1")
+        #expect(share.shareUrl == "https://meeker.example.run.app/r/abcdef")
+        #expect(share.includeSlidesLink == true)
+
+        try await client.registerPushDevice(
+            deviceId: "dev_1234",
+            apnsToken: String(repeating: "a", count: 64),
+            morningBriefingEnabled: true,
+            morningBriefingHour: 7,
+            morningBriefingMinute: 30
+        )
+
+        let started = try await client.startMeetingSession(title: "Design Review")
+        #expect(started.id == "mtg_99")
+        #expect(started.title == "Design Review")
+    }
 }

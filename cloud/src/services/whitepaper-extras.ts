@@ -22,6 +22,7 @@ import { normalizeReportStyle, renderWhitePaperGoogleDocsHTML } from "./report-h
 import { ensureWavBuffer, prepareSpokenScript, synthesizeSpeechWav } from "./tts";
 import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-companion";
 import { slugifyTitle } from "./whitepaper";
+import { notifyUserJobCompletePush } from "./push-notifications";
 import {
   gdriveEnsureFolder,
   gdriveImportHtmlAsGoogleDoc,
@@ -734,6 +735,12 @@ async function runFullAudioPipeline(opts: {
     console.log(
       `[whitepaper-extras] Completed full audio for ${current.id}: ${chunks.length} chunks, ${mins}:${secs}, ${(encoded.data.length / 1024 / 1024).toFixed(2)} MB (${encoded.mimeType})`,
     );
+    notifyUserJobCompletePush(store, userId, {
+      title: "White Paper Audiobook Ready",
+      body: `${current.title} (${mins}:${secs}) is ready to listen or download.`,
+      deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
+      threadId: "meeker-audio",
+    }).catch(() => {});
   } catch (err: any) {
     const msg = String(err?.message || err).slice(0, 280);
     console.error(`[whitepaper-extras] Full audio failed for ${current.id}:`, msg);

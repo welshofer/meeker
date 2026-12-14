@@ -1,5 +1,6 @@
 // Meeker Cloud Run Server — Express + Google ADK + Vertex AI Memory Bank + Firebase/Firestore + Widget APIs.
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import express from "express";
 import cors from "cors";
 import { z } from "zod";
@@ -13,6 +14,7 @@ import {
   type ResearchDepth,
   SlidingWindowRateLimiter,
   applySecurityHeaders,
+  applyShareReaderSecurityHeaders,
   buildOpenApiSpec,
   buildResearchPrompt,
   cleanJsonString,
@@ -32,6 +34,7 @@ import {
   safeSeg,
   splitTiers,
   stripSpeakerLabels,
+  verifyTimingSafeSecret,
 } from "./utils/server-utils";
 import {
   briefSlidesReportIdForItem,
@@ -89,6 +92,24 @@ import {
   startFullWhitePaperAudioJob,
 } from "./services/whitepaper-extras";
 import { startGoogleSlidesJob } from "./services/slides-studio";
+import { sanitizeBrandKit } from "./services/brand-kit";
+import {
+  createOrRefreshShareLink,
+  renderShareableReaderHTML,
+  revokeReportShareLink,
+} from "./services/share-reader";
+import {
+  composeMorningBriefingPush,
+  dispatchProactiveMorningBriefings,
+  sendPushToDevice,
+} from "./services/push-notifications";
+import {
+  MAX_MEETING_CHUNK_BASE64_CHARS,
+  finalizeMeetingSession,
+  ingestMeetingChunk,
+  renameMeetingSpeakers,
+  startMeetingSession,
+} from "./services/meeting-studio";
 import {
   createEvent,
   createEventActions,
@@ -134,6 +155,43 @@ app.use(cors({
 }));
 app.use(express.json({ limit: "15mb" }));
 
+// Zero-dependency native gzip response compression for JSON/HTML/text/SVG >= 1 KB (70–85% cellular bandwidth savings).
+app.use((req, res, next) => {
+  const acceptEncoding = String(req.headers["accept-encoding"] || "");
+  if (!/\bgzip\b/i.test(acceptEncoding)) {
+    next();
+    return;
+  }
+  const origSend = res.send.bind(res);
+  res.send = ((body?: any) => {
+    try {
+      const ct = String(res.getHeader("Content-Type") || "");
+      const alreadyEncoded = Boolean(res.getHeader("Content-Encoding"));
+      const compressible = /application\/json|text\/html|text\/plain|image\/svg\+xml|application\/xml/i.test(ct);
+      if (!alreadyEncoded && compressible && body !== undefined && body !== null) {
+        const buf = Buffer.isBuffer(body)
+          ? body
+          : typeof body === "string"
+            ? Buffer.from(body, "utf8")
+            : null;
+        if (buf && buf.length >= 1024) {
+          const gz = zlib.gzipSync(buf, { level: 6 });
+          if (gz.length < buf.length) {
+            res.setHeader("Content-Encoding", "gzip");
+            res.setHeader("Vary", "Accept-Encoding");
+            res.setHeader("Content-Length", String(gz.length));
+            return origSend(gz);
+          }
+        }
+      }
+    } catch {
+      // Fall back cleanly to uncompressed response
+    }
+    return origSend(body);
+  }) as any;
+  next();
+});
+
 const { store, firebaseReady } = initFirebaseAndStore();
 const PORT = Number(process.env.PORT) || 8080;
 
@@ -159,7 +217,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "1.5.0",
+  version: "2.0.0",
   store: store.backend,
   firebaseReady,
   model: MODEL,
@@ -219,6 +277,149 @@ app.get("/api/slides/media/:token", async (req, res) => {
   } catch (err: any) {
     console.warn("[slides-media] Fetch failed:", err?.message || err);
     res.status(500).end();
+  }
+});
+
+// ---- Public Shareable Web Reader (/r/:token & /r/:token/audio) -------------
+const shareReaderLimiter = new SlidingWindowRateLimiter(90, 60_000);
+
+app.get("/r/:token", async (req, res) => {
+  const ipKey = `share:${String(req.headers["x-forwarded-for"] || req.ip || "anon").split(",")[0].trim()}`;
+  const rl = shareReaderLimiter.consume(ipKey);
+  if (!rl.allowed) {
+    res.setHeader("Retry-After", String(rl.retryAfterSeconds));
+    res.status(429).send("Too many requests — please try again shortly.");
+    return;
+  }
+
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).send("Shared report not found or link expired.");
+    return;
+  }
+
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink) {
+      res.status(404).send("This shared Meeker report link has expired or been revoked.");
+      return;
+    }
+    const [report, prefs] = await Promise.all([
+      store.getWhitePaperReport(shareLink.userId, shareLink.reportId),
+      store.getPreferences(shareLink.userId).catch(() => null),
+    ]);
+    if (!report || report.status !== "completed") {
+      res.status(404).send("Shared report is no longer available.");
+      return;
+    }
+
+    const blobs = (
+      await Promise.all(
+        report.assets.map(a => store.getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, a.id).catch(() => null)),
+      )
+    ).filter((b): b is NonNullable<typeof b> => Boolean(b));
+
+    const html = renderShareableReaderHTML({
+      report,
+      blobs,
+      shareLink,
+      brandKit: prefs?.brandKit,
+    });
+
+    const etag = `"${crypto.createHash("sha256").update(html).digest("hex").slice(0, 20)}"`;
+    applyShareReaderSecurityHeaders((k, v) => res.setHeader(k, v));
+    res.setHeader("ETag", etag);
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+
+    store.incrementShareLinkViewCount(token).catch(() => {});
+
+    if (req.headers["if-none-match"] === etag) {
+      res.status(304).end();
+      return;
+    }
+    res.status(200).send(html);
+  } catch (err: any) {
+    console.warn("[share-reader] Render failed:", err?.message || err);
+    res.status(500).send("Could not render shared report.");
+  }
+});
+
+app.get("/r/:token/audio", async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).end();
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || !shareLink.includeAudio) {
+      res.status(404).end();
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.fullAudioStatus !== "completed") {
+      res.status(404).end();
+      return;
+    }
+    const blob = await store.getWhitePaperAssetBlob(
+      shareLink.userId,
+      shareLink.reportId,
+      report.fullAudioAssetId || FULL_AUDIO_ASSET_ID,
+    );
+    if (!blob || !blob.data.length) {
+      res.status(404).end();
+      return;
+    }
+
+    const totalLen = blob.data.length;
+    res.setHeader("Content-Type", blob.mimeType || "audio/mp4");
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "private, max-age=300");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+
+    const rangeHeader = String(req.headers.range || "");
+    const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+    if (match) {
+      const start = match[1] ? Math.min(totalLen - 1, Number(match[1])) : 0;
+      const end = match[2] ? Math.min(totalLen - 1, Number(match[2])) : totalLen - 1;
+      if (start > end || start >= totalLen) {
+        res.status(416).setHeader("Content-Range", `bytes */${totalLen}`).end();
+        return;
+      }
+      const chunk = blob.data.subarray(start, end + 1);
+      res.status(206);
+      res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLen}`);
+      res.setHeader("Content-Length", String(chunk.length));
+      res.send(chunk);
+      return;
+    }
+    res.setHeader("Content-Length", String(totalLen));
+    res.status(200).send(blob.data);
+  } catch (err: any) {
+    console.warn("[share-reader] Audio stream failed:", err?.message || err);
+    res.status(500).end();
+  }
+});
+
+// ---- Cloud Scheduler Proactive Morning Briefing Trigger (Timing-Safe Auth) -
+app.post("/api/cron/proactive-briefings", async (req, res) => {
+  const configuredSecret = (process.env.MEEKER_CRON_SECRET || "").trim();
+  const headerSecret =
+    String(req.header("x-meeker-cron-secret") || "").trim()
+    || String(req.header("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+
+  if (!configuredSecret || !verifyTimingSafeSecret(headerSecret, configuredSecret)) {
+    res.status(401).json({ error: "Unauthorized cron trigger" });
+    return;
+  }
+
+  try {
+    const summary = await dispatchProactiveMorningBriefings(store, new Date());
+    console.log("[cron] Proactive morning briefings evaluated:", summary);
+    res.json({ ok: true, ...summary });
+  } catch (err: any) {
+    console.error("[cron] Proactive morning briefings failed:", err?.message || err);
+    res.status(500).json({ error: err?.message || "Briefing dispatch failed" });
   }
 });
 
@@ -724,14 +925,246 @@ api.get("/research/reports/:reportId/html", async (req, res) => {
     return;
   }
   const style = normalizeReportStyle(typeof req.query.style === "string" ? req.query.style : report.style);
-  const blobs = [];
-  for (const a of report.assets) {
-    const b = await store.getWhitePaperAssetBlob(userId, reportId, a.id);
-    if (b) blobs.push(b);
-  }
-  const html = renderWhitePaperStandaloneHTML(report, blobs, style);
+  const [blobsRaw, prefs] = await Promise.all([
+    Promise.all(report.assets.map(a => store.getWhitePaperAssetBlob(userId, reportId, a.id).catch(() => null))),
+    store.getPreferences(userId).catch(() => null),
+  ]);
+  const blobs = blobsRaw.filter((b): b is NonNullable<typeof b> => Boolean(b));
+  const html = renderWhitePaperStandaloneHTML(report, blobs, style, prefs?.brandKit);
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.status(200).send(html);
+});
+
+// ---- Opt-In Shareable Web Reader Links (Create / Revoke) -------------------
+
+const CreateShareLinkSchema = z.object({
+  ttlDays: z.number().int().min(1).max(90).optional(),
+  includeSlidesLink: z.boolean().optional(),
+  includeAudio: z.boolean().optional(),
+  regenerate: z.boolean().optional(),
+});
+
+api.post("/research/reports/:reportId/share", aiRateLimit, async (req, res) => {
+  const data = parseOr400(CreateShareLinkSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
+  try {
+    const link = await createOrRefreshShareLink({
+      store,
+      userId,
+      reportId,
+      publicBaseUrl,
+      ttlDays: data.ttlDays,
+      includeSlidesLink: data.includeSlidesLink,
+      includeAudio: data.includeAudio,
+      regenerate: data.regenerate,
+    });
+    res.status(200).json({ ok: true, shareLink: link });
+  } catch (err: any) {
+    const msg = String(err?.message || "Could not create share link");
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.delete("/research/reports/:reportId/share", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const result = await revokeReportShareLink({ store, userId, reportId });
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Could not revoke share link" });
+  }
+});
+
+// ---- Device Push Registration & Proactive Morning Briefing Test ------------
+
+const RegisterDeviceSchema = z.object({
+  deviceId: z.string().min(4).max(128),
+  apnsToken: z.string().min(32).max(256).optional(),
+  fcmToken: z.string().min(20).max(512).optional(),
+  environment: z.enum(["sandbox", "production"]).optional(),
+  timeZone: z.string().min(1).max(100).optional(),
+  morningBriefingEnabled: z.boolean().optional(),
+  morningBriefingHour: z.number().int().min(0).max(23).optional(),
+  morningBriefingMinute: z.number().int().min(0).max(59).optional(),
+});
+
+api.post("/devices/register", async (req, res) => {
+  const data = parseOr400(RegisterDeviceSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const prefs = await store.getPreferences(userId);
+  const saved = await store.upsertDevicePushRegistration({
+    deviceId: safeSeg(data.deviceId, "ios"),
+    userId,
+    apnsToken: data.apnsToken,
+    fcmToken: data.fcmToken,
+    platform: "ios",
+    environment: data.environment || "production",
+    timeZone: data.timeZone || prefs.timeZone || "America/Los_Angeles",
+    morningBriefingEnabled: data.morningBriefingEnabled ?? prefs.morningBriefingEnabled ?? false,
+    morningBriefingHour: data.morningBriefingHour ?? prefs.morningBriefingHour ?? 7,
+    morningBriefingMinute: data.morningBriefingMinute ?? prefs.morningBriefingMinute ?? 30,
+    updatedAt: new Date().toISOString(),
+  });
+  res.json({ ok: true, device: saved });
+});
+
+api.delete("/devices/:deviceId", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const deviceId = safeSeg(req.params.deviceId, "ios");
+  await store.deleteDevicePushRegistration(userId, deviceId);
+  res.json({ ok: true });
+});
+
+api.post("/briefing/test-push", aiRateLimit, async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const [prefs, items, devices] = await Promise.all([
+    store.getPreferences(userId),
+    store.listActionItems(userId),
+    store.listDevicePushRegistrations(userId),
+  ]);
+  const payload = composeMorningBriefingPush({ items, timeZone: prefs.timeZone || "America/Los_Angeles" });
+  const results = await Promise.all(devices.map(d => sendPushToDevice(d, payload)));
+  const deliveredCount = results.filter(r => r.delivered).length;
+  res.json({
+    ok: true,
+    preview: payload,
+    registeredDevices: devices.length,
+    deliveredCount,
+    results,
+  });
+});
+
+// ---- Real-Time Live Meeting Mode (Diarized Chunked Meeting Studio) ---------
+
+const StartMeetingSchema = z.object({
+  title: z.string().max(120).optional(),
+});
+
+const MeetingChunkSchema = z.object({
+  chunkIndex: z.number().int().min(0).max(1000),
+  startSeconds: z.number().min(0).max(36_000),
+  durationSeconds: z.number().min(1).max(300),
+  audioBase64: z.string().max(MAX_MEETING_CHUNK_BASE64_CHARS).optional(),
+  mimeType: z.string().max(80).optional(),
+  transcriptText: z.string().max(20_000).optional(),
+  maxSpeakers: z.number().int().min(2).max(8).optional(),
+});
+
+const RenameSpeakersSchema = z.object({
+  speakerNames: z.record(z.string().max(40), z.string().max(60)),
+});
+
+const FinalizeMeetingSchema = z.object({
+  title: z.string().max(120).optional(),
+});
+
+api.post("/meetings", aiRateLimit, async (req, res) => {
+  const data = parseOr400(StartMeetingSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const meeting = await startMeetingSession({ store, userId, title: data.title });
+  res.status(201).json({ ok: true, meeting });
+});
+
+api.get("/meetings", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
+  const meetings = await store.listMeetingSessions(userId, limit);
+  res.json({ ok: true, meetings });
+});
+
+api.get("/meetings/:meetingId", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const meetingId = safeSeg(req.params.meetingId, "mtg");
+  const meeting = await store.getMeetingSession(userId, meetingId);
+  if (!meeting) {
+    res.status(404).json({ error: "Meeting session not found" });
+    return;
+  }
+  const actionItems = await store.listActionItems(userId, { sessionId: meeting.id });
+  res.json({ ok: true, meeting, actionItems });
+});
+
+api.post("/meetings/:meetingId/chunk", aiRateLimit, async (req, res) => {
+  const data = parseOr400(MeetingChunkSchema, req.body || {}, res);
+  if (!data) return;
+  if (!data.audioBase64 && !data.transcriptText) {
+    res.status(400).json({ error: "Provide either audioBase64 or transcriptText for meeting chunk." });
+    return;
+  }
+  let safeMime: string | undefined;
+  if (data.audioBase64) {
+    const normalized = normalizeAudioMimeType(data.mimeType);
+    if (!normalized) {
+      res.status(400).json({ error: "Unsupported audio MIME type." });
+      return;
+    }
+    safeMime = normalized;
+  }
+  const { userId } = getAuthContext(req);
+  const meetingId = safeSeg(req.params.meetingId, "mtg");
+  try {
+    const result = await ingestMeetingChunk({
+      store,
+      userId,
+      meetingId,
+      chunkIndex: data.chunkIndex,
+      startSeconds: data.startSeconds,
+      durationSeconds: data.durationSeconds,
+      audioBase64: data.audioBase64,
+      mimeType: safeMime,
+      transcriptText: data.transcriptText,
+      maxSpeakers: data.maxSpeakers,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    const msg = String(err?.message || "Meeting chunk failed");
+    res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
+  }
+});
+
+api.patch("/meetings/:meetingId/speakers", async (req, res) => {
+  const data = parseOr400(RenameSpeakersSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const meetingId = safeSeg(req.params.meetingId, "mtg");
+  try {
+    const meeting = await renameMeetingSpeakers({
+      store,
+      userId,
+      meetingId,
+      speakerNames: data.speakerNames,
+    });
+    res.json({ ok: true, meeting });
+  } catch (err: any) {
+    const msg = String(err?.message || "Could not rename speakers");
+    res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
+  }
+});
+
+api.post("/meetings/:meetingId/finalize", aiRateLimit, async (req, res) => {
+  const data = parseOr400(FinalizeMeetingSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const meetingId = safeSeg(req.params.meetingId, "mtg");
+  try {
+    const result = await finalizeMeetingSession({
+      store,
+      userId,
+      meetingId,
+      title: data.title,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    const msg = String(err?.message || "Could not finalize meeting");
+    res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
+  }
 });
 
 api.get("/research/reports/:reportId/bundle.zip", async (req, res) => {
@@ -1702,6 +2135,17 @@ api.get("/preferences", async (req, res) => {
   res.json(await store.getPreferences(userId));
 });
 
+const BrandKitSchema = z.object({
+  enabled: z.boolean(),
+  brandName: z.string().max(80),
+  primaryHex: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  secondaryHex: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  canvasHex: z.string().regex(/^#[0-9A-Fa-f]{6}$/).nullable().optional(),
+  logoDataUrl: z.string().max(260_000).nullable().optional(),
+  defaultDeckMode: z.enum(["executive", "strategy", "keynote", "technical"]).nullable().optional(),
+  fontPreset: z.string().max(40).nullable().optional(),
+});
+
 const PreferencesPatchSchema = z.object({
   autonomyMode: z.enum(["manual", "consent", "auto"]).optional(),
   allowUncertain: z.boolean().optional(),
@@ -1713,6 +2157,10 @@ const PreferencesPatchSchema = z.object({
   showAppleRemindersInToday: z.boolean().optional(),
   enableHaptics: z.boolean().optional(),
   enableCompletionNotifications: z.boolean().optional(),
+  morningBriefingEnabled: z.boolean().optional(),
+  morningBriefingHour: z.number().int().min(0).max(23).optional(),
+  morningBriefingMinute: z.number().int().min(0).max(59).optional(),
+  brandKit: BrandKitSchema.nullable().optional(),
   voiceName: z.string().min(2).max(64).optional(),
   liveThinkingLevel: z.enum(["MINIMAL", "LOW", "MEDIUM", "HIGH"]).optional(),
   reportStyle: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
@@ -1723,7 +2171,32 @@ api.put("/preferences", async (req, res) => {
   const data = parseOr400(PreferencesPatchSchema, req.body, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
-  const updated = await store.updatePreferences(userId, data);
+  const { brandKit: rawBrandKit, ...rest } = data;
+  const sanitizedPatch = {
+    ...rest,
+    ...(rawBrandKit !== undefined ? { brandKit: rawBrandKit ? sanitizeBrandKit(rawBrandKit) : undefined } : {}),
+  };
+  const updated = await store.updatePreferences(userId, sanitizedPatch);
+  // Propagate morning briefing schedule updates to all registered user push devices
+  if (
+    data.morningBriefingEnabled !== undefined
+    || data.morningBriefingHour !== undefined
+    || data.morningBriefingMinute !== undefined
+    || data.timeZone !== undefined
+  ) {
+    const devs = await store.listDevicePushRegistrations(userId).catch(() => []);
+    await Promise.all(
+      devs.map(d =>
+        store.upsertDevicePushRegistration({
+          ...d,
+          timeZone: updated.timeZone || d.timeZone,
+          morningBriefingEnabled: updated.morningBriefingEnabled ?? d.morningBriefingEnabled,
+          morningBriefingHour: updated.morningBriefingHour ?? d.morningBriefingHour,
+          morningBriefingMinute: updated.morningBriefingMinute ?? d.morningBriefingMinute,
+        }).catch(() => {}),
+      ),
+    );
+  }
   res.json({ preferences: updated, snapshot: await store.buildWidgetSnapshot(userId) });
 });
 

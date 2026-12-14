@@ -15,18 +15,101 @@ final class MeekerNotificationManager: NSObject {
     /// foreground banner while the user is already staring directly at that report.
     var activeVisibleResearchItemId: String?
 
+    /// Cached APNs device token hex string (registered with Cloud Run `/api/devices/register`).
+    private(set) var apnsDeviceTokenHex: String? = UserDefaults.standard.string(forKey: "meeker.apnsDeviceTokenHex")
+
     private var onDeepLink: (@MainActor (URL) -> Void)?
+    private var onDeviceTokenUpdated: (@MainActor (String) -> Void)?
     private var isConfigured = false
 
     private override init() {
         super.init()
     }
 
-    func configure(onDeepLink: @escaping @MainActor (URL) -> Void) {
+    func configure(
+        onDeepLink: @escaping @MainActor (URL) -> Void,
+        onDeviceTokenUpdated: (@MainActor (String) -> Void)? = nil
+    ) {
         self.onDeepLink = onDeepLink
+        if let onDeviceTokenUpdated {
+            self.onDeviceTokenUpdated = onDeviceTokenUpdated
+        }
         guard !isConfigured else { return }
         isConfigured = true
         UNUserNotificationCenter.current().delegate = self
+    }
+
+    func registerForRemoteNotificationsIfAuthorized() async {
+        let status = await authorizationStatus()
+        guard status == .authorized || status == .provisional || status == .ephemeral else { return }
+        UIApplication.shared.registerForRemoteNotifications()
+    }
+
+    func handleRemoteDeviceToken(_ deviceToken: Data) {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        guard hex.count >= 32 else { return }
+        apnsDeviceTokenHex = hex
+        UserDefaults.standard.set(hex, forKey: "meeker.apnsDeviceTokenHex")
+        onDeviceTokenUpdated?(hex)
+    }
+
+    /// Schedules (or cancels) a repeating native iOS daily Morning Briefing notification at the user's
+    /// chosen local hour/minute so briefings fire reliably even offline or without an APNs server key.
+    func syncMorningBriefingSchedule(
+        enabled: Bool,
+        hour: Int,
+        minute: Int,
+        headline: String? = nil
+    ) {
+        let center = UNUserNotificationCenter.current()
+        let identifier = "meeker-morning-briefing-daily"
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        guard enabled else { return }
+
+        Task {
+            let status = await authorizationStatus()
+            guard status == .authorized || status == .provisional || status == .ephemeral else { return }
+
+            let content = UNMutableNotificationContent()
+            content.title = "Good Morning — Meeker Briefing"
+            let cleanHeadline = (headline ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            content.body = cleanHeadline.isEmpty
+                ? "Your schedule, priority tasks, and overdue reminders are ready to review."
+                : cleanHeadline
+            content.sound = .default
+            content.threadIdentifier = "meeker-morning-briefing"
+            content.interruptionLevel = .active
+            content.userInfo = [
+                "deepLink": "meeker://today",
+            ]
+
+            var comps = DateComponents()
+            comps.hour = max(0, min(23, hour))
+            comps.minute = max(0, min(59, minute))
+            let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
+            let req = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
+            try? await center.add(req)
+        }
+    }
+
+    func postLocalMorningBriefingNow(title: String, body: String) {
+        Task {
+            let granted = await requestAuthorizationIfNeeded()
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            content.threadIdentifier = "meeker-morning-briefing"
+            content.interruptionLevel = .active
+            content.userInfo = ["deepLink": "meeker://today"]
+            let req = UNNotificationRequest(
+                identifier: "meeker-briefing-test-\(Int(Date().timeIntervalSince1970))",
+                content: content,
+                trigger: nil
+            )
+            try? await UNUserNotificationCenter.current().add(req)
+        }
     }
 
     func authorizationStatus() async -> UNAuthorizationStatus {

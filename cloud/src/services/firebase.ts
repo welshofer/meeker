@@ -7,8 +7,11 @@ import admin from "firebase-admin";
 import type {
   ActionItemRecord,
   ActionPriority,
+  DevicePushRegistration,
   EphemeralSlideMediaToken,
+  MeetingSessionRecord,
   PlanPayload,
+  ReportShareLink,
   SessionRecord,
   UserPreferences,
   WhitePaperAssetBlob,
@@ -82,6 +85,22 @@ export interface DataStore {
   saveEphemeralSlideMediaToken(entry: EphemeralSlideMediaToken): Promise<void>;
   getEphemeralSlideMediaToken(token: string): Promise<EphemeralSlideMediaToken | null>;
   deleteEphemeralSlideMediaToken(token: string): Promise<void>;
+
+  saveReportShareLink(link: ReportShareLink): Promise<ReportShareLink>;
+  getReportShareLink(token: string): Promise<ReportShareLink | null>;
+  getActiveShareLinkForReport(userId: string, reportId: string): Promise<ReportShareLink | null>;
+  revokeReportShareLinks(userId: string, reportId: string): Promise<number>;
+  incrementShareLinkViewCount(token: string): Promise<void>;
+
+  upsertDevicePushRegistration(reg: DevicePushRegistration): Promise<DevicePushRegistration>;
+  listDevicePushRegistrations(userId: string): Promise<DevicePushRegistration[]>;
+  listEnabledBriefingDevices(limit?: number): Promise<DevicePushRegistration[]>;
+  markDeviceBriefingSent(userId: string, deviceId: string, ymd: string): Promise<void>;
+  deleteDevicePushRegistration(userId: string, deviceId: string): Promise<void>;
+
+  upsertMeetingSession(meeting: MeetingSessionRecord): Promise<MeetingSessionRecord>;
+  getMeetingSession(userId: string, meetingId: string): Promise<MeetingSessionRecord | null>;
+  listMeetingSessions(userId: string, limit?: number): Promise<MeetingSessionRecord[]>;
 
   mergeAccountData(fromUserId: string, toUserId: string): Promise<AccountMergeResult>;
 
@@ -378,6 +397,9 @@ export class InMemoryStore implements DataStore {
   private reports = new Map<string, WhitePaperReport>();
   private reportAssets = new Map<string, WhitePaperAssetBlob>();
   private slideMediaTokens = new Map<string, EphemeralSlideMediaToken>();
+  private shareLinks = new Map<string, ReportShareLink>();
+  private devices = new Map<string, DevicePushRegistration>();
+  private meetings = new Map<string, MeetingSessionRecord>();
 
   private sk = (u: string, id: string) => `${u}::${id}`;
   private ak = (u: string, reportId: string, assetId: string) => `${u}::${reportId}::${assetId}`;
@@ -573,6 +595,84 @@ export class InMemoryStore implements DataStore {
 
   async deleteEphemeralSlideMediaToken(token: string): Promise<void> {
     this.slideMediaTokens.delete(token);
+  }
+
+  async saveReportShareLink(link: ReportShareLink): Promise<ReportShareLink> {
+    const clean: ReportShareLink = { ...link };
+    this.shareLinks.set(clean.token, clean);
+    return clean;
+  }
+
+  async getReportShareLink(token: string): Promise<ReportShareLink | null> {
+    const entry = this.shareLinks.get(token);
+    if (!entry) return null;
+    if (entry.revoked || Date.parse(entry.expiresAt) <= Date.now()) return null;
+    return entry;
+  }
+
+  async getActiveShareLinkForReport(userId: string, reportId: string): Promise<ReportShareLink | null> {
+    const nowMs = Date.now();
+    const matches = [...this.shareLinks.values()]
+      .filter(l => l.userId === userId && l.reportId === reportId && !l.revoked && Date.parse(l.expiresAt) > nowMs)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return matches[0] ?? null;
+  }
+
+  async revokeReportShareLinks(userId: string, reportId: string): Promise<number> {
+    let count = 0;
+    for (const [tok, l] of this.shareLinks.entries()) {
+      if (l.userId === userId && l.reportId === reportId && !l.revoked) {
+        this.shareLinks.set(tok, { ...l, revoked: true });
+        count++;
+      }
+    }
+    return count;
+  }
+
+  async incrementShareLinkViewCount(token: string): Promise<void> {
+    const cur = this.shareLinks.get(token);
+    if (cur) this.shareLinks.set(token, { ...cur, viewCount: (cur.viewCount || 0) + 1 });
+  }
+
+  async upsertDevicePushRegistration(reg: DevicePushRegistration): Promise<DevicePushRegistration> {
+    const clean: DevicePushRegistration = { ...reg, updatedAt: new Date().toISOString() };
+    this.devices.set(this.sk(reg.userId, reg.deviceId), clean);
+    return clean;
+  }
+
+  async listDevicePushRegistrations(userId: string): Promise<DevicePushRegistration[]> {
+    return [...this.devices.values()].filter(d => d.userId === userId);
+  }
+
+  async listEnabledBriefingDevices(limit = 500): Promise<DevicePushRegistration[]> {
+    return [...this.devices.values()].filter(d => d.morningBriefingEnabled).slice(0, limit);
+  }
+
+  async markDeviceBriefingSent(userId: string, deviceId: string, ymd: string): Promise<void> {
+    const key = this.sk(userId, deviceId);
+    const cur = this.devices.get(key);
+    if (cur) this.devices.set(key, { ...cur, lastBriefingDateYmd: ymd, updatedAt: new Date().toISOString() });
+  }
+
+  async deleteDevicePushRegistration(userId: string, deviceId: string): Promise<void> {
+    this.devices.delete(this.sk(userId, deviceId));
+  }
+
+  async upsertMeetingSession(meeting: MeetingSessionRecord): Promise<MeetingSessionRecord> {
+    const clean: MeetingSessionRecord = { ...meeting, updatedAt: new Date().toISOString() };
+    this.meetings.set(this.sk(meeting.userId, meeting.id), clean);
+    return clean;
+  }
+
+  async getMeetingSession(userId: string, meetingId: string): Promise<MeetingSessionRecord | null> {
+    return this.meetings.get(this.sk(userId, meetingId)) ?? null;
+  }
+
+  async listMeetingSessions(userId: string, limit = 30): Promise<MeetingSessionRecord[]> {
+    return [...this.meetings.values()]
+      .filter(m => m.userId === userId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, limit);
   }
 
   async mergeAccountData(fromUserId: string, toUserId: string): Promise<AccountMergeResult> {
@@ -1145,6 +1245,140 @@ export class FirestoreStore implements DataStore {
     const cleanToken = safeSeg(token, "");
     if (!cleanToken) return;
     await this.db.collection("ephemeral_slide_media").doc(cleanToken).delete().catch(() => {});
+  }
+
+  async saveReportShareLink(link: ReportShareLink): Promise<ReportShareLink> {
+    const cleanToken = safeSeg(link.token, "");
+    if (!cleanToken) throw new Error("Invalid share link token");
+    const clean: ReportShareLink = { ...link, token: cleanToken };
+    await this.db.collection("shareLinks").doc(cleanToken).set(clean);
+    return clean;
+  }
+
+  async getReportShareLink(token: string): Promise<ReportShareLink | null> {
+    const cleanToken = safeSeg(token, "");
+    if (!cleanToken) return null;
+    const snap = await this.db.collection("shareLinks").doc(cleanToken).get();
+    if (!snap.exists) return null;
+    const data = snap.data() as ReportShareLink;
+    if (data.revoked || Date.parse(data.expiresAt) <= Date.now()) return null;
+    return data;
+  }
+
+  async getActiveShareLinkForReport(userId: string, reportId: string): Promise<ReportShareLink | null> {
+    const snap = await this.db
+      .collection("shareLinks")
+      .where("userId", "==", userId)
+      .where("reportId", "==", reportId)
+      .limit(10)
+      .get();
+    const nowMs = Date.now();
+    const active = snap.docs
+      .map(d => d.data() as ReportShareLink)
+      .filter(l => !l.revoked && Date.parse(l.expiresAt) > nowMs)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return active[0] ?? null;
+  }
+
+  async revokeReportShareLinks(userId: string, reportId: string): Promise<number> {
+    const snap = await this.db
+      .collection("shareLinks")
+      .where("userId", "==", userId)
+      .where("reportId", "==", reportId)
+      .limit(50)
+      .get();
+    let revokedCount = 0;
+    await Promise.all(
+      snap.docs.map(async d => {
+        const cur = d.data() as ReportShareLink;
+        if (!cur.revoked) {
+          await d.ref.set({ revoked: true }, { merge: true });
+          revokedCount++;
+        }
+      }),
+    );
+    return revokedCount;
+  }
+
+  async incrementShareLinkViewCount(token: string): Promise<void> {
+    const cleanToken = safeSeg(token, "");
+    if (!cleanToken) return;
+    await this.db
+      .collection("shareLinks")
+      .doc(cleanToken)
+      .set({ viewCount: admin.firestore.FieldValue.increment(1) }, { merge: true })
+      .catch(() => {});
+  }
+
+  private scheduleDocId(userId: string, deviceId: string): string {
+    return `${safeSeg(userId, "u")}__${safeSeg(deviceId, "dev")}`.slice(0, 128);
+  }
+
+  async upsertDevicePushRegistration(reg: DevicePushRegistration): Promise<DevicePushRegistration> {
+    const devId = safeSeg(reg.deviceId, "dev");
+    const clean: DevicePushRegistration = {
+      ...reg,
+      deviceId: devId,
+      updatedAt: new Date().toISOString(),
+    };
+    await this.userRef(reg.userId).collection("devices").doc(devId).set(clean, { merge: true });
+    const schedRef = this.db.collection("briefing_schedules").doc(this.scheduleDocId(reg.userId, devId));
+    if (clean.morningBriefingEnabled) {
+      await schedRef.set(clean, { merge: true });
+    } else {
+      await schedRef.delete().catch(() => {});
+    }
+    return clean;
+  }
+
+  async listDevicePushRegistrations(userId: string): Promise<DevicePushRegistration[]> {
+    const snap = await this.userRef(userId).collection("devices").limit(20).get();
+    return snap.docs.map(d => d.data() as DevicePushRegistration);
+  }
+
+  async listEnabledBriefingDevices(limit = 500): Promise<DevicePushRegistration[]> {
+    const snap = await this.db.collection("briefing_schedules").limit(limit).get();
+    return snap.docs
+      .map(d => d.data() as DevicePushRegistration)
+      .filter(d => Boolean(d.morningBriefingEnabled));
+  }
+
+  async markDeviceBriefingSent(userId: string, deviceId: string, ymd: string): Promise<void> {
+    const devId = safeSeg(deviceId, "dev");
+    const patch = { lastBriefingDateYmd: ymd, updatedAt: new Date().toISOString() };
+    await Promise.all([
+      this.userRef(userId).collection("devices").doc(devId).set(patch, { merge: true }).catch(() => {}),
+      this.db.collection("briefing_schedules").doc(this.scheduleDocId(userId, devId)).set(patch, { merge: true }).catch(() => {}),
+    ]);
+  }
+
+  async deleteDevicePushRegistration(userId: string, deviceId: string): Promise<void> {
+    const devId = safeSeg(deviceId, "dev");
+    await Promise.all([
+      this.userRef(userId).collection("devices").doc(devId).delete().catch(() => {}),
+      this.db.collection("briefing_schedules").doc(this.scheduleDocId(userId, devId)).delete().catch(() => {}),
+    ]);
+  }
+
+  async upsertMeetingSession(meeting: MeetingSessionRecord): Promise<MeetingSessionRecord> {
+    const id = safeSeg(meeting.id, "mtg");
+    const clean: MeetingSessionRecord = { ...meeting, id, updatedAt: new Date().toISOString() };
+    await this.userRef(meeting.userId).collection("meetings").doc(id).set(clean);
+    return clean;
+  }
+
+  async getMeetingSession(userId: string, meetingId: string): Promise<MeetingSessionRecord | null> {
+    const doc = await this.userRef(userId).collection("meetings").doc(safeSeg(meetingId, "mtg")).get();
+    return doc.exists ? (doc.data() as MeetingSessionRecord) : null;
+  }
+
+  async listMeetingSessions(userId: string, limit = 30): Promise<MeetingSessionRecord[]> {
+    const snap = await this.userRef(userId)
+      .collection("meetings")
+      .orderBy("updatedAt", "desc")
+      .limit(limit)
+      .get();
+    return snap.docs.map(d => d.data() as MeetingSessionRecord);
   }
 
   async mergeAccountData(fromUserId: string, toUserId: string): Promise<AccountMergeResult> {
@@ -1769,6 +2003,59 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     await store.mergeAccountData("anon_prefs_src2", "google_prefs_dst");
     const preservedPrefs = await store.getPreferences("google_prefs_dst");
     assert.equal(preservedPrefs.voiceName, "Kore", "Existing target account preferences must not be overwritten");
+
+    // Verify share links, device push registrations, and live meeting sessions with revocation & cross-tenant isolation
+    const link = await store.saveReportShareLink({
+      token: "a".repeat(64),
+      userId: "u1",
+      reportId: "wp_share_1",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      revoked: false,
+      viewCount: 0,
+      includeSlidesLink: true,
+      includeAudio: true,
+    });
+    assert.equal((await store.getReportShareLink(link.token))?.reportId, "wp_share_1");
+    await store.incrementShareLinkViewCount(link.token);
+    assert.equal((await store.getReportShareLink(link.token))?.viewCount, 1);
+    assert.equal(await store.revokeReportShareLinks("u2", "wp_share_1"), 0);
+    assert.equal(await store.revokeReportShareLinks("u1", "wp_share_1"), 1);
+    assert.equal(await store.getReportShareLink(link.token), null);
+
+    await store.upsertDevicePushRegistration({
+      deviceId: "iphone-1",
+      userId: "u1",
+      apnsToken: "deadbeef".repeat(8),
+      platform: "ios",
+      environment: "production",
+      timeZone: "America/Los_Angeles",
+      morningBriefingEnabled: true,
+      morningBriefingHour: 7,
+      morningBriefingMinute: 30,
+      updatedAt: new Date().toISOString(),
+    });
+    assert.equal((await store.listEnabledBriefingDevices()).length, 1);
+    await store.markDeviceBriefingSent("u1", "iphone-1", "2026-12-14");
+    assert.equal((await store.listDevicePushRegistrations("u1"))[0].lastBriefingDateYmd, "2026-12-14");
+    assert.equal((await store.listDevicePushRegistrations("u2")).length, 0);
+
+    await store.upsertMeetingSession({
+      id: "mtg_1",
+      userId: "u1",
+      title: "Architecture Sync",
+      status: "recording",
+      speakerNames: { "Speaker 1": "Maya" },
+      segments: [],
+      decisions: ["Ship v2"],
+      openQuestions: [],
+      actionItemIds: [],
+      durationSeconds: 120,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    assert.equal((await store.getMeetingSession("u1", "mtg_1"))?.title, "Architecture Sync");
+    assert.equal(await store.getMeetingSession("u2", "mtg_1"), null);
 
     console.log("firebase store self-check ✓");
   })();

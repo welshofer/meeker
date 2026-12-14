@@ -353,6 +353,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var googleSlidesStage: String?
     public var googleSlidesError: String?
     public var exportedToSlidesAt: String?
+    public var shareToken: String?
+    public var shareUrl: String?
+    public var shareExpiresAt: String?
     public var fullAudioStatus: WhitePaperAudioStatus?
     public var fullAudioProgress: Int?
     public var fullAudioStage: String?
@@ -404,6 +407,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         googleSlidesStage: String? = nil,
         googleSlidesError: String? = nil,
         exportedToSlidesAt: String? = nil,
+        shareToken: String? = nil,
+        shareUrl: String? = nil,
+        shareExpiresAt: String? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
         fullAudioProgress: Int? = nil,
         fullAudioStage: String? = nil,
@@ -454,6 +460,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.googleSlidesStage = googleSlidesStage
         self.googleSlidesError = googleSlidesError
         self.exportedToSlidesAt = exportedToSlidesAt
+        self.shareToken = shareToken
+        self.shareUrl = shareUrl
+        self.shareExpiresAt = shareExpiresAt
         self.fullAudioStatus = fullAudioStatus
         self.fullAudioProgress = fullAudioProgress
         self.fullAudioStage = fullAudioStage
@@ -1279,6 +1288,201 @@ public struct MeekerVoicePreset: Hashable, Sendable, Identifiable {
     ]
 }
 
+// MARK: - Brand Kit, Share Links, Push Devices & Live Meeting Studio Models
+
+public struct BrandKit: Codable, Hashable, Sendable {
+    public var enabled: Bool
+    public var brandName: String
+    public var primaryHex: String
+    public var secondaryHex: String
+    public var canvasHex: String?
+    public var logoDataUrl: String?
+    public var defaultDeckMode: SlideDeckMode?
+    public var fontPreset: String?
+
+    public init(
+        enabled: Bool = false,
+        brandName: String = "Meeker Research",
+        primaryHex: String = "#B45309",
+        secondaryHex: String = "#0F766E",
+        canvasHex: String? = nil,
+        logoDataUrl: String? = nil,
+        defaultDeckMode: SlideDeckMode? = nil,
+        fontPreset: String? = nil
+    ) {
+        self.enabled = enabled
+        self.brandName = brandName
+        self.primaryHex = primaryHex
+        self.secondaryHex = secondaryHex
+        self.canvasHex = canvasHex
+        self.logoDataUrl = logoDataUrl
+        self.defaultDeckMode = defaultDeckMode
+        self.fontPreset = fontPreset
+    }
+
+    public static let presets: [(name: String, primary: String, secondary: String, fontPreset: String)] = [
+        ("Meeker Amber", "#B45309", "#0F766E", "editorial"),
+        ("Obsidian Executive", "#0F2942", "#0284C7", "modern"),
+        ("Emerald Venture", "#065F46", "#D97706", "swiss"),
+        ("Cobalt Systems", "#1D4ED8", "#0891B2", "technical"),
+        ("Burgundy Press", "#881337", "#1E3A5F", "academic"),
+    ]
+
+    public static func isValidHex(_ hex: String) -> Bool {
+        let trimmed = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 7, trimmed.hasPrefix("#") else { return false }
+        return trimmed.dropFirst().allSatisfy { $0.isHexDigit }
+    }
+}
+
+public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
+    public var token: String
+    public var reportId: String
+    public var createdAt: String
+    public var expiresAt: String
+    public var revoked: Bool
+    public var viewCount: Int
+    public var includeSlidesLink: Bool
+    public var includeAudio: Bool
+    public var shareUrl: String?
+
+    public init(
+        token: String,
+        reportId: String,
+        createdAt: String,
+        expiresAt: String,
+        revoked: Bool = false,
+        viewCount: Int = 0,
+        includeSlidesLink: Bool = true,
+        includeAudio: Bool = true,
+        shareUrl: String? = nil
+    ) {
+        self.token = token
+        self.reportId = reportId
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+        self.revoked = revoked
+        self.viewCount = viewCount
+        self.includeSlidesLink = includeSlidesLink
+        self.includeAudio = includeAudio
+        self.shareUrl = shareUrl
+    }
+}
+
+public struct PushBriefingPreview: Codable, Hashable, Sendable {
+    public var title: String
+    public var subtitle: String?
+    public var body: String
+    public var deepLink: String
+}
+
+public struct TestBriefingPushResponse: Codable, Hashable, Sendable {
+    public var ok: Bool
+    public var preview: PushBriefingPreview
+    public var registeredDevices: Int
+    public var deliveredCount: Int
+}
+
+public struct MeetingSegment: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var chunkIndex: Int
+    public var speakerId: String
+    public var speakerLabel: String
+    public var startSeconds: Int
+    public var endSeconds: Int
+    public var text: String
+    public var createdAt: String
+
+    public init(
+        id: String,
+        chunkIndex: Int,
+        speakerId: String,
+        speakerLabel: String,
+        startSeconds: Int,
+        endSeconds: Int,
+        text: String,
+        createdAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.id = id
+        self.chunkIndex = chunkIndex
+        self.speakerId = speakerId
+        self.speakerLabel = speakerLabel
+        self.startSeconds = startSeconds
+        self.endSeconds = endSeconds
+        self.text = text
+        self.createdAt = createdAt
+    }
+
+    public var formattedTimestamp: String {
+        let m = max(0, startSeconds) / 60
+        let s = max(0, startSeconds) % 60
+        return String(format: "%02d:%02d", m, s)
+    }
+}
+
+public struct MeetingSession: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var userId: String
+    public var title: String
+    public var status: String
+    public var speakerNames: [String: String]
+    public var segments: [MeetingSegment]
+    public var decisions: [String]
+    public var openQuestions: [String]
+    public var actionItemIds: [String]
+    public var minutesMarkdown: String?
+    public var sessionId: String?
+    public var reportId: String?
+    public var durationSeconds: Int
+    public var createdAt: String
+    public var updatedAt: String
+
+    public init(
+        id: String,
+        userId: String = "local",
+        title: String,
+        status: String = "recording",
+        speakerNames: [String: String] = [:],
+        segments: [MeetingSegment] = [],
+        decisions: [String] = [],
+        openQuestions: [String] = [],
+        actionItemIds: [String] = [],
+        minutesMarkdown: String? = nil,
+        sessionId: String? = nil,
+        reportId: String? = nil,
+        durationSeconds: Int = 0,
+        createdAt: String = ISO8601DateFormatter().string(from: Date()),
+        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.id = id
+        self.userId = userId
+        self.title = title
+        self.status = status
+        self.speakerNames = speakerNames
+        self.segments = segments
+        self.decisions = decisions
+        self.openQuestions = openQuestions
+        self.actionItemIds = actionItemIds
+        self.minutesMarkdown = minutesMarkdown
+        self.sessionId = sessionId
+        self.reportId = reportId
+        self.durationSeconds = durationSeconds
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var distinctSpeakerIds: [String] {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for seg in segments {
+            if seen.insert(seg.speakerId).inserted {
+                ordered.append(seg.speakerId)
+            }
+        }
+        return ordered
+    }
+}
+
 public struct UserPreferences: Codable, Hashable, Sendable {
     public var autonomyMode: AutonomyMode
     public var allowUncertain: Bool
@@ -1290,6 +1494,10 @@ public struct UserPreferences: Codable, Hashable, Sendable {
     public var showAppleRemindersInToday: Bool
     public var enableHaptics: Bool
     public var enableCompletionNotifications: Bool
+    public var morningBriefingEnabled: Bool
+    public var morningBriefingHour: Int
+    public var morningBriefingMinute: Int
+    public var brandKit: BrandKit?
     public var voiceName: String
     public var liveThinkingLevel: LiveThinkingLevel
     public var reportStyle: ReportStyle
@@ -1307,6 +1515,10 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         showAppleRemindersInToday: Bool = true,
         enableHaptics: Bool = true,
         enableCompletionNotifications: Bool = true,
+        morningBriefingEnabled: Bool = false,
+        morningBriefingHour: Int = 7,
+        morningBriefingMinute: Int = 30,
+        brandKit: BrandKit? = nil,
         voiceName: String = "Aoede",
         liveThinkingLevel: LiveThinkingLevel = .low,
         reportStyle: ReportStyle = .editorial,
@@ -1323,6 +1535,10 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.showAppleRemindersInToday = showAppleRemindersInToday
         self.enableHaptics = enableHaptics
         self.enableCompletionNotifications = enableCompletionNotifications
+        self.morningBriefingEnabled = morningBriefingEnabled
+        self.morningBriefingHour = morningBriefingHour
+        self.morningBriefingMinute = morningBriefingMinute
+        self.brandKit = brandKit
         self.voiceName = voiceName
         self.liveThinkingLevel = liveThinkingLevel
         self.reportStyle = reportStyle
@@ -1331,7 +1547,7 @@ public struct UserPreferences: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, voiceName, liveThinkingLevel, reportStyle, timeZone, updatedAt
+        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, morningBriefingEnabled, morningBriefingHour, morningBriefingMinute, brandKit, voiceName, liveThinkingLevel, reportStyle, timeZone, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1346,6 +1562,10 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.showAppleRemindersInToday = try c.decodeIfPresent(Bool.self, forKey: .showAppleRemindersInToday) ?? true
         self.enableHaptics = try c.decodeIfPresent(Bool.self, forKey: .enableHaptics) ?? true
         self.enableCompletionNotifications = try c.decodeIfPresent(Bool.self, forKey: .enableCompletionNotifications) ?? true
+        self.morningBriefingEnabled = try c.decodeIfPresent(Bool.self, forKey: .morningBriefingEnabled) ?? false
+        self.morningBriefingHour = try c.decodeIfPresent(Int.self, forKey: .morningBriefingHour) ?? 7
+        self.morningBriefingMinute = try c.decodeIfPresent(Int.self, forKey: .morningBriefingMinute) ?? 30
+        self.brandKit = try c.decodeIfPresent(BrandKit.self, forKey: .brandKit)
         self.voiceName = try c.decodeIfPresent(String.self, forKey: .voiceName) ?? "Aoede"
         self.liveThinkingLevel = try c.decodeIfPresent(LiveThinkingLevel.self, forKey: .liveThinkingLevel) ?? .low
         self.reportStyle = try c.decodeIfPresent(ReportStyle.self, forKey: .reportStyle) ?? .editorial

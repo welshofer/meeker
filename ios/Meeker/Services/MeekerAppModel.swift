@@ -4103,4 +4103,191 @@ final class MeekerAppModel {
         case .searchQuery: return "Researched \"\(item.title)\""
         }
     }
+
+    // MARK: - Opt-In Shareable Web Reader Links
+
+    func createShareLink(for report: WhitePaperReport, ttlDays: Int = 14, regenerate: Bool = false) async throws -> ReportShareLinkInfo {
+        let link = try await performAuthedCloudCall {
+            try await self.api.createReportShareLink(
+                reportId: report.id,
+                ttlDays: ttlDays,
+                includeSlidesLink: true,
+                includeAudio: true,
+                regenerate: regenerate
+            )
+        }
+        var updated = report
+        updated.shareToken = link.token
+        updated.shareUrl = link.shareUrl
+        updated.shareExpiresAt = link.expiresAt
+        whitePaperReports[report.id] = updated
+        persistAndReloadWidgets()
+        return link
+    }
+
+    func revokeShareLink(for report: WhitePaperReport) async throws {
+        try await performAuthedCloudCall {
+            try await self.api.revokeReportShareLink(reportId: report.id)
+        }
+        var updated = report
+        updated.shareToken = nil
+        updated.shareUrl = nil
+        updated.shareExpiresAt = nil
+        whitePaperReports[report.id] = updated
+        persistAndReloadWidgets()
+    }
+
+    // MARK: - Proactive Morning Briefing & Remote Push Registration
+
+    private static var stablePushDeviceId: String {
+        let key = "meeker.stablePushDeviceId"
+        if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
+            return existing
+        }
+        let fresh = "ios_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+        UserDefaults.standard.set(fresh, forKey: key)
+        return fresh
+    }
+
+    func syncMorningBriefingLocally() {
+        MeekerNotificationManager.shared.syncMorningBriefingSchedule(
+            enabled: preferences.morningBriefingEnabled,
+            hour: preferences.morningBriefingHour,
+            minute: preferences.morningBriefingMinute,
+            headline: dailyBriefing?.headline
+        )
+    }
+
+    func syncPushDeviceRegistration(apnsToken: String? = nil) async {
+        syncMorningBriefingLocally()
+        guard hasCloudURL() else { return }
+        let token = apnsToken ?? MeekerNotificationManager.shared.apnsDeviceTokenHex
+        #if DEBUG
+        let env = "sandbox"
+        #else
+        let env = "production"
+        #endif
+        _ = try? await performAuthedCloudCall {
+            try await self.api.registerPushDevice(
+                deviceId: Self.stablePushDeviceId,
+                apnsToken: token,
+                environment: env,
+                timeZone: self.preferences.timeZone,
+                morningBriefingEnabled: self.preferences.morningBriefingEnabled,
+                morningBriefingHour: self.preferences.morningBriefingHour,
+                morningBriefingMinute: self.preferences.morningBriefingMinute
+            )
+        }
+    }
+
+    func sendTestMorningBriefing() async {
+        if hasCloudURL() {
+            await syncPushDeviceRegistration()
+            if let res = try? await performAuthedCloudCall({ try await self.api.sendTestBriefingPush() }) {
+                if res.deliveredCount > 0 {
+                    showToast("Sent remote push briefing to \(res.deliveredCount) device(s)!")
+                    return
+                }
+                MeekerNotificationManager.shared.postLocalMorningBriefingNow(
+                    title: res.preview.title,
+                    body: res.preview.body
+                )
+                showToast("Sent Morning Briefing preview notification!")
+                return
+            }
+        }
+        let headline = dailyBriefing?.headline ?? "Your schedule and top tasks are ready."
+        MeekerNotificationManager.shared.postLocalMorningBriefingNow(
+            title: "Good Morning — Meeker Briefing",
+            body: headline
+        )
+        showToast("Sent Morning Briefing notification!")
+    }
+
+    // MARK: - Real-Time Live Meeting Mode Studio
+
+    func startCloudMeetingSession(title: String) async throws -> MeetingSession {
+        try await performAuthedCloudCall {
+            try await self.api.startMeetingSession(title: title.isEmpty ? nil : title)
+        }
+    }
+
+    func uploadCloudMeetingChunk(
+        meetingId: String,
+        chunkIndex: Int,
+        startSeconds: Int,
+        durationSeconds: Int,
+        audioData: Data,
+        maxSpeakers: Int
+    ) async throws -> MeetingChunkResponse {
+        try await performAuthedCloudCall {
+            try await self.api.uploadMeetingChunk(
+                meetingId: meetingId,
+                chunkIndex: chunkIndex,
+                startSeconds: startSeconds,
+                durationSeconds: durationSeconds,
+                audioData: audioData,
+                mimeType: "audio/wav",
+                maxSpeakers: maxSpeakers
+            )
+        }
+    }
+
+    func renameCloudMeetingSpeakers(meetingId: String, speakerNames: [String: String]) async throws -> MeetingSession {
+        try await performAuthedCloudCall {
+            try await self.api.renameMeetingSpeakers(meetingId: meetingId, speakerNames: speakerNames)
+        }
+    }
+
+    func finalizeCloudMeetingSession(meetingId: String, title: String?) async throws -> MeetingFinalizeResponse {
+        let res = try await performAuthedCloudCall {
+            try await self.api.finalizeMeetingSession(meetingId: meetingId, title: title)
+        }
+        if let idx = sessions.firstIndex(where: { $0.id == res.session.id }) {
+            sessions[idx] = res.session
+        } else {
+            sessions.insert(res.session, at: 0)
+        }
+        for item in res.actionItems {
+            if let idx = actionItems.firstIndex(where: { $0.id == item.id }) {
+                actionItems[idx] = item
+            } else {
+                actionItems.insert(item, at: 0)
+            }
+        }
+        whitePaperReports[res.report.id] = res.report
+        persistAndReloadWidgets()
+        return res
+    }
+
+    func exportMeetingReportToGoogleDocs(_ report: WhitePaperReport) async throws -> WhitePaperGoogleDocExportResponse {
+        await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        return try await performAuthedCloudCall {
+            try await self.api.exportWhitePaperToGoogleDocs(reportId: report.id, style: report.style)
+        }
+    }
+
+    func startMeetingRecapGoogleSlides(_ report: WhitePaperReport) async throws {
+        await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        let deckMode = preferences.brandKit?.defaultDeckMode ?? .executive
+        let updated = try await performAuthedCloudCall {
+            try await self.api.startWhitePaperGoogleSlides(
+                reportId: report.id,
+                style: report.style,
+                deckMode: deckMode,
+                force: true,
+                fallbackReport: report
+            )
+        }
+        whitePaperReports[updated.id] = updated
+        persistAndReloadWidgets()
+    }
 }

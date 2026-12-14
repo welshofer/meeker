@@ -25,6 +25,7 @@ import { renderPublicationChartSVG, type PublicationChartSpec } from "./chart-sv
 import { buildWhitePaperExportMarkdown, normalizeReportStyle, renderWhitePaperStandaloneHTML } from "./report-html";
 import { buildZipArchive } from "./zip-builder";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
+import { notifyUserJobCompletePush } from "./push-notifications";
 import { synthesizeSpeechWav } from "./tts";
 
 export const WHITEPAPER_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
@@ -1320,6 +1321,13 @@ async function runWhitePaperPipeline(opts: {
       updatedAt: new Date().toISOString(),
     };
     await store.upsertWhitePaperReport(current);
+
+    notifyUserJobCompletePush(store, userId, {
+      title: "White Paper Ready",
+      body: `${draft.title} · ${wordCount} words, ${figureCount} figures. Tap to read or share.`,
+      deepLink: `meeker://research?id=${encodeURIComponent(item.id)}`,
+      threadId: "meeker-whitepapers",
+    }).catch(() => {});
 
     await store.updateActionItem(userId, item.id, {
       status: "completed",

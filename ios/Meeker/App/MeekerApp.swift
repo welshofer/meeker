@@ -1,8 +1,64 @@
+import BackgroundTasks
 import MeekerCore
 import SwiftUI
+import UIKit
+
+final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
+    static let morningBriefingTaskId = "com.meeker.morning-briefing"
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.morningBriefingTaskId, using: nil) { task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Self.scheduleNextMorningBriefingRefresh()
+            let work = Task {
+                let state = SharedStore.shared.load()
+                let prefs = state.preferences
+                let headline = state.dailyBriefing?.headline
+                await MainActor.run {
+                    MeekerNotificationManager.shared.syncMorningBriefingSchedule(
+                        enabled: prefs.morningBriefingEnabled,
+                        hour: prefs.morningBriefingHour,
+                        minute: prefs.morningBriefingMinute,
+                        headline: headline
+                    )
+                }
+                refreshTask.setTaskCompleted(success: true)
+            }
+            refreshTask.expirationHandler = {
+                work.cancel()
+                refreshTask.setTaskCompleted(success: false)
+            }
+        }
+        Self.scheduleNextMorningBriefingRefresh()
+        return true
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        Task { @MainActor in
+            MeekerNotificationManager.shared.handleRemoteDeviceToken(deviceToken)
+        }
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        // Non-fatal on Simulator or when Push entitlement isn't provisioned
+    }
+
+    static func scheduleNextMorningBriefingRefresh() {
+        let req = BGAppRefreshTaskRequest(identifier: morningBriefingTaskId)
+        req.earliestBeginDate = Date(timeIntervalSinceNow: 6 * 3600)
+        try? BGTaskScheduler.shared.submit(req)
+    }
+}
 
 @main
 struct MeekerApp: App {
+    @UIApplicationDelegateAdaptor(MeekerAppDelegate.self) private var appDelegate
     @State private var model = MeekerAppModel()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -59,9 +115,16 @@ struct MeekerApp: App {
             .observeDuoHingePosture()
             .animation(reduceMotion ? nil : .snappy, value: model.toastMessage)
             .task {
-                MeekerNotificationManager.shared.configure { url in
-                    model.handleDeepLink(url)
-                }
+                MeekerNotificationManager.shared.configure(
+                    onDeepLink: { url in
+                        model.handleDeepLink(url)
+                    },
+                    onDeviceTokenUpdated: { tokenHex in
+                        Task { await model.syncPushDeviceRegistration(apnsToken: tokenHex) }
+                    }
+                )
+                await MeekerNotificationManager.shared.registerForRemoteNotificationsIfAuthorized()
+                model.syncMorningBriefingLocally()
                 #if DEBUG
                 let args = ProcessInfo.processInfo.arguments
                 if let idx = args.firstIndex(of: "--open-url"), idx + 1 < args.count,

@@ -112,7 +112,7 @@ flowchart LR
 
 ## 5. REST & WebSocket API Reference
 
-All `/api/*` endpoints (except `/healthz`, `/api/health`, `/api/config`, `/api/openapi.json`, and `/api/slides/media/:token`) require `Authorization: Bearer <firebase-id-token>` (unless `ALLOW_SANDBOX_AUTH=true` in local dev) and accept an optional `X-Meeker-Workspace-Token: <google-oauth-access-token>` header.
+All `/api/*` endpoints (except `/healthz`, `/api/health`, `/api/config`, `/api/openapi.json`, `/api/slides/media/:token`, `/api/cron/proactive-briefings`, and public share reader routes `/r/:token` + `/r/:token/audio`) require `Authorization: Bearer <firebase-id-token>` (unless `ALLOW_SANDBOX_AUTH=true` in local dev) and accept an optional `X-Meeker-Workspace-Token: <google-oauth-access-token>` header. Responses ≥ 1 KB are transparently gzip-compressed (`Content-Encoding: gzip`) via Node's built-in `zlib`, and every response carries HSTS and security hardening headers.
 
 | Method & Path | Purpose |
 | :--- | :--- |
@@ -133,12 +133,17 @@ All `/api/*` endpoints (except `/healthz`, `/api/health`, `/api/config`, `/api/o
 | `POST /api/research/reports/:reportId/assets/:assetId/regenerate` | Regenerate a single visual figure with custom art direction. |
 | `GET /api/research/reports/:reportId/html`, `.../bundle.zip` | Download standalone styled HTML or full portable Markdown + Assets `.zip`. |
 | `POST /api/research/reports/:reportId/google-doc` | Export illustrated White Paper as native Google Doc + Drive visuals subfolder. |
-| `POST /api/research/reports/:reportId/google-slides` | Start async Executive Google Slides Studio job (`202 Accepted`, 10–12 slides + Nano Banana visuals). |
+| `POST /api/research/reports/:reportId/google-slides` | Start async Executive Google Slides Studio v2 job (`202 Accepted`, 15 curated layouts, 4 Deck Modes, Brand Kit, Vision QA). |
+| `POST /api/research/reports/:reportId/share`, `DELETE .../share` | Create/refresh or immediately revoke an opt-in 256-bit Shareable Web Reader link. |
+| `GET /r/:token`, `GET /r/:token/audio` | Public zero-JS CSP-locked interactive HTML reader (with `ETag`) and HTTP `206 Range` M4A audiobook stream. |
 | `GET /api/slides/media/:token` | Short-lived 256-bit ephemeral image endpoint for Google Slides API ingestion (auto-purged). |
 | `POST /api/research/reports/:reportId/audio` | Start async Full-Paper M4A Audiobook synthesis job (`202 Accepted`). |
-| `GET /api/briefing` | Timezone-aware morning/evening Daily Briefing + conflict check. |
+| `GET /api/briefing`, `POST /api/briefing/test-push` | Timezone-aware Daily Briefing + conflict check, and on-demand test push dispatch. |
+| `POST /api/devices/register`, `DELETE /api/devices/:deviceId` | Register or unregister iOS APNs / FCM push tokens and Morning Briefing schedule preferences. |
+| `POST /api/cron/proactive-briefings` | Cloud Scheduler cron hook (constant-time `X-Meeker-Cron-Secret` auth) dispatching timezone-due Morning Briefings. |
+| `POST /api/meetings/start`, `POST .../chunk`, `PATCH .../speakers`, `POST .../finalize`, `GET /api/meetings` | Real-Time Live Meeting Mode (chunked diarization, live decisions/actions, speaker renaming, final Minutes + Docs/Slides recap). |
 | `POST /api/memory/ask`, `POST /api/memory/save` | Query or persist memories across Vertex AI Memory Bank & Firestore mirror. |
-| `GET /api/preferences`, `PATCH /api/preferences` | Sync user preferences (autonomy, voice, thinking level, report style, Reminders prefs, notifications). |
+| `GET /api/preferences`, `PATCH /api/preferences` | Sync user preferences (autonomy, voice, thinking level, report style, Brand Kit, Morning Briefing schedule, Reminders prefs, notifications). |
 | `GET /api/widget-snapshot` | Compact payload optimized for iOS Home/Lock Screen widgets. |
 | `GET /api/adk/events`, `DELETE /api/adk/events` | Inspect or clear live `@google/adk` telemetry stream. |
 | `POST /api/account/merge-anonymous` | Seamlessly migrate anonymous Firebase session data when signing in with Google. |

@@ -249,6 +249,10 @@ struct ResearchReportSheet: View {
     @State private var googleSlidesError: String?
     @State private var selectedSlidesStyleOverride: ReportStyle?
     @State private var selectedSlidesDeckModeOverride: SlideDeckMode?
+    @State private var isCreatingShareLink = false
+    @State private var isRevokingShareLink = false
+    @State private var copiedShareLink = false
+    @State private var shareLinkError: String?
     @State private var fullAudioError: String?
     @State private var copiedBanner = false
     @State private var copiedSummary = false
@@ -279,7 +283,10 @@ struct ResearchReportSheet: View {
     }
 
     private var chosenSlidesDeckMode: SlideDeckMode {
-        selectedSlidesDeckModeOverride ?? slidesReport?.googleSlidesMode ?? .strategy
+        selectedSlidesDeckModeOverride
+            ?? slidesReport?.googleSlidesMode
+            ?? appModel?.preferences.brandKit?.defaultDeckMode
+            ?? .strategy
     }
 
     private var isWhitePaperCompleted: Bool {
@@ -370,6 +377,7 @@ struct ResearchReportSheet: View {
                                 googleSlidesStudioCard(wp: slidesReport ?? wp)
                                 googleDocsCard(wp)
                                 fullAudioStudioCard(wp)
+                                shareableReaderCard(wp)
                             } else if !isWhitePaperRunning && wordCount >= 40 {
                                 googleSlidesStudioCard(wp: slidesReport)
                             }
@@ -458,6 +466,7 @@ struct ResearchReportSheet: View {
                                 googleSlidesStudioCard(wp: slidesReport ?? wp)
                                 googleDocsCard(wp)
                                 fullAudioStudioCard(wp)
+                                shareableReaderCard(wp)
                             } else if !isWhitePaperRunning && wordCount >= 40 {
                                 googleSlidesStudioCard(wp: slidesReport)
                             }
@@ -1591,6 +1600,172 @@ struct ResearchReportSheet: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(slidesGold.opacity(0.32), lineWidth: 1.1)
         )
+    }
+
+    private func shareableReaderCard(_ wp: WhitePaperReport) -> some View {
+        let activeURL = wp.shareUrl.flatMap(URL.init(string:))
+        let expiryLabel = wp.shareExpiresAt.map { String($0.prefix(10)) }
+        let teal = MeekerTheme.sage
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "link.circle.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(teal)
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(activeURL != nil ? "Shareable Web Reader Active" : "Shareable Web Reader Link")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text("Zero-JS · CSP")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(teal.opacity(0.14), in: Capsule())
+                            .foregroundStyle(teal)
+                    }
+                    Text(
+                        activeURL != nil
+                            ? "Private 256-bit link with interactive TOC, charts, audio player & Slides CTA\(expiryLabel.map { " · Expires \($0)" } ?? "")."
+                            : "Create an opt-in private reader link with inline SVG charts, audio player, dark mode & instant revocation."
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 4)
+
+                if activeURL != nil {
+                    Button {
+                        revokeShareLink(wp)
+                    } label: {
+                        if isRevokingShareLink {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "xmark.shield.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(MeekerTheme.coral)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isRevokingShareLink)
+                    .accessibilityLabel("Revoke shareable web link")
+                }
+            }
+
+            if let activeURL {
+                HStack(spacing: 8) {
+                    ShareLink(item: activeURL, subject: Text(wp.title)) {
+                        Label("Share Link", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(teal, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .foregroundStyle(.white)
+                    }
+
+                    Button {
+                        UIPasteboard.general.string = activeURL.absoluteString
+                        MeekerHaptics.lightTap()
+                        copiedShareLink = true
+                        Task {
+                            try? await Task.sleep(nanoseconds: 1_800_000_000)
+                            copiedShareLink = false
+                        }
+                    } label: {
+                        Label(copiedShareLink ? "Copied" : "Copy", systemImage: copiedShareLink ? "checkmark" : "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(teal.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .foregroundStyle(teal)
+                    }
+                    .buttonStyle(.plain)
+
+                    Link(destination: activeURL) {
+                        Image(systemName: "safari.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .foregroundStyle(.primary)
+                    }
+                    .accessibilityLabel("Open shared reader in Safari")
+                }
+            } else {
+                Button {
+                    createShareLink(wp)
+                } label: {
+                    HStack(spacing: 6) {
+                        if isCreatingShareLink { ProgressView().tint(.white).controlSize(.mini) }
+                        Image(systemName: "globe")
+                        Text(isCreatingShareLink ? "Generating 256-bit Link…" : "Create Shareable Web Link")
+                    }
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9.5)
+                    .background(teal, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .disabled(isCreatingShareLink)
+            }
+
+            if let shareLinkError {
+                Text(shareLinkError)
+                    .font(.caption2)
+                    .foregroundStyle(MeekerTheme.coral)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(teal.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func createShareLink(_ wp: WhitePaperReport) {
+        guard !isCreatingShareLink else { return }
+        shareLinkError = nil
+        isCreatingShareLink = true
+        Task {
+            defer { isCreatingShareLink = false }
+            do {
+                guard let appModel else { return }
+                let link = try await appModel.createShareLink(for: wp, ttlDays: 14)
+                if let urlStr = link.shareUrl {
+                    UIPasteboard.general.string = urlStr
+                }
+                MeekerHaptics.actionApproved()
+                appModel.showToast("Shareable link copied to clipboard!")
+            } catch {
+                MeekerHaptics.warning()
+                shareLinkError = error.localizedDescription
+            }
+        }
+    }
+
+    private func revokeShareLink(_ wp: WhitePaperReport) {
+        guard !isRevokingShareLink else { return }
+        shareLinkError = nil
+        isRevokingShareLink = true
+        Task {
+            defer { isRevokingShareLink = false }
+            do {
+                guard let appModel else { return }
+                try await appModel.revokeShareLink(for: wp)
+                MeekerHaptics.lightTap()
+                appModel.showToast("Shareable link revoked.")
+            } catch {
+                MeekerHaptics.warning()
+                shareLinkError = error.localizedDescription
+            }
+        }
     }
 
     private func triggerGoogleSlidesBuild(force: Bool) {

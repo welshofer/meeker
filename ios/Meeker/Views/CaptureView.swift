@@ -12,6 +12,7 @@ struct CaptureView: View {
     @State private var isApprovingSessionItems = false
     @State private var exportedPDFURL: URL?
     @State private var showingLiveCompanion = false
+    @State private var showingMeetingMode = false
     @FocusState private var editorFocused: Bool
 
     private let samplePrompts = [
@@ -149,6 +150,9 @@ struct CaptureView: View {
             }
             .fullScreenCover(isPresented: $showingLiveCompanion) {
                 LiveCompanionSheet(model: model)
+            }
+            .sheet(isPresented: $showingMeetingMode) {
+                MeetingModeSheet(model: model)
             }
             .quickLookPreview($exportedPDFURL)
         }
@@ -329,33 +333,62 @@ struct CaptureView: View {
             }
 
             if !model.speech.isRecording && !model.busyTranscribingAudio {
-                Button {
-                    editorFocused = false
-                    MeekerHaptics.lightTap()
-                    showingLiveCompanion = true
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "waveform.and.mic")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(MeekerTheme.warmGold)
-                        Text("Talk Live with Meeker")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                        Text("Live")
-                            .font(.system(size: 10, weight: .bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.white.opacity(0.16), in: Capsule())
-                            .foregroundStyle(MeekerTheme.warmGold)
+                VStack(spacing: 8) {
+                    Button {
+                        editorFocused = false
+                        MeekerHaptics.lightTap()
+                        showingLiveCompanion = true
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "waveform.and.mic")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(MeekerTheme.warmGold)
+                            Text("Talk Live with Meeker")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                            Text("Live")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.white.opacity(0.16), in: Capsule())
+                                .foregroundStyle(MeekerTheme.warmGold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(MeekerTheme.heroGradient, in: Capsule())
+                        .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(MeekerTheme.heroGradient, in: Capsule())
-                    .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Start hands-free Gemini 4 Live Companion conversation")
+
+                    Button {
+                        editorFocused = false
+                        MeekerHaptics.lightTap()
+                        showingMeetingMode = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "person.2.wave.2.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(MeekerTheme.cobalt)
+                            Text("Live Meeting Mode")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text("Diarized")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(MeekerTheme.cobalt.opacity(0.12), in: Capsule())
+                                .foregroundStyle(MeekerTheme.cobalt)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.primary.opacity(0.05), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Start diarized Live Meeting Mode")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Start hands-free Gemini 4 Live Companion conversation")
             }
         }
         .frame(maxWidth: .infinity)
@@ -504,32 +537,54 @@ struct CaptureView: View {
             }
 
             if !model.speech.isRecording && !model.busyTranscribingAudio {
-                Button {
-                    editorFocused = false
-                    MeekerHaptics.lightTap()
-                    showingLiveCompanion = true
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "waveform.and.mic")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(MeekerTheme.warmGold)
-                        Text("Talk Live with Meeker")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                        Text("Live")
-                            .font(.system(size: 10, weight: .bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.white.opacity(0.16), in: Capsule())
-                            .foregroundStyle(MeekerTheme.warmGold)
+                HStack(spacing: 8) {
+                    Button {
+                        editorFocused = false
+                        MeekerHaptics.lightTap()
+                        showingLiveCompanion = true
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "waveform.and.mic")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(MeekerTheme.warmGold)
+                            Text("Talk Live with Meeker")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                            Text("Live")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.white.opacity(0.16), in: Capsule())
+                                .foregroundStyle(MeekerTheme.warmGold)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(MeekerTheme.heroGradient, in: Capsule())
+                        .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(MeekerTheme.heroGradient, in: Capsule())
-                    .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Start hands-free Gemini 4 Live Companion conversation")
+
+                    Button {
+                        editorFocused = false
+                        MeekerHaptics.lightTap()
+                        showingMeetingMode = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "person.2.wave.2.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(MeekerTheme.cobalt)
+                            Text("Meeting")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Start diarized Live Meeting Mode")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Start hands-free Gemini 4 Live Companion conversation")
             }
         }
         .frame(maxWidth: .infinity)

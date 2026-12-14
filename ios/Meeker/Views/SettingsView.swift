@@ -1,6 +1,7 @@
 import AVFoundation
 import EventKit
 import MeekerCore
+import PhotosUI
 import Speech
 import SwiftUI
 import UIKit
@@ -19,6 +20,10 @@ struct SettingsView: View {
     @State private var showSignOutConfirm = false
     @State private var showWidgetGuide = false
     @State private var notificationStatus: PermissionBadgeState = .notAsked
+    @State private var sendingTestBriefing = false
+    @State private var selectedLogoItem: PhotosPickerItem?
+    @State private var brandPrimaryColor: Color = MeekerTheme.amber
+    @State private var brandSecondaryColor: Color = MeekerTheme.sage
 
     private var accountInitials: String {
         let base = (model.cloudSettings.userDisplayName ?? model.cloudSettings.userEmail ?? "M")
@@ -352,11 +357,76 @@ struct SettingsView: View {
                                 .foregroundStyle(MeekerTheme.coral)
                         }
                     }
+
+                    Toggle(isOn: Binding(
+                        get: { model.preferences.morningBriefingEnabled },
+                        set: { enabled in
+                            model.updatePreferences { $0.morningBriefingEnabled = enabled }
+                            Task {
+                                if enabled {
+                                    let granted = await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+                                    await MeekerNotificationManager.shared.registerForRemoteNotificationsIfAuthorized()
+                                    await refreshNotificationStatus()
+                                    if !granted {
+                                        model.showToast("Enable Notifications in iOS Settings for Morning Briefings.")
+                                    }
+                                }
+                                await model.syncPushDeviceRegistration()
+                            }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Proactive Morning Briefing")
+                            Text("Daily summary of schedule conflicts, overdue tasks & top priorities")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if model.preferences.morningBriefingEnabled {
+                        DatePicker(
+                            "Briefing Time",
+                            selection: Binding(
+                                get: {
+                                    var comps = DateComponents()
+                                    comps.hour = model.preferences.morningBriefingHour
+                                    comps.minute = model.preferences.morningBriefingMinute
+                                    return Calendar.current.date(from: comps) ?? Date()
+                                },
+                                set: { newDate in
+                                    let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
+                                    model.updatePreferences {
+                                        $0.morningBriefingHour = comps.hour ?? 7
+                                        $0.morningBriefingMinute = comps.minute ?? 30
+                                    }
+                                    Task { await model.syncPushDeviceRegistration() }
+                                }
+                            ),
+                            displayedComponents: .hourAndMinute
+                        )
+
+                        Button {
+                            sendingTestBriefing = true
+                            Task {
+                                await model.sendTestMorningBriefing()
+                                sendingTestBriefing = false
+                            }
+                        } label: {
+                            HStack {
+                                Label("Send Test Briefing Push", systemImage: "bell.and.waves.left.and.right")
+                                Spacer()
+                                if sendingTestBriefing { ProgressView() }
+                            }
+                        }
+                        .disabled(sendingTestBriefing)
+                    }
                 } header: {
-                    Text("Research & White Papers")
+                    Text("Research, Briefings & Alerts")
                 } footer: {
-                    Text("Sets the default visual palette, PDF layout, and optional alerts when background reports or audiobooks finish.")
+                    Text("Sets the default visual palette, PDF layout, completion alerts, and daily Proactive Morning Briefing schedule.")
                 }
+
+                brandKitSection
 
                 Section {
                     Picker("Meeker Voice", selection: Binding(
@@ -492,10 +562,15 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .onAppear {
                 refreshDiagnostics()
+                syncBrandColorPickersFromPrefs()
                 Task {
                     await refreshNotificationStatus()
                     await model.refreshAppleReminders(promptIfNeeded: false)
                 }
+            }
+            .onChange(of: selectedLogoItem) { _, newItem in
+                guard let newItem else { return }
+                Task { await importBrandLogo(from: newItem) }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
@@ -665,6 +740,268 @@ struct SettingsView: View {
     private func refreshDiagnostics() {
         diagnosticsRefreshTick += 1
         cachedPDFCount = ResearchPDFExporter.cachedExportFileCount()
+    }
+
+    // MARK: - Custom Brand Kit & Deck Templates Section
+
+    private var activeBrandKit: BrandKit {
+        model.preferences.brandKit ?? BrandKit()
+    }
+
+    @ViewBuilder
+    private var brandKitSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { activeBrandKit.enabled },
+                set: { enabled in
+                    model.updatePreferences { prefs in
+                        var kit = prefs.brandKit ?? BrandKit()
+                        kit.enabled = enabled
+                        prefs.brandKit = kit
+                    }
+                    syncBrandColorPickersFromPrefs()
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Custom Brand Kit")
+                    Text("Apply your colors, logo, brand colophon & default deck mode to Slides, White Papers, and Shared Links")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if activeBrandKit.enabled {
+                TextField("Brand / Organization Name", text: Binding(
+                    get: { activeBrandKit.brandName },
+                    set: { name in
+                        model.updatePreferences { prefs in
+                            var kit = prefs.brandKit ?? BrandKit(enabled: true)
+                            kit.brandName = String(name.prefix(72))
+                            prefs.brandKit = kit
+                        }
+                    }
+                ))
+                .textInputAutocapitalization(.words)
+
+                Picker("Default Slides Deck Mode", selection: Binding(
+                    get: { activeBrandKit.defaultDeckMode ?? .strategy },
+                    set: { mode in
+                        model.updatePreferences { prefs in
+                            var kit = prefs.brandKit ?? BrandKit(enabled: true)
+                            kit.defaultDeckMode = mode
+                            prefs.brandKit = kit
+                        }
+                    }
+                )) {
+                    ForEach(SlideDeckMode.allCases) { mode in
+                        Text("\(mode.displayName) (\(mode.slideRangeLabel))").tag(mode)
+                    }
+                }
+
+                // Quick executive brand palette presets
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Palette Presets")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(BrandKit.presets, id: \.name) { preset in
+                                let isSelected = activeBrandKit.primaryHex.caseInsensitiveCompare(preset.primary) == .orderedSame
+                                Button {
+                                    MeekerHaptics.lightTap()
+                                    model.updatePreferences { prefs in
+                                        var kit = prefs.brandKit ?? BrandKit(enabled: true)
+                                        kit.primaryHex = preset.primary
+                                        kit.secondaryHex = preset.secondary
+                                        kit.fontPreset = preset.fontPreset
+                                        prefs.brandKit = kit
+                                    }
+                                    syncBrandColorPickersFromPrefs()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Circle().fill(Self.colorFromHex(preset.primary)).frame(width: 11, height: 11)
+                                        Circle().fill(Self.colorFromHex(preset.secondary)).frame(width: 11, height: 11)
+                                        Text(preset.name)
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        isSelected ? Self.colorFromHex(preset.primary).opacity(0.16) : Color.primary.opacity(0.06),
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule().stroke(isSelected ? Self.colorFromHex(preset.primary) : .clear, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                ColorPicker("Primary Accent (\(activeBrandKit.primaryHex))", selection: $brandPrimaryColor, supportsOpacity: false)
+                    .onChange(of: brandPrimaryColor) { _, newColor in
+                        if let hex = Self.hexFromColor(newColor), hex != activeBrandKit.primaryHex {
+                            model.updatePreferences { prefs in
+                                var kit = prefs.brandKit ?? BrandKit(enabled: true)
+                                kit.primaryHex = hex
+                                prefs.brandKit = kit
+                            }
+                        }
+                    }
+
+                ColorPicker("Secondary Accent (\(activeBrandKit.secondaryHex))", selection: $brandSecondaryColor, supportsOpacity: false)
+                    .onChange(of: brandSecondaryColor) { _, newColor in
+                        if let hex = Self.hexFromColor(newColor), hex != activeBrandKit.secondaryHex {
+                            model.updatePreferences { prefs in
+                                var kit = prefs.brandKit ?? BrandKit(enabled: true)
+                                kit.secondaryHex = hex
+                                prefs.brandKit = kit
+                            }
+                        }
+                    }
+
+                HStack {
+                    PhotosPicker(selection: $selectedLogoItem, matching: .images) {
+                        Label(
+                            activeBrandKit.logoDataUrl != nil ? "Change Brand Logo" : "Upload Brand Logo",
+                            systemImage: "photo.badge.plus"
+                        )
+                    }
+                    Spacer()
+                    if activeBrandKit.logoDataUrl != nil {
+                        Button("Remove", role: .destructive) {
+                            model.updatePreferences { prefs in
+                                var kit = prefs.brandKit ?? BrandKit(enabled: true)
+                                kit.logoDataUrl = nil
+                                prefs.brandKit = kit
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+
+                // Live miniature Branded Slide Preview Card
+                brandSlideMiniPreview
+            }
+        } header: {
+            Text("Brand Kit & Deck Templates")
+        } footer: {
+            Text("Logos are automatically resized to ≤ 256 px and verified before syncing across your devices.")
+        }
+    }
+
+    private var brandSlideMiniPreview: some View {
+        let primary = Self.colorFromHex(activeBrandKit.primaryHex)
+        let secondary = Self.colorFromHex(activeBrandKit.secondaryHex)
+        let titleText = activeBrandKit.brandName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Meeker Research"
+            : activeBrandKit.brandName
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(titleText.uppercased())
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(primary, in: Capsule())
+                Spacer()
+                Text((activeBrandKit.defaultDeckMode ?? .strategy).shortName)
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(secondary)
+            }
+            Text("Executive Research Briefing")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.white)
+            HStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 2).fill(primary).frame(width: 28, height: 3)
+                RoundedRectangle(cornerRadius: 2).fill(secondary).frame(width: 14, height: 3)
+            }
+            if let logoImg = Self.uiImageFromDataUrl(activeBrandKit.logoDataUrl) {
+                Image(uiImage: logoImg)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 72, maxHeight: 22, alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.08, green: 0.10, blue: 0.14), primary.opacity(0.65)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+    }
+
+    private func syncBrandColorPickersFromPrefs() {
+        brandPrimaryColor = Self.colorFromHex(activeBrandKit.primaryHex)
+        brandSecondaryColor = Self.colorFromHex(activeBrandKit.secondaryHex)
+    }
+
+    private func importBrandLogo(from item: PhotosPickerItem) async {
+        defer { selectedLogoItem = nil }
+        guard let rawData = try? await item.loadTransferable(type: Data.self),
+              let uiImage = UIImage(data: rawData) else {
+            model.showToast("Could not read selected logo image.")
+            return
+        }
+        // Downscale strictly to max 256px and compress to keep payload tiny (< 120 KB)
+        let maxDim: CGFloat = 256
+        let scale = min(1.0, maxDim / max(1, max(uiImage.size.width, uiImage.size.height)))
+        let targetSize = CGSize(width: max(1, uiImage.size.width * scale), height: max(1, uiImage.size.height * scale))
+        let renderer = UIGraphicsImageRenderer(size: targetSize)
+        let resized = renderer.image { _ in
+            uiImage.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        let encoded: (mime: String, data: Data)? = {
+            if let png = resized.pngData(), png.count <= 140_000 {
+                return ("image/png", png)
+            }
+            if let jpg = resized.jpegData(compressionQuality: 0.82), jpg.count <= 140_000 {
+                return ("image/jpeg", jpg)
+            }
+            return nil
+        }()
+        guard let encoded else {
+            model.showToast("Logo image is too large — pick a simpler mark.")
+            return
+        }
+        let dataUrl = "data:\(encoded.mime);base64,\(encoded.data.base64EncodedString())"
+        model.updatePreferences { prefs in
+            var kit = prefs.brandKit ?? BrandKit(enabled: true)
+            kit.logoDataUrl = dataUrl
+            prefs.brandKit = kit
+        }
+        MeekerHaptics.actionApproved()
+        model.showToast("Brand logo saved!")
+    }
+
+    private static func colorFromHex(_ hex: String) -> Color {
+        let clean = hex.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+        guard clean.count == 6, let val = UInt64(clean, radix: 16) else { return MeekerTheme.amber }
+        let r = Double((val >> 16) & 0xFF) / 255.0
+        let g = Double((val >> 8) & 0xFF) / 255.0
+        let b = Double(val & 0xFF) / 255.0
+        return Color(red: r, green: g, blue: b)
+    }
+
+    private static func hexFromColor(_ color: Color) -> String? {
+        let ui = UIColor(color)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard ui.getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
+        return String(format: "#%02X%02X%02X", Int(round(r * 255)), Int(round(g * 255)), Int(round(b * 255)))
+    }
+
+    private static func uiImageFromDataUrl(_ dataUrl: String?) -> UIImage? {
+        guard let dataUrl, let comma = dataUrl.firstIndex(of: ",") else { return nil }
+        let b64 = String(dataUrl[dataUrl.index(after: comma)...])
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return UIImage(data: data)
     }
 }
 

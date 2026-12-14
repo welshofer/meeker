@@ -2,7 +2,8 @@
 // Guarantees 100% mathematically accurate values/axes (zero hallucinated numbers) at infinite PDF print DPI.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import type { ReportStyle } from "../types";
+import type { BrandKit, ReportStyle } from "../types";
+import { isValidHexColor } from "./brand-kit";
 
 export type ChartKind = "bar" | "horizontalBar" | "line" | "donut" | "waterfall";
 
@@ -13,6 +14,8 @@ export interface ChartRenderOptions {
   borderless?: boolean;
   /** Show top colored accent bar (default true; set false for borderless slide charts). */
   showTopRule?: boolean;
+  /** Optional active Brand Kit overriding primary & secondary series palette colors. */
+  brandKit?: BrandKit;
 }
 
 export interface ChartDataPoint {
@@ -228,9 +231,15 @@ export function renderPublicationChartSVG(
   opts?: ChartRenderOptions,
 ): string {
   const basePal = REPORT_STYLE_PALETTES[style] || REPORT_STYLE_PALETTES.editorial;
-  const pal: StylePalette = opts?.canvasBgHex
-    ? { ...basePal, bg: opts.canvasBgHex, cardBg: opts.canvasBgHex }
-    : basePal;
+  const bk = opts?.brandKit?.enabled ? opts.brandKit : undefined;
+  const brandedSeries = bk && isValidHexColor(bk.primaryHex) && isValidHexColor(bk.secondaryHex)
+    ? [bk.primaryHex, bk.secondaryHex, ...basePal.series.slice(2)]
+    : basePal.series;
+  const pal: StylePalette = {
+    ...basePal,
+    ...(bk && isValidHexColor(bk.primaryHex) ? { primary: bk.primaryHex, series: brandedSeries } : {}),
+    ...(opts?.canvasBgHex ? { bg: opts.canvasBgHex, cardBg: opts.canvasBgHex } : {}),
+  };
   const borderless = Boolean(opts?.borderless);
   const showTopRule = opts?.showTopRule !== undefined ? opts.showTopRule : !borderless;
   const W = 920;

@@ -4,6 +4,75 @@ export type AutonomyMode = "manual" | "consent" | "auto";
 export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
 export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist";
 export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
+
+export interface BrandKit {
+  enabled: boolean;
+  brandName: string;
+  primaryHex: string;
+  secondaryHex: string;
+  canvasHex?: string;
+  /** Optional sanitized small data URL (image/png or image/jpeg, <= 180 KB decoded). */
+  logoDataUrl?: string;
+  defaultDeckMode?: SlideDeckMode;
+  fontPreset?: string;
+}
+
+export interface ReportShareLink {
+  token: string;
+  userId: string;
+  reportId: string;
+  createdAt: string;
+  expiresAt: string;
+  revoked: boolean;
+  viewCount: number;
+  includeSlidesLink: boolean;
+  includeAudio: boolean;
+  shareUrl?: string;
+}
+
+export interface DevicePushRegistration {
+  deviceId: string;
+  userId: string;
+  apnsToken?: string;
+  fcmToken?: string;
+  platform: "ios";
+  environment: "sandbox" | "production";
+  timeZone: string;
+  morningBriefingEnabled: boolean;
+  morningBriefingHour: number;
+  morningBriefingMinute: number;
+  lastBriefingDateYmd?: string;
+  updatedAt: string;
+}
+
+export interface MeetingSegmentRecord {
+  id: string;
+  chunkIndex: number;
+  speakerId: string;
+  speakerLabel: string;
+  startSeconds: number;
+  endSeconds: number;
+  text: string;
+  createdAt: string;
+}
+
+export interface MeetingSessionRecord {
+  id: string;
+  userId: string;
+  title: string;
+  status: "recording" | "finalized";
+  speakerNames: Record<string, string>;
+  segments: MeetingSegmentRecord[];
+  decisions: string[];
+  openQuestions: string[];
+  actionItemIds: string[];
+  minutesMarkdown?: string;
+  sessionId?: string;
+  reportId?: string;
+  durationSeconds: number;
+  createdAt: string;
+  updatedAt: string;
+}
 export type WhitePaperAssetKind = "cover" | "chart" | "diagram" | "infographic" | "photo";
 export type WhitePaperJobStatus =
   | "queued"
@@ -98,6 +167,9 @@ export interface WhitePaperReport {
   googleSlidesStage?: string;
   googleSlidesError?: string;
   exportedToSlidesAt?: string;
+  shareToken?: string;
+  shareUrl?: string;
+  shareExpiresAt?: string;
   fullAudioStatus?: WhitePaperAudioStatus;
   fullAudioProgress?: number;
   fullAudioStage?: string;
@@ -287,6 +359,10 @@ export interface UserPreferences {
   showAppleRemindersInToday?: boolean;
   enableHaptics?: boolean;
   enableCompletionNotifications?: boolean;
+  morningBriefingEnabled?: boolean;
+  morningBriefingHour?: number;
+  morningBriefingMinute?: number;
+  brandKit?: BrandKit;
   voiceName?: string;
   liveThinkingLevel?: LiveThinkingLevel;
   reportStyle?: ReportStyle;

@@ -14,12 +14,14 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import type { GoogleGenAI } from "@google/genai";
 import type {
+  BrandKit,
   ReportStyle,
   SlideDeckMode,
   WhitePaperAssetBlob,
   WhitePaperReport,
   WhitePaperSlidesStatus,
 } from "../types";
+import { BRAND_FONT_PRESETS, darkenHex, isValidHexColor, mixWithWhiteHex, sanitizeBrandKit } from "./brand-kit";
 import type { DataStore } from "./firebase";
 import { cleanJsonString } from "../utils/server-utils";
 import { normalizeReportStyle } from "./report-html";
@@ -45,6 +47,7 @@ import {
   gslidesGetSlideNotesIds,
 } from "./workspace-tools";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
+import { notifyUserJobCompletePush } from "./push-notifications";
 
 const execFileAsync = promisify(execFile);
 
@@ -174,7 +177,37 @@ export function hexToRgb(hex: string): RgbColor {
   };
 }
 
-export function getSlideTheme(style: ReportStyle): SlideTheme {
+export function getSlideTheme(style: ReportStyle, brandKit?: BrandKit): SlideTheme {
+  const base = getBaseSlideTheme(style);
+  const bk = brandKit?.enabled ? sanitizeBrandKit(brandKit) : undefined;
+  if (!bk) return base;
+
+  const primaryHex = isValidHexColor(bk.primaryHex) ? bk.primaryHex : base.accentHex;
+  const secondaryHex = isValidHexColor(bk.secondaryHex) ? bk.secondaryHex : primaryHex;
+  const canvasBgHex = bk.canvasHex && isValidHexColor(bk.canvasHex) ? bk.canvasHex : base.canvasBgHex;
+  const darkBgHex = darkenHex(primaryHex, 0.24);
+  const darkSurfaceHex = darkenHex(primaryHex, 0.36);
+  const accentSoftHex = mixWithWhiteHex(primaryHex, 0.12);
+  const fontOverride = bk.fontPreset ? BRAND_FONT_PRESETS[bk.fontPreset] : undefined;
+
+  return {
+    ...base,
+    name: bk.brandName ? `${bk.brandName} Brand` : base.name,
+    canvasBgHex,
+    darkBgHex,
+    accentHex: primaryHex,
+    canvasBg: hexToRgb(canvasBgHex),
+    darkBg: hexToRgb(darkBgHex),
+    darkSurface: hexToRgb(darkSurfaceHex),
+    accent: hexToRgb(primaryHex),
+    accentSecondary: hexToRgb(secondaryHex),
+    accentSoft: hexToRgb(accentSoftHex),
+    tableHeaderBg: hexToRgb(primaryHex),
+    ...(fontOverride ? { displayFont: fontOverride.displayFont, bodyFont: fontOverride.bodyFont } : {}),
+  };
+}
+
+function getBaseSlideTheme(style: ReportStyle): SlideTheme {
   switch (style) {
     case "consulting":
       return {
@@ -1219,16 +1252,17 @@ async function materializeSlideImages(opts: {
   report: WhitePaperReport;
   storyboard: DeckStoryboard;
   style: ReportStyle;
+  brandKit?: BrandKit;
   publicBaseUrl: string;
   onVisualProgress?: (done: number, total: number, label: string) => Promise<void>;
 }): Promise<{ imagesBySlideId: Map<string, MaterializedSlideImage>; createdTokens: string[] }> {
-  const { ai, store, userId, report, storyboard, style, publicBaseUrl, onVisualProgress } = opts;
+  const { ai, store, userId, report, storyboard, style, brandKit, publicBaseUrl, onVisualProgress } = opts;
   const visualSlides = storyboard.slides.filter(s => Boolean(s.visual));
   const imagesBySlideId = new Map<string, MaterializedSlideImage>();
   const createdTokens: string[] = [];
   if (!visualSlides.length) return { imagesBySlideId, createdTokens };
 
-  const theme = getSlideTheme(style);
+  const theme = getSlideTheme(style, brandKit);
   const artDir = styleArtDirection(style);
   let completed = 0;
   const expiresAt = Date.now() + 15 * 60 * 1000;
@@ -1251,6 +1285,7 @@ async function materializeSlideImages(opts: {
             canvasBgHex: theme.canvasBgHex,
             borderless: true,
             showTopRule: false,
+            brandKit,
           });
           const png = await rasterizeSvgToPng(Buffer.from(svgStr, "utf8"), 2400);
           if (png && png.length > 500) {
@@ -1421,8 +1456,11 @@ export function buildSlidesApiRequests(opts: {
   sources: Array<{ uri: string; title: string }>;
   dateLabel: string;
   initialSlideIdToDelete?: string;
+  brandName?: string;
+  brandLogoUrl?: string;
 }): BuiltSlideRequests {
-  const { storyboard, theme, imagesBySlideId, sources, dateLabel, initialSlideIdToDelete } = opts;
+  const { storyboard, theme, imagesBySlideId, sources, dateLabel, initialSlideIdToDelete, brandName, brandLogoUrl } = opts;
+  const colophonBrand = (brandName || "MEEKER RESEARCH").toUpperCase().slice(0, 40);
   const reqs: Array<Record<string, unknown>> = [];
   const imageRequests: Array<{ slideId: string; objectId: string; request: Record<string, unknown> }> = [];
   const slideTextRegistry = new Map<string, SlideTextTrackEntry>();
@@ -1804,7 +1842,7 @@ export function buildSlidesApiRequests(opts: {
     const shortDeckTitle = storyboard.deckTitle.length > 64
       ? `${storyboard.deckTitle.slice(0, 61)}…`
       : storyboard.deckTitle;
-    addText(slideId, `MEEKER RESEARCH  ·  ${shortDeckTitle}`, MARGIN_X, footerY, 520, 14, {
+    addText(slideId, `${colophonBrand}  ·  ${shortDeckTitle}`, MARGIN_X, footerY, 520, 14, {
       fontFamily: theme.monoFont,
       weight: 500,
       fontSize: 7.5,
@@ -1985,6 +2023,20 @@ export function buildSlidesApiRequests(opts: {
           fontSize: 8.2,
           color: theme.inkMutedOnDark,
         });
+        if (brandLogoUrl) {
+          const logoId = nextId("logo");
+          imageRequests.push({
+            slideId,
+            objectId: logoId,
+            request: {
+              createImage: {
+                objectId: logoId,
+                url: brandLogoUrl,
+                elementProperties: elemProps(slideId, MARGIN_X, SLIDE_HEIGHT_PT - 74, 88, 28),
+              },
+            },
+          });
+        }
         break;
       }
 
@@ -3422,8 +3474,10 @@ export async function startGoogleSlidesJob(opts: {
     throw new Error("Wait until the white paper finishes generating before creating Google Slides.");
   }
 
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const brandKit = prefs?.brandKit?.enabled ? sanitizeBrandKit(prefs.brandKit) : undefined;
   const chosenStyle = normalizeReportStyle(opts.style || report.style);
-  const chosenMode = normalizeSlideDeckMode(opts.deckMode || report.googleSlidesMode);
+  const chosenMode = normalizeSlideDeckMode(opts.deckMode || report.googleSlidesMode || brandKit?.defaultDeckMode);
   const jobKey = `${userId}::${reportId}::slides`;
   if (!force && activeSlidesJobs.has(jobKey)) {
     return report;
@@ -3436,7 +3490,7 @@ export async function startGoogleSlidesJob(opts: {
     googleSlidesMode: chosenMode,
     googleSlidesStatus: "queued",
     googleSlidesProgress: 5,
-    googleSlidesStage: `Starting ${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle).name})...`,
+    googleSlidesStage: `Starting ${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle, brandKit).name})...`,
     googleSlidesError: undefined,
     updatedAt: now,
   });
@@ -3459,6 +3513,7 @@ export async function startGoogleSlidesJob(opts: {
     publicBaseUrl,
     style: chosenStyle,
     deckMode: chosenMode,
+    brandKit,
   })
     .catch(err => console.error("[slides-studio] Uncaught slides pipeline error:", err))
     .finally(() => activeSlidesJobs.delete(jobKey));
@@ -3475,8 +3530,9 @@ async function runGoogleSlidesPipeline(opts: {
   publicBaseUrl: string;
   style: ReportStyle;
   deckMode: SlideDeckMode;
+  brandKit?: BrandKit;
 }): Promise<void> {
-  const { store, userId, googleAccessToken, publicBaseUrl, style, deckMode } = opts;
+  const { store, userId, googleAccessToken, publicBaseUrl, style, deckMode, brandKit } = opts;
   let current = { ...opts.report };
   const tokensToClean: string[] = [];
 
@@ -3515,7 +3571,7 @@ async function runGoogleSlidesPipeline(opts: {
 
   try {
     const ai = createGenAIClient();
-    const theme = getSlideTheme(style);
+    const theme = getSlideTheme(style, brandKit);
     const modeMeta = SLIDE_DECK_MODE_META[deckMode];
     const dateCtx = getCurrentDateContext();
 
@@ -3563,6 +3619,7 @@ async function runGoogleSlidesPipeline(opts: {
       report: current,
       storyboard,
       style,
+      brandKit,
       publicBaseUrl,
       onVisualProgress: async (done, total, label) => {
         const pct = 28 + Math.round((done / Math.max(1, total)) * 38);
@@ -3581,6 +3638,36 @@ async function runGoogleSlidesPipeline(opts: {
 
     const created = await gslidesCreatePresentation(googleAccessToken, safeDeckTitle);
 
+    // Stage ephemeral brand logo if configured in user's Brand Kit
+    let brandLogoUrl: string | undefined;
+    if (brandKit?.logoDataUrl) {
+      try {
+        const { decodeBrandLogoDataUrl } = await import("./brand-kit");
+        const decoded = decodeBrandLogoDataUrl(brandKit.logoDataUrl);
+        if (decoded) {
+          const logoAssetId = "brand-logo-cover";
+          await store.saveWhitePaperAssetBlob(userId, current.id, {
+            assetId: logoAssetId,
+            fileName: decoded.mimeType === "image/png" ? "brand-logo.png" : "brand-logo.jpg",
+            mimeType: decoded.mimeType,
+            data: decoded.data,
+          });
+          const logoTok = crypto.randomBytes(24).toString("hex");
+          await store.saveEphemeralSlideMediaToken({
+            token: logoTok,
+            userId,
+            reportId: current.id,
+            assetId: logoAssetId,
+            expiresAt: Date.now() + 15 * 60 * 1000,
+          });
+          tokensToClean.push(logoTok);
+          brandLogoUrl = `${publicBaseUrl.replace(/\/+$/, "")}/api/slides/media/${logoTok}`;
+        }
+      } catch {
+        // Non-fatal: continue building deck without cover logo
+      }
+    }
+
     const { structureRequests, imageRequests, slideTextRegistry } = buildSlidesApiRequests({
       storyboard,
       theme,
@@ -3588,6 +3675,8 @@ async function runGoogleSlidesPipeline(opts: {
       sources: current.sources || [],
       dateLabel: dateCtx.fullDate,
       initialSlideIdToDelete: created.initialSlideId,
+      brandName: brandKit?.brandName,
+      brandLogoUrl,
     });
 
     // Batch 1: All slides, elevated surfaces, typography, tables, chevrons, matrices, clickable links
@@ -3701,6 +3790,12 @@ async function runGoogleSlidesPipeline(opts: {
     console.log(
       `[slides-studio] Created Google Slides "${safeDeckTitle}" (${created.presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, mode=${deckMode}, style=${style}, qaFixes=${qaFixes})`,
     );
+    notifyUserJobCompletePush(store, userId, {
+      title: "Google Slides Deck Ready",
+      body: `${safeDeckTitle} · ${totalSlides} slides saved to Google Slides.`,
+      deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
+      threadId: "meeker-slides",
+    }).catch(() => {});
   } catch (err: any) {
     const rawMsg = String(err?.message || err);
     const friendlyMsg = /HTTP 401|UNAUTHENTICATED|invalid credentials/i.test(rawMsg)
