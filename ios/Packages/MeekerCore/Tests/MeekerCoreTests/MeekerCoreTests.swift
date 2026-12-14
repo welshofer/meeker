@@ -2770,4 +2770,53 @@ struct MeekerCoreTests {
         #expect(started.id == "mtg_99")
         #expect(started.title == "Design Review")
     }
+
+    @Test("SharedStore.seedStarterDataIfNeeded is read-only on subsequent launches (no stateVersion bump or Keychain churn)")
+    func seedStarterDataIsReadOnlyAfterFirstSeed() {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeker-seed-ro-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = SharedStore(directoryURL: dir, tokenStore: InMemoryTokenBackend())
+        let first = store.seedStarterDataIfNeeded()
+        #expect(first.hasSeededDemo == true)
+        #expect(first.stateVersion == 1)
+
+        // Second cold launch must read without rewriting disk or bumping stateVersion
+        let second = store.seedStarterDataIfNeeded()
+        #expect(second.stateVersion == 1)
+        #expect(second.actionItems.count == first.actionItems.count)
+    }
+
+    @Test("DateFormatting cached formatters handle YMD, local ISO, fractional ISO, and concurrent parsing safely")
+    func dateFormattingCachedHelpersWorkConcurrently() async {
+        let ymd = DateFormatting.parseISO("2026-12-14")
+        #expect(ymd != nil)
+        #expect(DateFormatting.ymdString(ymd!) == "2026-12-14")
+
+        let std = DateFormatting.parseISO("2026-12-14T18:30:00Z")
+        #expect(std != nil)
+        #expect(DateFormatting.isoString(std!) == "2026-12-14T18:30:00Z")
+
+        let frac = DateFormatting.parseISO("2026-12-14T18:30:00.456Z")
+        #expect(frac != nil)
+
+        let local = DateFormatting.parseISO("2026-12-14T09:15:00")
+        #expect(local != nil)
+        #expect(DateFormatting.localISOString(local!) == "2026-12-14T09:15:00")
+
+        // Verify thread-safe concurrent access across multiple tasks
+        await withTaskGroup(of: Bool.self) { group in
+            for i in 0..<24 {
+                group.addTask {
+                    let s = String(format: "2026-12-%02d", (i % 28) + 1)
+                    guard let d = DateFormatting.parseISO(s) else { return false }
+                    return DateFormatting.ymdString(d) == s && !DateFormatting.shortEventString(d).isEmpty
+                }
+            }
+            for await ok in group {
+                #expect(ok == true)
+            }
+        }
+    }
 }

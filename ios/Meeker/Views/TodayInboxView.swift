@@ -44,21 +44,21 @@ struct TodayInboxView: View {
     @State private var confirmClearCompleted: Bool = false
     @State private var refreshingBriefing: Bool = false
     @State private var showTaskTags: Bool = false
+    @State private var exportedShareURL: URL?
 
     private var visibleActions: [ActionItem] {
         model.actionItems.filter { $0.status != .dismissed }
     }
 
-    private func items(for target: Bucket) -> [ActionItem] {
+    /// Unsorted items for a bucket — used for counts, tag extraction, and quick filters without paying sort overhead.
+    private func rawItems(for target: Bucket) -> [ActionItem] {
         switch target {
         case .review:
             return visibleActions.filter { $0.status == .pending }
         case .tasks:
-            let open = visibleActions.filter { $0.kind == .task && $0.status != .completed && $0.status != .undone }
-            return ActionSyncMerger.sortTasks(open, by: taskSortOrder)
+            return visibleActions.filter { $0.kind == .task && $0.status != .completed && $0.status != .undone }
         case .events:
             return visibleActions.filter { $0.kind == .calendarEvent && $0.status != .undone }
-                .sorted { ($0.start ?? "9999") < ($1.start ?? "9999") }
         case .research:
             return visibleActions.filter { $0.kind == .searchQuery }
         case .done:
@@ -69,8 +69,19 @@ struct TodayInboxView: View {
         }
     }
 
+    private func items(for target: Bucket) -> [ActionItem] {
+        switch target {
+        case .tasks:
+            return ActionSyncMerger.sortTasks(rawItems(for: .tasks), by: taskSortOrder)
+        case .events:
+            return rawItems(for: .events).sorted { ($0.start ?? "9999") < ($1.start ?? "9999") }
+        default:
+            return rawItems(for: target)
+        }
+    }
+
     private var activeBucketTags: [TagCount] {
-        ActionSyncMerger.extractActiveTags(from: items(for: bucket), limit: 10)
+        ActionSyncMerger.extractActiveTags(from: rawItems(for: bucket), limit: 10)
     }
 
     private var filteredItems: [ActionItem] {
@@ -144,9 +155,9 @@ struct TodayInboxView: View {
 
     private func badgeCount(for target: Bucket) -> Int {
         if target == .tasks {
-            return items(for: .tasks).count + todayAppleRemindersCount
+            return rawItems(for: .tasks).count + todayAppleRemindersCount
         }
-        return items(for: target).count
+        return rawItems(for: target).count
     }
 
     private var reminderScopeLabel: String {
@@ -274,8 +285,8 @@ struct TodayInboxView: View {
             }
             .searchable(text: $searchQuery, prompt: "Search tasks, events, research")
             .refreshable {
-                await model.checkCloudHealthAndSync()
-                await model.refreshAppleReminders(promptIfNeeded: false)
+                await model.checkCloudHealthAndSync(forceIfInFlight: true)
+                await model.refreshAppleReminders(promptIfNeeded: false, force: true)
             }
             .task {
                 await model.refreshAppleReminders(promptIfNeeded: false)
@@ -331,6 +342,12 @@ struct TodayInboxView: View {
                     }
                 )
             }
+            .sheet(item: Binding(
+                get: { exportedShareURL.map { IdentifiableURL(url: $0) } },
+                set: { if $0 == nil { exportedShareURL = nil } }
+            )) { identifiable in
+                PDFActivityShareSheet(url: identifiable.url)
+            }
             .sheet(isPresented: $showingQuickAdd) {
                 QuickAddActionSheet(
                     reminderLists: model.appleRemindersAuthorized ? model.appleReminderLists : [],
@@ -378,27 +395,30 @@ struct TodayInboxView: View {
             .padding(.top, 24)
         } else if bucket == .events {
             let sections = ScheduleConflictEngine.groupAgendaByDay(events: filteredItems)
-            if let scheduleICS = try? ICSExporter.writeTemporaryICSFile(events: filteredItems, filenameStem: "Meeker-Schedule") {
-                HStack {
-                    Label("\(filteredItems.count) scheduled event\(filteredItems.count == 1 ? "" : "s")", systemImage: "calendar")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    ShareLink(item: scheduleICS) {
-                        Label("Export .ics", systemImage: "square.and.arrow.up")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(MeekerTheme.cobalt.opacity(0.14), in: Capsule())
-                            .foregroundStyle(MeekerTheme.cobalt)
+            HStack {
+                Label("\(filteredItems.count) scheduled event\(filteredItems.count == 1 ? "" : "s")", systemImage: "calendar")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    MeekerHaptics.lightTap()
+                    if let url = try? ICSExporter.writeTemporaryICSFile(events: filteredItems, filenameStem: "Meeker-Schedule") {
+                        exportedShareURL = url
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Export full schedule as .ics calendar file")
+                } label: {
+                    Label("Export .ics", systemImage: "square.and.arrow.up")
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(MeekerTheme.cobalt.opacity(0.14), in: Capsule())
+                        .foregroundStyle(MeekerTheme.cobalt)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .buttonStyle(.plain)
+                .accessibilityLabel("Export full schedule as .ics calendar file")
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             LazyVStack(alignment: .leading, spacing: 16) {
                 ForEach(sections) { section in
                     VStack(alignment: .leading, spacing: 10) {
@@ -533,7 +553,7 @@ struct TodayInboxView: View {
                         withAnimation(reduceMotion ? nil : .snappy) {
                             bucket = b
                             if let tag = selectedTag,
-                               !ActionSyncMerger.extractActiveTags(from: items(for: b)).contains(where: { $0.tag == tag }) {
+                               !ActionSyncMerger.extractActiveTags(from: rawItems(for: b)).contains(where: { $0.tag == tag }) {
                                 selectedTag = nil
                             }
                         }
@@ -854,7 +874,7 @@ struct TodayInboxView: View {
                         withAnimation(reduceMotion ? nil : .snappy) {
                             bucket = b
                             if let tag = selectedTag,
-                               !ActionSyncMerger.extractActiveTags(from: items(for: b)).contains(where: { $0.tag == tag }) {
+                               !ActionSyncMerger.extractActiveTags(from: rawItems(for: b)).contains(where: { $0.tag == tag }) {
                                 selectedTag = nil
                             }
                         }
@@ -884,7 +904,7 @@ struct TodayInboxView: View {
 
     private var taskFilterStrip: some View {
         let todayYMD = DateFormatting.ymdString()
-        let openTasks = items(for: .tasks)
+        let openTasks = rawItems(for: .tasks)
         let overdueCount = openTasks.filter { ($0.dueDate.map { String($0.prefix(10)) < todayYMD }) ?? false }.count
         let priorityCount = openTasks.filter { $0.effectivePriority >= .high }.count
 
@@ -1097,7 +1117,7 @@ struct TodayInboxView: View {
     @ViewBuilder
     private var overdueRescueBar: some View {
         let todayYMD = DateFormatting.ymdString()
-        let overdueCount = items(for: .tasks).filter { ($0.dueDate.map { String($0.prefix(10)) < todayYMD }) ?? false }.count
+        let overdueCount = rawItems(for: .tasks).filter { ($0.dueDate.map { String($0.prefix(10)) < todayYMD }) ?? false }.count
         if overdueCount > 0 {
             HStack(spacing: 10) {
                 Label("\(overdueCount) overdue task\(overdueCount == 1 ? "" : "s")", systemImage: "exclamationmark.circle.fill")
@@ -1130,23 +1150,30 @@ struct TodayInboxView: View {
     }
 
     private var researchLibraryBar: some View {
-        let answeredCount = filteredItems.filter {
+        let itemsSnapshot = filteredItems
+        let answeredCount = itemsSnapshot.filter {
             !($0.condensedAnswer ?? "").isEmpty || !($0.detailedAnswer ?? "").isEmpty
         }.count
-        let uniqueSourcesCount = Set(filteredItems.flatMap { ($0.sources ?? []).map(\.uri) }).count
-        let compendium = ResearchMarkdownHTMLConverter.formatResearchCompendium(items: filteredItems)
+        let uniqueSourcesCount = Set(itemsSnapshot.flatMap { ($0.sources ?? []).map(\.uri) }).count
 
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Label("Research Library", systemImage: "books.vertical.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(MeekerTheme.amber)
-                Text("\(answeredCount)/\(filteredItems.count) answered · \(uniqueSourcesCount) source\(uniqueSourcesCount == 1 ? "" : "s")")
+                Text("\(answeredCount)/\(itemsSnapshot.count) answered · \(uniqueSourcesCount) source\(uniqueSourcesCount == 1 ? "" : "s")")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            ShareLink(item: compendium) {
+            Button {
+                MeekerHaptics.lightTap()
+                let compendium = ResearchMarkdownHTMLConverter.formatResearchCompendium(items: itemsSnapshot)
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("Meeker-Research-Library.md")
+                if (try? compendium.write(to: url, atomically: true, encoding: .utf8)) != nil {
+                    exportedShareURL = url
+                }
+            } label: {
                 Label("Export All (MD)", systemImage: "square.and.arrow.up")
                     .font(.caption2.weight(.bold))
                     .lineLimit(1)
@@ -1157,7 +1184,7 @@ struct TodayInboxView: View {
             }
             .fixedSize(horizontal: true, vertical: false)
             .buttonStyle(.plain)
-            .accessibilityLabel("Export all \(filteredItems.count) research reports as Markdown")
+            .accessibilityLabel("Export all \(itemsSnapshot.count) research reports as Markdown")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

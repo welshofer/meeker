@@ -2149,51 +2149,128 @@ public struct AdkEventSummary: Codable, Hashable, Sendable, Identifiable {
 // MARK: - Date Formatting Helpers
 
 public enum DateFormatting {
+    private final class FormatterCache: @unchecked Sendable {
+        static let shared = FormatterCache()
+        let lock = NSLock()
+
+        let fullISO: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return f
+        }()
+
+        let standardISO: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime]
+            return f
+        }()
+
+        let localISO: DateFormatter = {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+            return f
+        }()
+
+        let ymd: DateFormatter = {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd"
+            return f
+        }()
+
+        let shortTime: DateFormatter = {
+            let f = DateFormatter()
+            f.timeStyle = .short
+            f.dateStyle = .none
+            return f
+        }()
+
+        let shortEvent: DateFormatter = {
+            let f = DateFormatter()
+            f.dateFormat = "EEE, MMM d · h:mm a"
+            return f
+        }()
+
+        func syncTimeZone(_ fmt: DateFormatter, timeZone: TimeZone) {
+            if fmt.timeZone != timeZone {
+                fmt.timeZone = timeZone
+            }
+        }
+    }
+
+    public static func isoString(_ date: Date = Date()) -> String {
+        let cache = FormatterCache.shared
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        return cache.standardISO.string(from: date)
+    }
+
     public static func parseISO(_ iso: String) -> Date? {
-        let full = ISO8601DateFormatter()
-        full.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = full.date(from: iso) { return d }
+        guard !iso.isEmpty else { return nil }
+        let cache = FormatterCache.shared
+        let tz = TimeZone.current
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
 
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        if let d = standard.date(from: iso) { return d }
+        // Fast path for date-only "YYYY-MM-DD" strings (all task dueDate values)
+        if iso.count == 10 {
+            cache.syncTimeZone(cache.ymd, timeZone: tz)
+            if let d = cache.ymd.date(from: iso) { return d }
+        }
 
-        let local = DateFormatter()
-        local.locale = Locale(identifier: "en_US_POSIX")
-        local.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        if let d = local.date(from: iso) { return d }
+        if iso.contains(".") {
+            if let d = cache.fullISO.date(from: iso) { return d }
+        }
 
-        local.dateFormat = "yyyy-MM-dd"
-        return local.date(from: iso)
+        if let d = cache.standardISO.date(from: iso) { return d }
+        if !iso.contains("."), let d = cache.fullISO.date(from: iso) { return d }
+
+        cache.syncTimeZone(cache.localISO, timeZone: tz)
+        if let d = cache.localISO.date(from: iso) { return d }
+
+        cache.syncTimeZone(cache.ymd, timeZone: tz)
+        return cache.ymd.date(from: iso)
     }
 
     public static func shortEventString(_ date: Date) -> String {
         let cal = Calendar.current
-        let timeFmt = DateFormatter()
-        timeFmt.timeStyle = .short
-        timeFmt.dateStyle = .none
+        let tz = cal.timeZone
+        let locale = Locale.current
+        let cache = FormatterCache.shared
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+
         if cal.isDateInToday(date) {
-            return "Today, \(timeFmt.string(from: date))"
+            cache.syncTimeZone(cache.shortTime, timeZone: tz)
+            if cache.shortTime.locale != locale { cache.shortTime.locale = locale }
+            return "Today, \(cache.shortTime.string(from: date))"
         }
         if cal.isDateInTomorrow(date) {
-            return "Tomorrow, \(timeFmt.string(from: date))"
+            cache.syncTimeZone(cache.shortTime, timeZone: tz)
+            if cache.shortTime.locale != locale { cache.shortTime.locale = locale }
+            return "Tomorrow, \(cache.shortTime.string(from: date))"
         }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "EEE, MMM d · h:mm a"
-        return fmt.string(from: date)
+        cache.syncTimeZone(cache.shortEvent, timeZone: tz)
+        if cache.shortEvent.locale != locale { cache.shortEvent.locale = locale }
+        return cache.shortEvent.string(from: date)
     }
 
     public static func localISOString(_ date: Date = Date()) -> String {
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        return fmt.string(from: date)
+        let cache = FormatterCache.shared
+        let tz = TimeZone.current
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        cache.syncTimeZone(cache.localISO, timeZone: tz)
+        return cache.localISO.string(from: date)
     }
 
     public static func ymdString(_ date: Date = Date()) -> String {
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyy-MM-dd"
-        return fmt.string(from: date)
+        let cache = FormatterCache.shared
+        let tz = TimeZone.current
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        cache.syncTimeZone(cache.ymd, timeZone: tz)
+        return cache.ymd.string(from: date)
     }
 }

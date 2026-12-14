@@ -94,7 +94,6 @@ public final class SharedStore: @unchecked Sendable {
         self.tokenStore = tokenStore ?? KeychainTokenBackend()
 
         let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         self.encoder = enc
         self.decoder = JSONDecoder()
     }
@@ -134,7 +133,11 @@ public final class SharedStore: @unchecked Sendable {
     }
 
     public func seedStarterDataIfNeeded() -> PersistedState {
-        mutate { state in
+        let existing = load()
+        guard !existing.hasSeededDemo && existing.actionItems.isEmpty && existing.sessions.isEmpty else {
+            return existing
+        }
+        return mutate { state in
             guard !state.hasSeededDemo && state.actionItems.isEmpty && state.sessions.isEmpty else { return }
             state.hasSeededDemo = true
             let now = Date()
@@ -225,7 +228,7 @@ public final class SharedStore: @unchecked Sendable {
             } else {
                 item.status = .completed
             }
-            let nowISO = ISO8601DateFormatter().string(from: Date())
+            let nowISO = DateFormatting.isoString()
             item.updatedAt = nowISO
             state.actionItems[idx] = item
             state.lastLocalMutationAtISO = nowISO
@@ -247,7 +250,7 @@ public final class SharedStore: @unchecked Sendable {
             case .searchQuery: item.status = .completed
             }
             if let externalId { item.externalId = externalId }
-            let nowISO = ISO8601DateFormatter().string(from: Date())
+            let nowISO = DateFormatting.isoString()
             item.error = nil
             item.updatedAt = nowISO
             state.actionItems[idx] = item
@@ -264,7 +267,7 @@ public final class SharedStore: @unchecked Sendable {
         mutate { state in
             guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
             let removedTitle = state.actionItems[idx].title
-            let nowISO = ISO8601DateFormatter().string(from: Date())
+            let nowISO = DateFormatting.isoString()
             state.actionItems[idx].status = .dismissed
             state.actionItems[idx].externalId = nil
             state.actionItems[idx].updatedAt = nowISO
@@ -290,7 +293,7 @@ public final class SharedStore: @unchecked Sendable {
                 existingStart = todayStart
             }
             let nextDate = cal.date(byAdding: .day, value: max(1, days), to: existingStart) ?? existingStart
-            let nowISO = ISO8601DateFormatter().string(from: referenceDate)
+            let nowISO = DateFormatting.isoString(referenceDate)
             item.dueDate = DateFormatting.ymdString(nextDate)
             item.updatedAt = nowISO
             state.actionItems[idx] = item
@@ -432,7 +435,7 @@ public final class SharedStore: @unchecked Sendable {
         mutate { state in
             guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
             var item = state.actionItems[idx]
-            let nowISO = ISO8601DateFormatter().string(from: Date())
+            let nowISO = DateFormatting.isoString()
             item.pinned = !(item.pinned ?? false)
             item.updatedAt = nowISO
             state.actionItems[idx] = item
@@ -457,7 +460,7 @@ public final class SharedStore: @unchecked Sendable {
         mutate { state in
             nextMode = state.preferences.autonomyMode.next
             state.preferences.autonomyMode = nextMode
-            state.preferences.updatedAt = ISO8601DateFormatter().string(from: Date())
+            state.preferences.updatedAt = DateFormatting.isoString()
         }
         return nextMode
     }
@@ -560,7 +563,7 @@ public final class SharedStore: @unchecked Sendable {
         }
 
         return WidgetSnapshot(
-            generatedAt: ISO8601DateFormatter().string(from: referenceDate),
+            generatedAt: DateFormatting.isoString(referenceDate),
             autonomyMode: state.preferences.autonomyMode,
             allowUncertain: state.preferences.allowUncertain,
             pendingApprovalsCount: pending.count,

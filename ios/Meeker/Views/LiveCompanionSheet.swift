@@ -123,7 +123,7 @@ struct LiveCompanionSheet: View {
                     )
                     if tool != "list_apple_reminders" {
                         MeekerHaptics.actionApproved()
-                        await modelRef?.refreshAppleReminders(promptIfNeeded: false)
+                        await modelRef?.refreshAppleReminders(promptIfNeeded: false, force: true)
                     }
                     return result
                 }

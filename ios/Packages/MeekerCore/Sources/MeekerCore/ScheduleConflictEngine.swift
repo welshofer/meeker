@@ -58,6 +58,38 @@ public struct AgendaDaySection: Identifiable, Equatable, Sendable {
 
 /// Pure deterministic calendar overlap detector and waking-hours free-slot finder.
 public enum ScheduleConflictEngine {
+    private final class FormatCache: @unchecked Sendable {
+        static let shared = FormatCache()
+        let lock = NSLock()
+        let timeFmt: DateFormatter = {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "h:mm a"
+            return f
+        }()
+        let headerFmt: DateFormatter = {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "EEE, MMM d"
+            return f
+        }()
+
+        func formatTime(_ date: Date, calendar: Calendar) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            if timeFmt.calendar != calendar { timeFmt.calendar = calendar }
+            if timeFmt.timeZone != calendar.timeZone { timeFmt.timeZone = calendar.timeZone }
+            return timeFmt.string(from: date)
+        }
+
+        func formatHeader(_ date: Date, calendar: Calendar) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            if headerFmt.calendar != calendar { headerFmt.calendar = calendar }
+            if headerFmt.timeZone != calendar.timeZone { headerFmt.timeZone = calendar.timeZone }
+            return headerFmt.string(from: date)
+        }
+    }
     /// Extracts active timed calendar blocks from Meeker's action items, optionally excluding one item ID.
     public static func busyBlocks(from items: [ActionItem], excludingId: String? = nil) -> [BusyBlock] {
         items.compactMap { item in
@@ -196,12 +228,6 @@ public enum ScheduleConflictEngine {
             }
         }
 
-        let timeFmt = DateFormatter()
-        timeFmt.calendar = calendar
-        timeFmt.timeZone = calendar.timeZone
-        timeFmt.locale = Locale(identifier: "en_US_POSIX")
-        timeFmt.dateFormat = "h:mm a"
-
         let minSeconds = TimeInterval(max(15, minGapMinutes) * 60)
         var gaps: [FreeFocusGap] = []
         var cursor = windowStart
@@ -213,7 +239,9 @@ public enum ScheduleConflictEngine {
             let durStr = mins >= 60
                 ? (mins % 60 == 0 ? "\(mins / 60)h" : "\(mins / 60)h \(mins % 60)m")
                 : "\(mins)m"
-            let label = "\(durStr) open · \(timeFmt.string(from: s)) – \(timeFmt.string(from: e))"
+            let startLabel = FormatCache.shared.formatTime(s, calendar: calendar)
+            let endLabel = FormatCache.shared.formatTime(e, calendar: calendar)
+            let label = "\(durStr) open · \(startLabel) – \(endLabel)"
             gaps.append(FreeFocusGap(start: s, end: e, durationMinutes: mins, label: label))
         }
 
@@ -240,12 +268,6 @@ public enum ScheduleConflictEngine {
     ) -> [AgendaDaySection] {
         let todayStart = calendar.startOfDay(for: referenceDate)
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart
-
-        let headerFmt = DateFormatter()
-        headerFmt.calendar = calendar
-        headerFmt.timeZone = calendar.timeZone
-        headerFmt.locale = Locale(identifier: "en_US_POSIX")
-        headerFmt.dateFormat = "EEE, MMM d"
 
         var grouped: [String: (day: Date?, items: [ActionItem])] = [:]
         for item in events {
@@ -275,7 +297,7 @@ public enum ScheduleConflictEngine {
             } else if calendar.isDate(day, inSameDayAs: tomorrowStart) {
                 title = "Tomorrow"
             } else {
-                title = headerFmt.string(from: day)
+                title = FormatCache.shared.formatHeader(day, calendar: calendar)
             }
             let dayBlocks = busyBlocks(from: sortedItems)
             let gaps = dayBlocks.isEmpty ? [] : freeGaps(

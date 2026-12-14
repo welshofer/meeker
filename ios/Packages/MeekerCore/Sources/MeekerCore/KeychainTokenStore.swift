@@ -28,6 +28,7 @@ public final class KeychainTokenBackend: SecureTokenBackend, @unchecked Sendable
     private let lock = NSLock()
     private var discoveredAccessGroup: String?
     private var didProbeAccessGroup = false
+    private var lastKnownValues: [String: String?] = [:]
 
     public init(service: String = "com.meeker.app.tokens", accessGroup: String? = nil) {
         self.service = service
@@ -40,6 +41,7 @@ public final class KeychainTokenBackend: SecureTokenBackend, @unchecked Sendable
 
         let group = resolveAccessGroupLocked()
         if let group, let found = readLocked(account: account, accessGroup: group) {
+            lastKnownValues[account] = .some(found)
             return found
         }
         // Check legacy/unscoped group (e.g. from pre-shared-group builds) and migrate cleanly.
@@ -49,48 +51,68 @@ public final class KeychainTokenBackend: SecureTokenBackend, @unchecked Sendable
                 _ = SecItemDelete(baseQuery(account: account, accessGroup: nil) as CFDictionary)
                 _ = addLocked(legacy, account: account, accessGroup: group)
             }
+            lastKnownValues[account] = .some(legacy)
             return legacy
         }
+        lastKnownValues[account] = .some(nil)
         return nil
     }
 
     public func write(_ value: String?, account: String) {
-        guard let value, !value.isEmpty else {
-            delete(account: account)
-            return
-        }
+        let normalized: String? = (value?.isEmpty == false) ? value : nil
 
         lock.lock()
         defer { lock.unlock() }
+
+        // Skip redundant Keychain XPC (SecItemDelete + SecItemAdd) when the token is unchanged.
+        if let cached = lastKnownValues[account], cached == normalized {
+            return
+        }
+
+        guard let normalized else {
+            if let group = resolveAccessGroupLocked() {
+                _ = SecItemDelete(baseQuery(account: account, accessGroup: group) as CFDictionary)
+            }
+            _ = SecItemDelete(baseQuery(account: account, accessGroup: nil) as CFDictionary)
+            lastKnownValues[account] = .some(nil)
+            return
+        }
 
         let group = resolveAccessGroupLocked()
         // Delete ALL existing copies across every accessible group (including legacy app-ID group)
         // so stale expired tokens from older builds can never shadow fresh shared tokens.
         _ = SecItemDelete(baseQuery(account: account, accessGroup: nil) as CFDictionary)
         if let group {
-            let status = addLocked(value, account: account, accessGroup: group)
+            let status = addLocked(normalized, account: account, accessGroup: group)
             if status == errSecSuccess {
+                lastKnownValues[account] = .some(normalized)
                 return
             }
             if status != errSecMissingEntitlement {
                 // Retry after explicit scoped delete in case of transient duplicate.
                 _ = SecItemDelete(baseQuery(account: account, accessGroup: group) as CFDictionary)
-                if addLocked(value, account: account, accessGroup: group) == errSecSuccess {
+                if addLocked(normalized, account: account, accessGroup: group) == errSecSuccess {
+                    lastKnownValues[account] = .some(normalized)
                     return
                 }
             }
         }
         // Gracefully fall back to default access group in unentitled simulator/test hosts.
-        _ = addLocked(value, account: account, accessGroup: nil)
+        _ = addLocked(normalized, account: account, accessGroup: nil)
+        lastKnownValues[account] = .some(normalized)
     }
 
     public func delete(account: String) {
         lock.lock()
         defer { lock.unlock() }
+        if let cached = lastKnownValues[account], cached == nil {
+            return
+        }
         if let group = resolveAccessGroupLocked() {
             _ = SecItemDelete(baseQuery(account: account, accessGroup: group) as CFDictionary)
         }
         _ = SecItemDelete(baseQuery(account: account, accessGroup: nil) as CFDictionary)
+        lastKnownValues[account] = .some(nil)
     }
 
     /// Discovers the app/extension's canonical shared keychain access group (the first entry

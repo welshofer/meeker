@@ -3,57 +3,88 @@ import Foundation
 import MeekerCore
 import UIKit
 
+private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 /// Native Apple Calendar & Apple Reminders integration via EventKit.
-/// Provides full two-way read/write access to all Apple Reminders lists (create, list, complete,
-/// reschedule, move between lists, delete, and live `EKEventStoreChanged` observation) as well as
-/// Apple Calendar schedule snapshots and event sync.
-@MainActor
-final class EventKitBridge {
+///
+/// All `EKEventStore` initialization and blocking XPC operations (`events(matching:)`,
+/// `calendars(for:)`, `defaultCalendarForNewReminders()`, `calendarItem(withIdentifier:)`,
+/// `save`, `remove`, `commit`, and reminder fetching/sorting) run exclusively on a dedicated
+/// serial background `DispatchQueue` (`com.meeker.eventkit`) so EventKit IPC NEVER stalls
+/// `@MainActor` during cold launch or tab transitions.
+final class EventKitBridge: @unchecked Sendable {
     static let shared = EventKitBridge()
-    private let store = EKEventStore()
+
+    private let queue = DispatchQueue(label: "com.meeker.eventkit", qos: .userInitiated)
+    private var _store: EKEventStore?
     private var changeObserver: NSObjectProtocol?
 
-    var hasCalendarAuthorization: Bool {
+    private init() {}
+
+    /// Must ONLY be called on `self.queue`.
+    private func storeOnQueue() -> EKEventStore {
+        if let existing = _store { return existing }
+        let created = EKEventStore()
+        _store = created
+        return created
+    }
+
+    /// Thread-safe, non-blocking authorization checks that do NOT instantiate `EKEventStore`.
+    static var hasCalendarAuthorization: Bool {
         EKEventStore.authorizationStatus(for: .event) == .fullAccess
     }
 
-    var hasRemindersAuthorization: Bool {
+    static var hasRemindersAuthorization: Bool {
         EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
     }
 
+    var hasCalendarAuthorization: Bool { Self.hasCalendarAuthorization }
+    var hasRemindersAuthorization: Bool { Self.hasRemindersAuthorization }
+
     func ensureCalendarAccess() async -> Bool {
-        let status = EKEventStore.authorizationStatus(for: .event)
-        if status == .fullAccess { return true }
+        if Self.hasCalendarAuthorization { return true }
         return await withCheckedContinuation { continuation in
-            Self.startRequestCalendarAccess(store: store) { granted in
-                continuation.resume(returning: granted)
+            queue.async {
+                let store = self.storeOnQueue()
+                store.requestFullAccessToEvents { granted, _ in
+                    continuation.resume(returning: granted)
+                }
             }
         }
     }
 
     func ensureRemindersAccess() async -> Bool {
-        let status = EKEventStore.authorizationStatus(for: .reminder)
-        if status == .fullAccess { return true }
+        if Self.hasRemindersAuthorization { return true }
         return await withCheckedContinuation { continuation in
-            Self.startRequestRemindersAccess(store: store) { granted in
-                continuation.resume(returning: granted)
+            queue.async {
+                let store = self.storeOnQueue()
+                store.requestFullAccessToReminders { granted, _ in
+                    continuation.resume(returning: granted)
+                }
             }
         }
     }
 
     /// Observes live changes in iOS Calendar & Reminders (including edits made in Apple's native apps
     /// or synced over iCloud from Mac / Watch) so Meeker stays in lockstep automatically.
-    func startObservingStoreChanges(onChange: @escaping @MainActor () -> Void) {
-        if let existing = changeObserver {
-            NotificationCenter.default.removeObserver(existing)
-        }
-        changeObserver = NotificationCenter.default.addObserver(
-            forName: .EKEventStoreChanged,
-            object: store,
-            queue: .main
-        ) { _ in
-            Task { @MainActor in
-                onChange()
+    /// Registers off the main thread so cold launch never blocks on `EKEventStore()` construction.
+    func startObservingStoreChanges(onChange: @escaping @MainActor @Sendable () -> Void) {
+        queue.async {
+            if let existing = self.changeObserver {
+                NotificationCenter.default.removeObserver(existing)
+                self.changeObserver = nil
+            }
+            let store = self.storeOnQueue()
+            self.changeObserver = NotificationCenter.default.addObserver(
+                forName: .EKEventStoreChanged,
+                object: store,
+                queue: nil
+            ) { _ in
+                Task { @MainActor in
+                    onChange()
+                }
             }
         }
     }
@@ -64,57 +95,86 @@ final class EventKitBridge {
         guard await ensureCalendarAccess() else {
             throw NSError(domain: "MeekerEventKit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Calendar permission not granted."])
         }
-        let event: EKEvent
-        if let existingId = item.appleEventId, let found = store.event(withIdentifier: existingId) {
-            event = found
-        } else {
-            event = EKEvent(eventStore: store)
-            event.calendar = store.defaultCalendarForNewEvents
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    let store = self.storeOnQueue()
+                    let event: EKEvent
+                    if let existingId = item.appleEventId, let found = store.event(withIdentifier: existingId) {
+                        event = found
+                    } else {
+                        event = EKEvent(eventStore: store)
+                        event.calendar = store.defaultCalendarForNewEvents
+                    }
+
+                    event.title = item.title
+                    event.notes = item.notes.isEmpty ? "Captured with Meeker" : item.notes
+                    let start = item.start.flatMap(DateFormatting.parseISO) ?? Date().addingTimeInterval(3600)
+                    let end = item.end.flatMap(DateFormatting.parseISO) ?? start.addingTimeInterval(1800)
+                    event.isAllDay = item.allDay ?? false
+                    event.startDate = start
+                    event.endDate = max(end, start.addingTimeInterval(event.isAllDay ? 0 : 900))
+
+                    try store.save(event, span: .thisEvent)
+                    continuation.resume(returning: event.eventIdentifier)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
-
-        event.title = item.title
-        event.notes = item.notes.isEmpty ? "Captured with Meeker" : item.notes
-        let start = item.start.flatMap(DateFormatting.parseISO) ?? Date().addingTimeInterval(3600)
-        let end = item.end.flatMap(DateFormatting.parseISO) ?? start.addingTimeInterval(1800)
-        event.isAllDay = item.allDay ?? false
-        event.startDate = start
-        event.endDate = max(end, start.addingTimeInterval(event.isAllDay ? 0 : 900))
-
-        try store.save(event, span: .thisEvent)
-        return event.eventIdentifier
     }
 
     func removeCalendarEvent(identifier: String) async {
-        guard await ensureCalendarAccess(),
-              let event = store.event(withIdentifier: identifier) else { return }
-        try? store.remove(event, span: .thisEvent)
+        guard await ensureCalendarAccess() else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                let store = self.storeOnQueue()
+                if let event = store.event(withIdentifier: identifier) {
+                    try? store.remove(event, span: .thisEvent)
+                }
+                continuation.resume()
+            }
+        }
     }
 
-    /// Deterministic local Apple Calendar conflict detector for newly extracted events.
-    func detectLocalConflict(startISO: String?, endISO: String?, allDay: Bool?) -> String? {
+    /// Deterministic local Apple Calendar conflict detector (off-MainActor).
+    func detectLocalConflict(startISO: String?, endISO: String?, allDay: Bool?) async -> String? {
         guard allDay != true,
-              EKEventStore.authorizationStatus(for: .event) == .fullAccess,
+              Self.hasCalendarAuthorization,
               let startISO, let start = DateFormatting.parseISO(startISO) else { return nil }
         let end = endISO.flatMap(DateFormatting.parseISO) ?? start.addingTimeInterval(1800)
-        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-        let overlapping = store.events(matching: predicate).filter { !$0.isAllDay }
-        if let first = overlapping.first {
-            return "Overlaps with \"\(first.title ?? "Calendar event")\""
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let store = self.storeOnQueue()
+                let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+                let overlapping = store.events(matching: predicate).filter { !$0.isAllDay }
+                if let first = overlapping.first {
+                    continuation.resume(returning: "Overlaps with \"\(first.title ?? "Calendar event")\"")
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
         }
-        return nil
     }
 
-    /// Returns timed Apple Calendar events across a window for free-slot calculation.
-    func busyBlocks(from start: Date, to end: Date, excludingIdentifier: String? = nil) -> [BusyBlock] {
-        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess, end > start else { return [] }
-        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-        return store.events(matching: predicate)
-            .filter { !$0.isAllDay && $0.eventIdentifier != excludingIdentifier }
-            .map { BusyBlock(title: $0.title ?? "Calendar event", start: $0.startDate, end: $0.endDate) }
+    /// Returns timed Apple Calendar events across a window for free-slot calculation (off-MainActor).
+    func busyBlocks(from start: Date, to end: Date, excludingIdentifier: String? = nil) async -> [BusyBlock] {
+        guard Self.hasCalendarAuthorization, end > start else { return [] }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let store = self.storeOnQueue()
+                let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+                let blocks = store.events(matching: predicate)
+                    .filter { !$0.isAllDay && $0.eventIdentifier != excludingIdentifier }
+                    .map { BusyBlock(title: $0.title ?? "Calendar event", start: $0.startDate, end: $0.endDate) }
+                continuation.resume(returning: blocks)
+            }
+        }
     }
 
     /// Snapshots ALL real Apple Calendar events (iCloud, Personal, Work, Google, Exchange, subscribed)
     /// across `[yesterday .. +daysAhead]` so Live Companion sees the user's exact device calendar.
+    @MainActor
     func fetchUpcomingCalendarSnapshot(
         daysBack: Int = 1,
         daysAhead: Int = 14
@@ -122,46 +182,52 @@ final class EventKitBridge {
         guard await ensureCalendarAccess() else {
             return ([], [])
         }
-        let cal = Calendar.current
-        let now = Date()
-        let start = cal.startOfDay(for: cal.date(byAdding: .day, value: -daysBack, to: now) ?? now)
-        let end = cal.date(byAdding: .day, value: daysAhead + 1, to: cal.startOfDay(for: now))
-            ?? now.addingTimeInterval(Double(daysAhead + 1) * 86_400)
+        let boxed: UncheckedSendableBox<(events: [[String: Any]], calendarNames: [String])> = await withCheckedContinuation { continuation in
+            queue.async {
+                let store = self.storeOnQueue()
+                let cal = Calendar.current
+                let now = Date()
+                let start = cal.startOfDay(for: cal.date(byAdding: .day, value: -daysBack, to: now) ?? now)
+                let end = cal.date(byAdding: .day, value: daysAhead + 1, to: cal.startOfDay(for: now))
+                    ?? now.addingTimeInterval(Double(daysAhead + 1) * 86_400)
 
-        let allCalendars = store.calendars(for: .event)
-        let calendarNames = Array(Set(allCalendars.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+                let allCalendars = store.calendars(for: .event)
+                let calendarNames = Array(Set(allCalendars.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
 
-        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-        let sorted = store.events(matching: predicate)
-            .sorted { $0.startDate < $1.startDate }
-            .prefix(120)
+                let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+                let sorted = store.events(matching: predicate)
+                    .sorted { $0.startDate < $1.startDate }
+                    .prefix(120)
 
-        let rfc3339Formatter = ISO8601DateFormatter()
-        rfc3339Formatter.timeZone = TimeZone.current
-        rfc3339Formatter.formatOptions = [.withInternetDateTime]
+                let rfc3339Formatter = ISO8601DateFormatter()
+                rfc3339Formatter.timeZone = TimeZone.current
+                rfc3339Formatter.formatOptions = [.withInternetDateTime]
 
-        let serialized: [[String: Any]] = sorted.map { ev in
-            let startStr = ev.isAllDay
-                ? DateFormatting.ymdString(ev.startDate)
-                : rfc3339Formatter.string(from: ev.startDate)
-            let endStr = ev.isAllDay
-                ? DateFormatting.ymdString(ev.endDate)
-                : rfc3339Formatter.string(from: ev.endDate)
-            var dict: [String: Any] = [
-                "title": (ev.title ?? "Untitled Event").trimmingCharacters(in: .whitespacesAndNewlines),
-                "start": startStr,
-                "end": endStr,
-                "allDay": ev.isAllDay,
-                "calendarName": ev.calendar?.title ?? "Apple Calendar",
-                "source": "Apple Calendar",
-            ]
-            if let loc = ev.location?.trimmingCharacters(in: .whitespacesAndNewlines), !loc.isEmpty {
-                dict["location"] = String(loc.prefix(120))
+                let serialized: [[String: Any]] = sorted.map { ev in
+                    let startStr = ev.isAllDay
+                        ? DateFormatting.ymdString(ev.startDate)
+                        : rfc3339Formatter.string(from: ev.startDate)
+                    let endStr = ev.isAllDay
+                        ? DateFormatting.ymdString(ev.endDate)
+                        : rfc3339Formatter.string(from: ev.endDate)
+                    var dict: [String: Any] = [
+                        "title": (ev.title ?? "Untitled Event").trimmingCharacters(in: .whitespacesAndNewlines),
+                        "start": startStr,
+                        "end": endStr,
+                        "allDay": ev.isAllDay,
+                        "calendarName": ev.calendar?.title ?? "Apple Calendar",
+                        "source": "Apple Calendar",
+                    ]
+                    if let loc = ev.location?.trimmingCharacters(in: .whitespacesAndNewlines), !loc.isEmpty {
+                        dict["location"] = String(loc.prefix(120))
+                    }
+                    return dict
+                }
+
+                continuation.resume(returning: UncheckedSendableBox(value: (serialized, calendarNames)))
             }
-            return dict
         }
-
-        return (serialized, calendarNames)
+        return boxed.value
     }
 
     // MARK: - Apple Reminders Full Read & Write (All Lists)
@@ -175,93 +241,134 @@ final class EventKitBridge {
         guard !title.isEmpty else {
             throw NSError(domain: "MeekerEventKit", code: 3, userInfo: [NSLocalizedDescriptionKey: "List name cannot be empty."])
         }
-        if let existing = store.calendars(for: .reminder).first(where: { $0.title.caseInsensitiveCompare(title) == .orderedSame }) {
-            return AppleReminderList(
-                id: existing.calendarIdentifier,
-                title: existing.title,
-                colorHex: Self.hexString(from: existing.cgColor),
-                isDefault: existing.calendarIdentifier == store.defaultCalendarForNewReminders()?.calendarIdentifier,
-                openCount: 0
-            )
-        }
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    let store = self.storeOnQueue()
+                    let defaultId = store.defaultCalendarForNewReminders()?.calendarIdentifier
+                    if let existing = store.calendars(for: .reminder).first(where: { $0.title.caseInsensitiveCompare(title) == .orderedSame }) {
+                        continuation.resume(returning: AppleReminderList(
+                            id: existing.calendarIdentifier,
+                            title: existing.title,
+                            colorHex: Self.hexString(from: existing.cgColor),
+                            isDefault: existing.calendarIdentifier == defaultId,
+                            openCount: 0
+                        ))
+                        return
+                    }
 
-        let newCal = EKCalendar(for: .reminder, eventStore: store)
-        newCal.title = title
-        if let defaultSource = store.defaultCalendarForNewReminders()?.source {
-            newCal.source = defaultSource
-        } else if let icloud = store.sources.first(where: { $0.sourceType == .calDAV }) {
-            newCal.source = icloud
-        } else if let local = store.sources.first(where: { $0.sourceType == .local }) {
-            newCal.source = local
-        } else if let first = store.sources.first {
-            newCal.source = first
+                    let newCal = EKCalendar(for: .reminder, eventStore: store)
+                    newCal.title = title
+                    if let defaultSource = store.defaultCalendarForNewReminders()?.source {
+                        newCal.source = defaultSource
+                    } else if let icloud = store.sources.first(where: { $0.sourceType == .calDAV }) {
+                        newCal.source = icloud
+                    } else if let local = store.sources.first(where: { $0.sourceType == .local }) {
+                        newCal.source = local
+                    } else if let first = store.sources.first {
+                        newCal.source = first
+                    }
+                    try store.saveCalendar(newCal, commit: true)
+                    continuation.resume(returning: AppleReminderList(
+                        id: newCal.calendarIdentifier,
+                        title: newCal.title,
+                        colorHex: Self.hexString(from: newCal.cgColor),
+                        isDefault: false,
+                        openCount: 0
+                    ))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
-        try store.saveCalendar(newCal, commit: true)
-        return AppleReminderList(
-            id: newCal.calendarIdentifier,
-            title: newCal.title,
-            colorHex: Self.hexString(from: newCal.cgColor),
-            isDefault: false,
-            openCount: 0
-        )
     }
 
-    /// Reads all reminders across every Apple Reminders list on the device (and computes live open counts per list).
+    /// Reads all reminders across every Apple Reminders list on the device (and computes live open counts per list)
+    /// completely off the main thread.
     func fetchAllReminders(
         includeCompleted: Bool = false,
         promptIfNeeded: Bool = false
     ) async -> (reminders: [AppleReminderItem], lists: [AppleReminderList]) {
         if promptIfNeeded {
             guard await ensureRemindersAccess() else { return ([], []) }
-        } else if !hasRemindersAuthorization {
+        } else if !Self.hasRemindersAuthorization {
             return ([], [])
         }
 
-        let calendars = store.calendars(for: .reminder)
-        let defaultId = store.defaultCalendarForNewReminders()?.calendarIdentifier
-        let predicate: NSPredicate = includeCompleted
-            ? store.predicateForReminders(in: calendars.isEmpty ? nil : calendars)
-            : store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: calendars.isEmpty ? nil : calendars)
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let store = self.storeOnQueue()
+                let calendars = store.calendars(for: .reminder)
+                let defaultId = store.defaultCalendarForNewReminders()?.calendarIdentifier
+                let calendarMeta: [(id: String, title: String, colorHex: String?, isDefault: Bool)] = calendars.map { cal in
+                    (
+                        id: cal.calendarIdentifier,
+                        title: cal.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                        colorHex: Self.hexString(from: cal.cgColor),
+                        isDefault: cal.calendarIdentifier == defaultId
+                    )
+                }
+                let predicate: NSPredicate = includeCompleted
+                    ? store.predicateForReminders(in: calendars.isEmpty ? nil : calendars)
+                    : store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: calendars.isEmpty ? nil : calendars)
 
-        let rawItems: [AppleReminderItem] = await withCheckedContinuation { continuation in
-            Self.startFetchReminders(store: store, predicate: predicate) { mapped in
-                continuation.resume(returning: mapped)
+                store.fetchReminders(matching: predicate) { ekReminders in
+                    let rawItems = (ekReminders ?? []).map(Self.mapReminder)
+                    var openCounts: [String: Int] = [:]
+                    for item in rawItems where !item.isCompleted {
+                        openCounts[item.listId, default: 0] += 1
+                    }
+
+                    let lists: [AppleReminderList] = calendarMeta
+                        .map { meta in
+                            AppleReminderList(
+                                id: meta.id,
+                                title: meta.title,
+                                colorHex: meta.colorHex,
+                                isDefault: meta.isDefault,
+                                openCount: openCounts[meta.id] ?? 0
+                            )
+                        }
+                        .sorted { lhs, rhs in
+                            if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
+                            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+                        }
+
+                    let sortedReminders = rawItems.sorted { lhs, rhs in
+                        if lhs.isCompleted != rhs.isCompleted { return !lhs.isCompleted }
+                        if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                        let da = lhs.dueDate ?? "9999-99-99"
+                        let db = rhs.dueDate ?? "9999-99-99"
+                        if da != db { return da < db }
+                        return lhs.updatedAt > rhs.updatedAt
+                    }
+
+                    continuation.resume(returning: (sortedReminders, lists))
+                }
             }
         }
+    }
 
-        var openCounts: [String: Int] = [:]
-        for item in rawItems where !item.isCompleted {
-            openCounts[item.listId, default: 0] += 1
-        }
-
-        let lists: [AppleReminderList] = calendars
-            .map { cal in
-                AppleReminderList(
-                    id: cal.calendarIdentifier,
-                    title: cal.title.trimmingCharacters(in: .whitespacesAndNewlines),
-                    colorHex: Self.hexString(from: cal.cgColor),
-                    isDefault: cal.calendarIdentifier == defaultId,
-                    openCount: openCounts[cal.calendarIdentifier] ?? 0
-                )
+    /// Batch-checks which linked Apple Reminder IDs have been marked completed in Apple's native
+    /// Reminders app — runs in one single background EventKit queue pass with zero MainActor IPC.
+    func completedLinkedReminderIds(identifiers: [String]) async -> Set<String> {
+        guard Self.hasRemindersAuthorization, !identifiers.isEmpty else { return [] }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let store = self.storeOnQueue()
+                var completed = Set<String>()
+                for id in identifiers {
+                    if let reminder = store.calendarItem(withIdentifier: id) as? EKReminder, reminder.isCompleted {
+                        completed.insert(id)
+                    }
+                }
+                continuation.resume(returning: completed)
             }
-            .sorted { lhs, rhs in
-                if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
-                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
-            }
-
-        let sortedReminders = rawItems.sorted { lhs, rhs in
-            if lhs.isCompleted != rhs.isCompleted { return !lhs.isCompleted }
-            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
-            let da = lhs.dueDate ?? "9999-99-99"
-            let db = rhs.dueDate ?? "9999-99-99"
-            if da != db { return da < db }
-            return lhs.updatedAt > rhs.updatedAt
         }
-
-        return (sortedReminders, lists)
     }
 
     /// Snapshots open Apple Reminders + list directory for Gemini Live Voice Companion `/ws/live` start.
+    @MainActor
     func fetchRemindersSnapshotForLive(
         defaultListId: String?,
         promptIfNeeded: Bool = true
@@ -294,30 +401,40 @@ final class EventKitBridge {
         guard await ensureRemindersAccess() else {
             throw NSError(domain: "MeekerEventKit", code: 2, userInfo: [NSLocalizedDescriptionKey: "Reminders permission not granted."])
         }
-        let reminder: EKReminder
-        if let existingId = item.appleEventId, let found = store.calendarItem(withIdentifier: existingId) as? EKReminder {
-            reminder = found
-        } else {
-            reminder = EKReminder(eventStore: store)
-            reminder.calendar = resolveReminderCalendar(
-                preferredListId: preferredListId,
-                listName: listName,
-                createIfMissing: false
-            )
-        }
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    let store = self.storeOnQueue()
+                    let reminder: EKReminder
+                    if let existingId = item.appleEventId, let found = store.calendarItem(withIdentifier: existingId) as? EKReminder {
+                        reminder = found
+                    } else {
+                        reminder = EKReminder(eventStore: store)
+                        reminder.calendar = self.resolveReminderCalendarOnQueue(
+                            store: store,
+                            preferredListId: preferredListId,
+                            listName: listName,
+                            createIfMissing: false
+                        )
+                    }
 
-        reminder.title = item.title
-        reminder.notes = item.notes.isEmpty ? nil : item.notes
-        reminder.isCompleted = item.status == .completed
-        reminder.priority = Self.ekPriority(from: item.effectivePriority)
-        if let dueStr = item.dueDate, let dueDate = DateFormatting.parseISO(dueStr) {
-            reminder.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day], from: dueDate)
-        } else {
-            reminder.dueDateComponents = nil
-        }
+                    reminder.title = item.title
+                    reminder.notes = item.notes.isEmpty ? nil : item.notes
+                    reminder.isCompleted = item.status == .completed
+                    reminder.priority = Self.ekPriority(from: item.effectivePriority)
+                    if let dueStr = item.dueDate, let dueDate = DateFormatting.parseISO(dueStr) {
+                        reminder.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day], from: dueDate)
+                    } else {
+                        reminder.dueDateComponents = nil
+                    }
 
-        try store.save(reminder, commit: true)
-        return reminder.calendarItemIdentifier
+                    try store.save(reminder, commit: true)
+                    continuation.resume(returning: reminder.calendarItemIdentifier)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     func createNativeReminder(
@@ -339,21 +456,31 @@ final class EventKitBridge {
             throw NSError(domain: "MeekerEventKit", code: 3, userInfo: [NSLocalizedDescriptionKey: "Reminder title cannot be empty."])
         }
 
-        let targetCalendar = resolveReminderCalendar(
-            preferredListId: listId ?? defaultListId,
-            listName: listName,
-            createIfMissing: createListIfMissing
-        )
-        let reminder = EKReminder(eventStore: store)
-        reminder.calendar = targetCalendar
-        reminder.title = cleanTitle
-        let cleanNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        reminder.notes = cleanNotes.isEmpty ? nil : cleanNotes
-        reminder.priority = Self.ekPriority(from: priority)
-        Self.applyDue(dueDate: dueDate, dueTime: dueTime, to: reminder)
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    let store = self.storeOnQueue()
+                    let targetCalendar = self.resolveReminderCalendarOnQueue(
+                        store: store,
+                        preferredListId: listId ?? defaultListId,
+                        listName: listName,
+                        createIfMissing: createListIfMissing
+                    )
+                    let reminder = EKReminder(eventStore: store)
+                    reminder.calendar = targetCalendar
+                    reminder.title = cleanTitle
+                    let cleanNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                    reminder.notes = cleanNotes.isEmpty ? nil : cleanNotes
+                    reminder.priority = Self.ekPriority(from: priority)
+                    Self.applyDue(dueDate: dueDate, dueTime: dueTime, to: reminder)
 
-        try store.save(reminder, commit: true)
-        return Self.mapReminder(reminder)
+                    try store.save(reminder, commit: true)
+                    continuation.resume(returning: Self.mapReminder(reminder))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     /// Creates multiple native Apple Reminders in a single atomic EventKit commit (ideal for
@@ -373,29 +500,39 @@ final class EventKitBridge {
             throw NSError(domain: "MeekerEventKit", code: 3, userInfo: [NSLocalizedDescriptionKey: "No reminder items provided."])
         }
 
-        let targetCalendar = resolveReminderCalendar(
-            preferredListId: listId ?? defaultListId,
-            listName: listName,
-            createIfMissing: createListIfMissing
-        )
-        var createdReminders: [EKReminder] = []
-        for entry in cleanItems.prefix(40) {
-            let reminder = EKReminder(eventStore: store)
-            reminder.calendar = targetCalendar
-            reminder.title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanNotes = entry.notes.trimmingCharacters(in: .whitespacesAndNewlines)
-            reminder.notes = cleanNotes.isEmpty ? nil : cleanNotes
-            reminder.priority = Self.ekPriority(from: entry.priority)
-            Self.applyDue(dueDate: entry.dueDate, dueTime: entry.dueTime, to: reminder)
-            try store.save(reminder, commit: false)
-            createdReminders.append(reminder)
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    let store = self.storeOnQueue()
+                    let targetCalendar = self.resolveReminderCalendarOnQueue(
+                        store: store,
+                        preferredListId: listId ?? defaultListId,
+                        listName: listName,
+                        createIfMissing: createListIfMissing
+                    )
+                    var createdReminders: [EKReminder] = []
+                    for entry in cleanItems.prefix(40) {
+                        let reminder = EKReminder(eventStore: store)
+                        reminder.calendar = targetCalendar
+                        reminder.title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanNotes = entry.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                        reminder.notes = cleanNotes.isEmpty ? nil : cleanNotes
+                        reminder.priority = Self.ekPriority(from: entry.priority)
+                        Self.applyDue(dueDate: entry.dueDate, dueTime: entry.dueTime, to: reminder)
+                        try store.save(reminder, commit: false)
+                        createdReminders.append(reminder)
+                    }
+                    try store.commit()
+                    let mapped = createdReminders.map { Self.mapReminder($0) }
+                    let resolvedName = targetCalendar?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ?? mapped.first?.listName
+                        ?? "Reminders"
+                    continuation.resume(returning: (mapped, resolvedName))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
-        try store.commit()
-        let mapped = createdReminders.map { Self.mapReminder($0) }
-        let resolvedName = targetCalendar?.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? mapped.first?.listName
-            ?? "Reminders"
-        return (mapped, resolvedName)
     }
 
     func updateNativeReminder(
@@ -413,78 +550,109 @@ final class EventKitBridge {
         guard await ensureRemindersAccess() else {
             throw NSError(domain: "MeekerEventKit", code: 2, userInfo: [NSLocalizedDescriptionKey: "Reminders permission not granted."])
         }
-        guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else {
-            throw NSError(domain: "MeekerEventKit", code: 4, userInfo: [NSLocalizedDescriptionKey: "Reminder not found."])
-        }
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    let store = self.storeOnQueue()
+                    guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else {
+                        throw NSError(domain: "MeekerEventKit", code: 4, userInfo: [NSLocalizedDescriptionKey: "Reminder not found."])
+                    }
 
-        if let title {
-            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { reminder.title = trimmed }
-        }
-        if let notes {
-            let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-            reminder.notes = trimmed.isEmpty ? nil : trimmed
-        }
-        if let priority {
-            reminder.priority = Self.ekPriority(from: priority)
-        }
-        if let isCompleted {
-            reminder.isCompleted = isCompleted
-        }
-        if let listName, !listName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let cal = resolveReminderCalendar(preferredListId: nil, listName: listName, createIfMissing: createListIfMissing) {
-                reminder.calendar = cal
-            }
-        } else if let listId, !listId.isEmpty {
-            if let cal = store.calendars(for: .reminder).first(where: { $0.calendarIdentifier == listId }) {
-                reminder.calendar = cal
-            }
-        }
-        if let dueDateOpt = dueDate {
-            let timeVal: String? = dueTime ?? Self.extractDueTime(from: reminder.dueDateComponents)
-            Self.applyDue(dueDate: dueDateOpt, dueTime: timeVal, to: reminder)
-        } else if let dueTimeOpt = dueTime {
-            let dateVal = Self.extractDueYMD(from: reminder.dueDateComponents)
-            Self.applyDue(dueDate: dateVal, dueTime: dueTimeOpt, to: reminder)
-        }
+                    if let title {
+                        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { reminder.title = trimmed }
+                    }
+                    if let notes {
+                        let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                        reminder.notes = trimmed.isEmpty ? nil : trimmed
+                    }
+                    if let priority {
+                        reminder.priority = Self.ekPriority(from: priority)
+                    }
+                    if let isCompleted {
+                        reminder.isCompleted = isCompleted
+                    }
+                    if let listName, !listName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if let cal = self.resolveReminderCalendarOnQueue(
+                            store: store,
+                            preferredListId: nil,
+                            listName: listName,
+                            createIfMissing: createListIfMissing
+                        ) {
+                            reminder.calendar = cal
+                        }
+                    } else if let listId, !listId.isEmpty {
+                        if let cal = store.calendars(for: .reminder).first(where: { $0.calendarIdentifier == listId }) {
+                            reminder.calendar = cal
+                        }
+                    }
+                    if let dueDateOpt = dueDate {
+                        let timeVal: String? = dueTime ?? Self.extractDueTime(from: reminder.dueDateComponents)
+                        Self.applyDue(dueDate: dueDateOpt, dueTime: timeVal, to: reminder)
+                    } else if let dueTimeOpt = dueTime {
+                        let dateVal = Self.extractDueYMD(from: reminder.dueDateComponents)
+                        Self.applyDue(dueDate: dateVal, dueTime: dueTimeOpt, to: reminder)
+                    }
 
-        try store.save(reminder, commit: true)
-        return Self.mapReminder(reminder)
+                    try store.save(reminder, commit: true)
+                    continuation.resume(returning: Self.mapReminder(reminder))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     func setReminderCompleted(identifier: String, completed: Bool) async {
-        guard await ensureRemindersAccess(),
-              let reminder = store.calendarItem(withIdentifier: identifier) as? EKReminder else { return }
-        reminder.isCompleted = completed
-        try? store.save(reminder, commit: true)
+        guard await ensureRemindersAccess() else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                let store = self.storeOnQueue()
+                if let reminder = store.calendarItem(withIdentifier: identifier) as? EKReminder {
+                    reminder.isCompleted = completed
+                    try? store.save(reminder, commit: true)
+                }
+                continuation.resume()
+            }
+        }
     }
 
     func removeReminder(identifier: String) async {
-        guard await ensureRemindersAccess(),
-              let reminder = store.calendarItem(withIdentifier: identifier) as? EKReminder else { return }
-        try? store.remove(reminder, commit: true)
+        guard await ensureRemindersAccess() else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                let store = self.storeOnQueue()
+                if let reminder = store.calendarItem(withIdentifier: identifier) as? EKReminder {
+                    try? store.remove(reminder, commit: true)
+                }
+                continuation.resume()
+            }
+        }
     }
 
     func deleteNativeReminder(id: String) async throws {
         guard await ensureRemindersAccess() else {
             throw NSError(domain: "MeekerEventKit", code: 2, userInfo: [NSLocalizedDescriptionKey: "Reminders permission not granted."])
         }
-        guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else { return }
-        try store.remove(reminder, commit: true)
-    }
-
-    /// Inspects a linked `EKReminder` for two-way status sync without prompting.
-    func linkedReminderStatus(identifier: String) -> (exists: Bool, isCompleted: Bool) {
-        guard hasRemindersAuthorization else { return (true, false) }
-        guard let reminder = store.calendarItem(withIdentifier: identifier) as? EKReminder else {
-            return (false, false)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    let store = self.storeOnQueue()
+                    if let reminder = store.calendarItem(withIdentifier: id) as? EKReminder {
+                        try store.remove(reminder, commit: true)
+                    }
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
-        return (true, reminder.isCompleted)
     }
 
     // MARK: - Live Companion Device Tool RPC Executor
 
     /// Executes real-time Apple Reminders read/write tools requested by Gemini Live over `/ws/live`.
+    @MainActor
     func executeLiveReminderTool(
         name: String,
         args: [String: Any],
@@ -508,10 +676,15 @@ final class EventKitBridge {
 
             var filtered = all
             if !listFilter.isEmpty {
-                if let matchedCal = resolveReminderCalendar(preferredListId: nil, listName: listFilter, createIfMissing: false) {
-                    filtered = filtered.filter { $0.listId == matchedCal.calendarIdentifier }
+                let normFilter = Self.normalizeListName(listFilter)
+                let matchedListId = lists
+                    .map { (id: $0.id, score: Self.listNameScore(candidate: $0.title, query: normFilter)) }
+                    .filter { $0.score > 0 }
+                    .sorted { $0.score > $1.score }
+                    .first?.id
+                if let matchedListId {
+                    filtered = filtered.filter { $0.listId == matchedListId }
                 } else {
-                    let normFilter = Self.normalizeListName(listFilter)
                     filtered = filtered.filter { Self.listNameScore(candidate: $0.listName, query: normFilter) > 0 }
                 }
             }
@@ -568,7 +741,6 @@ final class EventKitBridge {
                     priority: priority
                 ))
             }
-            // Also accept plain string arrays if the model passes ["milk", "eggs"]
             if parsed.isEmpty, let stringTitles = args["items"] as? [String] {
                 for rawTitle in stringTitles.prefix(40) {
                     let clean = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -726,9 +898,11 @@ final class EventKitBridge {
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - Helpers (Queue-Isolated & Pure Static)
 
-    private func resolveReminderCalendar(
+    /// Must ONLY be called on `self.queue`.
+    private func resolveReminderCalendarOnQueue(
+        store: EKEventStore,
         preferredListId: String?,
         listName: String?,
         createIfMissing: Bool
@@ -745,7 +919,6 @@ final class EventKitBridge {
             }
             if createIfMissing {
                 let newCal = EKCalendar(for: .reminder, eventStore: store)
-                // Strip trailing generic words like " list" when creating a brand new list
                 let cleanNewTitle = rawName.replacingOccurrences(
                     of: #"\s+(?:reminders?|tasks?|list)$"#,
                     with: "",
@@ -850,39 +1023,7 @@ final class EventKitBridge {
             .first?.item
     }
 
-    private nonisolated static func startRequestCalendarAccess(
-        store: EKEventStore,
-        completion: @escaping @Sendable (Bool) -> Void
-    ) {
-        store.requestFullAccessToEvents { granted, _ in
-            completion(granted)
-        }
-    }
-
-    private nonisolated static func startRequestRemindersAccess(
-        store: EKEventStore,
-        completion: @escaping @Sendable (Bool) -> Void
-    ) {
-        store.requestFullAccessToReminders { granted, _ in
-            completion(granted)
-        }
-    }
-
-    /// Invokes `EKEventStore.fetchReminders` from a `nonisolated` synchronous frame so the
-    /// Objective-C completion block does NOT inherit `@MainActor` isolation (EventKit invokes it on
-    /// `com.apple.eventkit.reminders.search`, which otherwise trips Swift 6's main-queue assert).
-    private nonisolated static func startFetchReminders(
-        store: EKEventStore,
-        predicate: NSPredicate,
-        completion: @escaping @Sendable ([AppleReminderItem]) -> Void
-    ) {
-        store.fetchReminders(matching: predicate) { ekReminders in
-            let mapped = (ekReminders ?? []).map(Self.mapReminder)
-            completion(mapped)
-        }
-    }
-
-    private nonisolated static func mapReminder(_ r: EKReminder) -> AppleReminderItem {
+    private static func mapReminder(_ r: EKReminder) -> AppleReminderItem {
         let dueYMD = extractDueYMD(from: r.dueDateComponents)
         let dueTime = extractDueTime(from: r.dueDateComponents)
         let modDate = r.lastModifiedDate ?? r.creationDate ?? Date()
@@ -897,7 +1038,7 @@ final class EventKitBridge {
             dueDate: dueYMD,
             dueTime: dueTime,
             priority: actionPriority(from: r.priority),
-            updatedAt: ISO8601DateFormatter().string(from: modDate)
+            updatedAt: DateFormatting.isoString(modDate)
         )
     }
 
@@ -938,17 +1079,17 @@ final class EventKitBridge {
         }
     }
 
-    private nonisolated static func extractDueYMD(from comps: DateComponents?) -> String? {
+    private static func extractDueYMD(from comps: DateComponents?) -> String? {
         guard let comps, let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
         return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
-    private nonisolated static func extractDueTime(from comps: DateComponents?) -> String? {
+    private static func extractDueTime(from comps: DateComponents?) -> String? {
         guard let comps, let h = comps.hour, let m = comps.minute else { return nil }
         return String(format: "%02d:%02d", h, m)
     }
 
-    private nonisolated static func actionPriority(from ekPriority: Int) -> ActionPriority {
+    private static func actionPriority(from ekPriority: Int) -> ActionPriority {
         switch ekPriority {
         case 1: return .urgent
         case 2...4: return .high
@@ -957,7 +1098,7 @@ final class EventKitBridge {
         }
     }
 
-    private nonisolated static func ekPriority(from priority: ActionPriority) -> Int {
+    private static func ekPriority(from priority: ActionPriority) -> Int {
         switch priority {
         case .urgent: return 1
         case .high: return 3
@@ -975,7 +1116,7 @@ final class EventKitBridge {
         }
     }
 
-    private nonisolated static func hexString(from cgColor: CGColor?) -> String? {
+    private static func hexString(from cgColor: CGColor?) -> String? {
         guard let cgColor else { return nil }
         let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let converted = cgColor.converted(to: srgb, intent: .defaultIntent, options: nil) ?? cgColor
