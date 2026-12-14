@@ -78,6 +78,7 @@ final class MeekerAppModel {
     private let persistQueue = DispatchQueue(label: "com.meeker.persist", qos: .utility)
     private let initializedAt = Date()
     private var whitePaperPollTasks: [String: Task<Void, Never>] = [:]
+    private var liveResearchPollTasks: [String: Task<Void, Never>] = [:]
     private var fullAudioPollTasks: [String: Task<Void, Never>] = [:]
     private var googleSlidesPollTasks: [String: Task<Void, Never>] = [:]
     private var managedBackgroundTasks: [String: UIBackgroundTaskIdentifier] = [:]
@@ -566,6 +567,7 @@ final class MeekerAppModel {
                     }
                 }
                 actionItems = merged
+                resumeBackgroundResearchPollersIfNeeded()
 
                 // Propagate ANY remaining local terminal divergence (.dismissed, .completed, .undone)
                 // straight to Firestore so client and backend converge 100% identically.
@@ -1869,6 +1871,8 @@ final class MeekerAppModel {
         updated.condensedAnswer = nil
         updated.detailedAnswer = nil
         updated.sources = nil
+        liveResearchPollTasks[item.id]?.cancel()
+        liveResearchPollTasks.removeValue(forKey: item.id)
         if let wpId = item.whitePaperId {
             whitePaperPollTasks[wpId]?.cancel()
             whitePaperPollTasks.removeValue(forKey: wpId)
@@ -3823,9 +3827,135 @@ final class MeekerAppModel {
         }
     }
 
+    func navigateToTodayBucket(for item: ActionItem) {
+        switch item.kind {
+        case .searchQuery:
+            requestedTodayBucket = "research"
+        case .calendarEvent:
+            requestedTodayBucket = "events"
+        case .task:
+            requestedTodayBucket = "tasks"
+        }
+        selectedTab = .today
+    }
+
+    /// Called immediately when `LiveCompanionSheet` closes so any queued live research, white paper,
+    /// slides, task, or event is guaranteed visible in Today/Research immediately — plus performs a
+    /// fast background follow-up sync in case the user tapped End right as a tool finished server-side.
+    func handleLiveSessionClosed(liveActions: [ActionItem], hadConversation: Bool) {
+        var queuedBackgroundTitles: [String] = []
+        for item in liveActions {
+            if !actionItems.contains(where: { $0.id == item.id }) {
+                applyLiveActionUpsert(item)
+            } else if item.isBackgroundResearching {
+                startPollingLiveResearch(itemId: item.id)
+            } else if item.isWhitePaperGenerating, let wpId = item.whitePaperId {
+                startPollingWhitePaper(reportId: wpId, itemId: item.id)
+            }
+            if item.isBackgroundResearching || item.isWhitePaperGenerating || item.isGeneratingGoogleSlides {
+                queuedBackgroundTitles.append(item.title)
+            }
+        }
+
+        if let firstTitle = queuedBackgroundTitles.first {
+            let shortTitle = firstTitle.count > 44 ? String(firstTitle.prefix(44)) + "…" : firstTitle
+            if queuedBackgroundTitles.count == 1 {
+                showToast("Running \"\(shortTitle)\" in background — live in Today → Research")
+            } else {
+                showToast("Running \(queuedBackgroundTitles.count) research jobs in background — live in Today → Research")
+            }
+        }
+
+        guard hadConversation else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.checkCloudHealthAndSync(forceIfInFlight: true)
+            // Second quick check in case a server tool or session_saved write landed right after WS close.
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled else { return }
+            await self.checkCloudHealthAndSync(forceIfInFlight: false)
+        }
+    }
+
+    private func resumeBackgroundResearchPollersIfNeeded() {
+        for item in actionItems where item.status != .dismissed && item.status != .undone {
+            if item.isBackgroundResearching && liveResearchPollTasks[item.id] == nil {
+                startPollingLiveResearch(itemId: item.id)
+            } else if item.isWhitePaperGenerating, let wpId = item.whitePaperId, whitePaperPollTasks[wpId] == nil {
+                startPollingWhitePaper(reportId: wpId, itemId: item.id)
+            } else if item.isGeneratingGoogleSlides {
+                let targetId = item.whitePaperId ?? Self.briefSlidesReportId(for: item.id)
+                let isBrief = item.whitePaperId == nil
+                if googleSlidesPollTasks[targetId] == nil {
+                    startPollingGoogleSlides(reportId: targetId, itemId: item.id, isStandaloneBrief: isBrief)
+                }
+            }
+        }
+    }
+
+    private func startPollingLiveResearch(itemId: String) {
+        liveResearchPollTasks[itemId]?.cancel()
+        let bgKey = "meeker-live-research-\(itemId)"
+        beginManagedBackgroundTask(key: bgKey)
+        liveResearchPollTasks[itemId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.liveResearchPollTasks.removeValue(forKey: itemId)
+                self.endManagedBackgroundTask(key: bgKey)
+            }
+            for _ in 0..<60 {
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: .seconds(2.5))
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchAction(id: itemId)
+                    }
+                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.replaceItem(remote)
+                    self.syncLocalBriefingWithCurrentActions()
+                    self.persistAndReloadWidgets()
+
+                    if remote.isWhitePaperGenerating, let wpId = remote.whitePaperId {
+                        self.startPollingWhitePaper(reportId: wpId, itemId: remote.id)
+                        return
+                    }
+                    if remote.status == .completed && !remote.isBackgroundResearching {
+                        self.prefetchResearchAudio(for: remote)
+                        MeekerHaptics.actionApproved()
+                        MeekerNotificationManager.shared.notifyResearchReady(
+                            item: remote,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        self.showToast("Research ready: \"\(remote.title)\"")
+                        return
+                    }
+                    if remote.status == .failed {
+                        MeekerHaptics.warning()
+                        MeekerNotificationManager.shared.notifyJobFailed(
+                            title: "Research Failed",
+                            detail: "\(remote.title): \(remote.error ?? "Search failed.")",
+                            itemId: remote.id,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        self.showToast("Research failed for \"\(remote.title)\"")
+                        return
+                    }
+                    if remote.status == .dismissed || remote.status == .undone {
+                        return
+                    }
+                } catch {
+                    // Keep polling through brief offline blips
+                }
+            }
+        }
+    }
+
     func applyLiveActionUpsert(_ item: ActionItem) {
         let existing = actionItems.first(where: { $0.id == item.id })
         if item.status == .dismissed || item.status == .undone {
+            liveResearchPollTasks[item.id]?.cancel()
+            liveResearchPollTasks.removeValue(forKey: item.id)
             if activeFocusSession?.itemId == item.id {
                 activeFocusSession = nil
             }
@@ -3854,6 +3984,20 @@ final class MeekerAppModel {
         refreshLocalConflicts()
         syncLocalBriefingWithCurrentActions()
         persistAndReloadWidgets()
+
+        if merged.isBackgroundResearching {
+            startPollingLiveResearch(itemId: merged.id)
+        } else {
+            liveResearchPollTasks[merged.id]?.cancel()
+            liveResearchPollTasks.removeValue(forKey: merged.id)
+        }
+        if merged.isWhitePaperGenerating, let wpId = merged.whitePaperId {
+            startPollingWhitePaper(reportId: wpId, itemId: merged.id)
+        }
+        if merged.isGeneratingGoogleSlides {
+            let targetId = merged.whitePaperId ?? Self.briefSlidesReportId(for: merged.id)
+            startPollingGoogleSlides(reportId: targetId, itemId: merged.id, isStandaloneBrief: merged.whitePaperId == nil)
+        }
         if merged.kind == .calendarEvent && merged.status == .scheduled && preferences.syncAppleCalendar {
             let snapshot = merged
             Task {

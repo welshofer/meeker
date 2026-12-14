@@ -876,7 +876,23 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var isWhitePaperGenerating: Bool {
-        whitePaperStatus?.isInProgress == true
+        whitePaperId != nil && whitePaperStatus?.isInProgress == true
+    }
+
+    /// True while a grounded Live Companion / background research search is actively running on Cloud Run
+    /// (distinct from full White Paper Studio generation, which sets `whitePaperId`).
+    public var isBackgroundResearching: Bool {
+        kind == .searchQuery
+            && status != .dismissed
+            && status != .undone
+            && status != .completed
+            && status != .failed
+            && whitePaperId == nil
+            && whitePaperStatus?.isInProgress == true
+    }
+
+    public var isAnyBackgroundJobActive: Bool {
+        isBackgroundResearching || isWhitePaperGenerating || isGeneratingGoogleSlides || isGeneratingFullAudio
     }
 
     public var hasCompletedGoogleDoc: Bool {

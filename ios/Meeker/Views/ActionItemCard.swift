@@ -91,6 +91,35 @@ struct ActionItemCard: View {
                 }
             }
 
+            if item.kind == .searchQuery, (item.isBackgroundResearching || item.isWhitePaperGenerating) {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(MeekerTheme.cobalt)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.whitePaperStage ?? (item.isWhitePaperGenerating ? "Writing white paper..." : "Researching with Google Search..."))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text("Running in the cloud — safe to leave. Updates live when ready.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if let pct = item.whitePaperProgress, item.isWhitePaperGenerating {
+                        Text("\(pct)%")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(MeekerTheme.cobalt)
+                    }
+                }
+                .padding(11)
+                .background(MeekerTheme.cobalt.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(MeekerTheme.cobalt.opacity(0.22), lineWidth: 1)
+                )
+            }
+
             if item.kind == .searchQuery, let condensed = item.condensedAnswer, !condensed.isEmpty {
                 searchAnswerBlock(condensed: condensed)
             }
@@ -161,32 +190,56 @@ struct ActionItemCard: View {
 
     @ViewBuilder
     private var statusPill: some View {
-        switch item.status {
-        case .pending:
-            PillBadge(item.explicitCommand ? "Requested" : "Review", color: MeekerTheme.amber)
-        case .scheduled:
-            PillBadge("Scheduled", systemImage: "checkmark", color: MeekerTheme.cobalt)
-        case .created:
-            PillBadge("Synced", systemImage: "checkmark", color: MeekerTheme.sage)
-        case .completed:
-            if item.kind == .searchQuery {
-                if item.isWhitePaperGenerating {
-                    PillBadge("Writing \(item.whitePaperProgress ?? 0)%", systemImage: "sparkles", color: MeekerTheme.cobalt)
-                } else if item.hasCompletedWhitePaper {
-                    let figs = item.whitePaperFigureCount ?? 0
-                    PillBadge(figs > 0 ? "White Paper · \(figs) figs" : "White Paper", systemImage: "doc.richtext.fill", color: MeekerTheme.amber)
-                } else {
-                    PillBadge("Answered", systemImage: "checkmark.seal.fill", color: MeekerTheme.amber)
-                }
-            } else {
-                PillBadge("Done", systemImage: "checkmark.circle.fill", color: MeekerTheme.sage)
+        if item.isBackgroundResearching {
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(MeekerTheme.cobalt)
+                Text("Researching")
             }
-        case .failed:
-            PillBadge("Failed", systemImage: "exclamationmark.circle", color: MeekerTheme.coral)
-        case .undone:
-            PillBadge("Undone", color: .secondary)
-        case .dismissed:
-            PillBadge("Dismissed", color: .secondary)
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(MeekerTheme.cobalt.opacity(0.14), in: Capsule())
+            .foregroundStyle(MeekerTheme.cobalt)
+        } else if item.isWhitePaperGenerating {
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(MeekerTheme.cobalt)
+                Text("Writing \(item.whitePaperProgress ?? 0)%")
+            }
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(MeekerTheme.cobalt.opacity(0.14), in: Capsule())
+            .foregroundStyle(MeekerTheme.cobalt)
+        } else {
+            switch item.status {
+            case .pending:
+                PillBadge(item.explicitCommand ? "Requested" : "Review", color: MeekerTheme.amber)
+            case .scheduled:
+                PillBadge("Scheduled", systemImage: "checkmark", color: MeekerTheme.cobalt)
+            case .created:
+                PillBadge("Synced", systemImage: "checkmark", color: MeekerTheme.sage)
+            case .completed:
+                if item.kind == .searchQuery {
+                    if item.hasCompletedWhitePaper {
+                        let figs = item.whitePaperFigureCount ?? 0
+                        PillBadge(figs > 0 ? "White Paper · \(figs) figs" : "White Paper", systemImage: "doc.richtext.fill", color: MeekerTheme.amber)
+                    } else {
+                        PillBadge("Answered", systemImage: "checkmark.seal.fill", color: MeekerTheme.amber)
+                    }
+                } else {
+                    PillBadge("Done", systemImage: "checkmark.circle.fill", color: MeekerTheme.sage)
+                }
+            case .failed:
+                PillBadge("Failed", systemImage: "exclamationmark.circle", color: MeekerTheme.coral)
+            case .undone:
+                PillBadge("Undone", color: .secondary)
+            case .dismissed:
+                PillBadge("Dismissed", color: .secondary)
+            }
         }
     }
 
@@ -489,7 +542,7 @@ struct ActionItemCard: View {
     @ViewBuilder
     private var actionButtonsRow: some View {
         HStack(spacing: 8) {
-            if item.status == .pending || item.status == .undone || item.status == .failed {
+            if (item.status == .pending || item.status == .undone || item.status == .failed) && !item.isBackgroundResearching && !item.isWhitePaperGenerating {
                 Button(action: onApprove) {
                     Label(
                         item.kind == .calendarEvent

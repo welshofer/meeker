@@ -1742,6 +1742,22 @@ api.get("/actions", async (req, res) => {
   res.json({ actionItems: items });
 });
 
+api.get("/actions/:id", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const item = await store.getActionItem(userId, req.params.id);
+  if (!item) {
+    res.status(404).json({ error: "Action item not found." });
+    return;
+  }
+  if (item.kind === "searchQuery" && item.status !== "dismissed" && item.status !== "undone") {
+    const reports = await store.listWhitePaperReports(userId, 50).catch(() => []);
+    const [hydrated] = hydrateResearchArtifacts([item], reports);
+    res.json({ item: hydrated });
+    return;
+  }
+  res.json({ item });
+});
+
 const CreateActionSchema = z.object({
   id: z.string().min(1).max(64).optional(),
   kind: z.enum(["calendarEvent", "task", "searchQuery"]),

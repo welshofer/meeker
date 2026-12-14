@@ -2819,4 +2819,59 @@ struct MeekerCoreTests {
             }
         }
     }
+
+    @Test("ActionItem distinguishes background live research from white paper jobs and MeekerAPIClient.fetchAction decodes single item")
+    func backgroundLiveResearchStateAndSingleItemFetch() async throws {
+        let queuedSearch = ActionItem(
+            id: "act_live_res_abc",
+            kind: .searchQuery,
+            title: "2026 hybrid SUVs",
+            status: .pending,
+            whitePaperStatus: .researching,
+            whitePaperStage: "Researching with Google Search...",
+            whitePaperProgress: 20
+        )
+        #expect(queuedSearch.isBackgroundResearching == true)
+        #expect(queuedSearch.isWhitePaperGenerating == false)
+        #expect(queuedSearch.isAnyBackgroundJobActive == true)
+
+        let queuedWhitePaper = ActionItem(
+            id: "act_live_wp_abc",
+            kind: .searchQuery,
+            title: "Quantum error correction",
+            status: .completed,
+            whitePaperId: "wp_act_live_wp_abc",
+            whitePaperStatus: .queued,
+            whitePaperProgress: 4
+        )
+        #expect(queuedWhitePaper.isBackgroundResearching == false)
+        #expect(queuedWhitePaper.isWhitePaperGenerating == true)
+        #expect(queuedWhitePaper.isAnyBackgroundJobActive == true)
+
+        final class SingleActionStub: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url ?? URL(string: "https://meeker.example.run.app/api/actions/act_live_res_abc")!
+                let body = Data(#"{"item":{"id":"act_live_res_abc","userId":"u1","sessionId":"s1","kind":"searchQuery","title":"2026 hybrid SUVs","notes":"","status":"completed","condensedAnswer":"Toyota RAV4 Hybrid leads.","uncertain":false,"explicitCommand":true,"createdAt":"2026-12-14T19:00:00Z","updatedAt":"2026-12-14T19:00:15Z"}}"#.utf8)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SingleActionStub.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+        let fetched = try await client.fetchAction(id: "act_live_res_abc")
+        #expect(fetched.id == "act_live_res_abc")
+        #expect(fetched.status == .completed)
+        #expect(fetched.isBackgroundResearching == false)
+        #expect(fetched.condensedAnswer == "Toyota RAV4 Hybrid leads.")
+    }
 }

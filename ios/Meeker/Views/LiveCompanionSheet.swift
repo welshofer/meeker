@@ -133,11 +133,14 @@ struct LiveCompanionSheet: View {
                 startConnect(preserveTurns: false)
             }
             .onDisappear {
+                let actionsSnapshot = engine.liveActions
+                let hadTurns = !engine.turns.isEmpty || !actionsSnapshot.isEmpty
                 connectTask?.cancel()
                 connectTask = nil
                 camera.stop()
                 camera.tearDownObservers()
                 engine.stop()
+                model.handleLiveSessionClosed(liveActions: actionsSnapshot, hadConversation: hadTurns)
             }
         }
     }
@@ -499,38 +502,108 @@ struct LiveCompanionSheet: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if !engine.liveActions.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("LIVE ACTIONS")
+                            Text("CONFIRMED ASSIGNMENTS & ACTIONS")
                                 .font(.caption2.weight(.bold))
                                 .tracking(1.1)
                                 .foregroundStyle(MeekerTheme.warmGold)
                             ForEach(engine.liveActions) { item in
-                                HStack(spacing: 10) {
-                                    Image(systemName: item.kind.iconName)
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 26, height: 26)
-                                        .background(MeekerTheme.amber.opacity(0.35), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.title)
-                                            .font(.caption.weight(.semibold))
+                                let isBgRunning = item.isAnyBackgroundJobActive
+                                let destinationLabel: String = {
+                                    switch item.kind {
+                                    case .searchQuery: return "Today → Research"
+                                    case .calendarEvent: return "Today → Schedule"
+                                    case .task: return "Today → Tasks"
+                                    }
+                                }()
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: item.kind.iconName)
+                                            .font(.caption.weight(.bold))
                                             .foregroundStyle(.white)
-                                            .lineLimit(2)
-                                        if let sched = item.formattedScheduleLabel {
-                                            Text(sched)
-                                                .font(.caption2)
-                                                .foregroundStyle(.white.opacity(0.72))
+                                            .frame(width: 26, height: 26)
+                                            .background(
+                                                (isBgRunning ? MeekerTheme.cobalt : MeekerTheme.amber).opacity(0.42),
+                                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            )
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.title)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(2)
+                                            if let sched = item.formattedScheduleLabel {
+                                                Text(sched)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.white.opacity(0.72))
+                                            } else if isBgRunning {
+                                                Text("Saved in \(destinationLabel) · Safe to leave")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.white.opacity(0.76))
+                                            } else {
+                                                Text("Saved in \(destinationLabel)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.white.opacity(0.68))
+                                            }
+                                        }
+                                        Spacer(minLength: 4)
+                                        if isBgRunning {
+                                            HStack(spacing: 4) {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                                    .tint(MeekerTheme.warmGold)
+                                                Text(item.isWhitePaperGenerating ? "Writing" : (item.isGeneratingGoogleSlides ? "Slides" : "Queued"))
+                                            }
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(MeekerTheme.cobalt.opacity(0.32), in: Capsule())
+                                            .foregroundStyle(MeekerTheme.warmGold)
+                                        } else {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                Text(item.kind == .searchQuery && item.status == .completed ? "Ready" : item.status.rawValue.capitalized)
+                                            }
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(MeekerTheme.sage.opacity(0.28), in: Capsule())
+                                            .foregroundStyle(.white)
                                         }
                                     }
-                                    Spacer()
-                                    Text(item.status.rawValue.capitalized)
-                                        .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(.white.opacity(0.14), in: Capsule())
-                                        .foregroundStyle(MeekerTheme.warmGold)
+
+                                    HStack(spacing: 8) {
+                                        if isBgRunning {
+                                            Text(item.whitePaperStage ?? "Running in cloud — you can close voice or the app")
+                                                .font(.caption2)
+                                                .foregroundStyle(.white.opacity(0.68))
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 4)
+                                        Button {
+                                            MeekerHaptics.lightTap()
+                                            model.navigateToTodayBucket(for: item)
+                                            dismiss()
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Text(item.kind == .searchQuery ? "Open Research" : "View")
+                                                Image(systemName: "arrow.right")
+                                                    .font(.system(size: 9, weight: .bold))
+                                            }
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .background(.white.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(MeekerTheme.warmGold)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
                                 .padding(10)
-                                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke((isBgRunning ? MeekerTheme.warmGold : MeekerTheme.sage).opacity(0.32), lineWidth: 1)
+                                )
                             }
                         }
                     }

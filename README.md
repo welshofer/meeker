@@ -197,7 +197,7 @@ make cloud-install
 make cloud-check
 cd cloud && npm run build && cd ..
 
-# Run all 66 MeekerCore Swift unit tests
+# Run all 67 MeekerCore Swift unit tests
 make ios-test
 
 # Verify iOS App + Widgets compile cleanly (no signing needed)
@@ -287,7 +287,7 @@ meeker/
 │   ├── Meeker/             # App views, Live Voice/Camera engine, EventKit bridge, PDF/Audio/Auth services
 │   ├── MeekerWidgets/      # Home Screen, Lock Screen, Control Center & Dynamic Island Live Activities
 │   ├── SharedIntents/      # Shared AppIntents powering Widgets & Siri Shortcuts
-│   ├── Packages/MeekerCore/# Platform-independent Swift 6 domain models, API client, sync merger & 66 tests
+│   ├── Packages/MeekerCore/# Platform-independent Swift 6 domain models, API client, sync merger & 67 tests
 │   └── project.yml         # Canonical XcodeGen spec
 ├── firebase/               # Firestore security rules, composite indexes & Firebase config
 ├── terraform/              # Infrastructure-as-Code for GCP APIs, Firestore, IAM & Artifact Registry

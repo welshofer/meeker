@@ -668,6 +668,13 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: Res.self).actionItems
     }
 
+    public func fetchAction(id: String) async throws -> ActionItem {
+        struct Res: Decodable { let item: ActionItem }
+        let encodedId = encodePathSegment(id)
+        let req = try makeRequest(path: "/api/actions/\(encodedId)")
+        return try await perform(req, as: Res.self).item
+    }
+
     public func fetchPreferences() async throws -> UserPreferences {
         let req = try makeRequest(path: "/api/preferences")
         return try await perform(req, as: UserPreferences.self)

@@ -21,8 +21,9 @@ import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import { briefSlidesReportIdForItem, verifyAuthHeaders, type DataStore } from "./firebase";
 import { ingestTranscriptToMemoryBank, retrieveFromMemoryBank } from "./memory";
 import { normalizeReportStyle } from "./report-html";
+import { notifyUserJobCompletePush } from "./push-notifications";
 import { normalizeSlideDeckMode, startGoogleSlidesJob } from "./slides-studio";
-import { extractUniqueGroundingSources, resolveGroundingSources } from "./whitepaper";
+import { extractUniqueGroundingSources, resolveGroundingSources, startWhitePaperJob } from "./whitepaper";
 import {
   detectCalendarConflicts,
   gcalCreateEvent,
@@ -228,13 +229,22 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
   {
     name: "run_research",
-    description: "Run live Google Search grounded research and save a richly formatted Markdown + PDF-ready report into the user's Research tab.",
+    description:
+      "Queue and run live Google Search grounded research (or a full illustrated White Paper with charts & Nano Banana visuals) in the background, immediately saving the assignment to the user's Research tab so they can keep chatting, leave the voice session, or close the app. ALWAYS call this tool whenever the user asks to research, investigate, compare, look up deeply, or write a white paper/report on any topic.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
       properties: {
-        query: { type: Type.STRING, description: "Specific research question or comparison" },
-        depth: { type: Type.STRING, description: "Optional: brief, deepDive, or compare (defaults to brief)" },
+        query: { type: Type.STRING, description: "Specific research question, topic, or comparison" },
+        depth: {
+          type: Type.STRING,
+          description:
+            "Optional: brief (default), deepDive, compare, or whitepaper (use whitepaper whenever the user asks for a white paper, full research paper, or illustrated report).",
+        },
+        style: {
+          type: Type.STRING,
+          description: "Optional visual style for whitepaper mode: editorial, consulting, academic, technical, or minimalist.",
+        },
       },
       required: ["query"],
     },
@@ -803,8 +813,9 @@ export function buildLiveSystemInstruction(opts: {
     `- BATCH & MULTI-LIST WRITES: Whenever the user asks to add a reminder or multiple items to a specific Apple Reminders list — such as creating a dinner recipe and following up with \"now add that to my Trader Joe's grocery list as tasks\" — call \`create_apple_reminders\` ONCE with ALL individual items/ingredients in \`items[]\` and the exact \`list_name\` (e.g. \"Trader Joe's\"). Use the user's default list (${opts.defaultReminderListName || "Reminders"}) if no list is named.`,
     "- When calling a tool, acknowledge briefly if needed and let non-blocking tools run smoothly.",
     "- If schedule_event returns a conflict with a suggestedStartISO, tell the user clearly what overlaps and ask if they want the suggested free slot; once they say yes, call schedule_event again with that free slot (or resolve_conflict).",
-    "- When you run_research, speak the concise 1–2 sentence takeaway aloud and mention the full formatted report & PDF are saved in their Research tab.",
-    "- GOOGLE SLIDES STUDIO: Whenever the user asks to turn a research paper or brief into slides or a presentation deck, call `create_google_slides_deck` with their topic (or omit topic_query for the latest paper) and confirm that Meeker is generating their Nano Banana slide deck in the background.",
+    "- RESEARCH ASSIGNMENTS (ALWAYS CALL run_research): Whenever the user asks you to research a topic, investigate something, compare options, kick off research, or write a white paper/report, you MUST call `run_research` immediately (set `depth: \"whitepaper\"` if they ask for a white paper, full paper, or illustrated report; `\"deepDive\"` for a deep dive; `\"compare\"` for a comparison; `\"brief\"` otherwise). NEVER answer a research assignment from memory or silent web search without calling `run_research`, because `run_research` creates the durable assignment in their Research tab.",
+    "- INSTANT RECEIPT CONFIRMATION: `run_research` queues the assignment in Firestore right away and returns `status: \"queued\"` immediately while running in the background. As soon as `run_research` returns, confirm receipt aloud in 1–2 crisp sentences: name the exact topic, tell them it's already saved in their Research tab running in the background, and reassure them they can keep chatting, end the conversation, or even leave the app and Meeker will update their Research tab and notify them when it's ready.",
+    "- GOOGLE SLIDES STUDIO: Whenever the user asks to turn a research paper or brief into slides or a presentation deck, call `create_google_slides_deck` with their topic (or omit topic_query for the latest paper) and confirm that Meeker has queued their Nano Banana slide deck in the background and it is safe to leave the conversation.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
       : "- If the user wants you to read a whiteboard, flyer, or receipt, remind them they can tap the Camera button below.",
@@ -882,6 +893,12 @@ interface LiveToolContext {
   defaultReminderListName?: string;
   invokeDeviceTool?: (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   startSlidesJob?: typeof startGoogleSlidesJob;
+  startWhitePaper?: typeof startWhitePaperJob;
+  runGroundedResearch?: (
+    query: string,
+    depth: ResearchDepth,
+  ) => Promise<{ condensed: string; inDepth: string; sources: Array<{ title: string; uri: string }> }>;
+  notifyResearchPush?: typeof notifyUserJobCompletePush;
 }
 
 export async function executeLiveToolCall(
@@ -1304,38 +1321,147 @@ export async function executeLiveToolCall(
   if (name === "run_research") {
     const query = String(args.query || "").trim();
     if (!query) return { error: "Missing research query." };
-    const rawDepth = String(args.depth || "brief");
-    const depth: ResearchDepth = rawDepth === "deep" || rawDepth === "deepDive" ? "deep" : rawDepth === "compare" ? "compare" : "brief";
-    const prompt = buildResearchPrompt(query, depth);
-    const response = await askAgent(groundedSearcher, prompt, { userId: ctx.userId });
-    const rawSources = extractUniqueGroundingSources(response.grounding);
-    const sources = await resolveGroundingSources(rawSources, 12);
-    const { condensed, inDepth } = splitTiers(response.text || "");
+    const rawDepth = String(args.depth || "brief").trim().toLowerCase();
+    const wantsWhitePaper =
+      rawDepth === "whitepaper" ||
+      rawDepth === "white_paper" ||
+      rawDepth === "white-paper" ||
+      rawDepth === "paper" ||
+      rawDepth === "report" ||
+      Boolean(args.white_paper) ||
+      Boolean(args.whitePaper);
+    const depth: ResearchDepth =
+      rawDepth === "deep" || rawDepth === "deepdive" || rawDepth === "deep_dive"
+        ? "deep"
+        : rawDepth === "compare" || rawDepth === "comparison"
+          ? "compare"
+          : "brief";
+    const requestedStyle: ReportStyle = normalizeReportStyle(
+      typeof args.style === "string" && args.style.trim() ? args.style.trim() : ctx.prefs.reportStyle,
+    );
 
-    const record: ActionItemRecord = {
-      id: `act_live_res_${crypto.randomUUID().slice(0, 8)}`,
+    const actionId = `act_live_res_${crypto.randomUUID().slice(0, 8)}`;
+    const initialRecord: ActionItemRecord = {
+      id: actionId,
       userId: ctx.userId,
       sessionId: ctx.sessionId,
       kind: "searchQuery",
       title: query,
       notes: "",
-      status: "completed",
-      condensedAnswer: condensed,
-      detailedAnswer: inDepth,
-      sources,
+      status: wantsWhitePaper ? "completed" : "pending",
+      whitePaperStatus: wantsWhitePaper ? "queued" : "researching",
+      whitePaperStage: wantsWhitePaper
+        ? "Queued white paper studio..."
+        : depth === "compare"
+          ? "Comparing sources with Google Search..."
+          : depth === "deep"
+            ? "Running deep grounded research..."
+            : "Researching with Google Search...",
+      whitePaperProgress: wantsWhitePaper ? 4 : 20,
       uncertain: false,
       explicitCommand: true,
       createdAt: now,
       updatedAt: now,
     };
-    await ctx.store.upsertActionItem(record);
-    ctx.touchedActionIds.add(record.id);
-    ctx.emitToClient({ type: "action_upsert", item: record });
+
+    // Persist immediately BEFORE any LLM call so the assignment exists in Firestore and iOS Research tab
+    // within ~150 ms — even if the user immediately closes Live Companion or leaves the app.
+    await ctx.store.upsertActionItem(initialRecord);
+    ctx.touchedActionIds.add(initialRecord.id);
+
+    if (wantsWhitePaper) {
+      const startWp = ctx.startWhitePaper || startWhitePaperJob;
+      const queued = await startWp({
+        store: ctx.store,
+        userId: ctx.userId,
+        item: initialRecord,
+        style: requestedStyle,
+      });
+      ctx.emitToClient({ type: "action_upsert", item: queued.item });
+      return {
+        status: "queued",
+        mode: "whitepaper",
+        id: queued.item.id,
+        reportId: queued.report.id,
+        title: query,
+        style: requestedStyle,
+        safeToLeave: true,
+        message: `White paper assignment received and saved in your Research tab for "${query}". Meeker is running multi-track research and Nano Banana visuals in the background — you can stay and chat, end this voice session, or leave the app and Meeker will update your Research tab and notify you when it's ready.`,
+      };
+    }
+
+    ctx.emitToClient({ type: "action_upsert", item: initialRecord });
+
+    const executeSearch =
+      ctx.runGroundedResearch ||
+      (async (q: string, d: ResearchDepth) => {
+        const prompt = buildResearchPrompt(q, d);
+        const response = await askAgent(groundedSearcher, prompt, { userId: ctx.userId });
+        const rawSources = extractUniqueGroundingSources(response.grounding);
+        const sources = await resolveGroundingSources(rawSources, 12);
+        const { condensed, inDepth } = splitTiers(response.text || "");
+        return { condensed, inDepth, sources };
+      });
+    const sendPush = ctx.notifyResearchPush || notifyUserJobCompletePush;
+
+    // Detached background execution: survives WebSocket close on Cloud Run (--no-cpu-throttling).
+    void (async () => {
+      try {
+        const { condensed, inDepth, sources } = await executeSearch(query, depth);
+        const latest = await ctx.store.getActionItem(ctx.userId, initialRecord.id).catch(() => null);
+        if (latest && (latest.status === "dismissed" || latest.status === "undone")) {
+          return;
+        }
+        const completed = await ctx.store.updateActionItem(ctx.userId, initialRecord.id, {
+          status: "completed",
+          condensedAnswer: condensed,
+          detailedAnswer: inDepth,
+          sources,
+          whitePaperStatus: undefined,
+          whitePaperStage: undefined,
+          whitePaperProgress: undefined,
+          error: undefined,
+        });
+        if (completed) {
+          ctx.emitToClient({ type: "action_upsert", item: completed });
+        }
+        const cleanBody = (condensed || "Your grounded research report is ready.")
+          .replace(/[*_`#]/g, "")
+          .trim()
+          .slice(0, 180);
+        void sendPush(ctx.store, ctx.userId, {
+          title: "Research Ready",
+          subtitle: query.slice(0, 100),
+          body: cleanBody || "Tap to read your grounded research report.",
+          deepLink: `meeker://research?id=${encodeURIComponent(initialRecord.id)}`,
+          threadId: "meeker-research",
+          category: "MEEKER_RESEARCH",
+        });
+      } catch (err: any) {
+        const latest = await ctx.store.getActionItem(ctx.userId, initialRecord.id).catch(() => null);
+        if (latest && (latest.status === "dismissed" || latest.status === "undone")) {
+          return;
+        }
+        const failed = await ctx.store.updateActionItem(ctx.userId, initialRecord.id, {
+          status: "failed",
+          whitePaperStatus: undefined,
+          whitePaperStage: undefined,
+          whitePaperProgress: undefined,
+          error: String(err?.message || "Research request failed").slice(0, 240),
+        });
+        if (failed) {
+          ctx.emitToClient({ type: "action_upsert", item: failed });
+        }
+      }
+    })();
+
     return {
-      status: "completed",
-      id: record.id,
-      summary: condensed,
-      sourceCount: sources.length,
+      status: "queued",
+      mode: depth,
+      id: initialRecord.id,
+      title: query,
+      safeToLeave: true,
+      message: `Research assignment received and saved in your Research tab for "${query}". Meeker is running Google Search grounding in the background right now — you can keep chatting, end this conversation, or leave the app, and your report will appear automatically in Today → Research.`,
     };
   }
 
@@ -2453,6 +2579,98 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(briefSlides.status, "started");
     assert.equal(slideCalls[1].reportId, briefSlidesReportIdForItem("act_brief_tokyo"));
     assert.equal(slideCalls[1].hasFallback, true);
+
+    // Verify instant-ack detached run_research (brief): immediate queued receipt + background completion + push
+    let resolveBgSearch!: (val: { condensed: string; inDepth: string; sources: Array<{ title: string; uri: string }> }) => void;
+    const bgSearchPromise = new Promise<{ condensed: string; inDepth: string; sources: Array<{ title: string; uri: string }> }>(
+      res => { resolveBgSearch = res; },
+    );
+    const pushPayloads: Array<{ title: string; deepLink: string }> = [];
+    const emittedBefore = emitted.length;
+    const queuedResearch = await executeLiveToolCall("run_research", { query: "2026 hybrid SUVs comparison", depth: "compare" }, {
+      ...ctx,
+      runGroundedResearch: async () => await bgSearchPromise,
+      notifyResearchPush: async (_s, _u, payload) => {
+        pushPayloads.push({ title: payload.title, deepLink: payload.deepLink });
+        return 1;
+      },
+    });
+    assert.equal(queuedResearch.status, "queued");
+    assert.equal(queuedResearch.safeToLeave, true);
+    const queuedId = String(queuedResearch.id);
+    const immediateItem = await store.getActionItem("u_live", queuedId);
+    assert.equal(immediateItem?.status, "pending");
+    assert.equal(immediateItem?.whitePaperStatus, "researching");
+    assert.ok(emitted.slice(emittedBefore).some(e => e.type === "action_upsert" && (e.item as any)?.id === queuedId));
+
+    // Complete background search after caller has already moved on
+    resolveBgSearch({
+      condensed: "Toyota RAV4 Hybrid and Honda CR-V Hybrid lead 2026 reliability.",
+      inDepth: "## Comparison\nDetailed hybrid SUV metrics.",
+      sources: [{ title: "Consumer Reports", uri: "https://example.com/hybrids" }],
+    });
+    await new Promise(r => setTimeout(r, 20));
+    const finishedItem = await store.getActionItem("u_live", queuedId);
+    assert.equal(finishedItem?.status, "completed");
+    assert.equal(finishedItem?.whitePaperStatus, undefined);
+    assert.ok(finishedItem?.condensedAnswer?.includes("RAV4"));
+    assert.equal(pushPayloads.length, 1);
+    assert.ok(pushPayloads[0].deepLink.includes(queuedId));
+
+    // Verify tombstone cancellation safety: dismissing while researching never resurrects
+    let resolveCancelSearch!: (val: { condensed: string; inDepth: string; sources: Array<{ title: string; uri: string }> }) => void;
+    const cancelSearchPromise = new Promise<{ condensed: string; inDepth: string; sources: Array<{ title: string; uri: string }> }>(
+      res => { resolveCancelSearch = res; },
+    );
+    const cancelledResearch = await executeLiveToolCall("run_research", { query: "Cancelled topic" }, {
+      ...ctx,
+      runGroundedResearch: async () => await cancelSearchPromise,
+      notifyResearchPush: async () => 0,
+    });
+    const cancelledId = String(cancelledResearch.id);
+    await store.updateActionItem("u_live", cancelledId, { status: "dismissed" });
+    resolveCancelSearch({ condensed: "Should not overwrite", inDepth: "Ignored", sources: [] });
+    await new Promise(r => setTimeout(r, 20));
+    const afterCancel = await store.getActionItem("u_live", cancelledId);
+    assert.equal(afterCancel?.status, "dismissed");
+
+    // Verify run_research(depth: "whitepaper") immediately queues White Paper Studio
+    let wpCalled = false;
+    const wpQueued = await executeLiveToolCall("run_research", { query: "Quantum error correction 2026", depth: "whitepaper", style: "academic" }, {
+      ...ctx,
+      startWhitePaper: async opts => {
+        wpCalled = true;
+        const wpItem = { ...opts.item, whitePaperId: "wp_quantum", whitePaperStatus: "queued" as const, whitePaperProgress: 4 };
+        await store.upsertActionItem(wpItem);
+        return {
+          item: wpItem,
+          report: {
+            id: "wp_quantum",
+            userId: opts.userId,
+            actionItemId: opts.item.id,
+            query: opts.item.title,
+            title: opts.item.title,
+            abstract: "",
+            markdown: "",
+            sources: [],
+            assets: [],
+            style: "academic",
+            engine: "pending",
+            status: "queued",
+            stageLabel: "Queued white paper studio...",
+            progressPercent: 4,
+            wordCount: 0,
+            estimatedReadMinutes: 1,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+        };
+      },
+    });
+    assert.equal(wpCalled, true);
+    assert.equal(wpQueued.status, "queued");
+    assert.equal(wpQueued.mode, "whitepaper");
+    assert.equal(wpQueued.reportId, "wp_quantum");
 
     console.log("live-companion.ts: all checks passed!");
   })();
