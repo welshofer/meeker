@@ -22,6 +22,7 @@ import { briefSlidesReportIdForItem, verifyAuthHeaders, type DataStore } from ".
 import { ingestTranscriptToMemoryBank, retrieveFromMemoryBank } from "./memory";
 import { normalizeReportStyle } from "./report-html";
 import { startGoogleSlidesJob } from "./slides-studio";
+import { extractUniqueGroundingSources, resolveGroundingSources } from "./whitepaper";
 import {
   detectCalendarConflicts,
   gcalCreateEvent,
@@ -36,6 +37,7 @@ import {
   deriveSessionTitle,
   isAutoExecutable,
   rankPriorityTasks,
+  resolvePublicBaseUrl,
   splitTiers,
   type ResearchDepth,
 } from "../utils/server-utils";
@@ -1302,16 +1304,8 @@ export async function executeLiveToolCall(
     const depth: ResearchDepth = rawDepth === "deep" || rawDepth === "deepDive" ? "deep" : rawDepth === "compare" ? "compare" : "brief";
     const prompt = buildResearchPrompt(query, depth);
     const response = await askAgent(groundedSearcher, prompt, { userId: ctx.userId });
-    const rawChunks: any[] = response.grounding?.groundingChunks || [];
-    const seenUris = new Set<string>();
-    const sources: Array<{ uri: string; title: string }> = [];
-    for (const c of rawChunks) {
-      const uri = c?.web?.uri;
-      if (typeof uri === "string" && uri && !seenUris.has(uri)) {
-        seenUris.add(uri);
-        sources.push({ uri, title: String(c?.web?.title || uri) });
-      }
-    }
+    const rawSources = extractUniqueGroundingSources(response.grounding);
+    const sources = await resolveGroundingSources(rawSources, 12);
     const { condensed, inDepth } = splitTiers(response.text || "");
 
     const record: ActionItemRecord = {
@@ -1575,11 +1569,7 @@ export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore)
   });
 
   wss.on("connection", (ws: WebSocket, req: IncomingMessage, auth: { userId: string; googleAccessToken?: string }) => {
-    const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
-    const rawProto = String(req.headers["x-forwarded-proto"] || "https").split(",")[0].trim();
-    const effectiveProto = rawHost.endsWith(".run.app") ? "https" : (rawProto || "http");
-    const publicBaseUrl = process.env.PUBLIC_BASE_URL
-      || (rawHost ? `${effectiveProto}://${rawHost}` : "http://127.0.0.1:8080");
+    const publicBaseUrl = resolvePublicBaseUrl(req.headers);
     const sessionId = `sess_live_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
     let liveSession: Session | null = null;
     let isClosing = false;

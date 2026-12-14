@@ -513,6 +513,46 @@ export interface FallbackWhitePaperSeed {
   estimatedReadMinutes?: number;
 }
 
+export async function hydrateFallbackWhitePaperReport(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  fallbackReport?: FallbackWhitePaperSeed;
+  purpose: string;
+}): Promise<WhitePaperReport | null> {
+  const { store, userId, reportId, fallbackReport, purpose } = opts;
+  const existing = await store.getWhitePaperReport(userId, reportId);
+  if (existing || !fallbackReport || fallbackReport.markdown.trim().length < 40) {
+    return existing;
+  }
+  const nowSeed = new Date().toISOString();
+  const wc = fallbackReport.wordCount || fallbackReport.markdown.trim().split(/\s+/).length;
+  const hydrated = await store.upsertWhitePaperReport({
+    id: reportId,
+    userId,
+    actionItemId: fallbackReport.actionItemId || reportId.replace(/^wp_/, ""),
+    query: fallbackReport.query || fallbackReport.title,
+    title: fallbackReport.title,
+    subtitle: fallbackReport.subtitle,
+    abstract: fallbackReport.abstract || "",
+    keyMetrics: fallbackReport.keyMetrics,
+    markdown: fallbackReport.markdown,
+    sources: fallbackReport.sources || [],
+    assets: [],
+    style: normalizeReportStyle(fallbackReport.style),
+    engine: "vertex-adk-multi-agent",
+    status: "completed",
+    stageLabel: "Complete",
+    progressPercent: 100,
+    wordCount: wc,
+    estimatedReadMinutes: fallbackReport.estimatedReadMinutes || Math.max(1, Math.round(wc / 220)),
+    createdAt: nowSeed,
+    updatedAt: nowSeed,
+  });
+  console.log(`[whitepaper] Hydrated report ${reportId} under user ${userId} for ${purpose}`);
+  return hydrated;
+}
+
 export async function startFullWhitePaperAudioJob(opts: {
   store: DataStore;
   userId: string;
@@ -522,34 +562,13 @@ export async function startFullWhitePaperAudioJob(opts: {
   fallbackReport?: FallbackWhitePaperSeed;
 }): Promise<WhitePaperReport> {
   const { store, userId, reportId, force, fallbackReport } = opts;
-  let report = await store.getWhitePaperReport(userId, reportId);
-  if (!report && fallbackReport && fallbackReport.markdown.trim().length >= 40) {
-    const nowSeed = new Date().toISOString();
-    const wc = fallbackReport.wordCount || fallbackReport.markdown.trim().split(/\s+/).length;
-    report = await store.upsertWhitePaperReport({
-      id: reportId,
-      userId,
-      actionItemId: fallbackReport.actionItemId || reportId.replace(/^wp_/, ""),
-      query: fallbackReport.query || fallbackReport.title,
-      title: fallbackReport.title,
-      subtitle: fallbackReport.subtitle,
-      abstract: fallbackReport.abstract || "",
-      keyMetrics: fallbackReport.keyMetrics,
-      markdown: fallbackReport.markdown,
-      sources: fallbackReport.sources || [],
-      assets: [],
-      style: normalizeReportStyle(fallbackReport.style),
-      engine: "vertex-adk-multi-agent",
-      status: "completed",
-      stageLabel: "Complete",
-      progressPercent: 100,
-      wordCount: wc,
-      estimatedReadMinutes: fallbackReport.estimatedReadMinutes || Math.max(1, Math.round(wc / 220)),
-      createdAt: nowSeed,
-      updatedAt: nowSeed,
-    });
-    console.log(`[whitepaper-extras] Hydrated cached report ${reportId} under user ${userId} for full audio rendering`);
-  }
+  const report = await hydrateFallbackWhitePaperReport({
+    store,
+    userId,
+    reportId,
+    fallbackReport,
+    purpose: "full audio rendering",
+  });
   if (!report) throw new Error("White paper report not found");
   if (report.status !== "completed") {
     throw new Error("Wait until the white paper finishes generating before rendering full audio.");

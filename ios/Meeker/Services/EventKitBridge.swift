@@ -166,29 +166,6 @@ final class EventKitBridge {
 
     // MARK: - Apple Reminders Full Read & Write (All Lists)
 
-    func fetchReminderLists(promptIfNeeded: Bool = false) async -> [AppleReminderList] {
-        if promptIfNeeded {
-            guard await ensureRemindersAccess() else { return [] }
-        } else if !hasRemindersAuthorization {
-            return []
-        }
-        let defaultId = store.defaultCalendarForNewReminders()?.calendarIdentifier
-        return store.calendars(for: .reminder)
-            .map { cal in
-                AppleReminderList(
-                    id: cal.calendarIdentifier,
-                    title: cal.title.trimmingCharacters(in: .whitespacesAndNewlines),
-                    colorHex: Self.hexString(from: cal.cgColor),
-                    isDefault: cal.calendarIdentifier == defaultId,
-                    openCount: 0
-                )
-            }
-            .sorted { lhs, rhs in
-                if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
-                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
-            }
-    }
-
     /// Creates a new native Apple Reminders list (e.g. "Meeker" or "Groceries") in the user's primary Reminders source.
     func createReminderList(named rawTitle: String) async throws -> AppleReminderList {
         guard await ensureRemindersAccess() else {

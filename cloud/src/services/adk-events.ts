@@ -1,4 +1,4 @@
-// Immutable append-only ADK event hub (in-memory ring buffer + SSE subscribers + optional Firestore sync).
+// Immutable append-only ADK event hub (in-memory ring buffer + tenant-isolated SSE subscribers).
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createEvent, createEventActions, toStructuredEvents, EventType, type Event as AdkEvent } from "@google/adk";
@@ -6,7 +6,6 @@ import { createEvent, createEventActions, toStructuredEvents, EventType, type Ev
 export { createEvent, createEventActions, type AdkEvent };
 
 type AdkEventListener = (event: AdkEvent) => void;
-type PersistHook = (event: AdkEvent) => Promise<void>;
 
 const STRUCTURED_TYPES: [string, EventType[]][] = [
   ["tool_call", [EventType.TOOL_CALL]],
@@ -53,11 +52,6 @@ const MAX_HISTORY = 400;
 export class AdkEventStream {
   private listeners = new Set<AdkEventListener>();
   private history: AdkEvent[] = [];
-  private persistHook: PersistHook | null = null;
-
-  setPersistHook(hook: PersistHook | null): void {
-    this.persistHook = hook;
-  }
 
   emit(event: AdkEvent, userId?: string): AdkEvent {
     let tagged = event;
@@ -73,9 +67,6 @@ export class AdkEventStream {
     }
     this.history.unshift(tagged);
     if (this.history.length > MAX_HISTORY) this.history.length = MAX_HISTORY;
-    if (this.persistHook) {
-      this.persistHook(tagged).catch(err => console.warn("[adk-events] Persist hook failed:", err?.message || err));
-    }
     for (const listener of this.listeners) {
       try { listener(tagged); } catch (err) { console.warn("[adk-events] Listener error:", err); }
     }
@@ -118,7 +109,6 @@ export class AdkEventStream {
 
 const stream = new AdkEventStream();
 
-export const setAdkEventPersistHook = (hook: PersistHook | null) => stream.setPersistHook(hook);
 export const emitAdkEvent = (event: AdkEvent, userId?: string) => stream.emit(event, userId);
 export const subscribeToAdkEvents = (listener: AdkEventListener, options?: { userId?: string }) =>
   stream.subscribe(listener, options);

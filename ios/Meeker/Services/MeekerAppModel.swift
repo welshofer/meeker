@@ -238,10 +238,6 @@ final class MeekerAppModel {
 
     // MARK: - Lifecycle & Sync
 
-    func reloadFromSharedStore() {
-        applyState(store.load())
-    }
-
     func handleAppBecameActive() {
         let diskState = store.load()
         if diskState.stateVersion > lastAppliedStoreVersion {
@@ -2588,13 +2584,6 @@ final class MeekerAppModel {
         }
     }
 
-    func cachedFullAudioFileURL(for report: WhitePaperReport) -> URL? {
-        guard report.hasCompletedFullAudio else { return nil }
-        let url = fullAudioDiskURL(for: report)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return url
-    }
-
     /// Downloads (or returns cached) full white paper M4A/WAV file ready for offline playback or saving to Files.
     func downloadFullWhitePaperAudioFile(report: WhitePaperReport) async throws -> URL {
         let localURL = fullAudioDiskURL(for: report)
@@ -3333,10 +3322,6 @@ final class MeekerAppModel {
         dismissUndoClearBanner()
         transcript = template.starterText
         MeekerHaptics.lightTap()
-    }
-
-    func startNewBlankSession() {
-        clearCurrentCapture()
     }
 
     var activeSessionMarkdown: String {

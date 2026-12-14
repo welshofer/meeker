@@ -28,6 +28,7 @@ import {
   normalizeRequestId,
   parseAllowedOrigins,
   rankPriorityTasks,
+  resolvePublicBaseUrl,
   safeSeg,
   splitTiers,
   stripSpeakerLabels,
@@ -75,6 +76,7 @@ import {
   WHITEPAPER_DIAGRAM_MODEL,
   WHITEPAPER_IMAGE_MODEL,
   buildWhitePaperZipBundle,
+  extractUniqueGroundingSources,
   regenerateSingleWhitePaperAsset,
   resolveGroundingSources,
   startWhitePaperJob,
@@ -576,18 +578,6 @@ const SearchSchema = z.object({
   depth: z.enum(["brief", "deep", "compare"]).optional(),
 });
 
-function extractUniqueGroundingSources(grounding: any): Array<{ uri: string; title: string }> {
-  const seen = new Set<string>();
-  const out: Array<{ uri: string; title: string }> = [];
-  for (const chunk of grounding?.groundingChunks ?? []) {
-    const uri = chunk?.web?.uri;
-    if (!uri || seen.has(uri)) continue;
-    seen.add(uri);
-    out.push({ uri, title: chunk.web.title || uri });
-  }
-  return out;
-}
-
 api.post("/search", aiRateLimit, async (req, res) => {
   const data = parseOr400(SearchSchema, req.body, res);
   if (!data) return;
@@ -852,11 +842,7 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, async (req, r
     return;
   }
   const reportId = safeSeg(req.params.reportId, "wp");
-  const rawHost = String(req.get("x-forwarded-host") || req.get("host") || "").split(",")[0].trim();
-  const rawProto = String(req.get("x-forwarded-proto") || req.protocol || "https").split(",")[0].trim();
-  const effectiveProto = rawHost.endsWith(".run.app") ? "https" : rawProto;
-  const publicBaseUrl = process.env.PUBLIC_BASE_URL
-    || (rawHost ? `${effectiveProto}://${rawHost}` : "http://127.0.0.1:8080");
+  const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
 
   try {
     const report = await startGoogleSlidesJob({

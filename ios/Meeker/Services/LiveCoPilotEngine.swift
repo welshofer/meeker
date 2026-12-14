@@ -462,15 +462,10 @@ final class LiveCoPilotEngine {
         let session = AVAudioSession.sharedInstance()
         // CRITICAL: Do NOT include .allowBluetoothA2DP with .voiceChat — A2DP is output-only and
         // forces split input/output audio clocks, disabling hardware Acoustic Echo Cancellation (AEC).
-        #if compiler(>=6.2)
-        let bluetoothOption: AVAudioSession.CategoryOptions = .allowBluetoothHFP
-        #else
-        let bluetoothOption: AVAudioSession.CategoryOptions = .allowBluetooth
-        #endif
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
-            options: [.defaultToSpeaker, bluetoothOption]
+            options: [.defaultToSpeaker, .meekerBluetoothHFP]
         )
         // Prefer 48kHz — Apple VoiceProcessingIO hardware AEC's native DSP rate (resampling to/from
         // 16kHz & 24kHz happens cleanly in CoreAudio/AVAudioConverter).

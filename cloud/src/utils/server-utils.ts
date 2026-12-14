@@ -418,6 +418,26 @@ export function isOriginAllowed(origin: string | undefined, allowedOrigins: stri
   return allowedOrigins.includes(origin);
 }
 
+export function resolvePublicBaseUrl(
+  headers: Record<string, string | string[] | undefined>,
+  opts?: { protocol?: string; envOverride?: string },
+): string {
+  const envUrl = (opts?.envOverride ?? process.env.PUBLIC_BASE_URL ?? "").trim();
+  if (envUrl) return envUrl.replace(/\/+$/, "");
+
+  const firstHeader = (key: string): string => {
+    const raw = headers[key] ?? headers[key.toLowerCase()];
+    const str = Array.isArray(raw) ? raw[0] : raw;
+    return String(str || "").split(",")[0].trim();
+  };
+
+  const host = firstHeader("x-forwarded-host") || firstHeader("host");
+  if (!host) return "http://127.0.0.1:8080";
+  const rawProto = firstHeader("x-forwarded-proto") || opts?.protocol || "https";
+  const effectiveProto = host.endsWith(".run.app") ? "https" : (rawProto || "http");
+  return `${effectiveProto}://${host}`;
+}
+
 export function normalizeRequestId(raw: unknown, fallback: string): string {
   const cleaned = (typeof raw === "string" ? raw : "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64);
   return cleaned || fallback;
@@ -736,9 +756,21 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(nonEmptyStats.savedTokensEstimate > 0);
   assert.ok(nonEmptyStats.avgCompactionPercent > 0);
 
-  // Request ID sanitization, structured logging & OpenAPI spec
+  // Request ID sanitization, public base URL resolution, structured logging & OpenAPI spec
   assert.equal(normalizeRequestId("req_123-abc\r\nX-Evil: 1", "fb"), "req_123-abcX-Evil1");
   assert.equal(normalizeRequestId("   ", "fallback-id"), "fallback-id");
+  assert.equal(
+    resolvePublicBaseUrl({ "x-forwarded-host": "meeker.example.run.app", "x-forwarded-proto": "http" }, { envOverride: "" }),
+    "https://meeker.example.run.app",
+  );
+  assert.equal(
+    resolvePublicBaseUrl({ host: "localhost:8080" }, { protocol: "http", envOverride: "" }),
+    "http://localhost:8080",
+  );
+  assert.equal(
+    resolvePublicBaseUrl({}, { envOverride: "https://custom.meeker.dev/" }),
+    "https://custom.meeker.dev",
+  );
   assert.equal(
     formatStructuredRequestLog({ requestId: "r1", method: "GET", path: "/api/health", status: 200, latencyMs: 12 }).severity,
     "INFO",

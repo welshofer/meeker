@@ -372,17 +372,20 @@ function dedupeSources(lists: GroundingSource[][]): GroundingSource[] {
   return out;
 }
 
-function extractGroundingFromResponse(res: any): GroundingSource[] {
-  const meta = res?.candidates?.[0]?.groundingMetadata;
+export function extractUniqueGroundingSources(grounding: any): GroundingSource[] {
   const out: GroundingSource[] = [];
   const seen = new Set<string>();
-  for (const chunk of meta?.groundingChunks ?? []) {
+  for (const chunk of grounding?.groundingChunks ?? []) {
     const uri = chunk?.web?.uri;
-    if (!uri || seen.has(uri)) continue;
+    if (typeof uri !== "string" || !uri || seen.has(uri)) continue;
     seen.add(uri);
-    out.push({ uri, title: chunk.web.title || uri });
+    out.push({ uri, title: String(chunk?.web?.title || uri) });
   }
   return out;
+}
+
+function extractGroundingFromResponse(res: any): GroundingSource[] {
+  return extractUniqueGroundingSources(res?.candidates?.[0]?.groundingMetadata);
 }
 
 function extractUrlsFromText(text: string): GroundingSource[] {

@@ -24,13 +24,12 @@ import { fileURLToPath } from "node:url";
 import type { GoogleGenAI } from "@google/genai";
 import type {
   ReportStyle,
-  WhitePaperAsset,
   WhitePaperAssetBlob,
   WhitePaperReport,
   WhitePaperSlidesStatus,
 } from "../types";
 import type { DataStore } from "./firebase";
-import { cleanJsonString, safeSeg } from "../utils/server-utils";
+import { cleanJsonString } from "../utils/server-utils";
 import { normalizeReportStyle } from "./report-html";
 import {
   createGenAIClient,
@@ -43,7 +42,7 @@ import {
   WHITEPAPER_FAST_MODEL,
   WHITEPAPER_IMAGE_MODEL,
 } from "./whitepaper";
-import { rasterizeSvgToPng, type FallbackWhitePaperSeed } from "./whitepaper-extras";
+import { hydrateFallbackWhitePaperReport, rasterizeSvgToPng, type FallbackWhitePaperSeed } from "./whitepaper-extras";
 import {
   gdriveEnsureFolder,
   gdriveMoveFileToFolder,
@@ -2109,36 +2108,13 @@ export async function startGoogleSlidesJob(opts: {
   fallbackReport?: FallbackWhitePaperSeed;
 }): Promise<WhitePaperReport> {
   const { store, userId, reportId, googleAccessToken, publicBaseUrl, force, fallbackReport } = opts;
-  let report = await store.getWhitePaperReport(userId, reportId);
-
-  // Allow creating Google Slides directly from any grounded research brief OR cached report
-  if (!report && fallbackReport && fallbackReport.markdown.trim().length >= 40) {
-    const nowSeed = new Date().toISOString();
-    const wc = fallbackReport.wordCount || fallbackReport.markdown.trim().split(/\s+/).length;
-    report = await store.upsertWhitePaperReport({
-      id: reportId,
-      userId,
-      actionItemId: fallbackReport.actionItemId || reportId.replace(/^wp_/, ""),
-      query: fallbackReport.query || fallbackReport.title,
-      title: fallbackReport.title,
-      subtitle: fallbackReport.subtitle,
-      abstract: fallbackReport.abstract || "",
-      keyMetrics: fallbackReport.keyMetrics,
-      markdown: fallbackReport.markdown,
-      sources: fallbackReport.sources || [],
-      assets: [],
-      style: normalizeReportStyle(fallbackReport.style),
-      engine: "vertex-adk-multi-agent",
-      status: "completed",
-      stageLabel: "Complete",
-      progressPercent: 100,
-      wordCount: wc,
-      estimatedReadMinutes: fallbackReport.estimatedReadMinutes || Math.max(1, Math.round(wc / 220)),
-      createdAt: nowSeed,
-      updatedAt: nowSeed,
-    });
-    console.log(`[slides-studio] Hydrated report ${reportId} under user ${userId} for Google Slides generation`);
-  }
+  const report = await hydrateFallbackWhitePaperReport({
+    store,
+    userId,
+    reportId,
+    fallbackReport,
+    purpose: "Google Slides generation",
+  });
 
   if (!report) throw new Error("Research report not found");
   if (report.status !== "completed") {

@@ -410,6 +410,37 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: WhitePaperGoogleDocExportResponse.self)
     }
 
+    private struct FallbackWhitePaperPayload: Encodable {
+        let actionItemId: String
+        let query: String
+        let title: String
+        let subtitle: String?
+        let abstract: String
+        let keyMetrics: [WhitePaperMetric]?
+        let markdown: String
+        let sources: [GroundingSource]
+        let style: ReportStyle
+        let wordCount: Int
+        let estimatedReadMinutes: Int
+
+        init?(from report: WhitePaperReport?) {
+            guard let wp = report, !wp.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            self.actionItemId = wp.actionItemId
+            self.query = wp.query
+            self.title = wp.title
+            self.subtitle = wp.subtitle
+            self.abstract = wp.abstract
+            self.keyMetrics = wp.keyMetrics
+            self.markdown = wp.markdown
+            self.sources = wp.sources
+            self.style = wp.style
+            self.wordCount = max(1, wp.wordCount)
+            self.estimatedReadMinutes = max(1, wp.estimatedReadMinutes)
+        }
+    }
+
     /// Starts an executive Google Slides deck build (multi-layout 16:9 presentation + bespoke Nano Banana
     /// visuals + speaker notes) saved automatically into the user's Google Slides / Drive.
     public func startWhitePaperGoogleSlides(
@@ -418,48 +449,19 @@ public struct MeekerAPIClient: Sendable {
         force: Bool = false,
         fallbackReport: WhitePaperReport? = nil
     ) async throws -> WhitePaperReport {
-        struct FallbackPayload: Encodable {
-            let actionItemId: String
-            let query: String
-            let title: String
-            let subtitle: String?
-            let abstract: String
-            let keyMetrics: [WhitePaperMetric]?
-            let markdown: String
-            let sources: [GroundingSource]
-            let style: ReportStyle
-            let wordCount: Int
-            let estimatedReadMinutes: Int
-        }
         struct Req: Encodable {
             let style: String?
             let accessToken: String?
             let force: Bool
-            let fallbackReport: FallbackPayload?
+            let fallbackReport: FallbackWhitePaperPayload?
         }
         struct Res: Decodable { let report: WhitePaperReport }
-        let fallbackPayload: FallbackPayload? = fallbackReport.flatMap { wp in
-            guard !wp.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return FallbackPayload(
-                actionItemId: wp.actionItemId,
-                query: wp.query,
-                title: wp.title,
-                subtitle: wp.subtitle,
-                abstract: wp.abstract,
-                keyMetrics: wp.keyMetrics,
-                markdown: wp.markdown,
-                sources: wp.sources,
-                style: wp.style,
-                wordCount: max(1, wp.wordCount),
-                estimatedReadMinutes: max(1, wp.estimatedReadMinutes)
-            )
-        }
         let body = try JSONEncoder().encode(
             Req(
                 style: style?.rawValue,
                 accessToken: settings.googleAccessToken,
                 force: force,
-                fallbackReport: fallbackPayload
+                fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)
             )
         )
         let req = try makeRequest(
@@ -478,42 +480,15 @@ public struct MeekerAPIClient: Sendable {
         force: Bool = false,
         fallbackReport: WhitePaperReport? = nil
     ) async throws -> WhitePaperReport {
-        struct FallbackPayload: Encodable {
-            let actionItemId: String
-            let query: String
-            let title: String
-            let subtitle: String?
-            let abstract: String
-            let keyMetrics: [WhitePaperMetric]?
-            let markdown: String
-            let sources: [GroundingSource]
-            let style: ReportStyle
-            let wordCount: Int
-            let estimatedReadMinutes: Int
-        }
         struct Req: Encodable {
             let voiceName: String?
             let force: Bool
-            let fallbackReport: FallbackPayload?
+            let fallbackReport: FallbackWhitePaperPayload?
         }
         struct Res: Decodable { let report: WhitePaperReport }
-        let fallbackPayload: FallbackPayload? = fallbackReport.flatMap { wp in
-            guard !wp.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return FallbackPayload(
-                actionItemId: wp.actionItemId,
-                query: wp.query,
-                title: wp.title,
-                subtitle: wp.subtitle,
-                abstract: wp.abstract,
-                keyMetrics: wp.keyMetrics,
-                markdown: wp.markdown,
-                sources: wp.sources,
-                style: wp.style,
-                wordCount: max(1, wp.wordCount),
-                estimatedReadMinutes: max(1, wp.estimatedReadMinutes)
-            )
-        }
-        let body = try JSONEncoder().encode(Req(voiceName: voiceName, force: force, fallbackReport: fallbackPayload))
+        let body = try JSONEncoder().encode(
+            Req(voiceName: voiceName, force: force, fallbackReport: FallbackWhitePaperPayload(from: fallbackReport))
+        )
         let req = try makeRequest(
             path: "/api/research/reports/\(encodePathSegment(reportId))/audio",
             method: "POST",

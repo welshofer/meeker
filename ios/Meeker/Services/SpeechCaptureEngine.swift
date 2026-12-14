@@ -3,6 +3,17 @@ import Foundation
 import Observation
 import Speech
 
+extension AVAudioSession.CategoryOptions {
+    /// Cross-SDK Bluetooth Hands-Free Profile option (`.allowBluetoothHFP` on iOS 26+ SDKs, `.allowBluetooth` on iOS 18 SDKs).
+    static var meekerBluetoothHFP: AVAudioSession.CategoryOptions {
+        #if compiler(>=6.2)
+        return .allowBluetoothHFP
+        #else
+        return .allowBluetooth
+        #endif
+    }
+}
+
 /// Thread-safe audio tap state shared only on CoreAudio's real-time capture callback.
 private final class AudioTapWriter: @unchecked Sendable {
     private let lock = NSLock()
@@ -139,15 +150,10 @@ final class SpeechCaptureEngine {
 
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            #if compiler(>=6.2)
-            let bluetoothOption: AVAudioSession.CategoryOptions = .allowBluetoothHFP
-            #else
-            let bluetoothOption: AVAudioSession.CategoryOptions = .allowBluetooth
-            #endif
             try audioSession.setCategory(
                 .playAndRecord,
                 mode: .spokenAudio,
-                options: [.duckOthers, .defaultToSpeaker, bluetoothOption]
+                options: [.duckOthers, .defaultToSpeaker, .meekerBluetoothHFP]
             )
             try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
 
