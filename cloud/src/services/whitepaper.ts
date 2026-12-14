@@ -25,6 +25,7 @@ import { renderPublicationChartSVG, type PublicationChartSpec } from "./chart-sv
 import { buildWhitePaperExportMarkdown, normalizeReportStyle, renderWhitePaperStandaloneHTML } from "./report-html";
 import { buildZipArchive } from "./zip-builder";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
+import { gradeResearchSourcesWithDecisions, isDecisionsApiEnabled } from "./decisions";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { synthesizeSpeechWav } from "./tts";
 
@@ -1247,8 +1248,24 @@ async function runWhitePaperPipeline(opts: {
       item.sources || [],
     ]);
     await checkpoint("researching", `Resolving & verifying ${rawSources.length} primary sources...`, 53);
-    const sources = await resolveGroundingSources(rawSources, 28);
+    let sources = await resolveGroundingSources(rawSources, 28);
     if (await isAborted()) return;
+    if (isDecisionsApiEnabled() && sources.length >= 2) {
+      try {
+        const graded = await gradeResearchSourcesWithDecisions(item.title, sources, {
+          currentYear: getCurrentDateContext().currentYear,
+          minKeep: 6,
+        });
+        if (graded && graded.filtered.length > 0) {
+          sources = graded.filtered;
+          console.log(
+            `[whitepaper] Decisions API source grader kept ${graded.filtered.length}/${graded.ranked.length} sources (dropped ${graded.droppedCount} fluff/stale in ${graded.latencyMs}ms)`,
+          );
+        }
+      } catch (gradeErr: any) {
+        console.warn("[whitepaper] Decisions API source grading skipped (non-fatal):", gradeErr?.message || gradeErr);
+      }
+    }
     const engine = deepResearch ? `${deepResearch.engine}+vertex-multi-agent` : "vertex-adk-multi-agent";
     console.log(`[whitepaper] Research gathered (${sources.length} resolved sources from ${rawSources.length} raw, engine=${engine})`);
 

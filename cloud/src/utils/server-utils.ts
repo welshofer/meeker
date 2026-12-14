@@ -499,14 +499,14 @@ export function buildOpenApiSpec(model: string) {
     openapi: "3.1.0",
     info: {
       title: "Meeker Cloud Run API",
-      version: "2.0.1",
+      version: "2.0.2",
       description: `Voice-to-action AI assistant, Publication White Paper Studio, Shareable Web Reader (/r/:token), M4A Audiobook Narrator, Executive Google Slides Studio v2 (15 layouts, 4 Deck Modes, Vision QA), Custom Brand Kit, Proactive Morning Briefings (APNs/FCM + Cloud Scheduler), and Diarized Live Meeting Mode backed by Google ADK, ${model}, Nano Banana 3/Pro, Firestore, and Vertex AI Memory Bank. Enforces gzip response compression, HSTS, strict CSP (script-src 'none' on public reader), timing-safe cron verification, per-user rate limiting, and structured JSON errors.`,
     },
     paths: {
       "/healthz": { get: { summary: "Lightweight Cloud Run health probe" } },
       "/api/health": { get: { summary: "Service health probe with version, uptimeSeconds, and memoryRssMb (unreserved on Cloud Run)" } },
       "/api/config": { get: { summary: "Public client discovery configuration (models, voices, White Paper & Live WebSocket settings)" } },
-      "/api/openapi.json": { get: { summary: "OpenAPI 3.1 service specification (v2.0.1)" } },
+      "/api/openapi.json": { get: { summary: "OpenAPI 3.1 service specification (v2.0.2)" } },
       "/r/{token}": { get: { summary: "Public zero-JS CSP-locked interactive web reader for opt-in shared White Papers (with ETag, dark mode, TOC, inline charts, audio player & Slides CTA)" } },
       "/r/{token}/audio": { get: { summary: "HTTP Range (206 Partial Content) streaming M4A audiobook endpoint for shared web reader links" } },
       "/api/cron/proactive-briefings": { post: { summary: "Cloud Scheduler timing-safe secret-gated endpoint dispatching timezone-aware Proactive Morning Briefing push alerts" } },
@@ -830,7 +830,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   );
   const spec = buildOpenApiSpec("gemini-3.8-flash");
   assert.equal(spec.openapi, "3.1.0");
-  assert.equal(spec.info.version, "2.0.1");
+  assert.equal(spec.info.version, "2.0.2");
   assert.ok(
     spec.paths["/api/health"]
       && spec.paths["/api/memory/stats"]

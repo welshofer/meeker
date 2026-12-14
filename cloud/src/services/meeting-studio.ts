@@ -14,6 +14,7 @@ import type {
 import type { DataStore } from "./firebase";
 import { askAgent, audioTranscriber } from "../agents/agents";
 import { transcribeWithCloudStt } from "./cloud-stt";
+import { isDecisionsApiEnabled, triageMeetingChunkWithDecisions } from "./decisions";
 import { ingestTranscriptToMemoryBank } from "./memory";
 import { cleanJsonString, isSameishText, safeSeg } from "../utils/server-utils";
 
@@ -229,67 +230,83 @@ export async function ingestMeetingChunk(opts: {
 
   if (newSegments.length > 0) {
     const chunkDialogue = newSegments.map(s => `${s.speakerLabel}: ${s.text}`).join("\n");
-    try {
-      const extraction = await askAgent(
-        audioTranscriber,
-        [
-          "Extract concrete commitments, decisions, and open questions from this meeting excerpt.",
-          "Return ONLY valid JSON: { \"decisions\": [\"...\"], \"openQuestions\": [\"...\"], \"tasks\": [{\"title\":\"...\",\"assignee\":\"Speaker or name\",\"dueDate\":\"YYYY-MM-DD optional\",\"notes\":\"...\"}] }",
-          "Keep lists empty if none exist. Never invent items.",
-          "",
-          chunkDialogue,
-        ].join("\n"),
-        { userId },
-      );
-      const parsed = JSON.parse(cleanJsonString(extraction.text || "{}"));
-      if (Array.isArray(parsed.decisions)) {
-        for (const d of parsed.decisions.slice(0, 4)) {
-          const clean = String(d || "").trim().slice(0, 220);
-          if (clean && !meeting.decisions.some(ex => isSameishText(ex, clean))) {
-            extractedDecisions.push(clean);
+    let shouldExtract = true;
+    if (isDecisionsApiEnabled()) {
+      try {
+        const triage = await triageMeetingChunkWithDecisions(chunkDialogue);
+        if (triage && !triage.shouldRunExtraction) {
+          shouldExtract = false;
+          console.log(
+            `[meeting-studio] Decisions API triage skipped filler chunk #${chunkIndex} (smallTalk=${triage.isSmallTalkProb.toFixed(2)}, ${triage.latencyMs}ms)`,
+          );
+        }
+      } catch {
+        // Non-fatal: fall through to generative extraction
+      }
+    }
+    if (shouldExtract) {
+      try {
+        const extraction = await askAgent(
+          audioTranscriber,
+          [
+            "Extract concrete commitments, decisions, and open questions from this meeting excerpt.",
+            "Return ONLY valid JSON: { \"decisions\": [\"...\"], \"openQuestions\": [\"...\"], \"tasks\": [{\"title\":\"...\",\"assignee\":\"Speaker or name\",\"dueDate\":\"YYYY-MM-DD optional\",\"notes\":\"...\"}] }",
+            "Keep lists empty if none exist. Never invent items.",
+            "",
+            chunkDialogue,
+          ].join("\n"),
+          { userId },
+        );
+        const parsed = JSON.parse(cleanJsonString(extraction.text || "{}"));
+        if (Array.isArray(parsed.decisions)) {
+          for (const d of parsed.decisions.slice(0, 4)) {
+            const clean = String(d || "").trim().slice(0, 220);
+            if (clean && !meeting.decisions.some(ex => isSameishText(ex, clean))) {
+              extractedDecisions.push(clean);
+            }
           }
         }
-      }
-      if (Array.isArray(parsed.openQuestions)) {
-        for (const q of parsed.openQuestions.slice(0, 4)) {
-          const clean = String(q || "").trim().slice(0, 220);
-          if (clean && !meeting.openQuestions.some(ex => isSameishText(ex, clean))) {
-            extractedQuestions.push(clean);
+        if (Array.isArray(parsed.openQuestions)) {
+          for (const q of parsed.openQuestions.slice(0, 4)) {
+            const clean = String(q || "").trim().slice(0, 220);
+            if (clean && !meeting.openQuestions.some(ex => isSameishText(ex, clean))) {
+              extractedQuestions.push(clean);
+            }
           }
         }
-      }
-      if (Array.isArray(parsed.tasks)) {
-        const existingActions = await store.listActionItems(userId, { sessionId: meeting.id });
-        const now = new Date().toISOString();
-        for (const t of parsed.tasks.slice(0, 5)) {
-          const title = String(t?.title || "").trim().slice(0, 180);
-          if (!title) continue;
-          if (existingActions.some(ex => isSameishText(ex.title, title))) continue;
-          const rawAssignee = String(t?.assignee || "").trim().slice(0, 64);
-          const resolvedAssignee = rawAssignee ? (meeting.speakerNames[rawAssignee] || rawAssignee) : undefined;
-          const record: ActionItemRecord = {
-            id: `act_mtg_${crypto.randomUUID().slice(0, 10)}`,
-            userId,
-            sessionId: meeting.id,
-            kind: "task",
-            title,
-            notes: String(t?.notes || "").trim().slice(0, 400),
-            status: "pending",
-            dueDate: typeof t?.dueDate === "string" && /^\d{4}-\d{2}-\d{2}/.test(t.dueDate) ? t.dueDate.slice(0, 10) : undefined,
-            speaker: resolvedAssignee,
-            assignee: resolvedAssignee,
-            uncertain: false,
-            explicitCommand: true,
-            tags: ["meeting"],
-            createdAt: now,
-            updatedAt: now,
-          };
-          await store.upsertActionItem(record);
-          newActionItems.push(record);
+        if (Array.isArray(parsed.tasks)) {
+          const existingActions = await store.listActionItems(userId, { sessionId: meeting.id });
+          const now = new Date().toISOString();
+          for (const t of parsed.tasks.slice(0, 5)) {
+            const title = String(t?.title || "").trim().slice(0, 180);
+            if (!title) continue;
+            if (existingActions.some(ex => isSameishText(ex.title, title))) continue;
+            const rawAssignee = String(t?.assignee || "").trim().slice(0, 64);
+            const resolvedAssignee = rawAssignee ? (meeting.speakerNames[rawAssignee] || rawAssignee) : undefined;
+            const record: ActionItemRecord = {
+              id: `act_mtg_${crypto.randomUUID().slice(0, 10)}`,
+              userId,
+              sessionId: meeting.id,
+              kind: "task",
+              title,
+              notes: String(t?.notes || "").trim().slice(0, 400),
+              status: "pending",
+              dueDate: typeof t?.dueDate === "string" && /^\d{4}-\d{2}-\d{2}/.test(t.dueDate) ? t.dueDate.slice(0, 10) : undefined,
+              speaker: resolvedAssignee,
+              assignee: resolvedAssignee,
+              uncertain: false,
+              explicitCommand: true,
+              tags: ["meeting"],
+              createdAt: now,
+              updatedAt: now,
+            };
+            await store.upsertActionItem(record);
+            newActionItems.push(record);
+          }
         }
+      } catch {
+        // Non-fatal: still save the diarized transcript segments cleanly
       }
-    } catch {
-      // Non-fatal: still save the diarized transcript segments cleanly
     }
   }
 

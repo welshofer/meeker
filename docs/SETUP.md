@@ -165,6 +165,15 @@ Meeker automatically schedules local iOS morning briefings via `UNCalendarNotifi
    ```
 3. *(Optional)* To deliver native Apple APNs pushes directly from Cloud Run (using zero-dependency HTTP/2 ES256 signing), create an APNs Auth Key (`.p8`) in Apple Developer Portal and attach `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_PRIVATE_KEY` (base64 or PEM via Secret Manager), `APNS_BUNDLE_ID=com.meeker.app`, and `APNS_PRODUCTION=true` (for TestFlight/App Store builds; `false` for Xcode debug builds).
 
+#### Optional: Gemini Decisions API (`gemini-decision-1`, v1beta)
+
+Meeker runs 100% zero-API-key on Vertex AI ADC by default. To enable ultra-fast (~200 ms, zero output tokens) calibrated **Slides Visual QA**, **White Paper Source Authority Grading**, **Autonomy Consent Gating**, and **Live Meeting Chunk Triage**, attach an optional Google AI Studio `GEMINI_API_KEY` via Cloud Run Secret Manager (or `cloud/.env` locally):
+
+```bash
+# Test all 3 Decisions API paths locally against real fixtures before deploying:
+cd cloud && npm run bench:decisions
+```
+
 ---
 
 ### Step 5: Create Google Workspace OAuth iOS Client (Calendar, Tasks, Drive, Docs & Slides)

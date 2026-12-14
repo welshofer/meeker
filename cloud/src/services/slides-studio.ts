@@ -55,6 +55,7 @@ import {
   gslidesGetSlideNotesIds,
 } from "./workspace-tools";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
+import { evaluateSlideThumbnailsWithDecisions, isDecisionsApiEnabled } from "./decisions";
 import { notifyUserJobCompletePush } from "./push-notifications";
 
 const execFileAsync = promisify(execFile);
@@ -3943,52 +3944,89 @@ async function runVisualQaAndPatch(opts: {
 
     if (!renderedThumbs.length) break;
 
-    const parts: Array<Record<string, unknown>> = [
-      {
-        text: [
-          `You are an executive Presentation Visual QA Inspector examining rendered 16:9 Google Slides PNG thumbnails (Pass ${pass}).`,
-          "Flag ONLY genuine visual defects where text overflows a card/pill/table, collides with another element/footer/divider line, or gets visibly clipped.",
-          "Do NOT nitpick clean slides. If a slide looks crisp and legible, omit it completely!",
-          "",
-          "Return ONLY valid JSON: { \"issues\": [ { \"slideId\": \"slide_04\", \"issue\": \"shrink_body_text\" | \"shrink_title\" | \"tighten_spacing\" | \"shrink_table_text\", \"reason\": \"brief cause\" } ] }",
-          "Slides attached in order:",
-          renderedThumbs.map(t => `- ${t.slideId} (${t.layout})`).join("\n"),
-        ].join("\n"),
-      },
-    ];
+    let validIssues: VisionQaIssue[] = [];
 
-    for (const t of renderedThumbs) {
-      parts.push({ text: `Slide ${t.slideId} (${t.layout}):` });
-      parts.push({
-        inlineData: {
-          mimeType: "image/png",
-          data: t.pngBase64,
-        },
-      });
+    // Prefer calibrated Gemini Decisions API (`gemini-decision-1`) when GEMINI_API_KEY is configured:
+    // ~200ms high-resolution per-slide rubric grading with calibrated probabilities and zero output tokens.
+    let usedDecisionsApi = false;
+    if (isDecisionsApiEnabled()) {
+      try {
+        const qaScores = await evaluateSlideThumbnailsWithDecisions(
+          renderedThumbs.map(t => ({
+            slideId: t.slideId,
+            layout: t.layout,
+            pngBase64: t.pngBase64,
+            mimeType: "image/png",
+            hasTable: (slideTextRegistry.get(t.slideId)?.tableIds.length ?? 0) > 0,
+          })),
+        );
+        usedDecisionsApi = true;
+        validIssues = qaScores
+          .filter(s => s.selectedIssue !== null)
+          .map(s => ({
+            slideId: s.slideId,
+            issue: s.selectedIssue!,
+            reason: s.reason,
+          }));
+        const avgPolish = qaScores.length
+          ? (qaScores.reduce((sum, s) => sum + s.polishScore, 0) / qaScores.length).toFixed(2)
+          : "n/a";
+        console.log(
+          `[slides-studio] Decisions API Vision QA pass ${pass}: graded ${qaScores.length} slide(s) (avg polish=${avgPolish}/4, flagged=${validIssues.length})`,
+        );
+      } catch (decErr: any) {
+        console.warn("[slides-studio] Decisions API Vision QA failed, falling back to Flash Vision:", decErr?.message || decErr);
+      }
     }
 
-    const res = await ai.models.generateContent({
-      model: WHITEPAPER_FAST_MODEL,
-      contents: [{ role: "user", parts: parts as any }],
-      config: { responseMimeType: "application/json", temperature: 0.1 },
-    });
+    if (!usedDecisionsApi) {
+      const parts: Array<Record<string, unknown>> = [
+        {
+          text: [
+            `You are an executive Presentation Visual QA Inspector examining rendered 16:9 Google Slides PNG thumbnails (Pass ${pass}).`,
+            "Flag ONLY genuine visual defects where text overflows a card/pill/table, collides with another element/footer/divider line, or gets visibly clipped.",
+            "Do NOT nitpick clean slides. If a slide looks crisp and legible, omit it completely!",
+            "",
+            "Return ONLY valid JSON: { \"issues\": [ { \"slideId\": \"slide_04\", \"issue\": \"shrink_body_text\" | \"shrink_title\" | \"tighten_spacing\" | \"shrink_table_text\", \"reason\": \"brief cause\" } ] }",
+            "Slides attached in order:",
+            renderedThumbs.map(t => `- ${t.slideId} (${t.layout})`).join("\n"),
+          ].join("\n"),
+        },
+      ];
 
-    const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
-    const validIssues: VisionQaIssue[] = Array.isArray(parsed?.issues)
-      ? parsed.issues
-          .filter((i: any) =>
-            typeof i?.slideId === "string"
-            && (i.issue === "shrink_body_text"
-              || i.issue === "shrink_title"
-              || i.issue === "tighten_spacing"
-              || i.issue === "shrink_table_text"),
-          )
-          .map((i: any) => ({
-            slideId: i.slideId,
-            issue: i.issue,
-            reason: typeof i.reason === "string" ? i.reason.slice(0, 100) : undefined,
-          }))
-      : [];
+      for (const t of renderedThumbs) {
+        parts.push({ text: `Slide ${t.slideId} (${t.layout}):` });
+        parts.push({
+          inlineData: {
+            mimeType: "image/png",
+            data: t.pngBase64,
+          },
+        });
+      }
+
+      const res = await ai.models.generateContent({
+        model: WHITEPAPER_FAST_MODEL,
+        contents: [{ role: "user", parts: parts as any }],
+        config: { responseMimeType: "application/json", temperature: 0.1 },
+      });
+
+      const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+      validIssues = Array.isArray(parsed?.issues)
+        ? parsed.issues
+            .filter((i: any) =>
+              typeof i?.slideId === "string"
+              && (i.issue === "shrink_body_text"
+                || i.issue === "shrink_title"
+                || i.issue === "tighten_spacing"
+                || i.issue === "shrink_table_text"),
+            )
+            .map((i: any) => ({
+              slideId: i.slideId,
+              issue: i.issue,
+              reason: typeof i.reason === "string" ? i.reason.slice(0, 100) : undefined,
+            }))
+        : [];
+    }
 
     if (!validIssues.length) break;
 

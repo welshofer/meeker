@@ -7,6 +7,7 @@ import { z } from "zod";
 import { setLogLevel, LogLevel } from "@google/adk";
 import { MODEL, askAgent, groundedSearcher, audioTranscriber, memoryAnswerer, dailyBriefingSynthesizer } from "./agents/agents";
 import { runOrchestrator, type Stage } from "./agents/orchestrator";
+import { evaluateAutonomyGateWithDecisions, isDecisionsApiEnabled } from "./services/decisions";
 import {
   MAX_AUDIO_BASE64_CHARS,
   MAX_QUERY_CHARS,
@@ -217,9 +218,10 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.0.1",
+  version: "2.0.2",
   store: store.backend,
   firebaseReady,
+  decisionsApiEnabled: isDecisionsApiEnabled(),
   model: MODEL,
   liveModel: LIVE_MODEL,
   ttsModel: TTS_MODEL,
@@ -1512,10 +1514,25 @@ api.post("/widget/quick-capture", aiRateLimit, async (req, res) => {
     };
     const items = await store.syncPlanActionItems(userId, sessionId, parsed);
 
-    // Apply user's autonomy consent gate for eligible items.
+    // Apply user's autonomy consent gate for eligible items (enhanced with calibrated Decisions API safety gate when enabled).
     const autoExecuted: ActionItemRecord[] = [];
     for (const item of items) {
       if (!isAutoExecutable(item, prefs.autonomyMode, prefs.allowUncertain)) continue;
+      if (isDecisionsApiEnabled()) {
+        try {
+          const gate = await evaluateAutonomyGateWithDecisions({
+            transcript: data.text,
+            item,
+            autonomyMode: prefs.autonomyMode,
+          });
+          if (gate && !gate.allowAutoExecute) {
+            console.log(`[autonomy] Decisions API held "${item.title}" for review: ${gate.reason}`);
+            continue;
+          }
+        } catch (gateErr: any) {
+          console.warn("[autonomy] Decisions API gate skipped (non-fatal):", gateErr?.message || gateErr);
+        }
+      }
       const updated = await executeActionItemRecord(item, googleAccessToken);
       if (updated) autoExecuted.push(updated);
     }

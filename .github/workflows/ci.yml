@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   cloud-backend:
-    name: Cloud Run Backend (Typecheck, 22 Checks & Bundle)
+    name: Cloud Run Backend (Typecheck, 23 Checks & Bundle)
     runs-on: ubuntu-latest
     defaults:
       run:
