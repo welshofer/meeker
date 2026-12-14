@@ -227,7 +227,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.1.0",
+  version: "2.1.1",
   store: store.backend,
   firebaseReady,
   decisionsApiEnabled: isDecisionsApiEnabled(),
@@ -247,7 +247,7 @@ app.get("/api/openapi.json", (_req, res) => { res.json(buildOpenApiSpec(MODEL));
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.1.0",
+    version: "2.1.1",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -1353,6 +1353,10 @@ const FullAudioSchema = z.object({
 const GoogleSlidesSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
   deckMode: z.enum(["executive", "strategy", "keynote", "technical"]).optional(),
+  targetSlideCount: z.number().int().min(5).max(30).optional(),
+  audience: z.string().max(120).optional(),
+  instructions: z.string().max(1200).optional(),
+  freshTopicQuery: z.string().max(MAX_QUERY_CHARS).optional(),
   accessToken: z.string().min(10).optional(),
   force: z.boolean().optional(),
   fallbackReport: FallbackWhitePaperSchema.optional(),
@@ -1382,6 +1386,10 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, async (req, r
       publicBaseUrl,
       style: data.style,
       deckMode: data.deckMode,
+      targetSlideCount: data.targetSlideCount,
+      audience: data.audience,
+      instructions: data.instructions,
+      freshTopicQuery: data.freshTopicQuery,
       force: data.force,
       fallbackReport: data.fallbackReport,
     });
@@ -1752,7 +1760,8 @@ api.post("/widget/quick-capture", aiRateLimit, async (req, res) => {
           console.warn("[autonomy] Decisions API gate skipped (non-fatal):", gateErr?.message || gateErr);
         }
       }
-      const updated = await executeActionItemRecord(item, googleAccessToken);
+      const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
+      const updated = await executeActionItemRecord(item, googleAccessToken, "brief", publicBaseUrl);
       if (updated) autoExecuted.push(updated);
     }
 
@@ -1799,6 +1808,7 @@ async function executeActionItemRecord(
   item: ActionItemRecord,
   googleAccessToken?: string,
   researchDepth: ResearchDepth = "brief",
+  publicBaseUrl?: string,
 ): Promise<ActionItemRecord | null> {
   const isSandbox = !googleAccessToken || googleAccessToken === "sandbox";
   const isDeletedOrUndone = async () => {
@@ -1847,6 +1857,79 @@ async function executeActionItemRecord(
       return await store.updateActionItem(item.userId, item.id, { status: "created", externalId, error: undefined });
     }
     if (item.kind === "searchQuery") {
+      // Honor explicit AI Studio deliverables (Google Slides deck, Google Sheet, or White Paper)
+      // when approving or auto-executing a Capture-extracted deliverable item!
+      if (item.requestedArtifact === "slides" && !item.googleSlidesUrl) {
+        if (isSandbox) {
+          return await store.updateActionItem(item.userId, item.id, {
+            status: "failed",
+            error: "Connect your Google account in Meeker Settings to create and save Google Slides.",
+          });
+        }
+        const prefs = await store.getPreferences(item.userId).catch(() => null);
+        const reportId = briefSlidesReportIdForItem(item.id);
+        await startGoogleSlidesJob({
+          store,
+          userId: item.userId,
+          reportId,
+          googleAccessToken: googleAccessToken!,
+          publicBaseUrl: publicBaseUrl || process.env.PUBLIC_BASE_URL || "http://127.0.0.1:8080",
+          style: prefs?.reportStyle,
+          targetSlideCount: item.requestedSlideCount,
+          audience: item.deliverableAudience,
+          instructions: item.deliverableInstructions || item.notes || undefined,
+          freshTopicQuery: item.title,
+          fallbackReport: {
+            actionItemId: item.id,
+            query: item.title,
+            title: item.title,
+            abstract: item.condensedAnswer || "",
+            markdown: item.detailedAnswer || "",
+            sources: item.sources || [],
+            style: prefs?.reportStyle,
+          },
+        });
+        return await store.getActionItem(item.userId, item.id);
+      }
+
+      if (item.requestedArtifact === "sheet" && !item.googleSheetUrl) {
+        if (isSandbox) {
+          return await store.updateActionItem(item.userId, item.id, {
+            status: "failed",
+            error: "Connect your Google account in Meeker Settings to create and save Google Sheets.",
+          });
+        }
+        const prefs = await store.getPreferences(item.userId).catch(() => null);
+        await startGoogleSheetJob({
+          store,
+          userId: item.userId,
+          reportId: briefSheetReportIdForItem(item.id),
+          googleAccessToken: googleAccessToken!,
+          style: prefs?.reportStyle,
+          freshDataQuery: item.title,
+          fallbackReport: {
+            actionItemId: item.id,
+            query: item.title,
+            title: item.title,
+            abstract: item.condensedAnswer || "",
+            markdown: item.detailedAnswer || "",
+            sources: item.sources || [],
+          },
+        });
+        return await store.getActionItem(item.userId, item.id);
+      }
+
+      if (item.requestedArtifact === "whitepaper" && !item.whitePaperId) {
+        const prefs = await store.getPreferences(item.userId).catch(() => null);
+        const started = await startWhitePaperJob({
+          store,
+          userId: item.userId,
+          item,
+          style: prefs?.reportStyle,
+        });
+        return started.item;
+      }
+
       const response = await askAgent(
         groundedSearcher,
         buildResearchPrompt(item.title, researchDepth),
@@ -2167,7 +2250,8 @@ api.post("/actions/:id/approve", async (req, res) => {
   const item = await store.getActionItem(userId, req.params.id);
   if (!item) { res.status(404).json({ error: "Action item not found" }); return; }
   const token = data.accessToken || googleAccessToken;
-  const updated = await executeActionItemRecord(item, token, data.depth ?? "brief");
+  const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
+  const updated = await executeActionItemRecord(item, token, data.depth ?? "brief", publicBaseUrl);
   if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
   res.json({ ok: true, item: updated, snapshot: await store.buildWidgetSnapshot(userId) });
 });

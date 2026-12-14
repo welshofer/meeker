@@ -4,6 +4,7 @@ export type AutonomyMode = "manual" | "consent" | "auto";
 export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
 export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist";
 export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
+export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet";
 
 export interface BrandKit {
   enabled: boolean;
@@ -276,6 +277,7 @@ export interface SearchQueryDraft {
   id?: string;
   sourceText?: string;
   query: string;
+  notes?: string;
   condensed?: string;
   answer?: string;
   sources?: GroundingSource[];
@@ -283,6 +285,10 @@ export interface SearchQueryDraft {
   error?: string;
   explicitCommand?: boolean;
   whitePaper?: boolean;
+  requestedArtifact?: RequestedArtifactKind;
+  requestedSlideCount?: number;
+  audience?: string;
+  instructions?: string;
 }
 
 export interface PlanPayload {
@@ -344,6 +350,10 @@ export interface ActionItemRecord {
   googleSheetStatus?: WhitePaperSheetStatus;
   googleSheetProgress?: number;
   googleSheetTabCount?: number;
+  requestedArtifact?: RequestedArtifactKind;
+  requestedSlideCount?: number;
+  deliverableAudience?: string;
+  deliverableInstructions?: string;
   fullAudioStatus?: WhitePaperAudioStatus;
   fullAudioProgress?: number;
   fullAudioDurationSeconds?: number;

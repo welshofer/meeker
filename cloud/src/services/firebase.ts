@@ -222,6 +222,14 @@ function mergePlanIntoActionItems(
                 speaker: candidate.speaker ?? match.speaker,
                 assignee: candidate.assignee ?? match.assignee,
                 requestedBy: candidate.requestedBy ?? match.requestedBy,
+                ...(kind === "searchQuery"
+                  ? {
+                      requestedArtifact: candidate.requestedArtifact ?? match.requestedArtifact,
+                      requestedSlideCount: candidate.requestedSlideCount ?? match.requestedSlideCount,
+                      deliverableAudience: candidate.audience ?? candidate.deliverableAudience ?? match.deliverableAudience,
+                      deliverableInstructions: candidate.instructions ?? candidate.deliverableInstructions ?? match.deliverableInstructions,
+                    }
+                  : {}),
               }),
           updatedAt: now,
         }
@@ -244,6 +252,14 @@ function mergePlanIntoActionItems(
           speaker: candidate.speaker,
           assignee: candidate.assignee,
           requestedBy: candidate.requestedBy,
+          ...(kind === "searchQuery"
+            ? {
+                requestedArtifact: candidate.requestedArtifact ?? (candidate.whitePaper ? "whitepaper" : undefined),
+                requestedSlideCount: typeof candidate.requestedSlideCount === "number" ? candidate.requestedSlideCount : undefined,
+                deliverableAudience: candidate.audience || candidate.deliverableAudience || undefined,
+                deliverableInstructions: candidate.instructions || candidate.deliverableInstructions || undefined,
+              }
+            : {}),
           priority: kind === "task" ? (candidate.priority ?? inferPriorityFromText(`${title} ${candidate.sourceText || ""}`)) : undefined,
           createdAt: now,
           updatedAt: now,
@@ -262,7 +278,24 @@ function mergePlanIntoActionItems(
   }
   for (const q of plan.searchQueries || []) {
     if (q?.query?.trim()) {
-      upsertFrom("searchQuery", "searchQueries", { ...q, title: q.query.trim() }, q.query.trim(), "");
+      const briefParts: string[] = [];
+      if (q.requestedArtifact === "slides") {
+        briefParts.push(q.requestedSlideCount ? `${q.requestedSlideCount}-slide Google Slides deck` : "Google Slides presentation");
+      } else if (q.requestedArtifact === "sheet") {
+        briefParts.push("Google Sheet workbook");
+      } else if (q.requestedArtifact === "whitepaper" || q.whitePaper) {
+        briefParts.push("Full illustrated White Paper");
+      }
+      if (q.audience) briefParts.push(`Audience: ${q.audience}`);
+      if (q.notes?.trim()) briefParts.push(q.notes.trim());
+      else if (q.instructions?.trim() && briefParts.length > 0) briefParts.push(q.instructions.trim().slice(0, 260));
+      upsertFrom(
+        "searchQuery",
+        "searchQueries",
+        { ...q, title: q.query.trim() },
+        q.query.trim(),
+        briefParts.join(" · "),
+      );
     }
   }
 

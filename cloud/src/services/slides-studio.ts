@@ -30,14 +30,17 @@ import {
   pickContrastingInkHex,
   sanitizeBrandKit,
 } from "./brand-kit";
+import { askAgent, groundedSearcher } from "../agents/agents";
 import type { DataStore } from "./firebase";
-import { cleanJsonString } from "../utils/server-utils";
+import { buildResearchPrompt, cleanJsonString, splitTiers } from "../utils/server-utils";
 import { normalizeReportStyle } from "./report-html";
 import { renderPublicationChartSVG, type ChartKind, type PublicationChartSpec } from "./chart-svg";
 import {
   createGenAIClient,
+  extractUniqueGroundingSources,
   generateImageWithGoogleModel,
   getCurrentDateContext,
+  resolveGroundingSources,
   slugifyTitle,
   styleArtDirection,
   WHITEPAPER_AUTHOR_MODEL,
@@ -55,7 +58,12 @@ import {
   gslidesGetSlideNotesIds,
 } from "./workspace-tools";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
-import { emitDecisionTelemetry, evaluateSlideThumbnailsWithDecisions, isDecisionsApiEnabled } from "./decisions";
+import {
+  emitDecisionTelemetry,
+  evaluateSlideThumbnailsWithDecisions,
+  gradeResearchSourcesWithDecisions,
+  isDecisionsApiEnabled,
+} from "./decisions";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { emitUserSyncEvent } from "./sync-events";
 
@@ -1132,15 +1140,45 @@ function normalizeBulletsList(raw: any, maxItems: number): SlideBullet[] | undef
   return out.length > 0 ? out : undefined;
 }
 
+export function clampTargetSlideCount(raw?: number | null): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+  const rounded = Math.round(raw);
+  if (rounded < 5) return 5;
+  if (rounded > 30) return 30;
+  return rounded;
+}
+
+export function chunkSlidesBatchRequests<T>(requests: T[], chunkSize = 420): T[][] {
+  if (requests.length <= chunkSize) return requests.length ? [requests] : [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < requests.length; i += chunkSize) {
+    chunks.push(requests.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+async function sendSlidesBatches(
+  googleAccessToken: string,
+  presentationId: string,
+  requests: Array<Record<string, unknown>>,
+  timeoutMs = 90_000,
+): Promise<void> {
+  for (const chunk of chunkSlidesBatchRequests(requests, 420)) {
+    await gslidesBatchUpdate(googleAccessToken, presentationId, chunk, timeoutMs);
+  }
+}
+
 export function normalizeDeckStoryboard(
   raw: any,
   report: WhitePaperReport,
   style: ReportStyle,
   deckMode: SlideDeckMode = "strategy",
+  targetSlideCount?: number,
 ): DeckStoryboard {
   const dateCtx = getCurrentDateContext();
   const modeMeta = SLIDE_DECK_MODE_META[deckMode] || SLIDE_DECK_MODE_META.strategy;
   const theme = getSlideTheme(style);
+  const effectiveTarget = clampTargetSlideCount(targetSlideCount);
   const deckTitle = stripMd(raw?.deckTitle || report.title || report.query || "Meeker Research Briefing").slice(0, 120);
   const deckSubtitle = stripMd(
     raw?.deckSubtitle || report.subtitle || report.abstract.slice(0, 140) || `Executive Research Briefing · ${dateCtx.monthYear}`,
@@ -1153,7 +1191,9 @@ export function normalizeDeckStoryboard(
   const existingIds = new Set(report.assets.map(a => a.id));
   const rawSlides: any[] = Array.isArray(raw?.slides) ? raw.slides : [];
   const slides: SlideSpec[] = [];
-  const maxSlidesAllowed = Math.max(modeMeta.maxSlides, 15);
+  const maxSlidesAllowed = effectiveTarget
+    ? Math.min(30, Math.max(effectiveTarget, modeMeta.maxSlides))
+    : Math.max(modeMeta.maxSlides, 15);
 
   for (let i = 0; i < Math.min(rawSlides.length, maxSlidesAllowed); i++) {
     const s = rawSlides[i] || {};
@@ -1390,13 +1430,14 @@ export function normalizeDeckStoryboard(
     }
   }
 
-  // Cap freshly generated Nano Banana images at 4 so parallel generation stays blazing fast (~15-25s)
+  // Scale freshly generated Nano Banana image budget proportionally for longer decks (4 for standard, up to 7 for 20-30 slides)
   // (Unlimited `render_chart` vector charts are allowed since SVG->PNG rasterization takes <150ms!)
+  const maxNewNano = effectiveTarget && effectiveTarget >= 20 ? 7 : effectiveTarget && effectiveTarget >= 15 ? 5 : 4;
   let seenNewNano = 0;
   for (const s of slides) {
     if (s.visual?.source === "generate_nano_banana") {
       seenNewNano++;
-      if (seenNewNano > 4) {
+      if (seenNewNano > maxNewNano) {
         const fallbackAsset = report.assets.find(a => a.kind !== "cover");
         if (fallbackAsset) {
           s.visual = {
@@ -1412,23 +1453,29 @@ export function normalizeDeckStoryboard(
     }
   }
 
-  // Ensure a closing slide caps the deck
+  // Ensure a closing slide caps the deck (without exceeding an explicit targetSlideCount)
   if (slides[slides.length - 1]?.layout !== "closing_takeaways") {
-    slides.push({
+    const closingSlide: SlideSpec = {
       id: `s${String(slides.length + 1).padStart(2, "0")}`,
       layout: "closing_takeaways",
       eyebrow: "SYNTHESIS & NEXT STEPS",
       title: "Key Takeaways & Verified Sources",
       bullets: [
         { lead: "Core Thesis", body: stripMd(report.abstract).slice(0, 145) || deckSubtitle },
-        { lead: "Immediate Action", body: "Prioritize high-leverage pilot execution backed by the quantitative benchmarks in this briefing." },
-        { lead: "Full Reference", body: `Consult the companion ${report.wordCount.toLocaleString()}-word Meeker research report for complete methodology.` },
+        { lead: "Immediate Action", body: "Prioritize high-leverage actions backed by the verified quantitative evidence in this presentation." },
+        { lead: "Full Reference", body: `Consult the companion ${report.wordCount.toLocaleString()}-word Meeker research brief for complete citations.` },
       ],
-      speakerNotes: "Thank you for your time. Here are the three takeaways to anchor our next discussion.",
-    });
+      speakerNotes: "Thank you for your attention. Here are the three core takeaways and verified sources to anchor our discussion.",
+    };
+    if (effectiveTarget && slides.length >= effectiveTarget) {
+      slides[effectiveTarget - 1] = closingSlide;
+      slides.length = effectiveTarget;
+    } else {
+      slides.push(closingSlide);
+    }
   }
 
-  // Re-index clean deterministic slide IDs (`slide_01`..`slide_15`)
+  // Re-index clean deterministic slide IDs (`slide_01`..`slide_30`)
   slides.forEach((s, idx) => {
     s.id = `slide_${String(idx + 1).padStart(2, "0")}`;
   });
@@ -1436,16 +1483,36 @@ export function normalizeDeckStoryboard(
   return { deckTitle, deckSubtitle, deckMode, visualArtBible, slides };
 }
 
+interface StoryboardCustomization {
+  targetSlideCount?: number;
+  audience?: string;
+  instructions?: string;
+}
+
 async function planPresentationStoryboard(
   ai: GoogleGenAI,
   report: WhitePaperReport,
   style: ReportStyle,
   deckMode: SlideDeckMode,
+  custom: StoryboardCustomization = {},
 ): Promise<DeckStoryboard> {
   const artDir = styleArtDirection(style);
   const theme = getSlideTheme(style);
   const modeMeta = SLIDE_DECK_MODE_META[deckMode];
   const dateCtx = getCurrentDateContext();
+  const targetCount = clampTargetSlideCount(custom.targetSlideCount);
+  const slideTargetLabel = targetCount ? `EXACTLY ${targetCount} slides` : `${modeMeta.slideRange} slides`;
+  const nanoTargetLabel = targetCount && targetCount >= 20 ? "5–7 Nano Banana visuals" : targetCount && targetCount >= 15 ? "4–5 Nano Banana visuals" : "3–4 Nano Banana visuals";
+  const chartTargetLabel = targetCount && targetCount >= 18 ? "4–6 crisp quantitative charts" : "1–2 crisp quantitative charts";
+  const chapterGuidance = targetCount && targetCount >= 16
+    ? `\n- **MULTI-CHAPTER ARC (${targetCount} SLIDES)**: Organize this ${targetCount}-slide deck into 3–4 distinct thematic acts separated by dark \`section_divider\` slides (numbered 01, 02, 03, 04). Every single slide MUST advance a unique sub-point with zero filler or repetition so all ${targetCount} slides feel substantive, cohesive, and engaging from start to finish!`
+    : "";
+  const audienceBlock = custom.audience?.trim()
+    ? `\nTARGET AUDIENCE (CRITICAL — TUNE VOCABULARY, EXAMPLES, & ENGAGEMENT DIRECTLY TO THIS GROUP): ${custom.audience.trim()}`
+    : "";
+  const instructionsBlock = custom.instructions?.trim()
+    ? `\nUSER BRIEF & MANDATORY REQUIREMENTS (FOLLOW EVERY DETAIL): ${custom.instructions.trim()}`
+    : "";
 
   const existingAssetInventory = report.assets.length > 0
     ? report.assets
@@ -1459,10 +1526,10 @@ async function planPresentationStoryboard(
 
   const prompt = `You are a Principal Presentation Designer and McKinsey / Apple Keynote Editorial Director.
 
-Transform this research paper into a GORGEOUS, BOARDROOM-READY **${modeMeta.slideRange} slide Google Slides deck** (${modeMeta.name} mode) using the **SCQA Pyramid Principle**, rich visual rhythm across 15 layouts, bespoke quantitative charts, and a unified **Nano Banana Visual Art Bible**.
+Transform this research material into a GORGEOUS, PUBLICATION-GRADE **${slideTargetLabel} Google Slides deck** (${modeMeta.name} mode) using the **SCQA Pyramid Principle**, rich visual rhythm across 15 layouts, bespoke quantitative charts, and a unified **Nano Banana Visual Art Bible**.
 
 DATE: ${dateCtx.fullDate}
-DECK MODE: ${modeMeta.name} (${deckMode}) — ${modeMeta.guidance}
+DECK MODE: ${modeMeta.name} (${deckMode}) — ${modeMeta.guidance}${audienceBlock}${instructionsBlock}
 STYLE THEME: ${theme.name} (${style}) — canvas ${theme.canvasBgHex}, dark slides ${theme.darkBgHex}, accent ${theme.accentHex}. ${artDir}
 PAPER TITLE: ${report.title}
 SUBTITLE: ${report.subtitle || ""}
@@ -1474,40 +1541,41 @@ ${kpiBlock}
 EXISTING WHITE PAPER VISUAL ASSETS (reuse exact SVG data charts via source="existing_asset" where appropriate!):
 ${existingAssetInventory}
 
-FULL RESEARCH PAPER CONTENT:
-${report.markdown.slice(0, 18_500)}
+FULL RESEARCH CONTENT:
+${report.markdown.slice(0, 24_000)}
 
 DESIGN & STORYTELLING RULES (STRICT — FOLLOW EVERY ONE):
-1. **SCQA HORIZONTAL LOGIC**:
-   - Reading ONLY your slide titles from Slide 1 to the end must tell the ENTIRE executive argument!
-   - Every content slide title MUST be a crisp **action headline** (<= 68 chars, stating the conclusion — e.g. "Hybrid Flash-Pro routing cuts inference spend by 58%", NEVER passive labels like "Economics" or "Overview").
+1. **SCQA HORIZONTAL LOGIC & EXACT LENGTH (${slideTargetLabel})**:
+   - Produce **${slideTargetLabel}** (Slide 1 is \`cover\`, final slide is \`closing_takeaways\`).${chapterGuidance}
+   - Reading ONLY your slide titles from Slide 1 to the end must tell the ENTIRE story!
+   - Every content slide title MUST be a crisp **action headline** (<= 68 chars, stating the conclusion — NEVER passive labels like "Overview").
    - NEVER repeat the exact same layout on consecutive slides!
-   - Include at least ONE dark visual breather mid-deck (\`section_divider\` OR \`quote_insight\`) to create magazine pacing.
+   - Include dark visual breathers mid-deck (\`section_divider\` OR \`quote_insight\`) to create magazine pacing.
 2. **USE OUR FULL 15-LAYOUT EXECUTIVE TOOLKIT** (pick the highest-signal layout for each point!):
    - \`cover\`: Slide 1 hero cover (full-bleed right Nano Banana 3 artwork with \`aspectRatio: "3:4"\` or cover asset).
-   - \`executive_summary\`: Sharp 1-2 sentence executive thesis callout + 3–4 KPI metric cards.
+   - \`executive_summary\`: Sharp 1-2 sentence thesis callout + 3–4 KPI metric cards.
    - \`big_stat_spotlight\`: ONE show-stopping hero stat (use \`metrics: [{ value, label, note }]\` with 1 killer stat + 2–3 sharp "Why It Matters" bullets + optional callout).
-   - \`two_column_contrast\`: Side-by-side "Before vs. After", "Legacy vs. Modern", or "Option A vs. Option B" via \`contrast: { leftTitle, leftTag, leftPoints, rightTitle, rightTag, rightPoints }\`.
-   - \`quote_insight\`: Dramatic dark breathing-room pull-quote or sharp contrarian thesis via \`quote: { quote, attribution, role, context }\`.
-   - \`two_by_two_matrix\`: Strategic 2×2 framework (e.g., Effort vs. Impact, Risk vs. Autonomy) via \`matrix: { xAxisLabel, xLowLabel, xHighLabel, yAxisLabel, yLowLabel, yHighLabel, quadrants[4], highlightIndex }\`.
-   - \`process_chevron_flow\`: 4–5 step value chain, lifecycle, or system pipeline via \`processSteps: [{ step, title, body, metric }]\`.
+   - \`two_column_contrast\`: Side-by-side "Before vs. After", "Cause vs. Effect", or "Option A vs. Option B" via \`contrast: { leftTitle, leftTag, leftPoints, rightTitle, rightTag, rightPoints }\`.
+   - \`quote_insight\`: Dramatic dark breathing-room pull-quote or sharp thesis via \`quote: { quote, attribution, role, context }\`.
+   - \`two_by_two_matrix\`: Strategic 2×2 framework (e.g., Effort vs. Impact, Cost vs. Abatement) via \`matrix: { xAxisLabel, xLowLabel, xHighLabel, yAxisLabel, yLowLabel, yHighLabel, quadrants[4], highlightIndex }\`.
+   - \`process_chevron_flow\`: 4–5 step mechanism, lifecycle, or system pipeline via \`processSteps: [{ step, title, body, metric }]\`.
    - \`split_visual_right\` / \`split_visual_left\`: Crisp bullets paired with a bespoke \`render_chart\` quantitative chart, \`existing_asset\` chart, or Nano Banana editorial artwork.
-   - \`full_visual_showcase\`: Center-stage 16:9 Nano Banana Pro architecture diagram OR flagship \`render_chart\` (e.g. waterfall bridge or multi-series trend line) + dark takeaway banner.
+   - \`full_visual_showcase\`: Center-stage 16:9 Nano Banana Pro conceptual diagram OR flagship \`render_chart\` (e.g. waterfall bridge or multi-series trend line) + dark takeaway banner.
    - \`three_pillars\`: 3 elevated cards with numbered badges 01/02/03, sharp titles, concise insight, optional bottom metric tag.
-   - \`comparison_table\`: Economist-style borderless data table (3–5 cols, 3–5 concise rows, set \`highlightColumn\` to spotlight the winning/recommended option column!).
+   - \`comparison_table\`: Economist-style borderless data table (3–5 cols, 3–5 concise rows, set \`highlightColumn\` to spotlight the key column!).
    - \`section_divider\`: Dramatic dark chapter break with full-bleed right ambient artwork (\`aspectRatio: "3:4"\`).
    - \`recommendations_roadmap\`: 3–4 phased timeline cards with phase, horizon, title, 2–3 crisp actions, impact badge.
    - \`closing_takeaways\`: Final slide with 3 decisive takeaways (paired automatically with clickable Verified Sources).
 3. **ZERO WALLS OF TEXT**:
-   - Bullets: max ${modeMeta.maxBulletsPerSlide} per slide; each bullet has a 2–4 word \`lead\` and ultra-tight \`body\` (<= ${modeMeta.maxBulletWords} words). Push nuance, caveats, and anecdotes into \`speakerNotes\`!
+   - Bullets: max ${modeMeta.maxBulletsPerSlide} per slide; each bullet has a 2–4 word \`lead\` and ultra-tight \`body\` (<= ${modeMeta.maxBulletWords} words). Push nuance, scientific mechanism explanations, classroom examples, and caveats into \`speakerNotes\`!
    - NEVER repeat the same headline statistic on two different slides.
 4. **UNIFIED VISUAL ART BIBLE + BESPOKE DATA CHARTS**:
    - Author ONE \`visualArtBible\` (1–2 sentences) defining a single coherent illustration medium, palette harmony, and lighting style so every Nano Banana visual looks commissioned from ONE studio illustrator.
-   - Commission **3–4 Nano Banana visuals** (\`source: "generate_nano_banana"\`):
+   - Commission **${nanoTargetLabel}** (\`source: "generate_nano_banana"\`):
      * \`nano_banana_3\` for pure editorial/conceptual art ("zero text, zero letters, zero numbers, zero watermarks"). Use \`"3:4"\` on \`cover\` & \`section_divider\`, \`"4:3"\` on split slides.
-     * \`nano_banana_pro\` for crisp conceptual architecture diagrams (\`"16:9"\` on \`full_visual_showcase\`).
-   - Include **1–2 crisp quantitative charts** via \`source: "render_chart"\` + exact \`chartSpec\` (\`bar | horizontalBar | line | donut | waterfall\`, using ONLY verified numbers from the paper — especially great for cost bridges using \`waterfall\` or benchmark comparisons!) OR reuse exact white-paper charts via \`source: "existing_asset"\`.
-5. **SPEAKER NOTES**: Write crisp, natural presenter talking points (2–4 sentences) for EVERY slide.
+     * \`nano_banana_pro\` for crisp conceptual diagrams (\`"16:9"\` on \`full_visual_showcase\`).
+   - Include **${chartTargetLabel}** via \`source: "render_chart"\` + exact \`chartSpec\` (\`bar | horizontalBar | line | donut | waterfall\`, using ONLY verified numbers from the research content!) OR reuse exact white-paper charts via \`source: "existing_asset"\`.
+5. **DETAILED PRESENTER SPEAKER NOTES**: Write natural, engaging, ready-to-deliver presenter talking points (3–5 full sentences, explaining the "why" and smooth transitions to the next slide) for EVERY single slide.
 
 Return ONLY valid JSON matching this schema:
 {
@@ -1577,11 +1645,12 @@ Return ONLY valid JSON matching this schema:
   ]
 }`;
 
+  const maxOut = targetCount && targetCount >= 15 ? 32_768 : 16_384;
   const tryPlan = async (model: string) => {
     const res = await ai.models.generateContent({
       model,
       contents: prompt,
-      config: { responseMimeType: "application/json", temperature: 0.35 },
+      config: { responseMimeType: "application/json", temperature: 0.35, maxOutputTokens: maxOut },
     });
     return JSON.parse(cleanJsonString(res.text || "{}"));
   };
@@ -1594,7 +1663,7 @@ Return ONLY valid JSON matching this schema:
     parsed = await tryPlan(WHITEPAPER_FAST_MODEL);
   }
 
-  return normalizeDeckStoryboard(parsed, report, style, deckMode);
+  return normalizeDeckStoryboard(parsed, report, style, deckMode, targetCount);
 }
 
 /**
@@ -1607,16 +1676,20 @@ async function critiqueAndRefineStoryboard(
   draft: DeckStoryboard,
   report: WhitePaperReport,
   style: ReportStyle,
+  custom: StoryboardCustomization = {},
 ): Promise<DeckStoryboard> {
   const modeMeta = SLIDE_DECK_MODE_META[draft.deckMode];
-  const prompt = `You are a ruthless Senior McKinsey Presentation Editor reviewing a draft Google Slides storyboard before visual production.
+  const targetCount = clampTargetSlideCount(custom.targetSlideCount);
+  const slideTargetDesc = targetCount ? `EXACTLY ${targetCount} slides (DO NOT drop slides below ${targetCount}!)` : `${modeMeta.slideRange} slides`;
+  const audienceLine = custom.audience?.trim() ? `\nTARGET AUDIENCE: ${custom.audience.trim()} — keep tone engaging, clear, and factual for this audience.` : "";
+  const prompt = `You are a ruthless Senior Presentation Editor reviewing a draft Google Slides storyboard before visual production.
 
-DECK MODE: ${modeMeta.name} (${draft.deckMode}) — target ${modeMeta.slideRange} slides, max ${modeMeta.maxBulletsPerSlide} bullets per slide, max ${modeMeta.maxBulletWords} words per bullet body.
+DECK MODE: ${modeMeta.name} (${draft.deckMode}) — target ${slideTargetDesc}, max ${modeMeta.maxBulletsPerSlide} bullets per slide, max ${modeMeta.maxBulletWords} words per bullet body.${audienceLine}
 
 AUDIT & FIX THESE FIVE QUALITY DEFECTS IN ONE SURGICAL PASS:
-1. **Horizontal Title Logic**: Read ONLY the titles of slides 1..N. Rewrite any vague topic label ("Market Overview", "Key Metrics", "Comparison") into a decisive, quantified action title (<= 68 chars) that states the slide's takeaway.
-2. **Word-Count Diet**: Ruthlessly cut fluff from bullet bodies, pillar bodies, quadrant bodies, and callouts so every slide breathes cleanly at projection scale! Move any trimmed detail or nuance into that slide's \`speakerNotes\`.
-3. **Zero Consecutive Duplicate Layouts & Visual Rhythm**: Ensure NO two consecutive slides share the same \`layout\`, and ensure at least ONE mid-deck dark breather slide (\`quote_insight\` or \`section_divider\`) exists.
+1. **Horizontal Title Logic & Slide Count**: Preserve ALL ${draft.slides.length} slides (do NOT collapse a ${targetCount ?? draft.slides.length}-slide deck!). Rewrite any vague topic label ("Market Overview", "Key Metrics", "Overview") into a decisive, quantified action title (<= 68 chars) that states the slide's takeaway.
+2. **Word-Count Diet + Rich Speaker Notes**: Ruthlessly cut fluff from on-slide bullets, pillars, quadrants, and callouts so every slide breathes cleanly at projection scale! Move all trimmed detail, explanations, and classroom/executive nuance into rich 3–5 sentence \`speakerNotes\`.
+3. **Zero Consecutive Duplicate Layouts & Visual Rhythm**: Ensure NO two consecutive slides share the same \`layout\`, and preserve dark breather slides (\`quote_insight\` or \`section_divider\`).
 4. **Zero Repeated Metrics**: If the exact same headline metric appears on two different slides, replace the duplicate with a complementary verified insight from the storyboard.
 5. **Preserve Valid Assets & Charts**: Keep valid \`visual\` blocks (\`render_chart\`, \`existing_asset\`, \`generate_nano_banana\`) intact and keep \`visualArtBible\` cohesive. NEVER invent fake statistics that weren't in the draft!
 
@@ -1629,11 +1702,16 @@ Return ONLY the refined storyboard as valid JSON with the exact same schema.`;
     const res = await ai.models.generateContent({
       model: WHITEPAPER_FAST_MODEL,
       contents: prompt,
-      config: { responseMimeType: "application/json", temperature: 0.2 },
+      config: {
+        responseMimeType: "application/json",
+        temperature: 0.2,
+        maxOutputTokens: targetCount && targetCount >= 15 ? 32_768 : 16_384,
+      },
     });
     const refinedRaw = JSON.parse(cleanJsonString(res.text || "{}"));
-    if (Array.isArray(refinedRaw?.slides) && refinedRaw.slides.length >= Math.max(5, draft.slides.length - 3)) {
-      return normalizeDeckStoryboard(refinedRaw, report, style, draft.deckMode);
+    const minAccepted = targetCount ? Math.max(5, targetCount - 2) : Math.max(5, draft.slides.length - 3);
+    if (Array.isArray(refinedRaw?.slides) && refinedRaw.slides.length >= minAccepted) {
+      return normalizeDeckStoryboard(refinedRaw, report, style, draft.deckMode, targetCount);
     }
   } catch (err: any) {
     console.warn("[slides-studio] Editorial critic pass skipped (keeping Pass 1 storyboard):", err?.message || err);
@@ -3908,13 +3986,13 @@ async function runVisualQaAndPatch(opts: {
 }): Promise<number> {
   const { ai, googleAccessToken, presentationId, storyboard, slideTextRegistry, userId } = opts;
 
-  // Inspect up to 12 text/table slides so late roadmap & closing slides are never skipped
+  // Inspect up to 30 text/table slides so every slide in custom 25-30 slide decks gets Decisions API QA
   let slidesToInspect = storyboard.slides
     .filter(s => {
       const reg = slideTextRegistry.get(s.id);
       return Boolean(reg && (reg.titleIds.length > 0 || reg.bodyIds.length > 0 || reg.tableIds.length > 0));
     })
-    .slice(0, 12);
+    .slice(0, 30);
 
   if (!slidesToInspect.length) return 0;
 
@@ -3923,8 +4001,8 @@ async function runVisualQaAndPatch(opts: {
   // Up to 2 passes: Pass 1 checks the whole deck; Pass 2 re-verifies ONLY slides patched in Pass 1
   for (let pass = 1; pass <= 2 && slidesToInspect.length > 0; pass++) {
     const renderedThumbs: Array<{ slideId: string; layout: SlideLayoutKind; pngBase64: string }> = [];
-    for (let i = 0; i < slidesToInspect.length; i += 4) {
-      const batch = slidesToInspect.slice(i, i + 4);
+    for (let i = 0; i < slidesToInspect.length; i += 6) {
+      const batch = slidesToInspect.slice(i, i + 6);
       const results = await Promise.all(
         batch.map(async slide => {
           try {
@@ -4047,7 +4125,7 @@ async function runVisualQaAndPatch(opts: {
     const patchReqs = buildVisionQaPatchRequests(validIssues, slideTextRegistry);
     if (!patchReqs.length) break;
 
-    await gslidesBatchUpdate(googleAccessToken, presentationId, patchReqs, 45_000);
+    await sendSlidesBatches(googleAccessToken, presentationId, patchReqs, 45_000);
     const patchedIds = new Set(validIssues.map(v => v.slideId));
     totalPatchedCount += patchedIds.size;
     console.log(`[slides-studio] Vision QA pass ${pass} patched ${patchedIds.size} slide(s) (${patchReqs.length} ops) in ${presentationId}`);
@@ -4069,17 +4147,50 @@ export async function startGoogleSlidesJob(opts: {
   publicBaseUrl: string;
   style?: ReportStyle;
   deckMode?: SlideDeckMode;
+  targetSlideCount?: number;
+  audience?: string;
+  instructions?: string;
+  freshTopicQuery?: string;
   force?: boolean;
   fallbackReport?: FallbackWhitePaperSeed;
 }): Promise<WhitePaperReport> {
   const { store, userId, reportId, googleAccessToken, publicBaseUrl, force, fallbackReport } = opts;
-  const report = await hydrateFallbackWhitePaperReport({
+  const targetSlideCount = clampTargetSlideCount(opts.targetSlideCount);
+  const audience = opts.audience?.trim().slice(0, 120) || undefined;
+  const instructions = opts.instructions?.trim().slice(0, 1200) || undefined;
+  const freshTopicQuery = opts.freshTopicQuery?.trim() || undefined;
+
+  let report = await hydrateFallbackWhitePaperReport({
     store,
     userId,
     reportId,
     fallbackReport,
     purpose: "Google Slides generation",
   });
+
+  if (!report && freshTopicQuery) {
+    const nowInit = new Date().toISOString();
+    report = await store.upsertWhitePaperReport({
+      id: reportId,
+      userId,
+      actionItemId: fallbackReport?.actionItemId || "",
+      query: freshTopicQuery,
+      title: fallbackReport?.title || freshTopicQuery,
+      abstract: fallbackReport?.abstract || "",
+      markdown: fallbackReport?.markdown || "",
+      sources: fallbackReport?.sources || [],
+      assets: [],
+      style: normalizeReportStyle(opts.style || fallbackReport?.style),
+      engine: "slides-studio-grounded",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: Math.max(1, (fallbackReport?.markdown || freshTopicQuery).split(/\s+/).length),
+      estimatedReadMinutes: 1,
+      createdAt: nowInit,
+      updatedAt: nowInit,
+    });
+  }
 
   if (!report) throw new Error("Research report not found");
   if (report.status !== "completed") {
@@ -4095,6 +4206,7 @@ export async function startGoogleSlidesJob(opts: {
     return report;
   }
 
+  const countPrefix = targetSlideCount ? `${targetSlideCount}-slide ` : "";
   const now = new Date().toISOString();
   const queued = await store.upsertWhitePaperReport({
     ...report,
@@ -4102,7 +4214,9 @@ export async function startGoogleSlidesJob(opts: {
     googleSlidesMode: chosenMode,
     googleSlidesStatus: "queued",
     googleSlidesProgress: 5,
-    googleSlidesStage: `Starting ${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle, brandKit).name})...`,
+    googleSlidesStage: freshTopicQuery
+      ? `Researching topic & planning ${countPrefix}deck...`
+      : `Starting ${countPrefix}${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle, brandKit).name})...`,
     googleSlidesError: undefined,
     updatedAt: now,
   });
@@ -4129,6 +4243,10 @@ export async function startGoogleSlidesJob(opts: {
     style: chosenStyle,
     deckMode: chosenMode,
     brandKit,
+    targetSlideCount,
+    audience,
+    instructions,
+    freshTopicQuery,
   })
     .catch(err => console.error("[slides-studio] Uncaught slides pipeline error:", err))
     .finally(() => activeSlidesJobs.delete(jobKey));
@@ -4146,8 +4264,24 @@ async function runGoogleSlidesPipeline(opts: {
   style: ReportStyle;
   deckMode: SlideDeckMode;
   brandKit?: BrandKit;
+  targetSlideCount?: number;
+  audience?: string;
+  instructions?: string;
+  freshTopicQuery?: string;
 }): Promise<void> {
-  const { store, userId, googleAccessToken, publicBaseUrl, style, deckMode, brandKit } = opts;
+  const {
+    store,
+    userId,
+    googleAccessToken,
+    publicBaseUrl,
+    style,
+    deckMode,
+    brandKit,
+    targetSlideCount,
+    audience,
+    instructions,
+    freshTopicQuery,
+  } = opts;
   let current = { ...opts.report };
   const tokensToClean: string[] = [];
 
@@ -4209,13 +4343,105 @@ async function runGoogleSlidesPipeline(opts: {
       userId,
     );
 
+    // Stage 0: When starting a brand-new deck directly from a spoken/typed topic without pre-existing research,
+    // run parallel grounded Google Search tracks (+ Decisions API source grading) so every slide has verified facts & data!
+    if (freshTopicQuery && (current.markdown || "").trim().length < 120) {
+      if (!(await checkpoint("planning", "Researching verified facts, statistics & citations...", 8))) return;
+      const trackAngles = (targetSlideCount ?? 12) >= 16
+        ? [
+            `Foundations, well-accepted scientific/core causes, and key historical data for: ${freshTopicQuery}`,
+            `Measured empirical outcomes, statistics, regional/human/economic impacts, and trend benchmarks for: ${freshTopicQuery}`,
+            `Actionable mitigations, policy/technology solutions, trade-offs, and future outlook for: ${freshTopicQuery}`,
+          ]
+        : [`Comprehensive verified data, key statistics, mechanisms, and takeaways for: ${freshTopicQuery}`];
+
+      const briefSuffix = [
+        audience ? `Target audience: ${audience}.` : "",
+        instructions ? `User requirements: ${instructions}.` : "",
+        "Include authoritative recent numbers, percentages, dates, and structured comparison points suitable for charts and slides.",
+      ].filter(Boolean).join(" ");
+
+      const trackResults = await Promise.all(
+        trackAngles.map(angle =>
+          askAgent(groundedSearcher, `${buildResearchPrompt(angle, "deep")}\n\n${briefSuffix}`, { userId }).catch(() => ({
+            text: "",
+            grounding: undefined,
+          })),
+        ),
+      );
+
+      const rawSources = trackResults.flatMap(r => extractUniqueGroundingSources(r.grounding));
+      const dedupedRaw = Array.from(new Map(rawSources.map(s => [s.uri, s])).values());
+      let resolvedSources = await resolveGroundingSources(dedupedRaw, 20);
+      if (isDecisionsApiEnabled() && resolvedSources.length >= 2) {
+        const graded = await gradeResearchSourcesWithDecisions(
+          freshTopicQuery,
+          resolvedSources,
+          { currentYear: dateCtx.currentYear, minKeep: 6 },
+        ).catch(() => null);
+        if (graded && graded.filtered.length > 0) {
+          emitDecisionTelemetry(
+            "slides_source_grading",
+            `Graded ${graded.ranked.length} sources for fresh Slides deck (kept ${graded.filtered.length}, dropped ${graded.droppedCount}) in ${graded.latencyMs}ms`,
+            {
+              evaluated: graded.ranked.length,
+              kept: graded.filtered.length,
+              dropped: graded.droppedCount,
+              latencyMs: graded.latencyMs,
+            },
+            userId,
+          );
+          resolvedSources = graded.filtered;
+        }
+      }
+
+      const splitParts = trackResults.map(r => splitTiers(r.text || ""));
+      const combinedAbstract = splitParts.map(p => p.condensed).filter(Boolean).join(" ").slice(0, 600) || freshTopicQuery;
+      const combinedMarkdown = splitParts
+        .map((p, idx) => `## Research Dossier ${idx + 1}\n\n${p.inDepth || p.condensed || ""}`)
+        .filter(s => s.trim().length > 25)
+        .join("\n\n---\n\n") || freshTopicQuery;
+      const wc = Math.max(1, combinedMarkdown.split(/\s+/).length);
+
+      current = {
+        ...current,
+        abstract: combinedAbstract,
+        markdown: combinedMarkdown,
+        sources: resolvedSources,
+        wordCount: wc,
+        estimatedReadMinutes: Math.max(1, Math.ceil(wc / 220)),
+        updatedAt: new Date().toISOString(),
+      };
+      await store.upsertWhitePaperReport(current);
+      if (current.actionItemId) {
+        const latestAction = await store.getActionItem(userId, current.actionItemId).catch(() => null);
+        if (latestAction && (latestAction.status === "dismissed" || latestAction.status === "undone")) return;
+        const hydratedItem = await store.updateActionItem(userId, current.actionItemId, {
+          status: "completed",
+          condensedAnswer: combinedAbstract,
+          detailedAnswer: combinedMarkdown,
+          sources: resolvedSources,
+        }).catch(() => null);
+        if (hydratedItem) emitUserSyncEvent(userId, { type: "action_upsert", item: hydratedItem });
+      }
+    }
+
     // Stage 1A: SCQA Pyramid Storyboard & Visual Art Bible
-    if (!(await checkpoint("planning", `Architecting ${modeMeta.name} SCQA story arc...`, 12))) return;
-    const draftStoryboard = await planPresentationStoryboard(ai, current, style, deckMode);
+    const deckLabel = targetSlideCount ? `${targetSlideCount}-slide ${modeMeta.name}` : modeMeta.name;
+    if (!(await checkpoint("planning", `Architecting ${deckLabel} story arc...`, 14))) return;
+    const draftStoryboard = await planPresentationStoryboard(ai, current, style, deckMode, {
+      targetSlideCount,
+      audience,
+      instructions,
+    });
 
     // Stage 1B: Editorial Critic Pass (horizontal logic, word diet, layout rhythm)
-    if (!(await checkpoint("planning", "Editorial critic tightening action headlines & layout rhythm...", 20))) return;
-    const storyboard = await critiqueAndRefineStoryboard(ai, draftStoryboard, current, style);
+    if (!(await checkpoint("planning", `Editorial critic polishing ${draftStoryboard.slides.length} slides & speaker notes...`, 22))) return;
+    const storyboard = await critiqueAndRefineStoryboard(ai, draftStoryboard, current, style, {
+      targetSlideCount,
+      audience,
+      instructions,
+    });
     const totalSlides = storyboard.slides.length;
     const visualCountPlanned = storyboard.slides.filter(s => Boolean(s.visual)).length;
 
@@ -4296,8 +4522,8 @@ async function runGoogleSlidesPipeline(opts: {
       brandLogoUrl,
     });
 
-    // Batch 1: All slides, elevated surfaces, typography, tables, chevrons, matrices, clickable links
-    await gslidesBatchUpdate(googleAccessToken, created.presentationId, structureRequests, 90_000);
+    // Batch 1: All slides, elevated surfaces, typography, tables, chevrons, matrices, clickable links (auto-chunked for 25-30 slide decks!)
+    await sendSlidesBatches(googleAccessToken, created.presentationId, structureRequests, 90_000);
 
     // Batch 2: Embed Nano Banana artwork & borderless 2400px charts (resilient per-image fallback)
     let embeddedVisualCount = 0;
@@ -4351,7 +4577,7 @@ async function runGoogleSlidesPipeline(opts: {
         }
       }
       if (noteRequests.length > 0) {
-        await gslidesBatchUpdate(googleAccessToken, created.presentationId, noteRequests, 45_000);
+        await sendSlidesBatches(googleAccessToken, created.presentationId, noteRequests, 45_000);
       }
     } catch (notesErr: any) {
       console.warn("[slides-studio] Speaker notes warning:", notesErr?.message || notesErr);
@@ -4769,7 +4995,34 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       createdIds.add(objId);
     }
   }
+  // Verify 25-slide custom presentation normalization (must NOT clip at 15) & batch chunking
+  const twentyFiveRawSlides = [
+    { layout: "cover", title: "Global Warming: Science, Impacts & Solutions", speakerNotes: "Welcome to our college freshmen seminar on climate science." },
+    ...Array.from({ length: 23 }, (_, idx) => ({
+      layout: idx % 5 === 0 ? "section_divider" : idx % 2 === 0 ? "split_visual_right" : "three_pillars",
+      title: `Act ${Math.floor(idx / 6) + 1} Insight ${idx + 1}: Verified Climate Evidence`,
+      bullets: [{ lead: "Evidence", body: "Measured atmospheric forcing drives warming." }],
+      pillars: [
+        { number: "01", title: "Cause", body: "Fossil CO2 emissions." },
+        { number: "02", title: "Impact", body: "Sea-level rise." },
+        { number: "03", title: "Action", body: "Clean grid transition." },
+      ],
+      speakerNotes: `Detailed 3-sentence presenter explanation for slide ${idx + 2}.`,
+    })),
+    { layout: "closing_takeaways", title: "Key Takeaways & Verified Sources", bullets: [{ lead: "Act Now", body: "Decarbonize power and transport." }], speakerNotes: "Closing summary." },
+  ];
+  const board25 = normalizeDeckStoryboard(
+    { deckTitle: "Global Warming 101", deckSubtitle: "For College Freshmen", slides: twentyFiveRawSlides },
+    sampleReport,
+    "academic",
+    "strategy",
+    25,
+  );
+  assert.equal(board25.slides.length, 25, "Custom 25-slide deck must preserve all 25 slides without clipping at 15");
+  assert.equal(board25.slides[24].id, "slide_25");
+  assert.equal(chunkSlidesBatchRequests(Array.from({ length: 1000 }, (_, i) => i), 420).length, 3);
+
   console.log(
-    `slides-studio self-check ✓ (${storyboard.slides.length} layouts, ${built.structureRequests.length} Slides API ops, ${built.imageRequests.length} visuals, ${qaOps.length} QA patch ops)`,
+    `slides-studio self-check ✓ (${storyboard.slides.length} layouts, ${built.structureRequests.length} Slides API ops, ${built.imageRequests.length} visuals, ${qaOps.length} QA patch ops, 25-slide custom deck verified)`,
   );
 }

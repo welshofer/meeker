@@ -450,12 +450,20 @@ public struct MeekerAPIClient: Sendable {
         reportId: String,
         style: ReportStyle? = nil,
         deckMode: SlideDeckMode? = nil,
+        targetSlideCount: Int? = nil,
+        audience: String? = nil,
+        instructions: String? = nil,
+        freshTopicQuery: String? = nil,
         force: Bool = false,
         fallbackReport: WhitePaperReport? = nil
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let style: String?
             let deckMode: String?
+            let targetSlideCount: Int?
+            let audience: String?
+            let instructions: String?
+            let freshTopicQuery: String?
             let accessToken: String?
             let force: Bool
             let fallbackReport: FallbackWhitePaperPayload?
@@ -465,6 +473,10 @@ public struct MeekerAPIClient: Sendable {
             Req(
                 style: style?.rawValue,
                 deckMode: deckMode?.rawValue,
+                targetSlideCount: targetSlideCount,
+                audience: audience,
+                instructions: instructions,
+                freshTopicQuery: freshTopicQuery,
                 accessToken: settings.googleAccessToken,
                 force: force,
                 fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)

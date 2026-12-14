@@ -251,6 +251,7 @@ struct ResearchReportSheet: View {
     @State private var googleSheetError: String?
     @State private var selectedSlidesStyleOverride: ReportStyle?
     @State private var selectedSlidesDeckModeOverride: SlideDeckMode?
+    @State private var selectedSlideCountOverride: Int?
     @State private var isCreatingShareLink = false
     @State private var isRevokingShareLink = false
     @State private var copiedShareLink = false
@@ -293,6 +294,13 @@ struct ResearchReportSheet: View {
             ?? slidesReport?.googleSlidesMode
             ?? appModel?.preferences.brandKit?.defaultDeckMode
             ?? .strategy
+    }
+
+    private var chosenSlideCount: Int? {
+        if let override = selectedSlideCountOverride {
+            return override > 0 ? override : nil
+        }
+        return liveItem.requestedSlideCount
     }
 
     private var isWhitePaperCompleted: Bool {
@@ -1482,6 +1490,43 @@ struct ResearchReportSheet: View {
                         .accessibilityLabel("Choose Google Slides deck mode")
 
                         Menu {
+                            Button {
+                                MeekerHaptics.lightTap()
+                                selectedSlideCountOverride = 0
+                            } label: {
+                                if chosenSlideCount == nil {
+                                    Label("Auto (\(chosenSlidesDeckMode.slideRangeLabel))", systemImage: "checkmark")
+                                } else {
+                                    Text("Auto (\(chosenSlidesDeckMode.slideRangeLabel))")
+                                }
+                            }
+                            ForEach([10, 15, 20, 25, 30], id: \.self) { count in
+                                Button {
+                                    MeekerHaptics.lightTap()
+                                    selectedSlideCountOverride = count
+                                } label: {
+                                    if chosenSlideCount == count {
+                                        Label("\(count) Slides", systemImage: "checkmark")
+                                    } else {
+                                        Text("\(count) Slides")
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "rectangle.stack")
+                                    .font(.system(size: 9))
+                                Text(chosenSlideCount.map { "\($0)p" } ?? "Auto")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .foregroundStyle(.secondary)
+                        }
+                        .accessibilityLabel("Choose target slide count")
+
+                        Menu {
                             ForEach(ReportStyle.allCases, id: \.self) { st in
                                 Button {
                                     MeekerHaptics.lightTap()
@@ -1796,6 +1841,9 @@ struct ResearchReportSheet: View {
                     report: targetWP,
                     style: style,
                     deckMode: deckMode,
+                    targetSlideCount: chosenSlideCount,
+                    audience: targetItem.deliverableAudience,
+                    instructions: targetItem.deliverableInstructions,
                     force: force
                 )
             } catch {

@@ -221,6 +221,13 @@ public enum WhitePaperSheetStatus: String, Codable, Hashable, Sendable {
     }
 }
 
+public enum RequestedArtifactKind: String, Codable, Hashable, Sendable {
+    case research
+    case whitepaper
+    case slides
+    case sheet
+}
+
 public struct ReminderListDescriptor: Codable, Hashable, Sendable {
     public var id: String
     public var title: String
@@ -840,6 +847,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var googleSheetStatus: WhitePaperSheetStatus?
     public var googleSheetProgress: Int?
     public var googleSheetTabCount: Int?
+    public var requestedArtifact: RequestedArtifactKind?
+    public var requestedSlideCount: Int?
+    public var deliverableAudience: String?
+    public var deliverableInstructions: String?
     public var fullAudioStatus: WhitePaperAudioStatus?
     public var fullAudioProgress: Int?
     public var fullAudioDurationSeconds: Int?
@@ -894,6 +905,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         googleSheetStatus: WhitePaperSheetStatus? = nil,
         googleSheetProgress: Int? = nil,
         googleSheetTabCount: Int? = nil,
+        requestedArtifact: RequestedArtifactKind? = nil,
+        requestedSlideCount: Int? = nil,
+        deliverableAudience: String? = nil,
+        deliverableInstructions: String? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
         fullAudioProgress: Int? = nil,
         fullAudioDurationSeconds: Int? = nil,
@@ -947,6 +962,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.googleSheetStatus = googleSheetStatus
         self.googleSheetProgress = googleSheetProgress
         self.googleSheetTabCount = googleSheetTabCount
+        self.requestedArtifact = requestedArtifact
+        self.requestedSlideCount = requestedSlideCount
+        self.deliverableAudience = deliverableAudience
+        self.deliverableInstructions = deliverableInstructions
         self.fullAudioStatus = fullAudioStatus
         self.fullAudioProgress = fullAudioProgress
         self.fullAudioDurationSeconds = fullAudioDurationSeconds
@@ -2188,7 +2207,13 @@ public struct PlanResponse: Codable, Sendable {
 
     public struct RawSearchQuery: Codable, Sendable {
         public var query: String
+        public var notes: String?
         public var explicitCommand: Bool?
+        public var whitePaper: Bool?
+        public var requestedArtifact: RequestedArtifactKind?
+        public var requestedSlideCount: Int?
+        public var audience: String?
+        public var instructions: String?
         public var sourceText: String?
     }
 }

@@ -40,7 +40,7 @@ const calendarSkill: Skill = {
 const tasksSkill: Skill = {
   name: "tasks",
   arrayDescription: "Actionable todo checklist items found in the text.",
-  description: `(array of objects) Things you DO and check off — actions you can complete at any time rather than at a fixed clock time ("water the plants", "renew my passport", "email John", "buy groceries"). Actively capture all conversational commitments, obligations, follow-ups, and action items ("I need to...", "I will handle...", "We should follow up with...", "Don't forget to..."). If the action has a deadline, capture it in "dueDate"; if it must happen AT a specific clock time you attend, it is a calendar event. DO NOT include vague moods. Set "uncertain": true when the task or details are vague, else false. Each object must have:
+  description: `(array of objects) Things the USER personally needs to DO and check off — human errands/commitments rather than AI deliverables ("water the plants", "renew my passport", "email John", "buy groceries"). Actively capture conversational commitments, obligations, follow-ups, and action items ("I need to...", "I will handle...", "We should follow up with...", "Don't forget to..."). NEVER put requests asking Meeker/the assistant to research a topic, write a white paper, build a Google Slides presentation/slide deck, or create a Google Sheet/spreadsheet into "tasks" — those belong in "searchQueries" with "requestedArtifact" set! If the action has a deadline, capture it in "dueDate"; if it must happen AT a specific clock time you attend, it is a calendar event. DO NOT include vague moods. Set "uncertain": true when the task or details are vague, else false. Each object must have:
    - "title": (string) Compact, widget-friendly title of the task
    - "notes": (string) Any descriptions, sub-items, or context
    - "dueDate": (string) Deadline as ISO date "YYYY-MM-DD" if bounded; empty string "" if open-ended.
@@ -64,15 +64,23 @@ GUIDANCE (tasks vs events): prefer a TASK WITH A dueDate over inventing a fake e
 
 const searchSkill: Skill = {
   name: "searchQueries",
-  arrayDescription: "Questions or topics they explicitly mentioned searching or finding info on.",
-  description: `(array of objects) ONLY include searchable, well-defined questions or queries (YES: "best coffee shops in Kyoto", "what is the mileage on a Toyota Sienna"; NO: "what is in my fridge"). Each object must have:
-   - "query": (string) The search query text
-   - "explicitCommand": (boolean) true ONLY when the speaker directly asks for the search to be run ("look that up for me", "search for it", "write a white paper on..."). Passing curiosity is false.
-   - "whitePaper": (boolean) true ONLY when the speaker explicitly asks for a full white paper, formal research paper, or visual report with charts/diagrams ("write a white paper on...", "generate a full research paper with charts on..."). Normal questions are false.
+  arrayDescription: "Research questions, white paper briefs, Google Slides presentation requests, or Google Sheets data requests.",
+  description: `(array of objects) Include searchable questions AND any direct requests for Meeker to generate an AI deliverable: a Google Slides deck / presentation ("create a 25-slide Google slide deck on global warming..."), a Google Sheet / spreadsheet ("find me EV SUV pricing and make a Google Sheet"), or a White Paper / research report ("write a white paper on..."). Do NOT place AI presentation, spreadsheet, or white-paper requests in "tasks". Each object must have:
+   - "query": (string) Clean topic or research title (e.g., "Global Warming: Causes, Outcomes, Impacts & Mitigations", "best coffee shops in Kyoto")
+   - "explicitCommand": (boolean) true ONLY when the speaker directly asks for the search or deliverable to be created ("look that up", "create a Google slide deck...", "make a Google Sheet...", "write a white paper on..."). Passing curiosity is false.
+   - "requestedArtifact": ("research" | "whitepaper" | "slides" | "sheet") Set "slides" when the user asks to create a Google Slides deck / slide deck / presentation; "sheet" when asking for a Google Sheet / spreadsheet / data table; "whitepaper" when asking for a full white paper / formal report with charts; otherwise "research".
+   - "requestedSlideCount": (number, optional) Exact requested slide count (5–30) if the user specified one (e.g., 25 for "25 slides").
+   - "audience": (string, optional) Target audience if specified (e.g., "college freshmen", "executive board").
+   - "instructions": (string, optional) Full content & style instructions (required topics/angles, tone like "factual and engaging", speaker notes requirement, etc.).
+   - "whitePaper": (boolean) true when requestedArtifact is "whitepaper", else false.
    - "sourceText": (string) The exact verbatim words from the transcript that triggered this query.`,
   itemSchema: z.object({
     query: z.string(),
-    explicitCommand: z.boolean().describe("True only when the speaker directly asked for this search to be run"),
+    explicitCommand: z.boolean().describe("True only when the speaker directly asked for this search or studio deliverable to be created"),
+    requestedArtifact: z.enum(["research", "whitepaper", "slides", "sheet"]).optional().describe("AI deliverable type requested by the user"),
+    requestedSlideCount: z.number().int().min(5).max(30).optional().describe("Exact slide count requested (5-30) when requestedArtifact is slides"),
+    audience: z.string().optional().describe("Target audience if specified, e.g. college freshmen"),
+    instructions: z.string().optional().describe("Specific content coverage, tone, or speaker notes instructions"),
     whitePaper: z.boolean().optional().describe("True only when the speaker explicitly requested a full white paper or formal visual report"),
     sourceText: z.string().describe("Verbatim transcript phrase that triggered this query"),
   }),

@@ -84,11 +84,170 @@ export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, lab
   }
 }
 
+import type { RequestedArtifactKind } from "../types";
+
+export interface DetectedDeliverableMeta {
+  artifact: RequestedArtifactKind;
+  slideCount?: number;
+  audience?: string;
+  instructions?: string;
+}
+
+const SLIDES_INTENT_RX = /\b(google\s+slides?|slide\s+deck|slides?\s+deck|presentation\s+deck|powerpoint|keynote\s+deck|\d{1,2}\s*[- ]?slides?\b|create\s+(?:a|an|me\s+a)?\s*(?:\d{1,2}\s*[- ]?slide\s+)?(?:google\s+)?(?:slide|presentation))/i;
+const SHEET_INTENT_RX = /\b(google\s+sheets?|spreadsheet|make\s+(?:a|me\s+a)?\s*sheet\b|create\s+(?:a|me\s+a)?\s*(?:google\s+)?sheet\b)/i;
+const WHITEPAPER_INTENT_RX = /\b(white\s*paper|formal\s+research\s+paper|full\s+research\s+report)\b/i;
+
+export function detectDeliverableMetadata(text: string): DetectedDeliverableMeta | null {
+  const combined = text.trim();
+  if (!combined) return null;
+
+  let artifact: RequestedArtifactKind | null = null;
+  if (SLIDES_INTENT_RX.test(combined)) artifact = "slides";
+  else if (SHEET_INTENT_RX.test(combined)) artifact = "sheet";
+  else if (WHITEPAPER_INTENT_RX.test(combined)) artifact = "whitepaper";
+  if (!artifact) return null;
+
+  let slideCount: number | undefined;
+  if (artifact === "slides") {
+    const countMatch =
+      combined.match(/\b(\d{1,2})\s*[- ]?slides?\b/i)
+      || combined.match(/\bdeck\s+of\s+(\d{1,2})\b/i);
+    if (countMatch) {
+      const parsed = Number(countMatch[1]);
+      if (Number.isInteger(parsed) && parsed >= 5 && parsed <= 30) {
+        slideCount = parsed;
+      }
+    }
+  }
+
+  let audience: string | undefined;
+  const audMatch =
+    combined.match(/\baudience\s+(?:is|are|should\s+be)\s+([^.,;!\n]{2,60})/i)
+    || combined.match(/\bfor\s+(college\s+freshm[ae]n|high\s+school\w*|students?|executives?|the\s+board|engineers?|developers?|beginners?|customers?|investors?|leadership)\b/i);
+  if (audMatch?.[1]) {
+    audience = audMatch[1]
+      .replace(/\s+\band\s+(?:we|it|make|keep|remain|should|include)\b.*$/i, "")
+      .trim()
+      .slice(0, 80);
+  }
+
+  return {
+    artifact,
+    slideCount,
+    audience: audience || undefined,
+    instructions: combined.slice(0, 900),
+  };
+}
+
+function cleanDeliverableTopic(rawTitle: string, transcript: string): string {
+  const stripped = rawTitle
+    .replace(/^(?:please\s+)?(?:create|build|make|generate|draft|write)\s+(?:a|an|me\s+a|me\s+an)?\s*/i, "")
+    .replace(/^(?:\d{1,2}\s*[- ]?slide\s+)?(?:google\s+)?(?:slides?\s+deck|slide\s+deck|presentation|google\s+sheet|spreadsheet|white\s*paper)\s*(?:on|about|of|for|:|-)?\s*/i, "")
+    .trim();
+  if (stripped.length >= 3) {
+    return stripped.charAt(0).toUpperCase() + stripped.slice(1);
+  }
+  const topicMatch = transcript.match(/\btopic\s+is\s+([^.\n]{3,90})/i);
+  if (topicMatch?.[1]) {
+    const t = topicMatch[1].trim();
+    return t.charAt(0).toUpperCase() + t.slice(1);
+  }
+  return rawTitle.trim();
+}
+
+/**
+ * Deterministic safety net ensuring requests asking Meeker to build a Google Slides deck,
+ * Google Sheet, or White Paper are NEVER trapped as manual user checkboxes in `tasks`, and always
+ * preserve requested slide counts, target audience, and rich brief instructions on `searchQueries`.
+ */
+export function reclassifyStudioDeliverables(plan: Record<string, any>, transcript = ""): Record<string, any> {
+  const tasks: any[] = Array.isArray(plan?.tasks) ? [...plan.tasks] : [];
+  const searchQueries: any[] = Array.isArray(plan?.searchQueries) ? [...plan.searchQueries] : [];
+  const transcriptMeta = detectDeliverableMetadata(transcript);
+
+  // 1. Enrich any searchQueries already extracted by the LLM
+  for (const q of searchQueries) {
+    if (!q || typeof q !== "object") continue;
+    const probe = `${q.query || ""} ${q.sourceText || ""} ${q.instructions || ""} ${transcript}`;
+    const detected = detectDeliverableMetadata(probe);
+    if (!q.requestedArtifact) {
+      if (q.whitePaper) q.requestedArtifact = "whitepaper";
+      else if (detected) q.requestedArtifact = detected.artifact;
+    }
+    if (q.requestedArtifact === "whitepaper") q.whitePaper = true;
+    if (q.requestedArtifact === "slides" && !q.requestedSlideCount && detected?.slideCount) {
+      q.requestedSlideCount = detected.slideCount;
+    }
+    if (!q.audience && detected?.audience) {
+      q.audience = detected.audience;
+    }
+    if (!q.instructions && q.requestedArtifact && q.requestedArtifact !== "research" && transcript.trim()) {
+      q.instructions = transcript.trim().slice(0, 900);
+    }
+    if (q.requestedArtifact && q.requestedArtifact !== "research") {
+      q.explicitCommand = true;
+    }
+  }
+
+  // 2. Rescue any AI studio deliverable that the LLM accidentally placed in `tasks`
+  const remainingTasks: any[] = [];
+  for (const t of tasks) {
+    if (!t || typeof t !== "object") continue;
+    const itemText = `${t.title || ""} ${t.notes || ""} ${t.sourceText || ""}`;
+    const itemDetected = detectDeliverableMetadata(itemText);
+    const detected = itemDetected
+      ? {
+          artifact: itemDetected.artifact,
+          slideCount: itemDetected.slideCount ?? transcriptMeta?.slideCount,
+          audience: itemDetected.audience ?? transcriptMeta?.audience,
+          instructions: itemDetected.instructions,
+        }
+      : (/\b(slide|deck|presentation|sheet|spreadsheet|white\s*paper)\b/i.test(itemText) ? transcriptMeta : null);
+    // Only reclassify when the speaker asked the AI to generate a deliverable (not "review Bob's slide deck" or "email the deck")
+    const looksLikeHumanChore = /\b(review|edit|send|email|share|print|present|rehearse|practice|submit|upload|feedback\s+on)\b/i.test(t.title || "");
+    if (detected && !looksLikeHumanChore) {
+      const cleanQuery = cleanDeliverableTopic(String(t.title || ""), transcript);
+      const richInstructions = [
+        typeof t.notes === "string" ? t.notes.trim() : "",
+        transcript.trim(),
+      ]
+        .filter(Boolean)
+        .join("\n")
+        .slice(0, 900);
+
+      const alreadyPresent = searchQueries.some(
+        sq => String(sq?.query || "").trim().toLowerCase() === cleanQuery.toLowerCase(),
+      );
+      if (!alreadyPresent) {
+        searchQueries.push({
+          query: cleanQuery,
+          explicitCommand: true,
+          requestedArtifact: detected.artifact,
+          ...(detected.slideCount ? { requestedSlideCount: detected.slideCount } : {}),
+          ...(detected.audience ? { audience: detected.audience } : {}),
+          ...(richInstructions ? { instructions: richInstructions } : {}),
+          ...(detected.artifact === "whitepaper" ? { whitePaper: true } : {}),
+          sourceText: t.sourceText || transcript.slice(0, 240),
+        });
+      }
+    } else {
+      remainingTasks.push(t);
+    }
+  }
+
+  return {
+    ...plan,
+    tasks: remainingTasks,
+    searchQueries,
+  };
+}
+
 const planResolver = () => new Step("plan_resolver", (s) => {
   const raw = s.planRaw;
   if (raw == null) return {};
   const { parsed, parseError } = safeParsePlanJson(raw);
-  const resolved = resolvePlanDates(parsed, String(s.refISO ?? ""));
+  const dateResolved = resolvePlanDates(parsed, String(s.refISO ?? ""));
+  const resolved = reclassifyStudioDeliverables(dateResolved, String(s.corrected ?? s.rawText ?? ""));
   return parseError ? { plan: resolved, planError: parseError } : { plan: resolved };
 });
 
@@ -255,6 +414,25 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.deepEqual(bad.plan.calendarEvents, []);
     assert.deepEqual(bad.plan.tasks, []);
     assert.ok(typeof bad.planError === "string" && bad.planError.includes("malformed JSON"));
+
+    // Studio deliverable reclassification: a 25-slide Google Slides deck mistakenly placed in `tasks`
+    // must be rescued into `searchQueries` with requestedArtifact="slides", slideCount=25, audience="college freshman"
+    const deckRescued = await drive(planResolver(), {
+      refISO: "2026-12-14T12:38:00",
+      rawText: "Hey, I'd like you to create a Google slide deck of 25 slides. The topic is global warming. Its well accepted causes, outcomes, impacts, and potential mitigations. The audience is college freshman and we should remain factual and engaging and make sure to include speaker notes.",
+      planRaw: JSON.stringify({
+        ideasSummary: "Create 25-slide deck on global warming",
+        calendarEvents: [],
+        tasks: [{ title: "Create Google Slide deck on global warming", notes: "25 slides with speaker notes", uncertain: false, explicitCommand: true, sourceText: "create a Google slide deck of 25 slides" }],
+        searchQueries: [],
+      }),
+    });
+    assert.equal(deckRescued.plan.tasks.length, 0);
+    assert.equal(deckRescued.plan.searchQueries.length, 1);
+    assert.equal(deckRescued.plan.searchQueries[0].requestedArtifact, "slides");
+    assert.equal(deckRescued.plan.searchQueries[0].requestedSlideCount, 25);
+    assert.ok(/college freshman/i.test(deckRescued.plan.searchQueries[0].audience || ""));
+    assert.equal(deckRescued.plan.searchQueries[0].explicitCommand, true);
 
     // withTimeout resolves fast work and rejects hung promises
     assert.equal(await withTimeout(Promise.resolve(42), 200, "fast"), 42);

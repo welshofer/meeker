@@ -272,6 +272,22 @@ struct ActionItemCard: View {
             if item.kind == .task, let listName = item.suggestedReminderListName, !listName.isEmpty {
                 PillBadge(listName, systemImage: "list.bullet.indent", color: MeekerTheme.sage)
             }
+            if item.kind == .searchQuery {
+                if item.requestedArtifact == .slides && !item.hasCompletedGoogleSlides && !item.isGeneratingGoogleSlides {
+                    PillBadge(
+                        item.requestedSlideCount.map { "\($0) Slides" } ?? "Google Slides",
+                        systemImage: "play.rectangle.on.rectangle.fill",
+                        color: MeekerTheme.slidesGold
+                    )
+                } else if item.requestedArtifact == .sheet && !item.hasCompletedGoogleSheet && !item.isGeneratingGoogleSheet {
+                    PillBadge("Google Sheet", systemImage: "tablecells.fill", color: MeekerTheme.sheetsGreen)
+                } else if item.requestedArtifact == .whitepaper && !item.hasCompletedWhitePaper && !item.isWhitePaperGenerating {
+                    PillBadge("White Paper", systemImage: "book.pages.fill", color: MeekerTheme.amber)
+                }
+                if let aud = item.deliverableAudience, !aud.isEmpty {
+                    PillBadge(aud, systemImage: "person.2.fill", color: MeekerTheme.cobalt)
+                }
+            }
             if let tags = item.tags, !tags.isEmpty {
                 ForEach(tags.prefix(3), id: \.self) { tag in
                     PillBadge("#\(tag)", color: MeekerTheme.cobalt)
@@ -595,23 +611,59 @@ struct ActionItemCard: View {
         )
     }
 
+    private var primaryApproveLabel: String {
+        switch item.kind {
+        case .calendarEvent: return "Schedule"
+        case .task: return "Approve Task"
+        case .searchQuery:
+            if item.requestedArtifact == .slides {
+                if let n = item.requestedSlideCount { return item.status == .failed ? "Retry \(n)-Slide Deck" : "Build \(n)-Slide Deck" }
+                return item.status == .failed ? "Retry Slides Deck" : "Build Slides Deck"
+            }
+            if item.requestedArtifact == .sheet {
+                return item.status == .failed ? "Retry Google Sheet" : "Build Google Sheet"
+            }
+            if item.requestedArtifact == .whitepaper {
+                return item.status == .failed ? "Retry White Paper" : "Write White Paper"
+            }
+            return item.status == .failed ? "Retry Search" : "Run Search"
+        }
+    }
+
+    private var primaryApproveIcon: String {
+        guard item.kind == .searchQuery else { return "checkmark" }
+        if item.status == .failed { return "arrow.clockwise" }
+        switch item.requestedArtifact {
+        case .slides: return "play.rectangle.on.rectangle.fill"
+        case .sheet: return "tablecells.fill"
+        case .whitepaper: return "book.pages.fill"
+        default: return "sparkles"
+        }
+    }
+
+    private var primaryApproveTint: Color {
+        guard item.kind == .searchQuery else { return accentColor }
+        switch item.requestedArtifact {
+        case .slides: return MeekerTheme.slidesGold
+        case .sheet: return MeekerTheme.sheetsGreen
+        default: return accentColor
+        }
+    }
+
     @ViewBuilder
     private var actionButtonsRow: some View {
         HStack(spacing: 8) {
-            if (item.status == .pending || item.status == .undone || item.status == .failed) && !item.isBackgroundResearching && !item.isWhitePaperGenerating {
+            if (item.status == .pending || item.status == .undone || item.status == .failed)
+                && !item.isBackgroundResearching
+                && !item.isWhitePaperGenerating
+                && !item.isGeneratingGoogleSlides
+                && !item.isGeneratingGoogleSheet {
                 Button(action: onApprove) {
-                    Label(
-                        item.kind == .calendarEvent
-                            ? "Schedule"
-                            : item.kind == .task
-                                ? "Approve Task"
-                                : (item.status == .failed ? "Retry Search" : "Run Search"),
-                        systemImage: item.kind == .searchQuery ? (item.status == .failed ? "arrow.clockwise" : "sparkles") : "checkmark"
-                    )
+                    Label(primaryApproveLabel, systemImage: primaryApproveIcon)
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(accentColor, in: Capsule())
+                    .background(primaryApproveTint, in: Capsule())
                     .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)

@@ -617,6 +617,10 @@ public enum ActionSyncMerger {
         if target.fullAudioDurationSeconds == nil { target.fullAudioDurationSeconds = fallback.fullAudioDurationSeconds }
         if target.suggestedReminderListId == nil { target.suggestedReminderListId = fallback.suggestedReminderListId }
         if target.suggestedReminderListName == nil { target.suggestedReminderListName = fallback.suggestedReminderListName }
+        if target.requestedArtifact == nil { target.requestedArtifact = fallback.requestedArtifact }
+        if target.requestedSlideCount == nil { target.requestedSlideCount = fallback.requestedSlideCount }
+        if target.deliverableAudience == nil { target.deliverableAudience = fallback.deliverableAudience }
+        if target.deliverableInstructions == nil { target.deliverableInstructions = fallback.deliverableInstructions }
     }
 
     private static func isNewer(_ lhsISO: String, than rhsISO: String) -> Bool {

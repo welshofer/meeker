@@ -1668,13 +1668,43 @@ final class MeekerAppModel {
         if hasCloudURL {
             await ensureFirebaseAuthSession()
 
-            // For Research queries: try server approve first (which persists results to Firestore),
-            // then fall back directly to live /api/search with automatic 401 token-refresh retry!
+            // For Research queries: honor explicit Studio deliverables (Google Slides deck, Google Sheet,
+            // or White Paper) directly so approving/auto-running a Capture deliverable builds the exact artifact!
             if item.kind == .searchQuery {
                 guard !isDismissedOrUndoneLocally(id: item.id) else { return }
                 if preferences.enableCompletionNotifications {
                     Task { await MeekerNotificationManager.shared.requestAuthorizationIfNeeded() }
                 }
+                if item.requestedArtifact == .slides && !item.hasCompletedGoogleSlides && !item.isGeneratingGoogleSlides {
+                    do {
+                        try await startGoogleSlidesDeck(
+                            for: item,
+                            targetSlideCount: item.requestedSlideCount,
+                            audience: item.deliverableAudience,
+                            instructions: item.deliverableInstructions
+                        )
+                    } catch {
+                        showToast("Google Slides: \(error.localizedDescription)")
+                    }
+                    return
+                }
+                if item.requestedArtifact == .sheet && !item.hasCompletedGoogleSheet && !item.isGeneratingGoogleSheet {
+                    do {
+                        if (item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                            _ = try await startStandaloneGoogleSheet(query: item.title)
+                        } else {
+                            try await startGoogleSheet(for: item)
+                        }
+                    } catch {
+                        showToast("Google Sheet: \(error.localizedDescription)")
+                    }
+                    return
+                }
+                if item.requestedArtifact == .whitepaper && !item.hasCompletedWhitePaper && !item.isWhitePaperGenerating {
+                    await upgradeToWhitePaper(item)
+                    return
+                }
+
                 showToast("Researching \"\(item.title)\" with Gemini...")
                 for attempt in 0..<2 {
                     do {
@@ -3053,6 +3083,9 @@ final class MeekerAppModel {
         report: WhitePaperReport? = nil,
         style: ReportStyle? = nil,
         deckMode: SlideDeckMode? = nil,
+        targetSlideCount: Int? = nil,
+        audience: String? = nil,
+        instructions: String? = nil,
         force: Bool = false
     ) async throws {
         if preferences.enableCompletionNotifications {
@@ -3068,10 +3101,16 @@ final class MeekerAppModel {
         }
 
         let chosenStyle = style ?? report?.style ?? preferences.reportStyle
+        let effectiveSlideCount = targetSlideCount ?? item.requestedSlideCount
+        let effectiveAudience = audience ?? item.deliverableAudience
+        let effectiveInstructions = instructions ?? item.deliverableInstructions
         let isStandaloneBrief = (report == nil || report?.status != .completed)
         let targetReportId = isStandaloneBrief ? Self.briefSlidesReportId(for: item.id) : report!.id
+        let hasSubstantiveResearch = (report?.status == .completed && !(report?.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
+            || !(item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let freshTopicQuery: String? = hasSubstantiveResearch ? nil : item.title
 
-        let fallbackSeed: WhitePaperReport = {
+        let fallbackSeed: WhitePaperReport? = {
             if let existing = report, existing.status == .completed,
                !existing.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return existing
@@ -3082,7 +3121,8 @@ final class MeekerAppModel {
                 item.notes.trimmingCharacters(in: .whitespacesAndNewlines),
             ]
             .compactMap { $0 }
-            .first(where: { !$0.isEmpty }) ?? item.title
+            .first(where: { $0.count >= 40 })
+            guard let bodyMd else { return nil }
             let wc = max(1, bodyMd.split(whereSeparator: \.isWhitespace).count)
             return WhitePaperReport(
                 id: targetReportId,
@@ -3108,6 +3148,10 @@ final class MeekerAppModel {
                     reportId: targetReportId,
                     style: chosenStyle,
                     deckMode: deckMode,
+                    targetSlideCount: effectiveSlideCount,
+                    audience: effectiveAudience,
+                    instructions: effectiveInstructions,
+                    freshTopicQuery: freshTopicQuery,
                     force: force,
                     fallbackReport: fallbackSeed
                 )
@@ -3119,7 +3163,8 @@ final class MeekerAppModel {
             }
             if updated.isGeneratingGoogleSlides {
                 MeekerHaptics.lightTap()
-                showToast("Building Google Slides deck with Nano Banana visuals...")
+                let countLabel = effectiveSlideCount.map { "\($0)-slide " } ?? ""
+                showToast("Building \(countLabel)Google Slides deck with Nano Banana visuals...")
                 startPollingGoogleSlides(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
             } else if updated.hasCompletedGoogleSlides {
                 MeekerHaptics.actionApproved()
@@ -4692,14 +4737,30 @@ final class MeekerAppModel {
             ))
         }
         for q in plan.searchQueries ?? [] {
+            let artifact = q.requestedArtifact ?? (q.whitePaper == true ? .whitepaper : nil)
+            var noteParts: [String] = []
+            if artifact == .slides {
+                noteParts.append(q.requestedSlideCount.map { "\($0)-slide Google Slides deck" } ?? "Google Slides presentation")
+            } else if artifact == .sheet {
+                noteParts.append("Google Sheet workbook")
+            } else if artifact == .whitepaper {
+                noteParts.append("Full illustrated White Paper")
+            }
+            if let aud = q.audience, !aud.isEmpty { noteParts.append("Audience: \(aud)") }
+            if let qNotes = q.notes, !qNotes.isEmpty { noteParts.append(qNotes) }
             out.append(ActionItem(
                 userId: cloudSettings.userId,
                 sessionId: sessionId,
                 kind: .searchQuery,
                 title: q.query,
+                notes: noteParts.joined(separator: " · "),
                 status: .pending,
                 explicitCommand: q.explicitCommand ?? false,
-                sourceText: q.sourceText
+                sourceText: q.sourceText,
+                requestedArtifact: artifact,
+                requestedSlideCount: q.requestedSlideCount,
+                deliverableAudience: q.audience,
+                deliverableInstructions: q.instructions
             ))
         }
         return out

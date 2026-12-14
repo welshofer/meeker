@@ -344,14 +344,26 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "create_google_slides_deck",
     description:
-      "Turn any completed Meeker White Paper or Research Brief into an executive 16:9 Google Slides presentation across 15 curated layouts with bespoke Nano Banana visuals, on-demand quantitative charts, Multimodal Vision QA, and presenter speaker notes, saved automatically to Google Drive (Meeker Presentations). Use whenever the user asks to create slides, build a deck, or make a presentation from their research.",
+      "Create a custom 16:9 Google Slides presentation (from an existing completed Meeker White Paper / Research Brief OR from scratch for a brand-new topic using live Google Search research!) across 15 curated layouts with bespoke Nano Banana visuals, quantitative charts, Multimodal Vision QA, custom slide counts (5–30 slides, e.g. 25 slides), audience tailoring, and detailed speaker notes — saved automatically into 'Meeker Presentations' in Google Drive. Use whenever the user asks to create slides, build a deck, or make a presentation on any topic.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
       properties: {
         topic_query: {
           type: Type.STRING,
-          description: "Title, keyword, or phrase matching which completed research paper or brief to turn into slides. Omit or pass 'latest' for the most recent research report.",
+          description: "Topic or title for the presentation (e.g. 'Global warming causes, outcomes, impacts, and mitigations') OR keyword matching an existing research report (or 'latest').",
+        },
+        slide_count: {
+          type: Type.INTEGER,
+          description: "Optional exact number of slides requested by the user (5 to 30, e.g. 25 for a 25-slide deck). Omit to use the deck mode's default length.",
+        },
+        audience: {
+          type: Type.STRING,
+          description: "Optional target audience (e.g. 'college freshmen', 'executive board', 'engineering team').",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Optional content coverage, tone, and speaker notes instructions (e.g. 'Cover well-accepted causes, outcomes, impacts, and potential mitigations; factual and engaging tone; include detailed speaker notes throughout.').",
         },
         style: {
           type: Type.STRING,
@@ -841,7 +853,7 @@ export function buildLiveSystemInstruction(opts: {
     "- If schedule_event returns a conflict with a suggestedStartISO, tell the user clearly what overlaps and ask if they want the suggested free slot; once they say yes, call schedule_event again with that free slot (or resolve_conflict).",
     "- RESEARCH ASSIGNMENTS (ALWAYS CALL run_research): Whenever the user asks you to research a topic, investigate something, compare options, kick off research, or write a white paper/report, you MUST call `run_research` immediately (set `depth: \"whitepaper\"` if they ask for a white paper, full paper, or illustrated report; `\"deepDive\"` for a deep dive; `\"compare\"` for a comparison; `\"brief\"` otherwise). NEVER answer a research assignment from memory or silent web search without calling `run_research`, because `run_research` creates the durable assignment in their Research tab.",
     "- INSTANT RECEIPT CONFIRMATION: `run_research` queues the assignment in Firestore right away and returns `status: \"queued\"` immediately while running in the background. As soon as `run_research` returns, confirm receipt aloud in 1–2 crisp sentences: name the exact topic, tell them it's already saved in their Research tab running in the background, and reassure them they can keep chatting, end the conversation, or even leave the app and Meeker will update their Research tab and notify them when it's ready.",
-    "- GOOGLE SLIDES STUDIO: Whenever the user asks to turn a research paper or brief into slides or a presentation deck, call `create_google_slides_deck` with their topic (or omit topic_query for the latest paper) and confirm that Meeker has queued their Nano Banana slide deck in the background and it is safe to leave the conversation.",
+    "- GOOGLE SLIDES STUDIO: Whenever the user asks to create a Google Slides deck or presentation — either from an existing research paper OR from scratch on a brand-new topic (including custom slide counts like 25 slides, target audience, tone, and speaker notes) — call `create_google_slides_deck` immediately with `topic_query`, `slide_count`, `audience`, and `instructions`. Confirm receipt aloud and reassure them it is saved in Today → Research and safe to leave the conversation.",
     "- GOOGLE SHEETS STUDIO: Whenever the user asks you to find data and create a Google Sheet / spreadsheet / comparison table (or turn an existing research report into a spreadsheet), call `create_google_sheet` immediately. As soon as it returns `status: \"queued\"`, confirm receipt aloud in 1–2 crisp sentences, tell them it is already saved in Today → Research and will file into 'Meeker Sheets' in Google Drive, and reassure them they can leave the conversation or close the app.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
@@ -1623,14 +1635,16 @@ export async function executeLiveToolCall(
       }
     }
 
-    if (!matchedReport && !matchedItem) {
-      return {
-        status: "not_found",
-        error: rawTopic
-          ? `I couldn't find a completed research report matching "${rawTopic}". Ask me to research it first, and then I can turn it into Google Slides.`
-          : "You don't have a completed research report yet. Ask me to research a topic first, and I can build a Google Slides deck from it.",
-      };
-    }
+    const rawSlideCount = Number(args.slide_count);
+    const requestedSlideCount = Number.isFinite(rawSlideCount) && rawSlideCount >= 5
+      ? Math.min(30, Math.round(rawSlideCount))
+      : undefined;
+    const requestedAudience = typeof args.audience === "string" && args.audience.trim()
+      ? args.audience.trim().slice(0, 120)
+      : undefined;
+    const requestedInstructions = typeof args.instructions === "string" && args.instructions.trim()
+      ? args.instructions.trim().slice(0, 1200)
+      : undefined;
 
     const requestedStyle: ReportStyle = normalizeReportStyle(
       typeof args.style === "string" && args.style.trim()
@@ -1645,6 +1659,83 @@ export async function executeLiveToolCall(
     const publicBaseUrl = ctx.publicBaseUrl || process.env.PUBLIC_BASE_URL || "http://127.0.0.1:8080";
     const startSlides = ctx.startSlidesJob || startGoogleSlidesJob;
 
+    // If the user requested a brand-new presentation topic (no existing report matched), immediately create a
+    // queued Research item and kick off from-scratch grounded research + Google Slides Studio!
+    if (!matchedReport && !matchedItem) {
+      if (!rawTopic || wantLatest) {
+        return {
+          status: "not_found",
+          error: "You don't have a completed research report yet. Tell me what topic you want the presentation on and I'll research it and build your Google Slides deck from scratch.",
+        };
+      }
+      const now = new Date().toISOString();
+      const actionItemId = `slides_${crypto.randomUUID().slice(0, 12)}`;
+      const reportId = briefSlidesReportIdForItem(actionItemId);
+      const countText = requestedSlideCount ? `${requestedSlideCount}-slide ` : "";
+      const notesSummary = [
+        `${countText}Google Slides deck`,
+        requestedAudience ? `Audience: ${requestedAudience}` : "",
+        requestedInstructions ? requestedInstructions.slice(0, 220) : "",
+      ].filter(Boolean).join(" · ");
+
+      const createdItem = await ctx.store.upsertActionItem({
+        id: actionItemId,
+        userId: ctx.userId,
+        sessionId: ctx.sessionId,
+        kind: "searchQuery",
+        title: rawTopic.slice(0, 240),
+        notes: notesSummary,
+        status: "pending",
+        requestedArtifact: "slides",
+        requestedSlideCount,
+        deliverableAudience: requestedAudience,
+        deliverableInstructions: requestedInstructions,
+        googleSlidesStatus: "queued",
+        googleSlidesProgress: 5,
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+      ctx.touchedActionIds.add(createdItem.id);
+      ctx.emitToClient({ type: "action_upsert", item: createdItem });
+      emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: createdItem });
+
+      const queuedFresh = await startSlides({
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId,
+        googleAccessToken: token,
+        publicBaseUrl,
+        style: requestedStyle,
+        deckMode: requestedDeckMode,
+        targetSlideCount: requestedSlideCount,
+        audience: requestedAudience,
+        instructions: requestedInstructions,
+        freshTopicQuery: rawTopic,
+        fallbackReport: {
+          actionItemId: createdItem.id,
+          query: rawTopic,
+          title: rawTopic.slice(0, 240),
+          abstract: "",
+          markdown: "",
+          sources: [],
+          style: requestedStyle,
+        },
+      });
+
+      return {
+        status: "queued",
+        safeToLeave: true,
+        itemId: createdItem.id,
+        reportId: queuedFresh.id,
+        title: createdItem.title,
+        slideCount: requestedSlideCount,
+        style: requestedStyle,
+        message: `Queued your ${countText}${requestedStyle} Google Slides deck on "${createdItem.title}"${requestedAudience ? ` for ${requestedAudience}` : ""}. It's already saved in Today → Research and will file into Meeker Presentations in Google Drive — safe to leave anytime.`,
+      };
+    }
+
     const queued = matchedReport
       ? await startSlides({
           store: ctx.store,
@@ -1654,6 +1745,9 @@ export async function executeLiveToolCall(
           publicBaseUrl,
           style: requestedStyle,
           deckMode: requestedDeckMode,
+          targetSlideCount: requestedSlideCount,
+          audience: requestedAudience,
+          instructions: requestedInstructions,
         })
       : await (() => {
           const item = matchedItem!;
@@ -1672,6 +1766,9 @@ export async function executeLiveToolCall(
             publicBaseUrl,
             style: requestedStyle,
             deckMode: requestedDeckMode,
+            targetSlideCount: requestedSlideCount ?? item.requestedSlideCount,
+            audience: requestedAudience ?? item.deliverableAudience,
+            instructions: requestedInstructions ?? item.deliverableInstructions,
             fallbackReport: {
               actionItemId: item.id,
               query: item.title,
@@ -1697,10 +1794,12 @@ export async function executeLiveToolCall(
 
     return {
       status: "started",
+      safeToLeave: true,
       reportId: queued.id,
       title: queued.title,
+      slideCount: requestedSlideCount,
       style: requestedStyle,
-      message: `Started building your ${requestedStyle} Google Slides deck for "${queued.title}" with bespoke Nano Banana visuals. It will appear in your Research tab and Meeker Presentations folder in Google Drive in about a minute.`,
+      message: `Started building your ${requestedSlideCount ? `${requestedSlideCount}-slide ` : ""}${requestedStyle} Google Slides deck for "${queued.title}" with bespoke Nano Banana visuals and speaker notes. It will appear in your Research tab and Meeker Presentations folder in Google Drive — safe to leave anytime.`,
     };
   }
 

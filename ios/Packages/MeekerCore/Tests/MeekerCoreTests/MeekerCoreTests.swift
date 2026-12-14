@@ -2943,4 +2943,32 @@ struct MeekerCoreTests {
         #expect(decoded.decisionsApiEnabled == true)
         #expect(decoded.apnsConfigured == false)
     }
+
+    @Test("PlanResponse and ActionItem decode custom 25-slide presentation deliverable metadata")
+    func customSlideDeckDeliverableMetadata() throws {
+        let json = Data(#"{"ideasSummary":"25-slide deck","calendarEvents":[],"tasks":[],"searchQueries":[{"query":"Global Warming","explicitCommand":true,"requestedArtifact":"slides","requestedSlideCount":25,"audience":"college freshmen","instructions":"Factual and engaging with speaker notes"}]}"#.utf8)
+        let plan = try JSONDecoder().decode(PlanResponse.self, from: json)
+        #expect(plan.searchQueries?.count == 1)
+        let sq = try #require(plan.searchQueries?.first)
+        #expect(sq.requestedArtifact == .slides)
+        #expect(sq.requestedSlideCount == 25)
+        #expect(sq.audience == "college freshmen")
+
+        let item = ActionItem(
+            id: "act_slides_25",
+            kind: .searchQuery,
+            title: sq.query,
+            requestedArtifact: sq.requestedArtifact,
+            requestedSlideCount: sq.requestedSlideCount,
+            deliverableAudience: sq.audience,
+            deliverableInstructions: sq.instructions
+        )
+        let merged = ActionSyncMerger.mergeActions(
+            local: [item],
+            remote: [ActionItem(id: "act_slides_25", kind: .searchQuery, title: sq.query, updatedAt: "2026-12-15T00:00:00Z")]
+        )
+        #expect(merged.first?.requestedArtifact == .slides)
+        #expect(merged.first?.requestedSlideCount == 25)
+        #expect(merged.first?.deliverableAudience == "college freshmen")
+    }
 }
