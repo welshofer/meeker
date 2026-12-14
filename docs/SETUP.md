@@ -1,6 +1,8 @@
 # Meeker — Zero-to-Production Setup & Deployment Guide
 
-This guide walks you from a fresh clone to a fully deployed **Google Cloud Run + Firebase + Vertex AI + Google Workspace** backend and signed **iOS 18+ App & Widgets** on your iPhone.
+> **Bring Your Own Firebase & Google Cloud Project:** Meeker ships with **no shared backend, no shared Firebase project, and no bundled credentials**. Everything in this repository points to neutral placeholders (`your-gcp-project-id`, `http://127.0.0.1:8080`). Follow the steps below to spin up your own isolated Firebase + Google Cloud Run stack in ~10 minutes.
+
+This guide walks you from a fresh clone to a fully deployed **Firebase + Google Cloud Run + Vertex AI + Google Workspace** backend and signed **iOS 18+ App & Widgets** on your iPhone.
 
 ---
 
@@ -18,7 +20,7 @@ make cloud-check
 cp cloud/.env.example cloud/.env
 make cloud-dev
 
-# In another terminal: Swift unit tests (58 tests) + iOS compile check
+# In another terminal: Swift unit tests (60 tests) + iOS compile check
 make ios-test
 make ios-build
 ```
@@ -39,62 +41,84 @@ Open `ios/Meeker.xcodeproj` in **Xcode 16+** and run on an iOS 18+ Simulator.
 
 ---
 
-### Step 1: Authenticate & Provision Google Cloud Resources
+### Step 1: Create Your Own Firebase & Google Cloud Project
+
+Every Firebase project is backed 1-to-1 by a Google Cloud project. Create your own dedicated project first:
+
+1. Open the **[Firebase Console](https://console.firebase.google.com)** and click **Create a project** (or **Add project** to attach Firebase to an existing Google Cloud project).
+2. Name your project (e.g., `my-meeker-app`) and note its **Project ID** (`export PROJECT_ID="your-project-id"`).
+3. In Firebase Console → **Upgrade**, switch the project to the **Blaze (pay-as-you-go)** billing plan (required by Google Cloud for Cloud Run and Vertex AI APIs).
+4. **Create Cloud Firestore:**
+   - Go to **Build → Firestore Database → Create database**.
+   - Choose **Standard / Native mode**, select your region (e.g., `us-central1` to co-locate with Cloud Run), and start in **Production mode** (you will deploy Meeker's strict owner-only rules in Step 3).
+5. **Enable Firebase Authentication:**
+   - Go to **Build → Authentication → Get started → Sign-in method**.
+   - Enable **Anonymous** (gives the iOS app a real verified Firebase JWT on first launch before connecting Google Workspace).
+   - Enable **Google** (select your own support email and click **Save**).
+6. **Register Your iOS App & Download `GoogleService-Info.plist`:**
+   - Go to **Project Settings (gear icon) → General → Your apps → Add app → iOS**.
+   - Enter Bundle ID `com.meeker.app` *(or your own custom bundle ID if you change `PRODUCT_BUNDLE_IDENTIFIER` in `ios/project.yml`)*.
+   - Download **`GoogleService-Info.plist`** and save it locally at:
+     ```text
+     ios/Meeker/Resources/GoogleService-Info.plist
+     ```
+     *(This file is gitignored and automatically copied into `Meeker.app` by an Xcode build phase when present. Meeker reads `API_KEY` and `CLIENT_ID` from it at runtime—never commit it!)*
+
+---
+
+### Step 2: Authenticate CLIs & Provision Google Cloud APIs
 
 ```bash
-export PROJECT_ID="your-gcp-project-id"
+export PROJECT_ID="your-firebase-project-id"
 
 gcloud auth login
 gcloud auth application-default login
 gcloud config set project "$PROJECT_ID"
+firebase login
 ```
 
-#### Option 1A — Provision via Terraform (Recommended)
+#### Option 2A — Provision APIs, IAM & Artifact Registry via Terraform (Recommended)
 
-Provisions all required GCP APIs (Vertex AI, Cloud Run, Firestore, Firebase, Speech, Calendar, Tasks, Drive, Docs, **Slides**, Sheets, Secret Manager), a least-privilege Cloud Run runtime service account (`meeker-cloud-sa`), Artifact Registry, and Native Firestore:
+Provisions all required GCP APIs (Vertex AI, Cloud Run, Firestore, Firebase, Speech, Calendar, Tasks, Drive, Docs, **Slides**, Sheets, Secret Manager), a least-privilege Cloud Run runtime service account (`meeker-cloud-sa`), and Artifact Registry:
 
 ```bash
 cp terraform/terraform.tfvars.example terraform/terraform.tfvars
-# Edit terraform/terraform.tfvars and set project_id = "your-gcp-project-id"
+# Edit terraform/terraform.tfvars and set project_id = "your-firebase-project-id"
 
 terraform -chdir=terraform init
 terraform -chdir=terraform apply
 ```
 
-#### Option 1B — Enable APIs Directly via `gcloud`
+*(Note: If you already created the default Firestore database in Firebase Console during Step 1, remove or import `google_firestore_database.default` when applying Terraform.)*
+
+#### Option 2B — Enable APIs Directly via `gcloud`
 
 `scripts/deploy-cloud.sh` automatically enables every required API if you skip Terraform.
 
 ---
 
-### Step 2: Create a Vertex AI Memory Bank (Optional)
+### Step 3: Deploy Firestore Security Rules, Composite Indexes & Optional Memory Bank
 
-Meeker works automatically with its Firestore memory mirror, and upgrades seamlessly when you attach a Vertex AI Agent Engine Memory Bank:
+1. Point the Firebase CLI at **your** project (gitignored):
+   ```bash
+   cp firebase/.firebaserc.example firebase/.firebaserc
+   # Replace "your-gcp-project-id" in firebase/.firebaserc with your $PROJECT_ID
+   ```
+2. Deploy Meeker's owner-isolated Firestore rules (`users/{uid}/...`) and composite indexes:
+   ```bash
+   cd firebase
+   firebase deploy --only firestore --project "$PROJECT_ID"
+   cd ..
+   ```
+   *(If you also deploy Firebase Auth config from CLI, edit the placeholder `supportEmail` and `YOUR-FIREBASE-PROJECT-ID` in `firebase/firebase.json` locally.)*
+3. *(Optional)* Create a **Vertex AI Agent Engine Memory Bank** (Meeker works automatically with its Firestore memory mirror and upgrades seamlessly when enabled):
+   ```bash
+   cp cloud/.env.example cloud/.env
+   # Set GOOGLE_CLOUD_PROJECT and FIREBASE_PROJECT_ID to your $PROJECT_ID in cloud/.env
 
-```bash
-cp cloud/.env.example cloud/.env
-# Set GOOGLE_CLOUD_PROJECT=your-gcp-project-id in cloud/.env
-
-make memory-bank
-# Copy the printed VERTEX_AI_AGENT_ENGINE_ID value
-```
-
----
-
-### Step 3: Configure Firebase Authentication & Firestore Rules
-
-1. Open the [Firebase Console](https://console.firebase.google.com) and add Firebase to your Google Cloud project (`$PROJECT_ID`).
-2. Under **Build → Authentication → Sign-in method**, enable:
-   - **Anonymous** (allows instant verified Firebase tokens on first launch before connecting Google)
-   - **Google** (for seamless cross-device sign-in and account merge)
-3. Copy `firebase/.firebaserc.example` → `firebase/.firebaserc` (gitignored) and replace `your-gcp-project-id` with your `$PROJECT_ID`.
-4. Update `firebase/firebase.json` locally if you use Firebase Auth emulator/CLI deployment, or deploy rules & indexes directly:
-
-```bash
-cd firebase
-firebase deploy --only firestore --project "$PROJECT_ID"
-cd ..
-```
+   make memory-bank
+   # Copy the printed VERTEX_AI_AGENT_ENGINE_ID value
+   ```
 
 ---
 
@@ -154,9 +178,8 @@ gcloud run services update meeker-cloud \
    ```
    *(Remember: in `.xcconfig` files, write `https:/$()/` instead of `https://` because `//` starts a comment!)*
 
-2. **Add your gitignored `GoogleService-Info.plist`:**
-   - In Firebase Console → **Project Settings → Your Apps → Add iOS App** (`com.meeker.app`), download `GoogleService-Info.plist`.
-   - Save it at `ios/Meeker/Resources/GoogleService-Info.plist` (gitignored).
+2. **Confirm your gitignored `GoogleService-Info.plist` is in place** (downloaded from your Firebase project in Step 1):
+   - Path: `ios/Meeker/Resources/GoogleService-Info.plist` (see `GoogleService-Info.plist.example` for format).
    - An Xcode build phase (`Copy Optional GoogleService-Info.plist`) automatically bundles it into `Meeker.app` when present!
 
 3. **App Groups & Keychain Signing (Physical iPhone):**
