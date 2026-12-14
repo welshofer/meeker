@@ -862,15 +862,14 @@ struct SettingsView: View {
                         }
                     }
 
+                let hasBrandLogo = activeBrandKit.logoDataUrl != nil
+                let logoButtonTitle = hasBrandLogo ? "Change Brand Logo" : "Upload Brand Logo"
                 HStack {
                     PhotosPicker(selection: $selectedLogoItem, matching: .images) {
-                        Label(
-                            activeBrandKit.logoDataUrl != nil ? "Change Brand Logo" : "Upload Brand Logo",
-                            systemImage: "photo.badge.plus"
-                        )
+                        Label(logoButtonTitle, systemImage: "photo.badge.plus")
                     }
                     Spacer()
-                    if activeBrandKit.logoDataUrl != nil {
+                    if hasBrandLogo {
                         Button("Remove", role: .destructive) {
                             model.updatePreferences { prefs in
                                 var kit = prefs.brandKit ?? BrandKit(enabled: true)
