@@ -55,8 +55,9 @@ import {
   gslidesGetSlideNotesIds,
 } from "./workspace-tools";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
-import { evaluateSlideThumbnailsWithDecisions, isDecisionsApiEnabled } from "./decisions";
+import { emitDecisionTelemetry, evaluateSlideThumbnailsWithDecisions, isDecisionsApiEnabled } from "./decisions";
 import { notifyUserJobCompletePush } from "./push-notifications";
+import { emitUserSyncEvent } from "./sync-events";
 
 const execFileAsync = promisify(execFile);
 
@@ -3903,8 +3904,9 @@ async function runVisualQaAndPatch(opts: {
   presentationId: string;
   storyboard: DeckStoryboard;
   slideTextRegistry: Map<string, SlideTextTrackEntry>;
+  userId?: string;
 }): Promise<number> {
-  const { ai, googleAccessToken, presentationId, storyboard, slideTextRegistry } = opts;
+  const { ai, googleAccessToken, presentationId, storyboard, slideTextRegistry, userId } = opts;
 
   // Inspect up to 12 text/table slides so late roadmap & closing slides are never skipped
   let slidesToInspect = storyboard.slides
@@ -3971,6 +3973,18 @@ async function runVisualQaAndPatch(opts: {
         const avgPolish = qaScores.length
           ? (qaScores.reduce((sum, s) => sum + s.polishScore, 0) / qaScores.length).toFixed(2)
           : "n/a";
+        emitDecisionTelemetry(
+          "slides_visual_qa",
+          `Slides Vision QA pass ${pass}: graded ${qaScores.length} slides (avg polish ${avgPolish}/4, flagged ${validIssues.length})`,
+          {
+            pass,
+            slideCount: qaScores.length,
+            avgPolish,
+            flaggedCount: validIssues.length,
+            flaggedSlides: validIssues.map(v => `${v.slideId}:${v.issue}`),
+          },
+          userId,
+        );
         console.log(
           `[slides-studio] Decisions API Vision QA pass ${pass}: graded ${qaScores.length} slide(s) (avg polish=${avgPolish}/4, flagged=${validIssues.length})`,
         );
@@ -4093,13 +4107,16 @@ export async function startGoogleSlidesJob(opts: {
     updatedAt: now,
   });
 
+  emitUserSyncEvent(userId, { type: "report_update", report: queued });
+
   if (queued.actionItemId) {
     const linked = await store.getActionItem(userId, queued.actionItemId).catch(() => null);
     if (linked && linked.status !== "dismissed" && linked.status !== "undone") {
-      await store.updateActionItem(userId, queued.actionItemId, {
+      const updated = await store.updateActionItem(userId, queued.actionItemId, {
         googleSlidesStatus: "queued",
         googleSlidesProgress: 5,
-      }).catch(() => {});
+      }).catch(() => null);
+      if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
     }
   }
 
@@ -4153,15 +4170,17 @@ async function runGoogleSlidesPipeline(opts: {
       updatedAt: new Date().toISOString(),
     };
     await store.upsertWhitePaperReport(current);
+    emitUserSyncEvent(userId, { type: "report_update", report: current });
     if (current.actionItemId) {
       const linked = await store.getActionItem(userId, current.actionItemId).catch(() => null);
       if (linked && linked.status !== "dismissed" && linked.status !== "undone") {
-        await store.updateActionItem(userId, current.actionItemId, {
+        const updated = await store.updateActionItem(userId, current.actionItemId, {
           googleSlidesStatus: status,
           googleSlidesProgress: progress,
           ...(extra.googleSlidesUrl !== undefined ? { googleSlidesUrl: extra.googleSlidesUrl } : {}),
           ...(extra.googleSlidesCount !== undefined ? { googleSlidesCount: extra.googleSlidesCount } : {}),
-        }).catch(() => {});
+        }).catch(() => null);
+        if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
       }
     }
     return true;
@@ -4348,6 +4367,7 @@ async function runGoogleSlidesPipeline(opts: {
         presentationId: created.presentationId,
         storyboard,
         slideTextRegistry,
+        userId,
       });
     } catch (qaErr: any) {
       console.warn("[slides-studio] Vision QA skipped (non-fatal):", qaErr?.message || qaErr);

@@ -269,6 +269,9 @@ struct ActionItemCard: View {
             if item.appleEventId != nil {
                 PillBadge("Apple", systemImage: "apple.logo", color: .secondary)
             }
+            if item.kind == .task, let listName = item.suggestedReminderListName, !listName.isEmpty {
+                PillBadge(listName, systemImage: "list.bullet.indent", color: MeekerTheme.sage)
+            }
             if let tags = item.tags, !tags.isEmpty {
                 ForEach(tags.prefix(3), id: \.self) { tag in
                     PillBadge("#\(tag)", color: MeekerTheme.cobalt)
@@ -415,6 +418,59 @@ struct ActionItemCard: View {
                         .accessibilityLabel(
                             summary.googleSlidesCount.map { "Open \($0)-slide Google Slides deck for \(item.title)" }
                                 ?? "Open Google Slides deck for \(item.title)"
+                        )
+                    }
+
+                    if summary.isGeneratingSheet {
+                        Button {
+                            MeekerHaptics.lightTap()
+                            showResearchReport = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(MeekerTheme.sheetsGreen)
+                                Text(summary.googleSheetProgress.map { "Sheet \($0)%" } ?? "Sheet…")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(MeekerTheme.sheetsGreen.opacity(0.14), in: Capsule())
+                            .foregroundStyle(MeekerTheme.sheetsGreen)
+                            .overlay(
+                                Capsule().stroke(MeekerTheme.sheetsGreen.opacity(0.28), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Google Sheet generating for \(item.title). Tap to view progress.")
+                    } else if summary.hasCompletedSheet,
+                              let urlStr = summary.googleSheetUrl,
+                              let sheetURL = URL(string: urlStr) {
+                        Button {
+                            MeekerHaptics.lightTap()
+                            openURL(sheetURL)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "tablecells.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(summary.googleSheetTabCount.map { "Sheets · \($0)" } ?? "Sheets")
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .opacity(0.75)
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(MeekerTheme.sheetsGreen.opacity(0.15), in: Capsule())
+                            .foregroundStyle(MeekerTheme.sheetsGreen)
+                            .overlay(
+                                Capsule().stroke(MeekerTheme.sheetsGreen.opacity(0.28), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            summary.googleSheetTabCount.map { "Open \($0)-tab Google Sheet for \(item.title)" }
+                                ?? "Open Google Sheet for \(item.title)"
                         )
                     }
 

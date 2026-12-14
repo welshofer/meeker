@@ -205,6 +205,42 @@ public enum WhitePaperSlidesStatus: String, Codable, Hashable, Sendable {
     }
 }
 
+public enum WhitePaperSheetStatus: String, Codable, Hashable, Sendable {
+    case queued
+    case researching
+    case structuring
+    case building
+    case completed
+    case failed
+
+    public var isInProgress: Bool {
+        switch self {
+        case .queued, .researching, .structuring, .building: return true
+        case .completed, .failed: return false
+        }
+    }
+}
+
+public struct ReminderListDescriptor: Codable, Hashable, Sendable {
+    public var id: String
+    public var title: String
+
+    public init(id: String, title: String) {
+        self.id = id
+        self.title = title
+    }
+}
+
+public enum LiveSyncEvent: Sendable {
+    case connected(userId: String)
+    case actionUpsert(ActionItem)
+    case actionDelete(itemId: String)
+    case reportUpdate(WhitePaperReport)
+    case sessionUpsert(MeekerSession)
+    case sessionDelete(sessionId: String)
+    case preferencesUpdate(UserPreferences)
+}
+
 public enum SlideDeckMode: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case strategy
     case executive
@@ -353,6 +389,17 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var googleSlidesStage: String?
     public var googleSlidesError: String?
     public var exportedToSlidesAt: String?
+    public var googleSheetId: String?
+    public var googleSheetUrl: String?
+    public var googleSheetFolderUrl: String?
+    public var googleSheetTitle: String?
+    public var googleSheetTabCount: Int?
+    public var googleSheetRowCount: Int?
+    public var googleSheetStatus: WhitePaperSheetStatus?
+    public var googleSheetProgress: Int?
+    public var googleSheetStage: String?
+    public var googleSheetError: String?
+    public var exportedToSheetAt: String?
     public var shareToken: String?
     public var shareUrl: String?
     public var shareExpiresAt: String?
@@ -407,6 +454,17 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         googleSlidesStage: String? = nil,
         googleSlidesError: String? = nil,
         exportedToSlidesAt: String? = nil,
+        googleSheetId: String? = nil,
+        googleSheetUrl: String? = nil,
+        googleSheetFolderUrl: String? = nil,
+        googleSheetTitle: String? = nil,
+        googleSheetTabCount: Int? = nil,
+        googleSheetRowCount: Int? = nil,
+        googleSheetStatus: WhitePaperSheetStatus? = nil,
+        googleSheetProgress: Int? = nil,
+        googleSheetStage: String? = nil,
+        googleSheetError: String? = nil,
+        exportedToSheetAt: String? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
@@ -460,6 +518,17 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.googleSlidesStage = googleSlidesStage
         self.googleSlidesError = googleSlidesError
         self.exportedToSlidesAt = exportedToSlidesAt
+        self.googleSheetId = googleSheetId
+        self.googleSheetUrl = googleSheetUrl
+        self.googleSheetFolderUrl = googleSheetFolderUrl
+        self.googleSheetTitle = googleSheetTitle
+        self.googleSheetTabCount = googleSheetTabCount
+        self.googleSheetRowCount = googleSheetRowCount
+        self.googleSheetStatus = googleSheetStatus
+        self.googleSheetProgress = googleSheetProgress
+        self.googleSheetStage = googleSheetStage
+        self.googleSheetError = googleSheetError
+        self.exportedToSheetAt = exportedToSheetAt
         self.shareToken = shareToken
         self.shareUrl = shareUrl
         self.shareExpiresAt = shareExpiresAt
@@ -500,6 +569,14 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
 
     public var isGeneratingGoogleSlides: Bool {
         googleSlidesStatus?.isInProgress == true
+    }
+
+    public var hasCompletedGoogleSheet: Bool {
+        googleSheetStatus == .completed && (googleSheetUrl?.isEmpty == false)
+    }
+
+    public var isGeneratingGoogleSheet: Bool {
+        googleSheetStatus?.isInProgress == true
     }
 
     public var formattedFullAudioDuration: String? {
@@ -759,9 +836,15 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var googleSlidesStatus: WhitePaperSlidesStatus?
     public var googleSlidesProgress: Int?
     public var googleSlidesCount: Int?
+    public var googleSheetUrl: String?
+    public var googleSheetStatus: WhitePaperSheetStatus?
+    public var googleSheetProgress: Int?
+    public var googleSheetTabCount: Int?
     public var fullAudioStatus: WhitePaperAudioStatus?
     public var fullAudioProgress: Int?
     public var fullAudioDurationSeconds: Int?
+    public var suggestedReminderListId: String?
+    public var suggestedReminderListName: String?
     public var conflictWarning: String?
     public var error: String?
     public var pinned: Bool?
@@ -807,9 +890,15 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         googleSlidesStatus: WhitePaperSlidesStatus? = nil,
         googleSlidesProgress: Int? = nil,
         googleSlidesCount: Int? = nil,
+        googleSheetUrl: String? = nil,
+        googleSheetStatus: WhitePaperSheetStatus? = nil,
+        googleSheetProgress: Int? = nil,
+        googleSheetTabCount: Int? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
         fullAudioProgress: Int? = nil,
         fullAudioDurationSeconds: Int? = nil,
+        suggestedReminderListId: String? = nil,
+        suggestedReminderListName: String? = nil,
         conflictWarning: String? = nil,
         error: String? = nil,
         pinned: Bool? = nil,
@@ -854,9 +943,15 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.googleSlidesStatus = googleSlidesStatus
         self.googleSlidesProgress = googleSlidesProgress
         self.googleSlidesCount = googleSlidesCount
+        self.googleSheetUrl = googleSheetUrl
+        self.googleSheetStatus = googleSheetStatus
+        self.googleSheetProgress = googleSheetProgress
+        self.googleSheetTabCount = googleSheetTabCount
         self.fullAudioStatus = fullAudioStatus
         self.fullAudioProgress = fullAudioProgress
         self.fullAudioDurationSeconds = fullAudioDurationSeconds
+        self.suggestedReminderListId = suggestedReminderListId
+        self.suggestedReminderListName = suggestedReminderListName
         self.conflictWarning = conflictWarning
         self.error = error
         self.pinned = pinned
@@ -892,7 +987,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var isAnyBackgroundJobActive: Bool {
-        isBackgroundResearching || isWhitePaperGenerating || isGeneratingGoogleSlides || isGeneratingFullAudio
+        isBackgroundResearching || isWhitePaperGenerating || isGeneratingGoogleSlides || isGeneratingGoogleSheet || isGeneratingFullAudio
     }
 
     public var hasCompletedGoogleDoc: Bool {
@@ -909,6 +1004,17 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
 
     public var isGeneratingGoogleSlides: Bool {
         googleSlidesStatus?.isInProgress == true
+    }
+
+    public var hasCompletedGoogleSheet: Bool {
+        guard let url = googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty else {
+            return false
+        }
+        return googleSheetStatus == nil || googleSheetStatus == .completed
+    }
+
+    public var isGeneratingGoogleSheet: Bool {
+        googleSheetStatus?.isInProgress == true
     }
 
     public var hasCompletedFullAudio: Bool {
@@ -928,6 +1034,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
 
     public var hasAnyRenderedArtifacts: Bool {
         hasCompletedGoogleSlides || isGeneratingGoogleSlides
+            || hasCompletedGoogleSheet || isGeneratingGoogleSheet
             || hasCompletedGoogleDoc
             || hasCompletedFullAudio || isGeneratingFullAudio
     }
@@ -949,6 +1056,23 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             self.googleSlidesStatus = .completed
             if let count = report.googleSlidesCount {
                 self.googleSlidesCount = count
+            }
+        }
+
+        if let sheetStatus = report.googleSheetStatus {
+            self.googleSheetStatus = sheetStatus
+            self.googleSheetProgress = report.googleSheetProgress
+            if let url = report.googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+                self.googleSheetUrl = url
+            }
+            if let tabs = report.googleSheetTabCount {
+                self.googleSheetTabCount = tabs
+            }
+        } else if let url = report.googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+            self.googleSheetUrl = url
+            self.googleSheetStatus = .completed
+            if let tabs = report.googleSheetTabCount {
+                self.googleSheetTabCount = tabs
             }
         }
 
@@ -979,6 +1103,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         googleSlidesStatus = nil
         googleSlidesProgress = nil
         googleSlidesCount = nil
+        googleSheetUrl = nil
+        googleSheetStatus = nil
+        googleSheetProgress = nil
+        googleSheetTabCount = nil
         fullAudioStatus = nil
         fullAudioProgress = nil
         fullAudioDurationSeconds = nil
@@ -1006,6 +1134,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var googleSlidesStatus: WhitePaperSlidesStatus?
     public var googleSlidesProgress: Int?
     public var googleSlidesCount: Int?
+    public var googleSheetUrl: String?
+    public var googleSheetStatus: WhitePaperSheetStatus?
+    public var googleSheetProgress: Int?
+    public var googleSheetTabCount: Int?
     public var googleDocUrl: String?
     public var fullAudioStatus: WhitePaperAudioStatus?
     public var fullAudioProgress: Int?
@@ -1017,6 +1149,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         googleSlidesStatus: WhitePaperSlidesStatus? = nil,
         googleSlidesProgress: Int? = nil,
         googleSlidesCount: Int? = nil,
+        googleSheetUrl: String? = nil,
+        googleSheetStatus: WhitePaperSheetStatus? = nil,
+        googleSheetProgress: Int? = nil,
+        googleSheetTabCount: Int? = nil,
         googleDocUrl: String? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
         fullAudioProgress: Int? = nil,
@@ -1027,6 +1163,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.googleSlidesStatus = googleSlidesStatus
         self.googleSlidesProgress = googleSlidesProgress
         self.googleSlidesCount = googleSlidesCount
+        self.googleSheetUrl = googleSheetUrl
+        self.googleSheetStatus = googleSheetStatus
+        self.googleSheetProgress = googleSheetProgress
+        self.googleSheetTabCount = googleSheetTabCount
         self.googleDocUrl = googleDocUrl
         self.fullAudioStatus = fullAudioStatus
         self.fullAudioProgress = fullAudioProgress
@@ -1043,6 +1183,17 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
 
     public var isGeneratingSlides: Bool {
         googleSlidesStatus?.isInProgress == true
+    }
+
+    public var hasCompletedSheet: Bool {
+        guard let url = googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty else {
+            return false
+        }
+        return googleSheetStatus == nil || googleSheetStatus == .completed
+    }
+
+    public var isGeneratingSheet: Bool {
+        googleSheetStatus?.isInProgress == true
     }
 
     public var hasCompletedDoc: Bool {
@@ -1066,13 +1217,17 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     }
 
     public var hasAnyArtifacts: Bool {
-        hasCompletedSlides || isGeneratingSlides || hasCompletedDoc || hasCompletedAudio || isGeneratingAudio
+        hasCompletedSlides || isGeneratingSlides
+            || hasCompletedSheet || isGeneratingSheet
+            || hasCompletedDoc
+            || hasCompletedAudio || isGeneratingAudio
     }
 
     public static func resolve(
         item: ActionItem,
         primaryReport: WhitePaperReport? = nil,
-        briefSlidesReport: WhitePaperReport? = nil
+        briefSlidesReport: WhitePaperReport? = nil,
+        briefSheetReport: WhitePaperReport? = nil
     ) -> ResearchArtifactSummary {
         guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else {
             return ResearchArtifactSummary()
@@ -1106,6 +1261,34 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             slidesCount = item.googleSlidesCount
         }
 
+        let sheetSourceReport: WhitePaperReport? = {
+            if let primary = primaryReport,
+               primary.isGeneratingGoogleSheet || primary.hasCompletedGoogleSheet {
+                return primary
+            }
+            if let briefSheet = briefSheetReport,
+               briefSheet.isGeneratingGoogleSheet || briefSheet.hasCompletedGoogleSheet {
+                return briefSheet
+            }
+            return nil
+        }()
+
+        let sheetUrl: String?
+        let sheetStatus: WhitePaperSheetStatus?
+        let sheetProgress: Int?
+        let sheetTabCount: Int?
+        if let src = sheetSourceReport {
+            sheetUrl = src.googleSheetUrl
+            sheetStatus = src.googleSheetStatus
+            sheetProgress = src.googleSheetProgress
+            sheetTabCount = src.googleSheetTabCount
+        } else {
+            sheetUrl = item.googleSheetUrl
+            sheetStatus = item.googleSheetStatus
+            sheetProgress = item.googleSheetProgress
+            sheetTabCount = item.googleSheetTabCount
+        }
+
         let docUrl = [primaryReport?.googleDocUrl, briefSlidesReport?.googleDocUrl, item.googleDocUrl]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
@@ -1137,6 +1320,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             googleSlidesStatus: slidesStatus,
             googleSlidesProgress: slidesProgress,
             googleSlidesCount: slidesCount,
+            googleSheetUrl: sheetUrl,
+            googleSheetStatus: sheetStatus,
+            googleSheetProgress: sheetProgress,
+            googleSheetTabCount: sheetTabCount,
             googleDocUrl: docUrl,
             fullAudioStatus: audioStatus,
             fullAudioProgress: audioProgress,
@@ -2067,6 +2254,7 @@ public struct QuickCaptureResponse: Codable, Sendable {
 
 public struct CloudConfigResponse: Codable, Sendable {
     public var service: String
+    public var version: String?
     public var model: String
     public var liveModel: String?
     public var ttsModel: String?
@@ -2074,6 +2262,8 @@ public struct CloudConfigResponse: Codable, Sendable {
     public var voices: [String]?
     public var store: String
     public var firebaseReady: Bool
+    public var decisionsApiEnabled: Bool?
+    public var apnsConfigured: Bool?
     public var projectId: String?
     public var location: String?
     public var agentEngineId: String?

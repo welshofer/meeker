@@ -86,11 +86,12 @@ Google Slides API `createImage` requires Google's backend to fetch each image ov
 3. Google Slides' image fetcher calls `GET /api/slides/media/:token` (unauthenticated read-only route validated strictly against `/^[a-f0-9]{48}$/` and `expiresAt > Date.now()`), ingests the image bytes permanently into Google's presentation storage, and `slides-studio.ts` immediately deletes every token in its `finally` block.
 
 ### Calibrated Decision Layer (`cloud/src/services/decisions.ts`)
-When `GEMINI_API_KEY` is configured (opt-in; zero client changes required), Meeker uses the **Gemini Decisions API (`gemini-decision-1`)** over `@google/genai` (`vertexai: false, apiVersion: "v1beta"`) for zero-output-token calibrated probability gates across four server-side hot paths:
+When `GEMINI_API_KEY` is configured (opt-in; zero client changes required), Meeker uses the **Gemini Decisions API (`gemini-decision-1`)** over `@google/genai` (`vertexai: false, apiVersion: "v1beta"`) for zero-output-token calibrated probability gates across five server-side hot paths (all emitting live `author: "decisions_api"` telemetry into **Settings → ADK Event Stream**):
 1. **Multimodal Google Slides Vision QA (`evaluateSlideThumbnailsWithDecisions`):** Runs 6 parallel binary/choice/rubric questions per high-res slide thumbnail (`has_text_overflow`, `has_element_collision`, `has_visual_crop_issue`, `has_contrast_issue`, `recommended_fix`, `polish_score 0..4`) to drive deterministic `batchUpdate` geometry patches.
-2. **Single-Pass White Paper Source Grading (`gradeResearchSourcesWithDecisions`):** Grades up to 32 candidate citations in one call (`authority 0..3`, `relevance 0..3`, `is_stale_or_fluff`) to drop low-authority/SEO links before Lead Author synthesis.
+2. **Single-Pass White Paper & Sheets Source Grading (`gradeResearchSourcesWithDecisions`):** Grades up to 32 candidate citations in one call (`authority 0..3`, `relevance 0..3`, `is_stale_or_fluff`) to drop low-authority/SEO links before Lead Author or Sheets Workbook synthesis.
 3. **Autonomy Consent Gate (`evaluateAutonomyGateWithDecisions`):** Distinguishes explicit commands from ambient speech or STT artifacts before auto-executing under `Consent` mode.
 4. **Live Meeting Chunk Triage (`triageMeetingChunkWithDecisions`):** Skips heavy generative extraction on small-talk/filler 25-second chunks while flagging decisions, action items, and open questions in ~250 ms.
+5. **Apple Reminders List Auto-Routing (`routeReminderListWithDecisions`):** Matches captured tasks against your real on-device Apple Reminders lists (e.g., routing grocery items to your grocery list when confidence ≥ 65%) and stores `suggestedReminderListId` / `suggestedReminderListName` on the task.
 
 When `GEMINI_API_KEY` is omitted, every call falls back cleanly to Vertex AI / deterministic heuristics. Validate end-to-end live accuracy locally with `cd cloud && npm run bench:decisions`.
 
@@ -125,8 +126,9 @@ All `/api/*` endpoints (except `/healthz`, `/api/health`, `/api/config`, `/api/o
 
 | Method & Path | Purpose |
 | :--- | :--- |
-| `GET /healthz`, `GET /api/health` | Liveness, model config, `decisionsApiEnabled` status, Firestore readiness, memory RSS & uptime. |
-| `GET /api/config` | Public runtime config (active models, voice list, Memory Bank ID, OAuth client ID). |
+| `GET /healthz`, `GET /api/health` | Liveness, version (`2.1.0`), model config, `decisionsApiEnabled`, `apnsConfigured`, Firestore readiness, memory RSS & uptime. |
+| `GET /api/config` | Public runtime config (active models, voice list, `decisionsApiEnabled`, `apnsConfigured`, Memory Bank ID, OAuth client ID). |
+| `GET /api/events/stream` | Authenticated per-user **Real-Time Multi-Device SSE Sync** stream pushing `< 200 ms` `action_upsert`, `action_delete`, `report_update`, `session_upsert`, `session_delete`, and `preferences_update` events across all foregrounded iOS/iPadOS devices. |
 | `GET /api/openapi.json` | Machine-readable OpenAPI 3.1 specification. |
 | `POST /api/live` | Streaming NDJSON capture (`proof` → `summary` → `plan` + optional edit reconciliation). |
 | `POST /api/analyze` | Finalize session transcript, extract actions, archive to Firestore & Memory Bank. |
@@ -143,6 +145,8 @@ All `/api/*` endpoints (except `/healthz`, `/api/health`, `/api/config`, `/api/o
 | `GET /api/research/reports/:reportId/html`, `.../bundle.zip` | Download standalone styled HTML or full portable Markdown + Assets `.zip`. |
 | `POST /api/research/reports/:reportId/google-doc` | Export illustrated White Paper as native Google Doc + Drive visuals subfolder. |
 | `POST /api/research/reports/:reportId/google-slides` | Start async Executive Google Slides Studio v2 job (`202 Accepted`, 15 curated layouts, 4 Deck Modes, Brand Kit, Vision QA). |
+| `POST /api/research/reports/:reportId/google-sheet` | Start async Executive Google Sheets Studio job (`202 Accepted`) converting a White Paper or Research Brief into a multi-tab Google Sheet with live formulas. |
+| `POST /api/research/google-sheet` | Start standalone grounded data-research + multi-tab Google Sheet job (`202 Accepted`) saved directly into `Meeker Sheets`. |
 | `POST /api/research/reports/:reportId/share`, `DELETE .../share` | Create/refresh or immediately revoke an opt-in 256-bit Shareable Web Reader link. |
 | `GET /r/:token`, `GET /r/:token/audio` | Public zero-JS CSP-locked interactive HTML reader (with `ETag`) and HTTP `206 Range` M4A audiobook stream. |
 | `GET /api/slides/media/:token` | Short-lived 256-bit ephemeral image endpoint for Google Slides API ingestion (auto-purged). |

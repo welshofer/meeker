@@ -186,6 +186,21 @@ final class MeekerNotificationManager: NSObject {
         )
     }
 
+    func notifyGoogleSheetReady(report: WhitePaperReport, enabled: Bool) {
+        guard enabled else { return }
+        let tabs = report.googleSheetTabCount ?? 2
+        let rows = report.googleSheetRowCount ?? 0
+        let rowNote = rows > 0 ? " · \(rows) data rows" : ""
+        let body = "\(report.googleSheetTitle ?? report.title) · \(tabs) tab\(tabs == 1 ? "" : "s")\(rowNote) saved in Meeker Sheets."
+        post(
+            identifier: "meeker-sheet-ready-\(report.id)",
+            title: "Google Sheet Ready",
+            body: body,
+            itemId: report.actionItemId,
+            threadId: "meeker-sheets"
+        )
+    }
+
     func notifyResearchReady(item: ActionItem, enabled: Bool) {
         guard enabled else { return }
         let snippet = (item.condensedAnswer ?? "")

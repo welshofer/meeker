@@ -778,6 +778,26 @@ function hasActiveOrCompletedAudio(report?: WhitePaperReport): boolean {
   return report.fullAudioStatus === "completed" && Boolean(report.fullAudioAssetId);
 }
 
+export function briefSheetReportIdForItem(actionItemId: string): string {
+  return `sheet_${safeSeg(actionItemId, "item")}`;
+}
+
+function hasActiveOrCompletedSheet(report?: WhitePaperReport): boolean {
+  if (!report) return false;
+  if (
+    report.googleSheetStatus === "queued"
+    || report.googleSheetStatus === "researching"
+    || report.googleSheetStatus === "structuring"
+    || report.googleSheetStatus === "building"
+  ) {
+    return true;
+  }
+  return Boolean(
+    report.googleSheetUrl?.trim()
+    && (!report.googleSheetStatus || report.googleSheetStatus === "completed"),
+  );
+}
+
 /**
  * Enriches active `searchQuery` action items with rendered artifact metadata (Google Slides,
  * Google Docs, Full Paper Audio) from their associated `WhitePaperReport` records so clients
@@ -792,6 +812,7 @@ export function hydrateResearchArtifacts(
   const byId = new Map<string, WhitePaperReport>();
   const primaryByActionId = new Map<string, WhitePaperReport>();
   const briefSlidesByActionId = new Map<string, WhitePaperReport>();
+  const briefSheetByActionId = new Map<string, WhitePaperReport>();
 
   for (const r of reports) {
     byId.set(r.id, r);
@@ -800,6 +821,11 @@ export function hydrateResearchArtifacts(
       const prev = briefSlidesByActionId.get(r.actionItemId);
       if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
         briefSlidesByActionId.set(r.actionItemId, r);
+      }
+    } else if (r.id.startsWith("sheet_")) {
+      const prev = briefSheetByActionId.get(r.actionItemId);
+      if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
+        briefSheetByActionId.set(r.actionItemId, r);
       }
     } else {
       const prev = primaryByActionId.get(r.actionItemId);
@@ -817,8 +843,10 @@ export function hydrateResearchArtifacts(
       ?? primaryByActionId.get(item.id);
     const briefSlides = byId.get(briefSlidesReportIdForItem(item.id))
       ?? briefSlidesByActionId.get(item.id);
+    const briefSheet = byId.get(briefSheetReportIdForItem(item.id))
+      ?? briefSheetByActionId.get(item.id);
 
-    if (!primary && !briefSlides) return item;
+    if (!primary && !briefSlides && !briefSheet) return item;
 
     const patch: Partial<ActionItemRecord> = {};
 
@@ -835,6 +863,18 @@ export function hydrateResearchArtifacts(
       patch.googleSlidesStatus = slidesSrc.googleSlidesStatus ?? (slidesSrc.googleSlidesUrl ? "completed" : undefined);
       if (slidesSrc.googleSlidesProgress !== undefined) patch.googleSlidesProgress = slidesSrc.googleSlidesProgress;
       if (slidesSrc.googleSlidesCount !== undefined) patch.googleSlidesCount = slidesSrc.googleSlidesCount;
+    }
+
+    const sheetSrc = hasActiveOrCompletedSheet(primary)
+      ? primary
+      : hasActiveOrCompletedSheet(briefSheet)
+        ? briefSheet
+        : undefined;
+    if (sheetSrc) {
+      if (sheetSrc.googleSheetUrl) patch.googleSheetUrl = sheetSrc.googleSheetUrl;
+      patch.googleSheetStatus = sheetSrc.googleSheetStatus ?? (sheetSrc.googleSheetUrl ? "completed" : undefined);
+      if (sheetSrc.googleSheetProgress !== undefined) patch.googleSheetProgress = sheetSrc.googleSheetProgress;
+      if (sheetSrc.googleSheetTabCount !== undefined) patch.googleSheetTabCount = sheetSrc.googleSheetTabCount;
     }
 
     if (hasActiveOrCompletedAudio(primary) && primary) {

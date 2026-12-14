@@ -5,6 +5,31 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
 import type { ActionItemRecord, GroundingSource } from "../types";
+import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
+
+export function emitDecisionTelemetry(
+  task: string,
+  summary: string,
+  stateDelta: Record<string, unknown>,
+  userId?: string,
+): void {
+  if (!userId) return;
+  emitAdkEvent(
+    createEvent({
+      author: "decisions_api",
+      invocationId: `dec-${task}-${Date.now()}`,
+      content: { role: "model", parts: [{ text: summary }] },
+      actions: createEventActions({
+        stateDelta: {
+          model: GEMINI_DECISION_MODEL,
+          task,
+          ...stateDelta,
+        },
+      }),
+    }),
+    userId,
+  );
+}
 
 export const GEMINI_DECISION_MODEL = (process.env.GEMINI_DECISION_MODEL || "gemini-decision-1").trim();
 

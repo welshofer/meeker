@@ -7,7 +7,12 @@ import { z } from "zod";
 import { setLogLevel, LogLevel } from "@google/adk";
 import { MODEL, askAgent, groundedSearcher, audioTranscriber, memoryAnswerer, dailyBriefingSynthesizer } from "./agents/agents";
 import { runOrchestrator, type Stage } from "./agents/orchestrator";
-import { evaluateAutonomyGateWithDecisions, isDecisionsApiEnabled } from "./services/decisions";
+import {
+  emitDecisionTelemetry,
+  evaluateAutonomyGateWithDecisions,
+  isDecisionsApiEnabled,
+  routeReminderListWithDecisions,
+} from "./services/decisions";
 import {
   MAX_AUDIO_BASE64_CHARS,
   MAX_QUERY_CHARS,
@@ -38,6 +43,7 @@ import {
   verifyTimingSafeSecret,
 } from "./utils/server-utils";
 import {
+  briefSheetReportIdForItem,
   briefSlidesReportIdForItem,
   getAuthContext,
   hydrateResearchArtifacts,
@@ -93,6 +99,8 @@ import {
   startFullWhitePaperAudioJob,
 } from "./services/whitepaper-extras";
 import { startGoogleSlidesJob } from "./services/slides-studio";
+import { startGoogleSheetJob } from "./services/sheets-studio";
+import { emitUserSyncEvent, subscribeToUserSyncEvents } from "./services/sync-events";
 import { sanitizeBrandKit } from "./services/brand-kit";
 import {
   createOrRefreshShareLink,
@@ -102,6 +110,7 @@ import {
 import {
   composeMorningBriefingPush,
   dispatchProactiveMorningBriefings,
+  isApnsConfigured,
   sendPushToDevice,
 } from "./services/push-notifications";
 import {
@@ -218,10 +227,11 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.0.2",
+  version: "2.1.0",
   store: store.backend,
   firebaseReady,
   decisionsApiEnabled: isDecisionsApiEnabled(),
+  apnsConfigured: isApnsConfigured(),
   model: MODEL,
   liveModel: LIVE_MODEL,
   ttsModel: TTS_MODEL,
@@ -237,6 +247,7 @@ app.get("/api/openapi.json", (_req, res) => { res.json(buildOpenApiSpec(MODEL));
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
+    version: "2.1.0",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -248,6 +259,8 @@ app.get("/api/config", (_req, res) => {
     voices: CURATED_MEEKER_VOICES,
     store: store.backend,
     firebaseReady,
+    decisionsApiEnabled: isDecisionsApiEnabled(),
+    apnsConfigured: isApnsConfigured(),
     projectId: process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || null,
     location: process.env.GOOGLE_CLOUD_LOCATION || "global",
     agentEngineId: process.env.VERTEX_AI_AGENT_ENGINE_ID || null,
@@ -452,6 +465,11 @@ const aiRateLimit: express.RequestHandler = (req, res, next) => {
   next();
 };
 
+const ReminderListDescriptorSchema = z.object({
+  id: z.string().min(1).max(160),
+  title: z.string().min(1).max(120),
+});
+
 const LiveSchema = z.object({
   text: z.string().min(1).max(MAX_TRANSCRIPT_CHARS),
   currentLocalTime: z.string().max(64).optional(),
@@ -460,7 +478,63 @@ const LiveSchema = z.object({
   withProof: z.boolean().optional(),
   reconcileEdits: z.boolean().optional(),
   sessionId: z.string().max(64).optional(),
+  reminderLists: z.array(ReminderListDescriptorSchema).max(50).optional(),
 });
+
+async function annotateSuggestedReminderLists(
+  userId: string,
+  items: ActionItemRecord[],
+  transcript: string,
+  reminderLists?: Array<{ id: string; title: string }>,
+): Promise<ActionItemRecord[]> {
+  if (!isDecisionsApiEnabled() || !reminderLists || reminderLists.length < 2) return items;
+  const availableTitles = reminderLists.map(l => l.title.trim()).filter(Boolean);
+  if (availableTitles.length < 2) return items;
+  const titleToList = new Map(reminderLists.map(l => [l.title.trim().toLowerCase(), l]));
+  const targets = items
+    .filter(i => i.kind === "task" && i.status === "pending" && !i.suggestedReminderListId)
+    .slice(0, 6);
+  if (targets.length === 0) return items;
+
+  const routed = new Map<string, ActionItemRecord>();
+  await Promise.all(
+    targets.map(async task => {
+      try {
+        const decision = await routeReminderListWithDecisions({
+          itemTitle: task.title,
+          transcript,
+          availableLists: availableTitles,
+        });
+        if (!decision || !decision.matchedListName || decision.confidence < 0.65) return;
+        const matched = titleToList.get(decision.matchedListName.trim().toLowerCase());
+        if (!matched) return;
+        const updated = await store.updateActionItem(userId, task.id, {
+          suggestedReminderListId: matched.id,
+          suggestedReminderListName: matched.title,
+        }).catch(() => null);
+        if (updated) {
+          routed.set(updated.id, updated);
+          emitDecisionTelemetry(
+            "reminder_list_routing",
+            `Routed "${task.title.slice(0, 48)}" -> ${matched.title} (${Math.round(decision.confidence * 100)}% conf, ${decision.latencyMs}ms)`,
+            {
+              itemId: task.id,
+              listTitle: matched.title,
+              confidence: Number(decision.confidence.toFixed(2)),
+              latencyMs: decision.latencyMs,
+            },
+            userId,
+          );
+        }
+      } catch {
+        // Non-fatal: keep default Reminders list
+      }
+    }),
+  );
+
+  if (routed.size === 0) return items;
+  return items.map(i => routed.get(i.id) ?? i);
+}
 
 async function cleanupExternalWorkspaceItem(
   item: Pick<ActionItemRecord, "kind" | "externalId">,
@@ -570,7 +644,12 @@ api.post("/live", aiRateLimit, async (req, res) => {
         reconcileEdits: Boolean(data.reconcileEdits),
         transcriptText: effectiveTranscript,
       });
-      syncedItems = syncRes.items;
+      syncedItems = await annotateSuggestedReminderLists(
+        userId,
+        syncRes.items,
+        effectiveTranscript,
+        data.reminderLists,
+      );
       await Promise.all([
         ...syncRes.prunedExternal.map(item => cleanupExternalWorkspaceItem(item, googleAccessToken)),
         ...syncRes.refinedExternal.map(item => updateExternalWorkspaceItem(item, googleAccessToken)),
@@ -581,7 +660,7 @@ api.post("/live", aiRateLimit, async (req, res) => {
 
     const compaction = computeCompaction(data.text, latestSummary);
     const existingSession = await store.getSession(userId, sessionId);
-    await store.upsertSession({
+    const savedSession = await store.upsertSession({
       id: sessionId,
       userId,
       title: deriveSessionTitle(effectiveTranscript, latestPlan?.ideasSummary || existingSession?.ideasSummary),
@@ -595,7 +674,11 @@ api.post("/live", aiRateLimit, async (req, res) => {
       createdAt: existingSession?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
+    emitUserSyncEvent(userId, { type: "session_upsert", session: savedSession });
     if (didRunPlan) {
+      for (const syncedItem of syncedItems) {
+        emitUserSyncEvent(userId, { type: "action_upsert", item: syncedItem });
+      }
       // ALWAYS emit synced (even when empty) so the client drops server-pruned pending/stale items.
       send({ stage: "synced", sessionId, actionItems: syncedItems, compaction });
     }
@@ -614,6 +697,7 @@ const AnalyzeSchema = z.object({
   sessionId: z.string().max(64).optional(),
   includeSummary: z.boolean().optional(),
   reconcileEdits: z.boolean().optional(),
+  reminderLists: z.array(ReminderListDescriptorSchema).max(50).optional(),
 });
 
 api.post("/analyze", aiRateLimit, async (req, res) => {
@@ -671,7 +755,12 @@ api.post("/analyze", aiRateLimit, async (req, res) => {
       ...syncRes.prunedExternal.map(item => cleanupExternalWorkspaceItem(item, googleAccessToken)),
       ...syncRes.refinedExternal.map(item => updateExternalWorkspaceItem(item, googleAccessToken)),
     ]);
-    const actionItems = syncRes.items;
+    const actionItems = await annotateSuggestedReminderLists(
+      userId,
+      syncRes.items,
+      data.text,
+      data.reminderLists,
+    );
     const liveSum = summary || data.liveSummary || "";
     const compaction = computeCompaction(data.text, liveSum);
     const session = await store.upsertSession({
@@ -687,6 +776,10 @@ api.post("/analyze", aiRateLimit, async (req, res) => {
       createdAt: (await store.getSession(userId, sessionId))?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
+    emitUserSyncEvent(userId, { type: "session_upsert", session });
+    for (const item of actionItems) {
+      emitUserSyncEvent(userId, { type: "action_upsert", item });
+    }
     ingestTranscriptToMemoryBank({ text: data.text, sessionId, userId }).catch(() => {});
 
     res.json({ sessionId, session, plan: parsed, actionItems, compaction });
@@ -1301,6 +1394,116 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, async (req, r
   }
 });
 
+const GoogleSheetSchema = z.object({
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  accessToken: z.string().min(10).optional(),
+  force: z.boolean().optional(),
+  fallbackReport: FallbackWhitePaperSchema.optional(),
+});
+
+const StandaloneGoogleSheetSchema = z.object({
+  query: z.string().min(2).max(MAX_QUERY_CHARS),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+api.post("/research/reports/:reportId/google-sheet", aiRateLimit, async (req, res) => {
+  const data = parseOr400(GoogleSheetSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const token = data.accessToken || googleAccessToken;
+  if (!token || token === "sandbox") {
+    res.status(401).json({
+      error: "Connect your Google account in Meeker Settings to create and save Google Sheets.",
+      code: "GOOGLE_AUTH_REQUIRED",
+    });
+    return;
+  }
+  const reportId = safeSeg(req.params.reportId, "sheet");
+  try {
+    const report = await startGoogleSheetJob({
+      store,
+      userId,
+      reportId,
+      googleAccessToken: token,
+      style: data.style,
+      force: data.force,
+      fallbackReport: data.fallbackReport
+        ? {
+            actionItemId: data.fallbackReport.actionItemId || "",
+            query: data.fallbackReport.query || data.fallbackReport.title,
+            title: data.fallbackReport.title,
+            abstract: data.fallbackReport.abstract || "",
+            markdown: data.fallbackReport.markdown,
+            sources: data.fallbackReport.sources || [],
+          }
+        : undefined,
+    });
+    res.status(202).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start Google Sheets Studio");
+    console.warn(`[google-sheet] Failed for ${reportId} (user=${userId}):`, msg);
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.post("/research/google-sheet", aiRateLimit, async (req, res) => {
+  const data = parseOr400(StandaloneGoogleSheetSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const token = data.accessToken || googleAccessToken;
+  if (!token || token === "sandbox") {
+    res.status(401).json({
+      error: "Connect your Google account in Meeker Settings to create and save Google Sheets.",
+      code: "GOOGLE_AUTH_REQUIRED",
+    });
+    return;
+  }
+  try {
+    const now = new Date().toISOString();
+    const actionItemId = `sheet_${crypto.randomUUID().slice(0, 12)}`;
+    const reportId = briefSheetReportIdForItem(actionItemId);
+    const createdItem = await store.upsertActionItem({
+      id: actionItemId,
+      userId,
+      sessionId: "sheets-studio",
+      kind: "searchQuery",
+      title: data.query.trim(),
+      notes: "Data research & Google Sheet queued via Sheets Studio",
+      status: "pending",
+      googleSheetStatus: "researching",
+      googleSheetProgress: 6,
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    emitUserSyncEvent(userId, { type: "action_upsert", item: createdItem });
+    const report = await startGoogleSheetJob({
+      store,
+      userId,
+      reportId,
+      googleAccessToken: token,
+      style: data.style,
+      freshDataQuery: data.query.trim(),
+      fallbackReport: {
+        actionItemId,
+        query: data.query.trim(),
+        title: data.query.trim(),
+        abstract: "",
+        markdown: "",
+        sources: [],
+      },
+    });
+    res.status(202).json({ ok: true, item: createdItem, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start standalone Google Sheet research");
+    console.warn(`[google-sheet] Standalone start failed (user=${userId}):`, msg);
+    res.status(500).json({ error: msg });
+  }
+});
+
 api.post("/research/reports/:reportId/audio", aiRateLimit, async (req, res) => {
   const data = parseOr400(FullAudioSchema, req.body || {}, res);
   if (!data) return;
@@ -1525,6 +1728,22 @@ api.post("/widget/quick-capture", aiRateLimit, async (req, res) => {
             item,
             autonomyMode: prefs.autonomyMode,
           });
+          if (gate) {
+            emitDecisionTelemetry(
+              "autonomy_gate",
+              `${gate.allowAutoExecute ? "Approved" : "Held"} "${item.title.slice(0, 48)}" (${gate.reason}, ${gate.latencyMs}ms)`,
+              {
+                itemId: item.id,
+                allowAutoExecute: gate.allowAutoExecute,
+                explicitCommandProb: Number(gate.explicitCommandProb.toFixed(2)),
+                artifactProb: Number(gate.transcriptionArtifactProb.toFixed(2)),
+                needsConfirmProb: Number(gate.needsConfirmationProb.toFixed(2)),
+                recommendedPriority: gate.recommendedPriority,
+                latencyMs: gate.latencyMs,
+              },
+              userId,
+            );
+          }
           if (gate && !gate.allowAutoExecute) {
             console.log(`[autonomy] Decisions API held "${item.title}" for review: ${gate.reason}`);
             continue;
@@ -1537,7 +1756,7 @@ api.post("/widget/quick-capture", aiRateLimit, async (req, res) => {
       if (updated) autoExecuted.push(updated);
     }
 
-    await store.upsertSession({
+    const quickSession = await store.upsertSession({
       id: sessionId,
       userId,
       title: deriveSessionTitle(data.text, parsed.ideasSummary),
@@ -1549,9 +1768,13 @@ api.post("/widget/quick-capture", aiRateLimit, async (req, res) => {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
+    emitUserSyncEvent(userId, { type: "session_upsert", session: quickSession });
     ingestTranscriptToMemoryBank({ text: data.text, sessionId, userId }).catch(() => {});
 
     const refreshedItems = await store.listActionItems(userId, { sessionId });
+    for (const ri of refreshedItems) {
+      emitUserSyncEvent(userId, { type: "action_upsert", item: ri });
+    }
     const snapshot = await store.buildWidgetSnapshot(userId);
 
     const taskCount = refreshedItems.filter(i => i.kind === "task").length;
@@ -1693,6 +1916,7 @@ api.patch("/sessions/:id", async (req, res) => {
   if (updatedText) {
     ingestTranscriptToMemoryBank({ text: updatedText, sessionId: updated.id, userId }).catch(() => {});
   }
+  emitUserSyncEvent(userId, { type: "session_upsert", session: updated });
   res.json({ session: updated });
 });
 
@@ -1701,6 +1925,7 @@ api.delete("/sessions/:id", async (req, res) => {
   const sessionId = req.params.id;
   await store.deleteSession(userId, sessionId);
   await deleteSessionFromMemoryMirror(userId, sessionId);
+  emitUserSyncEvent(userId, { type: "session_delete", sessionId });
 
   const cascade = req.query.cascadeActions === "true" || req.query.cascadeActions === "1";
   const linked = await store.listActionItems(userId, { sessionId });
@@ -1712,8 +1937,10 @@ api.delete("/sessions/:id", async (req, res) => {
     await cleanupExternalWorkspaceItem(item, googleAccessToken);
     if (item.status === "pending") {
       await store.deleteActionItem(userId, item.id);
+      emitUserSyncEvent(userId, { type: "action_delete", itemId: item.id });
     } else {
-      await store.updateActionItem(userId, item.id, { status: "dismissed", externalId: undefined });
+      const dismissed = await store.updateActionItem(userId, item.id, { status: "dismissed", externalId: undefined });
+      if (dismissed) emitUserSyncEvent(userId, { type: "action_upsert", item: dismissed });
     }
   }
 
@@ -1799,7 +2026,9 @@ api.post("/actions", async (req, res) => {
     createdAt: now,
     updatedAt: now,
   };
-  res.status(201).json({ item: await store.upsertActionItem(item) });
+  const created = await store.upsertActionItem(item);
+  emitUserSyncEvent(userId, { type: "action_upsert", item: created });
+  res.status(201).json({ item: created });
 });
 
 const PatchActionSchema = z.object({
@@ -1850,6 +2079,10 @@ api.patch("/actions/:id", async (req, res) => {
               googleSlidesStatus: undefined,
               googleSlidesProgress: undefined,
               googleSlidesCount: undefined,
+              googleSheetUrl: undefined,
+              googleSheetStatus: undefined,
+              googleSheetProgress: undefined,
+              googleSheetTabCount: undefined,
               fullAudioStatus: undefined,
               fullAudioProgress: undefined,
               fullAudioDurationSeconds: undefined,
@@ -1865,6 +2098,7 @@ api.patch("/actions/:id", async (req, res) => {
     }
     if (existing.kind === "searchQuery") {
       await store.deleteWhitePaperReport(userId, briefSlidesReportIdForItem(existing.id)).catch(() => {});
+      await store.deleteWhitePaperReport(userId, briefSheetReportIdForItem(existing.id)).catch(() => {});
     }
   }
 
@@ -1913,6 +2147,7 @@ api.patch("/actions/:id", async (req, res) => {
     workspaceWarning = await updateExternalWorkspaceItem(updated, googleAccessToken);
   }
 
+  emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
   res.json({
     item: updated,
     ...(workspaceWarning ? { workspaceWarning } : {}),
@@ -1933,6 +2168,7 @@ api.post("/actions/:id/approve", async (req, res) => {
   if (!item) { res.status(404).json({ error: "Action item not found" }); return; }
   const token = data.accessToken || googleAccessToken;
   const updated = await executeActionItemRecord(item, token, data.depth ?? "brief");
+  if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
   res.json({ ok: true, item: updated, snapshot: await store.buildWidgetSnapshot(userId) });
 });
 
@@ -1947,6 +2183,7 @@ api.post("/actions/:id/complete", async (req, res) => {
   }
   const nextStatus = completed ? "completed" : item.externalId ? "created" : "pending";
   const updated = await store.updateActionItem(userId, item.id, { status: nextStatus });
+  if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
   console.log(`[actions] COMPLETE ${item.id} user=${userId} status=${nextStatus} title=${JSON.stringify(item.title)}`);
   res.json({ ok: true, item: updated, snapshot: await store.buildWidgetSnapshot(userId) });
 });
@@ -1967,6 +2204,7 @@ api.post("/actions/:id/undo", async (req, res) => {
     }
   }
   const updated = await store.updateActionItem(userId, item.id, { status: "undone", externalId: undefined });
+  if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
   console.log(`[actions] UNDO ${item.id} user=${userId} title=${JSON.stringify(item.title)}`);
   res.json({
     ok: true,
@@ -1987,9 +2225,11 @@ api.delete("/actions/:id", async (req, res) => {
     }
     if (existing.kind === "searchQuery") {
       await store.deleteWhitePaperReport(userId, briefSlidesReportIdForItem(existing.id)).catch(() => {});
+      await store.deleteWhitePaperReport(userId, briefSheetReportIdForItem(existing.id)).catch(() => {});
     }
   }
   await store.deleteActionItem(userId, req.params.id);
+  emitUserSyncEvent(userId, { type: "action_delete", itemId: req.params.id });
   if (existing?.sessionId) {
     const sess = await store.getSession(userId, existing.sessionId).catch(() => null);
     if (sess && sess.actionItemIds.includes(req.params.id)) {
@@ -2230,7 +2470,32 @@ api.put("/preferences", async (req, res) => {
       ),
     );
   }
+  emitUserSyncEvent(userId, { type: "preferences_update", preferences: updated });
   res.json({ preferences: updated, snapshot: await store.buildWidgetSnapshot(userId) });
+});
+
+// Real-Time Multi-Device Sync Stream (per-user authenticated SSE)
+api.get("/events/stream", (req, res) => {
+  const { userId } = getAuthContext(req);
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders();
+  const send = (payload: unknown) => {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+  send({ type: "connected", userId, timestamp: new Date().toISOString() });
+  const unsub = subscribeToUserSyncEvents(userId, event => send(event));
+  const ping = setInterval(() => {
+    if (!res.writableEnded) res.write(": ping\n\n");
+  }, 20_000);
+  req.on("close", () => {
+    clearInterval(ping);
+    unsub();
+  });
 });
 
 // ADK Observability Events (strictly scoped to the authenticated userId)

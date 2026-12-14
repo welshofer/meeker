@@ -48,6 +48,10 @@ function getApnsConfig(): { keyId: string; teamId: string; bundleId: string; pri
   return { keyId, teamId, bundleId, privateKeyPem };
 }
 
+export function isApnsConfigured(): boolean {
+  return getApnsConfig() !== null;
+}
+
 export function buildApnsJwt(keyId: string, teamId: string, privateKeyPem: string, nowSec = Math.floor(Date.now() / 1000)): string {
   const header = base64UrlEncode(JSON.stringify({ alg: "ES256", kid: keyId }));
   const claims = base64UrlEncode(JSON.stringify({ iss: teamId, iat: nowSec }));

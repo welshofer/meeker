@@ -14,7 +14,7 @@ import type {
 import type { DataStore } from "./firebase";
 import { askAgent, audioTranscriber } from "../agents/agents";
 import { transcribeWithCloudStt } from "./cloud-stt";
-import { isDecisionsApiEnabled, triageMeetingChunkWithDecisions } from "./decisions";
+import { emitDecisionTelemetry, isDecisionsApiEnabled, triageMeetingChunkWithDecisions } from "./decisions";
 import { ingestTranscriptToMemoryBank } from "./memory";
 import { cleanJsonString, isSameishText, safeSeg } from "../utils/server-utils";
 
@@ -234,6 +234,23 @@ export async function ingestMeetingChunk(opts: {
     if (isDecisionsApiEnabled()) {
       try {
         const triage = await triageMeetingChunkWithDecisions(chunkDialogue);
+        if (triage) {
+          emitDecisionTelemetry(
+            "meeting_chunk_triage",
+            triage.shouldRunExtraction
+              ? `Meeting chunk #${chunkIndex} routed to extraction (action=${triage.hasActionItemProb.toFixed(2)}, decision=${triage.hasDecisionProb.toFixed(2)}, ${triage.latencyMs}ms)`
+              : `Meeting chunk #${chunkIndex} skipped as small talk (smallTalk=${triage.isSmallTalkProb.toFixed(2)}, ${triage.latencyMs}ms)`,
+            {
+              chunkIndex,
+              shouldRunExtraction: triage.shouldRunExtraction,
+              hasDecisionProb: Number(triage.hasDecisionProb.toFixed(2)),
+              hasActionItemProb: Number(triage.hasActionItemProb.toFixed(2)),
+              isSmallTalkProb: Number(triage.isSmallTalkProb.toFixed(2)),
+              latencyMs: triage.latencyMs,
+            },
+            userId,
+          );
+        }
         if (triage && !triage.shouldRunExtraction) {
           shouldExtract = false;
           console.log(

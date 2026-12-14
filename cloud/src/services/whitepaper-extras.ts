@@ -23,6 +23,7 @@ import { ensureWavBuffer, prepareSpokenScript, synthesizeSpeechWav } from "./tts
 import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-companion";
 import { slugifyTitle } from "./whitepaper";
 import { notifyUserJobCompletePush } from "./push-notifications";
+import { emitUserSyncEvent } from "./sync-events";
 import {
   gdriveEnsureFolder,
   gdriveImportHtmlAsGoogleDoc,
@@ -226,12 +227,15 @@ export async function exportWhitePaperToGoogleDocs(opts: {
     updatedAt: now,
   });
 
+  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+
   if (report.actionItemId) {
     const linked = await store.getActionItem(userId, report.actionItemId).catch(() => null);
     if (linked && linked.status !== "dismissed" && linked.status !== "undone") {
-      await store.updateActionItem(userId, report.actionItemId, {
+      const updated = await store.updateActionItem(userId, report.actionItemId, {
         googleDocUrl: importedDoc.webViewLink,
-      }).catch(() => {});
+      }).catch(() => null);
+      if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
     }
   }
 
@@ -605,13 +609,16 @@ export async function startFullWhitePaperAudioJob(opts: {
     updatedAt: now,
   });
 
+  emitUserSyncEvent(userId, { type: "report_update", report: queued });
+
   if (queued.actionItemId) {
     const linked = await store.getActionItem(userId, queued.actionItemId).catch(() => null);
     if (linked && linked.status !== "dismissed" && linked.status !== "undone") {
-      await store.updateActionItem(userId, queued.actionItemId, {
+      const updated = await store.updateActionItem(userId, queued.actionItemId, {
         fullAudioStatus: "queued",
         fullAudioProgress: 4,
-      }).catch(() => {});
+      }).catch(() => null);
+      if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
     }
   }
 
@@ -661,16 +668,18 @@ async function runFullAudioPipeline(opts: {
       updatedAt: new Date().toISOString(),
     };
     await store.upsertWhitePaperReport(current);
+    emitUserSyncEvent(userId, { type: "report_update", report: current });
     if (current.actionItemId) {
       const linked = await store.getActionItem(userId, current.actionItemId).catch(() => null);
       if (linked && linked.status !== "dismissed" && linked.status !== "undone") {
-        await store.updateActionItem(userId, current.actionItemId, {
+        const updated = await store.updateActionItem(userId, current.actionItemId, {
           fullAudioStatus: status,
           fullAudioProgress: progress,
           ...(extra.fullAudioDurationSeconds !== undefined
             ? { fullAudioDurationSeconds: extra.fullAudioDurationSeconds }
             : {}),
-        }).catch(() => {});
+        }).catch(() => null);
+        if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
       }
     }
     return true;

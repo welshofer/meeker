@@ -154,7 +154,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Meeker Cloud Account & Cross-Device Sync")
                 } footer: {
-                    Text("Your Google sign-in is your unified Meeker identity across iPhone, iPad, and Widgets, and also authorizes Google Calendar, Tasks, Docs, Slides, and Drive (`drive.file` scope).")
+                    Text("Your Google sign-in is your unified Meeker identity across iPhone, iPad, and Widgets, and also authorizes Google Calendar, Tasks, Docs, Slides, Sheets, and Drive (`drive.file` scope).")
                 }
 
                 Section {
@@ -177,6 +177,29 @@ struct SettingsView: View {
                         Spacer()
                         if let ms = model.lastHealthLatencyMs, model.cloudReachable {
                             PillBadge("\(ms) ms", systemImage: "bolt.fill", color: ms < 800 ? MeekerTheme.sage : MeekerTheme.amber)
+                        }
+                    }
+
+                    if model.cloudReachable, let cfg = model.cloudConfig {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                PillBadge(
+                                    model.liveSyncConnected ? "SSE Sync Live" : "Sync Polling",
+                                    systemImage: model.liveSyncConnected ? "antenna.radiowaves.left.and.right" : "arrow.triangle.2.circlepath",
+                                    color: model.liveSyncConnected ? MeekerTheme.sheetsGreen : .secondary
+                                )
+                                PillBadge(
+                                    cfg.decisionsApiEnabled == true ? "Decisions API" : "Decisions Off",
+                                    systemImage: "brain",
+                                    color: cfg.decisionsApiEnabled == true ? MeekerTheme.cobalt : .secondary
+                                )
+                                PillBadge(
+                                    cfg.apnsConfigured == true ? "APNs Push Ready" : "Local Alerts",
+                                    systemImage: cfg.apnsConfigured == true ? "bell.badge.fill" : "bell",
+                                    color: cfg.apnsConfigured == true ? MeekerTheme.sage : MeekerTheme.amber
+                                )
+                            }
+                            .padding(.vertical, 2)
                         }
                     }
 
@@ -1022,11 +1045,17 @@ private struct AdkTelemetrySheet: View {
                     )
                 } else {
                     ForEach(events) { evt in
+                        let isDecisions = evt.author == "decisions_api"
                         VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(evt.author ?? "orchestrator")
+                            HStack(spacing: 6) {
+                                if isDecisions {
+                                    Image(systemName: "brain")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(MeekerTheme.cobalt)
+                                }
+                                Text(isDecisions ? "Decisions API · gemini-decision-1" : (evt.author ?? "orchestrator"))
                                     .font(.caption.weight(.bold))
-                                    .foregroundStyle(MeekerTheme.amber)
+                                    .foregroundStyle(isDecisions ? MeekerTheme.cobalt : MeekerTheme.amber)
                                 Spacer()
                                 if let code = evt.errorCode {
                                     PillBadge("ERR \(code)", color: MeekerTheme.coral)

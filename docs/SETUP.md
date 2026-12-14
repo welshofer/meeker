@@ -163,11 +163,20 @@ Meeker automatically schedules local iOS morning briefings via `UNCalendarNotifi
      --headers="X-Meeker-Cron-Secret=$CRON_SECRET,Content-Type=application/json" \
      --message-body="{}"
    ```
-3. *(Optional)* To deliver native Apple APNs pushes directly from Cloud Run (using zero-dependency HTTP/2 ES256 signing), create an APNs Auth Key (`.p8`) in Apple Developer Portal and attach `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_PRIVATE_KEY` (base64 or PEM via Secret Manager), `APNS_BUNDLE_ID=com.meeker.app`, and `APNS_PRODUCTION=true` (for TestFlight/App Store builds; `false` for Xcode debug builds).
+3. *(Optional)* To deliver native Apple APNs pushes directly from Cloud Run (using zero-dependency HTTP/2 ES256 signing), create an APNs Auth Key (`.p8`) in Apple Developer Portal and run the one-command helper script (zero secrets committed):
+   ```bash
+   ./scripts/configure-apns.sh \
+     --project "$PROJECT_ID" \
+     --key-id "<APPLE_10_CHAR_KEY_ID>" \
+     --team-id "<APPLE_TEAM_ID>" \
+     --key-file "/path/to/AuthKey_XXXXXXXXXX.p8" \
+     --production true
+   ```
+   Verify `"apnsConfigured": true` on `GET /api/health` (and the green **APNs Push Ready** badge in Meeker Settings).
 
 #### Optional: Gemini Decisions API (`gemini-decision-1`, v1beta)
 
-Meeker runs 100% zero-API-key on Vertex AI ADC by default. To enable ultra-fast (~200 ms, zero output tokens) calibrated **Slides Visual QA**, **White Paper Source Authority Grading**, **Autonomy Consent Gating**, and **Live Meeting Chunk Triage**, attach an optional Google AI Studio `GEMINI_API_KEY` via Cloud Run Secret Manager (or `cloud/.env` locally):
+Meeker runs 100% zero-API-key on Vertex AI ADC by default. To enable ultra-fast (~200 ms, zero output tokens) calibrated **Slides Visual QA**, **White Paper & Sheets Source Authority Grading**, **Autonomy Consent Gating**, **Live Meeting Chunk Triage**, and **Apple Reminders List Auto-Routing**, attach an optional Google AI Studio `GEMINI_API_KEY` via Cloud Run Secret Manager (or `cloud/.env` locally):
 
 ```bash
 # Test all 3 Decisions API paths locally against real fixtures before deploying:
@@ -176,9 +185,9 @@ cd cloud && npm run bench:decisions
 
 ---
 
-### Step 5: Create Google Workspace OAuth iOS Client (Calendar, Tasks, Drive, Docs & Slides)
+### Step 5: Create Google Workspace OAuth iOS Client (Calendar, Tasks, Drive, Docs, Slides & Sheets)
 
-Meeker uses **zero-SDK native PKCE OAuth 2.0** (`ASWebAuthenticationSession`) with narrow non-sensitive scopes (`calendar.events`, `tasks`, `drive.file` — note that `drive.file` authorizes Drive, native Google Docs import, **and** Google Slides API v1 presentations created by Meeker!).
+Meeker uses **zero-SDK native PKCE OAuth 2.0** (`ASWebAuthenticationSession`) with narrow non-sensitive scopes (`calendar.events`, `tasks`, `drive.file` — note that `drive.file` authorizes Drive, native Google Docs import, Google Slides API v1, **and** Google Sheets API v4 files created by Meeker!). To unlock full multi-tab styled Google Sheets v4 formatting (otherwise Meeker automatically uses Drive v3 HTML→Sheet native import), enable `sheets.googleapis.com` in your GCP project (`gcloud services enable sheets.googleapis.com --project="$PROJECT_ID"`).
 
 1. In [Google Cloud Console](https://console.cloud.google.com) → **APIs & Services → OAuth consent screen**:
    - Configure **External** (or Internal for Workspace orgs) and add your Google account under **Test users**.

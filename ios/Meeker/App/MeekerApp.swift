@@ -133,6 +133,7 @@ struct MeekerApp: App {
                 }
                 #endif
                 await model.checkCloudHealthAndSync()
+                model.startLiveSyncStream()
             }
             .onOpenURL { url in
                 model.handleDeepLink(url)
@@ -148,6 +149,7 @@ struct MeekerApp: App {
                 case .active:
                     model.handleAppBecameActive()
                 case .inactive, .background:
+                    model.stopLiveSyncStream()
                     model.checkpointActiveDraft()
                 @unknown default:
                     break

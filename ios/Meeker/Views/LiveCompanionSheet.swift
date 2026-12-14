@@ -550,7 +550,7 @@ struct LiveCompanionSheet: View {
                                                 ProgressView()
                                                     .controlSize(.mini)
                                                     .tint(MeekerTheme.warmGold)
-                                                Text(item.isWhitePaperGenerating ? "Writing" : (item.isGeneratingGoogleSlides ? "Slides" : "Queued"))
+                                                Text(item.isWhitePaperGenerating ? "Writing" : (item.isGeneratingGoogleSlides ? "Slides" : (item.isGeneratingGoogleSheet ? "Sheet" : "Queued")))
                                             }
                                             .font(.caption2.weight(.bold))
                                             .padding(.horizontal, 8)

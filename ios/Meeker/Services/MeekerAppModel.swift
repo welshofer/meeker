@@ -63,6 +63,7 @@ final class MeekerAppModel {
 
     // Connectivity & feedback
     var cloudReachable = false
+    var liveSyncConnected = false
     var cloudConfig: CloudConfigResponse?
     var lastHealthLatencyMs: Int?
     var pendingMutations: [PendingCloudMutation] = []
@@ -81,6 +82,8 @@ final class MeekerAppModel {
     private var liveResearchPollTasks: [String: Task<Void, Never>] = [:]
     private var fullAudioPollTasks: [String: Task<Void, Never>] = [:]
     private var googleSlidesPollTasks: [String: Task<Void, Never>] = [:]
+    private var googleSheetPollTasks: [String: Task<Void, Never>] = [:]
+    private var liveSyncStreamTask: Task<Void, Never>?
     private var managedBackgroundTasks: [String: UIBackgroundTaskIdentifier] = [:]
     private var debounceTask: Task<Void, Never>?
     private var activePipelineTask: Task<Void, Never>?
@@ -312,8 +315,154 @@ final class MeekerAppModel {
                 await checkCloudHealthAndSync()
             }
         }
+        startLiveSyncStream()
         Task {
             await refreshAppleReminders(promptIfNeeded: false)
+        }
+    }
+
+    // MARK: - Real-Time Multi-Device SSE Sync (/api/events/stream)
+
+    func startLiveSyncStream() {
+        guard hasCloudURL() else { return }
+        if liveSyncStreamTask != nil { return }
+        liveSyncStreamTask = Task { [weak self] in
+            var backoffSeconds: Double = 2.0
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.ensureFirebaseAuthSession()
+                guard !Task.isCancelled, self.hasCloudURL() else { return }
+                do {
+                    let stream = self.api.streamUserSyncEvents()
+                    for try await event in stream {
+                        if Task.isCancelled { return }
+                        backoffSeconds = 2.0
+                        self.liveSyncConnected = true
+                        self.cloudReachable = true
+                        self.applyLiveSyncEvent(event)
+                    }
+                } catch {
+                    self.liveSyncConnected = false
+                    if Task.isCancelled { return }
+                    if case MeekerAPIError.httpError(401, _) = error {
+                        await self.ensureFirebaseAuthSession(forceRefresh: true)
+                    }
+                }
+                self.liveSyncConnected = false
+                if Task.isCancelled { return }
+                try? await Task.sleep(for: .seconds(backoffSeconds))
+                backoffSeconds = min(15.0, backoffSeconds * 1.8)
+            }
+        }
+    }
+
+    func stopLiveSyncStream() {
+        liveSyncStreamTask?.cancel()
+        liveSyncStreamTask = nil
+        liveSyncConnected = false
+    }
+
+    private func applyLiveSyncEvent(_ event: LiveSyncEvent) {
+        switch event {
+        case .connected:
+            liveSyncConnected = true
+
+        case .actionUpsert(let remoteItem):
+            // Monotonic tombstone & offline mutation safety: never resurrect a locally dismissed item.
+            if isDismissedOrUndoneLocally(id: remoteItem.id) && remoteItem.status != .dismissed {
+                return
+            }
+            if pendingMutations.contains(where: { $0.itemId == remoteItem.id }) {
+                return
+            }
+            let existing = actionItems.first(where: { $0.id == remoteItem.id })
+            if remoteItem.status == .dismissed || remoteItem.status == .undone {
+                applyLiveActionUpsert(remoteItem)
+                return
+            }
+            var merged = remoteItem
+            if merged.appleEventId == nil {
+                merged.appleEventId = existing?.appleEventId
+            }
+            replaceItem(merged)
+            refreshLocalConflicts()
+            syncLocalBriefingWithCurrentActions()
+            persistAndReloadWidgets()
+            if merged.isGeneratingGoogleSheet {
+                let targetId = merged.whitePaperId ?? Self.briefSheetReportId(for: merged.id)
+                if googleSheetPollTasks[targetId] == nil {
+                    startPollingGoogleSheet(reportId: targetId, itemId: merged.id, isStandaloneBrief: merged.whitePaperId == nil)
+                }
+            }
+            if merged.isGeneratingGoogleSlides {
+                let targetId = merged.whitePaperId ?? Self.briefSlidesReportId(for: merged.id)
+                if googleSlidesPollTasks[targetId] == nil {
+                    startPollingGoogleSlides(reportId: targetId, itemId: merged.id, isStandaloneBrief: merged.whitePaperId == nil)
+                }
+            }
+
+        case .actionDelete(let itemId):
+            if let existing = actionItems.first(where: { $0.id == itemId }) {
+                var tomb = existing
+                tomb.status = .dismissed
+                tomb.externalId = nil
+                tomb.appleEventId = nil
+                tomb.clearResearchArtifacts()
+                applyLiveActionUpsert(tomb)
+            }
+
+        case .reportUpdate(let report):
+            let isBriefSlides = report.id.hasPrefix("slides_")
+            let isBriefSheet = report.id.hasPrefix("sheet_")
+            let matchedId: String? = {
+                if !report.actionItemId.isEmpty, actionItems.contains(where: { $0.id == report.actionItemId }) {
+                    return report.actionItemId
+                }
+                return actionItems.first { item in
+                    item.whitePaperId == report.id
+                        || (isBriefSlides && Self.briefSlidesReportId(for: item.id) == report.id)
+                        || (isBriefSheet && Self.briefSheetReportId(for: item.id) == report.id)
+                }?.id
+            }()
+            if let itemId = matchedId, !isDismissedOrUndoneLocally(id: itemId) {
+                if isBriefSheet {
+                    applyBriefSheetReport(report, itemId: itemId)
+                } else if isBriefSlides {
+                    applyBriefSlidesReport(report, itemId: itemId)
+                } else {
+                    applyFetchedWhitePaper(report, itemId: itemId)
+                }
+            } else {
+                whitePaperReports[report.id] = report
+                wpCache.saveReport(report)
+            }
+
+        case .sessionUpsert(let session):
+            if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[idx] = session
+            } else {
+                sessions.insert(session, at: 0)
+            }
+            sessions.sort { $0.updatedAt > $1.updatedAt }
+            persistAndReloadWidgets()
+
+        case .sessionDelete(let sessionId):
+            sessions.removeAll { $0.id == sessionId }
+            persistAndReloadWidgets()
+
+        case .preferencesUpdate(let remotePrefs):
+            var next = preferences
+            next.autonomyMode = remotePrefs.autonomyMode
+            next.allowUncertain = remotePrefs.allowUncertain
+            next.voiceName = remotePrefs.voiceName
+            next.liveThinkingLevel = remotePrefs.liveThinkingLevel
+            next.reportStyle = remotePrefs.reportStyle
+            next.brandKit = remotePrefs.brandKit
+            next.morningBriefingEnabled = remotePrefs.morningBriefingEnabled
+            next.morningBriefingHour = remotePrefs.morningBriefingHour
+            next.morningBriefingMinute = remotePrefs.morningBriefingMinute
+            preferences = next
+            persistAndReloadWidgets()
         }
     }
 
@@ -1160,13 +1309,17 @@ final class MeekerAppModel {
             if self.hasCloudURL() {
                 for attempt in 0..<2 {
                     do {
+                        let reminderListDescriptors = self.appleReminderLists.map {
+                            ReminderListDescriptor(id: $0.id, title: $0.title)
+                        }
                         let stream = self.api.streamLivePipeline(
                             text: trimmed,
                             liveSummary: self.liveSummary,
                             withPlan: withPlan,
                             withProof: false,
                             sessionId: targetSessionId,
-                            reconcileEdits: reconcileEdits
+                            reconcileEdits: reconcileEdits,
+                            reminderLists: reminderListDescriptors
                         )
                         for try await frame in stream {
                             guard !Task.isCancelled, self.pipelineGeneration == gen, self.activeSessionId == targetSessionId else { return }
@@ -1316,7 +1469,7 @@ final class MeekerAppModel {
                     } else if item.kind == .task && self.preferences.syncAppleReminders {
                         _ = try? await EventKitBridge.shared.createOrUpdateReminder(
                             for: item,
-                            preferredListId: self.preferences.appleRemindersDefaultListId
+                            preferredListId: item.suggestedReminderListId ?? self.preferences.appleRemindersDefaultListId
                         )
                     }
                 }
@@ -1503,7 +1656,7 @@ final class MeekerAppModel {
         } else if item.kind == .task && preferences.syncAppleReminders {
             appleId = try? await EventKitBridge.shared.createOrUpdateReminder(
                 for: item,
-                preferredListId: preferences.appleRemindersDefaultListId
+                preferredListId: item.suggestedReminderListId ?? preferences.appleRemindersDefaultListId
             )
         }
 
@@ -1880,6 +2033,8 @@ final class MeekerAppModel {
             fullAudioPollTasks.removeValue(forKey: wpId)
             googleSlidesPollTasks[wpId]?.cancel()
             googleSlidesPollTasks.removeValue(forKey: wpId)
+            googleSheetPollTasks[wpId]?.cancel()
+            googleSheetPollTasks.removeValue(forKey: wpId)
             whitePaperReports.removeValue(forKey: wpId)
             wpCache.removeReport(reportId: wpId)
         }
@@ -1888,6 +2043,11 @@ final class MeekerAppModel {
         googleSlidesPollTasks.removeValue(forKey: briefSlidesId)
         whitePaperReports.removeValue(forKey: briefSlidesId)
         wpCache.removeReport(reportId: briefSlidesId)
+        let briefSheetId = Self.briefSheetReportId(for: item.id)
+        googleSheetPollTasks[briefSheetId]?.cancel()
+        googleSheetPollTasks.removeValue(forKey: briefSheetId)
+        whitePaperReports.removeValue(forKey: briefSheetId)
+        wpCache.removeReport(reportId: briefSheetId)
         updated.clearResearchArtifacts()
         updated.error = nil
         updated.updatedAt = ISO8601DateFormatter().string(from: Date())
@@ -1992,7 +2152,7 @@ final class MeekerAppModel {
                 if self.preferences.syncAppleReminders, snoozed.appleEventId != nil {
                     _ = try? await EventKitBridge.shared.createOrUpdateReminder(
                         for: snoozed,
-                        preferredListId: self.preferences.appleRemindersDefaultListId
+                        preferredListId: snoozed.suggestedReminderListId ?? self.preferences.appleRemindersDefaultListId
                     )
                 }
                 guard let dueDate else {
@@ -2207,7 +2367,7 @@ final class MeekerAppModel {
                 && (editedSnapshot.appleEventId != nil || (editedSnapshot.status == .created && self.preferences.syncAppleReminders)) {
                 if let appleId = try? await EventKitBridge.shared.createOrUpdateReminder(
                     for: editedSnapshot,
-                    preferredListId: self.preferences.appleRemindersDefaultListId
+                    preferredListId: editedSnapshot.suggestedReminderListId ?? self.preferences.appleRemindersDefaultListId
                 ),
                    appleId != editedSnapshot.appleEventId,
                    var current = self.actionItems.first(where: { $0.id == itemId }) {
@@ -2291,10 +2451,13 @@ final class MeekerAppModel {
         }()
         let briefId = Self.briefSlidesReportId(for: item.id)
         let briefSlides = whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId)
+        let briefSheetId = Self.briefSheetReportId(for: item.id)
+        let briefSheet = whitePaperReports[briefSheetId] ?? wpCache.memoryReport(reportId: briefSheetId)
         return ResearchArtifactSummary.resolve(
             item: item,
             primaryReport: primary,
-            briefSlidesReport: briefSlides
+            briefSlidesReport: briefSlides,
+            briefSheetReport: briefSheet
         )
     }
 
@@ -2304,6 +2467,10 @@ final class MeekerAppModel {
             let briefId = Self.briefSlidesReportId(for: item.id)
             if whitePaperReports[briefId] == nil {
                 idsToWarm.append(briefId)
+            }
+            let briefSheetId = Self.briefSheetReportId(for: item.id)
+            if whitePaperReports[briefSheetId] == nil {
+                idsToWarm.append(briefSheetId)
             }
             if let wpId = item.whitePaperId, whitePaperReports[wpId] == nil {
                 idsToWarm.append(wpId)
@@ -2324,19 +2491,22 @@ final class MeekerAppModel {
     private func hydrateReportsFromCloud(_ reports: [WhitePaperReport]) {
         guard !reports.isEmpty else { return }
         let ordered = reports.sorted { lhs, rhs in
-            let lhsBrief = lhs.id.hasPrefix("slides_")
-            let rhsBrief = rhs.id.hasPrefix("slides_")
+            let lhsBrief = lhs.id.hasPrefix("slides_") || lhs.id.hasPrefix("sheet_")
+            let rhsBrief = rhs.id.hasPrefix("slides_") || rhs.id.hasPrefix("sheet_")
             if lhsBrief != rhsBrief { return lhsBrief }
             return lhs.updatedAt < rhs.updatedAt
         }
 
         for report in ordered {
             let isBriefSlides = report.id.hasPrefix("slides_")
+            let isBriefSheet = report.id.hasPrefix("sheet_")
+            let isStandaloneBrief = isBriefSlides || isBriefSheet
             let matchedIdx = actionItems.firstIndex { item in
                 guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else { return false }
                 if !report.actionItemId.isEmpty && item.id == report.actionItemId { return true }
                 if let wpId = item.whitePaperId, wpId == report.id { return true }
                 if isBriefSlides && Self.briefSlidesReportId(for: item.id) == report.id { return true }
+                if isBriefSheet && Self.briefSheetReportId(for: item.id) == report.id { return true }
                 return false
             }
 
@@ -2344,15 +2514,18 @@ final class MeekerAppModel {
                 whitePaperReports[report.id] = report
                 wpCache.saveReport(report)
                 let itemId = actionItems[idx].id
-                actionItems[idx].applyArtifactMetadata(from: report, isStandaloneBrief: isBriefSlides)
+                actionItems[idx].applyArtifactMetadata(from: report, isStandaloneBrief: isStandaloneBrief)
 
-                if !isBriefSlides && report.status.isInProgress && whitePaperPollTasks[report.id] == nil {
+                if !isStandaloneBrief && report.status.isInProgress && whitePaperPollTasks[report.id] == nil {
                     startPollingWhitePaper(reportId: report.id, itemId: itemId)
                 }
                 if report.isGeneratingGoogleSlides && googleSlidesPollTasks[report.id] == nil {
-                    startPollingGoogleSlides(reportId: report.id, itemId: itemId, isStandaloneBrief: isBriefSlides)
+                    startPollingGoogleSlides(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
-                if !isBriefSlides && report.isGeneratingFullAudio && fullAudioPollTasks[report.id] == nil {
+                if report.isGeneratingGoogleSheet && googleSheetPollTasks[report.id] == nil {
+                    startPollingGoogleSheet(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if !isStandaloneBrief && report.isGeneratingFullAudio && fullAudioPollTasks[report.id] == nil {
                     startPollingFullAudio(reportId: report.id, itemId: itemId)
                 }
             }
@@ -2484,6 +2657,13 @@ final class MeekerAppModel {
                     startPollingGoogleSlides(reportId: briefSlidesId, itemId: item.id, isStandaloneBrief: true)
                 }
             }
+            let briefSheetId = Self.briefSheetReportId(for: item.id)
+            if let cachedSheet = wpCache.loadReport(reportId: briefSheetId) {
+                applyBriefSheetReport(cachedSheet, itemId: item.id)
+                if cachedSheet.isGeneratingGoogleSheet {
+                    startPollingGoogleSheet(reportId: briefSheetId, itemId: item.id, isStandaloneBrief: true)
+                }
+            }
             return
         }
         if let cached = wpCache.loadReport(reportId: reportId) {
@@ -2512,6 +2692,9 @@ final class MeekerAppModel {
                 }
                 if remote.isGeneratingGoogleSlides {
                     startPollingGoogleSlides(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+                if remote.isGeneratingGoogleSheet {
+                    startPollingGoogleSheet(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
                 }
             }
         } catch {
@@ -2649,6 +2832,196 @@ final class MeekerAppModel {
     static func briefSlidesReportId(for itemId: String) -> String {
         let safe = itemId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         return String("slides_\(safe)".prefix(64))
+    }
+
+    static func briefSheetReportId(for itemId: String) -> String {
+        let safe = itemId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        return String("sheet_\(safe)".prefix(64))
+    }
+
+    /// Returns the report carrying Google Sheet status/URL for either a full White Paper or Research Brief.
+    func googleSheetReport(for item: ActionItem) -> WhitePaperReport? {
+        if let wp = whitePaperReport(for: item), wp.status == .completed {
+            if wp.hasCompletedGoogleSheet || wp.isGeneratingGoogleSheet {
+                return wp
+            }
+            let briefId = Self.briefSheetReportId(for: item.id)
+            if let brief = whitePaperReports[briefId] ?? wpCache.loadReport(reportId: briefId),
+               brief.hasCompletedGoogleSheet || brief.isGeneratingGoogleSheet {
+                return brief
+            }
+            return wp
+        }
+        let briefId = Self.briefSheetReportId(for: item.id)
+        if let mem = whitePaperReports[briefId] { return mem }
+        if let disk = wpCache.loadReport(reportId: briefId) {
+            whitePaperReports[briefId] = disk
+            return disk
+        }
+        return nil
+    }
+
+    /// Generates an executive multi-tab Google Sheet from a White Paper or Research Brief (with live formulas).
+    func startGoogleSheet(
+        for item: ActionItem,
+        report: WhitePaperReport? = nil,
+        style: ReportStyle? = nil,
+        force: Bool = false
+    ) async throws {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
+            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to create and save Google Sheets.")
+        }
+
+        let chosenStyle = style ?? report?.style ?? preferences.reportStyle
+        let isStandaloneBrief = (report == nil || report?.status != .completed)
+        let targetReportId = isStandaloneBrief ? Self.briefSheetReportId(for: item.id) : report!.id
+
+        let fallbackSeed: WhitePaperReport = {
+            if let existing = report, existing.status == .completed,
+               !existing.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return existing
+            }
+            let bodyMd = [
+                item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                item.notes.trimmingCharacters(in: .whitespacesAndNewlines),
+            ]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty }) ?? item.title
+            let wc = max(1, bodyMd.split(whereSeparator: \.isWhitespace).count)
+            return WhitePaperReport(
+                id: targetReportId,
+                userId: cloudSettings.userId,
+                actionItemId: item.id,
+                query: item.title,
+                title: item.title,
+                abstract: item.condensedAnswer ?? String(bodyMd.prefix(280)),
+                markdown: bodyMd,
+                sources: item.sources ?? [],
+                style: chosenStyle,
+                status: .completed,
+                stageLabel: "Complete",
+                progressPercent: 100,
+                wordCount: wc,
+                estimatedReadMinutes: max(1, Int((Double(wc) / 220.0).rounded(.up)))
+            )
+        }()
+
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.startWhitePaperGoogleSheet(
+                    reportId: targetReportId,
+                    style: chosenStyle,
+                    force: force,
+                    fallbackReport: fallbackSeed
+                )
+            }
+            if isStandaloneBrief {
+                applyBriefSheetReport(updated, itemId: item.id)
+            } else {
+                applyFetchedWhitePaper(updated, itemId: item.id)
+            }
+            if updated.isGeneratingGoogleSheet {
+                MeekerHaptics.lightTap()
+                showToast("Building structured Google Sheet with formulas...")
+                startPollingGoogleSheet(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
+            } else if updated.hasCompletedGoogleSheet {
+                MeekerHaptics.actionApproved()
+                showToast("Google Sheet saved to Meeker Sheets!")
+            }
+        } catch {
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    /// Launches a standalone grounded data-research + multi-tab Google Sheet job ("find me this data & make a sheet").
+    func startStandaloneGoogleSheet(query: String, style: ReportStyle? = nil) async throws -> ActionItem {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MeekerAPIError.httpError(400, "Enter a topic or dataset to research.")
+        }
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
+            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to create Google Sheets.")
+        }
+        let chosenStyle = style ?? preferences.reportStyle
+        let result = try await performAuthedCloudCall {
+            try await self.api.startStandaloneGoogleSheet(query: trimmed, style: chosenStyle)
+        }
+        replaceItem(result.item)
+        applyBriefSheetReport(result.report, itemId: result.item.id)
+        MeekerHaptics.actionApproved()
+        showToast("Researching data & building Google Sheet...")
+        startPollingGoogleSheet(reportId: result.report.id, itemId: result.item.id, isStandaloneBrief: true)
+        return result.item
+    }
+
+    private func startPollingGoogleSheet(reportId: String, itemId: String, isStandaloneBrief: Bool) {
+        googleSheetPollTasks[reportId]?.cancel()
+        let bgKey = "meeker-google-sheet-\(reportId)"
+        beginManagedBackgroundTask(key: bgKey)
+        googleSheetPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.googleSheetPollTasks.removeValue(forKey: reportId)
+                self.endManagedBackgroundTask(key: bgKey)
+            }
+            for _ in 0..<100 {
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: .seconds(2.5))
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if isStandaloneBrief {
+                        self.applyBriefSheetReport(remote, itemId: itemId)
+                    } else {
+                        self.applyFetchedWhitePaper(remote, itemId: itemId)
+                    }
+                    if remote.hasCompletedGoogleSheet {
+                        MeekerHaptics.actionApproved()
+                        MeekerNotificationManager.shared.notifyGoogleSheetReady(
+                            report: remote,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        let tabs = remote.googleSheetTabCount ?? 2
+                        self.showToast("Google Sheet ready (\(tabs) tabs saved in Meeker Sheets)!")
+                        return
+                    }
+                    if remote.googleSheetStatus == .failed {
+                        MeekerHaptics.warning()
+                        MeekerNotificationManager.shared.notifyJobFailed(
+                            title: "Google Sheet Failed",
+                            detail: "\(remote.title): \(remote.googleSheetError ?? "Could not create spreadsheet.")",
+                            itemId: itemId,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        self.showToast("Google Sheet failed: \(remote.googleSheetError ?? "Unknown error")")
+                        return
+                    }
+                } catch {
+                    // Keep polling through brief network hiccups
+                }
+            }
+        }
     }
 
     /// Returns the report carrying Google Slides status/URL for either a full White Paper or a Research Brief.
@@ -3014,6 +3387,29 @@ final class MeekerAppModel {
         persistAndReloadWidgets()
     }
 
+    private func applyBriefSheetReport(_ report: WhitePaperReport, itemId: String) {
+        whitePaperReports[report.id] = report
+        wpCache.saveReport(report)
+
+        guard var item = actionItems.first(where: { $0.id == itemId }),
+              item.status != .dismissed, item.status != .undone else { return }
+        item.applyArtifactMetadata(from: report, isStandaloneBrief: true)
+        if !report.abstract.isEmpty && (item.condensedAnswer?.isEmpty ?? true) {
+            item.condensedAnswer = report.abstract
+        }
+        if !report.markdown.isEmpty && (item.detailedAnswer?.isEmpty ?? true) {
+            item.detailedAnswer = report.markdown
+        }
+        if !report.sources.isEmpty && (item.sources?.isEmpty ?? true) {
+            item.sources = report.sources
+        }
+        if report.hasCompletedGoogleSheet {
+            item.status = .completed
+        }
+        replaceItem(item)
+        persistAndReloadWidgets()
+    }
+
     private func applyFetchedWhitePaper(_ report: WhitePaperReport, itemId: String) {
         whitePaperReports[report.id] = report
         wpCache.saveReport(report)
@@ -3201,7 +3597,7 @@ final class MeekerAppModel {
                     if self.preferences.syncAppleReminders, entry.item.appleEventId != nil {
                         _ = try? await EventKitBridge.shared.createOrUpdateReminder(
                             for: entry.item,
-                            preferredListId: self.preferences.appleRemindersDefaultListId
+                            preferredListId: entry.item.suggestedReminderListId ?? self.preferences.appleRemindersDefaultListId
                         )
                     }
                     guard let dueDate = entry.item.dueDate else {
@@ -3889,6 +4285,12 @@ final class MeekerAppModel {
                 if googleSlidesPollTasks[targetId] == nil {
                     startPollingGoogleSlides(reportId: targetId, itemId: item.id, isStandaloneBrief: isBrief)
                 }
+            } else if item.isGeneratingGoogleSheet {
+                let targetId = item.whitePaperId ?? Self.briefSheetReportId(for: item.id)
+                let isBrief = item.whitePaperId == nil
+                if googleSheetPollTasks[targetId] == nil {
+                    startPollingGoogleSheet(reportId: targetId, itemId: item.id, isStandaloneBrief: isBrief)
+                }
             }
         }
     }
@@ -3998,6 +4400,10 @@ final class MeekerAppModel {
             let targetId = merged.whitePaperId ?? Self.briefSlidesReportId(for: merged.id)
             startPollingGoogleSlides(reportId: targetId, itemId: merged.id, isStandaloneBrief: merged.whitePaperId == nil)
         }
+        if merged.isGeneratingGoogleSheet {
+            let targetId = merged.whitePaperId ?? Self.briefSheetReportId(for: merged.id)
+            startPollingGoogleSheet(reportId: targetId, itemId: merged.id, isStandaloneBrief: merged.whitePaperId == nil)
+        }
         if merged.kind == .calendarEvent && merged.status == .scheduled && preferences.syncAppleCalendar {
             let snapshot = merged
             Task {
@@ -4013,7 +4419,7 @@ final class MeekerAppModel {
             Task {
                 if let appleId = try? await EventKitBridge.shared.createOrUpdateReminder(
                     for: snapshot,
-                    preferredListId: self.preferences.appleRemindersDefaultListId
+                    preferredListId: snapshot.suggestedReminderListId ?? self.preferences.appleRemindersDefaultListId
                 ) {
                     var synced = snapshot
                     synced.appleEventId = appleId

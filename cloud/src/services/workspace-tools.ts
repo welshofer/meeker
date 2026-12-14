@@ -349,7 +349,120 @@ export async function gdocsCreateDocument(token: string, title: string, content?
 }
 
 export const gsheetsCreateSpreadsheet = async (token: string, title: string): Promise<string> =>
-  (await googlePost("https://sheets.googleapis.com/v1/spreadsheets", token, { properties: { title } })).spreadsheetId;
+  (await googlePost("https://sheets.googleapis.com/v4/spreadsheets", token, { properties: { title } })).spreadsheetId;
+
+/**
+ * Creates a brand-new multi-tab native Google Spreadsheet via Google Sheets API v4.
+ * Authorized by `https://www.googleapis.com/auth/drive.file` (no extra OAuth scope required).
+ */
+export async function gsheetsCreateRichSpreadsheet(
+  token: string,
+  opts: { title: string; sheetTitles: string[] },
+): Promise<{
+  spreadsheetId: string;
+  title: string;
+  webViewLink: string;
+  sheetIdsByTitle: Map<string, number>;
+}> {
+  const uniqueTitles = opts.sheetTitles.length > 0 ? opts.sheetTitles.slice(0, 8) : ["Summary"];
+  const created = await googlePost(
+    "https://sheets.googleapis.com/v4/spreadsheets",
+    token,
+    {
+      properties: { title: opts.title.slice(0, 180) },
+      sheets: uniqueTitles.map((tabTitle, idx) => ({
+        properties: {
+          sheetId: idx + 1,
+          title: tabTitle.slice(0, 90),
+          index: idx,
+          gridProperties: { frozenRowCount: 1 },
+        },
+      })),
+    },
+    30_000,
+  );
+  const spreadsheetId = String(created.spreadsheetId || "");
+  if (!spreadsheetId) {
+    throw new Error("Google Sheets API did not return a spreadsheetId.");
+  }
+  const sheetIdsByTitle = new Map<string, number>();
+  for (const s of created.sheets || []) {
+    const t = String(s?.properties?.title || "");
+    const sid = Number(s?.properties?.sheetId);
+    if (t && Number.isFinite(sid)) sheetIdsByTitle.set(t, sid);
+  }
+  return {
+    spreadsheetId,
+    title: String(created.properties?.title || opts.title),
+    webViewLink: String(created.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`),
+    sheetIdsByTitle,
+  };
+}
+
+/**
+ * Applies a batch of native Google Sheets API v4 requests (values, formulas, formatting, banding, column sizing).
+ */
+export async function gsheetsBatchUpdate(
+  token: string,
+  spreadsheetId: string,
+  requests: Array<Record<string, unknown>>,
+  timeoutMs = 60_000,
+): Promise<void> {
+  if (!requests.length) return;
+  const maxBatchSize = 250;
+  for (let i = 0; i < requests.length; i += maxBatchSize) {
+    const chunk = requests.slice(i, i + maxBatchSize);
+    await googlePost(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+      token,
+      { requests: chunk },
+      timeoutMs,
+    );
+  }
+}
+
+/**
+ * Zero-fail Drive v3 multipart fallback: imports a styled HTML table workbook directly into a
+ * native editable Google Sheet using only `drive.googleapis.com` + `drive.file` scope.
+ */
+export async function gdriveImportHtmlAsGoogleSheet(
+  token: string,
+  opts: { title: string; html: string; folderId?: string; timeoutMs?: number },
+): Promise<{ id: string; name: string; webViewLink: string }> {
+  const metadata: Record<string, unknown> = {
+    name: opts.title.slice(0, 180),
+    mimeType: "application/vnd.google-apps.spreadsheet",
+    ...(opts.folderId ? { parents: [opts.folderId] } : {}),
+  };
+  const { boundary, body } = buildDriveMultipartBody(
+    metadata,
+    "text/html; charset=UTF-8",
+    Buffer.from(opts.html, "utf8"),
+  );
+  const res = await fetch(
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": `multipart/related; boundary=${boundary}`,
+      },
+      body: new Uint8Array(body),
+      signal: AbortSignal.timeout(opts.timeoutMs || 60_000),
+    },
+  );
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok || !data.id) {
+    const e = data.error || {};
+    const reason = e.errors?.[0]?.reason || e.status;
+    throw new Error(`${e.message || "Google Sheet import failed"} (HTTP ${res.status}${reason ? `, ${reason}` : ""})`);
+  }
+  return {
+    id: String(data.id),
+    name: String(data.name || opts.title),
+    webViewLink: String(data.webViewLink || `https://docs.google.com/spreadsheets/d/${data.id}/edit`),
+  };
+}
 
 /**
  * Moves a Google Drive file (including a newly created Google Slides presentation) into a target folder.

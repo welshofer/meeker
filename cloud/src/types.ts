@@ -99,6 +99,14 @@ export type WhitePaperSlidesStatus =
   | "completed"
   | "failed";
 
+export type WhitePaperSheetStatus =
+  | "queued"
+  | "researching"
+  | "structuring"
+  | "building"
+  | "completed"
+  | "failed";
+
 export interface EphemeralSlideMediaToken {
   token: string;
   userId: string;
@@ -167,6 +175,17 @@ export interface WhitePaperReport {
   googleSlidesStage?: string;
   googleSlidesError?: string;
   exportedToSlidesAt?: string;
+  googleSheetId?: string;
+  googleSheetUrl?: string;
+  googleSheetFolderUrl?: string;
+  googleSheetTitle?: string;
+  googleSheetTabCount?: number;
+  googleSheetRowCount?: number;
+  googleSheetStatus?: WhitePaperSheetStatus;
+  googleSheetProgress?: number;
+  googleSheetStage?: string;
+  googleSheetError?: string;
+  exportedToSheetsAt?: string;
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
@@ -321,9 +340,15 @@ export interface ActionItemRecord {
   googleSlidesStatus?: WhitePaperSlidesStatus;
   googleSlidesProgress?: number;
   googleSlidesCount?: number;
+  googleSheetUrl?: string;
+  googleSheetStatus?: WhitePaperSheetStatus;
+  googleSheetProgress?: number;
+  googleSheetTabCount?: number;
   fullAudioStatus?: WhitePaperAudioStatus;
   fullAudioProgress?: number;
   fullAudioDurationSeconds?: number;
+  suggestedReminderListId?: string;
+  suggestedReminderListName?: string;
   conflictWarning?: string;
   error?: string;
   pinned?: boolean;

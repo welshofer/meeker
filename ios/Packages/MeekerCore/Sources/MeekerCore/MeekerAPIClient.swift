@@ -232,7 +232,8 @@ public struct MeekerAPIClient: Sendable {
         withPlan: Bool,
         withProof: Bool = false,
         sessionId: String,
-        reconcileEdits: Bool = false
+        reconcileEdits: Bool = false,
+        reminderLists: [ReminderListDescriptor] = []
     ) -> AsyncThrowingStream<LiveStreamFrame, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -245,6 +246,7 @@ public struct MeekerAPIClient: Sendable {
                         let withProof: Bool
                         let sessionId: String
                         let reconcileEdits: Bool
+                        let reminderLists: [ReminderListDescriptor]?
                     }
                     let body = try JSONEncoder().encode(Payload(
                         text: text,
@@ -253,7 +255,8 @@ public struct MeekerAPIClient: Sendable {
                         withPlan: withPlan,
                         withProof: withProof,
                         sessionId: sessionId,
-                        reconcileEdits: reconcileEdits
+                        reconcileEdits: reconcileEdits,
+                        reminderLists: reminderLists.isEmpty ? nil : reminderLists
                     ))
                     let req = try makeRequest(path: "/api/live", method: "POST", body: body, timeout: 90)
                     let (bytes, response) = try await session.bytes(for: req)
@@ -474,6 +477,122 @@ public struct MeekerAPIClient: Sendable {
             timeout: 45
         )
         return try await perform(req, as: Res.self).report
+    }
+
+    /// Starts (or fetches existing) async Executive Google Sheets Studio job turning a White Paper
+    /// or Research Brief into a structured multi-tab Google Sheet with live formulas.
+    public func startWhitePaperGoogleSheet(
+        reportId: String,
+        style: ReportStyle? = nil,
+        force: Bool = false,
+        fallbackReport: WhitePaperReport? = nil
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let style: String?
+            let accessToken: String?
+            let force: Bool
+            let fallbackReport: FallbackWhitePaperPayload?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let body = try JSONEncoder().encode(
+            Req(
+                style: style?.rawValue,
+                accessToken: settings.googleAccessToken,
+                force: force,
+                fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/google-sheet",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
+    /// Starts a standalone grounded data-research + multi-tab Google Sheet job ("find me this data & make a sheet").
+    public func startStandaloneGoogleSheet(
+        query: String,
+        style: ReportStyle? = nil
+    ) async throws -> (item: ActionItem, report: WhitePaperReport) {
+        struct Req: Encodable {
+            let query: String
+            let style: String?
+            let accessToken: String?
+        }
+        struct Res: Decodable {
+            let item: ActionItem
+            let report: WhitePaperReport
+        }
+        let body = try JSONEncoder().encode(
+            Req(query: query, style: style?.rawValue, accessToken: settings.googleAccessToken)
+        )
+        let req = try makeRequest(
+            path: "/api/research/google-sheet",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        let res = try await perform(req, as: Res.self)
+        return (res.item, res.report)
+    }
+
+    /// Opens an authenticated real-time per-user SSE stream (`GET /api/events/stream`) for <200ms multi-device sync.
+    public func streamUserSyncEvents() -> AsyncThrowingStream<LiveSyncEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var req = try makeRequest(path: "/api/events/stream", method: "GET", timeout: 300)
+                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+                    let (bytes, response) = try await session.bytes(for: req)
+                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                        throw MeekerAPIError.httpError(code, "Sync event stream rejected")
+                    }
+                    struct Envelope: Decodable {
+                        let type: String
+                        let userId: String?
+                        let item: ActionItem?
+                        let itemId: String?
+                        let report: WhitePaperReport?
+                        let session: MeekerSession?
+                        let sessionId: String?
+                        let preferences: UserPreferences?
+                    }
+                    let decoder = JSONDecoder()
+                    for try await line in bytes.lines {
+                        guard line.hasPrefix("data:") else { continue }
+                        let jsonText = line.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !jsonText.isEmpty, let data = jsonText.data(using: .utf8) else { continue }
+                        guard let env = try? decoder.decode(Envelope.self, from: data) else { continue }
+                        switch env.type {
+                        case "connected":
+                            continuation.yield(.connected(userId: env.userId ?? ""))
+                        case "action_upsert":
+                            if let item = env.item { continuation.yield(.actionUpsert(item)) }
+                        case "action_delete":
+                            if let id = env.itemId { continuation.yield(.actionDelete(itemId: id)) }
+                        case "report_update":
+                            if let report = env.report { continuation.yield(.reportUpdate(report)) }
+                        case "session_upsert":
+                            if let session = env.session { continuation.yield(.sessionUpsert(session)) }
+                        case "session_delete":
+                            if let id = env.sessionId { continuation.yield(.sessionDelete(sessionId: id)) }
+                        case "preferences_update":
+                            if let prefs = env.preferences { continuation.yield(.preferencesUpdate(prefs)) }
+                        default:
+                            break
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 
     /// Starts (or fetches existing) full-length studio audiobook narration of an entire white paper.

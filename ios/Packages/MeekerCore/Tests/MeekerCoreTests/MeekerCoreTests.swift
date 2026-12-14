@@ -2874,4 +2874,73 @@ struct MeekerCoreTests {
         #expect(fetched.isBackgroundResearching == false)
         #expect(fetched.condensedAnswer == "Toyota RAV4 Hybrid leads.")
     }
+
+    @Test("Google Sheets Studio artifacts, Decisions reminder list routing, and ActionSyncMerger preservation")
+    func googleSheetsArtifactsAndReminderRouting() throws {
+        var item = ActionItem(
+            id: "act_sheet_01",
+            kind: .searchQuery,
+            title: "2026 EV SUV comparison table",
+            status: .completed
+        )
+        let sheetReport = WhitePaperReport(
+            id: "sheet_act_sheet_01",
+            actionItemId: "act_sheet_01",
+            query: "2026 EV SUV comparison table",
+            title: "2026 EV SUV Comparison",
+            status: .completed,
+            googleSheetUrl: "https://docs.google.com/spreadsheets/d/abc123/edit",
+            googleSheetTabCount: 3,
+            googleSheetRowCount: 18,
+            googleSheetStatus: .completed,
+            googleSheetProgress: 100
+        )
+        item.applyArtifactMetadata(from: sheetReport, isStandaloneBrief: true)
+        #expect(item.hasCompletedGoogleSheet == true)
+        #expect(item.isGeneratingGoogleSheet == false)
+        #expect(item.googleSheetTabCount == 3)
+        #expect(item.hasAnyRenderedArtifacts == true)
+
+        let summary = ResearchArtifactSummary.resolve(item: item, briefSheetReport: sheetReport)
+        #expect(summary.hasCompletedSheet == true)
+        #expect(summary.googleSheetTabCount == 3)
+        #expect(summary.googleSheetUrl == "https://docs.google.com/spreadsheets/d/abc123/edit")
+        #expect(summary.hasAnyArtifacts == true)
+
+        let filtered = ActionSyncMerger.filterActions([item], query: "spreadsheet")
+        #expect(filtered.count == 1)
+
+        item.clearResearchArtifacts()
+        #expect(item.hasCompletedGoogleSheet == false)
+        #expect(item.googleSheetUrl == nil)
+
+        let localTask = ActionItem(
+            id: "act_task_route",
+            kind: .task,
+            title: "Buy oat milk",
+            status: .pending,
+            suggestedReminderListId: "cal-groceries",
+            suggestedReminderListName: "Groceries",
+            updatedAt: "2026-12-14T20:00:00Z"
+        )
+        let remoteTaskWithoutRoute = ActionItem(
+            id: "act_task_route",
+            kind: .task,
+            title: "Buy oat milk",
+            status: .created,
+            updatedAt: "2026-12-14T20:01:00Z"
+        )
+        let merged = ActionSyncMerger.mergeActions(local: [localTask], remote: [remoteTaskWithoutRoute])
+        #expect(merged.first?.suggestedReminderListId == "cal-groceries")
+        #expect(merged.first?.suggestedReminderListName == "Groceries")
+    }
+
+    @Test("CloudConfigResponse decodes v2.1.0 decisionsApiEnabled and apnsConfigured flags")
+    func cloudConfigDecodesV210Flags() throws {
+        let json = Data(#"{"service":"meeker-cloud","version":"2.1.0","model":"gemini-3.8-flash","store":"firestore","firebaseReady":true,"decisionsApiEnabled":true,"apnsConfigured":false}"#.utf8)
+        let decoded = try JSONDecoder().decode(CloudConfigResponse.self, from: json)
+        #expect(decoded.version == "2.1.0")
+        #expect(decoded.decisionsApiEnabled == true)
+        #expect(decoded.apnsConfigured == false)
+    }
 }

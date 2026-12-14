@@ -936,6 +936,7 @@ final class LiveCompanionEngine {
         case "query_memory": return "Searching Memory Bank..."
         case "run_research": return "Queuing research assignment..."
         case "create_google_slides_deck": return "Queuing Google Slides deck..."
+        case "create_google_sheet": return "Queuing Google Sheet..."
         case "list_apple_reminders": return "Reading Apple Reminders..."
         case "create_apple_reminders": return "Adding to Apple Reminders..."
         case "complete_apple_reminder": return "Checking off Apple Reminder..."

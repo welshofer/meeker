@@ -25,8 +25,9 @@ import { renderPublicationChartSVG, type PublicationChartSpec } from "./chart-sv
 import { buildWhitePaperExportMarkdown, normalizeReportStyle, renderWhitePaperStandaloneHTML } from "./report-html";
 import { buildZipArchive } from "./zip-builder";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
-import { gradeResearchSourcesWithDecisions, isDecisionsApiEnabled } from "./decisions";
+import { emitDecisionTelemetry, gradeResearchSourcesWithDecisions, isDecisionsApiEnabled } from "./decisions";
 import { notifyUserJobCompletePush } from "./push-notifications";
+import { emitUserSyncEvent } from "./sync-events";
 import { synthesizeSpeechWav } from "./tts";
 
 export const WHITEPAPER_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
@@ -1147,6 +1148,9 @@ export async function startWhitePaperJob(opts: {
     error: undefined,
   })) || item;
 
+  emitUserSyncEvent(userId, { type: "report_update", report: initialReport });
+  emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
+
   const jobKey = `${userId}::${reportId}`;
   if (!activeJobs.has(jobKey)) {
     const p = runWhitePaperPipeline({ store, userId, item: updatedItem, report: initialReport, style })
@@ -1189,12 +1193,14 @@ async function runWhitePaperPipeline(opts: {
       updatedAt: new Date().toISOString(),
     };
     await store.upsertWhitePaperReport(current);
-    await store.updateActionItem(userId, item.id, {
+    const updatedItem = await store.updateActionItem(userId, item.id, {
       whitePaperId: current.id,
       whitePaperStatus: status,
       whitePaperStage: stageLabel,
       whitePaperProgress: progressPercent,
     });
+    emitUserSyncEvent(userId, { type: "report_update", report: current });
+    if (updatedItem) emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
     return true;
   };
 
@@ -1258,6 +1264,17 @@ async function runWhitePaperPipeline(opts: {
         });
         if (graded && graded.filtered.length > 0) {
           sources = graded.filtered;
+          emitDecisionTelemetry(
+            "whitepaper_source_grading",
+            `Graded ${graded.ranked.length} sources for white paper (kept ${graded.filtered.length}, dropped ${graded.droppedCount}) in ${graded.latencyMs}ms`,
+            {
+              evaluated: graded.ranked.length,
+              kept: graded.filtered.length,
+              dropped: graded.droppedCount,
+              latencyMs: graded.latencyMs,
+            },
+            userId,
+          );
           console.log(
             `[whitepaper] Decisions API source grader kept ${graded.filtered.length}/${graded.ranked.length} sources (dropped ${graded.droppedCount} fluff/stale in ${graded.latencyMs}ms)`,
           );
@@ -1346,7 +1363,7 @@ async function runWhitePaperPipeline(opts: {
       threadId: "meeker-whitepapers",
     }).catch(() => {});
 
-    await store.updateActionItem(userId, item.id, {
+    const completedItem = await store.updateActionItem(userId, item.id, {
       status: "completed",
       condensedAnswer: draft.abstract || item.condensedAnswer,
       detailedAnswer: finalMarkdown,
@@ -1359,6 +1376,8 @@ async function runWhitePaperPipeline(opts: {
       whitePaperWordCount: wordCount,
       error: undefined,
     });
+    emitUserSyncEvent(userId, { type: "report_update", report: current });
+    if (completedItem) emitUserSyncEvent(userId, { type: "action_upsert", item: completedItem });
 
     console.log(`[whitepaper] Completed ${current.id}: ${wordCount} words, ${figureCount} figures, ${sources.length} sources, engine=${engine}`);
 
@@ -1400,12 +1419,14 @@ async function runWhitePaperPipeline(opts: {
       updatedAt: new Date().toISOString(),
     };
     await store.upsertWhitePaperReport(current);
-    await store.updateActionItem(userId, item.id, {
+    const failedItem = await store.updateActionItem(userId, item.id, {
       whitePaperId: current.id,
       whitePaperStatus: "failed",
       whitePaperStage: "Generation failed",
       error: msg,
     });
+    emitUserSyncEvent(userId, { type: "report_update", report: current });
+    if (failedItem) emitUserSyncEvent(userId, { type: "action_upsert", item: failedItem });
   }
 }
 

@@ -476,6 +476,9 @@ public enum ActionSyncMerger {
             if item.hasCompletedGoogleSlides || item.isGeneratingGoogleSlides {
                 artifactKeywords.append("slides presentation deck")
             }
+            if item.hasCompletedGoogleSheet || item.isGeneratingGoogleSheet {
+                artifactKeywords.append("sheet sheets spreadsheet table")
+            }
             if item.hasCompletedGoogleDoc {
                 artifactKeywords.append("docs doc google")
             }
@@ -605,9 +608,15 @@ public enum ActionSyncMerger {
         if target.googleSlidesStatus == nil { target.googleSlidesStatus = fallback.googleSlidesStatus }
         if target.googleSlidesProgress == nil { target.googleSlidesProgress = fallback.googleSlidesProgress }
         if target.googleSlidesCount == nil { target.googleSlidesCount = fallback.googleSlidesCount }
+        if target.googleSheetUrl == nil { target.googleSheetUrl = fallback.googleSheetUrl }
+        if target.googleSheetStatus == nil { target.googleSheetStatus = fallback.googleSheetStatus }
+        if target.googleSheetProgress == nil { target.googleSheetProgress = fallback.googleSheetProgress }
+        if target.googleSheetTabCount == nil { target.googleSheetTabCount = fallback.googleSheetTabCount }
         if target.fullAudioStatus == nil { target.fullAudioStatus = fallback.fullAudioStatus }
         if target.fullAudioProgress == nil { target.fullAudioProgress = fallback.fullAudioProgress }
         if target.fullAudioDurationSeconds == nil { target.fullAudioDurationSeconds = fallback.fullAudioDurationSeconds }
+        if target.suggestedReminderListId == nil { target.suggestedReminderListId = fallback.suggestedReminderListId }
+        if target.suggestedReminderListName == nil { target.suggestedReminderListName = fallback.suggestedReminderListName }
     }
 
     private static func isNewer(_ lhsISO: String, than rhsISO: String) -> Bool {

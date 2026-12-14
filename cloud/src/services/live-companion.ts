@@ -18,11 +18,13 @@ import {
 } from "@google/genai";
 import { askAgent, groundedSearcher } from "../agents/agents";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
-import { briefSlidesReportIdForItem, verifyAuthHeaders, type DataStore } from "./firebase";
+import { briefSheetReportIdForItem, briefSlidesReportIdForItem, verifyAuthHeaders, type DataStore } from "./firebase";
 import { ingestTranscriptToMemoryBank, retrieveFromMemoryBank } from "./memory";
 import { normalizeReportStyle } from "./report-html";
 import { notifyUserJobCompletePush } from "./push-notifications";
+import { startGoogleSheetJob } from "./sheets-studio";
 import { normalizeSlideDeckMode, startGoogleSlidesJob } from "./slides-studio";
+import { emitUserSyncEvent } from "./sync-events";
 import { extractUniqueGroundingSources, resolveGroundingSources, startWhitePaperJob } from "./whitepaper";
 import {
   detectCalendarConflicts,
@@ -360,6 +362,30 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
           description: "Optional narrative format: executive (8-10 slide boardroom brief), strategy (11-13 slide SCQA consulting deck, default), keynote (10-12 slide visual TED/Apple style), or technical (11-13 slide architecture & benchmarks deep-dive).",
         },
       },
+    },
+  },
+  {
+    name: "create_google_sheet",
+    description:
+      "Find structured quantitative data on the web (or extract it from an existing completed White Paper / Research Brief) and build a formatted, multi-tab native Google Sheet with Summary KPIs, live Google Sheets formulas (=SUM, =AVERAGE, =COUNTA, =HYPERLINK), frozen headers, zebra banding, and Verified Sources, saved automatically into 'Meeker Sheets' in Google Drive. Use whenever the user asks to find data and make a Google Sheet, build a comparison spreadsheet, or export research into a spreadsheet.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic_or_query: {
+          type: Type.STRING,
+          description: "Specific data request to research & tabulate (e.g. 'Top 10 2026 electric SUVs with range, starting price, cargo space, and 0-60') OR keyword/title matching an existing research report (or 'latest').",
+        },
+        use_existing_research: {
+          type: Type.BOOLEAN,
+          description: "Set true if the user wants to convert an existing completed Meeker White Paper / Research Brief into a spreadsheet; false/omit when asking to find new data on the web and build a fresh sheet.",
+        },
+        style: {
+          type: Type.STRING,
+          description: "Optional header palette theme: editorial, consulting, academic, technical, or minimalist.",
+        },
+      },
+      required: ["topic_or_query"],
     },
   },
 ];
@@ -816,6 +842,7 @@ export function buildLiveSystemInstruction(opts: {
     "- RESEARCH ASSIGNMENTS (ALWAYS CALL run_research): Whenever the user asks you to research a topic, investigate something, compare options, kick off research, or write a white paper/report, you MUST call `run_research` immediately (set `depth: \"whitepaper\"` if they ask for a white paper, full paper, or illustrated report; `\"deepDive\"` for a deep dive; `\"compare\"` for a comparison; `\"brief\"` otherwise). NEVER answer a research assignment from memory or silent web search without calling `run_research`, because `run_research` creates the durable assignment in their Research tab.",
     "- INSTANT RECEIPT CONFIRMATION: `run_research` queues the assignment in Firestore right away and returns `status: \"queued\"` immediately while running in the background. As soon as `run_research` returns, confirm receipt aloud in 1–2 crisp sentences: name the exact topic, tell them it's already saved in their Research tab running in the background, and reassure them they can keep chatting, end the conversation, or even leave the app and Meeker will update their Research tab and notify them when it's ready.",
     "- GOOGLE SLIDES STUDIO: Whenever the user asks to turn a research paper or brief into slides or a presentation deck, call `create_google_slides_deck` with their topic (or omit topic_query for the latest paper) and confirm that Meeker has queued their Nano Banana slide deck in the background and it is safe to leave the conversation.",
+    "- GOOGLE SHEETS STUDIO: Whenever the user asks you to find data and create a Google Sheet / spreadsheet / comparison table (or turn an existing research report into a spreadsheet), call `create_google_sheet` immediately. As soon as it returns `status: \"queued\"`, confirm receipt aloud in 1–2 crisp sentences, tell them it is already saved in Today → Research and will file into 'Meeker Sheets' in Google Drive, and reassure them they can leave the conversation or close the app.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
       : "- If the user wants you to read a whiteboard, flyer, or receipt, remind them they can tap the Camera button below.",
@@ -893,6 +920,7 @@ interface LiveToolContext {
   defaultReminderListName?: string;
   invokeDeviceTool?: (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   startSlidesJob?: typeof startGoogleSlidesJob;
+  startSheetJob?: typeof startGoogleSheetJob;
   startWhitePaper?: typeof startWhitePaperJob;
   runGroundedResearch?: (
     query: string,
@@ -1676,6 +1704,142 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "create_google_sheet") {
+    const token = ctx.googleAccessToken;
+    if (!token || token === "sandbox") {
+      return {
+        status: "auth_required",
+        error: "Connect your Google account in Meeker Settings so I can create and save Google Sheets directly to your Google Drive.",
+      };
+    }
+
+    const rawTopic = String(args.topic_or_query || args.query || args.topic || "").trim();
+    if (!rawTopic) {
+      return { error: "Missing topic_or_query for Google Sheet." };
+    }
+    const requestedStyle: ReportStyle = normalizeReportStyle(
+      typeof args.style === "string" && args.style.trim() ? args.style.trim() : ctx.prefs.reportStyle,
+    );
+    const startSheet = ctx.startSheetJob || startGoogleSheetJob;
+    const wantExisting =
+      Boolean(args.use_existing_research) ||
+      /^(latest|recent|last|newest|most recent)(\s+(paper|white\s*paper|report|research|brief))?$/i.test(rawTopic);
+
+    if (wantExisting) {
+      const wantLatest = /^(latest|recent|last|newest|most recent)/i.test(rawTopic);
+      const needle = rawTopic.toLowerCase();
+      const [reports, searchItems] = await Promise.all([
+        ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []),
+        ctx.store.listActionItems(ctx.userId, { kind: "searchQuery" }).catch(() => []),
+      ]);
+      const completedReports = reports
+        .filter(r => r.status === "completed")
+        .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      const matchedReport = wantLatest
+        ? completedReports[0]
+        : completedReports.find(r => `${r.title} ${r.query}`.toLowerCase().includes(needle));
+      const activeResearch = searchItems
+        .filter(i => i.status !== "dismissed" && i.status !== "undone" && Boolean((i.detailedAnswer || i.condensedAnswer || "").trim()))
+        .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      const matchedItem = !matchedReport
+        ? (wantLatest ? activeResearch[0] : activeResearch.find(i => i.title.toLowerCase().includes(needle)))
+        : undefined;
+
+      if (matchedReport || matchedItem) {
+        const queued = matchedReport
+          ? await startSheet({
+              store: ctx.store,
+              userId: ctx.userId,
+              reportId: matchedReport.id,
+              googleAccessToken: token,
+              style: requestedStyle,
+              onActionUpsert: item => ctx.emitToClient({ type: "action_upsert", item }),
+            })
+          : await startSheet({
+              store: ctx.store,
+              userId: ctx.userId,
+              reportId: briefSheetReportIdForItem(matchedItem!.id),
+              googleAccessToken: token,
+              style: requestedStyle,
+              fallbackReport: {
+                actionItemId: matchedItem!.id,
+                query: matchedItem!.title,
+                title: matchedItem!.title,
+                abstract: matchedItem!.condensedAnswer || matchedItem!.title,
+                markdown: [matchedItem!.condensedAnswer, matchedItem!.detailedAnswer].filter(Boolean).join("\n\n"),
+                sources: matchedItem!.sources || [],
+                style: requestedStyle,
+              },
+              onActionUpsert: item => ctx.emitToClient({ type: "action_upsert", item }),
+            });
+        return {
+          status: "queued",
+          mode: "existing_report",
+          reportId: queued.id,
+          title: queued.title,
+          safeToLeave: true,
+          message: `Queued your Google Sheet for "${queued.title}". It's building in the background and will appear in Today → Research and your 'Meeker Sheets' folder in Google Drive shortly — safe to leave anytime.`,
+        };
+      }
+    }
+
+    // Fresh "find me this data and make a Google Sheet of it" assignment:
+    // Create the durable action item immediately (< 150 ms) and run grounded Search + Sheets Studio detached!
+    const actionId = `act_live_sht_${crypto.randomUUID().slice(0, 8)}`;
+    const reportId = briefSheetReportIdForItem(actionId);
+    const initialAction: ActionItemRecord = {
+      id: actionId,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "searchQuery",
+      title: rawTopic,
+      notes: "",
+      status: "pending",
+      whitePaperStatus: "researching",
+      whitePaperStage: "Gathering verified data for Google Sheet...",
+      whitePaperProgress: 12,
+      googleSheetStatus: "researching",
+      googleSheetProgress: 6,
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await ctx.store.upsertActionItem(initialAction);
+    ctx.touchedActionIds.add(initialAction.id);
+    ctx.emitToClient({ type: "action_upsert", item: initialAction });
+    emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: initialAction });
+
+    const queued = await startSheet({
+      store: ctx.store,
+      userId: ctx.userId,
+      reportId,
+      googleAccessToken: token,
+      style: requestedStyle,
+      freshDataQuery: rawTopic,
+      fallbackReport: {
+        actionItemId: actionId,
+        query: rawTopic,
+        title: rawTopic,
+        abstract: "",
+        markdown: "",
+        sources: [],
+        style: requestedStyle,
+      },
+      onActionUpsert: item => ctx.emitToClient({ type: "action_upsert", item }),
+    });
+
+    return {
+      status: "queued",
+      mode: "fresh_data_sheet",
+      id: actionId,
+      reportId: queued.id,
+      title: rawTopic,
+      safeToLeave: true,
+      message: `Spreadsheet assignment received for "${rawTopic}". Meeker is gathering verified data and building your formatted Google Sheet in the background right now — you can keep chatting, leave the voice session, or close the app, and it will appear automatically in Today → Research and 'Meeker Sheets' in Google Drive.`,
+    };
+  }
+
   return { error: `Unknown tool: ${name}` };
 }
 
@@ -1801,6 +1965,7 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
       };
       try {
         await store.upsertSession(record);
+        emitUserSyncEvent(auth.userId, { type: "session_upsert", session: record });
         void ingestTranscriptToMemoryBank({ userId: auth.userId, sessionId, text: fullDialogue });
         return record;
       } catch {
@@ -1980,7 +2145,12 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
         publicBaseUrl,
         prefs: { ...prefs, timeZone },
         store,
-        emitToClient,
+        emitToClient: payload => {
+          emitToClient(payload);
+          if (payload.type === "action_upsert" && payload.item) {
+            emitUserSyncEvent(auth.userId, { type: "action_upsert", item: payload.item as ActionItemRecord });
+          }
+        },
         touchedActionIds,
         deviceCalendarEvents: deviceEvents,
         connectedCalendarSources,
@@ -2293,7 +2463,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 14);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 15);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
@@ -2671,6 +2841,47 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(wpQueued.status, "queued");
     assert.equal(wpQueued.mode, "whitepaper");
     assert.equal(wpQueued.reportId, "wp_quantum");
+
+    // Verify create_google_sheet (fresh data query -> instant queued action + background Sheet job)
+    const sheetCalls: Array<{ reportId: string; freshDataQuery?: string }> = [];
+    const sheetQueued = await executeLiveToolCall(
+      "create_google_sheet",
+      { topic_or_query: "Top 10 2026 EV SUVs with range and MSRP", style: "consulting" },
+      {
+        ...ctx,
+        googleAccessToken: "ya29.test-token",
+        startSheetJob: async opts => {
+          sheetCalls.push({ reportId: opts.reportId, freshDataQuery: opts.freshDataQuery });
+          return {
+            id: opts.reportId,
+            userId: opts.userId,
+            actionItemId: opts.fallbackReport?.actionItemId || "",
+            query: opts.freshDataQuery || "",
+            title: opts.fallbackReport?.title || "",
+            abstract: "",
+            markdown: "",
+            sources: [],
+            assets: [],
+            style: "consulting",
+            engine: "research-brief-sheets",
+            status: "completed",
+            stageLabel: "Complete",
+            progressPercent: 100,
+            wordCount: 0,
+            estimatedReadMinutes: 1,
+            googleSheetStatus: "researching",
+            googleSheetProgress: 6,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+        },
+      },
+    );
+    assert.equal(sheetQueued.status, "queued");
+    assert.equal(sheetQueued.mode, "fresh_data_sheet");
+    assert.equal(sheetQueued.safeToLeave, true);
+    assert.equal(sheetCalls.length, 1);
+    assert.equal(sheetCalls[0].freshDataQuery, "Top 10 2026 EV SUVs with range and MSRP");
 
     console.log("live-companion.ts: all checks passed!");
   })();

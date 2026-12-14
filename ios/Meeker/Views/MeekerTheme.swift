@@ -51,6 +51,7 @@ enum MeekerHaptics {
 enum MeekerTheme {
     static let amber = Color(red: 0.85, green: 0.47, blue: 0.08)
     static let slidesGold = Color(red: 0.85, green: 0.56, blue: 0.04)
+    static let sheetsGreen = Color(red: 0.09, green: 0.54, blue: 0.30)
     static let warmGold = Color(red: 0.96, green: 0.68, blue: 0.25)
     static let sage = Color(red: 0.16, green: 0.56, blue: 0.42)
     static let cobalt = Color(red: 0.18, green: 0.44, blue: 0.78)

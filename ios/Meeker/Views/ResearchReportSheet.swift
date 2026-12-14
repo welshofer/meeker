@@ -240,6 +240,7 @@ struct ResearchReportSheet: View {
     @State private var isExportingPDF = false
     @State private var isExportingGoogleDoc = false
     @State private var isStartingGoogleSlides = false
+    @State private var isStartingGoogleSheet = false
     @State private var isStartingFullAudio = false
     @State private var isDownloadingAudio = false
     @State private var isDownloadingBundle = false
@@ -247,6 +248,7 @@ struct ResearchReportSheet: View {
     @State private var isStartingWhitePaper = false
     @State private var exportError: String?
     @State private var googleSlidesError: String?
+    @State private var googleSheetError: String?
     @State private var selectedSlidesStyleOverride: ReportStyle?
     @State private var selectedSlidesDeckModeOverride: SlideDeckMode?
     @State private var isCreatingShareLink = false
@@ -272,6 +274,10 @@ struct ResearchReportSheet: View {
 
     private var slidesReport: WhitePaperReport? {
         appModel?.googleSlidesReport(for: liveItem)
+    }
+
+    private var sheetReport: WhitePaperReport? {
+        appModel?.googleSheetReport(for: liveItem)
     }
 
     private var activeStyle: ReportStyle {
@@ -375,11 +381,13 @@ struct ResearchReportSheet: View {
 
                             if let wp = whitePaper, isWhitePaperCompleted {
                                 googleSlidesStudioCard(wp: slidesReport ?? wp)
+                                googleSheetsStudioCard(wp: sheetReport ?? wp)
                                 googleDocsCard(wp)
                                 fullAudioStudioCard(wp)
                                 shareableReaderCard(wp)
-                            } else if !isWhitePaperRunning && wordCount >= 40 {
+                            } else if !isWhitePaperRunning && (wordCount >= 40 || sheetReport?.isGeneratingGoogleSheet == true || sheetReport?.hasCompletedGoogleSheet == true) {
                                 googleSlidesStudioCard(wp: slidesReport)
+                                googleSheetsStudioCard(wp: sheetReport)
                             }
 
                             if let exportError {
@@ -464,11 +472,13 @@ struct ResearchReportSheet: View {
 
                             if let wp = whitePaper, isWhitePaperCompleted {
                                 googleSlidesStudioCard(wp: slidesReport ?? wp)
+                                googleSheetsStudioCard(wp: sheetReport ?? wp)
                                 googleDocsCard(wp)
                                 fullAudioStudioCard(wp)
                                 shareableReaderCard(wp)
-                            } else if !isWhitePaperRunning && wordCount >= 40 {
+                            } else if !isWhitePaperRunning && (wordCount >= 40 || sheetReport?.isGeneratingGoogleSheet == true || sheetReport?.hasCompletedGoogleSheet == true) {
                                 googleSlidesStudioCard(wp: slidesReport)
+                                googleSheetsStudioCard(wp: sheetReport)
                             }
 
                             if jumpableSections.count >= 2 && wordCount >= 250 {
@@ -1791,6 +1801,181 @@ struct ResearchReportSheet: View {
             } catch {
                 MeekerHaptics.warning()
                 googleSlidesError = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Google Sheets Studio Card (Multi-Tab Data & Formulas)
+
+    private func googleSheetsStudioCard(wp: WhitePaperReport?) -> some View {
+        let sheetsGreen = MeekerTheme.sheetsGreen
+        let isRunning = isStartingGoogleSheet || wp?.isGeneratingGoogleSheet == true
+        let hasCompleted = wp?.hasCompletedGoogleSheet == true
+        let tabCount = wp?.googleSheetTabCount ?? 2
+        let rowCount = wp?.googleSheetRowCount ?? 0
+        let currentStatus = wp?.googleSheetStatus ?? .queued
+        let stages: [(String, WhitePaperSheetStatus)] = [
+            ("Data", .researching),
+            ("Schema & Formulas", .structuring),
+            ("Sheets", .building),
+        ]
+
+        let rowSuffix = rowCount > 0 ? " · \(rowCount) rows" : ""
+        let subtitleText = hasCompleted
+            ? "\(tabCount) tab\(tabCount == 1 ? "" : "s")\(rowSuffix) · live formulas & verified sources"
+            : "Structured multi-tab workbook with frozen headers, zebra rows, live =SUM/=AVERAGE formulas & verified source links."
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "tablecells.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(sheetsGreen)
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(hasCompleted ? "Saved to Google Sheets" : "Google Sheets Studio")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text("Formulas")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(sheetsGreen.opacity(0.16), in: Capsule())
+                            .foregroundStyle(sheetsGreen)
+                    }
+
+                    Text(subtitleText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 4)
+
+                if hasCompleted && !isRunning {
+                    Button {
+                        triggerGoogleSheetBuild(force: true)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Regenerate Google Sheet")
+                }
+            }
+
+            if isRunning {
+                let pct = max(6, min(99, wp?.googleSheetProgress ?? 12))
+                VStack(alignment: .leading, spacing: 7) {
+                    ProgressView(value: Double(pct), total: 100)
+                        .tint(sheetsGreen)
+
+                    HStack {
+                        Text(wp?.googleSheetStage ?? "Structuring multi-tab workbook & formulas...")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Spacer()
+                        Text("\(pct)%")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(sheetsGreen)
+                    }
+
+                    HStack(spacing: 6) {
+                        ForEach(stages, id: \.0) { label, st in
+                            let active = currentStatus == st
+                            Text(label)
+                                .font(.system(size: 9.5, weight: active ? .bold : .medium))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(active ? sheetsGreen : Color.primary.opacity(0.06), in: Capsule())
+                                .foregroundStyle(active ? .white : .secondary)
+                        }
+                    }
+
+                    Text("Building in the cloud (~15–30s). Safe to leave — we'll notify you when your workbook is saved in Meeker Sheets.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let sheetURLString = wp?.googleSheetUrl, let sheetURL = URL(string: sheetURLString), hasCompleted {
+                HStack(spacing: 8) {
+                    Link(destination: sheetURL) {
+                        Label("Open in Google Sheets", systemImage: "arrow.up.right.square.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(sheetsGreen, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .foregroundStyle(.white)
+                    }
+
+                    if let folderString = wp?.googleSheetFolderUrl, let folderURL = URL(string: folderString) {
+                        Link(destination: folderURL) {
+                            Label("Drive", systemImage: "folder.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(sheetsGreen.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .foregroundStyle(sheetsGreen)
+                        }
+                    }
+                }
+            } else {
+                Button {
+                    triggerGoogleSheetBuild(force: false)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "tablecells.badge.ellipsis")
+                        Text("Create Google Sheet")
+                    }
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9.5)
+                    .background(sheetsGreen, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .disabled(isRunning)
+
+                if let err = googleSheetError ?? wp?.googleSheetError, !err.isEmpty {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(MeekerTheme.coral)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(sheetsGreen.opacity(hasCompleted || isRunning ? 0.34 : 0.16), lineWidth: 1)
+        )
+    }
+
+    private func triggerGoogleSheetBuild(force: Bool) {
+        guard !isStartingGoogleSheet else { return }
+        googleSheetError = nil
+        exportError = nil
+        isStartingGoogleSheet = true
+        let targetItem = liveItem
+        let targetWP = isWhitePaperCompleted ? whitePaper : nil
+        let style = activeStyle
+        Task {
+            defer { isStartingGoogleSheet = false }
+            do {
+                guard let appModel else { throw ResearchPDFExporter.ExportError.renderFailed }
+                try await appModel.startGoogleSheet(
+                    for: targetItem,
+                    report: targetWP,
+                    style: style,
+                    force: force
+                )
+            } catch {
+                MeekerHaptics.warning()
+                googleSheetError = error.localizedDescription
             }
         }
     }

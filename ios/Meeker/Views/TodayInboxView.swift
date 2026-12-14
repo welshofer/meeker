@@ -352,9 +352,16 @@ struct TodayInboxView: View {
                 QuickAddActionSheet(
                     reminderLists: model.appleRemindersAuthorized ? model.appleReminderLists : [],
                     defaultReminderListId: (reminderListScope != "today" && reminderListScope != "all") ? reminderListScope : nil
-                ) { kind, title, notes, dueDate, start, end, allDay, approveNow, priority, tags, directAppleListId in
+                ) { kind, title, notes, dueDate, start, end, allDay, approveNow, priority, tags, directAppleListId, buildGoogleSheet in
                     Task {
-                        if kind == .task, let directAppleListId, !directAppleListId.isEmpty {
+                        if kind == .searchQuery && buildGoogleSheet {
+                            bucket = .research
+                            do {
+                                _ = try await model.startStandaloneGoogleSheet(query: title)
+                            } catch {
+                                model.showToast("Google Sheet failed: \(error.localizedDescription)")
+                            }
+                        } else if kind == .task, let directAppleListId, !directAppleListId.isEmpty {
                             await model.createAppleReminder(
                                 title: title,
                                 notes: notes ?? "",
@@ -1290,14 +1297,15 @@ private struct QuickAddActionSheet: View {
     @State private var durationMinutes: Int = 30
     @State private var allDay: Bool = false
     @State private var approveImmediately: Bool = true
+    @State private var buildGoogleSheet: Bool = false
     @State private var directAppleListId: String
 
-    let onSave: (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?) -> Void
+    let onSave: (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, Bool) -> Void
 
     init(
         reminderLists: [AppleReminderList] = [],
         defaultReminderListId: String? = nil,
-        onSave: @escaping (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?) -> Void
+        onSave: @escaping (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, Bool) -> Void
     ) {
         self.reminderLists = reminderLists
         self.onSave = onSave
@@ -1389,12 +1397,21 @@ private struct QuickAddActionSheet: View {
                             }
                         }
                     }
+                } else if kind == .searchQuery {
+                    Section("Google Sheets Studio") {
+                        Toggle(isOn: $buildGoogleSheet) {
+                            Label("Build Google Sheet from Data", systemImage: "tablecells.fill")
+                        }
+                        .tint(MeekerTheme.sheetsGreen)
+                    }
                 }
 
-                Section {
-                    Toggle("Approve & Sync Now", isOn: $approveImmediately)
-                } footer: {
-                    Text("Turn off to place this item into your Review queue first.")
+                if !(kind == .searchQuery && buildGoogleSheet) {
+                    Section {
+                        Toggle("Approve & Sync Now", isOn: $approveImmediately)
+                    } footer: {
+                        Text("Turn off to place this item into your Review queue first.")
+                    }
                 }
             }
             .navigationTitle("Quick Add")
@@ -1425,7 +1442,8 @@ private struct QuickAddActionSheet: View {
                             approveImmediately,
                             parsed.priority,
                             parsed.tags.isEmpty ? nil : parsed.tags,
-                            directAppleListId.isEmpty ? nil : directAppleListId
+                            directAppleListId.isEmpty ? nil : directAppleListId,
+                            buildGoogleSheet
                         )
                         dismiss()
                     }

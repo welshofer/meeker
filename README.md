@@ -4,7 +4,7 @@
 
 # Meeker
 
-### Native iOS 18+ Voice-to-Action Companion, Live Multimodal Voice & Vision, Research White Paper & Google Slides Studio — Powered by Google ADK, Gemini, Nano Banana, Vertex AI & Firebase
+### Native iOS 18+ Voice-to-Action Companion, Live Multimodal Voice & Vision, Research White Paper, Google Slides & Google Sheets Studio — Powered by Google ADK, Gemini, Nano Banana, Vertex AI & Firebase
 
 [![CI](https://github.com/welshofer/meeker/actions/workflows/ci.yml/badge.svg)](https://github.com/welshofer/meeker/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-D97706?style=for-the-badge)](LICENSE)
@@ -106,7 +106,8 @@ Speak a messy brain dump, hold a real-time voice + camera conversation, ask a de
 | Pillar | What Meeker Does | Powered By |
 | :--- | :--- | :--- |
 | **Voice Capture Studio & Live Meeting Mode** | Real-time streaming dictation with live audio waveform monitor, on-device + Gemini Cloud STT, instant disfluency-safe proofreading, rolling outline summary, automatic Calendar / Task / Research extraction, calibrated **Gemini Decisions API (`gemini-decision-1`) Autonomy Consent Gate**, **Live Diarized Meeting Mode** (bounded 25s rolling PCM chunks for 90+ min meetings, fast **Decisions API filler-skipping chunk triage**, tap-to-rename speakers, live decisions/questions/actions, and one-tap **Google Docs Minutes & Recap Slides**), undo snapshots, and quick templates. | Google ADK (`SequentialAgent` + `ParallelAgent`), Gemini 3.8 Flash, `gemini-decision-1`, Cloud STT Diarization, `chrono-node` |
-| **Live Voice & Vision Companion** | Low-latency duplex voice conversation with echo-safe half-duplex gating, selectable Gemini voices (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`), live rear/front **Camera "Point & Organize"** (scan whiteboards, flyers, receipts), and **14 non-blocking live tools** (Calendar, Tasks, Memory, Research, Apple Reminders RPC, and voice-triggered Google Slides). | Gemini Live API (`gemini-3.8-live`) over `/ws/live` WebSockets, Live Camera JPEG streaming |
+| **Live Voice & Vision Companion** | Low-latency duplex voice conversation with echo-safe half-duplex gating, selectable Gemini voices (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`), live rear/front **Camera "Point & Organize"** (scan whiteboards, flyers, receipts), and **15 non-blocking live tools** (Calendar, Tasks, Memory, Leave-Safe Research, Apple Reminders RPC, voice-triggered **Google Slides**, and voice-triggered **Google Sheets**). | Gemini Live API (`gemini-3.8-live`) over `/ws/live` WebSockets, Live Camera JPEG streaming |
+| **Executive Google Sheets Studio** | Say *"find me this data and make a Google Sheet of it"* (via Live Voice or Quick Add) or export any completed White Paper / Research Brief into a styled **multi-tab Google Sheet** with Brand Kit headers, frozen header rows, zebra banding, live **`=SUM` / `=AVERAGE` / `=COUNTA` / `=HYPERLINK`** formulas, Decisions API source grading, and automatic Google Drive `Meeker Sheets` filing (with zero-fail Drive import fallback when `sheets.googleapis.com` is disabled). | Gemini 3.1 Pro, Google Search Grounding, `gemini-decision-1`, Google Sheets API v4 / Drive API v3 |
 | **Publication White Paper Studio** | Upgrades any research question into a multi-thousand-word cited white paper with **6 parallel Google-Search-grounded research tracks**, **single-pass `gemini-decision-1` Source Authority & Freshness Grading** (drops clickbait/SEO/stale citations before synthesis), **exact vector SVG charts**, **Nano Banana 3** editorial hero art & infographics, **Nano Banana Pro** architecture diagrams, **5 visual styles** (`Editorial`, `Consulting`, `Academic`, `Technical`, `Minimalist`), vector **PDF export**, and portable **Markdown + Assets `.zip`** bundles. | Gemini 3.1 Pro, `gemini-decision-1`, Google Search Grounding, Nano Banana 3 (`gemini-nano-banana-3`), Nano Banana Pro (`gemini-3-pro-image`) |
 | **Full-Paper M4A Audiobook Studio** | Splits an entire white paper into natural spoken chapters (zero prompt leak, citation-scrubbed), synthesizes in parallel, stitches PCM with chapter pauses, and encodes portable fast-start **M4A (AAC-LC)** audiobooks for offline playback and device download. | Gemini 3.8 Flash TTS (`gemini-3.8-flash-tts`), `ffmpeg`, chunked Firestore / GCS binary storage |
 | **Executive Google Slides Studio v2 & Brand Kit** | Turns any White Paper or Research Brief into a boardroom-grade **native widescreen (16:9) Google Slides deck** across **15 curated layouts**, **4 Deck Modes** (`Strategy`, `Executive`, `Keynote`, `Technical`), **2-Pass SCQA Critic**, cohesive **Visual Art Bible**, deterministic overflow solver, `ffmpeg` full-bleed cover-crop, on-demand **2400px SVG charts** (including **Waterfall bridges**), **2-Pass Multimodal Vision QA** (upgraded with calibrated **Gemini Decisions API `gemini-decision-1`**), **Speaker Notes**, and your WCAG-checked **Custom Brand Kit** — auto-filed in `Meeker Presentations`. | Gemini 3.1 Pro + `gemini-decision-1` QA, Nano Banana 3 & Pro, Google Slides API v1, Google Drive API v3 |
@@ -116,7 +117,7 @@ Speak a messy brain dump, hold a real-time voice + camera conversation, ask a de
 | **Two-Way Apple Reminders & Calendar** | Reads **all** Apple Reminders lists & calendars on device, defaults day-to-day UI and Live Voice context to **Today only** (due today, overdue, or `"Today"` list), supports on-demand list browsing & Q&A, and performs **atomic multi-item batch writes** (e.g., *"create a dinner recipe"* → *"add that to my grocery list as tasks"*) with curly/straight apostrophe fuzzy list matching and live `EKEventStoreChanged` sync. | Apple EventKit, WebSocket Device Tool RPC (`device_tool_request` / `device_tool_response`) |
 | **Interactive Widgets, Live Activities & Siri** | Home Screen Action Hub (`S/M/L`), Quick Brain Dump (`S/M`), Lock Screen (`Circular/Rectangular/Inline`), Control Center / Action Button widget, **Dynamic Island Live Activity** with reactive waveform & timer, and **4 Siri Shortcuts** (`CaptureThought`, `AskMemory`, `TodayBriefing`, `QuickAddTask`). | WidgetKit, App Intents, ActivityKit, POSIX `flock()` cross-process App Group store |
 | **Second Brain Memory & ADK Telemetry** | Persistent semantic memory across every session, instant natural-language Q&A over past thoughts, automatic topic clustering, Weekly Executive Digest PDF, Full Archive Markdown export, zero-secret JSON backups, and live **ADK Event Stream** observability. | Vertex AI Memory Bank + Cloud Firestore mirror, `@google/adk` Events |
-| **Single-Source-of-Truth Sync, Security & Performance** | Cloud Firestore authoritative sync with monotonic deletion tombstones, cross-process `flock()` locking + `stateVersion` optimistic concurrency between App & Widgets, native `zlib` gzip compression (70–85% smaller cellular payloads), HSTS + strict zero-JS CSP, constant-time `timingSafeEqual` cron auth, magic-byte logo validation, offline mutation replay queue, and deterministic on-device fallback parser. | Cloud Firestore, Firebase Auth, iOS Shared Keychain, Native Node `zlib` & `crypto` |
+| **Single-Source-of-Truth Real-Time Multi-Device Sync, Security & Performance** | Cloud Firestore authoritative sync + **Real-Time Multi-Device SSE Sync (`/api/events/stream`)** delivering `< 200 ms` updates across iPhone and iPad, monotonic deletion tombstones, cross-process `flock()` locking + `stateVersion` optimistic concurrency between App & Widgets, **Decisions API Apple Reminders auto-routing** & live **ADK Event Stream** telemetry, native `zlib` gzip compression, HSTS + strict zero-JS CSP, constant-time `timingSafeEqual` cron auth, magic-byte logo validation, offline mutation replay queue, and deterministic on-device fallback parser. | Cloud Firestore, SSE `/api/events/stream`, Firebase Auth, iOS Shared Keychain, `gemini-decision-1`, Native Node `zlib` & `crypto` |
 
 ---
 
@@ -142,11 +143,13 @@ flowchart TB
 
     subgraph CLOUD["Google Cloud Run (cloud/) — Express + TypeScript + @google/adk"]
         ORCH["ADK Orchestrator (SequentialAgent)<br/>Proofreader → Summarizer ∥ Intent Classifier → Chrono Resolver"]
-        LIVESRV["Live Companion Proxy (/ws/live)<br/>14 Non-Blocking Tools + Device EventKit RPC"]
+        LIVESRV["Live Companion Proxy (/ws/live)<br/>15 Non-Blocking Tools + Device EventKit RPC"]
         WPENG["White Paper Studio<br/>6-Track Search → Decisions Source Grader → 3.1 Pro → Nano Banana + SVG"]
         SLIDES["Google Slides Studio<br/>Storyboard → Nano Banana → Slides API v1 → Decisions Vision QA"]
+        SHEETS["Google Sheets Studio<br/>Grounded Search → 3.1 Pro Workbook → Sheets v4 Formulas & Drive Fallback"]
+        SSE["Multi-Device SSE Sync Hub (/api/events/stream)<br/>Sub-200ms Per-User Live Action, Report & Session Push"]
         AUDIO["Full-Paper Audio Studio<br/>Parallel Gemini TTS → PCM Stitch → ffmpeg M4A"]
-        WS["Google Workspace Tools<br/>Calendar · Tasks · Drive · Docs · Slides"]
+        WS["Google Workspace Tools<br/>Calendar · Tasks · Drive · Docs · Slides · Sheets"]
     end
 
     subgraph GCP["Google Cloud & Firebase Platform"]
@@ -192,12 +195,12 @@ flowchart TB
 git clone https://github.com/welshofer/meeker.git
 cd meeker
 
-# Install & verify Cloud Run backend (TypeScript + all 23 module self-checks + production bundle)
+# Install & verify Cloud Run backend (TypeScript + all 25 module self-checks + production bundle)
 make cloud-install
 make cloud-check
 cd cloud && npm run build && cd ..
 
-# Run all 67 MeekerCore Swift unit tests
+# Run all 69 MeekerCore Swift unit tests
 make ios-test
 
 # Verify iOS App + Widgets compile cleanly (no signing needed)
@@ -211,7 +214,7 @@ cp cloud/.env.example cloud/.env
 make cloud-dev
 ```
 
-> **Optional — Enable Gemini Decisions API (`gemini-decision-1`):** Set `GEMINI_API_KEY` (from [Google AI Studio](https://aistudio.google.com/apikey)) in `cloud/.env` (or your Cloud Run env vars) to enable zero-output-token calibrated probability gating for **Slides Visual QA**, **White Paper Source Authority Grading**, **Autonomy Consent Gating**, and **Live Meeting Chunk Triage** (automatically falls back to Vertex AI when unset). Verify end-to-end live accuracy anytime with `cd cloud && npm run bench:decisions`.
+> **Optional — Enable Gemini Decisions API (`gemini-decision-1`):** Set `GEMINI_API_KEY` (from [Google AI Studio](https://aistudio.google.com/apikey)) in `cloud/.env` (or your Cloud Run env vars) to enable zero-output-token calibrated probability gating for **Slides Visual QA**, **White Paper & Sheets Source Authority Grading**, **Autonomy Consent Gating**, **Live Meeting Chunk Triage**, and **Apple Reminders List Auto-Routing** (with live telemetry in **Settings → ADK Event Stream**, automatically falling back to Vertex AI when unset). Verify end-to-end live accuracy anytime with `cd cloud && npm run bench:decisions`.
 
 ### 2. Configure Your Personal iOS Overrides (Gitignored)
 
@@ -279,15 +282,15 @@ Paste your new `https://meeker-cloud-....run.app` URL into **Meeker → Settings
 meeker/
 ├── cloud/                  # Node.js 22 / TypeScript / Express / @google/adk Cloud Run backend
 │   ├── src/agents/         # Scribant-inspired ADK SequentialAgent + ParallelAgent orchestrator & skills
-│   ├── src/services/       # Live Companion, White Paper Studio, Google Slides Studio, Decisions API,
-│   │                       #   TTS Audio, SVG Charts, HTML Renderer, Workspace Tools, Firestore, Memory Bank
+│   ├── src/services/       # Live Companion, White Paper Studio, Google Slides & Sheets Studios,
+│   │                       #   Decisions API, SSE Sync Hub, TTS Audio, SVG Charts, Workspace, Firestore
 │   └── Dockerfile          # Multi-stage container with ffmpeg + librsvg2-bin (rsvg-convert)
 ├── ios/                    # Native Swift 6 / SwiftUI iOS 18+ app + WidgetKit + App Intents
 │   ├── Config/             # Base.xcconfig + Local.xcconfig.example (Local.xcconfig is gitignored)
 │   ├── Meeker/             # App views, Live Voice/Camera engine, EventKit bridge, PDF/Audio/Auth services
 │   ├── MeekerWidgets/      # Home Screen, Lock Screen, Control Center & Dynamic Island Live Activities
 │   ├── SharedIntents/      # Shared AppIntents powering Widgets & Siri Shortcuts
-│   ├── Packages/MeekerCore/# Platform-independent Swift 6 domain models, API client, sync merger & 67 tests
+│   ├── Packages/MeekerCore/# Platform-independent Swift 6 domain models, API client, sync merger & 69 tests
 │   └── project.yml         # Canonical XcodeGen spec
 ├── firebase/               # Firestore security rules, composite indexes & Firebase config
 ├── terraform/              # Infrastructure-as-Code for GCP APIs, Firestore, IAM & Artifact Registry

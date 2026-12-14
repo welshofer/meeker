@@ -40,7 +40,7 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini Live (`gem
   - Streams throttled JPEG frames straight to Gemini Live so you can point at whiteboards, event flyers, conference schedules, receipts, or handwritten lists and say *"Put all of those dates on my calendar"* or *"Add those ingredients to my grocery list"*.
   - Automatic session reconnection and clean teardown when entering/exiting camera mode repeatedly.
 - **Live Text Interjection:** Type silently mid-call when you can't speak aloud.
-- **14 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
+- **15 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
 
 | Tool Name | Where It Runs | What It Does |
 | :--- | :--- | :--- |
@@ -51,8 +51,9 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini Live (`gem
 | `complete_task` | Cloud + Google Tasks | Marks existing Meeker tasks completed and syncs completion status back to Google Tasks. |
 | `delete_action` | Cloud + Google Workspace | Permanently dismisses/deletes Meeker tasks, calendar events, or research items with monotonic tombstone sync. |
 | `query_memory` | Cloud (Vertex AI Memory Bank) | Searches your persistent cross-session Second Brain memory and quotes past context accurately. |
-| `run_research` | Cloud (Google Search) | Runs grounded Google Search (`brief`, `deepDive`, or `compare`), speaks a concise answer immediately, and saves the full cited research card to your `Today → Research` inbox. |
+| `run_research` | Cloud (Google Search) | Instant-ack leave-safe grounded Google Search (`brief`, `deepDive`, `compare`, or full `whitepaper`), immediately persists to Firestore + emits a live receipt card (`Open Research →`), runs detached on Cloud Run, and notifies you on completion even if you leave voice or the app. |
 | `create_google_slides_deck` | Cloud (Google Slides Studio) | Turns any completed White Paper or Research Brief (or `"latest"`) into a 10–12 slide widescreen Google Slides deck with bespoke Nano Banana visuals and speaker notes, saved directly into `Meeker Presentations` in Google Drive. |
+| `create_google_sheet` | Cloud (Google Sheets Studio) | Either turns an existing White Paper/Research Brief into a multi-tab Google Sheet, OR runs fresh grounded Google Search (`"find me this data and make a Google Sheet of it"`) + Decisions API source grading + styled workbook with live `=SUM`/`=AVERAGE`/`=COUNTA`/`=HYPERLINK` formulas saved in `Meeker Sheets`. |
 | `list_apple_reminders` | **On-Device EventKit RPC** | Reads real Apple Reminders across **any** list (`Today`, `Reminders`, `Trader Joe's`, `Work`, etc.), filterable by list, due window, or keyword. |
 | `create_apple_reminders` | **On-Device EventKit RPC** | Atomically commits **1 to 40 reminders in a single `EKEventStore.commit()`** into any list (e.g., adding every ingredient from a recipe to your grocery list in one voice follow-up) with fuzzy apostrophe-safe list matching. |
 | `complete_apple_reminder` | **On-Device EventKit RPC** | Checks off or reopens any native Apple Reminder by fuzzy title & optional list name. |
@@ -131,6 +132,10 @@ Turn any completed **White Paper** — or even a standard **Research Brief** —
 - **Parallel Gemini TTS + Seamless Stitching:** Synthesizes chunks in parallel via `gemini-3.8-flash-tts` in your selected voice, parses RIFF/WAV subchunks cleanly, inserts chapter pauses, and encodes fast-start **64 kbps mono AAC M4A** via `ffmpeg`.
 - **Resilient Large-Blob Storage:** Writes audio blobs using independent 350 KB Firestore chunk documents (zero `WriteBatch` transaction size limits) or optional Google Cloud Storage (`RESEARCH_STORAGE_BUCKET`), with paginated chunk streaming on download.
 - **In-App Player & Offline Device Download:** Play/pause, skip ±15s, cycle playback speed (`1×`, `1.25×`, `1.5×`, `2×`), and export the `.m4a` file directly to Apple Files, AirDrop, or podcasts/audio players.
+
+### Executive Google Sheets Studio (Data Research → Multi-Tab Formulas)
+- **Standalone Data Research or One-Tap Report Export:** Ask Live Voice (*"Find me the top 2026 electric SUVs with range and pricing and make a Google Sheet of it"*), toggle **Build Google Sheet from Data** inside Today's Quick Add → Research sheet, or tap **Create Google Sheet** inside any White Paper / Research Brief.
+- **Multi-Tab Workbook Architect + Live Formulas:** Uses `gemini-3.1-pro-preview` + Google Search grounding + `gemini-decision-1` source authority grading to design `Summary & KPIs`, structured data tabs (with currency, percentage, date, and numeric formatting, frozen header rows, zebra banding, and formula-injection sanitization), live `=SUM`/`=AVERAGE`/`=COUNTA` summary rows, and clickable `=HYPERLINK(...)` citations in `Verified Sources` — filed cleanly inside `Meeker Sheets` in Google Drive (using Google Sheets API v4 with automatic Google Drive v3 HTML→Sheet native import fallback when `sheets.googleapis.com` is not yet enabled).
 
 ### Native Google Docs + Drive Assets Export
 - Converts any White Paper + rasterized 1600px PNG charts + optimized Nano Banana images into a native editable **Google Doc** inside `Meeker White Papers`, plus uploads all full-resolution source images and SVGs into a sibling **`<Title> — Visual Assets`** folder in Google Drive.
