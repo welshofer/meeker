@@ -264,6 +264,7 @@ struct ResearchReportSheet: View {
     @State private var styleChooserTriggersExport = false
     @State private var pendingStyleExportQuickLook = true
     @State private var lightboxAsset: WhitePaperAsset?
+    @State private var activeRefineTarget: StudioRefineTarget?
 
     private var liveItem: ActionItem {
         appModel?.actionItems.first(where: { $0.id == item.id }) ?? item
@@ -522,13 +523,24 @@ struct ResearchReportSheet: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
                     if isWhitePaperCompleted {
-                        Button {
-                            guard !isWhitePaperRunning else { return }
-                            triggerWhitePaperUpgrade()
+                        Menu {
+                            if let wp = whitePaper {
+                                Button {
+                                    activeRefineTarget = .whitePaper(wp)
+                                } label: {
+                                    Label("Refine with Instructions...", systemImage: "sparkles")
+                                }
+                            }
+                            Button {
+                                guard !isWhitePaperRunning else { return }
+                                triggerWhitePaperUpgrade()
+                            } label: {
+                                Label("Regenerate Full White Paper", systemImage: "arrow.clockwise")
+                            }
                         } label: {
                             Image(systemName: "wand.and.stars")
                         }
-                        .accessibilityLabel("Regenerate full white paper")
+                        .accessibilityLabel("Refine or regenerate white paper")
                     } else if let onRerunResearch {
                         Button {
                             guard !isRefreshing else { return }
@@ -585,6 +597,12 @@ struct ResearchReportSheet: View {
                         }
                     )
                 }
+            }
+            .sheet(item: $activeRefineTarget) { target in
+                StudioRefinementSheet(target: target) { instructions in
+                    try await executeStudioRefinement(target: target, instructions: instructions)
+                }
+                .presentationDetents([.medium, .large])
             }
             .onAppear {
                 MeekerNotificationManager.shared.activeVisibleResearchItemId = liveItem.id
@@ -1612,15 +1630,31 @@ struct ResearchReportSheet: View {
                             .foregroundStyle(.white)
                     }
 
-                    if let folderString = wp?.googleSlidesFolderUrl, let folderURL = URL(string: folderString) {
-                        Link(destination: folderURL) {
-                            Label("Drive", systemImage: "folder.fill")
+                    if let wp {
+                        Button {
+                            activeRefineTarget = .slides(wp)
+                        } label: {
+                            Label("Refine", systemImage: "sparkles")
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 9)
                                 .background(slidesGold.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                 .foregroundStyle(slidesGold)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Refine Google Slides deck")
+                    }
+
+                    if let folderString = wp?.googleSlidesFolderUrl, let folderURL = URL(string: folderString) {
+                        Link(destination: folderURL) {
+                            Image(systemName: "folder.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 9)
+                                .background(slidesGold.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .foregroundStyle(slidesGold)
+                        }
+                        .accessibilityLabel("Open Meeker Presentations folder in Drive")
                     }
                 }
             } else {
@@ -1958,15 +1992,31 @@ struct ResearchReportSheet: View {
                             .foregroundStyle(.white)
                     }
 
-                    if let folderString = wp?.googleSheetFolderUrl, let folderURL = URL(string: folderString) {
-                        Link(destination: folderURL) {
-                            Label("Drive", systemImage: "folder.fill")
+                    if let wp {
+                        Button {
+                            activeRefineTarget = .sheet(wp)
+                        } label: {
+                            Label("Refine", systemImage: "sparkles")
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 9)
                                 .background(sheetsGreen.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                 .foregroundStyle(sheetsGreen)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Refine Google Sheet")
+                    }
+
+                    if let folderString = wp?.googleSheetFolderUrl, let folderURL = URL(string: folderString) {
+                        Link(destination: folderURL) {
+                            Image(systemName: "folder.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 9)
+                                .background(sheetsGreen.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .foregroundStyle(sheetsGreen)
+                        }
+                        .accessibilityLabel("Open Meeker Sheets folder in Drive")
                     }
                 }
             } else {
@@ -2373,6 +2423,38 @@ struct ResearchReportSheet: View {
         }
     }
 
+    private func executeStudioRefinement(target: StudioRefineTarget, instructions: String) async throws {
+        guard let appModel else { return }
+        switch target {
+        case .slides(let report):
+            googleSlidesError = nil
+            try await appModel.refineGoogleSlidesDeck(
+                for: liveItem,
+                report: report,
+                instructions: instructions,
+                style: chosenSlidesStyle,
+                deckMode: chosenSlidesDeckMode,
+                targetSlideCount: chosenSlideCount
+            )
+        case .sheet(let report):
+            googleSheetError = nil
+            try await appModel.refineGoogleSheet(
+                for: liveItem,
+                report: report,
+                instructions: instructions,
+                style: activeStyle
+            )
+        case .whitePaper(let report):
+            exportError = nil
+            try await appModel.refineWhitePaper(
+                for: liveItem,
+                report: report,
+                instructions: instructions,
+                style: activeStyle
+            )
+        }
+    }
+
     private func formatAudioTime(_ seconds: TimeInterval) -> String {
         let total = max(0, Int(seconds.rounded()))
         let mins = total / 60
@@ -2401,4 +2483,214 @@ struct PDFActivityShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+enum StudioRefineTarget: Identifiable {
+    case slides(WhitePaperReport)
+    case sheet(WhitePaperReport)
+    case whitePaper(WhitePaperReport)
+
+    var id: String {
+        switch self {
+        case .slides(let r): return "slides-\(r.id)"
+        case .sheet(let r): return "sheet-\(r.id)"
+        case .whitePaper(let r): return "wp-\(r.id)"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .slides: return "Refine Google Slides"
+        case .sheet: return "Refine Google Sheet"
+        case .whitePaper: return "Refine White Paper"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .slides:
+            return "Describe changes to specific slides, visuals, charts, tone, or length. Meeker updates your deck in place — same Google Slides link."
+        case .sheet:
+            return "Ask for new columns, live formulas, forecasts, comparisons, or extra tabs. Meeker updates your spreadsheet in place — same Drive link."
+        case .whitePaper:
+            return "Ask to expand a section, add a quantitative chart, adjust tone, or update figures with live Google Search."
+        }
+    }
+
+    var accent: Color {
+        switch self {
+        case .slides: return Color(red: 0.85, green: 0.54, blue: 0.06)
+        case .sheet: return Color(red: 0.08, green: 0.56, blue: 0.34)
+        case .whitePaper: return MeekerTheme.amber
+        }
+    }
+
+    var placeholder: String {
+        switch self {
+        case .slides: return "e.g., Make slide 12 more visual, add a slide on nuclear fusion, and tighten bullets."
+        case .sheet: return "e.g., Add a 2027 forecast column with growth formulas and a tab comparing charging networks."
+        case .whitePaper: return "e.g., Add a deeper section on solid-state batteries with a comparison chart."
+        }
+    }
+
+    var suggestions: [String] {
+        switch self {
+        case .slides:
+            return [
+                "Make dense slides more visual with charts",
+                "Simplify language & tighten speaker notes",
+                "Add a quantitative comparison table slide",
+                "Strengthen closing takeaways with concrete data",
+            ]
+        case .sheet:
+            return [
+                "Add a 2027 forecast column with growth %",
+                "Add a second tab comparing top 5 options",
+                "Add min/max/average summary formulas",
+                "Include pricing & ROI breakdown columns",
+            ]
+        case .whitePaper:
+            return [
+                "Add a quantitative comparison chart",
+                "Tighten executive abstract & key metrics",
+                "Expand risks, trade-offs & mitigations",
+                "Update with the latest 2026 benchmarks",
+            ]
+        }
+    }
+}
+
+private struct StudioRefinementSheet: View {
+    let target: StudioRefineTarget
+    let onSubmit: (String) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var instructions = ""
+    @State private var isSubmitting = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(target.subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Quick refinements")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8)], alignment: .leading, spacing: 8) {
+                            ForEach(target.suggestions, id: \.self) { chip in
+                                Button {
+                                    if instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        instructions = chip
+                                    } else {
+                                        instructions += "; \(chip.lowercased())"
+                                    }
+                                    MeekerHaptics.lightTap()
+                                } label: {
+                                    Text(chip)
+                                        .font(.caption.weight(.medium))
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .background(target.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .foregroundStyle(target.accent)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Your instructions (type or use keyboard dictation)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        ZStack(alignment: .topLeading) {
+                            if instructions.isEmpty {
+                                Text(target.placeholder)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 12)
+                            }
+                            TextEditor(text: $instructions)
+                                .font(.subheadline)
+                                .frame(minHeight: 110)
+                                .padding(6)
+                                .scrollContentBackground(.hidden)
+                        }
+                        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(target.accent.opacity(0.3), lineWidth: 1)
+                        )
+                    }
+
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(MeekerTheme.coral)
+                    }
+
+                    Button {
+                        submit()
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isSubmitting {
+                                ProgressView().tint(.white)
+                            } else {
+                                Image(systemName: "sparkles")
+                            }
+                            Text(isSubmitting ? "Applying Refinements..." : "Apply Refinements")
+                        }
+                        .font(.subheadline.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(
+                            canSubmit ? target.accent : Color.secondary.opacity(0.35),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSubmit || isSubmitting)
+                }
+                .padding(16)
+            }
+            .background(MeekerTheme.groupedBackground)
+            .navigationTitle(target.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var canSubmit: Bool {
+        instructions.trimmingCharacters(in: .whitespacesAndNewlines).count >= 3
+    }
+
+    private func submit() {
+        let clean = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count >= 3, !isSubmitting else { return }
+        isSubmitting = true
+        errorMessage = nil
+        Task {
+            do {
+                try await onSubmit(clean)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+                isSubmitting = false
+            }
+        }
+    }
 }

@@ -2971,4 +2971,71 @@ struct MeekerCoreTests {
         #expect(merged.first?.requestedSlideCount == 25)
         #expect(merged.first?.deliverableAudience == "college freshmen")
     }
+
+    @Test("MeekerAPIClient iterative Refine endpoints target Slides, Sheets, and White Paper routes")
+    func iterativeStudioRefineEndpoints() async throws {
+        final class RefineStubProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var visitedPaths: [String] = []
+            nonisolated(unsafe) static var lastBody: String = ""
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                if let path = request.url?.path { Self.visitedPaths.append(path) }
+                if let body = request.httpBody {
+                    Self.lastBody = String(data: body, encoding: .utf8) ?? ""
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    Self.lastBody = String(data: data, encoding: .utf8) ?? ""
+                }
+                let payload = Data(#"{"ok":true,"report":{"id":"wp_r1","userId":"u1","actionItemId":"a1","query":"Climate","title":"Climate 101","abstract":"Summary","markdown":"Intro","sources":[],"assets":[],"style":"academic","engine":"slides-studio-grounded","status":"completed","stageLabel":"Refining","progressPercent":100,"wordCount":200,"estimatedReadMinutes":1,"googleSlidesStatus":"queued","googleSheetStatus":"structuring","createdAt":"2026-12-14T20:00:00Z","updatedAt":"2026-12-14T20:00:00Z"}}"#.utf8)
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: payload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        RefineStubProtocol.visitedPaths = []
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RefineStubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", googleAccessToken: "ya29.fake", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+
+        _ = try await client.refineWhitePaperGoogleSlides(
+            reportId: "wp_r1",
+            instructions: "Make slide 12 more visual",
+            style: .academic,
+            deckMode: .strategy,
+            targetSlideCount: 25
+        )
+        #expect(RefineStubProtocol.lastBody.contains("Make slide 12 more visual"))
+        #expect(RefineStubProtocol.lastBody.contains("\"targetSlideCount\":25"))
+
+        _ = try await client.refineWhitePaperGoogleSheet(
+            reportId: "wp_r1",
+            instructions: "Add a 2027 forecast column"
+        )
+        #expect(RefineStubProtocol.lastBody.contains("Add a 2027 forecast column"))
+
+        _ = try await client.refineWhitePaper(
+            reportId: "wp_r1",
+            instructions: "Add a section on nuclear fusion"
+        )
+        #expect(RefineStubProtocol.lastBody.contains("Add a section on nuclear fusion"))
+        #expect(RefineStubProtocol.visitedPaths == [
+            "/api/research/reports/wp_r1/google-slides/refine",
+            "/api/research/reports/wp_r1/google-sheet/refine",
+            "/api/research/reports/wp_r1/refine",
+        ])
+    }
 }

@@ -87,6 +87,7 @@ import {
   WHITEPAPER_IMAGE_MODEL,
   buildWhitePaperZipBundle,
   extractUniqueGroundingSources,
+  refineWhitePaperJob,
   regenerateSingleWhitePaperAsset,
   resolveGroundingSources,
   startWhitePaperJob,
@@ -98,8 +99,8 @@ import {
   exportWhitePaperToGoogleDocs,
   startFullWhitePaperAudioJob,
 } from "./services/whitepaper-extras";
-import { startGoogleSlidesJob } from "./services/slides-studio";
-import { startGoogleSheetJob } from "./services/sheets-studio";
+import { refineGoogleSlidesJob, startGoogleSlidesJob } from "./services/slides-studio";
+import { refineGoogleSheetJob, startGoogleSheetJob } from "./services/sheets-studio";
 import { emitUserSyncEvent, subscribeToUserSyncEvents } from "./services/sync-events";
 import { sanitizeBrandKit } from "./services/brand-kit";
 import {
@@ -227,7 +228,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.1.2",
+  version: "2.2.0",
   store: store.backend,
   firebaseReady,
   decisionsApiEnabled: isDecisionsApiEnabled(),
@@ -247,7 +248,7 @@ app.get("/api/openapi.json", (_req, res) => { res.json(buildOpenApiSpec(MODEL));
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.1.2",
+    version: "2.2.0",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -1397,6 +1398,110 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, async (req, r
   } catch (error: any) {
     const msg = String(error?.message || "Could not start Google Slides studio");
     console.warn(`[google-slides] Failed for ${reportId} (user=${userId}):`, msg);
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+const RefineSlidesSchema = z.object({
+  instructions: z.string().min(3).max(1500),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  deckMode: z.enum(["executive", "strategy", "keynote", "technical"]).optional(),
+  targetSlideCount: z.number().int().min(5).max(30).optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+api.post("/research/reports/:reportId/google-slides/refine", aiRateLimit, async (req, res) => {
+  const data = parseOr400(RefineSlidesSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const token = data.accessToken || googleAccessToken;
+  if (!token || token === "sandbox") {
+    res.status(401).json({
+      error: "Connect your Google account in Meeker Settings to refine Google Slides.",
+      code: "GOOGLE_AUTH_REQUIRED",
+    });
+    return;
+  }
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
+  try {
+    const report = await refineGoogleSlidesJob({
+      store,
+      userId,
+      reportId,
+      googleAccessToken: token,
+      publicBaseUrl,
+      instructions: data.instructions,
+      style: data.style,
+      deckMode: data.deckMode,
+      targetSlideCount: data.targetSlideCount,
+    });
+    res.status(202).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not refine Google Slides");
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+const RefineSheetSchema = z.object({
+  instructions: z.string().min(3).max(1500),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+api.post("/research/reports/:reportId/google-sheet/refine", aiRateLimit, async (req, res) => {
+  const data = parseOr400(RefineSheetSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const token = data.accessToken || googleAccessToken;
+  if (!token || token === "sandbox") {
+    res.status(401).json({
+      error: "Connect your Google account in Meeker Settings to refine Google Sheets.",
+      code: "GOOGLE_AUTH_REQUIRED",
+    });
+    return;
+  }
+  const reportId = safeSeg(req.params.reportId, "sheet");
+  try {
+    const report = await refineGoogleSheetJob({
+      store,
+      userId,
+      reportId,
+      googleAccessToken: token,
+      instructions: data.instructions,
+      style: data.style,
+    });
+    res.status(202).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not refine Google Sheet");
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+const RefineWhitePaperSchema = z.object({
+  instructions: z.string().min(3).max(1500),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+});
+
+api.post("/research/reports/:reportId/refine", aiRateLimit, async (req, res) => {
+  const data = parseOr400(RefineWhitePaperSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const report = await refineWhitePaperJob({
+      store,
+      userId,
+      reportId,
+      instructions: data.instructions,
+      style: data.style,
+    });
+    res.status(202).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not refine white paper");
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }

@@ -25,6 +25,7 @@ import {
   gdriveMoveFileToFolder,
   gsheetsBatchUpdate,
   gsheetsCreateRichSpreadsheet,
+  gsheetsPrepareInPlaceUpdate,
 } from "./workspace-tools";
 
 const SHEET_ARCHITECT_MODEL = process.env.WHITEPAPER_AUTHOR_MODEL || "gemini-3.1-pro-preview";
@@ -793,6 +794,62 @@ async function mirrorSheetStateToActionItem(
   return updated;
 }
 
+const SHEET_WORKBOOK_BLOB_ID = "sheet-workbook-json";
+
+async function refineWorkbookWithGemini(opts: {
+  existing: WorkbookSpec;
+  instructions: string;
+  supplementalMarkdown?: string;
+  sources: GroundingSource[];
+}): Promise<WorkbookSpec> {
+  const ai = createGenAIClient();
+  const dateCtx = getCurrentDateContext();
+  const prompt = [
+    `You are an executive spreadsheet architect applying SURGICAL ITERATIVE REFINEMENTS to an existing Google Sheets workbook (${dateCtx.fullDate}).`,
+    "",
+    `USER REFINEMENT REQUEST (EXECUTE EVERY CHANGE ACCURATELY):`,
+    `"${opts.instructions}"`,
+    "",
+    "RULES:",
+    "- Preserve existing tabs, rows, and verified metrics the user did NOT ask to remove.",
+    "- Add requested columns, forecast projections, comparisons, calculated ratios, or new data tabs cleanly (1 to 4 data tabs total; do NOT create Summary or Sources tabs — Meeker auto-generates those with live cross-sheet formulas!).",
+    "- Keep numeric/currency/percent cells pure numbers (e.g. 42900 for currency, 0.145 or \"14.5%\" for percent, 320 for number) with units in headers.",
+    "- Update `keyTakeaways` to reflect any newly added insights.",
+    "- Output ONLY valid JSON matching the exact WorkbookSpec schema (`title`, `subtitle`, `keyTakeaways`, `tabs`).",
+    "",
+    "EXISTING WORKBOOK JSON:",
+    JSON.stringify({
+      title: opts.existing.title,
+      subtitle: opts.existing.subtitle,
+      keyTakeaways: opts.existing.keyTakeaways,
+      tabs: opts.existing.tabs,
+    }).slice(0, 26_000),
+    opts.supplementalMarkdown ? `\nLATEST VERIFIED SUPPLEMENTAL DATA:\n${opts.supplementalMarkdown.slice(0, 10_000)}` : "",
+  ].join("\n");
+
+  for (const model of [SHEET_ARCHITECT_MODEL, SHEET_ARCHITECT_FALLBACK]) {
+    try {
+      const resp = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          temperature: 0.2,
+          maxOutputTokens: 12_288,
+        },
+      });
+      const text = resp.text?.trim() || "";
+      const jsonStr = text.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
+      if (!jsonStr) continue;
+      const parsed = JSON.parse(jsonStr);
+      return sanitizeWorkbookSpec(parsed, opts.existing.title, opts.supplementalMarkdown || "", opts.sources);
+    } catch (err: any) {
+      console.warn(`[sheets-studio] Refine architect ${model} failed:`, err?.message || err);
+    }
+  }
+  return { ...opts.existing, sources: opts.sources.slice(0, 30) };
+}
+
 export async function startGoogleSheetJob(opts: {
   store: DataStore;
   userId: string;
@@ -801,10 +858,12 @@ export async function startGoogleSheetJob(opts: {
   style?: ReportStyle;
   force?: boolean;
   freshDataQuery?: string;
+  refinementInstructions?: string;
   fallbackReport?: FallbackSheetReportInput;
   onActionUpsert?: (item: ActionItemRecord) => void;
 }): Promise<WhitePaperReport> {
   const { store, userId, reportId, googleAccessToken, force } = opts;
+  const refinementInstructions = opts.refinementInstructions?.trim().slice(0, 1500) || undefined;
   let existing = await store.getWhitePaperReport(userId, reportId);
   const now = new Date().toISOString();
   const prefs = await store.getPreferences(userId);
@@ -856,11 +915,13 @@ export async function startGoogleSheetJob(opts: {
 
   const queuedReport: WhitePaperReport = {
     ...existing,
-    googleSheetStatus: opts.freshDataQuery ? "researching" : "queued",
+    googleSheetStatus: refinementInstructions ? "structuring" : opts.freshDataQuery ? "researching" : "queued",
     googleSheetProgress: 6,
-    googleSheetStage: opts.freshDataQuery
-      ? "Gathering verified data via Google Search..."
-      : "Queued Google Sheets Studio...",
+    googleSheetStage: refinementInstructions
+      ? `Refining Google Sheet: "${refinementInstructions.slice(0, 52)}"...`
+      : opts.freshDataQuery
+        ? "Gathering verified data via Google Search..."
+        : "Queued Google Sheets Studio...",
     googleSheetError: undefined,
     updatedAt: now,
   };
@@ -881,6 +942,7 @@ export async function startGoogleSheetJob(opts: {
     style,
     brandKit: prefs.brandKit,
     freshDataQuery: opts.freshDataQuery,
+    refinementInstructions,
     onActionUpsert: opts.onActionUpsert,
   })
     .catch(err => console.error("[sheets-studio] Uncaught job failure:", err))
@@ -888,6 +950,36 @@ export async function startGoogleSheetJob(opts: {
   activeSheetJobs.set(jobKey, runPromise);
 
   return queuedReport;
+}
+
+/**
+ * Surgically refines an existing Google Sheet in-place from voice or text instructions
+ * (e.g., "Add a 2027 forecast column" or "Add a second tab comparing charging networks"),
+ * preserving the exact same Google Sheets URL whenever accessible!
+ */
+export async function refineGoogleSheetJob(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  googleAccessToken: string;
+  instructions: string;
+  style?: ReportStyle;
+  onActionUpsert?: (item: ActionItemRecord) => void;
+}): Promise<WhitePaperReport> {
+  const cleanInstructions = opts.instructions.trim();
+  if (cleanInstructions.length < 3) {
+    throw new Error("Please specify how you want to refine the spreadsheet.");
+  }
+  return await startGoogleSheetJob({
+    store: opts.store,
+    userId: opts.userId,
+    reportId: opts.reportId,
+    googleAccessToken: opts.googleAccessToken,
+    style: opts.style,
+    refinementInstructions: cleanInstructions,
+    force: true,
+    onActionUpsert: opts.onActionUpsert,
+  });
 }
 
 async function runGoogleSheetPipeline(opts: {
@@ -898,9 +990,10 @@ async function runGoogleSheetPipeline(opts: {
   style: ReportStyle;
   brandKit?: BrandKit;
   freshDataQuery?: string;
+  refinementInstructions?: string;
   onActionUpsert?: (item: ActionItemRecord) => void;
 }): Promise<void> {
-  const { store, userId, googleAccessToken, style, brandKit } = opts;
+  const { store, userId, googleAccessToken, style, brandKit, refinementInstructions } = opts;
   let current = opts.report;
 
   const updateProgress = async (
@@ -993,19 +1086,97 @@ async function runGoogleSheetPipeline(opts: {
       }
     }
 
-    // 2. Structure multi-tab spreadsheet workbook via Gemini 3.1 Pro
-    await updateProgress("structuring", 48, "Structuring multi-tab spreadsheet & formulas...");
-    const workbook = await planWorkbookWithGemini({
-      query: opts.freshDataQuery || current.query || current.title,
-      title: current.title,
-      markdown: workingMarkdown,
-      sources: workingSources,
-    });
+    // 2. Structure multi-tab spreadsheet workbook (OR surgically refine existing workbook!)
+    let workbook: WorkbookSpec;
+    if (refinementInstructions) {
+      await updateProgress("researching", 24, "Checking verified data for your spreadsheet edits...");
+      let supplementalMarkdown = "";
+      try {
+        const ai = createGenAIClient();
+        const dateCtx = getCurrentDateContext();
+        const supRes = await ai.models.generateContent({
+          model: SHEET_ARCHITECT_FALLBACK,
+          contents: [
+            `Existing spreadsheet topic: "${current.title || current.query}"`,
+            `User refinement request: "${refinementInstructions}"`,
+            `Today is ${dateCtx.fullDate}. If the refinement requests any new data, benchmarks, forecasts, or comparison rows/tabs, use Google Search to gather exact, verified numbers and concise tabular facts.`,
+          ].join("\n"),
+          config: { tools: [{ googleSearch: {} }], temperature: 0.2 },
+        });
+        supplementalMarkdown = (supRes.text || "").trim();
+        const supSources = await resolveGroundingSources(
+          extractUniqueGroundingSources(supRes.candidates?.[0]?.groundingMetadata),
+          10,
+        );
+        if (supSources.length > 0) {
+          workingSources = Array.from(new Map([...workingSources, ...supSources].map(s => [s.uri, s])).values());
+        }
+        if (supplementalMarkdown.length >= 40) {
+          workingMarkdown = `${workingMarkdown}\n\n---\n\n## Refinement Data (${dateCtx.fullDate})\n\n${supplementalMarkdown}`.trim();
+          current = {
+            ...current,
+            markdown: workingMarkdown,
+            sources: workingSources,
+            updatedAt: new Date().toISOString(),
+          };
+          await store.upsertWhitePaperReport(current);
+        }
+      } catch (supErr: any) {
+        console.warn("[sheets-studio] Refinement supplemental search skipped:", supErr?.message || supErr);
+      }
 
-    // 3. Build native Google Sheet in Google Drive ("Meeker Sheets")
-    await updateProgress("building", 78, "Creating styled Google Sheet in Drive...");
-    const folderId = await gdriveCreateFolder(googleAccessToken, "Meeker Sheets");
-    const folderUrl = `https://drive.google.com/drive/folders/${folderId}`;
+      await updateProgress("structuring", 52, "Applying your spreadsheet refinements & formulas...");
+      let existingSpec: WorkbookSpec | null = null;
+      try {
+        const blob = await store.getWhitePaperAssetBlob(userId, current.id, SHEET_WORKBOOK_BLOB_ID);
+        if (blob?.data) {
+          const parsed = JSON.parse(blob.data.toString("utf8"));
+          if (parsed && Array.isArray(parsed.tabs) && parsed.tabs.length > 0) {
+            existingSpec = parsed as WorkbookSpec;
+          }
+        }
+      } catch {
+        existingSpec = null;
+      }
+
+      workbook = existingSpec
+        ? await refineWorkbookWithGemini({
+            existing: existingSpec,
+            instructions: refinementInstructions,
+            supplementalMarkdown,
+            sources: workingSources,
+          })
+        : await planWorkbookWithGemini({
+            query: `${current.query || current.title}\n\nRefinement instructions: ${refinementInstructions}`,
+            title: current.title,
+            markdown: workingMarkdown,
+            sources: workingSources,
+          });
+    } else {
+      await updateProgress("structuring", 48, "Structuring multi-tab spreadsheet & formulas...");
+      workbook = await planWorkbookWithGemini({
+        query: opts.freshDataQuery || current.query || current.title,
+        title: current.title,
+        markdown: workingMarkdown,
+        sources: workingSources,
+      });
+    }
+
+    // Persist WorkbookSpec JSON blob outside Firestore doc for fast future iterative refinements
+    await store.saveWhitePaperAssetBlob(userId, current.id, {
+      assetId: SHEET_WORKBOOK_BLOB_ID,
+      fileName: "sheet-workbook.json",
+      mimeType: "application/json",
+      data: Buffer.from(JSON.stringify(workbook), "utf8"),
+    }).catch(() => {});
+
+    // 3. Build or update native Google Sheet in Google Drive ("Meeker Sheets")
+    const isRefiningExisting = Boolean(refinementInstructions && current.googleSheetId);
+    await updateProgress("building", 78, isRefiningExisting ? "Updating Google Sheet in place..." : "Creating styled Google Sheet in Drive...");
+    const folderId = isRefiningExisting ? "" : await gdriveCreateFolder(googleAccessToken, "Meeker Sheets");
+    const folderUrl = isRefiningExisting
+      ? (current.googleSheetFolderUrl || undefined)
+      : `https://drive.google.com/drive/folders/${folderId}`;
     const tabTitles = ["Summary & KPIs", ...workbook.tabs.map(t => t.title), "Verified Sources"];
 
     let spreadsheetId = "";
@@ -1013,20 +1184,41 @@ async function runGoogleSheetPipeline(opts: {
     let totalRows = workbook.tabs.reduce((acc, t) => acc + t.rows.length, 0);
     let tabCount = tabTitles.length;
     let usedDriveFallback = false;
+    let updatedInPlace = false;
 
     try {
-      const created = await gsheetsCreateRichSpreadsheet(googleAccessToken, {
-        title: workbook.title,
-        sheetTitles: tabTitles,
-      });
-      spreadsheetId = created.spreadsheetId;
-      sheetUrl = created.webViewLink;
-      const batch = buildSheetsApiBatchRequests(workbook, created.sheetIdsByTitle, style, brandKit);
-      totalRows = batch.totalRows;
-      await gsheetsBatchUpdate(googleAccessToken, spreadsheetId, batch.requests);
-      const moved = await gdriveMoveFileToFolder(googleAccessToken, spreadsheetId, folderId).catch(() => null);
-      if (moved?.webViewLink && moved.webViewLink.includes("/spreadsheets/")) {
-        sheetUrl = moved.webViewLink;
+      if (isRefiningExisting && current.googleSheetId) {
+        try {
+          const prepared = await gsheetsPrepareInPlaceUpdate(googleAccessToken, current.googleSheetId, {
+            title: workbook.title,
+            sheetTitles: tabTitles,
+          });
+          spreadsheetId = prepared.spreadsheetId;
+          sheetUrl = prepared.webViewLink;
+          const batch = buildSheetsApiBatchRequests(workbook, prepared.sheetIdsByTitle, style, brandKit);
+          totalRows = batch.totalRows;
+          await gsheetsBatchUpdate(googleAccessToken, spreadsheetId, batch.requests);
+          updatedInPlace = true;
+        } catch (inPlaceErr: any) {
+          console.warn("[sheets-studio] In-place Sheet update unavailable, creating revised sheet:", inPlaceErr?.message || inPlaceErr);
+        }
+      }
+
+      if (!spreadsheetId) {
+        const created = await gsheetsCreateRichSpreadsheet(googleAccessToken, {
+          title: workbook.title,
+          sheetTitles: tabTitles,
+        });
+        spreadsheetId = created.spreadsheetId;
+        sheetUrl = created.webViewLink;
+        const batch = buildSheetsApiBatchRequests(workbook, created.sheetIdsByTitle, style, brandKit);
+        totalRows = batch.totalRows;
+        await gsheetsBatchUpdate(googleAccessToken, spreadsheetId, batch.requests);
+        const destFolderId = folderId || await gdriveCreateFolder(googleAccessToken, "Meeker Sheets");
+        const moved = await gdriveMoveFileToFolder(googleAccessToken, spreadsheetId, destFolderId).catch(() => null);
+        if (moved?.webViewLink && moved.webViewLink.includes("/spreadsheets/")) {
+          sheetUrl = moved.webViewLink;
+        }
       }
     } catch (sheetsErr: any) {
       const errText = String(sheetsErr?.message || "");
@@ -1038,10 +1230,11 @@ async function runGoogleSheetPipeline(opts: {
       console.warn("[sheets-studio] Google Sheets API v4 disabled on project — falling back to Drive HTML->Sheet import.");
       usedDriveFallback = true;
       const html = renderWorkbookFallbackHtml(workbook, style, brandKit);
+      const destFolderId = folderId || await gdriveCreateFolder(googleAccessToken, "Meeker Sheets");
       const imported = await gdriveImportHtmlAsGoogleSheet(googleAccessToken, {
         title: workbook.title,
         html,
-        folderId,
+        folderId: destFolderId,
       });
       spreadsheetId = imported.id;
       sheetUrl = imported.webViewLink;
@@ -1049,16 +1242,25 @@ async function runGoogleSheetPipeline(opts: {
     }
 
     const doneAt = new Date().toISOString();
-    await updateProgress("completed", 100, usedDriveFallback ? "Google Sheet ready (Drive import)" : "Google Sheet ready", {
-      googleSheetId: spreadsheetId,
-      googleSheetUrl: sheetUrl,
-      googleSheetFolderUrl: folderUrl,
-      googleSheetTitle: workbook.title,
-      googleSheetTabCount: tabCount,
-      googleSheetRowCount: totalRows,
-      googleSheetError: undefined,
-      exportedToSheetsAt: doneAt,
-    });
+    await updateProgress(
+      "completed",
+      100,
+      updatedInPlace
+        ? "Google Sheet updated in place"
+        : usedDriveFallback
+          ? "Google Sheet ready (Drive import)"
+          : "Google Sheet ready",
+      {
+        googleSheetId: spreadsheetId,
+        googleSheetUrl: sheetUrl,
+        googleSheetFolderUrl: folderUrl,
+        googleSheetTitle: workbook.title,
+        googleSheetTabCount: tabCount,
+        googleSheetRowCount: totalRows,
+        googleSheetError: undefined,
+        exportedToSheetsAt: doneAt,
+      },
+    );
 
     emitAdkEvent(
       createEvent({
@@ -1066,7 +1268,7 @@ async function runGoogleSheetPipeline(opts: {
         invocationId: `sheet-${current.id}`,
         content: {
           role: "model",
-          parts: [{ text: `Created Google Sheet "${workbook.title}" (${tabCount} tab${tabCount === 1 ? "" : "s"}, ${totalRows} rows)` }],
+          parts: [{ text: `${updatedInPlace ? "Refined" : "Created"} Google Sheet "${workbook.title}" (${tabCount} tab${tabCount === 1 ? "" : "s"}, ${totalRows} rows)` }],
         },
         actions: createEventActions({
           stateDelta: {
@@ -1074,6 +1276,7 @@ async function runGoogleSheetPipeline(opts: {
             spreadsheetId,
             tabCount,
             totalRows,
+            updatedInPlace,
             usedDriveFallback,
           },
         }),
@@ -1082,9 +1285,9 @@ async function runGoogleSheetPipeline(opts: {
     );
 
     void notifyUserJobCompletePush(store, userId, {
-      title: "Google Sheet Ready",
+      title: updatedInPlace ? "Google Sheet Updated" : "Google Sheet Ready",
       subtitle: workbook.title.slice(0, 100),
-      body: `${tabCount} tab${tabCount === 1 ? "" : "s"} · ${totalRows} data rows saved in Meeker Sheets.`,
+      body: `${tabCount} tab${tabCount === 1 ? "" : "s"} · ${totalRows} data rows ${updatedInPlace ? "refined in place." : "saved in Meeker Sheets."}`,
       deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
       threadId: "meeker-sheets",
       category: "MEEKER_SHEETS",

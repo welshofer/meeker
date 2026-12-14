@@ -188,16 +188,31 @@ async function sendFcmPush(fcmToken: string, payload: PushNotificationPayload): 
   }
 }
 
+export function shouldRetryOppositeApnsEnv(res: PushDeliveryResult): boolean {
+  if (res.delivered || res.provider !== "apns" || res.statusCode !== 400) return false;
+  return /BadDeviceToken|DeviceTokenNotForTopic/i.test(res.error || "");
+}
+
 export async function sendPushToDevice(
   device: DevicePushRegistration,
   payload: PushNotificationPayload,
-): Promise<PushDeliveryResult> {
+): Promise<PushDeliveryResult & { resolvedEnvironment?: "sandbox" | "production" }> {
   if (device.fcmToken) {
     const fcmRes = await sendFcmPush(device.fcmToken, payload);
     if (fcmRes.delivered) return fcmRes;
   }
   if (device.apnsToken) {
-    return await sendApnsPush(device.apnsToken, device.environment || "production", payload);
+    const primaryEnv: "sandbox" | "production" = device.environment === "sandbox" ? "sandbox" : "production";
+    const first = await sendApnsPush(device.apnsToken, primaryEnv, payload);
+    if (first.delivered || !shouldRetryOppositeApnsEnv(first)) {
+      return first;
+    }
+    const altEnv: "sandbox" | "production" = primaryEnv === "sandbox" ? "production" : "sandbox";
+    const retry = await sendApnsPush(device.apnsToken, altEnv, payload);
+    if (retry.delivered) {
+      return { ...retry, resolvedEnvironment: altEnv };
+    }
+    return first;
   }
   return { delivered: false, provider: "none", error: "No APNs or FCM device token registered" };
 }
@@ -210,7 +225,22 @@ export async function notifyUserJobCompletePush(
   try {
     const devices = await store.listDevicePushRegistrations(userId);
     if (!devices.length) return 0;
-    const results = await Promise.all(devices.map(d => sendPushToDevice(d, payload).catch(() => ({ delivered: false, provider: "none" as const }))));
+    const results = await Promise.all(
+      devices.map(async d => {
+        const res = await sendPushToDevice(d, payload).catch((): PushDeliveryResult & { resolvedEnvironment?: "sandbox" | "production" } => ({
+          delivered: false,
+          provider: "none",
+        }));
+        if (res.delivered && res.resolvedEnvironment && res.resolvedEnvironment !== d.environment) {
+          await store.upsertDevicePushRegistration({
+            ...d,
+            environment: res.resolvedEnvironment,
+            updatedAt: new Date().toISOString(),
+          }).catch(() => {});
+        }
+        return res;
+      }),
+    );
     return results.filter(r => r.delivered).length;
   } catch {
     return 0;
@@ -442,5 +472,13 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(payload.body.includes("1 overdue"));
   assert.ok(payload.body.includes("Ship v2.0.0 TestFlight build"));
   assert.equal(payload.interruptionLevel, "time-sensitive");
+  assert.equal(
+    shouldRetryOppositeApnsEnv({ delivered: false, provider: "apns", statusCode: 400, error: "{\"reason\":\"BadDeviceToken\"}" }),
+    true,
+  );
+  assert.equal(
+    shouldRetryOppositeApnsEnv({ delivered: false, provider: "apns", statusCode: 410, error: "{\"reason\":\"Unregistered\"}" }),
+    false,
+  );
   console.log("push-notifications self-check ✓");
 }

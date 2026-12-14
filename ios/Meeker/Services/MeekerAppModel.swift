@@ -3226,6 +3226,113 @@ final class MeekerAppModel {
         }
     }
 
+    /// Surgically refines an existing Google Slides presentation in place (keeping the same Drive link).
+    func refineGoogleSlidesDeck(
+        for item: ActionItem,
+        report: WhitePaperReport,
+        instructions: String,
+        style: ReportStyle? = nil,
+        deckMode: SlideDeckMode? = nil,
+        targetSlideCount: Int? = nil
+    ) async throws {
+        let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else { return }
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
+            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to refine Google Slides.")
+        }
+        let isStandaloneBrief = report.id == Self.briefSlidesReportId(for: item.id)
+        let updated = try await performAuthedCloudCall {
+            try await self.api.refineWhitePaperGoogleSlides(
+                reportId: report.id,
+                instructions: trimmed,
+                style: style,
+                deckMode: deckMode,
+                targetSlideCount: targetSlideCount
+            )
+        }
+        if isStandaloneBrief {
+            applyBriefSlidesReport(updated, itemId: item.id)
+        } else {
+            applyFetchedWhitePaper(updated, itemId: item.id)
+        }
+        MeekerHaptics.lightTap()
+        showToast("Refining Google Slides deck in place...")
+        startPollingGoogleSlides(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
+    }
+
+    /// Surgically refines an existing Google Sheet in place (keeping the same Drive link).
+    func refineGoogleSheet(
+        for item: ActionItem,
+        report: WhitePaperReport,
+        instructions: String,
+        style: ReportStyle? = nil
+    ) async throws {
+        let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else { return }
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
+            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to refine Google Sheets.")
+        }
+        let isStandaloneBrief = report.id == Self.briefSheetReportId(for: item.id)
+        let updated = try await performAuthedCloudCall {
+            try await self.api.refineWhitePaperGoogleSheet(
+                reportId: report.id,
+                instructions: trimmed,
+                style: style
+            )
+        }
+        if isStandaloneBrief {
+            applyBriefSheetReport(updated, itemId: item.id)
+        } else {
+            applyFetchedWhitePaper(updated, itemId: item.id)
+        }
+        MeekerHaptics.lightTap()
+        showToast("Updating Google Sheet in place...")
+        startPollingGoogleSheet(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
+    }
+
+    /// Surgically refines an existing completed White Paper from voice or text instructions.
+    func refineWhitePaper(
+        for item: ActionItem,
+        report: WhitePaperReport,
+        instructions: String,
+        style: ReportStyle? = nil
+    ) async throws {
+        let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else { return }
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+        let updated = try await performAuthedCloudCall {
+            try await self.api.refineWhitePaper(
+                reportId: report.id,
+                instructions: trimmed,
+                style: style
+            )
+        }
+        applyFetchedWhitePaper(updated, itemId: item.id)
+        invalidateCachedFullAudio(for: updated)
+        MeekerHaptics.lightTap()
+        showToast("Refining white paper...")
+        startPollingWhitePaper(reportId: updated.id, itemId: item.id)
+    }
+
     /// Starts (or refreshes) full-length audiobook narration of the entire white paper.
     func startFullWhitePaperAudio(report: WhitePaperReport, force: Bool = false) async throws {
         if preferences.enableCompletionNotifications {

@@ -30,17 +30,17 @@ This guide documents **every single capability** built into Meeker across iOS 18
 
 ## 2. Live Voice & Camera Companion (`Talk Live with Meeker`)
 
-Real-time duplex conversational AI over `/ws/live` backed by **Gemini Live (`gemini-3.8-live`)**:
+Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (`gemini-4-live` via `v1beta` with `thinkingLevel` background reasoning & `interactionStatus` lifecycle) with automatic fallback to **Vertex AI `gemini-3.8-live`**:
 
 - **Zero-Self-Interruption Half-Duplex Echo Guard:** Hardware Voice Processing (`AVAudioSession.Mode.voiceChat` + voice-processing I/O) combined with intelligent playback echo gating ensures Meeker never hears her own speaker output, interrupts herself, or loops in conversation.
 - **8 Selectable Curated Gemini Voices:** `Aoede` (default), `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr` — selectable live inside the call or in Settings.
 - **Configurable Thinking Depth:** Tune Gemini Live reasoning latency vs depth (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH` — Fast / Balanced / Deep).
-- **Live Camera "Point & Organize" Mode:**
-  - Toggle the camera live during any voice call (supports rear & front camera switching and graceful portrait/landscape rotation).
+- **Live Camera "Point & Organize" Mode with Proactive Video:**
+  - Toggle the camera live during any voice call (supports rear & front camera switching and graceful portrait/landscape rotation) with **Proactive Video** enabled (`proactivity: { proactiveVideo: true }`).
   - Streams throttled JPEG frames straight to Gemini Live so you can point at whiteboards, event flyers, conference schedules, receipts, or handwritten lists and say *"Put all of those dates on my calendar"* or *"Add those ingredients to my grocery list"*.
   - Automatic session reconnection and clean teardown when entering/exiting camera mode repeatedly.
 - **Live Text Interjection:** Type silently mid-call when you can't speak aloud.
-- **15 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
+- **18 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
 
 | Tool Name | Where It Runs | What It Does |
 | :--- | :--- | :--- |
@@ -52,8 +52,11 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini Live (`gem
 | `delete_action` | Cloud + Google Workspace | Permanently dismisses/deletes Meeker tasks, calendar events, or research items with monotonic tombstone sync. |
 | `query_memory` | Cloud (Vertex AI Memory Bank) | Searches your persistent cross-session Second Brain memory and quotes past context accurately. |
 | `run_research` | Cloud (Google Search) | Instant-ack leave-safe grounded Google Search (`brief`, `deepDive`, `compare`, or full `whitepaper`), immediately persists to Firestore + emits a live receipt card (`Open Research →`), runs detached on Cloud Run, and notifies you on completion even if you leave voice or the app. |
-| `create_google_slides_deck` | Cloud (Google Slides Studio) | Turns any completed White Paper or Research Brief (or `"latest"`) into a 10–12 slide widescreen Google Slides deck with bespoke Nano Banana visuals and speaker notes, saved directly into `Meeker Presentations` in Google Drive. |
+| `create_google_slides_deck` | Cloud (Google Slides Studio v3) | Builds a custom **5–30 slide** widescreen Google Slides deck from an existing White Paper/Brief OR from scratch on any topic (auto-running 4-track live Google Search grounding), with audience-adaptive tone, bespoke Nano Banana visuals, negative-bar/waterfall/donut SVG charts, Decisions API Vision QA, and speaker notes saved directly into `Meeker Presentations`. |
 | `create_google_sheet` | Cloud (Google Sheets Studio) | Either turns an existing White Paper/Research Brief into a multi-tab Google Sheet, OR runs fresh grounded Google Search (`"find me this data and make a Google Sheet of it"`) + Decisions API source grading + styled workbook with live `=SUM`/`=AVERAGE`/`=COUNTA`/`=HYPERLINK` formulas saved in `Meeker Sheets`. |
+| `refine_google_slides` | Cloud (Google Slides Studio v3) | Surgically refines an **existing Google Slides deck in place** from spoken feedback (*"Make slide 12 more visual and add a slide on nuclear fusion"*), preserving the exact same Google Slides link in Drive. |
+| `refine_google_sheet` | Cloud (Google Sheets Studio) | Surgically updates an **existing Google Sheet in place** (*"Add a 2027 forecast column with growth formulas"*), preserving the exact same Google Sheets link in Drive. |
+| `refine_white_paper` | Cloud (White Paper Studio) | Surgically revises or expands an **existing completed White Paper** with targeted live Google Search and optional new vector SVG charts. |
 | `list_apple_reminders` | **On-Device EventKit RPC** | Reads real Apple Reminders across **any** list (`Today`, `Reminders`, `Trader Joe's`, `Work`, etc.), filterable by list, due window, or keyword. |
 | `create_apple_reminders` | **On-Device EventKit RPC** | Atomically commits **1 to 40 reminders in a single `EKEventStore.commit()`** into any list (e.g., adding every ingredient from a recipe to your grocery list in one voice follow-up) with fuzzy apostrophe-safe list matching. |
 | `complete_apple_reminder` | **On-Device EventKit RPC** | Checks off or reopens any native Apple Reminder by fuzzy title & optional list name. |

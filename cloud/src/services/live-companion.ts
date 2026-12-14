@@ -22,10 +22,10 @@ import { briefSheetReportIdForItem, briefSlidesReportIdForItem, verifyAuthHeader
 import { ingestTranscriptToMemoryBank, retrieveFromMemoryBank } from "./memory";
 import { normalizeReportStyle } from "./report-html";
 import { notifyUserJobCompletePush } from "./push-notifications";
-import { startGoogleSheetJob } from "./sheets-studio";
-import { normalizeSlideDeckMode, startGoogleSlidesJob } from "./slides-studio";
+import { refineGoogleSheetJob, startGoogleSheetJob } from "./sheets-studio";
+import { normalizeSlideDeckMode, refineGoogleSlidesJob, startGoogleSlidesJob } from "./slides-studio";
 import { emitUserSyncEvent } from "./sync-events";
-import { extractUniqueGroundingSources, resolveGroundingSources, startWhitePaperJob } from "./whitepaper";
+import { extractUniqueGroundingSources, refineWhitePaperJob, resolveGroundingSources, startWhitePaperJob } from "./whitepaper";
 import {
   detectCalendarConflicts,
   gcalCreateEvent,
@@ -86,47 +86,98 @@ export function mapThinkingLevelEnum(level: LiveThinkingLevel): ThinkingLevel {
   }
 }
 
-export function resolveLiveClientConfig(): {
+export function resolveLiveClientConfig(env: NodeJS.ProcessEnv = process.env): {
   vertexai: boolean;
   project?: string;
   location?: string;
   apiKey?: string;
   model: string;
   supportsThinkingLevel: boolean;
+  supportsProactiveVideo: boolean;
 } {
-  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
-  const forceDeveloperApi = process.env.GOOGLE_GENAI_USE_VERTEXAI === "false" || Boolean(apiKey && process.env.GEMINI_LIVE_PREFER_API_KEY === "true");
+  const apiKey = (env.GEMINI_API_KEY || "").trim();
+  const forceDeveloperApi = env.GOOGLE_GENAI_USE_VERTEXAI === "false"
+    || Boolean(apiKey && env.GEMINI_LIVE_PREFER_API_KEY === "true");
   if (forceDeveloperApi && apiKey) {
-    const model = process.env.GEMINI_LIVE_MODEL || "gemini-4-live";
+    const model = env.GEMINI_LIVE_MODEL || "gemini-4-live";
     return {
       vertexai: false,
       apiKey,
       model,
-      supportsThinkingLevel: model.startsWith("gemini-4") || process.env.GEMINI_LIVE_ENABLE_THINKING === "true",
+      supportsThinkingLevel: model.startsWith("gemini-4") || env.GEMINI_LIVE_ENABLE_THINKING === "true",
+      supportsProactiveVideo: true,
     };
   }
-  const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID;
-  const rawLoc = process.env.GEMINI_LIVE_LOCATION || process.env.GOOGLE_CLOUD_LOCATION || "us-central1";
-  // Vertex AI LlmBidiService runs on regional endpoints (us-central1) for gemini-3.8-live.
+  const project = env.GOOGLE_CLOUD_PROJECT || env.FIREBASE_PROJECT_ID;
+  const rawLoc = env.GEMINI_LIVE_LOCATION || env.GOOGLE_CLOUD_LOCATION || "us-central1";
+  // Vertex AI LlmBidiService runs on regional endpoints (us-central1).
   const location = rawLoc === "global" ? "us-central1" : rawLoc;
-  const model = process.env.GEMINI_LIVE_MODEL || "gemini-3.8-live";
+  const model = env.GEMINI_LIVE_MODEL || "gemini-3.8-live";
   return {
     vertexai: true,
     project,
     location,
     model,
-    supportsThinkingLevel: process.env.GEMINI_LIVE_ENABLE_THINKING === "true",
+    supportsThinkingLevel: model.startsWith("gemini-4") || env.GEMINI_LIVE_ENABLE_THINKING === "true",
+    supportsProactiveVideo: true,
   };
+}
+
+/**
+ * Per Gemini 4 Live protocol (`gemini-live-api-dev/references/migration.md`),
+ * `FunctionResponseScheduling` (`SILENT` / `WHEN_IDLE` / `INTERRUPT`) is ONLY valid in fast
+ * default (`MINIMAL`) mode or legacy models — passing `scheduling` in `LOW`/`MEDIUM`/`HIGH`
+ * background reasoning mode returns a Live API error!
+ */
+export function shouldAttachToolScheduling(
+  model: string,
+  supportsThinkingLevel: boolean,
+  thinkingLevel: LiveThinkingLevel,
+): boolean {
+  if (model.startsWith("gemini-4") && supportsThinkingLevel && thinkingLevel !== "MINIMAL") {
+    return false;
+  }
+  return true;
 }
 
 export const LIVE_MODEL = resolveLiveClientConfig().model;
 
-export function createLiveGenAIClient(): { ai: GoogleGenAI; model: string; supportsThinkingLevel: boolean } {
+export function createLiveGenAIClient(forceVertexFallback = false): {
+  ai: GoogleGenAI;
+  model: string;
+  supportsThinkingLevel: boolean;
+  supportsProactiveVideo: boolean;
+  vertexai: boolean;
+} {
+  if (forceVertexFallback) {
+    const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID;
+    const rawLoc = process.env.GEMINI_LIVE_LOCATION || process.env.GOOGLE_CLOUD_LOCATION || "us-central1";
+    const location = rawLoc === "global" ? "us-central1" : rawLoc;
+    return {
+      ai: new GoogleGenAI({ vertexai: true, project, location }),
+      model: "gemini-3.8-live",
+      supportsThinkingLevel: false,
+      supportsProactiveVideo: true,
+      vertexai: true,
+    };
+  }
   const cfg = resolveLiveClientConfig();
+  // Explicitly pass `vertexai: false` + `apiVersion: "v1beta"` for Developer API so
+  // GOOGLE_GENAI_USE_VERTEXAI=true in env never hijacks gemini-4-live WebSockets!
   const ai = cfg.vertexai
     ? new GoogleGenAI({ vertexai: true, project: cfg.project, location: cfg.location })
-    : new GoogleGenAI({ apiKey: cfg.apiKey });
-  return { ai, model: cfg.model, supportsThinkingLevel: cfg.supportsThinkingLevel };
+    : new GoogleGenAI({
+        vertexai: false,
+        apiKey: cfg.apiKey,
+        httpOptions: { apiVersion: "v1beta" },
+      });
+  return {
+    ai,
+    model: cfg.model,
+    supportsThinkingLevel: cfg.supportsThinkingLevel,
+    supportsProactiveVideo: cfg.supportsProactiveVideo,
+    vertexai: cfg.vertexai,
+  };
 }
 
 export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
@@ -398,6 +449,70 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
       },
       required: ["topic_or_query"],
+    },
+  },
+  {
+    name: "refine_google_slides",
+    description:
+      "Surgically edit or improve an EXISTING Google Slides deck in-place based on the user's spoken feedback (e.g. 'Make slide 12 more visual', 'Add a slide on nuclear fusion', 'Tighten the bullets on slide 5', 'Switch the tone to college freshmen'), keeping the exact same Google Slides link in Drive. Use whenever the user asks to revise, tweak, expand, or polish an existing presentation.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic_query: {
+          type: Type.STRING,
+          description: "Title or keyword matching the existing Google Slides deck to refine, or 'latest' for the most recent deck.",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Exact changes requested by the user (slide numbers, new topics, charts, visual upgrades, tone changes, speaker note edits).",
+        },
+        target_slide_count: {
+          type: Type.INTEGER,
+          description: "Optional new target slide count (5 to 30) if the user asked to expand or shorten the deck.",
+        },
+      },
+      required: ["instructions"],
+    },
+  },
+  {
+    name: "refine_google_sheet",
+    description:
+      "Surgically update an EXISTING Google Sheet in-place from the user's spoken instructions (e.g. 'Add a 2027 forecast column', 'Add a tab comparing charging networks', 'Include ROI percentages'), preserving the exact same Google Sheets link in Drive. Use whenever the user asks to modify or expand an existing spreadsheet.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic_query: {
+          type: Type.STRING,
+          description: "Title or keyword matching the existing Google Sheet to update, or 'latest' for the most recent sheet.",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Exact columns, rows, formulas, tabs, or data additions/changes requested by the user.",
+        },
+      },
+      required: ["instructions"],
+    },
+  },
+  {
+    name: "refine_white_paper",
+    description:
+      "Surgically refine or expand an EXISTING completed Meeker White Paper from the user's spoken instructions (e.g. 'Add a section on solid-state batteries with a comparison chart', 'Make the abstract punchier', 'Add 2026 cost figures'). Use whenever the user asks to revise or expand an existing white paper.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic_query: {
+          type: Type.STRING,
+          description: "Title or keyword matching the existing white paper to revise, or 'latest' for the most recent white paper.",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Exact additions, charts, tone adjustments, or structural revisions requested by the user.",
+        },
+      },
+      required: ["instructions"],
     },
   },
 ];
@@ -855,6 +970,7 @@ export function buildLiveSystemInstruction(opts: {
     "- INSTANT RECEIPT CONFIRMATION: `run_research` queues the assignment in Firestore right away and returns `status: \"queued\"` immediately while running in the background. As soon as `run_research` returns, confirm receipt aloud in 1–2 crisp sentences: name the exact topic, tell them it's already saved in their Research tab running in the background, and reassure them they can keep chatting, end the conversation, or even leave the app and Meeker will update their Research tab and notify them when it's ready.",
     "- GOOGLE SLIDES STUDIO: Whenever the user asks to create a Google Slides deck or presentation — either from an existing research paper OR from scratch on a brand-new topic (including custom slide counts like 25 slides, target audience, tone, and speaker notes) — call `create_google_slides_deck` immediately with `topic_query`, `slide_count`, `audience`, and `instructions`. Confirm receipt aloud and reassure them it is saved in Today → Research and safe to leave the conversation.",
     "- GOOGLE SHEETS STUDIO: Whenever the user asks you to find data and create a Google Sheet / spreadsheet / comparison table (or turn an existing research report into a spreadsheet), call `create_google_sheet` immediately. As soon as it returns `status: \"queued\"`, confirm receipt aloud in 1–2 crisp sentences, tell them it is already saved in Today → Research and will file into 'Meeker Sheets' in Google Drive, and reassure them they can leave the conversation or close the app.",
+    "- ITERATIVE REFINEMENT (SLIDES / SHEETS / WHITE PAPERS): Whenever the user asks to tweak, improve, expand, add a slide/column/section, or change the tone of an EXISTING Google Slides deck, Google Sheet, or White Paper (e.g. 'make slide 12 more visual', 'add a 2027 forecast column to my EV sheet', 'add a nuclear fusion section to my paper'), call `refine_google_slides`, `refine_google_sheet`, or `refine_white_paper` immediately! Confirm aloud that Meeker is updating it in place (same Google Drive link) and it's safe to close the app.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
       : "- If the user wants you to read a whiteboard, flyer, or receipt, remind them they can tap the Camera button below.",
@@ -932,8 +1048,11 @@ interface LiveToolContext {
   defaultReminderListName?: string;
   invokeDeviceTool?: (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   startSlidesJob?: typeof startGoogleSlidesJob;
+  refineSlidesJob?: typeof refineGoogleSlidesJob;
   startSheetJob?: typeof startGoogleSheetJob;
+  refineSheetJob?: typeof refineGoogleSheetJob;
   startWhitePaper?: typeof startWhitePaperJob;
+  refineWhitePaper?: typeof refineWhitePaperJob;
   runGroundedResearch?: (
     query: string,
     depth: ResearchDepth,
@@ -1939,6 +2058,101 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "refine_google_slides" || name === "refine_google_sheet" || name === "refine_white_paper") {
+    const instructions = String(args.instructions || "").trim();
+    if (instructions.length < 3) {
+      return { error: "Please share what changes you would like me to make." };
+    }
+    const topicQuery = String(args.topic_query || "latest").trim().toLowerCase();
+    const token = ctx.googleAccessToken;
+    if ((name === "refine_google_slides" || name === "refine_google_sheet") && (!token || token === "sandbox")) {
+      return {
+        status: "auth_required",
+        error: "Connect your Google account in Meeker Settings to refine Google Slides or Google Sheets.",
+      };
+    }
+
+    const reports = await ctx.store.listWhitePaperReports(ctx.userId, 50);
+    const eligible = reports.filter(r => {
+      if (name === "refine_google_slides") return Boolean(r.googleSlidesId || r.googleSlidesUrl);
+      if (name === "refine_google_sheet") return Boolean(r.googleSheetId || r.googleSheetUrl);
+      return r.status === "completed" && (r.markdown || "").trim().length > 80;
+    });
+    if (!eligible.length) {
+      const kindLabel = name === "refine_google_slides" ? "Google Slides deck" : name === "refine_google_sheet" ? "Google Sheet" : "White Paper";
+      return {
+        status: "not_found",
+        error: `I couldn't find an existing ${kindLabel} to refine yet. Ask me to create one first!`,
+      };
+    }
+    const matched = (topicQuery === "latest" || !topicQuery)
+      ? eligible[0]
+      : eligible.find(r =>
+          `${r.title} ${r.query} ${r.googleSlidesTitle || ""} ${r.googleSheetTitle || ""}`.toLowerCase().includes(topicQuery),
+        ) || eligible[0];
+
+    if (name === "refine_google_slides") {
+      const runner = ctx.refineSlidesJob || refineGoogleSlidesJob;
+      const slideCountRaw = Number(args.target_slide_count);
+      const targetSlideCount = Number.isFinite(slideCountRaw) && slideCountRaw >= 5
+        ? Math.min(30, Math.round(slideCountRaw))
+        : undefined;
+      const queued = await runner({
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId: matched.id,
+        googleAccessToken: token!,
+        publicBaseUrl: ctx.publicBaseUrl || process.env.PUBLIC_BASE_URL || "http://127.0.0.1:8080",
+        instructions,
+        targetSlideCount,
+      });
+      return {
+        status: "queued",
+        mode: "refine_slides",
+        reportId: queued.id,
+        title: matched.googleSlidesTitle || matched.title,
+        safeToLeave: true,
+        message: `Got it — Meeker is refining "${matched.googleSlidesTitle || matched.title}" in place right now (same Google Slides link). You can keep chatting or close the app and I'll notify you when it's updated.`,
+      };
+    }
+
+    if (name === "refine_google_sheet") {
+      const runner = ctx.refineSheetJob || refineGoogleSheetJob;
+      const queued = await runner({
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId: matched.id,
+        googleAccessToken: token!,
+        instructions,
+        onActionUpsert: item => ctx.emitToClient({ type: "action_upsert", item }),
+      });
+      return {
+        status: "queued",
+        mode: "refine_sheet",
+        reportId: queued.id,
+        title: matched.googleSheetTitle || matched.title,
+        safeToLeave: true,
+        message: `Got it — Meeker is updating "${matched.googleSheetTitle || matched.title}" in place right now (same Google Sheets link). Feel free to leave the conversation or close the app.`,
+      };
+    }
+
+    const runner = ctx.refineWhitePaper || refineWhitePaperJob;
+    const queued = await runner({
+      store: ctx.store,
+      userId: ctx.userId,
+      reportId: matched.id,
+      instructions,
+    });
+    return {
+      status: "queued",
+      mode: "refine_whitepaper",
+      reportId: queued.id,
+      title: matched.title,
+      safeToLeave: true,
+      message: `Got it — Meeker is refining your "${matched.title}" white paper right now. You can keep talking or close the app and check back in Today → Research.`,
+    };
+  }
+
   return { error: `Unknown tool: ${name}` };
 }
 
@@ -2213,212 +2427,282 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
         cameraEnabled: currentCameraEnabled,
       });
 
-      const { ai, model: activeLiveModel, supportsThinkingLevel } = createLiveGenAIClient();
-      let setupDone = false;
-      emitAdkEvent(createEvent({
-        author: "live_companion",
-        invocationId: `live-${Date.now()}`,
-        content: {
-          role: "model",
-          parts: [{
-            text: `Starting ${activeLiveModel} (${voiceName}, ${unifiedCalendarEvents.length} calendar events from ${connectedCalendarSources.join(" + ")})`,
-          }],
-        },
-        actions: createEventActions({
-          stateDelta: {
-            model: activeLiveModel,
-            voiceName,
-            thinkingLevel,
-            supportsThinkingLevel,
-            cameraEnabled: currentCameraEnabled,
-            calendarEventCount: unifiedCalendarEvents.length,
-            calendarSources: connectedCalendarSources,
+      const connectLiveUpstream = async (useVertexFallback: boolean): Promise<void> => {
+        const {
+          ai,
+          model: activeLiveModel,
+          supportsThinkingLevel,
+          supportsProactiveVideo,
+          vertexai: usingVertex,
+        } = createLiveGenAIClient(useVertexFallback);
+        const attachScheduling = shouldAttachToolScheduling(activeLiveModel, supportsThinkingLevel, thinkingLevel);
+        const enableProactiveVideo = Boolean(currentCameraEnabled && supportsProactiveVideo);
+        let setupDone = false;
+        let receivedAnyModelAudio = false;
+        let lastCachedTokens = 0;
+
+        emitAdkEvent(createEvent({
+          author: "live_companion",
+          invocationId: `live-${Date.now()}`,
+          content: {
+            role: "model",
+            parts: [{
+              text: `Starting ${activeLiveModel} (${voiceName}, ${usingVertex ? "Vertex AI" : "Gemini 4 Live v1beta"}${enableProactiveVideo ? ", Proactive Video" : ""}, ${unifiedCalendarEvents.length} calendar events from ${connectedCalendarSources.join(" + ")})`,
+            }],
           },
-        }),
-      }), auth.userId);
-
-      const toolCtx: LiveToolContext = {
-        userId: auth.userId,
-        sessionId,
-        googleAccessToken: auth.googleAccessToken,
-        publicBaseUrl,
-        prefs: { ...prefs, timeZone },
-        store,
-        emitToClient: payload => {
-          emitToClient(payload);
-          if (payload.type === "action_upsert" && payload.item) {
-            emitUserSyncEvent(auth.userId, { type: "action_upsert", item: payload.item as ActionItemRecord });
-          }
-        },
-        touchedActionIds,
-        deviceCalendarEvents: deviceEvents,
-        connectedCalendarSources,
-        deviceReminders,
-        deviceReminderLists,
-        defaultReminderListName,
-        invokeDeviceTool,
-      };
-
-      const session = await ai.live.connect({
-        model: activeLiveModel,
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
+          actions: createEventActions({
+            stateDelta: {
+              model: activeLiveModel,
+              voiceName,
+              thinkingLevel,
+              supportsThinkingLevel,
+              proactiveVideo: enableProactiveVideo,
+              provider: usingVertex ? "vertex" : "gemini_api_v1beta",
+              cameraEnabled: currentCameraEnabled,
+              calendarEventCount: unifiedCalendarEvents.length,
+              calendarSources: connectedCalendarSources,
             },
-          },
-          ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: mapThinkingLevelEnum(thinkingLevel) } } : {}),
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          contextWindowCompression: {
-            slidingWindow: {},
-          },
-          systemInstruction: {
-            parts: [{ text: systemInstruction }],
-          },
-          tools: [
-            { functionDeclarations: LIVE_TOOL_DECLARATIONS },
-            { googleSearch: {} },
-          ],
-        },
-        callbacks: {
-          onmessage: (msg: LiveServerMessage) => {
-            if (isClosing) return;
+          }),
+        }), auth.userId);
 
-            if (msg.setupComplete && !setupDone) {
-              setupDone = true;
-              emitToClient({
-                type: "ready",
-                sessionId,
-                model: activeLiveModel,
-                voiceName,
-                thinkingLevel,
-              });
+        const toolCtx: LiveToolContext = {
+          userId: auth.userId,
+          sessionId,
+          googleAccessToken: auth.googleAccessToken,
+          publicBaseUrl,
+          prefs: { ...prefs, timeZone },
+          store,
+          emitToClient: payload => {
+            emitToClient(payload);
+            if (payload.type === "action_upsert" && payload.item) {
+              emitUserSyncEvent(auth.userId, { type: "action_upsert", item: payload.item as ActionItemRecord });
             }
+          },
+          touchedActionIds,
+          deviceCalendarEvents: deviceEvents,
+          connectedCalendarSources,
+          deviceReminders,
+          deviceReminderLists,
+          defaultReminderListName,
+          invokeDeviceTool,
+        };
 
-            const sc = msg.serverContent;
-            if (sc) {
-              if (sc.interrupted) {
-                emitToClient({ type: "interrupted" });
-              }
+        const session = await ai.live.connect({
+          model: activeLiveModel,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
+              },
+            },
+            ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: mapThinkingLevelEnum(thinkingLevel) } } : {}),
+            ...(enableProactiveVideo ? { proactivity: { proactiveVideo: true } } : {}),
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            contextWindowCompression: {
+              slidingWindow: {},
+            },
+            systemInstruction: {
+              parts: [{ text: systemInstruction }],
+            },
+            tools: [
+              { functionDeclarations: LIVE_TOOL_DECLARATIONS },
+              { googleSearch: {} },
+            ],
+          },
+          callbacks: {
+            onmessage: (msg: LiveServerMessage) => {
+              if (isClosing) return;
 
-              if (sc.interimInputTranscription?.text) {
+              if (msg.setupComplete && !setupDone) {
+                setupDone = true;
                 emitToClient({
-                  type: "transcript",
-                  role: "user",
-                  text: sc.interimInputTranscription.text,
-                  interim: true,
+                  type: "ready",
+                  sessionId,
+                  model: activeLiveModel,
+                  voiceName,
+                  thinkingLevel,
+                  proactiveVideo: enableProactiveVideo,
                 });
               }
 
-              if (sc.inputTranscription?.text) {
-                activeUserTurnText = appendChunk(activeUserTurnText, sc.inputTranscription.text);
+              if (msg.goAway) {
                 emitToClient({
-                  type: "transcript",
-                  role: "user",
-                  text: sc.inputTranscription.text,
-                  interim: false,
+                  type: "go_away",
+                  timeLeft: msg.goAway.timeLeft || "",
                 });
               }
 
-              if (sc.outputTranscription?.text) {
-                activeModelTurnText = appendChunk(activeModelTurnText, sc.outputTranscription.text);
-                emitToClient({
-                  type: "transcript",
-                  role: "assistant",
-                  text: sc.outputTranscription.text,
-                  interim: false,
-                });
+              const cachedTokens = Number((msg as any).usageMetadata?.cachedContentTokenCount ?? 0);
+              if (cachedTokens > lastCachedTokens) {
+                lastCachedTokens = cachedTokens;
+                emitAdkEvent(createEvent({
+                  author: "live_companion",
+                  invocationId: `live-cache-${Date.now()}`,
+                  actions: createEventActions({
+                    stateDelta: { eventType: "prefix_cache_hit", cachedContentTokenCount: cachedTokens, model: activeLiveModel },
+                  }),
+                }), auth.userId);
               }
 
-              const parts = sc.modelTurn?.parts || [];
-              for (const part of parts) {
-                if (part.inlineData?.data && (part.inlineData.mimeType || "").startsWith("audio/")) {
+              const sc = msg.serverContent;
+              if (sc) {
+                if (sc.interrupted) {
+                  emitToClient({ type: "interrupted" });
+                }
+
+                if (sc.interimInputTranscription?.text) {
                   emitToClient({
-                    type: "audio",
-                    data: part.inlineData.data,
-                    mimeType: part.inlineData.mimeType || "audio/pcm;rate=24000",
-                    sampleRate: 24000,
+                    type: "transcript",
+                    role: "user",
+                    text: sc.interimInputTranscription.text,
+                    interim: true,
+                  });
+                }
+
+                if (sc.inputTranscription?.text) {
+                  activeUserTurnText = appendChunk(activeUserTurnText, sc.inputTranscription.text);
+                  emitToClient({
+                    type: "transcript",
+                    role: "user",
+                    text: sc.inputTranscription.text,
+                    interim: false,
+                  });
+                }
+
+                if (sc.outputTranscription?.text) {
+                  activeModelTurnText = appendChunk(activeModelTurnText, sc.outputTranscription.text);
+                  emitToClient({
+                    type: "transcript",
+                    role: "assistant",
+                    text: sc.outputTranscription.text,
+                    interim: false,
+                  });
+                }
+
+                const parts = sc.modelTurn?.parts || [];
+                for (const part of parts) {
+                  if (part.inlineData?.data && (part.inlineData.mimeType || "").startsWith("audio/")) {
+                    receivedAnyModelAudio = true;
+                    emitToClient({
+                      type: "audio",
+                      data: part.inlineData.data,
+                      mimeType: part.inlineData.mimeType || "audio/pcm;rate=24000",
+                      sampleRate: 24000,
+                    });
+                  }
+                }
+
+                // Gemini 4 Live background reasoning lifecycle (`IN_PROGRESS` vs `IDLE`)
+                if (sc.interactionStatus) {
+                  emitToClient({
+                    type: "interaction_status",
+                    interactionStatus: sc.interactionStatus,
+                  });
+                  if (String(sc.interactionStatus).toUpperCase() === "IDLE") {
+                    flushTurns();
+                  }
+                }
+
+                if (sc.turnComplete) {
+                  flushTurns();
+                  emitToClient({
+                    type: "turn_complete",
+                    interactionStatus: sc.interactionStatus,
                   });
                 }
               }
 
-              if (sc.turnComplete) {
-                flushTurns();
-                emitToClient({
-                  type: "turn_complete",
-                  interactionStatus: sc.interactionStatus,
-                });
+              if (msg.toolCall?.functionCalls?.length) {
+                for (const call of msg.toolCall.functionCalls) {
+                  const callName = call.name || "unknown";
+                  const callId = call.id || crypto.randomUUID();
+                  emitToClient({ type: "tool_status", name: callName, status: "running" });
+
+                  void executeLiveToolCall(callName, (call.args as Record<string, any>) || {}, toolCtx)
+                    .then(output => {
+                      emitToClient({ type: "tool_status", name: callName, status: "done", detail: String(output.title || output.status || "") });
+                      emitAdkEvent(createEvent({
+                        author: `live_companion:${callName}`,
+                        invocationId: callId,
+                        content: { role: "model", parts: [{ text: JSON.stringify(output).slice(0, 240) }] },
+                        actions: createEventActions({ stateDelta: output }),
+                      }), auth.userId);
+                      if (!isClosing && liveSession) {
+                        liveSession.sendToolResponse({
+                          functionResponses: [{
+                            id: callId,
+                            name: callName,
+                            response: { output },
+                            ...(attachScheduling ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
+                          }],
+                        });
+                      }
+                    })
+                    .catch((err: any) => {
+                      const errMsg = err?.message || "Tool execution failed";
+                      emitToClient({ type: "tool_status", name: callName, status: "error", detail: errMsg });
+                      if (!isClosing && liveSession) {
+                        liveSession.sendToolResponse({
+                          functionResponses: [{
+                            id: callId,
+                            name: callName,
+                            response: { error: errMsg },
+                            ...(attachScheduling ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
+                          }],
+                        });
+                      }
+                    });
+                }
               }
-            }
-
-            if (msg.toolCall?.functionCalls?.length) {
-              for (const call of msg.toolCall.functionCalls) {
-                const callName = call.name || "unknown";
-                const callId = call.id || crypto.randomUUID();
-                emitToClient({ type: "tool_status", name: callName, status: "running" });
-
-                void executeLiveToolCall(callName, (call.args as Record<string, any>) || {}, toolCtx)
-                  .then(output => {
-                    emitToClient({ type: "tool_status", name: callName, status: "done", detail: String(output.title || output.status || "") });
-                    emitAdkEvent(createEvent({
-                      author: `live_companion:${callName}`,
-                      invocationId: callId,
-                      content: { role: "model", parts: [{ text: JSON.stringify(output).slice(0, 240) }] },
-                      actions: createEventActions({ stateDelta: output }),
-                    }), auth.userId);
-                    if (!isClosing && liveSession) {
-                      liveSession.sendToolResponse({
-                        functionResponses: [{
-                          id: callId,
-                          name: callName,
-                          response: { output },
-                          scheduling: FunctionResponseScheduling.WHEN_IDLE,
-                        }],
-                      });
-                    }
-                  })
-                  .catch((err: any) => {
-                    const errMsg = err?.message || "Tool execution failed";
-                    emitToClient({ type: "tool_status", name: callName, status: "error", detail: errMsg });
-                    if (!isClosing && liveSession) {
-                      liveSession.sendToolResponse({
-                        functionResponses: [{
-                          id: callId,
-                          name: callName,
-                          response: { error: errMsg },
-                          scheduling: FunctionResponseScheduling.WHEN_IDLE,
-                        }],
-                      });
-                    }
+            },
+            onerror: (err: any) => {
+              console.warn(`[live-companion] Upstream ${activeLiveModel} error:`, err?.message || err);
+              emitToClient({ type: "error", message: err?.message || "Gemini Live stream error" });
+            },
+            onclose: (evt: any) => {
+              const code = Number(evt?.code ?? 0);
+              const reason = String(evt?.reason || "");
+              if (!isClosing) {
+                console.warn(`[live-companion] Upstream ${activeLiveModel} closed (code=${code}, reason=${reason.slice(0, 140)})`);
+                // Automatic graceful fallback: if Gemini 4 Live on Developer API hits quota/1011 or 1008 before producing audio,
+                // seamlessly switch to paid Vertex AI (gemini-3.8-live) so Live Voice NEVER drops on the user!
+                const canFallbackToVertex = !usingVertex
+                  && !useVertexFallback
+                  && !receivedAnyModelAudio
+                  && (code === 1011 || code === 1008 || code === 1006 || /quota|exceeded|not found/i.test(reason));
+                if (canFallbackToVertex) {
+                  console.log("[live-companion] Falling back from Developer API gemini-4-live to Vertex AI gemini-3.8-live...");
+                  liveSession = null;
+                  void connectLiveUpstream(true).catch((fbErr: any) => {
+                    emitToClient({ type: "error", message: fbErr?.message || reason || "Live fallback failed" });
+                    void cleanup(false);
                   });
+                  return;
+                }
+                if (!setupDone) {
+                  emitToClient({
+                    type: "error",
+                    message: reason || `Upstream Live session closed during setup (code ${code || "unknown"})`,
+                  });
+                } else {
+                  emitToClient({
+                    type: "closed",
+                    code,
+                    reason: reason || "Upstream Live session closed",
+                  });
+                }
+                void cleanup(setupDone);
               }
-            }
+            },
           },
-          onerror: (err: any) => {
-            emitToClient({ type: "error", message: err?.message || "Gemini Live stream error" });
-          },
-          onclose: (evt: any) => {
-            if (!isClosing) {
-              if (!setupDone) {
-                emitToClient({
-                  type: "error",
-                  message: evt?.reason || `Upstream Live session closed during setup (code ${evt?.code ?? "unknown"})`,
-                });
-              } else {
-                emitToClient({
-                  type: "closed",
-                  reason: evt?.reason || "Upstream Live session closed",
-                });
-              }
-              void cleanup(setupDone);
-            }
-          },
-        },
-      });
+        });
 
-      liveSession = session;
+        liveSession = session;
+      };
+
+      await connectLiveUpstream(false);
     };
 
     ws.on("message", (raw: RawData, isBinary: boolean) => {
@@ -2562,7 +2846,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 15);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 18);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
@@ -2981,6 +3265,89 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(sheetQueued.safeToLeave, true);
     assert.equal(sheetCalls.length, 1);
     assert.equal(sheetCalls[0].freshDataQuery, "Top 10 2026 EV SUVs with range and MSRP");
+
+    // Verify Gemini 4 Live protocol rules (v1beta Developer API resolution + scheduling guard for LOW/MEDIUM/HIGH)
+    const devCfg = resolveLiveClientConfig({ GEMINI_API_KEY: "AIza-test", GEMINI_LIVE_PREFER_API_KEY: "true" } as any);
+    assert.equal(devCfg.vertexai, false);
+    assert.equal(devCfg.model, "gemini-4-live");
+    assert.equal(devCfg.supportsThinkingLevel, true);
+    assert.equal(devCfg.supportsProactiveVideo, true);
+    assert.equal(shouldAttachToolScheduling("gemini-4-live", true, "LOW"), false, "gemini-4-live LOW thinking must omit FunctionResponseScheduling");
+    assert.equal(shouldAttachToolScheduling("gemini-4-live", true, "MEDIUM"), false);
+    assert.equal(shouldAttachToolScheduling("gemini-4-live", true, "MINIMAL"), true, "gemini-4-live MINIMAL fast mode supports scheduling");
+    assert.equal(shouldAttachToolScheduling("gemini-3.8-live", false, "LOW"), true);
+
+    // Verify refine_google_slides, refine_google_sheet, and refine_white_paper Live tools
+    await store.upsertWhitePaperReport({
+      id: "wp_refine_test",
+      userId: "u_live",
+      actionItemId: "act_refine_1",
+      query: "Global warming for college freshmen",
+      title: "Global Warming 101",
+      abstract: "Comprehensive climate science overview.",
+      markdown: "## Climate Science\n".repeat(12),
+      sources: [],
+      assets: [],
+      style: "academic",
+      engine: "slides-studio-grounded",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 400,
+      estimatedReadMinutes: 2,
+      googleSlidesId: "pres_123",
+      googleSlidesUrl: "https://docs.google.com/presentation/d/pres_123/edit",
+      googleSlidesTitle: "Global Warming 101 Deck",
+      googleSheetId: "sheet_456",
+      googleSheetUrl: "https://docs.google.com/spreadsheets/d/sheet_456/edit",
+      googleSheetTitle: "Climate Metrics Sheet",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    const refinedSlides = await executeLiveToolCall(
+      "refine_google_slides",
+      { topic_query: "global warming", instructions: "Make slide 12 more visual and add a slide on nuclear fusion", target_slide_count: 26 },
+      {
+        ...ctx,
+        googleAccessToken: "ya29.test-token",
+        refineSlidesJob: async opts => {
+          assert.equal(opts.reportId, "wp_refine_test");
+          assert.equal(opts.targetSlideCount, 26);
+          return (await store.getWhitePaperReport("u_live", opts.reportId))!;
+        },
+      },
+    );
+    assert.equal(refinedSlides.status, "queued");
+    assert.equal(refinedSlides.mode, "refine_slides");
+
+    const refinedSheet = await executeLiveToolCall(
+      "refine_google_sheet",
+      { topic_query: "climate", instructions: "Add a 2030 emissions forecast column" },
+      {
+        ...ctx,
+        googleAccessToken: "ya29.test-token",
+        refineSheetJob: async opts => {
+          assert.equal(opts.reportId, "wp_refine_test");
+          return (await store.getWhitePaperReport("u_live", opts.reportId))!;
+        },
+      },
+    );
+    assert.equal(refinedSheet.status, "queued");
+    assert.equal(refinedSheet.mode, "refine_sheet");
+
+    const refinedPaper = await executeLiveToolCall(
+      "refine_white_paper",
+      { topic_query: "global warming", instructions: "Add a deep section on direct air capture with a chart" },
+      {
+        ...ctx,
+        refineWhitePaper: async opts => {
+          assert.equal(opts.reportId, "wp_refine_test");
+          return (await store.getWhitePaperReport("u_live", opts.reportId))!;
+        },
+      },
+    );
+    assert.equal(refinedPaper.status, "queued");
+    assert.equal(refinedPaper.mode, "refine_whitepaper");
 
     console.log("live-companion.ts: all checks passed!");
   })();

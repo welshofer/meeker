@@ -550,6 +550,91 @@ public struct MeekerAPIClient: Sendable {
         return (res.item, res.report)
     }
 
+    /// Surgically refines an existing Google Slides presentation in-place from voice/text instructions.
+    public func refineWhitePaperGoogleSlides(
+        reportId: String,
+        instructions: String,
+        style: ReportStyle? = nil,
+        deckMode: SlideDeckMode? = nil,
+        targetSlideCount: Int? = nil
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let instructions: String
+            let style: String?
+            let deckMode: String?
+            let targetSlideCount: Int?
+            let accessToken: String?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let body = try JSONEncoder().encode(
+            Req(
+                instructions: instructions,
+                style: style?.rawValue,
+                deckMode: deckMode?.rawValue,
+                targetSlideCount: targetSlideCount,
+                accessToken: settings.googleAccessToken
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/google-slides/refine",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
+    /// Surgically refines an existing Google Sheet in-place from voice/text instructions.
+    public func refineWhitePaperGoogleSheet(
+        reportId: String,
+        instructions: String,
+        style: ReportStyle? = nil
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let instructions: String
+            let style: String?
+            let accessToken: String?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let body = try JSONEncoder().encode(
+            Req(
+                instructions: instructions,
+                style: style?.rawValue,
+                accessToken: settings.googleAccessToken
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/google-sheet/refine",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
+    /// Surgically refines an existing completed White Paper from voice/text instructions.
+    public func refineWhitePaper(
+        reportId: String,
+        instructions: String,
+        style: ReportStyle? = nil
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let instructions: String
+            let style: String?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let body = try JSONEncoder().encode(
+            Req(instructions: instructions, style: style?.rawValue)
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/refine",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
     /// Opens an authenticated real-time per-user SSE stream (`GET /api/events/stream`) for <200ms multi-device sync.
     public func streamUserSyncEvents() -> AsyncThrowingStream<LiveSyncEvent, Error> {
         AsyncThrowingStream { continuation in

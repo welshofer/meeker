@@ -1497,6 +1497,283 @@ export async function regenerateSingleWhitePaperAsset(opts: {
   return { report: updatedReport, asset: nextAsset };
 }
 
+/**
+ * Surgically refines an existing completed White Paper from voice or text instructions
+ * (e.g., "Add a section on solid-state batteries with a comparison chart" or "Make the tone more
+ * accessible for college freshmen"). Runs fast targeted Google Search grounding for any newly
+ * requested topics, updates markdown/abstract/keyMetrics, renders any new SVG data chart, and
+ * mirrors changes via SSE + APNs push.
+ */
+export async function refineWhitePaperJob(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  instructions: string;
+  style?: ReportStyle;
+}): Promise<WhitePaperReport> {
+  const { store, userId, reportId } = opts;
+  const cleanInstructions = opts.instructions.trim().slice(0, 1500);
+  if (cleanInstructions.length < 3) {
+    throw new Error("Please specify how you want to refine the white paper.");
+  }
+  const existing = await store.getWhitePaperReport(userId, reportId);
+  if (!existing) throw new Error("White paper report not found");
+  if (existing.status !== "completed") {
+    throw new Error("Wait until the white paper finishes generating before refining it.");
+  }
+
+  const chosenStyle = normalizeReportStyle(opts.style || existing.style);
+  const jobKey = `${userId}::${reportId}::refine`;
+  if (activeJobs.has(jobKey)) return existing;
+
+  const nowStart = new Date().toISOString();
+  const queued: WhitePaperReport = {
+    ...existing,
+    style: chosenStyle,
+    status: "writing",
+    stageLabel: `Refining paper: "${cleanInstructions.slice(0, 52)}"...`,
+    progressPercent: 15,
+    error: undefined,
+    updatedAt: nowStart,
+  };
+  await store.upsertWhitePaperReport(queued);
+  emitUserSyncEvent(userId, { type: "report_update", report: queued });
+  if (queued.actionItemId) {
+    const updatedAction = await store.updateActionItem(userId, queued.actionItemId, {
+      whitePaperStatus: "writing",
+      whitePaperProgress: 15,
+      whitePaperStage: queued.stageLabel,
+    }).catch(() => null);
+    if (updatedAction) emitUserSyncEvent(userId, { type: "action_upsert", item: updatedAction });
+  }
+
+  const run = (async () => {
+    let current = queued;
+    const checkpoint = async (
+      status: WhitePaperJobStatus,
+      stageLabel: string,
+      progressPercent: number,
+      extra: Partial<WhitePaperReport> = {},
+    ) => {
+      const latest = await store.getWhitePaperReport(userId, current.id);
+      if (!latest) return false;
+      current = {
+        ...latest,
+        ...extra,
+        style: chosenStyle,
+        status,
+        stageLabel,
+        progressPercent,
+        updatedAt: new Date().toISOString(),
+      };
+      await store.upsertWhitePaperReport(current);
+      emitUserSyncEvent(userId, { type: "report_update", report: current });
+      if (current.actionItemId) {
+        const updatedAction = await store.updateActionItem(userId, current.actionItemId, {
+          whitePaperStatus: status,
+          whitePaperProgress: progressPercent,
+          whitePaperStage: stageLabel,
+          ...(extra.abstract ? { condensedAnswer: extra.abstract } : {}),
+          ...(extra.markdown ? { detailedAnswer: extra.markdown } : {}),
+          ...(extra.sources ? { sources: extra.sources } : {}),
+        }).catch(() => null);
+        if (updatedAction) emitUserSyncEvent(userId, { type: "action_upsert", item: updatedAction });
+      }
+      return true;
+    };
+
+    try {
+      const ai = createGenAIClient();
+      const dateCtx = getCurrentDateContext();
+      const prefs = await store.getPreferences(userId).catch(() => null);
+      const brandKit = prefs?.brandKit?.enabled ? prefs.brandKit : undefined;
+
+      // 1. Targeted live Google Search supplement for any newly requested section, comparison, or data
+      if (!(await checkpoint("researching", "Gathering latest verified facts for your edits...", 32))) return;
+      let supplementalText = "";
+      let mergedSources = [...(existing.sources || [])];
+      try {
+        const supRes = await ai.models.generateContent({
+          model: WHITEPAPER_FAST_MODEL,
+          contents: [
+            `Existing white paper title: "${existing.title}"`,
+            `User refinement request: "${cleanInstructions}"`,
+            `Today is ${dateCtx.fullDate}. If the refinement introduces new topics, stats, comparisons, or recent developments, use Google Search to produce a concise, evidence-rich 250–450 word memo with concrete ${dateCtx.currentYear} numbers and citations.`,
+          ].join("\n"),
+          config: { tools: [{ googleSearch: {} }], temperature: 0.2 },
+        });
+        supplementalText = (supRes.text || "").trim();
+        const rawSupSources = extractUniqueGroundingSources(supRes.candidates?.[0]?.groundingMetadata);
+        const resolvedSup = await resolveGroundingSources(rawSupSources, 10);
+        if (resolvedSup.length > 0) {
+          mergedSources = Array.from(new Map([...mergedSources, ...resolvedSup].map(s => [s.uri, s])).values());
+        }
+      } catch (supErr: any) {
+        console.warn("[whitepaper] Refine supplemental search skipped:", supErr?.message || supErr);
+      }
+
+      // 2. Surgical revision of markdown, abstract, key metrics, and optional new SVG chart
+      if (!(await checkpoint("writing", "Revising white paper manuscript...", 62))) return;
+      const existingAssetsList = (existing.assets || [])
+        .map(a => `- ![Figure ${a.figureNumber ?? ""}: ${a.title}](assets/${a.fileName})`)
+        .join("\n");
+
+      const refinePrompt = [
+        `You are a Principal Research Editor applying SURGICAL ITERATIVE REFINEMENTS to a publication-grade White Paper (${dateCtx.fullDate}).`,
+        "",
+        `USER REFINEMENT REQUEST (EXECUTE EVERY CHANGE FAITHFULLY):`,
+        `"${cleanInstructions}"`,
+        "",
+        "RULES:",
+        "- Preserve existing sections, verified facts, inline citations [1]..[N], and existing `![Figure ...](assets/...)` image links unless the user asked to replace or cut them.",
+        "- Integrate new sections, tighter phrasing, tone shifts, or comparative tables seamlessly in clean GitHub-Flavored Markdown.",
+        "- If the user explicitly asks for a new chart/graph (or a new quantitative comparison strongly benefits from one), include ONE `newChartSpec` object (`kind`: bar|horizontalBar|line|donut|waterfall, `title`, `subtitle`, `unit`, `points` or `categories`+`series`, `sourceNote`) and place `{{NEW_CHART}}` where it belongs in `markdown`. Otherwise omit `newChartSpec`.",
+        "- Return ONLY valid JSON:",
+        `{
+  "title": "Updated or preserved paper title",
+  "subtitle": "Updated or preserved subtitle",
+  "abstract": "Concise 2-4 sentence executive abstract",
+  "keyMetrics": [{ "label": "Metric", "value": "Value", "note": "Context" }],
+  "markdown": "Full revised GitHub-Flavored Markdown paper",
+  "newChartSpec": null
+}`,
+        "",
+        `EXISTING ASSETS TO PRESERVE:\n${existingAssetsList || "(none)"}`,
+        "",
+        `EXISTING PAPER TITLE: ${existing.title}`,
+        `EXISTING ABSTRACT: ${existing.abstract}`,
+        `EXISTING MARKDOWN:\n${existing.markdown.slice(0, 28_000)}`,
+        supplementalText ? `\nNEW VERIFIED RESEARCH SUPPLEMENT:\n${supplementalText.slice(0, 8_000)}` : "",
+      ].join("\n");
+
+      let parsed: any = null;
+      for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
+        try {
+          const res = await ai.models.generateContent({
+            model,
+            contents: refinePrompt,
+            config: { responseMimeType: "application/json", temperature: 0.25, maxOutputTokens: 16_384 },
+          });
+          parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+          if (typeof parsed?.markdown === "string" && parsed.markdown.trim().length > 100) break;
+        } catch (err: any) {
+          console.warn(`[whitepaper] Refine author ${model} failed:`, err?.message || err);
+        }
+      }
+
+      if (!parsed || typeof parsed.markdown !== "string" || parsed.markdown.trim().length < 80) {
+        throw new Error("Could not generate revised white paper content.");
+      }
+
+      let nextMarkdown = parsed.markdown.trim();
+      const nextAssets: WhitePaperAsset[] = [...(existing.assets || [])];
+
+      // 3. Optional deterministic SVG chart rendering if requested
+      if (parsed.newChartSpec && typeof parsed.newChartSpec === "object") {
+        try {
+          const spec = parsed.newChartSpec as PublicationChartSpec;
+          const svg = renderPublicationChartSVG(spec, chosenStyle, { brandKit });
+          if (svg.includes("<svg")) {
+            const maxFig = nextAssets.reduce((m, a) => Math.max(m, a.figureNumber || 0), 0);
+            const nextFig = maxFig + 1;
+            const assetId = `fig-${nextFig}-rev-${String(Date.now()).slice(-4)}`;
+            const fileName = `${assetId}-${slugifyTitle(spec.title || "chart").slice(0, 28)}.svg`;
+            const buf = Buffer.from(svg, "utf8");
+            await store.saveWhitePaperAssetBlob(userId, current.id, {
+              assetId,
+              fileName,
+              mimeType: "image/svg+xml",
+              data: buf,
+            });
+            const chartAsset: WhitePaperAsset = {
+              id: assetId,
+              kind: "chart",
+              figureNumber: nextFig,
+              title: String(spec.title || `Figure ${nextFig}`).slice(0, 90),
+              caption: cleanFigureCaption(String(spec.subtitle || spec.title || ""), spec.sourceNote),
+              sourceNote: spec.sourceNote ? String(spec.sourceNote).slice(0, 120) : undefined,
+              fileName,
+              mimeType: "image/svg+xml",
+              byteSize: buf.length,
+              createdAt: new Date().toISOString(),
+            };
+            nextAssets.push(chartAsset);
+            const figBlock = `\n\n![Figure ${nextFig}: ${chartAsset.title}](assets/${fileName})\n*Figure ${nextFig}: ${chartAsset.caption}*\n\n`;
+            if (nextMarkdown.includes("{{NEW_CHART}}")) {
+              nextMarkdown = nextMarkdown.replace("{{NEW_CHART}}", figBlock.trim());
+            } else {
+              nextMarkdown = `${nextMarkdown}${figBlock}`;
+            }
+          }
+        } catch (chartErr: any) {
+          console.warn("[whitepaper] Refine optional chart skipped:", chartErr?.message || chartErr);
+        }
+      }
+      nextMarkdown = nextMarkdown.replace(/\{\{NEW_CHART\}\}/g, "").trim();
+
+      const nextTitle = String(parsed.title || existing.title).trim().slice(0, 200) || existing.title;
+      const nextSubtitle = parsed.subtitle ? String(parsed.subtitle).trim().slice(0, 240) : existing.subtitle;
+      const nextAbstract = String(parsed.abstract || existing.abstract).trim().slice(0, 1200) || existing.abstract;
+      const nextKeyMetrics: WhitePaperMetric[] | undefined = Array.isArray(parsed.keyMetrics) && parsed.keyMetrics.length > 0
+        ? parsed.keyMetrics
+            .slice(0, 6)
+            .filter((m: any) => m?.label && m?.value)
+            .map((m: any) => ({
+              label: String(m.label).trim().slice(0, 80),
+              value: String(m.value).trim().slice(0, 48),
+              note: m.note ? String(m.note).trim().slice(0, 120) : undefined,
+            }))
+        : existing.keyMetrics;
+      const wc = Math.max(1, nextMarkdown.split(/\s+/).filter(Boolean).length);
+
+      await checkpoint("completed", "White paper refined", 100, {
+        title: nextTitle,
+        subtitle: nextSubtitle,
+        abstract: nextAbstract,
+        keyMetrics: nextKeyMetrics,
+        markdown: nextMarkdown,
+        sources: mergedSources,
+        assets: nextAssets,
+        wordCount: wc,
+        estimatedReadMinutes: Math.max(1, Math.ceil(wc / 220)),
+        // Clear stale audio flags so user can re-render updated narration if desired
+        fullAudioStatus: undefined,
+        fullAudioStage: undefined,
+        fullAudioProgress: undefined,
+        error: undefined,
+      });
+
+      emitAdkEvent(
+        createEvent({
+          author: "whitepaper_studio",
+          invocationId: `wp-refine-${current.id}`,
+          content: { role: "model", parts: [{ text: `Refined white paper "${nextTitle}" (${wc} words)` }] },
+          actions: createEventActions({ stateDelta: { reportId: current.id, wordCount: wc, sourceCount: mergedSources.length } }),
+        }),
+        userId,
+      );
+
+      void notifyUserJobCompletePush(store, userId, {
+        title: "White Paper Updated",
+        subtitle: nextTitle.slice(0, 100),
+        body: `Your edits are live (${wc.toLocaleString()} words · ${mergedSources.length} verified sources).`,
+        deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
+        threadId: "meeker-whitepaper",
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || "White paper refinement failed").slice(0, 260);
+      console.warn(`[whitepaper] Refine failed for ${reportId}:`, msg);
+      // Restore completed status cleanly while surfacing the refinement error so the existing paper is never lost!
+      await checkpoint("completed", "Refinement failed (original preserved)", 100, {
+        error: msg,
+      });
+    }
+  })().finally(() => activeJobs.delete(jobKey));
+
+  activeJobs.set(jobKey, run);
+  return queued;
+}
+
 export async function buildWhitePaperZipBundle(opts: {
   store: DataStore;
   userId: string;

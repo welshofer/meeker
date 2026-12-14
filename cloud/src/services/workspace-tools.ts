@@ -400,6 +400,87 @@ export async function gsheetsCreateRichSpreadsheet(
 }
 
 /**
+ * Prepares an existing Google Spreadsheet for an in-place multi-tab refinement while preserving
+ * the exact same `spreadsheetId` and Google Drive URL! Adds the new tabs (with fresh non-colliding
+ * sheetIds), removes old tabs, and updates the spreadsheet title atomically.
+ */
+export async function gsheetsPrepareInPlaceUpdate(
+  token: string,
+  spreadsheetId: string,
+  opts: { title: string; sheetTitles: string[] },
+): Promise<{
+  spreadsheetId: string;
+  title: string;
+  webViewLink: string;
+  sheetIdsByTitle: Map<string, number>;
+}> {
+  const existing = await googleGet(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=properties/title,spreadsheetUrl,sheets/properties(sheetId,title)`,
+    token,
+    30_000,
+  );
+  const oldSheets: Array<{ sheetId: number; title: string }> = (existing?.sheets || [])
+    .map((s: any) => ({
+      sheetId: Number(s?.properties?.sheetId),
+      title: String(s?.properties?.title || ""),
+    }))
+    .filter((s: { sheetId: number }) => Number.isFinite(s.sheetId));
+
+  const uniqueTitles = opts.sheetTitles.length > 0 ? opts.sheetTitles.slice(0, 8) : ["Summary"];
+  const baseId = 1000 + Math.floor(Math.random() * 800_000);
+  const requests: Array<Record<string, unknown>> = [];
+  const tempSuffix = `_${String(Date.now()).slice(-4)}`;
+
+  // 1. Temporarily rename existing tabs so new tab titles never collide with old names
+  oldSheets.forEach((s, idx) => {
+    requests.push({
+      updateSheetProperties: {
+        properties: { sheetId: s.sheetId, title: `_old_${idx}${tempSuffix}` },
+        fields: "title",
+      },
+    });
+  });
+
+  // 2. Add new target tabs cleanly at indices 0..N-1
+  const sheetIdsByTitle = new Map<string, number>();
+  uniqueTitles.forEach((tabTitle, idx) => {
+    const newId = baseId + idx;
+    const cleanTitle = tabTitle.slice(0, 90);
+    sheetIdsByTitle.set(cleanTitle, newId);
+    requests.push({
+      addSheet: {
+        properties: {
+          sheetId: newId,
+          title: cleanTitle,
+          index: idx,
+          gridProperties: { frozenRowCount: 1 },
+        },
+      },
+    });
+  });
+
+  // 3. Delete old tabs and update workbook title
+  for (const s of oldSheets) {
+    requests.push({ deleteSheet: { sheetId: s.sheetId } });
+  }
+  requests.push({
+    updateSpreadsheetProperties: {
+      properties: { title: opts.title.slice(0, 180) },
+      fields: "title",
+    },
+  });
+
+  await gsheetsBatchUpdate(token, spreadsheetId, requests, 45_000);
+
+  return {
+    spreadsheetId,
+    title: opts.title.slice(0, 180),
+    webViewLink: String(existing?.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`),
+    sheetIdsByTitle,
+  };
+}
+
+/**
  * Applies a batch of native Google Sheets API v4 requests (values, formulas, formatting, banding, column sizing).
  */
 export async function gsheetsBatchUpdate(
@@ -548,6 +629,24 @@ export async function gslidesBatchUpdate(
       timeoutMs,
     );
   }
+}
+
+/**
+ * Reads all existing slide page objectIds in a Google Slides presentation so iterative in-place
+ * refinement can atomically swap in updated slides while keeping the EXACT same Drive link.
+ */
+export async function gslidesGetSlideObjectIds(
+  token: string,
+  presentationId: string,
+): Promise<string[]> {
+  const data = await googleGet(
+    `https://slides.googleapis.com/v1/presentations/${encodeURIComponent(presentationId)}?fields=slides(objectId)`,
+    token,
+    30_000,
+  );
+  return (data?.slides || [])
+    .map((s: any) => String(s?.objectId || "").trim())
+    .filter(Boolean);
 }
 
 /**

@@ -840,6 +840,23 @@ final class LiveCompanionEngine {
             interimUserText = ""
             finishAssistantTurnIfDrained()
 
+        case "interaction_status":
+            let status = ((obj["interactionStatus"] as? String) ?? "").uppercased()
+            if status == "IN_PROGRESS" {
+                if activeToolLabel == nil {
+                    activeToolLabel = "Thinking in background..."
+                }
+            } else if status == "IDLE" {
+                if activeToolLabel == "Thinking in background..." {
+                    activeToolLabel = nil
+                }
+                serverTurnInFlight = false
+                finishAssistantTurnIfDrained()
+            }
+
+        case "go_away":
+            activeToolLabel = "Refreshing live session..."
+
         case "tool_status":
             let name = (obj["name"] as? String) ?? ""
             let status = (obj["status"] as? String) ?? ""
@@ -937,6 +954,9 @@ final class LiveCompanionEngine {
         case "run_research": return "Queuing research assignment..."
         case "create_google_slides_deck": return "Queuing Google Slides deck..."
         case "create_google_sheet": return "Queuing Google Sheet..."
+        case "refine_google_slides": return "Refining Google Slides in place..."
+        case "refine_google_sheet": return "Updating Google Sheet in place..."
+        case "refine_white_paper": return "Refining White Paper..."
         case "list_apple_reminders": return "Reading Apple Reminders..."
         case "create_apple_reminders": return "Adding to Apple Reminders..."
         case "complete_apple_reminder": return "Checking off Apple Reminder..."

@@ -56,6 +56,7 @@ import {
   gslidesCreatePresentation,
   gslidesGetPageThumbnail,
   gslidesGetSlideNotesIds,
+  gslidesGetSlideObjectIds,
 } from "./workspace-tools";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import {
@@ -1871,6 +1872,69 @@ Return ONLY the refined storyboard as valid JSON with the exact same schema.`;
   return draft;
 }
 
+/**
+ * Iterative Conversational Refinement: surgically updates an existing DeckStoryboard
+ * according to natural-language voice or text feedback (e.g., "Make slide 12 more visual",
+ * "Add a slide on nuclear fusion after slide 18", "Simplify slide 6 and tighten speaker notes")
+ * while keeping untouched slides, visual art bible, and audience voice cohesive!
+ */
+async function refinePresentationStoryboardWithGemini(
+  ai: GoogleGenAI,
+  existing: DeckStoryboard,
+  report: WhitePaperReport,
+  style: ReportStyle,
+  refinementInstructions: string,
+  custom: StoryboardCustomization = {},
+): Promise<DeckStoryboard> {
+  const dateCtx = getCurrentDateContext();
+  const tone = existing.audienceTone || detectPresentationTone(custom.audience, custom.instructions, report.query || report.title, existing.deckMode);
+  const explicitTarget = clampTargetSlideCount(custom.targetSlideCount);
+
+  const indexedExisting = {
+    ...existing,
+    slides: existing.slides.map((s, idx) => ({ slideNumber: idx + 1, ...s })),
+  };
+
+  const prompt = `You are a Principal Presentation Editor applying SURGICAL ITERATIVE REFINEMENTS to an existing Google Slides storyboard (${dateCtx.fullDate}).
+
+USER'S REFINEMENT REQUEST (EXECUTE EVERY SINGLE CHANGE ACCURATELY):
+"${refinementInstructions}"
+
+RULES:
+1. **Surgical Fidelity**: Preserve slides the user did NOT ask to change! Apply the user's requested edits cleanly (splitting dense slides, converting text slides into charts/visuals, adding new slides at the requested position, updating tone/data, tightening bullets, or revising speaker notes).
+2. **Slide Count**: ${explicitTarget ? `Target EXACTLY ${explicitTarget} slides.` : "Keep the deck length natural for the requested additions/removals (within 5–30 slides, keeping Slide 1 as `cover` and final slide as `closing_takeaways`)."}
+3. **15-Layout Toolkit & Zero Broken Charts**: Follow the exact same JSON schema and rules — zero consecutive duplicate layouts, pill tags <= 14 chars, 4–5 rows on \`comparison_table\` with a bottom \`callout\`, dark background prompts on \`cover\`/\`section_divider\`, whole percentages on \`donut\`, non-zero values on every \`render_chart\`, and ZERO "Nano Banana" branding in captions/sourceNotes.
+4. **Audience Voice (${tone})**: ${tone === "educational" ? "Keep clear, factual, engaging university-lecture tone with ZERO corporate jargon." : "Keep sharp executive publication tone."}
+5. **Fresh Grounded Evidence**: Incorporate verified facts from the research context below wherever the user asked for new topics, comparisons, or updated metrics.
+
+EXISTING STORYBOARD JSON (1-based \`slideNumber\` matches what the user sees in Google Slides):
+${JSON.stringify(indexedExisting).slice(0, 32_000)}
+
+GROUNDED RESEARCH CONTEXT & LATEST SUPPLEMENTAL FINDINGS:
+${report.markdown.slice(0, 14_000)}
+
+Return ONLY the complete updated storyboard as valid JSON matching the exact same schema (omit the helper \`slideNumber\` field).`;
+
+  const maxOut = Math.max(existing.slides.length, explicitTarget ?? 12) >= 15 ? 32_768 : 16_384;
+  for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
+    try {
+      const res = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: { responseMimeType: "application/json", temperature: 0.25, maxOutputTokens: maxOut },
+      });
+      const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+      if (Array.isArray(parsed?.slides) && parsed.slides.length >= 4) {
+        const nextCount = explicitTarget ?? Math.min(30, Math.max(5, parsed.slides.length));
+        return normalizeDeckStoryboard(parsed, report, style, existing.deckMode, nextCount, tone);
+      }
+    } catch (err: any) {
+      console.warn(`[slides-studio] Refinement architect ${model} failed:`, err?.message || err);
+    }
+  }
+  return existing;
+}
+
 // ---- 5. Stage 2: Parallel Nano Banana Visual Studio + 2400px SVG Charts ----
 
 async function materializeSlideImages(opts: {
@@ -2106,20 +2170,34 @@ export function buildSlidesApiRequests(opts: {
   sources: Array<{ uri: string; title: string }>;
   dateLabel: string;
   initialSlideIdToDelete?: string;
+  slideIdsToDelete?: string[];
+  idPrefix?: string;
   brandName?: string;
   brandLogoUrl?: string;
 }): BuiltSlideRequests {
-  const { storyboard, theme, imagesBySlideId, sources, dateLabel, initialSlideIdToDelete, brandName, brandLogoUrl } = opts;
+  const {
+    storyboard,
+    theme,
+    imagesBySlideId,
+    sources,
+    dateLabel,
+    initialSlideIdToDelete,
+    slideIdsToDelete,
+    idPrefix,
+    brandName,
+    brandLogoUrl,
+  } = opts;
   const colophonBrand = (brandName || "MEEKER RESEARCH").toUpperCase().slice(0, 40);
   const reqs: Array<Record<string, unknown>> = [];
   const imageRequests: Array<{ slideId: string; objectId: string; request: Record<string, unknown> }> = [];
   const slideTextRegistry = new Map<string, SlideTextTrackEntry>();
   let counter = 0;
+  const revPrefix = idPrefix ? `${idPrefix.replace(/[^a-zA-Z0-9_]/g, "").slice(0, 8)}_` : "";
 
   const nextId = (prefix: string): string => {
     counter++;
-    const clean = prefix.replace(/[^a-zA-Z0-9_]/g, "").slice(0, 18) || "el";
-    return `${clean}_${String(counter).padStart(4, "0")}`;
+    const clean = prefix.replace(/[^a-zA-Z0-9_]/g, "").slice(0, 12) || "el";
+    return `${revPrefix}${clean}_${String(counter).padStart(4, "0")}`;
   };
 
   const ensureTrack = (slideId: string, layout: SlideLayoutKind): SlideTextTrackEntry => {
@@ -4189,8 +4267,14 @@ export function buildSlidesApiRequests(opts: {
     }
   });
 
-  if (initialSlideIdToDelete) {
-    reqs.push({ deleteObject: { objectId: initialSlideIdToDelete } });
+  const toDelete = Array.from(
+    new Set([
+      ...(initialSlideIdToDelete ? [initialSlideIdToDelete] : []),
+      ...(slideIdsToDelete || []),
+    ].filter(Boolean)),
+  );
+  for (const oldId of toDelete) {
+    reqs.push({ deleteObject: { objectId: oldId } });
   }
 
   return { structureRequests: reqs, imageRequests, slideTextRegistry };
@@ -4449,6 +4533,8 @@ async function runVisualQaAndPatch(opts: {
 
 // ---- 8. Public Async Job Orchestrator --------------------------------------
 
+const SLIDES_STORYBOARD_BLOB_ID = "slides-storyboard-json";
+
 export async function startGoogleSlidesJob(opts: {
   store: DataStore;
   userId: string;
@@ -4460,6 +4546,7 @@ export async function startGoogleSlidesJob(opts: {
   targetSlideCount?: number;
   audience?: string;
   instructions?: string;
+  refinementInstructions?: string;
   freshTopicQuery?: string;
   force?: boolean;
   fallbackReport?: FallbackWhitePaperSeed;
@@ -4468,6 +4555,7 @@ export async function startGoogleSlidesJob(opts: {
   const targetSlideCount = clampTargetSlideCount(opts.targetSlideCount);
   const audience = opts.audience?.trim().slice(0, 120) || undefined;
   const instructions = opts.instructions?.trim().slice(0, 1200) || undefined;
+  const refinementInstructions = opts.refinementInstructions?.trim().slice(0, 1500) || undefined;
   const freshTopicQuery = opts.freshTopicQuery?.trim() || undefined;
 
   let report = await hydrateFallbackWhitePaperReport({
@@ -4530,9 +4618,11 @@ export async function startGoogleSlidesJob(opts: {
     googleSlidesMode: chosenMode,
     googleSlidesStatus: "queued",
     googleSlidesProgress: 5,
-    googleSlidesStage: freshTopicQuery
-      ? `Researching topic & planning ${countPrefix}deck...`
-      : `Starting ${countPrefix}${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle, brandKit).name})...`,
+    googleSlidesStage: refinementInstructions
+      ? `Refining Google Slides deck: "${refinementInstructions.slice(0, 56)}"...`
+      : freshTopicQuery
+        ? `Researching topic & planning ${countPrefix}deck...`
+        : `Starting ${countPrefix}${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle, brandKit).name})...`,
     googleSlidesError: undefined,
     updatedAt: now,
   });
@@ -4562,6 +4652,7 @@ export async function startGoogleSlidesJob(opts: {
     targetSlideCount,
     audience,
     instructions,
+    refinementInstructions,
     freshTopicQuery,
   })
     .catch(err => console.error("[slides-studio] Uncaught slides pipeline error:", err))
@@ -4569,6 +4660,39 @@ export async function startGoogleSlidesJob(opts: {
 
   activeSlidesJobs.set(jobKey, job);
   return queued;
+}
+
+/**
+ * Surgically refines an existing Google Slides presentation in-place from voice or text instructions,
+ * preserving the exact same Google Slides link in Drive whenever accessible!
+ */
+export async function refineGoogleSlidesJob(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  googleAccessToken: string;
+  publicBaseUrl: string;
+  instructions: string;
+  style?: ReportStyle;
+  deckMode?: SlideDeckMode;
+  targetSlideCount?: number;
+}): Promise<WhitePaperReport> {
+  const cleanInstructions = opts.instructions.trim();
+  if (cleanInstructions.length < 3) {
+    throw new Error("Please specify how you want to refine the slides.");
+  }
+  return await startGoogleSlidesJob({
+    store: opts.store,
+    userId: opts.userId,
+    reportId: opts.reportId,
+    googleAccessToken: opts.googleAccessToken,
+    publicBaseUrl: opts.publicBaseUrl,
+    style: opts.style,
+    deckMode: opts.deckMode,
+    targetSlideCount: opts.targetSlideCount,
+    refinementInstructions: cleanInstructions,
+    force: true,
+  });
 }
 
 async function runGoogleSlidesPipeline(opts: {
@@ -4583,6 +4707,7 @@ async function runGoogleSlidesPipeline(opts: {
   targetSlideCount?: number;
   audience?: string;
   instructions?: string;
+  refinementInstructions?: string;
   freshTopicQuery?: string;
 }): Promise<void> {
   const {
@@ -4596,6 +4721,7 @@ async function runGoogleSlidesPipeline(opts: {
     targetSlideCount,
     audience,
     instructions,
+    refinementInstructions,
     freshTopicQuery,
   } = opts;
   let current = { ...opts.report };
@@ -4808,22 +4934,107 @@ async function runGoogleSlidesPipeline(opts: {
       }
     }
 
-    // Stage 1A: SCQA Pyramid Storyboard & Visual Art Bible
-    const deckLabel = targetSlideCount ? `${targetSlideCount}-slide ${modeMeta.name}` : modeMeta.name;
-    if (!(await checkpoint("planning", `Architecting ${deckLabel} story arc...`, 14))) return;
-    const draftStoryboard = await planPresentationStoryboard(ai, current, style, deckMode, {
-      targetSlideCount,
-      audience,
-      instructions,
-    });
+    // Stage 1: Storyboard Architect (+ Critic) OR Surgical Iterative Refinement
+    let storyboard: DeckStoryboard;
+    if (refinementInstructions) {
+      // Optional fast live Google Search supplement so requests like "add a slide on nuclear fusion"
+      // bring in fresh verified facts & citations!
+      if (!(await checkpoint("planning", "Checking latest grounded evidence for your edits...", 12))) return;
+      try {
+        const supRes = await ai.models.generateContent({
+          model: WHITEPAPER_FAST_MODEL,
+          contents: [
+            `Presentation topic: "${current.title || current.query}"`,
+            `User refinement request: "${refinementInstructions}"`,
+            `Today is ${dateCtx.fullDate}. If the refinement introduces any new topic, metric, comparison, or recent event, use Google Search to gather concise, verified ${dateCtx.currentYear} facts and numbers (150–300 words). If the request is purely layout/tone/simplification, summarize any helpful supporting points briefly.`,
+          ].join("\n"),
+          config: { tools: [{ googleSearch: {} }], temperature: 0.2 },
+        });
+        const supText = (supRes.text || "").trim();
+        const supSources = await resolveGroundingSources(
+          extractUniqueGroundingSources(supRes.candidates?.[0]?.groundingMetadata),
+          8,
+        );
+        if (supText.length >= 60 || supSources.length > 0) {
+          const mergedSources = Array.from(
+            new Map([...(current.sources || []), ...supSources].map(s => [s.uri, s])).values(),
+          );
+          const mergedMd = supText.length >= 60
+            ? `${current.markdown || ""}\n\n---\n\n## Refinement Research (${dateCtx.fullDate})\n\n${supText}`.trim()
+            : current.markdown;
+          current = {
+            ...current,
+            markdown: mergedMd,
+            sources: mergedSources,
+            updatedAt: new Date().toISOString(),
+          };
+          await store.upsertWhitePaperReport(current);
+        }
+      } catch (supErr: any) {
+        console.warn("[slides-studio] Refinement supplemental search skipped:", supErr?.message || supErr);
+      }
 
-    // Stage 1B: Editorial Critic Pass (horizontal logic, word diet, layout rhythm)
-    if (!(await checkpoint("planning", `Editorial critic polishing ${draftStoryboard.slides.length} slides & speaker notes...`, 22))) return;
-    const storyboard = await critiqueAndRefineStoryboard(ai, draftStoryboard, current, style, {
-      targetSlideCount,
-      audience,
-      instructions,
-    });
+      if (!(await checkpoint("planning", "Applying your surgical slide refinements...", 18))) return;
+      let existingStoryboard: DeckStoryboard | null = null;
+      try {
+        const blob = await store.getWhitePaperAssetBlob(userId, current.id, SLIDES_STORYBOARD_BLOB_ID);
+        if (blob?.data) {
+          const parsed = JSON.parse(blob.data.toString("utf8"));
+          if (parsed && Array.isArray(parsed.slides) && parsed.slides.length >= 2) {
+            existingStoryboard = parsed as DeckStoryboard;
+          }
+        }
+      } catch {
+        existingStoryboard = null;
+      }
+
+      if (existingStoryboard) {
+        storyboard = await refinePresentationStoryboardWithGemini(
+          ai,
+          existingStoryboard,
+          current,
+          style,
+          refinementInstructions,
+          { targetSlideCount, audience, instructions: refinementInstructions },
+        );
+      } else {
+        const draftStoryboard = await planPresentationStoryboard(ai, current, style, deckMode, {
+          targetSlideCount: targetSlideCount || current.googleSlidesCount,
+          audience,
+          instructions: [instructions, refinementInstructions].filter(Boolean).join(" "),
+        });
+        storyboard = await critiqueAndRefineStoryboard(ai, draftStoryboard, current, style, {
+          targetSlideCount: targetSlideCount || current.googleSlidesCount,
+          audience,
+          instructions: refinementInstructions,
+        });
+      }
+    } else {
+      const deckLabel = targetSlideCount ? `${targetSlideCount}-slide ${modeMeta.name}` : modeMeta.name;
+      if (!(await checkpoint("planning", `Architecting ${deckLabel} story arc...`, 14))) return;
+      const draftStoryboard = await planPresentationStoryboard(ai, current, style, deckMode, {
+        targetSlideCount,
+        audience,
+        instructions,
+      });
+
+      // Stage 1B: Editorial Critic Pass (horizontal logic, word diet, layout rhythm)
+      if (!(await checkpoint("planning", `Editorial critic polishing ${draftStoryboard.slides.length} slides & speaker notes...`, 22))) return;
+      storyboard = await critiqueAndRefineStoryboard(ai, draftStoryboard, current, style, {
+        targetSlideCount,
+        audience,
+        instructions,
+      });
+    }
+
+    // Persist storyboard JSON as an asset blob (outside Firestore 1MB doc!) for future iterative refinements
+    await store.saveWhitePaperAssetBlob(userId, current.id, {
+      assetId: SLIDES_STORYBOARD_BLOB_ID,
+      fileName: "slides-storyboard.json",
+      mimeType: "application/json",
+      data: Buffer.from(JSON.stringify(storyboard), "utf8"),
+    }).catch(() => {});
+
     const totalSlides = storyboard.slides.length;
     const visualCountPlanned = storyboard.slides.filter(s => Boolean(s.visual)).length;
 
@@ -4853,15 +5064,54 @@ async function runGoogleSlidesPipeline(opts: {
     });
     tokensToClean.push(...createdTokens);
 
-    // Stage 3: Native Google Slides API v1 15-Layout Renderer
-    if (!(await checkpoint("building", `Rendering ${totalSlides}-slide ${modeMeta.shortName} deck in Google Slides...`, 70))) return;
+    // Stage 3: Native Google Slides API v1 15-Layout Renderer (In-Place Swap on Refine!)
+    const isRefiningExisting = Boolean(refinementInstructions && current.googleSlidesId);
+    if (!(await checkpoint("building", `${isRefiningExisting ? "Updating" : "Rendering"} ${totalSlides}-slide ${modeMeta.shortName} deck in Google Slides...`, 70))) return;
     const safeDeckTitle = (storyboard.deckTitle || current.title || "Meeker Research Presentation")
       .replace(/[\\/:*?"<>|]/g, " ")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 140);
 
-    const created = await gslidesCreatePresentation(googleAccessToken, safeDeckTitle);
+    let presentationId = "";
+    let presentationUrl = "";
+    let initialSlideIdToDelete: string | undefined;
+    let slideIdsToDelete: string[] = [];
+    let revIdPrefix: string | undefined;
+    let updatedInPlace = false;
+
+    if (isRefiningExisting && current.googleSlidesId) {
+      try {
+        const existingSlideIds = await gslidesGetSlideObjectIds(googleAccessToken, current.googleSlidesId);
+        if (existingSlideIds.length > 0) {
+          presentationId = current.googleSlidesId;
+          presentationUrl = current.googleSlidesUrl || `https://docs.google.com/presentation/d/${presentationId}/edit`;
+          slideIdsToDelete = existingSlideIds;
+          revIdPrefix = `r${String(Date.now()).slice(-5)}`;
+          // Scope slide objectIds with revision prefix so zero IDs collide with existing pages before deletion!
+          storyboard.slides.forEach((s, idx) => {
+            const oldId = s.id;
+            const nextSlideId = `${revIdPrefix}_s${String(idx + 1).padStart(2, "0")}`;
+            s.id = nextSlideId;
+            const mappedImg = imagesBySlideId.get(oldId);
+            if (mappedImg) {
+              imagesBySlideId.delete(oldId);
+              imagesBySlideId.set(nextSlideId, { ...mappedImg, slideId: nextSlideId });
+            }
+          });
+          updatedInPlace = true;
+        }
+      } catch (inPlaceErr: any) {
+        console.warn("[slides-studio] Could not update existing presentation in-place, creating a fresh deck:", inPlaceErr?.message || inPlaceErr);
+      }
+    }
+
+    if (!presentationId) {
+      const created = await gslidesCreatePresentation(googleAccessToken, safeDeckTitle);
+      presentationId = created.presentationId;
+      presentationUrl = created.webViewLink;
+      initialSlideIdToDelete = created.initialSlideId;
+    }
 
     // Stage ephemeral brand logo if configured in user's Brand Kit
     let brandLogoUrl: string | undefined;
@@ -4899,13 +5149,15 @@ async function runGoogleSlidesPipeline(opts: {
       imagesBySlideId,
       sources: current.sources || [],
       dateLabel: dateCtx.fullDate,
-      initialSlideIdToDelete: created.initialSlideId,
+      initialSlideIdToDelete,
+      slideIdsToDelete,
+      idPrefix: revIdPrefix,
       brandName: brandKit?.brandName,
       brandLogoUrl,
     });
 
     // Batch 1: All slides, elevated surfaces, typography, tables, chevrons, matrices, clickable links (auto-chunked for 25-30 slide decks!)
-    await sendSlidesBatches(googleAccessToken, created.presentationId, structureRequests, 90_000);
+    await sendSlidesBatches(googleAccessToken, presentationId, structureRequests, 90_000);
 
     // Batch 2: Embed Nano Banana artwork & borderless 2400px charts (resilient per-image fallback)
     let embeddedVisualCount = 0;
@@ -4922,7 +5174,7 @@ async function runGoogleSlidesPipeline(opts: {
       try {
         await gslidesBatchUpdate(
           googleAccessToken,
-          created.presentationId,
+          presentationId,
           imageRequests.map(i => i.request),
           90_000,
         );
@@ -4931,7 +5183,7 @@ async function runGoogleSlidesPipeline(opts: {
         console.warn("[slides-studio] Batch image insert fell back to individual inserts:", batchErr?.message || batchErr);
         for (const item of imageRequests) {
           try {
-            await gslidesBatchUpdate(googleAccessToken, created.presentationId, [item.request], 45_000);
+            await gslidesBatchUpdate(googleAccessToken, presentationId, [item.request], 45_000);
             embeddedVisualCount++;
           } catch (singleErr: any) {
             console.warn(`[slides-studio] Single image insert skipped (${item.slideId}):`, singleErr?.message || singleErr);
@@ -4943,7 +5195,7 @@ async function runGoogleSlidesPipeline(opts: {
     // Batch 3: Native Presenter Speaker Notes
     if (!(await checkpoint("building", "Writing presenter speaker notes...", 88))) return;
     try {
-      const notesMap = await gslidesGetSlideNotesIds(googleAccessToken, created.presentationId);
+      const notesMap = await gslidesGetSlideNotesIds(googleAccessToken, presentationId);
       const noteRequests: Array<Record<string, unknown>> = [];
       for (const slide of storyboard.slides) {
         const notesObjId = notesMap.get(slide.id);
@@ -4959,7 +5211,7 @@ async function runGoogleSlidesPipeline(opts: {
         }
       }
       if (noteRequests.length > 0) {
-        await sendSlidesBatches(googleAccessToken, created.presentationId, noteRequests, 45_000);
+        await sendSlidesBatches(googleAccessToken, presentationId, noteRequests, 45_000);
       }
     } catch (notesErr: any) {
       console.warn("[slides-studio] Speaker notes warning:", notesErr?.message || notesErr);
@@ -4972,7 +5224,7 @@ async function runGoogleSlidesPipeline(opts: {
       qaFixes = await runVisualQaAndPatch({
         ai,
         googleAccessToken,
-        presentationId: created.presentationId,
+        presentationId,
         storyboard,
         slideTextRegistry,
         userId,
@@ -4981,26 +5233,28 @@ async function runGoogleSlidesPipeline(opts: {
       console.warn("[slides-studio] Vision QA skipped (non-fatal):", qaErr?.message || qaErr);
     }
 
-    // File presentation neatly into "Meeker Presentations" folder in Google Drive
-    if (!(await checkpoint("building", "Filing deck into Meeker Presentations...", 97))) return;
-    let folderUrl: string | undefined;
-    try {
-      const folder = await gdriveEnsureFolder(googleAccessToken, "Meeker Presentations");
-      folderUrl = folder.webViewLink;
-      await gdriveMoveFileToFolder(googleAccessToken, created.presentationId, folder.id);
-    } catch (folderErr: any) {
-      console.warn("[slides-studio] Drive folder move warning:", folderErr?.message || folderErr);
+    // File presentation neatly into "Meeker Presentations" folder in Google Drive (skip redundant move on in-place update)
+    let folderUrl: string | undefined = current.googleSlidesFolderUrl;
+    if (!updatedInPlace) {
+      if (!(await checkpoint("building", "Filing deck into Meeker Presentations...", 97))) return;
+      try {
+        const folder = await gdriveEnsureFolder(googleAccessToken, "Meeker Presentations");
+        folderUrl = folder.webViewLink;
+        await gdriveMoveFileToFolder(googleAccessToken, presentationId, folder.id);
+      } catch (folderErr: any) {
+        console.warn("[slides-studio] Drive folder move warning:", folderErr?.message || folderErr);
+      }
     }
 
     const now = new Date().toISOString();
     const qaSuffix = qaFixes > 0 ? ` · ${qaFixes} QA polish${qaFixes === 1 ? "" : "es"}` : "";
     await checkpoint(
       "completed",
-      `${totalSlides} slides · ${embeddedVisualCount} visuals${qaSuffix} saved to Google Slides`,
+      `${totalSlides} slides · ${embeddedVisualCount} visuals${qaSuffix} ${updatedInPlace ? "updated in Google Slides" : "saved to Google Slides"}`,
       100,
       {
-        googleSlidesId: created.presentationId,
-        googleSlidesUrl: created.webViewLink,
+        googleSlidesId: presentationId,
+        googleSlidesUrl: presentationUrl,
         googleSlidesFolderUrl: folderUrl,
         googleSlidesTitle: safeDeckTitle,
         googleSlidesStyle: style,
@@ -5014,11 +5268,11 @@ async function runGoogleSlidesPipeline(opts: {
     );
 
     console.log(
-      `[slides-studio] Created Google Slides "${safeDeckTitle}" (${created.presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, mode=${deckMode}, style=${style}, qaFixes=${qaFixes})`,
+      `[slides-studio] ${updatedInPlace ? "Refined in-place" : "Created"} Google Slides "${safeDeckTitle}" (${presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, mode=${deckMode}, style=${style}, qaFixes=${qaFixes})`,
     );
     notifyUserJobCompletePush(store, userId, {
-      title: "Google Slides Deck Ready",
-      body: `${safeDeckTitle} · ${totalSlides} slides saved to Google Slides.`,
+      title: updatedInPlace ? "Google Slides Updated" : "Google Slides Deck Ready",
+      body: `${safeDeckTitle} · ${totalSlides} slides ${updatedInPlace ? "refined in Google Slides." : "saved to Google Slides."}`,
       deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
       threadId: "meeker-slides",
     }).catch(() => {});

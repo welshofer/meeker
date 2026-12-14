@@ -45,18 +45,14 @@ if [[ ! -f "$P8_FILE" ]]; then
   echo "Error: .p8 file not found: $P8_FILE" >&2
   exit 1
 fi
+if command -v openssl >/dev/null 2>&1; then
+  if ! openssl ec -in "$P8_FILE" -noout >/dev/null 2>&1 && ! openssl pkey -in "$P8_FILE" -noout >/dev/null 2>&1; then
+    echo "Error: '$P8_FILE' is not a valid PEM EC private key (.p8)." >&2
+    exit 1
+  fi
+fi
 
 P8_B64="$(base64 < "$P8_FILE" | tr -d '\n')"
-TMP_ENV="$(mktemp)"
-chmod 600 "$TMP_ENV"
-trap 'rm -f "$TMP_ENV"' EXIT
-
-cat > "$TMP_ENV" <<EOF
-APNS_KEY_ID: "${KEY_ID}"
-APNS_TEAM_ID: "${TEAM_ID}"
-APNS_BUNDLE_ID: "${BUNDLE_ID}"
-APNS_PRIVATE_KEY: "${P8_B64}"
-EOF
 
 echo "Updating APNs env vars on Cloud Run service '${SERVICE}' (${PROJECT} / ${REGION})..."
 gcloud run services update "$SERVICE" \
@@ -65,4 +61,10 @@ gcloud run services update "$SERVICE" \
   --update-env-vars="APNS_KEY_ID=${KEY_ID},APNS_TEAM_ID=${TEAM_ID},APNS_BUNDLE_ID=${BUNDLE_ID},APNS_PRIVATE_KEY=${P8_B64}" \
   --quiet
 
-echo "Done! Verify with GET /api/health -> apnsConfigured: true"
+SERVICE_URL="$(gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" --format="value(status.url)" --quiet 2>/dev/null || true)"
+if [[ -n "$SERVICE_URL" ]]; then
+  echo "Verifying ${SERVICE_URL}/api/health ..."
+  curl -sS "${SERVICE_URL}/api/health" | grep -E '"apnsConfigured":true' && echo "" && echo "APNs live & verified ✓" || echo "Warning: check /api/health output above."
+else
+  echo "Done! Verify with GET /api/health -> apnsConfigured: true"
+fi

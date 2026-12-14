@@ -144,8 +144,11 @@ All `/api/*` endpoints (except `/healthz`, `/api/health`, `/api/config`, `/api/o
 | `POST /api/research/reports/:reportId/assets/:assetId/regenerate` | Regenerate a single visual figure with custom art direction. |
 | `GET /api/research/reports/:reportId/html`, `.../bundle.zip` | Download standalone styled HTML or full portable Markdown + Assets `.zip`. |
 | `POST /api/research/reports/:reportId/google-doc` | Export illustrated White Paper as native Google Doc + Drive visuals subfolder. |
-| `POST /api/research/reports/:reportId/google-slides` | Start async Executive Google Slides Studio v2 job (`202 Accepted`, 15 curated layouts, 4 Deck Modes, Brand Kit, Vision QA). |
+| `POST /api/research/reports/:reportId/google-slides` | Start async Google Slides Studio v3 job (`202 Accepted`, 5–30 custom slides, 15 curated layouts, 4 Deck Modes, audience-adaptive voice, Brand Kit, Vision QA). |
+| `POST /api/research/reports/:reportId/google-slides/refine` | Surgically refine an existing Google Slides deck in place (`202 Accepted`, preserving the exact Drive URL). |
 | `POST /api/research/reports/:reportId/google-sheet` | Start async Executive Google Sheets Studio job (`202 Accepted`) converting a White Paper or Research Brief into a multi-tab Google Sheet with live formulas. |
+| `POST /api/research/reports/:reportId/google-sheet/refine` | Surgically refine an existing Google Sheet in place (`202 Accepted`, adding columns, forecasts, formulas, or new tabs on the same Drive URL). |
+| `POST /api/research/reports/:reportId/refine` | Surgically refine an existing completed White Paper (`202 Accepted`) with targeted live Google Search and optional new SVG data chart. |
 | `POST /api/research/google-sheet` | Start standalone grounded data-research + multi-tab Google Sheet job (`202 Accepted`) saved directly into `Meeker Sheets`. |
 | `POST /api/research/reports/:reportId/share`, `DELETE .../share` | Create/refresh or immediately revoke an opt-in 256-bit Shareable Web Reader link. |
 | `GET /r/:token`, `GET /r/:token/audio` | Public zero-JS CSP-locked interactive HTML reader (with `ETag`) and HTTP `206 Range` M4A audiobook stream. |
@@ -160,4 +163,4 @@ All `/api/*` endpoints (except `/healthz`, `/api/health`, `/api/config`, `/api/o
 | `GET /api/widget-snapshot` | Compact payload optimized for iOS Home/Lock Screen widgets. |
 | `GET /api/adk/events`, `DELETE /api/adk/events` | Inspect or clear live `@google/adk` telemetry stream. |
 | `POST /api/account/merge-anonymous` | Seamlessly migrate anonymous Firebase session data when signing in with Google. |
-| `WS /ws/live` | Bidirectional Gemini Live Voice + Camera Companion + On-Device EventKit Tool RPC. |
+| `WS /ws/live` | Bidirectional Gemini 4 Live (`v1beta`, background reasoning `interactionStatus`, Proactive Video) / Vertex Gemini 3.8 Live Voice + Camera Companion with 18 non-blocking tools & On-Device EventKit RPC. |
