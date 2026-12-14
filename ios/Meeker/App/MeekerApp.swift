@@ -62,6 +62,13 @@ struct MeekerApp: App {
                 MeekerNotificationManager.shared.configure { url in
                     model.handleDeepLink(url)
                 }
+                #if DEBUG
+                let args = ProcessInfo.processInfo.arguments
+                if let idx = args.firstIndex(of: "--open-url"), idx + 1 < args.count,
+                   let launchURL = URL(string: args[idx + 1]) {
+                    model.handleDeepLink(launchURL)
+                }
+                #endif
                 await model.checkCloudHealthAndSync()
             }
             .onOpenURL { url in

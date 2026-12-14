@@ -48,6 +48,56 @@ Speak a messy brain dump, hold a real-time voice + camera conversation, ask a de
 
 ---
 
+## Screenshots in Action
+
+### iPhone Experience
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/capture-studio.png" alt="Meeker Capture Studio & Talk Live" width="100%" /><br/>
+      <sub><b>Capture Studio & Live Co-Pilot</b><br/>Voice brain dumps, templates & Gemini Live</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/today-tasks.png" alt="Meeker Today Command Center" width="100%" /><br/>
+      <sub><b>Today Command Center</b><br/>Daily Briefing, Focus Sprint & Smart Tasks</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/schedule-timeline.png" alt="Meeker Smart Daily Agenda" width="100%" /><br/>
+      <sub><b>Smart Daily Agenda</b><br/>Free focus-window gaps & <code>.ics</code> export</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/whitepaper-studio.png" alt="Meeker White Paper Studio with Nano Banana Cover Art" width="100%" /><br/>
+      <sub><b>White Paper Studio</b><br/>Nano Banana cover art, KPIs, PDF & Slides</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/memory-hub.png" alt="Meeker Second Brain Memory Hub" width="100%" /><br/>
+      <sub><b>Second Brain Memory</b><br/>7-day cadence & Vertex AI Memory Bank</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/settings-studio.png" alt="Meeker Settings & Cloud Run" width="100%" /><br/>
+      <sub><b>Settings & Autonomy</b><br/>Cloud Run, Google OAuth & Apple Reminders</sub>
+    </td>
+    <td align="center" colspan="2" width="50%">
+      <img src="docs/screenshots/whitepaper-slides-docs.png" alt="Meeker White Paper, Google Slides Studio & Google Docs Export" width="100%" /><br/>
+      <sub><b>White Paper · Google Slides Studio · Google Docs</b><br/>One-tap Nano Banana slide decks (12 slides, speaker notes) & Drive export</sub>
+    </td>
+  </tr>
+</table>
+</div>
+
+### Adaptive Split-Screen (iPhone Duo / iPad)
+
+<div align="center">
+  <img src="docs/screenshots/split-today-research.png" alt="Meeker Adaptive Split-Screen Today & Research Library" width="88%" /><br/>
+  <sub><b>Adaptive Dual-Pane Command Center</b> — Daily Briefing & workspace sidebar paired with Research Library cards showing live <b>Google Slides</b>, <b>Google Docs</b>, and <b>M4A Audiobook</b> quick-open pills.</sub>
+</div>
+
+---
+
 ## At-a-Glance Capabilities
 
 > See **[docs/CAPABILITIES.md](docs/CAPABILITIES.md)** for the exhaustive, screen-by-screen and tool-by-tool breakdown of every single feature.

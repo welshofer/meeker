@@ -6,6 +6,10 @@ This guide documents **every single capability** built into Meeker across iOS 18
 
 ## 1. Voice Capture Studio (`Capture` Tab)
 
+<p align="center">
+  <img src="screenshots/capture-studio.png" alt="Capture Studio" width="280" />
+</p>
+
 - **One-Tap Streaming Dictation:** Tap the central orb (or launch via Widget, Control Center, Action Button, or Siri) to speak naturally without structure.
 - **Hybrid On-Device + Gemini Cloud STT:** Uses Apple's `SFSpeechRecognizer` for instant zero-latency live words on screen, paired with automatic **Gemini Cloud STT / Google Cloud Speech** fallback and optional multi-speaker diarization (`enableDiarization`, `maxSpeakers`).
 - **Live Audio Monitor:** Real-time 16 kHz mono reactive level meter and standby/recording waveform visualization.
@@ -57,6 +61,12 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini Live (`gem
 ---
 
 ## 3. Publication White Paper Studio (`ResearchReportSheet`)
+
+<p align="center">
+  <img src="screenshots/whitepaper-studio.png" alt="White Paper Studio" width="260" />
+  &nbsp;&nbsp;
+  <img src="screenshots/whitepaper-slides-docs.png" alt="White Paper Google Slides and Docs Studio" width="420" />
+</p>
 
 Start with fast grounded search (`Brief`, `Deep Dive`, or `Compare` modes), then upgrade any topic into an executive-ready illustrated White Paper on demand:
 
@@ -133,6 +143,17 @@ Turn any completed **White Paper** — or even a standard **Research Brief** —
 ---
 
 ## 7. Daily Command Center (`Today` Tab), Focus Timer & Memory (`Memory` Tab)
+
+<p align="center">
+  <img src="screenshots/today-tasks.png" alt="Today Hub" width="220" />
+  &nbsp;
+  <img src="screenshots/schedule-timeline.png" alt="Smart Daily Agenda" width="220" />
+  &nbsp;
+  <img src="screenshots/memory-hub.png" alt="Memory Bank Hub" width="220" />
+</p>
+<p align="center">
+  <img src="screenshots/split-today-research.png" alt="Adaptive Split-Screen Today and Research Library" width="680" />
+</p>
 
 - **Executive Daily Briefing Hero Card:** Timezone-aware morning/afternoon/evening synthesis of upcoming events, overdue rescues, and top priorities with inline refresh.
 - **Natural-Language Quick Add:** Type or speak shortcuts like `Prep Q3 slides tomorrow 2pm 45m #work !high every weekday` — parsed offline in milliseconds.
