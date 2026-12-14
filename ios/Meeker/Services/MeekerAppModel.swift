@@ -166,7 +166,7 @@ final class MeekerAppModel {
     }
 
     @discardableResult
-    private func performAuthedCloudCall<T>(_ op: () async throws -> T) async throws -> T {
+    private func performAuthedCloudCall<T: Sendable>(_ op: @MainActor () async throws -> T) async throws -> T {
         guard hasCloudURL() else { throw MeekerAPIError.offline }
         await ensureFirebaseAuthSession()
         do {

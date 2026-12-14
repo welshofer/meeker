@@ -4,7 +4,7 @@ import MeekerCore
 import Speech
 import SwiftUI
 import UIKit
-import UserNotifications
+@preconcurrency import UserNotifications
 
 struct SettingsView: View {
     @Environment(\.scenePhase) private var scenePhase

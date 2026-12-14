@@ -139,10 +139,15 @@ final class SpeechCaptureEngine {
 
         do {
             let audioSession = AVAudioSession.sharedInstance()
+            #if compiler(>=6.2)
+            let bluetoothOption: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+            #else
+            let bluetoothOption: AVAudioSession.CategoryOptions = .allowBluetooth
+            #endif
             try audioSession.setCategory(
                 .playAndRecord,
                 mode: .spokenAudio,
-                options: [.duckOthers, .defaultToSpeaker, .allowBluetoothHFP]
+                options: [.duckOthers, .defaultToSpeaker, bluetoothOption]
             )
             try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
 

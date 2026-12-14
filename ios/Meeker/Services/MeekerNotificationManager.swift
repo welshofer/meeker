@@ -1,7 +1,7 @@
 import Foundation
 import MeekerCore
 import UIKit
-import UserNotifications
+@preconcurrency import UserNotifications
 
 /// Optional local notification manager for long-running Meeker jobs:
 /// White Papers, Research Briefs, and Full White Paper Audio narrations.
