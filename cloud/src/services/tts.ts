@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI, Modality } from "@google/genai";
-import { normalizeVoiceName, DEFAULT_VOICE_NAME } from "./live-copilot";
+import { normalizeVoiceName, DEFAULT_VOICE_NAME } from "./live-companion";
 
 export const TTS_MODEL = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-tts";
 export const MAX_TTS_INPUT_CHARS = 3_200;

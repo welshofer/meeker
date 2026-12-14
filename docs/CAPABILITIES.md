@@ -1,6 +1,6 @@
 # Meeker — Complete Capabilities Reference
 
-This guide documents **every single capability** built into Meeker across iOS 18+, Widgets, Siri, Live Voice & Vision Co-Pilot, the Publication White Paper Studio, the Executive Google Slides Studio, Full-Paper Audio Narration, Two-Way Apple Reminders & Calendar Sync, and the Google Cloud Run + Firebase backend.
+This guide documents **every single capability** built into Meeker across iOS 18+, Widgets, Siri, Live Voice & Vision Companion, the Publication White Paper Studio, the Executive Google Slides Studio, Full-Paper Audio Narration, Two-Way Apple Reminders & Calendar Sync, and the Google Cloud Run + Firebase backend.
 
 ---
 
@@ -28,7 +28,7 @@ This guide documents **every single capability** built into Meeker across iOS 18
 
 ---
 
-## 2. Live Voice & Camera Co-Pilot (`Talk Live with Meeker`)
+## 2. Live Voice & Camera Companion (`Talk Live with Meeker`)
 
 Real-time duplex conversational AI over `/ws/live` backed by **Gemini Live (`gemini-3.8-live`)**:
 

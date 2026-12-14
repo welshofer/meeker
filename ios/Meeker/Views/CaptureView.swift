@@ -11,7 +11,7 @@ struct CaptureView: View {
     @State private var showProofreadDiffs = false
     @State private var isApprovingSessionItems = false
     @State private var exportedPDFURL: URL?
-    @State private var showingLiveCoPilot = false
+    @State private var showingLiveCompanion = false
     @FocusState private var editorFocused: Bool
 
     private let samplePrompts = [
@@ -147,8 +147,8 @@ struct CaptureView: View {
                     model.dismissAction(item)
                 })
             }
-            .fullScreenCover(isPresented: $showingLiveCoPilot) {
-                LiveCoPilotSheet(model: model)
+            .fullScreenCover(isPresented: $showingLiveCompanion) {
+                LiveCompanionSheet(model: model)
             }
             .quickLookPreview($exportedPDFURL)
         }
@@ -188,7 +188,7 @@ struct CaptureView: View {
     // MARK: - iPhone Duo Wide / Landscape Two-Pane Studio
 
     /// Left pane on unfolded iPhone Duo: Voice Capture Orb, dedicated live stereo audio signal meter,
-    /// ADK status badges, Live Co-Pilot launch pill, and compact structured takeaways below.
+    /// ADK status badges, Live Companion launch pill, and compact structured takeaways below.
     private var duoAudioStudioPane: some View {
         ScrollView {
             VStack(spacing: 14) {
@@ -332,7 +332,7 @@ struct CaptureView: View {
                 Button {
                     editorFocused = false
                     MeekerHaptics.lightTap()
-                    showingLiveCoPilot = true
+                    showingLiveCompanion = true
                 } label: {
                     HStack(spacing: 7) {
                         Image(systemName: "waveform.and.mic")
@@ -355,7 +355,7 @@ struct CaptureView: View {
                     .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Start hands-free Gemini 4 Live Co-Pilot conversation")
+                .accessibilityLabel("Start hands-free Gemini 4 Live Companion conversation")
             }
         }
         .frame(maxWidth: .infinity)
@@ -507,7 +507,7 @@ struct CaptureView: View {
                 Button {
                     editorFocused = false
                     MeekerHaptics.lightTap()
-                    showingLiveCoPilot = true
+                    showingLiveCompanion = true
                 } label: {
                     HStack(spacing: 7) {
                         Image(systemName: "waveform.and.mic")
@@ -529,7 +529,7 @@ struct CaptureView: View {
                     .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Start hands-free Gemini 4 Live Co-Pilot conversation")
+                .accessibilityLabel("Start hands-free Gemini 4 Live Companion conversation")
             }
         }
         .frame(maxWidth: .infinity)

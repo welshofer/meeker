@@ -64,7 +64,7 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSMicrophoneUsageDescription: Meeker listens to your spoken thoughts and brain dumps to organize events, tasks, and notes.
-        NSCameraUsageDescription: Meeker lets you point your camera at whiteboards, schedules, flyers, or receipts during Live Co-Pilot so Gemini Live can extract events and tasks.
+        NSCameraUsageDescription: Meeker lets you point your camera at whiteboards, schedules, flyers, or receipts during Live Companion so Gemini Live can extract events and tasks.
         NSSpeechRecognitionUsageDescription: Meeker transcribes your spoken thoughts in real time on-device.
         NSCalendarsFullAccessUsageDescription: Meeker schedules your approved calendar events and checks for schedule conflicts.
         NSRemindersFullAccessUsageDescription: Meeker reads and writes your Apple Reminders lists and syncs checkmarks across Meeker and Widgets.

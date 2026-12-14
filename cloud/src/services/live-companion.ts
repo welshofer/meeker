@@ -1,4 +1,4 @@
-// Gemini 4 Live Co-Pilot WebSocket bridge — full-duplex 16kHz/24kHz PCM voice + live camera frames
+// Gemini 4 Live Companion WebSocket bridge — full-duplex 16kHz/24kHz PCM voice + live camera frames
 // + NON_BLOCKING Meeker Workspace/Memory/Research tools over /ws/live.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -786,7 +786,7 @@ export function buildLiveSystemInstruction(opts: {
     : "- No completed research papers yet.";
 
   return [
-    "You are Meeker Live Co-Pilot — a sharp, warm, low-latency personal chief of staff speaking with the user hands-free on iPhone.",
+    "You are Meeker Live Companion — a sharp, warm, low-latency personal chief of staff speaking with the user hands-free on iPhone.",
     `Current local date/time: ${localNowLabel} (Today is ${todayYmd}; Tomorrow is ${tomorrowYmd}; timezone: ${tz}).`,
     `User autonomy mode: ${opts.autonomyMode} (manual = stage everything for review unless user explicitly confirms; consent = execute explicit spoken commands; auto = execute immediately).`,
     `CONNECTED CALENDAR SOURCES: ${sourcesLine}.`,
@@ -1553,7 +1553,7 @@ export async function executeLiveToolCall(
   return { error: `Unknown tool: ${name}` };
 }
 
-export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore): WebSocketServer {
+export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStore): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
 
   server.on("upgrade", (req: IncomingMessage, socket, head) => {
@@ -1565,7 +1565,7 @@ export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore)
 
     void verifyAuthHeaders(req.headers).then(auth => {
       if (!auth.ok) {
-        console.warn(`[live-copilot] WS upgrade ${auth.status} rejected: ${auth.error}`);
+        console.warn(`[live-companion] WS upgrade ${auth.status} rejected: ${auth.error}`);
         socket.write(`HTTP/1.1 ${auth.status} Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${auth.error}`);
         socket.destroy();
         return;
@@ -1663,11 +1663,11 @@ export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore)
       const record: SessionRecord = {
         id: sessionId,
         userId: auth.userId,
-        title: deriveSessionTitle(userSpeech || fullDialogue, summaryLines) || "Live Co-Pilot Session",
+        title: deriveSessionTitle(userSpeech || fullDialogue, summaryLines) || "Live Companion Session",
         rawText: fullDialogue,
         correctedText: fullDialogue,
         liveSummary: summaryLines || "- Hands-free Gemini 4 Live session",
-        ideasSummary: summaryLines || "- Live Co-Pilot conversation",
+        ideasSummary: summaryLines || "- Live Companion conversation",
         actionItemIds: Array.from(touchedActionIds),
         wordCount,
         createdAt: now,
@@ -1826,7 +1826,7 @@ export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore)
       const { ai, model: activeLiveModel, supportsThinkingLevel } = createLiveGenAIClient();
       let setupDone = false;
       emitAdkEvent(createEvent({
-        author: "live_copilot",
+        author: "live_companion",
         invocationId: `live-${Date.now()}`,
         content: {
           role: "model",
@@ -1968,7 +1968,7 @@ export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore)
                   .then(output => {
                     emitToClient({ type: "tool_status", name: callName, status: "done", detail: String(output.title || output.status || "") });
                     emitAdkEvent(createEvent({
-                      author: `live_copilot:${callName}`,
+                      author: `live_companion:${callName}`,
                       invocationId: callId,
                       content: { role: "model", parts: [{ text: JSON.stringify(output).slice(0, 240) }] },
                       actions: createEventActions({ stateDelta: output }),
@@ -2454,6 +2454,6 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(slideCalls[1].reportId, briefSlidesReportIdForItem("act_brief_tokyo"));
     assert.equal(slideCalls[1].hasFallback, true);
 
-    console.log("live-copilot.ts: all checks passed!");
+    console.log("live-companion.ts: all checks passed!");
   })();
 }

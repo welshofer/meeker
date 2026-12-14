@@ -1,15 +1,15 @@
 import MeekerCore
 import SwiftUI
 
-/// Full-duplex hands-free Gemini 4 Live Co-Pilot sheet.
+/// Full-duplex hands-free Gemini 4 Live Companion sheet.
 /// Streams 16kHz PCM voice up, plays 24kHz PCM back with hardware VP-IO AEC + speakerphone echo lock,
 /// renders live actions, and toggles upright live camera vision across folded/unfolded iPhone Duo layouts.
-struct LiveCoPilotSheet: View {
+struct LiveCompanionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var model: MeekerAppModel
 
-    @State private var engine = LiveCoPilotEngine()
+    @State private var engine = LiveCompanionEngine()
     @State private var camera = LiveCameraCaptureBridge()
     @State private var textNudge = ""
     @State private var showingTextInput = false
@@ -490,7 +490,7 @@ struct LiveCoPilotSheet: View {
             .frame(height: frameH)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(engine.isAssistantSpeaking ? "Interrupt Meeker" : (needsReconnectCTA ? "Reconnect Live Co-Pilot" : (engine.isMuted ? "Unmute microphone" : "Mute microphone")))
+        .accessibilityLabel(engine.isAssistantSpeaking ? "Interrupt Meeker" : (needsReconnectCTA ? "Reconnect Live Companion" : (engine.isMuted ? "Unmute microphone" : "Mute microphone")))
     }
 
     private var transcriptAndActionsFeed: some View {

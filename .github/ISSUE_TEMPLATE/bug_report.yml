@@ -14,7 +14,7 @@ body:
       label: Affected Area
       options:
         - iOS App (Voice Capture / Today / Memory / Settings)
-        - Live Voice & Camera Co-Pilot (/ws/live)
+        - Live Voice & Camera Companion (/ws/live)
         - Publication White Paper Studio
         - Executive Google Slides Studio
         - Full-Paper M4A Audiobook Studio

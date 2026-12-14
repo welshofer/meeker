@@ -193,13 +193,13 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
     }
 }
 
-/// Full-duplex Gemini 4 Live Co-Pilot engine over Meeker Cloud Run's /ws/live WebSocket bridge.
+/// Full-duplex Gemini 4 Live Companion engine over Meeker Cloud Run's /ws/live WebSocket bridge.
 /// Uses Apple's hardware Voice Processing I/O (VP-IO) Acoustic Echo Cancellation + adaptive
 /// speakerphone echo-tail gating so Meeker never hears or interrupts herself on speakerphone,
 /// while preserving instant hands-free barge-in on headphones/AirPods.
 @MainActor
 @Observable
-final class LiveCoPilotEngine {
+final class LiveCompanionEngine {
     enum ConnectionState: Equatable {
         case idle
         case connecting
@@ -285,7 +285,7 @@ final class LiveCoPilotEngine {
         let micGranted = await AVAudioApplication.requestRecordPermission()
         guard gen == connectionGeneration else { return }
         guard micGranted else {
-            state = .error("Microphone permission is required for Live Co-Pilot. Enable it in iOS Settings → Meeker.")
+            state = .error("Microphone permission is required for Live Companion. Enable it in iOS Settings → Meeker.")
             return
         }
 
@@ -859,7 +859,7 @@ final class LiveCoPilotEngine {
             tearDownInternal(finalState: .idle)
 
         case "error":
-            let msg = (obj["message"] as? String) ?? "Live Co-Pilot error"
+            let msg = (obj["message"] as? String) ?? "Live Companion error"
             MeekerHaptics.warning()
             if state == .connecting {
                 tearDownInternal(finalState: .error(msg))

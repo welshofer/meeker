@@ -63,8 +63,8 @@ import { transcribeWithCloudStt, DEFAULT_MAX_SPEAKERS } from "./services/cloud-s
 import {
   CURATED_MEEKER_VOICES,
   LIVE_MODEL,
-  attachLiveCoPilotWebSocket,
-} from "./services/live-copilot";
+  attachLiveCompanionWebSocket,
+} from "./services/live-companion";
 import {
   MAX_TTS_INPUT_CHARS,
   TTS_MODEL,
@@ -1790,7 +1790,7 @@ const server = app.listen(PORT, "0.0.0.0", () => {
   );
 });
 
-const liveWss = attachLiveCoPilotWebSocket(server, store);
+const liveWss = attachLiveCompanionWebSocket(server, store);
 
 let shuttingDown = false;
 const gracefulShutdown = (signal: string) => {

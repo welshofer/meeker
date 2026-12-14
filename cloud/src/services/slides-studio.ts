@@ -3752,7 +3752,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     query: "Enterprise AI Agents 2026",
     title: "Architecting Enterprise AI Agent Platforms",
     subtitle: "Production reliability, latency economics, and governance in 2026",
-    abstract: "Enterprise teams are transitioning from chat copilots to verified multi-agent execution loops.",
+    abstract: "Enterprise teams are transitioning from chat assistants to verified multi-agent execution loops.",
     keyMetrics: [
       { label: "CI Triage Reduction", value: "-64%", note: "median P50" },
       { label: "Verification Pass", value: "94.2%", note: "sandboxed runs" },
@@ -3791,8 +3791,8 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           { lead: "Prompt Caching", body: "Shared repository prefixes cut repeated token fees." },
           { lead: "Model Tiering", body: "Flash executes deterministic checks; Pro synthesizes." },
         ], callout: "Architecture beats brute-force scaling on every enterprise cost curve.", speakerNotes: "Big stat." },
-        { layout: "two_column_contrast", eyebrow: "SHIFT", title: "Verified loops replace fragile single-prompt chat copilots", contrast: {
-          leftTitle: "Legacy Chat Copilots",
+        { layout: "two_column_contrast", eyebrow: "SHIFT", title: "Verified loops replace fragile single-prompt chat assistants", contrast: {
+          leftTitle: "Legacy Chat Assistants",
           leftTag: "BEFORE",
           leftPoints: [
             { lead: "Manual Verification", body: "Engineers audit every snippet by hand." },
@@ -3845,7 +3845,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           yHighLabel: "High",
           highlightIndex: 1,
           quadrants: [
-            { title: "Human-in-Loop Drafts", body: "Strategy memos and design proposals.", tag: "Co-Pilot" },
+            { title: "Human-in-Loop Drafts", body: "Strategy memos and design proposals.", tag: "Assistive" },
             { title: "CI-Gated Autonomy", body: "Migrations, tests, triage, and security patches.", tag: "Winning Zone" },
             { title: "Defer", body: "Low-volume bespoke admin work.", tag: "Skip" },
             { title: "Auto-Scripting", body: "Formatting and lint cleanup.", tag: "Quick Win" },

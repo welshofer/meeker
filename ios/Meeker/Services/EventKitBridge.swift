@@ -114,7 +114,7 @@ final class EventKitBridge {
     }
 
     /// Snapshots ALL real Apple Calendar events (iCloud, Personal, Work, Google, Exchange, subscribed)
-    /// across `[yesterday .. +daysAhead]` so Live Co-Pilot sees the user's exact device calendar.
+    /// across `[yesterday .. +daysAhead]` so Live Companion sees the user's exact device calendar.
     func fetchUpcomingCalendarSnapshot(
         daysBack: Int = 1,
         daysAhead: Int = 14
@@ -261,7 +261,7 @@ final class EventKitBridge {
         return (sortedReminders, lists)
     }
 
-    /// Snapshots open Apple Reminders + list directory for Gemini Live Voice Co-Pilot `/ws/live` start.
+    /// Snapshots open Apple Reminders + list directory for Gemini Live Voice Companion `/ws/live` start.
     func fetchRemindersSnapshotForLive(
         defaultListId: String?,
         promptIfNeeded: Bool = true
@@ -482,7 +482,7 @@ final class EventKitBridge {
         return (true, reminder.isCompleted)
     }
 
-    // MARK: - Live Co-Pilot Device Tool RPC Executor
+    // MARK: - Live Companion Device Tool RPC Executor
 
     /// Executes real-time Apple Reminders read/write tools requested by Gemini Live over `/ws/live`.
     func executeLiveReminderTool(

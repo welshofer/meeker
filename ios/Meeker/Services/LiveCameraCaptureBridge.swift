@@ -62,7 +62,7 @@ private final class LiveCameraFrameDelegate: NSObject, AVCaptureVideoDataOutputS
 
 /// Manages live camera capture for Gemini 4 Live "Point & Organize" visual grounding.
 /// Uses a shared serial hardware queue across sheet enter/exit cycles, disables automatic
-/// AVAudioSession hijacking so LiveCoPilotEngine's VP-IO AEC stays intact, tracks dynamic
+/// AVAudioSession hijacking so LiveCompanionEngine's VP-IO AEC stays intact, tracks dynamic
 /// horizon-level rotation via AVCaptureDevice.RotationCoordinator (including iPhone Duo
 /// fold/unfold transitions), and recovers automatically from session interruptions.
 @MainActor
@@ -90,7 +90,7 @@ final class LiveCameraCaptureBridge {
     private var startAttemptId = 0
 
     init() {
-        // CRITICAL: Never let AVCaptureSession hijack AVAudioSession away from LiveCoPilotEngine's
+        // CRITICAL: Never let AVCaptureSession hijack AVAudioSession away from LiveCompanionEngine's
         // hardware VoiceProcessingIO (.voiceChat) echo-cancelling audio graph!
         captureSession.automaticallyConfiguresApplicationAudioSession = false
         installSessionObservers()
@@ -344,7 +344,7 @@ final class LiveCameraCaptureBridge {
 
 private let kCVPixelBufferPixelFormatType_32BGRA_Safe: OSType = kCVPixelFormatType_32BGRA
 
-/// Hardware-accelerated live camera viewfinder rendered inside LiveCoPilotSheet when camera mode is active.
+/// Hardware-accelerated live camera viewfinder rendered inside LiveCompanionSheet when camera mode is active.
 /// Properly detaches `previewLayer.session = nil` in `dismantleUIView` (preventing blank viewfinders when
 /// SwiftUI rebuilds views across iPhone Duo fold/unfold transitions!) and dynamically tracks horizon-level
 /// rotation via `AVCaptureDevice.RotationCoordinator`.

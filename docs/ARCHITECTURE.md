@@ -31,11 +31,11 @@ flowchart LR
 
 ## 2. Bidirectional Gemini Live Voice/Vision + On-Device EventKit RPC
 
-Meeker's Cloud Run server acts as a stateful authenticated proxy between the iPhone and Vertex AI / Gemini Live (`cloud/src/services/live-copilot.ts`):
+Meeker's Cloud Run server acts as a stateful authenticated proxy between the iPhone and Vertex AI / Gemini Live (`cloud/src/services/live-companion.ts`):
 
 ```mermaid
 sequenceDiagram
-    participant iOS as iPhone (LiveCoPilotEngine + EventKitBridge)
+    participant iOS as iPhone (LiveCompanionEngine + EventKitBridge)
     participant CR as Cloud Run (/ws/live)
     participant GL as Gemini Live (gemini-3.8-live)
 
@@ -142,4 +142,4 @@ All `/api/*` endpoints (except `/healthz`, `/api/health`, `/api/config`, `/api/o
 | `GET /api/widget-snapshot` | Compact payload optimized for iOS Home/Lock Screen widgets. |
 | `GET /api/adk/events`, `DELETE /api/adk/events` | Inspect or clear live `@google/adk` telemetry stream. |
 | `POST /api/account/merge-anonymous` | Seamlessly migrate anonymous Firebase session data when signing in with Google. |
-| `WS /ws/live` | Bidirectional Gemini Live Voice + Camera Co-Pilot + On-Device EventKit Tool RPC. |
+| `WS /ws/live` | Bidirectional Gemini Live Voice + Camera Companion + On-Device EventKit Tool RPC. |

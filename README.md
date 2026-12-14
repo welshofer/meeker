@@ -4,7 +4,7 @@
 
 # Meeker
 
-### Native iOS 18+ Voice-to-Action Companion, Live Multimodal Co-Pilot, Research White Paper & Google Slides Studio — Powered by Google ADK, Gemini, Nano Banana, Vertex AI & Firebase
+### Native iOS 18+ Voice-to-Action Companion, Live Multimodal Voice & Vision, Research White Paper & Google Slides Studio — Powered by Google ADK, Gemini, Nano Banana, Vertex AI & Firebase
 
 [![CI](https://github.com/welshofer/meeker/actions/workflows/ci.yml/badge.svg)](https://github.com/welshofer/meeker/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-D97706?style=for-the-badge)](LICENSE)
@@ -58,7 +58,7 @@ Speak a messy brain dump, hold a real-time voice + camera conversation, ask a de
   <tr>
     <td align="center" width="25%">
       <img src="docs/screenshots/capture-studio.png" alt="Meeker Capture Studio & Talk Live" width="100%" /><br/>
-      <sub><b>Capture Studio & Live Co-Pilot</b><br/>Voice brain dumps, templates & Gemini Live</sub>
+      <sub><b>Capture Studio & Live Companion</b><br/>Voice brain dumps, templates & Gemini Live</sub>
     </td>
     <td align="center" width="25%">
       <img src="docs/screenshots/today-tasks.png" alt="Meeker Today Command Center" width="100%" /><br/>
@@ -106,7 +106,7 @@ Speak a messy brain dump, hold a real-time voice + camera conversation, ask a de
 | Pillar | What Meeker Does | Powered By |
 | :--- | :--- | :--- |
 | **Voice Capture Studio** | Real-time streaming dictation with live audio waveform monitor, on-device + Gemini Cloud STT, instant disfluency-safe proofreading, rolling outline summary, automatic Calendar / Task / Research extraction, undo snapshots, and quick templates. | Google ADK (`SequentialAgent` + `ParallelAgent`), Gemini 3.8 Flash, Cloud STT, `chrono-node` |
-| **Live Voice & Vision Co-Pilot** | Low-latency duplex voice conversation with echo-safe half-duplex gating, selectable Gemini voices (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`), live rear/front **Camera "Point & Organize"** (scan whiteboards, flyers, receipts), and **14 non-blocking live tools** (Calendar, Tasks, Memory, Research, Apple Reminders RPC, and voice-triggered Google Slides). | Gemini Live API (`gemini-3.8-live`) over `/ws/live` WebSockets, Live Camera JPEG streaming |
+| **Live Voice & Vision Companion** | Low-latency duplex voice conversation with echo-safe half-duplex gating, selectable Gemini voices (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`), live rear/front **Camera "Point & Organize"** (scan whiteboards, flyers, receipts), and **14 non-blocking live tools** (Calendar, Tasks, Memory, Research, Apple Reminders RPC, and voice-triggered Google Slides). | Gemini Live API (`gemini-3.8-live`) over `/ws/live` WebSockets, Live Camera JPEG streaming |
 | **Publication White Paper Studio** | Upgrades any research question into a multi-thousand-word cited white paper with **6 parallel Google-Search-grounded research tracks**, **exact vector SVG charts**, **Nano Banana 3** editorial hero art & infographics, **Nano Banana Pro** architecture diagrams, **5 visual styles** (`Editorial`, `Consulting`, `Academic`, `Technical`, `Minimalist`), vector **PDF export**, and portable **Markdown + Assets `.zip`** bundles. | Gemini 3.1 Pro, Google Search Grounding, Nano Banana 3 (`gemini-nano-banana-3`), Nano Banana Pro (`gemini-3-pro-image`) |
 | **Full-Paper M4A Audiobook Studio** | Splits an entire white paper into natural spoken chapters (zero prompt leak, citation-scrubbed), synthesizes in parallel, stitches PCM with chapter pauses, and encodes portable fast-start **M4A (AAC-LC)** audiobooks for offline playback and device download. | Gemini 3.8 Flash TTS (`gemini-3.8-flash-tts`), `ffmpeg`, chunked Firestore / GCS binary storage |
 | **Executive Google Slides Studio v2** | Turns any White Paper or Research Brief into a boardroom-grade **native widescreen (16:9) Google Slides deck** across **15 curated layouts** (Full-Bleed Cover & Dividers, 4-KPI Summary, Big Stat Spotlight, Two-Column Contrast, Dark Quote Breather, Strategic 2×2 Matrix, Process Chevron Flow, Split Visual L/R, Full Visual Showcase, 3 Pillars, Economist-Style Borderless Table, Phased Roadmap, Closing Takeaways + Clickable Sources), **4 Deck Modes** (`Strategy`, `Executive`, `Keynote`, `Technical`), **2-Pass SCQA Critic**, cohesive **Visual Art Bible**, on-demand **2400px SVG charts** (including **Waterfall bridges**), **Multimodal Vision QA**, and **Speaker Notes** — auto-filed in `Meeker Presentations`. | Gemini 3.1 Pro + Flash Critic & Vision QA, Nano Banana 3 & Pro, Google Slides API v1, Google Drive API v3 |
@@ -124,7 +124,7 @@ Speak a messy brain dump, hold a real-time voice + camera conversation, ask a de
 flowchart TB
     subgraph IOS["iPhone / iPad / Duo Landscape — Native SwiftUI (Swift 6, iOS 18+)"]
         APP["Meeker App<br/>Capture · Today · Memory · Settings"]
-        LIVEUI["Live Voice & Camera Co-Pilot<br/>Half-Duplex Echo Gate · 16kHz PCM · Vision"]
+        LIVEUI["Live Voice & Camera Companion<br/>Half-Duplex Echo Gate · 16kHz PCM · Vision"]
         WPUI["Research Studio Sheet<br/>MarkdownUI · Vector PDF · Google Docs · Slides · M4A Audio"]
         WIDGETS["Widgets & Siri<br/>Action Hub · Lock Screen · Control Center · Dynamic Island"]
         EK["Apple EventKit Bridge<br/>Calendar + Full Multi-List Reminders (Today-First)"]
@@ -140,7 +140,7 @@ flowchart TB
 
     subgraph CLOUD["Google Cloud Run (cloud/) — Express + TypeScript + @google/adk"]
         ORCH["ADK Orchestrator (SequentialAgent)<br/>Proofreader → Summarizer ∥ Intent Classifier → Chrono Resolver"]
-        LIVESRV["Live Co-Pilot Proxy (/ws/live)<br/>14 Non-Blocking Tools + Device EventKit RPC"]
+        LIVESRV["Live Companion Proxy (/ws/live)<br/>14 Non-Blocking Tools + Device EventKit RPC"]
         WPENG["White Paper Studio<br/>6-Track Search → 3.1 Pro Author → Nano Banana 3/Pro + SVG Charts"]
         SLIDES["Google Slides Studio<br/>Storyboard → Nano Banana Visuals → Slides API v1 + Speaker Notes"]
         AUDIO["Full-Paper Audio Studio<br/>Parallel Gemini TTS → PCM Stitch → ffmpeg M4A"]
@@ -275,7 +275,7 @@ Paste your new `https://meeker-cloud-....run.app` URL into **Meeker → Settings
 meeker/
 ├── cloud/                  # Node.js 22 / TypeScript / Express / @google/adk Cloud Run backend
 │   ├── src/agents/         # Scribant-inspired ADK SequentialAgent + ParallelAgent orchestrator & skills
-│   ├── src/services/       # Live Co-Pilot, White Paper Studio, Google Slides Studio, TTS Audio,
+│   ├── src/services/       # Live Companion, White Paper Studio, Google Slides Studio, TTS Audio,
 │   │                       #   SVG Charts, HTML Renderer, Workspace Tools, Firestore, Memory Bank
 │   └── Dockerfile          # Multi-stage container with ffmpeg + librsvg2-bin (rsvg-convert)
 ├── ios/                    # Native Swift 6 / SwiftUI iOS 18+ app + WidgetKit + App Intents

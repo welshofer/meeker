@@ -20,7 +20,7 @@ import type {
 import type { DataStore } from "./firebase";
 import { normalizeReportStyle, renderWhitePaperGoogleDocsHTML } from "./report-html";
 import { ensureWavBuffer, prepareSpokenScript, synthesizeSpeechWav } from "./tts";
-import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-copilot";
+import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-companion";
 import { slugifyTitle } from "./whitepaper";
 import {
   gdriveEnsureFolder,
@@ -751,7 +751,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     keyMetrics: [{ label: "SWE-bench", value: "91%", note: "late-2026 frontier" }],
     markdown: [
       "## 1. Executive Context",
-      "Organizations are shifting from copilots to autonomous loops [1][2].",
+      "Organizations are shifting from chat assistants to autonomous loops [1][2].",
       "![Figure 1: Trend](assets/fig-1.svg)",
       "*Figure 1: Adoption curve.*",
       "## 2. Architecture",

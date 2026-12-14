@@ -3672,7 +3672,7 @@ final class MeekerAppModel {
         showToast("Resumed \"\(session.title)\" in Capture.")
     }
 
-    // MARK: - Gemini 4 Live Co-Pilot Integration
+    // MARK: - Gemini 4 Live Companion Integration
 
     func prepareLiveWebSocketRequest(forceRefresh: Bool = false) async throws -> URLRequest {
         await ensureFirebaseAuthSession(forceRefresh: forceRefresh)
@@ -3962,7 +3962,7 @@ final class MeekerAppModel {
             sessions.insert(session, at: 0)
         }
         persistAndReloadWidgets()
-        showToast("Saved Live Co-Pilot session to Memory.")
+        showToast("Saved Live Companion session to Memory.")
     }
 
     // MARK: - Helpers
