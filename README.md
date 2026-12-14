@@ -105,9 +105,9 @@ Speak a messy brain dump, hold a real-time voice + camera conversation, ask a de
 
 | Pillar | What Meeker Does | Powered By |
 | :--- | :--- | :--- |
-| **Voice Capture Studio & Live Meeting Mode** | Real-time streaming dictation with live audio waveform monitor, on-device + Gemini Cloud STT, instant disfluency-safe proofreading, rolling outline summary, automatic Calendar / Task / Research extraction, **Live Diarized Meeting Mode** (bounded 25s rolling PCM chunks for 90+ min meetings, tap-to-rename speakers, live decisions/questions/actions, and one-tap **Google Docs Minutes & Recap Slides**), undo snapshots, and quick templates. | Google ADK (`SequentialAgent` + `ParallelAgent`), Gemini 3.8 Flash, Cloud STT Diarization, `chrono-node` |
+| **Voice Capture Studio & Live Meeting Mode** | Real-time streaming dictation with live audio waveform monitor, on-device + Gemini Cloud STT, instant disfluency-safe proofreading, rolling outline summary, automatic Calendar / Task / Research extraction, calibrated **Gemini Decisions API (`gemini-decision-1`) Autonomy Consent Gate**, **Live Diarized Meeting Mode** (bounded 25s rolling PCM chunks for 90+ min meetings, fast **Decisions API filler-skipping chunk triage**, tap-to-rename speakers, live decisions/questions/actions, and one-tap **Google Docs Minutes & Recap Slides**), undo snapshots, and quick templates. | Google ADK (`SequentialAgent` + `ParallelAgent`), Gemini 3.8 Flash, `gemini-decision-1`, Cloud STT Diarization, `chrono-node` |
 | **Live Voice & Vision Companion** | Low-latency duplex voice conversation with echo-safe half-duplex gating, selectable Gemini voices (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`), live rear/front **Camera "Point & Organize"** (scan whiteboards, flyers, receipts), and **14 non-blocking live tools** (Calendar, Tasks, Memory, Research, Apple Reminders RPC, and voice-triggered Google Slides). | Gemini Live API (`gemini-3.8-live`) over `/ws/live` WebSockets, Live Camera JPEG streaming |
-| **Publication White Paper Studio** | Upgrades any research question into a multi-thousand-word cited white paper with **6 parallel Google-Search-grounded research tracks**, **exact vector SVG charts**, **Nano Banana 3** editorial hero art & infographics, **Nano Banana Pro** architecture diagrams, **5 visual styles** (`Editorial`, `Consulting`, `Academic`, `Technical`, `Minimalist`), vector **PDF export**, and portable **Markdown + Assets `.zip`** bundles. | Gemini 3.1 Pro, Google Search Grounding, Nano Banana 3 (`gemini-nano-banana-3`), Nano Banana Pro (`gemini-3-pro-image`) |
+| **Publication White Paper Studio** | Upgrades any research question into a multi-thousand-word cited white paper with **6 parallel Google-Search-grounded research tracks**, **single-pass `gemini-decision-1` Source Authority & Freshness Grading** (drops clickbait/SEO/stale citations before synthesis), **exact vector SVG charts**, **Nano Banana 3** editorial hero art & infographics, **Nano Banana Pro** architecture diagrams, **5 visual styles** (`Editorial`, `Consulting`, `Academic`, `Technical`, `Minimalist`), vector **PDF export**, and portable **Markdown + Assets `.zip`** bundles. | Gemini 3.1 Pro, `gemini-decision-1`, Google Search Grounding, Nano Banana 3 (`gemini-nano-banana-3`), Nano Banana Pro (`gemini-3-pro-image`) |
 | **Full-Paper M4A Audiobook Studio** | Splits an entire white paper into natural spoken chapters (zero prompt leak, citation-scrubbed), synthesizes in parallel, stitches PCM with chapter pauses, and encodes portable fast-start **M4A (AAC-LC)** audiobooks for offline playback and device download. | Gemini 3.8 Flash TTS (`gemini-3.8-flash-tts`), `ffmpeg`, chunked Firestore / GCS binary storage |
 | **Executive Google Slides Studio v2 & Brand Kit** | Turns any White Paper or Research Brief into a boardroom-grade **native widescreen (16:9) Google Slides deck** across **15 curated layouts**, **4 Deck Modes** (`Strategy`, `Executive`, `Keynote`, `Technical`), **2-Pass SCQA Critic**, cohesive **Visual Art Bible**, deterministic overflow solver, `ffmpeg` full-bleed cover-crop, on-demand **2400px SVG charts** (including **Waterfall bridges**), **2-Pass Multimodal Vision QA** (upgraded with calibrated **Gemini Decisions API `gemini-decision-1`**), **Speaker Notes**, and your WCAG-checked **Custom Brand Kit** — auto-filed in `Meeker Presentations`. | Gemini 3.1 Pro + `gemini-decision-1` QA, Nano Banana 3 & Pro, Google Slides API v1, Google Drive API v3 |
 | **Shareable Interactive Web Reader (`/r/:token`)** | Opt-in 256-bit cryptographically random, revocable, expiring public reader links for any White Paper — zero-JavaScript CSP-locked (`script-src 'none'`) responsive dark/light article with collapsible TOC, inline vector SVG charts & Nano Banana visuals, HTTP `206 Range` M4A audiobook player, ETag caching, and quick-open Google Slides CTA. | Cloud Run Zero-JS HTML Renderer, Strict CSP, HTTP Range Streaming |
@@ -143,14 +143,14 @@ flowchart TB
     subgraph CLOUD["Google Cloud Run (cloud/) — Express + TypeScript + @google/adk"]
         ORCH["ADK Orchestrator (SequentialAgent)<br/>Proofreader → Summarizer ∥ Intent Classifier → Chrono Resolver"]
         LIVESRV["Live Companion Proxy (/ws/live)<br/>14 Non-Blocking Tools + Device EventKit RPC"]
-        WPENG["White Paper Studio<br/>6-Track Search → 3.1 Pro Author → Nano Banana 3/Pro + SVG Charts"]
-        SLIDES["Google Slides Studio<br/>Storyboard → Nano Banana Visuals → Slides API v1 + Speaker Notes"]
+        WPENG["White Paper Studio<br/>6-Track Search → Decisions Source Grader → 3.1 Pro → Nano Banana + SVG"]
+        SLIDES["Google Slides Studio<br/>Storyboard → Nano Banana → Slides API v1 → Decisions Vision QA"]
         AUDIO["Full-Paper Audio Studio<br/>Parallel Gemini TTS → PCM Stitch → ffmpeg M4A"]
         WS["Google Workspace Tools<br/>Calendar · Tasks · Drive · Docs · Slides"]
     end
 
     subgraph GCP["Google Cloud & Firebase Platform"]
-        VERTEX["Vertex AI<br/>Gemini 3.8 Flash · 3.1 Pro · 3.8 Live · TTS<br/>Nano Banana 3 & Pro · Memory Bank"]
+        VERTEX["Vertex AI + Gemini Decisions API<br/>Gemini 3.8 Flash · 3.1 Pro · 3.8 Live · TTS · gemini-decision-1<br/>Nano Banana 3 & Pro · Memory Bank"]
         FS["Cloud Firestore + Firebase Auth<br/>users/{uid}/sessions, actionItems, researchReports, memories"]
         GWS["Google Workspace<br/>Calendar · Tasks · Drive · Docs · Slides"]
     end
@@ -210,6 +210,8 @@ Start the local dev backend at `http://127.0.0.1:8080`:
 cp cloud/.env.example cloud/.env
 make cloud-dev
 ```
+
+> **Optional — Enable Gemini Decisions API (`gemini-decision-1`):** Set `GEMINI_API_KEY` (from [Google AI Studio](https://aistudio.google.com/apikey)) in `cloud/.env` (or your Cloud Run env vars) to enable zero-output-token calibrated probability gating for **Slides Visual QA**, **White Paper Source Authority Grading**, **Autonomy Consent Gating**, and **Live Meeting Chunk Triage** (automatically falls back to Vertex AI when unset). Verify end-to-end live accuracy anytime with `cd cloud && npm run bench:decisions`.
 
 ### 2. Configure Your Personal iOS Overrides (Gitignored)
 
@@ -277,15 +279,15 @@ Paste your new `https://meeker-cloud-....run.app` URL into **Meeker → Settings
 meeker/
 ├── cloud/                  # Node.js 22 / TypeScript / Express / @google/adk Cloud Run backend
 │   ├── src/agents/         # Scribant-inspired ADK SequentialAgent + ParallelAgent orchestrator & skills
-│   ├── src/services/       # Live Companion, White Paper Studio, Google Slides Studio, TTS Audio,
-│   │                       #   SVG Charts, HTML Renderer, Workspace Tools, Firestore, Memory Bank
+│   ├── src/services/       # Live Companion, White Paper Studio, Google Slides Studio, Decisions API,
+│   │                       #   TTS Audio, SVG Charts, HTML Renderer, Workspace Tools, Firestore, Memory Bank
 │   └── Dockerfile          # Multi-stage container with ffmpeg + librsvg2-bin (rsvg-convert)
 ├── ios/                    # Native Swift 6 / SwiftUI iOS 18+ app + WidgetKit + App Intents
 │   ├── Config/             # Base.xcconfig + Local.xcconfig.example (Local.xcconfig is gitignored)
 │   ├── Meeker/             # App views, Live Voice/Camera engine, EventKit bridge, PDF/Audio/Auth services
 │   ├── MeekerWidgets/      # Home Screen, Lock Screen, Control Center & Dynamic Island Live Activities
 │   ├── SharedIntents/      # Shared AppIntents powering Widgets & Siri Shortcuts
-│   ├── Packages/MeekerCore/# Platform-independent Swift 6 domain models, API client, sync merger & 58 tests
+│   ├── Packages/MeekerCore/# Platform-independent Swift 6 domain models, API client, sync merger & 64 tests
 │   └── project.yml         # Canonical XcodeGen spec
 ├── firebase/               # Firestore security rules, composite indexes & Firebase config
 ├── terraform/              # Infrastructure-as-Code for GCP APIs, Firestore, IAM & Artifact Registry

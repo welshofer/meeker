@@ -68,14 +68,14 @@ All long-running creative studios run as **non-blocking background cloud jobs** 
 ```mermaid
 flowchart TB
     REQ["POST /api/research/:itemId/whitepaper"] --> PLAN["Stage 1: Editorial Architect"]
-    PLAN --> SEARCH["Stage 2: 6 Parallel Grounded Search Tracks<br/>+ Redirect Resolution + Authority Ranking"]
+    PLAN --> SEARCH["Stage 2: 6 Parallel Grounded Search Tracks<br/>+ Redirect Resolution + Decisions API Authority Grading"]
     SEARCH --> WRITE["Stage 3: Gemini 3.1 Pro Lead Author<br/>(Markdown + KPIs + Figure Slot Contracts)"]
     WRITE --> ART["Stage 4: Hybrid Visual Studio<br/>• Nano Banana 3: Cover, Infographics, Photos<br/>• Nano Banana Pro: Architecture Diagrams<br/>• chart-svg.ts: Exact Vector SVG Charts"]
     ART --> STORE["Persist Report + Binary Blobs<br/>(350 KB Independent Chunks or GCS)"]
     STORE --> PREWARM["Stage 5: Pre-Warm Summary Audio (TTS)"]
 
     STORE --> GDOC["POST .../google-doc<br/>rsvg-convert + ffmpeg → Native Google Doc + Drive Visuals"]
-    STORE --> GSLIDES["POST .../google-slides<br/>Storyboard → 3–4 Nano Banana Visuals → Ephemeral /api/slides/media/:token<br/>→ Google Slides API v1 (10 Layouts + Speaker Notes) → Meeker Presentations"]
+    STORE --> GSLIDES["POST .../google-slides<br/>Storyboard → Nano Banana + 2400px SVG → Ephemeral /api/slides/media/:token<br/>→ Google Slides API v1 (15 Layouts) → Decisions Vision QA → Meeker Presentations"]
     STORE --> AUDIO["POST .../audio<br/>Chapter Split → Parallel Gemini TTS → PCM Stitch → ffmpeg M4A"]
 ```
 
@@ -84,6 +84,15 @@ Google Slides API `createImage` requires Google's backend to fetch each image ov
 1. Each slide visual (Nano Banana 3/Pro or 1800px rasterized SVG chart) is saved under `users/{uid}/researchReports/{reportId}/assets/{assetId}`.
 2. `slides-studio.ts` mints a 256-bit cryptographically random token in Firestore (`ephemeral_slide_media/{token}`) with a 15-minute TTL.
 3. Google Slides' image fetcher calls `GET /api/slides/media/:token` (unauthenticated read-only route validated strictly against `/^[a-f0-9]{48}$/` and `expiresAt > Date.now()`), ingests the image bytes permanently into Google's presentation storage, and `slides-studio.ts` immediately deletes every token in its `finally` block.
+
+### Calibrated Decision Layer (`cloud/src/services/decisions.ts`)
+When `GEMINI_API_KEY` is configured (opt-in; zero client changes required), Meeker uses the **Gemini Decisions API (`gemini-decision-1`)** over `@google/genai` (`vertexai: false, apiVersion: "v1beta"`) for zero-output-token calibrated probability gates across four server-side hot paths:
+1. **Multimodal Google Slides Vision QA (`evaluateSlideThumbnailsWithDecisions`):** Runs 6 parallel binary/choice/rubric questions per high-res slide thumbnail (`has_text_overflow`, `has_element_collision`, `has_visual_crop_issue`, `has_contrast_issue`, `recommended_fix`, `polish_score 0..4`) to drive deterministic `batchUpdate` geometry patches.
+2. **Single-Pass White Paper Source Grading (`gradeResearchSourcesWithDecisions`):** Grades up to 32 candidate citations in one call (`authority 0..3`, `relevance 0..3`, `is_stale_or_fluff`) to drop low-authority/SEO links before Lead Author synthesis.
+3. **Autonomy Consent Gate (`evaluateAutonomyGateWithDecisions`):** Distinguishes explicit commands from ambient speech or STT artifacts before auto-executing under `Consent` mode.
+4. **Live Meeting Chunk Triage (`triageMeetingChunkWithDecisions`):** Skips heavy generative extraction on small-talk/filler 25-second chunks while flagging decisions, action items, and open questions in ~250 ms.
+
+When `GEMINI_API_KEY` is omitted, every call falls back cleanly to Vertex AI / deterministic heuristics. Validate end-to-end live accuracy locally with `cd cloud && npm run bench:decisions`.
 
 ### How Large Audiobooks Avoid Firestore Limits
 `FirestoreStore.saveWhitePaperAssetBlob` (`cloud/src/services/firebase.ts`) supports:
@@ -116,7 +125,7 @@ All `/api/*` endpoints (except `/healthz`, `/api/health`, `/api/config`, `/api/o
 
 | Method & Path | Purpose |
 | :--- | :--- |
-| `GET /healthz`, `GET /api/health` | Liveness, model config, Firestore readiness, memory RSS & uptime. |
+| `GET /healthz`, `GET /api/health` | Liveness, model config, `decisionsApiEnabled` status, Firestore readiness, memory RSS & uptime. |
 | `GET /api/config` | Public runtime config (active models, voice list, Memory Bank ID, OAuth client ID). |
 | `GET /api/openapi.json` | Machine-readable OpenAPI 3.1 specification. |
 | `POST /api/live` | Streaming NDJSON capture (`proof` → `summary` → `plan` + optional edit reconciliation). |
