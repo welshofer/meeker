@@ -188,7 +188,11 @@ export async function askAgent(
       if (ev.errorCode && String(ev.errorCode).toUpperCase() !== "STOP") errEvent = ev;
       const t = ev.content?.parts?.map((p: any) => p.text).filter(Boolean).join("") ?? "";
       if (t) out = t;
-      if (ev.groundingMetadata) grounding = ev.groundingMetadata;
+      if (ev.groundingMetadata?.groundingChunks?.length) {
+        grounding = ev.groundingMetadata;
+      } else if (ev.groundingMetadata && !grounding) {
+        grounding = ev.groundingMetadata;
+      }
     }
     if (!errEvent) return { text: out, grounding };
 

@@ -227,7 +227,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.1.1",
+  version: "2.1.2",
   store: store.backend,
   firebaseReady,
   decisionsApiEnabled: isDecisionsApiEnabled(),
@@ -247,7 +247,7 @@ app.get("/api/openapi.json", (_req, res) => { res.json(buildOpenApiSpec(MODEL));
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.1.1",
+    version: "2.1.2",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,

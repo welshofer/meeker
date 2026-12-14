@@ -3115,14 +3115,12 @@ final class MeekerAppModel {
                !existing.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return existing
             }
-            let bodyMd = [
-                item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
-                item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
-                item.notes.trimmingCharacters(in: .whitespacesAndNewlines),
-            ]
-            .compactMap { $0 }
-            .first(where: { $0.count >= 40 })
-            guard let bodyMd else { return nil }
+            // Only hydrate from real completed research (`detailedAnswer`), NEVER from `item.notes`
+            // (passing a short deliverable brief as `markdown` skips fresh Stage 0 Google Search grounding!).
+            guard let bodyMd = item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  bodyMd.count >= 40 else {
+                return nil
+            }
             let wc = max(1, bodyMd.split(whereSeparator: \.isWhitespace).count)
             return WhitePaperReport(
                 id: targetReportId,
