@@ -1,0 +1,240 @@
+<div align="center">
+
+<img src="docs/assets/meeker-icon.png" alt="Meeker App Icon" width="160" style="border-radius: 36px;" />
+
+# Meeker
+
+### Native iOS 18+ Voice-to-Action Companion, Live Multimodal Co-Pilot, Research White Paper & Google Slides Studio — Powered by Google ADK, Gemini, Nano Banana, Vertex AI & Firebase
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-D97706?style=for-the-badge)](LICENSE)
+[![Platform](https://img.shields.io/badge/iOS-18%2B_%7C_Swift_6-0F2942?style=for-the-badge&logo=apple&logoColor=white)](ios/)
+[![Backend](https://img.shields.io/badge/Google_Cloud_Run-ADK_%2B_Vertex_AI-1D4ED8?style=for-the-badge&logo=googlecloud&logoColor=white)](cloud/)
+[![Inspired By](https://img.shields.io/badge/Built_On-milesLV%2FScribant--Agent-0F766E?style=for-the-badge&logo=github)](https://github.com/milesLV/Scribant-Agent)
+
+[Full Capabilities Guide](docs/CAPABILITIES.md) · [Architecture & API Reference](docs/ARCHITECTURE.md) · [Zero-to-Production Setup](docs/SETUP.md) · [Security Policy](SECURITY.md)
+
+</div>
+
+---
+
+## Standing on the Shoulders of Giants — Gratitude to the Google Team Behind Scribant-Agent
+
+**Meeker would not exist without [`milesLV/Scribant-Agent`](https://github.com/milesLV/Scribant-Agent) and the extraordinary folks at Google who built and open-sourced it.**
+
+When we first opened [`milesLV/Scribant-Agent`](https://github.com/milesLV/Scribant-Agent) — crafted by **Miles ([@milesLV](https://github.com/milesLV))**, **Luis Sala ([@LuisSala](https://github.com/LuisSala))**, and **Laxmi ([@laxmi-genai](https://github.com/laxmi-genai))** — it immediately stood out as one of the cleanest, smartest, most thoughtfully architected real-world examples of agentic AI engineering anywhere on GitHub:
+
+- **Masterclass in Google ADK Composition:** Composing a single `@google/adk` `SequentialAgent` + `ParallelAgent` orchestrator (`proofreader → correction_applier → [live_summarizer ∥ intent_classifier] → plan_resolver`) that streams each stage back over newline-delimited JSON the instant it finishes — so fast stages never wait on slower ones, and every route shares one canonical pipeline that can never drift.
+- **Pragmatic Hybrid Determinism:** Pairing Gemini's semantic reasoning with rock-solid deterministic guardrails — disfluency-safe proofreading verification, 40-word rolling intent windows, `chrono-node` temporal resolution, and Zod-schema-backed Google Workspace action registries.
+- **Effortless Memory & Zero-Secret Design:** Injecting Vertex AI Memory Bank context cleanly via `beforeModelCallback` and authenticating seamlessly through Google Cloud Application Default Credentials (ADC) with zero hardcoded API keys.
+- **Human-Centered Autonomy:** Treating voice capture as a calm, natural stream of consciousness where AI quietly organizes your life without hijacking it.
+
+**Huge, heartfelt thanks to Miles, Luis, Laxmi, and the broader Google Cloud, Google ADK, Gemini, Vertex AI, and Nano Banana teams** for building tools and reference architectures that are genuinely joyful to learn from and build upon. Meeker takes that brilliant Scribant-Agent foundation and expands it into a full native iOS 18+ ecosystem — interactive widgets, Live Activities, Siri Shortcuts, bidirectional Gemini Live Voice + Camera chat, two-way Apple Reminders & Calendar integration, a publication-grade Nano Banana White Paper Studio, Full-Paper M4A Audiobooks, and an Executive Google Slides Studio — and gives all of it right back to the open-source community under the Apache 2.0 license.
+
+---
+
+## Meet Meeker
+
+Speak a messy brain dump, hold a real-time voice + camera conversation, ask a deep research question, or check off tasks right from your Lock Screen. Meeker turns unfiltered human thought into organized reality across **Apple Calendar, Apple Reminders, Google Calendar, Google Tasks, Google Docs, Google Slides, Google Drive, PDF white papers, and offline audiobooks** — with an adaptive split-screen UI engineered for iPhone, iPad, and wide/foldable landscape displays.
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center"><img src="docs/assets/meeker-icon.png" width="96" alt="Light Icon" /><br/><sub><b>Light Mode</b></sub></td>
+    <td align="center"><img src="docs/assets/meeker-icon-dark.png" width="96" alt="Dark Icon" /><br/><sub><b>Dark Mode</b></sub></td>
+    <td align="center"><img src="docs/assets/meeker-icon-tinted.png" width="96" alt="Tinted Icon" /><br/><sub><b>iOS 18 Tinted</b></sub></td>
+  </tr>
+</table>
+</div>
+
+---
+
+## At-a-Glance Capabilities
+
+> See **[docs/CAPABILITIES.md](docs/CAPABILITIES.md)** for the exhaustive, screen-by-screen and tool-by-tool breakdown of every single feature.
+
+| Pillar | What Meeker Does | Powered By |
+| :--- | :--- | :--- |
+| **Voice Capture Studio** | Real-time streaming dictation with live audio waveform monitor, on-device + Gemini Cloud STT, instant disfluency-safe proofreading, rolling outline summary, automatic Calendar / Task / Research extraction, undo snapshots, and quick templates. | Google ADK (`SequentialAgent` + `ParallelAgent`), Gemini 3.8 Flash, Cloud STT, `chrono-node` |
+| **Live Voice & Vision Co-Pilot** | Low-latency duplex voice conversation with echo-safe half-duplex gating, selectable Gemini voices (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`), live rear/front **Camera "Point & Organize"** (scan whiteboards, flyers, receipts), and **13 non-blocking live tools**. | Gemini Live API (`gemini-3.8-live`) over `/ws/live` WebSockets, Live Camera JPEG streaming |
+| **Publication White Paper Studio** | Upgrades any research question into a multi-thousand-word cited white paper with **6 parallel Google-Search-grounded research tracks**, **exact vector SVG charts**, **Nano Banana 3** editorial hero art & infographics, **Nano Banana Pro** architecture diagrams, **5 visual styles** (`Editorial`, `Consulting`, `Academic`, `Technical`, `Minimalist`), vector **PDF export**, and portable **Markdown + Assets `.zip`** bundles. | Gemini 3.1 Pro, Google Search Grounding, Nano Banana 3 (`gemini-nano-banana-3`), Nano Banana Pro (`gemini-3-pro-image`) |
+| **Full-Paper M4A Audiobook Studio** | Splits an entire white paper into natural spoken chapters (zero prompt leak, citation-scrubbed), synthesizes in parallel, stitches PCM with chapter pauses, and encodes portable fast-start **M4A (AAC-LC)** audiobooks for offline playback and device download. | Gemini 3.8 Flash TTS (`gemini-3.8-flash-tts`), `ffmpeg`, chunked Firestore / GCS binary storage |
+| **Executive Google Slides Studio** | Turns any White Paper or Research Brief into a **10–12 slide native widescreen (16:9) Google Slides deck** across **10 curated layouts** (Hero Cover, 4-KPI Summary, Section Divider, Split Visual L/R, Full Visual Showcase, 3 Pillars, Native Styled Table, Execution Roadmap, Closing Takeaways + Sources), **3–4 bespoke Nano Banana visuals**, rasterized SVG charts, native Google Fonts, and **Speaker Notes** — saved automatically into `Meeker Presentations` in Google Drive. | Gemini 3.1 Pro Storyboard Architect, Nano Banana 3 & Pro, Google Slides API v1, Google Drive API v3 |
+| **Google Docs & Drive Export** | Exports any White Paper with all inline visuals (1600px rasterized SVG charts + optimized Nano Banana images) directly into a native editable **Google Doc** plus a full-resolution **`Visual Assets`** Drive subfolder, returning live one-tap links. | Google Drive API v3 (`drive.file` narrow scope), `rsvg-convert`, `ffmpeg` |
+| **Two-Way Apple Reminders & Calendar** | Reads **all** Apple Reminders lists & calendars on device, defaults day-to-day UI and Live Voice context to **Today only** (due today, overdue, or `"Today"` list), supports on-demand list browsing & Q&A, and performs **atomic multi-item batch writes** (e.g., *"create a dinner recipe"* → *"add that to my grocery list as tasks"*) with curly/straight apostrophe fuzzy list matching and live `EKEventStoreChanged` sync. | Apple EventKit, WebSocket Device Tool RPC (`device_tool_request` / `device_tool_response`) |
+| **Interactive Widgets, Live Activities & Siri** | Home Screen Action Hub (`S/M/L`), Quick Brain Dump (`S/M`), Lock Screen (`Circular/Rectangular/Inline`), Control Center / Action Button widget, **Dynamic Island Live Activity** with reactive waveform & timer, and **4 Siri Shortcuts** (`CaptureThought`, `AskMemory`, `TodayBriefing`, `QuickAddTask`). | WidgetKit, App Intents, ActivityKit, POSIX `flock()` cross-process App Group store |
+| **Second Brain Memory & ADK Telemetry** | Persistent semantic memory across every session, instant natural-language Q&A over past thoughts, automatic topic clustering, Weekly Executive Digest PDF, Full Archive Markdown export, zero-secret JSON backups, and live **ADK Event Stream** observability. | Vertex AI Memory Bank + Cloud Firestore mirror, `@google/adk` Events |
+| **Single-Source-of-Truth Sync & Offline Engine** | Cloud Firestore authoritative sync with monotonic deletion tombstones (eliminating task resurrection), cross-process `flock()` locking + `stateVersion` optimistic concurrency between App & Widgets, offline mutation replay queue, and deterministic on-device fallback parser. | Cloud Firestore, Firebase Auth, iOS Shared Keychain Access Group |
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart TB
+    subgraph IOS["iPhone / iPad / Duo Landscape — Native SwiftUI (Swift 6, iOS 18+)"]
+        APP["Meeker App<br/>Capture · Today · Memory · Settings"]
+        LIVEUI["Live Voice & Camera Co-Pilot<br/>Half-Duplex Echo Gate · 16kHz PCM · Vision"]
+        WPUI["Research Studio Sheet<br/>MarkdownUI · Vector PDF · Google Docs · Slides · M4A Audio"]
+        WIDGETS["Widgets & Siri<br/>Action Hub · Lock Screen · Control Center · Dynamic Island"]
+        EK["Apple EventKit Bridge<br/>Calendar + Full Multi-List Reminders (Today-First)"]
+        STORE["Shared App Group Store (flock)<br/>+ Shared Keychain Access Group"]
+
+        APP <--> STORE
+        WIDGETS <--> STORE
+        APP <--> EK
+        LIVEUI <--> EK
+        APP --> WPUI
+        APP --> LIVEUI
+    end
+
+    subgraph CLOUD["Google Cloud Run (cloud/) — Express + TypeScript + @google/adk"]
+        ORCH["ADK Orchestrator (SequentialAgent)<br/>Proofreader → Summarizer ∥ Intent Classifier → Chrono Resolver"]
+        LIVESRV["Live Co-Pilot Proxy (/ws/live)<br/>13 Non-Blocking Tools + Device EventKit RPC"]
+        WPENG["White Paper Studio<br/>6-Track Search → 3.1 Pro Author → Nano Banana 3/Pro + SVG Charts"]
+        SLIDES["Google Slides Studio<br/>Storyboard → Nano Banana Visuals → Slides API v1 + Speaker Notes"]
+        AUDIO["Full-Paper Audio Studio<br/>Parallel Gemini TTS → PCM Stitch → ffmpeg M4A"]
+        WS["Google Workspace Tools<br/>Calendar · Tasks · Drive · Docs · Slides"]
+    end
+
+    subgraph GCP["Google Cloud & Firebase Platform"]
+        VERTEX["Vertex AI<br/>Gemini 3.8 Flash · 3.1 Pro · 3.8 Live · TTS<br/>Nano Banana 3 & Pro · Memory Bank"]
+        FS["Cloud Firestore + Firebase Auth<br/>users/{uid}/sessions, actionItems, researchReports, memories"]
+        GWS["Google Workspace<br/>Calendar · Tasks · Drive · Docs · Slides"]
+    end
+
+    APP -- "HTTPS + NDJSON Stream<br/>Firebase Bearer + X-Meeker-Workspace-Token" --> ORCH
+    LIVEUI <-- "Bidirectional WebSocket (/ws/live)<br/>Audio · Camera JPEG · Device Tool RPC" --> LIVESRV
+    WPUI -- "Async Cloud Jobs + Polling" --> WPENG
+    WPUI -- "Google Slides API + Ephemeral Media" --> SLIDES
+    WPUI -- "M4A Stream & Offline Download" --> AUDIO
+
+    ORCH --> VERTEX
+    LIVESRV --> VERTEX
+    WPENG --> VERTEX
+    SLIDES --> VERTEX
+    AUDIO --> VERTEX
+
+    ORCH --> FS
+    LIVESRV --> FS
+    WPENG --> FS
+    SLIDES --> FS
+    AUDIO --> FS
+
+    WS --> GWS
+    SLIDES --> GWS
+    WPENG --> GWS
+    LIVESRV --> WS
+```
+
+---
+
+## Quick Start (5 Minutes)
+
+> Need every detail (Terraform, Vertex AI Memory Bank, OAuth iOS Client, Firebase Auth, Xcode signing)? Read **[docs/SETUP.md](docs/SETUP.md)**.
+
+### 1. Run Backend & Unit Tests Locally (Zero Credentials Required)
+
+```bash
+# Clone the repository
+git clone https://github.com/welshofer/meeker.git
+cd meeker
+
+# Install & verify Cloud Run backend (TypeScript + all 18 module self-checks + production bundle)
+make cloud-install
+make cloud-check
+cd cloud && npm run build && cd ..
+
+# Run all 58 MeekerCore Swift unit tests
+make ios-test
+
+# Verify iOS App + Widgets compile cleanly (no signing needed)
+make ios-build
+```
+
+Start the local dev backend at `http://127.0.0.1:8080`:
+
+```bash
+cp cloud/.env.example cloud/.env
+make cloud-dev
+```
+
+### 2. Configure Your Personal iOS Overrides (Gitignored)
+
+Meeker keeps all personal signing, server URLs, and OAuth config strictly outside git:
+
+```bash
+# 1. Create your gitignored local Xcode config
+cp ios/Config/Local.xcconfig.example ios/Config/Local.xcconfig
+# Edit ios/Config/Local.xcconfig with your Apple Team ID, Cloud Run URL, and reversed OAuth Client ID
+
+# 2. (Optional) Drop your Firebase config into place — copied automatically at build time if present
+# ios/Meeker/Resources/GoogleService-Info.plist
+```
+
+Open `ios/Meeker.xcodeproj` in **Xcode 16+** and press **Run** on Simulator or your iPhone. Even before connecting Google Cloud, Meeker works immediately in **Local Offline / Sandbox Mode** with on-device speech recognition, deterministic parsing, Apple Calendar/Reminders sync, and interactive widgets.
+
+### 3. Deploy to Your Own Google Cloud & Firebase Project
+
+```bash
+# Authenticate with Google Cloud
+gcloud auth login
+gcloud auth application-default login
+
+# Optional: Provision APIs, Firestore, Artifact Registry & least-privilege SA via Terraform
+cp terraform/terraform.tfvars.example terraform/terraform.tfvars
+terraform -chdir=terraform init && terraform -chdir=terraform apply
+
+# Optional: Create a Vertex AI Agent Engine Memory Bank
+make memory-bank
+
+# Deploy Cloud Run + Firestore Security Rules & Indexes
+GOOGLE_CLOUD_PROJECT=your-gcp-project-id \
+VERTEX_AI_AGENT_ENGINE_ID=your-agent-engine-id \
+make deploy
+```
+
+Paste your new `https://meeker-cloud-....run.app` URL into **Meeker → Settings → Cloud Run URL** (or `ios/Config/Local.xcconfig`) and tap **Connect Google Account**.
+
+---
+
+## Documentation Map
+
+| Guide | What's Inside |
+| :--- | :--- |
+| **[docs/CAPABILITIES.md](docs/CAPABILITIES.md)** | Exhaustive breakdown of every screen, affordance, widget, Siri shortcut, Live Voice/Camera tool, White Paper style, Nano Banana workflow, Google Slides layout, Audio Studio pipeline, and Apple Reminders/Calendar capability. |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Deep engineering diagrams, ADK agent graph, WebSocket Device RPC protocol, Google Slides ephemeral media architecture, single-source-of-truth Firestore sync model, and complete REST/WS API reference. |
+| **[docs/SETUP.md](docs/SETUP.md)** | Step-by-step setup & deployment playbook for Google Cloud, Vertex AI, Firebase Auth, Google Workspace OAuth (iOS PKCE), Xcode signing, App Groups, Keychain Access Groups, and troubleshooting. |
+| **[SECURITY.md](SECURITY.md)** | Defense-in-depth security model, zero-secret conventions, Keychain & Firestore tenant isolation, and vulnerability reporting. |
+| **[CONTRIBUTING.md](CONTRIBUTING.md)** | Local checks (`npm run check`, `swift test`), XcodeGen regeneration workflow, and PR checklist. |
+| **[NOTICE](NOTICE)** & **[LICENSE](LICENSE)** | Apache License 2.0 and formal attribution to `milesLV/Scribant-Agent` and Google's open-source ecosystem. |
+
+---
+
+## Repository Structure
+
+```text
+meeker/
+├── cloud/                  # Node.js 22 / TypeScript / Express / @google/adk Cloud Run backend
+│   ├── src/agents/         # Scribant-inspired ADK SequentialAgent + ParallelAgent orchestrator & skills
+│   ├── src/services/       # Live Co-Pilot, White Paper Studio, Google Slides Studio, TTS Audio,
+│   │                       #   SVG Charts, HTML Renderer, Workspace Tools, Firestore, Memory Bank
+│   └── Dockerfile          # Multi-stage container with ffmpeg + librsvg2-bin (rsvg-convert)
+├── ios/                    # Native Swift 6 / SwiftUI iOS 18+ app + WidgetKit + App Intents
+│   ├── Config/             # Base.xcconfig + Local.xcconfig.example (Local.xcconfig is gitignored)
+│   ├── Meeker/             # App views, Live Voice/Camera engine, EventKit bridge, PDF/Audio/Auth services
+│   ├── MeekerWidgets/      # Home Screen, Lock Screen, Control Center & Dynamic Island Live Activities
+│   ├── SharedIntents/      # Shared AppIntents powering Widgets & Siri Shortcuts
+│   ├── Packages/MeekerCore/# Platform-independent Swift 6 domain models, API client, sync merger & 58 tests
+│   └── project.yml         # Canonical XcodeGen spec
+├── firebase/               # Firestore security rules, composite indexes & Firebase config
+├── terraform/              # Infrastructure-as-Code for GCP APIs, Firestore, IAM & Artifact Registry
+├── scripts/                # One-command Cloud Run & Firestore deploy script
+└── docs/                   # Comprehensive guides + high-res Meeker Meerkat icon assets
+```
+
+---
+
+<div align="center">
+  <sub>Built with deep admiration for the Google engineers behind <a href="https://github.com/milesLV/Scribant-Agent"><b>Scribant-Agent</b></a>, Google ADK, Gemini, Nano Banana, Vertex AI, and Firebase.</sub><br/>
+  <sub>Licensed under the <a href="LICENSE">Apache License 2.0</a>.</sub>
+</div>

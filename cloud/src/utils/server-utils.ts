@@ -1,0 +1,822 @@
+// Deterministic server helpers — no LLM, no network. Self-check: tsx src/utils/server-utils.ts
+import assert from "node:assert/strict";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import * as chrono from "chrono-node";
+import type { AutonomyMode, Correction, Word } from "../types";
+
+export const CONFIDENCE_THRESHOLD = 0.7;
+
+// Coerce a model's raw text into parseable JSON: keep the outermost {...} (dropping code fences
+// and surrounding prose) and trailing commas. "{}" for empty input.
+export function cleanJsonString(rawText: string): string {
+  if (!rawText) return "{}";
+  let text = rawText.trim();
+  const objStart = text.indexOf("{"), objEnd = text.lastIndexOf("}");
+  if (objStart !== -1 && objEnd > objStart) text = text.slice(objStart, objEnd + 1);
+  return text.replace(/,\s*([}\]])/g, "$1");
+}
+
+export type ResearchDepth = "brief" | "deep" | "compare";
+
+// Build the structured executive research prompt shared by /api/search and action approvals.
+export function buildResearchPrompt(query: string, depth: ResearchDepth = "brief"): string {
+  const depthGuidance: Record<ResearchDepth, string> = {
+    brief: [
+      "Write a rich, beautifully structured GitHub-Flavored Markdown research brief (250-550 words) using:",
+      "- ## Overview (concise context & direct synthesis)",
+      "- ## Key Findings (bulleted list with **bold lead-ins**, concrete numbers, dates, locations, or specs)",
+      "- ## Comparison / Breakdown (include a clean Markdown table | Column | ... | whenever comparing options, places, products, prices, or timelines; otherwise use ### sub-sections)",
+      "- A standout callout blockquote (`> **Pro Tip:** ...` or `> **Bottom Line:** ...`)",
+      "- ## Recommendations & Next Steps (2-4 actionable bullets)",
+    ].join("\n"),
+    deep: [
+      "Write an exhaustive, executive-grade GitHub-Flavored Markdown deep-dive report (600-950 words) using:",
+      "- ## Executive Context (background, stakes, and latest developments)",
+      "- ## Detailed Analysis (organized into 2-3 ### subsections with concrete figures, dates, pricing, or technical specifics)",
+      "- ## Data & Comparison Table (Markdown table summarizing metrics, specs, or timeline milestones)",
+      "- ## Risks, Caveats & Trade-offs (callout blockquote `> **Watch Out:** ...` + concise bullets)",
+      "- ## Actionable Playbook (numbered step-by-step recommendations)",
+    ].join("\n"),
+    compare: [
+      "Write a decision-ready GitHub-Flavored Markdown comparison report (350-700 words) using:",
+      "- ## Quick Verdict (callout blockquote `> **Best Overall:** ...`)",
+      "- ## Side-by-Side Comparison (REQUIRED clean GFM Markdown table comparing top options across Price/Cost, Strengths, Trade-offs, and Best For)",
+      "- ## Option Breakdown (concise ### subsection per top contender with **Pros** and **Cons**)",
+      "- ## How to Choose (2-4 concrete decision rules)",
+    ].join("\n"),
+  };
+
+  const today = new Date().toISOString().slice(0, 10);
+  const year = today.slice(0, 4);
+
+  return [
+    `TODAY'S DATE: ${today}.`,
+    `Research and answer the following query thoroughly using live Google Search: "${query}"`,
+    `Prioritize current ${year} releases, official documentation, and verified primary sources over outdated articles.`,
+    "",
+    "Respond in EXACTLY this two-part format:",
+    "CONDENSED: <1-2 crisp, high-signal sentences summarizing the direct answer with key specifics>",
+    "DETAILED:",
+    `<${depthGuidance[depth]}`,
+    "Do NOT wrap the Markdown report in triple backtick code fences.>",
+  ].join("\n");
+}
+
+// Split a grounded search answer into a 1-2 sentence condensed tier and a rich Markdown in-depth tier.
+export function splitTiers(raw: string): { condensed: string; inDepth: string } {
+  const text = (raw || "").trim();
+  if (!text) return { condensed: "", inDepth: "" };
+
+  const cond = text.match(/(?:^|\n)\s*(?:#{1,3}\s*)?(?:\*\*)?CONDENSED(?:\*\*)?:(?:\*\*)?\s*([\s\S]*?)(?=\n\s*(?:#{1,3}\s*)?(?:\*\*)?DETAILED(?:\*\*)?:|$)/i);
+  const det = text.match(/(?:^|\n)\s*(?:#{1,3}\s*)?(?:\*\*)?DETAILED(?:\*\*)?:(?:\*\*)?\s*([\s\S]*)$/i);
+
+  const stripMdFence = (s: string) =>
+    s.trim().replace(/^```(?:markdown|md)?\s*\n/i, "").replace(/\n```\s*$/i, "").trim();
+
+  const condensed = (cond?.[1] || "")
+    .replace(/\s+/g, " ")
+    .trim() || text.split(/(?<=[.!?])\s+/)[0] || text;
+  const inDepth = stripMdFence(det?.[1] || text);
+  return { condensed, inDepth };
+}
+
+// Sanitize request-supplied identifiers so they are safe as Firestore doc IDs or path segments.
+export const safeSeg = (s: unknown, fallback: string): string =>
+  (typeof s === "string" ? s : "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || fallback;
+
+const pad = (n: number) => String(n).padStart(2, "0");
+
+export function hourBucket(d: Date): string {
+  return path.join(String(d.getUTCFullYear()), pad(d.getUTCMonth() + 1), pad(d.getUTCDate()), pad(d.getUTCHours()));
+}
+
+const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+// Resolve the date/time in a natural-language phrase against a reference ISO time using chrono-node.
+export function resolveDate(phrase: string, referenceISO: string) {
+  if (!phrase) return null;
+  const ref = new Date(referenceISO);
+  const now = isNaN(ref.getTime()) ? new Date() : ref;
+
+  const end = phrase.match(/\bend of (?:the |this |next )?(week|month)\b/i);
+  if (end) {
+    const next = /\bnext\b/i.test(end[0]);
+    const d = new Date(now);
+    if (end[1].toLowerCase() === "month") d.setMonth(d.getMonth() + (next ? 2 : 1), 0);
+    else d.setDate(d.getDate() + ((5 - d.getDay() + 7) % 7) + (next ? 7 : 0)); // Friday
+    return { date: ymd(d), hour: null, minute: null, endDate: null, endHour: null, endMinute: null, meridiemKnown: false };
+  }
+
+  const parsed = chrono.parse(phrase, now, { forwardDate: true })[0];
+  const c = parsed?.start;
+  if (!c) return null;
+  if (!c.isCertain("day") && !c.isCertain("weekday")) return null;
+  const y = c.get("year"), mo = c.get("month"), d = c.get("day");
+  if (y == null || mo == null || d == null) return null;
+  const timed = c.isCertain("hour");
+
+  const e = parsed.end;
+  const endTimed = !!e?.isCertain("hour");
+  return {
+    date: `${y}-${pad(mo)}-${pad(d)}`,
+    hour: timed ? c.get("hour") : null,
+    minute: timed ? (c.get("minute") ?? 0) : null,
+    endDate: e ? `${e.get("year") ?? y}-${pad(e.get("month") ?? mo)}-${pad(e.get("day") ?? d)}` : null,
+    endHour: endTimed ? e!.get("hour") : null,
+    endMinute: endTimed ? (e!.get("minute") ?? 0) : null,
+    meridiemKnown: c.isCertain("meridiem"),
+  };
+}
+
+function pickHour(hour: number, meridiemKnown: boolean | undefined, modelTime: string | undefined): number {
+  if (meridiemKnown || hour === 0 || hour > 12) return hour;
+  const modelHour = modelTime ? Number(modelTime.slice(0, 2)) : NaN;
+  if (!isNaN(modelHour) && modelHour % 12 === hour % 12) return modelHour;
+  return hour <= 6 ? hour + 12 : hour;
+}
+
+// Deterministic date pass over a raw classifier plan.
+export function resolvePlanDates(plan: any, refISO: string): any {
+  if (!plan || typeof plan !== "object") return plan;
+  for (const evt of plan.calendarEvents || []) {
+    const r = resolveDate(evt.sourceText || "", refISO);
+    if (!r) continue;
+    const modelStart = String(evt.start || "").match(/T(\d{2}:\d{2}:\d{2})/)?.[1];
+    const startHour = r.hour != null ? pickHour(r.hour, r.meridiemKnown, modelStart) : null;
+    const timeOfDay = evt.allDay
+      ? "00:00:00"
+      : startHour != null
+        ? `${pad(startHour)}:${pad(r.minute ?? 0)}:00`
+        : (modelStart ?? "09:00:00");
+    evt.start = `${r.date}T${timeOfDay}`;
+    if (evt.allDay) {
+      evt.end = `${r.endDate || r.date}T00:00:00`;
+    } else if (r.endHour != null) {
+      const endDate = r.endDate || r.date;
+      let endHour = r.endHour;
+      if (!r.meridiemKnown && startHour != null && startHour >= 12 && endHour < 12) endHour += 12;
+      evt.end = `${endDate}T${pad(endHour)}:${pad(r.endMinute ?? 0)}:00`;
+    } else {
+      const modelEnd = String(evt.end || "").match(/T(\d{2}:\d{2}:\d{2})/)?.[1];
+      const e = new Date(evt.start);
+      e.setMinutes(e.getMinutes() + 30);
+      evt.end = modelEnd && modelEnd !== timeOfDay
+        ? `${r.date}T${modelEnd}`
+        : `${ymd(e)}T${pad(e.getHours())}:${pad(e.getMinutes())}:00`;
+    }
+  }
+  for (const task of plan.tasks || []) {
+    if (!task.dueDate) continue;
+    const r = resolveDate(task.sourceText || "", refISO);
+    if (r) task.dueDate = r.date;
+  }
+  if (plan.calendarEvents) {
+    plan.calendarEvents = (Array.isArray(plan.calendarEvents) ? plan.calendarEvents : []).filter(
+      (e: any) => e?.start && String(e.start).trim() && !String(e.start).includes("undefined"),
+    );
+  }
+  return plan;
+}
+
+// Apply proofreader token corrections left-to-right preserving glued punctuation.
+export function applyCorrections(
+  base: string,
+  words: Pick<Word, "text" | "start" | "end">[],
+  corrections: Correction[],
+): { text: string } {
+  const looseEq = (a: string, b: string) => a.replace(/\W/g, "").toLowerCase() === b.replace(/\W/g, "").toLowerCase();
+  const edits = corrections
+    .map(c => ({ c, w: words[c.index] }))
+    .filter(e => e.w && looseEq(e.w.text, e.c.from))
+    .sort((a, b) => a.w.start - b.w.start);
+
+  let text = base;
+  let shift = 0;
+  for (const { c, w } of edits) {
+    const lead = /^[^0-9A-Za-z]/.test(c.to) ? "" : w.text.match(/^[^0-9A-Za-z]+/)?.[0] ?? "";
+    const trail = /[^0-9A-Za-z]$/.test(c.to) ? "" : w.text.match(/[^0-9A-Za-z]+$/)?.[0] ?? "";
+    let from = w.start, to = w.end, replacement = lead + c.to + trail;
+    if (c.to === "") {
+      if (lead || trail) continue;
+      if (base[from - 1] === " ") from -= 1;
+      else if (base[to] === " ") to += 1;
+      replacement = "";
+    }
+    text = text.slice(0, from + shift) + replacement + text.slice(to + shift);
+    shift += replacement.length - (to - from);
+  }
+  return { text };
+}
+
+// Consent gate: decides whether an extracted action item may execute automatically without a tap.
+export function isAutoExecutable(
+  item: { status: string; uncertain?: boolean; explicitCommand?: boolean },
+  mode: AutonomyMode,
+  allowUncertain: boolean,
+): boolean {
+  if (mode === "manual") return false;
+  if (item.status !== "pending") return false;
+  if (mode === "auto") return allowUncertain || !item.uncertain;
+  return !!item.explicitCommand && !item.uncertain;
+}
+
+// ---- Plan-merge (identity-based merging across live ticks) -----------------
+
+export type PlanList = "calendarEvents" | "tasks" | "searchQueries";
+
+const normalizeText = (s?: string) =>
+  (s || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+
+const FILLER = new Set("a an the my our your this that some it to of for and on at in with about".split(" "));
+
+const contentWords = (s: string): string[] => {
+  const all = s.split(" ").filter(Boolean);
+  const kept = all.filter(w => !FILLER.has(w));
+  return kept.length ? kept : all;
+};
+
+export function isSameishText(a?: string, b?: string): boolean {
+  const n1 = normalizeText(a), n2 = normalizeText(b);
+  if (!n1 || !n2) return false;
+  if (n1 === n2) return true;
+  if (n1.length > 15 && n2.length > 15 && (n1.includes(n2) || n2.includes(n1))) return true;
+  const w1 = new Set(contentWords(n1)), w2 = new Set(contentWords(n2));
+  const shared = [...w1].filter(w => w2.has(w)).length;
+  const union = new Set([...w1, ...w2]).size;
+  return union > 0 && shared / union >= 0.65;
+}
+
+export function isSameItem(list: PlanList, a: any, b: any): boolean {
+  if (!a || !b) return false;
+  if (a.sourceText && b.sourceText && isSameishText(a.sourceText, b.sourceText)) return true;
+  if (list === "searchQueries") {
+    return isSameishText(a.query ?? a.title, b.query ?? b.title);
+  }
+  return isSameishText(a.title, b.title);
+}
+
+const isSettled = (item: any) => !!item?.status && item.status !== "pending";
+const REFINABLE = new Set(["scheduled", "created"]);
+
+export function mergeList<T>(list: PlanList, incoming: T[], prev: T[]): T[] {
+  const carried = new Set<T>();
+  const merged: any[] = [];
+
+  for (const raw of incoming) {
+    const item = Object.fromEntries(Object.entries(raw as any).filter(([, v]) => v !== undefined));
+    const match: any = prev.find(p => !carried.has(p) && isSettled(p) && isSameItem(list, p, item));
+    if (match) carried.add(match);
+    const row = !match
+      ? { ...item, status: "pending" }
+      : REFINABLE.has(match.status)
+        ? { ...match, ...item, status: match.status }
+        : { ...item, ...match };
+    if (!merged.some(m => isSameItem(list, m, row))) merged.push(row);
+  }
+
+  for (const p of prev) {
+    if (isSettled(p) && !carried.has(p) && !merged.some(m => isSameItem(list, m, p))) merged.push(p);
+  }
+
+  return merged as T[];
+}
+
+// Token estimation & context compaction metrics
+export function estimateTokens(text: string): number {
+  const trimmed = text?.trim();
+  if (!trimmed) return 0;
+  const byChars = Math.ceil(trimmed.length / 3.8);
+  const byWords = Math.ceil(trimmed.split(/\s+/).length * 1.3);
+  return Math.max(1, Math.round((byChars + byWords) / 2));
+}
+
+export function computeCompaction(rawText: string, summaryText: string) {
+  const rawTokens = estimateTokens(rawText);
+  const compactedTokens = estimateTokens(summaryText);
+  const savedTokens = Math.max(0, rawTokens - compactedTokens);
+  const ratioPercent = rawTokens > 0 ? Math.min(99.9, Number(((savedTokens / rawTokens) * 100).toFixed(1))) : 0;
+  return { rawTokens, compactedTokens, savedTokens, ratioPercent };
+}
+
+export function stripSpeakerLabels(text: string): string {
+  return text.replace(/^[ \t]*Speaker\s*\d+\s*:[ \t]*/gim, "").trim();
+}
+
+export const SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "Permissions-Policy": "camera=(), geolocation=()",
+});
+
+export const PRIVATE_CACHE_CONTROL = "no-store, no-cache, must-revalidate, private";
+
+export function applySecurityHeaders(
+  setHeader: (name: string, value: string) => void,
+  isPrivateApi = false,
+): void {
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    setHeader(k, v);
+  }
+  if (isPrivateApi) {
+    setHeader("Cache-Control", PRIVATE_CACHE_CONTROL);
+  }
+}
+
+export interface MemoryArchiveStats {
+  sessionCount: number;
+  totalWords: number;
+  rawTokensEstimate: number;
+  compactedTokensEstimate: number;
+  savedTokensEstimate: number;
+  avgCompactionPercent: number;
+  openActionsCount: number;
+  memoryBankConfigured: boolean;
+}
+
+export function computeMemoryArchiveStats(
+  sessions: Array<{ rawText?: string; liveSummary?: string; wordCount?: number }>,
+  actionItems: Array<{ status?: string }>,
+  memoryBankConfigured: boolean,
+): MemoryArchiveStats {
+  let totalWords = 0;
+  let rawTokensEstimate = 0;
+  let compactedTokensEstimate = 0;
+
+  for (const s of sessions) {
+    const raw = (s.rawText || "").trim();
+    const summary = (s.liveSummary || "").trim();
+    const words = typeof s.wordCount === "number" && s.wordCount > 0
+      ? s.wordCount
+      : (raw ? raw.split(/\s+/).length : 0);
+    totalWords += words;
+    const rawTok = estimateTokens(raw);
+    const compTok = summary ? estimateTokens(summary) : rawTok;
+    rawTokensEstimate += rawTok;
+    compactedTokensEstimate += Math.min(rawTok, compTok);
+  }
+
+  const savedTokensEstimate = Math.max(0, rawTokensEstimate - compactedTokensEstimate);
+  const avgCompactionPercent = rawTokensEstimate > 0
+    ? Math.min(99.9, Number(((savedTokensEstimate / rawTokensEstimate) * 100).toFixed(1)))
+    : 0;
+  const openActionsCount = actionItems.filter(
+    i => i.status !== "completed" && i.status !== "dismissed" && i.status !== "undone",
+  ).length;
+
+  return {
+    sessionCount: sessions.length,
+    totalWords,
+    rawTokensEstimate,
+    compactedTokensEstimate,
+    savedTokensEstimate,
+    avgCompactionPercent,
+    openActionsCount,
+    memoryBankConfigured,
+  };
+}
+
+export const MAX_TRANSCRIPT_CHARS = 50_000;
+export const MAX_QUERY_CHARS = 2_000;
+export const MAX_AUDIO_BASE64_CHARS = 14_000_000;
+
+export const ALLOWED_AUDIO_MIME_TYPES: ReadonlySet<string> = new Set([
+  "audio/wav",
+  "audio/x-wav",
+  "audio/wave",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/mp4",
+  "audio/m4a",
+  "audio/x-m4a",
+  "audio/aac",
+  "audio/ogg",
+  "audio/webm",
+  "audio/flac",
+  "audio/l16",
+]);
+
+export function normalizeAudioMimeType(raw?: string): string | null {
+  const cleaned = (raw || "").split(";")[0].trim().toLowerCase();
+  if (!cleaned) return "audio/wav";
+  return ALLOWED_AUDIO_MIME_TYPES.has(cleaned) ? cleaned : null;
+}
+
+export function parseAllowedOrigins(raw?: string): string[] {
+  return (raw || "")
+    .split(",")
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+export function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): boolean {
+  // Native iOS / Siri / server-to-server clients send no Origin header.
+  if (!origin) return true;
+  if (!allowedOrigins.length || allowedOrigins.includes("*")) return true;
+  return allowedOrigins.includes(origin);
+}
+
+export function normalizeRequestId(raw: unknown, fallback: string): string {
+  const cleaned = (typeof raw === "string" ? raw : "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64);
+  return cleaned || fallback;
+}
+
+export function formatStructuredRequestLog(entry: {
+  requestId: string;
+  method: string;
+  path: string;
+  status: number;
+  latencyMs: number;
+  userId?: string;
+}) {
+  const severity = entry.status >= 500 ? "ERROR" : entry.status >= 400 ? "WARNING" : "INFO";
+  return {
+    severity,
+    message: `${entry.method} ${entry.path} ${entry.status} (${entry.latencyMs}ms)`,
+    service: "meeker-cloud",
+    requestId: entry.requestId,
+    httpRequest: {
+      requestMethod: entry.method,
+      requestUrl: entry.path,
+      status: entry.status,
+      latency: `${(Math.max(0, entry.latencyMs) / 1000).toFixed(3)}s`,
+    },
+    ...(entry.userId ? { userId: entry.userId } : {}),
+  };
+}
+
+export function buildOpenApiSpec(model: string) {
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "Meeker Cloud Run API",
+      version: "1.3.0",
+      description: `Voice-to-action AI assistant backed by Google ADK, ${model}, Firestore, and Vertex AI Memory Bank. AI, Memory Bank, and Daily Briefing routes enforce per-user sliding-window rate limiting (X-RateLimit-Limit, X-RateLimit-Remaining, Retry-After), audio MIME/size bounds, configurable ALLOWED_ORIGINS CORS, and structured JSON 400/413 error responses.`,
+    },
+    paths: {
+      "/api/health": { get: { summary: "Service health probe with version, uptimeSeconds, and memoryRssMb (unreserved on Cloud Run)" } },
+      "/api/config": { get: { summary: "Public client discovery configuration" } },
+      "/api/openapi.json": { get: { summary: "OpenAPI 3.1 service specification (v1.3.0)" } },
+      "/api/live": { post: { summary: "Streaming NDJSON voice-to-action pipeline (proof, summary, plan, synced) with timeout, JSON recovery & client-abort guards" } },
+      "/api/analyze": { post: { summary: "Single-shot voice analysis with optional Google Calendar conflict check" } },
+      "/api/transcribe-audio": { post: { summary: "Cloud STT / Gemini audio transcription with MIME allowlist, 14M-char base64 cap, and optional diarization" } },
+      "/api/transcribe-correct": { post: { summary: "Transcript proofreading and low-confidence token flagging" } },
+      "/api/search": {
+        post: {
+          summary: "Gemini Google Search grounded Q&A supporting depth modes (brief | deep | compare) with condensed + GFM detailed tiers",
+        },
+      },
+      "/api/memory/ingest": { post: { summary: "Rate-limited transcript ingest into Vertex AI Memory Bank" } },
+      "/api/memory/retrieve": {
+        get: { summary: "Rate-limited memory recall and synthesis from Vertex AI Memory Bank" },
+        post: { summary: "Rate-limited memory recall and synthesis from Vertex AI Memory Bank" },
+      },
+      "/api/memory/stats": { get: { summary: "Archive compaction and second-brain efficiency statistics" } },
+      "/api/widget/snapshot": { get: { summary: "Compact WidgetKit timeline snapshot with priority-aware task ranking and timezone-aware overdue/upcoming windows" } },
+      "/api/widget/quick-capture": { post: { summary: "One-shot Siri / Widget capture with autonomy consent gate and search-aware spokenSummary" } },
+      "/api/actions": {
+        get: { summary: "List user action items" },
+        post: { summary: "Create a manual action item supporting priority (low|normal|high|urgent) and #tags" },
+      },
+      "/api/actions/{id}": {
+        patch: { summary: "Update allowlisted action item fields including priority, tags, pinned, dueDate, and status (strict schema validation)" },
+        delete: { summary: "Delete a user action item" },
+      },
+      "/api/actions/{id}/approve": {
+        post: { summary: "Approve and execute an action item; supports optional research depth (brief | deep | compare) for searchQuery items" },
+      },
+      "/api/actions/{id}/complete": {
+        post: { summary: "Toggle completion state for a task and sync completion with Google Tasks" },
+      },
+      "/api/actions/{id}/undo": {
+        post: { summary: "Undo a scheduled/created action item cleanly in Firestore with resilient workspaceWarning on expired OAuth tokens" },
+      },
+      "/api/sessions": { get: { summary: "List archived voice capture sessions" } },
+      "/api/sessions/{id}": {
+        get: { summary: "Fetch a single voice capture session and its linked actions" },
+        patch: { summary: "Rename or update allowlisted session fields (title, ideasSummary, liveSummary) with strict Zod validation" },
+        delete: { summary: "Delete an archived voice capture session" },
+      },
+      "/api/daily-briefing": { get: { summary: "Rate-limited, timezone-aware AI daily focus briefing with pin/priority task ranking and conflict summary" } },
+      "/api/tts/speak": { post: { summary: "Synthesize studio-grade WAV audio via Gemini 3.8 Flash TTS for Daily Briefings and Research Reports" } },
+      "/ws/live": { get: { summary: "Full-duplex WebSocket bridge to Gemini 4 Live (16kHz PCM in / 24kHz PCM out, 1 FPS camera frames, NON_BLOCKING workspace tools)" } },
+      "/api/preferences": { get: { summary: "Read user preferences" }, put: { summary: "Update autonomy, diarization, Apple sync, voiceName, liveThinkingLevel, timeZone, and enableHaptics preferences" } },
+      "/api/adk/events": { get: { summary: "Inspect recent tenant-isolated ADK observability events" } },
+      "/api/adk/events/clear": { post: { summary: "Clear ADK observability events scoped to authenticated user" } },
+      "/api/adk/events/stream": { get: { summary: "Tenant-isolated Server-Sent Events stream of live ADK pipeline activity" } },
+    },
+  };
+}
+
+export interface RateLimitResult {
+  allowed: boolean;
+  limit: number;
+  remaining: number;
+  retryAfterSeconds: number;
+  resetEpochSeconds: number;
+}
+
+/** Bounded sliding-window per-user rate limiter for expensive LLM / STT routes. */
+export class SlidingWindowRateLimiter {
+  private readonly buckets = new Map<string, number[]>();
+
+  constructor(
+    private readonly maxRequests: number,
+    private readonly windowMs: number,
+    private readonly maxTrackedKeys = 1000,
+  ) {}
+
+  consume(key: string, nowMs = Date.now()): RateLimitResult {
+    const cutoff = nowMs - this.windowMs;
+    const prev = (this.buckets.get(key) ?? []).filter(t => t > cutoff);
+
+    if (prev.length >= this.maxRequests) {
+      this.buckets.set(key, prev);
+      const oldest = prev[0] ?? nowMs;
+      const retryMs = Math.max(1000, oldest + this.windowMs - nowMs);
+      return {
+        allowed: false,
+        limit: this.maxRequests,
+        remaining: 0,
+        retryAfterSeconds: Math.ceil(retryMs / 1000),
+        resetEpochSeconds: Math.ceil((oldest + this.windowMs) / 1000),
+      };
+    }
+
+    prev.push(nowMs);
+    this.buckets.set(key, prev);
+    if (this.buckets.size > this.maxTrackedKeys) {
+      const firstKey = this.buckets.keys().next().value;
+      if (firstKey !== undefined) this.buckets.delete(firstKey);
+    }
+
+    const oldest = prev[0] ?? nowMs;
+    return {
+      allowed: true,
+      limit: this.maxRequests,
+      remaining: Math.max(0, this.maxRequests - prev.length),
+      retryAfterSeconds: 0,
+      resetEpochSeconds: Math.ceil((oldest + this.windowMs) / 1000),
+    };
+  }
+}
+
+export function deriveSessionTitle(rawText: string, ideasSummary?: string): string {
+  const firstBullet = (ideasSummary || "")
+    .split("\n")
+    .map(l => l.replace(/^[-*\d.\s]+/, "").replace(/\*\*/g, "").trim())
+    .find(Boolean);
+  const candidate = firstBullet || rawText.trim().split(/[.!?\n]/)[0]?.trim() || "Voice Capture";
+  return candidate.length > 64 ? candidate.slice(0, 61).trimEnd() + "..." : candidate;
+}
+
+export function formatQuickCaptureSpokenSummary(params: {
+  eventCount: number;
+  taskCount: number;
+  searchCount: number;
+  autoExecutedCount: number;
+  firstSearchAnswer?: string;
+}): string {
+  const { eventCount, taskCount, searchCount, autoExecutedCount, firstSearchAnswer } = params;
+  const total = eventCount + taskCount + searchCount;
+  if (total === 0) return "Captured your note to Meeker memory.";
+
+  const cleanAnswer = (firstSearchAnswer || "").trim();
+  if (searchCount === 1 && eventCount === 0 && taskCount === 0 && cleanAnswer) {
+    return cleanAnswer.length > 220 ? cleanAnswer.slice(0, 217).trimEnd() + "..." : cleanAnswer;
+  }
+
+  const parts: string[] = [];
+  if (eventCount > 0) parts.push(`${eventCount} event${eventCount === 1 ? "" : "s"}`);
+  if (taskCount > 0) parts.push(`${taskCount} task${taskCount === 1 ? "" : "s"}`);
+  if (searchCount > 0) parts.push(`${searchCount} research item${searchCount === 1 ? "" : "s"}`);
+
+  const joined = parts.length === 1
+    ? parts[0]
+    : parts.length === 2
+      ? `${parts[0]} and ${parts[1]}`
+      : `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
+  const suffix = autoExecutedCount > 0 ? `, auto-approved ${autoExecutedCount}` : "";
+  return `Captured ${joined}${suffix}.`;
+}
+
+export function localGreetingForTimeZone(date: Date, timeZone?: string): string {
+  let hour = date.getUTCHours();
+  if (timeZone && timeZone.trim()) {
+    try {
+      const formatted = new Intl.DateTimeFormat("en-US", {
+        timeZone: timeZone.trim(),
+        hour: "numeric",
+        hour12: false,
+      }).format(date);
+      const parsed = Number.parseInt(formatted, 10);
+      if (!Number.isNaN(parsed)) hour = parsed % 24;
+    } catch {
+      // Invalid IANA timezone string: fall back safely to UTC hour.
+    }
+  }
+  return hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
+}
+
+const PRIORITY_RANK: Record<string, number> = {
+  urgent: 3,
+  high: 2,
+  normal: 1,
+  low: 0,
+};
+
+export function rankPriorityTasks<T extends { pinned?: boolean; priority?: string; dueDate?: string; updatedAt?: string }>(
+  tasks: T[],
+): T[] {
+  return [...tasks].sort((a, b) => {
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+    const pa = PRIORITY_RANK[a.priority ?? "normal"] ?? 1;
+    const pb = PRIORITY_RANK[b.priority ?? "normal"] ?? 1;
+    if (pa !== pb) return pb - pa;
+    const da = a.dueDate || "9999-12-31";
+    const db = b.dueDate || "9999-12-31";
+    if (da !== db) return da.localeCompare(db);
+    return (b.updatedAt || "").localeCompare(a.updatedAt || "");
+  });
+}
+
+// Self-check
+if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
+  assert.equal(cleanJsonString('```json\n{"a":1,}\n```'), '{"a":1}');
+  assert.equal(splitTiers("CONDENSED: Short.\nDETAILED: Long explanation.").condensed, "Short.");
+  const richSplit = splitTiers(
+    "**CONDENSED:** Top picks in Tokyo are Glitch and Koffee Mameya.\n**DETAILED:**\n```markdown\n## Overview\nGreat coffee.\n\n| Shop | Neighborhood |\n| --- | --- |\n| Glitch | Jimbocho |\n```",
+  );
+  assert.equal(richSplit.condensed, "Top picks in Tokyo are Glitch and Koffee Mameya.");
+  assert.ok(richSplit.inDepth.startsWith("## Overview"));
+  assert.ok(richSplit.inDepth.includes("| Glitch | Jimbocho |"));
+  assert.ok(!richSplit.inDepth.includes("```markdown"));
+  assert.ok(buildResearchPrompt("Tokyo coffee").includes("GitHub-Flavored Markdown"));
+  assert.ok(buildResearchPrompt("iPhone vs Pixel", "compare").includes("Side-by-Side Comparison"));
+  assert.ok(buildResearchPrompt("Quantum error correction", "deep").includes("Actionable Playbook"));
+
+  const R = "2026-06-27T09:00:00";
+  const plan = resolvePlanDates({
+    calendarEvents: [
+      { title: "Dentist", sourceText: "dentist tomorrow at 3pm", start: "2026-01-01T09:00:00", allDay: false },
+      { title: "Recording", sourceText: "recording from 8:00 AM to 5:00 PM on Friday", start: "2026-01-01T08:00:00", allDay: false },
+    ],
+    tasks: [{ title: "Passport", sourceText: "renew passport by Friday", dueDate: "2026-01-01" }],
+  }, R);
+  assert.equal(plan.calendarEvents[0].start, "2026-06-28T15:00:00");
+  assert.equal(plan.calendarEvents[0].end, "2026-06-28T15:30:00");
+  assert.equal(plan.calendarEvents[1].end, "2026-07-03T17:00:00");
+  assert.equal(plan.tasks[0].dueDate, "2026-07-03");
+
+  // Autonomy consent gate
+  assert.equal(isAutoExecutable({ status: "pending", explicitCommand: true, uncertain: false }, "manual", true), false);
+  assert.equal(isAutoExecutable({ status: "pending", explicitCommand: true, uncertain: false }, "consent", false), true);
+  assert.equal(isAutoExecutable({ status: "pending", explicitCommand: false, uncertain: false }, "consent", true), false);
+  assert.equal(isAutoExecutable({ status: "pending", explicitCommand: false, uncertain: false }, "auto", false), true);
+  assert.equal(isAutoExecutable({ status: "undone", explicitCommand: true, uncertain: false }, "auto", true), false);
+
+  // Plan merge
+  const merged = mergeList("tasks", [{ title: "Call the plumber", notes: "leak" }], [
+    { title: "Call plumber", notes: "", dueDate: "2026-08-21", status: "created", taskId: "t1" },
+  ] as any);
+  assert.equal(merged.length, 1);
+  assert.equal((merged[0] as any).taskId, "t1");
+  assert.equal((merged[0] as any).dueDate, "2026-08-21");
+
+  // Correction applier
+  const base = "I went to the stork store.";
+  const tokens = [...base.matchAll(/\S+/g)].map(m => ({ text: m[0], start: m.index!, end: m.index! + m[0].length }));
+  assert.equal(applyCorrections(base, tokens, [{ index: 4, from: "stork", to: "" }]).text, "I went to the store.");
+
+  // Security headers helper
+  const pubHeaders: Record<string, string> = {};
+  applySecurityHeaders((k, v) => { pubHeaders[k] = v; }, false);
+  assert.equal(pubHeaders["X-Content-Type-Options"], "nosniff");
+  assert.equal(pubHeaders["X-Frame-Options"], "DENY");
+  assert.equal(pubHeaders["Referrer-Policy"], "no-referrer");
+  assert.equal(pubHeaders["Cache-Control"], undefined);
+
+  const privHeaders: Record<string, string> = {};
+  applySecurityHeaders((k, v) => { privHeaders[k] = v; }, true);
+  assert.equal(privHeaders["Cache-Control"], PRIVATE_CACHE_CONTROL);
+
+  // Memory archive stats
+  const emptyStats = computeMemoryArchiveStats([], [], false);
+  assert.equal(emptyStats.avgCompactionPercent, 0);
+  assert.equal(emptyStats.sessionCount, 0);
+  const nonEmptyStats = computeMemoryArchiveStats(
+    [{ rawText: "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen", liveSummary: "- Key point" }],
+    [{ status: "pending" }, { status: "completed" }, { status: "created" }],
+    true,
+  );
+  assert.equal(nonEmptyStats.sessionCount, 1);
+  assert.equal(nonEmptyStats.totalWords, 16);
+  assert.equal(nonEmptyStats.openActionsCount, 2);
+  assert.ok(nonEmptyStats.savedTokensEstimate > 0);
+  assert.ok(nonEmptyStats.avgCompactionPercent > 0);
+
+  // Request ID sanitization, structured logging & OpenAPI spec
+  assert.equal(normalizeRequestId("req_123-abc\r\nX-Evil: 1", "fb"), "req_123-abcX-Evil1");
+  assert.equal(normalizeRequestId("   ", "fallback-id"), "fallback-id");
+  assert.equal(
+    formatStructuredRequestLog({ requestId: "r1", method: "GET", path: "/api/health", status: 200, latencyMs: 12 }).severity,
+    "INFO",
+  );
+  assert.equal(
+    formatStructuredRequestLog({ requestId: "r2", method: "POST", path: "/api/live", status: 400, latencyMs: 5 }).severity,
+    "WARNING",
+  );
+  assert.equal(
+    formatStructuredRequestLog({ requestId: "r3", method: "POST", path: "/api/live", status: 502, latencyMs: 88 }).severity,
+    "ERROR",
+  );
+  const spec = buildOpenApiSpec("gemini-3.8-flash");
+  assert.equal(spec.openapi, "3.1.0");
+  assert.equal(spec.info.version, "1.3.0");
+  assert.ok(
+    spec.paths["/api/health"]
+      && spec.paths["/api/memory/stats"]
+      && spec.paths["/api/actions/{id}"]
+      && spec.paths["/api/actions/{id}/approve"]
+      && spec.paths["/api/actions/{id}/undo"]
+      && spec.paths["/api/sessions/{id}"]?.patch
+      && spec.paths["/api/adk/events/stream"],
+  );
+
+  // Sliding-window rate limiter & bounded key eviction
+  const rl = new SlidingWindowRateLimiter(2, 60_000, 2);
+  const t0 = 1_700_000_000_000;
+  assert.equal(rl.consume("u1", t0).allowed, true);
+  assert.equal(rl.consume("u1", t0 + 1000).remaining, 0);
+  const blocked = rl.consume("u1", t0 + 2000);
+  assert.equal(blocked.allowed, false);
+  assert.ok(blocked.retryAfterSeconds >= 58);
+  assert.equal(rl.consume("u2", t0 + 2000).allowed, true);
+  // Adding a 3rd key evicts the oldest tracked key (u1) so map size never grows unboundedly
+  assert.equal(rl.consume("u3", t0 + 3000).allowed, true);
+  assert.equal(rl.consume("u1", t0 + 4000).allowed, true);
+  assert.equal(rl.consume("u1", t0 + 65_000).allowed, true);
+
+  // splitTiers & deriveSessionTitle edge cases
+  const plainFallback = splitTiers("Just a single direct answer without explicit markers.");
+  assert.equal(plainFallback.condensed, "Just a single direct answer without explicit markers.");
+  assert.equal(splitTiers("").condensed, "");
+  assert.equal(deriveSessionTitle("   "), "Voice Capture");
+  assert.ok(deriveSessionTitle("A".repeat(120)).endsWith("..."));
+  assert.ok(deriveSessionTitle("A".repeat(120)).length <= 64);
+
+  // CORS origin allowlist helper
+  const origins = parseAllowedOrigins("https://meeker.app, https://admin.meeker.app");
+  assert.equal(isOriginAllowed(undefined, origins), true); // native iOS client
+  assert.equal(isOriginAllowed("https://meeker.app", origins), true);
+  assert.equal(isOriginAllowed("https://evil.example", origins), false);
+  assert.equal(isOriginAllowed("https://any.example", []), true);
+
+  // Audio MIME normalization & allowlist
+  assert.equal(normalizeAudioMimeType(undefined), "audio/wav");
+  assert.equal(normalizeAudioMimeType("  "), "audio/wav");
+  assert.equal(normalizeAudioMimeType("audio/webm; codecs=opus"), "audio/webm");
+  assert.equal(normalizeAudioMimeType("AUDIO/M4A"), "audio/m4a");
+  assert.equal(normalizeAudioMimeType("application/javascript"), null);
+  assert.equal(normalizeAudioMimeType("text/html"), null);
+
+  // Quick-capture spoken summary formatting
+  assert.equal(
+    formatQuickCaptureSpokenSummary({ eventCount: 0, taskCount: 0, searchCount: 0, autoExecutedCount: 0 }),
+    "Captured your note to Meeker memory.",
+  );
+  assert.equal(
+    formatQuickCaptureSpokenSummary({ eventCount: 0, taskCount: 0, searchCount: 1, autoExecutedCount: 0 }),
+    "Captured 1 research item.",
+  );
+  assert.equal(
+    formatQuickCaptureSpokenSummary({
+      eventCount: 0, taskCount: 0, searchCount: 1, autoExecutedCount: 1,
+      firstSearchAnswer: "Glitch Coffee and Koffee Mameya are top picks in Tokyo.",
+    }),
+    "Glitch Coffee and Koffee Mameya are top picks in Tokyo.",
+  );
+  assert.equal(
+    formatQuickCaptureSpokenSummary({ eventCount: 1, taskCount: 2, searchCount: 1, autoExecutedCount: 2 }),
+    "Captured 1 event, 2 tasks, and 1 research item, auto-approved 2.",
+  );
+
+  // Timezone-aware daily briefing greeting & priority task ranking
+  const refInstant = new Date("2026-06-27T15:00:00Z"); // 08:00 PDT, 16:00 BST, 00:00 JST, 15:00 UTC
+  assert.equal(localGreetingForTimeZone(refInstant, "America/Los_Angeles"), "Good morning");
+  assert.equal(localGreetingForTimeZone(refInstant, "Europe/London"), "Good afternoon");
+  assert.equal(localGreetingForTimeZone(refInstant, "Asia/Tokyo"), "Good morning");
+  assert.equal(localGreetingForTimeZone(new Date("2026-06-27T02:00:00Z"), "America/Los_Angeles"), "Good evening");
+  assert.equal(localGreetingForTimeZone(refInstant, "Mars/Olympus"), "Good afternoon"); // safe fallback to UTC
+
+  const ranked = rankPriorityTasks([
+    { id: "normal-soon", priority: "normal", dueDate: "2026-06-28" },
+    { id: "urgent-later", priority: "urgent", dueDate: "2026-07-05" },
+    { id: "pinned-low", pinned: true, priority: "low", dueDate: "2026-08-01" },
+  ]);
+  assert.deepEqual(ranked.map(t => t.id), ["pinned-low", "urgent-later", "normal-soon"]);
+
+  console.log("server-utils self-check ✓");
+}

@@ -1,0 +1,3950 @@
+import Foundation
+import MeekerCore
+import Observation
+import UIKit
+import WidgetKit
+
+enum AppTab: Hashable {
+    case capture
+    case today
+    case memory
+    case settings
+}
+
+/// Central @Observable state coordinator for the Meeker iOS app.
+/// Bridges on-device speech, Cloud Run streaming ADK pipeline, Apple EventKit, Google Workspace,
+/// Vertex AI Memory Bank, and App Group state for instant interactive WidgetKit refreshes.
+@MainActor
+@Observable
+final class MeekerAppModel {
+    var selectedTab: AppTab = .capture
+    var requestedTodayBucket: String?
+    var deepLinkedResearchItem: ActionItem?
+    let speech = SpeechCaptureEngine()
+
+    // Persisted domain state (mirrored in SharedStore App Group)
+    var sessions: [MeekerSession] = []
+    var actionItems: [ActionItem] = []
+    var preferences: UserPreferences = UserPreferences()
+    var cloudSettings: CloudSettings = CloudSettings()
+    var dailyBriefing: DailyBriefing?
+
+    // Active brain-dump studio state
+    var activeSessionId: String = "sess_\(Int(Date().timeIntervalSince1970))"
+    var transcript: String = ""
+    var liveSummary: String = ""
+    var ideasSummary: String = ""
+    var proofResult: ProofResult?
+    var busyTranscribingAudio = false
+    var pendingRetryAudioURL: URL?
+    var busyProof = false
+    var busySummary = false
+    var busyPlan = false
+    var compaction: CompactionMetrics?
+    var undoableCapture: CaptureUndoSnapshot?
+
+    // Memory recall & telemetry state
+    var memoryQuery = ""
+    var memoryAnswer: String?
+    var memoryMatches: [MemoryMatch] = []
+    var isSearchingMemory = false
+    var memoryStats: MemoryStatsResponse?
+    var adkEvents: [AdkEventSummary] = []
+
+    // White Paper Studio state (reports & downloaded Nano Banana / SVG assets)
+    var whitePaperReports: [String: WhitePaperReport] = [:]
+    var whitePaperAssetPayloads: [String: WhitePaperAssetPayload] = [:]
+    var whitePaperLoadingAssetKeys: Set<String> = []
+
+    // Native Apple Reminders (EventKit-authoritative live state)
+    var appleReminders: [AppleReminderItem] = []
+    var appleReminderLists: [AppleReminderList] = []
+    var appleRemindersAuthorized: Bool = false
+
+    // Connectivity & feedback
+    var cloudReachable = false
+    var cloudConfig: CloudConfigResponse?
+    var lastHealthLatencyMs: Int?
+    var pendingMutations: [PendingCloudMutation] = []
+    var activeFocusSession: FocusSessionState?
+    var toastMessage: String?
+    var isSavingDrive = false
+
+    private let store = SharedStore.shared
+    private let wpCache = WhitePaperAssetCache.shared
+    private var whitePaperPollTasks: [String: Task<Void, Never>] = [:]
+    private var fullAudioPollTasks: [String: Task<Void, Never>] = [:]
+    private var googleSlidesPollTasks: [String: Task<Void, Never>] = [:]
+    private var managedBackgroundTasks: [String: UIBackgroundTaskIdentifier] = [:]
+    private var debounceTask: Task<Void, Never>?
+    private var activePipelineTask: Task<Void, Never>?
+    private var undoExpiryTask: Task<Void, Never>?
+    private var briefingDebounceTask: Task<Void, Never>?
+    private var remindersRefreshDebounceTask: Task<Void, Never>?
+    private var lastAppliedStoreVersion: Int = 0
+    private var isSyncingCloud = false
+    private var pendingResyncRequested = false
+    private var lastCloudSyncAt: Date?
+    private var pipelineGeneration: Int = 0
+    private var pendingSince: Date?
+    private var lastSentText = ""
+    private var lastPlannedText = ""
+    private var lastSyncedTranscript = ""
+    private var transcriptAtRecordingStart = ""
+    private var autoExecutingIds = Set<String>()
+
+    /// Reads the optional default Cloud Run URL injected at build time from `ios/Config/Local.xcconfig`
+    /// via `Info.plist` (`MEEKER_DEFAULT_SERVER_URL`). Empty in fresh open-source clones so the app
+    /// starts safely in Local Offline / Sandbox Mode until you enter your own Cloud Run URL in Settings.
+    private static var defaultProductionURL: String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "MEEKER_DEFAULT_SERVER_URL") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, !raw.contains("$("), raw.hasPrefix("http") else { return "" }
+        return raw
+    }
+
+    init() {
+        let seeded = store.seedStarterDataIfNeeded()
+        applyState(seeded)
+        migrateLocalhostServerURLIfNeeded()
+        loadBundledFirebasePlistDefaults()
+        speech.onTranscriptUpdate = { [weak self] updatedText in
+            self?.onTranscriptChanged(updatedText)
+        }
+        speech.onUnexpectedStop = { [weak self] wavURL, reason in
+            guard let self else { return }
+            LiveActivityManager.shared.end()
+            self.showToast(reason)
+            Task { await self.finishStoppedRecording(recordedWavURL: wavURL) }
+        }
+        appleRemindersAuthorized = EventKitBridge.shared.hasRemindersAuthorization
+        EventKitBridge.shared.startObservingStoreChanges { [weak self] in
+            guard let self else { return }
+            self.remindersRefreshDebounceTask?.cancel()
+            self.remindersRefreshDebounceTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self else { return }
+                await self.refreshAppleReminders(promptIfNeeded: false)
+            }
+        }
+    }
+
+    private func migrateLocalhostServerURLIfNeeded() {
+        let configuredDefault = Self.defaultProductionURL
+        guard !configuredDefault.isEmpty else { return }
+        let current = cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if current.isEmpty || current.contains("127.0.0.1") || current.contains("localhost") {
+            cloudSettings.serverURL = configuredDefault
+            store.mutate { $0.cloudSettings.serverURL = configuredDefault }
+        }
+    }
+
+    private func loadBundledFirebasePlistDefaults() {
+        guard let url = Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist"),
+              let dict = NSDictionary(contentsOf: url) as? [String: Any] else { return }
+        var changed = false
+        if cloudSettings.googleIosClientId.isEmpty, let cid = dict["CLIENT_ID"] as? String, !cid.isEmpty {
+            cloudSettings.googleIosClientId = cid
+            changed = true
+        }
+        if cloudSettings.firebaseWebApiKey.isEmpty, let key = dict["API_KEY"] as? String, !key.isEmpty {
+            cloudSettings.firebaseWebApiKey = key
+            changed = true
+        }
+        if changed {
+            store.mutate { state in
+                state.cloudSettings.googleIosClientId = cloudSettings.googleIosClientId
+                state.cloudSettings.firebaseWebApiKey = cloudSettings.firebaseWebApiKey
+            }
+        }
+    }
+
+    var api: MeekerAPIClient { MeekerAPIClient(settings: cloudSettings) }
+
+    private func hasCloudURL() -> Bool {
+        cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("http")
+    }
+
+    @discardableResult
+    private func performAuthedCloudCall<T>(_ op: () async throws -> T) async throws -> T {
+        guard hasCloudURL() else { throw MeekerAPIError.offline }
+        await ensureFirebaseAuthSession()
+        do {
+            let result = try await op()
+            cloudReachable = true
+            return result
+        } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized {
+            await ensureFirebaseAuthSession(forceRefresh: true)
+            let result = try await op()
+            cloudReachable = true
+            return result
+        }
+    }
+
+    private func isClientDropError(_ error: Error) -> Bool {
+        guard let apiErr = error as? MeekerAPIError else { return false }
+        if case .httpError(let code, _) = apiErr {
+            return (400..<500).contains(code) && code != 401 && code != 429
+        }
+        return false
+    }
+
+    private func makeUpdatePatch(for item: ActionItem) -> ActionItemPatch {
+        ActionItemPatch(
+            title: item.title,
+            notes: item.notes,
+            start: item.start,
+            end: item.end,
+            allDay: item.allDay,
+            timeZone: item.timeZone,
+            dueDate: item.dueDate,
+            pinned: item.pinned,
+            conflictWarning: item.conflictWarning,
+            priority: item.priority,
+            tags: item.tags
+        )
+    }
+
+    private func removeAppleItem(kind: ActionItemKind, identifier: String?) async {
+        guard let identifier, !identifier.isEmpty else { return }
+        if kind == .calendarEvent {
+            await EventKitBridge.shared.removeCalendarEvent(identifier: identifier)
+        } else if kind == .task {
+            await EventKitBridge.shared.removeReminder(identifier: identifier)
+        }
+    }
+
+    private func removeAppleCalendarOrReminder(for item: ActionItem) async {
+        await removeAppleItem(kind: item.kind, identifier: item.appleEventId)
+    }
+
+    private func syncLocalBriefingWithCurrentActions(removedTitle: String? = nil) {
+        if dailyBriefing != nil {
+            var temp = SharedStore.PersistedState(actionItems: actionItems, dailyBriefing: dailyBriefing)
+            SharedStore.pruneDailyBriefing(in: &temp, removedTitle: removedTitle)
+            dailyBriefing = temp.dailyBriefing
+        } else {
+            buildLocalBriefingFallback(persist: false)
+        }
+    }
+
+    var activeSessionItems: [ActionItem] {
+        actionItems.filter { $0.sessionId == activeSessionId && $0.status != .dismissed }
+    }
+
+    var pendingCount: Int {
+        actionItems.filter { $0.status == .pending }.count
+    }
+
+    // MARK: - Lifecycle & Sync
+
+    func reloadFromSharedStore() {
+        applyState(store.load())
+    }
+
+    func handleAppBecameActive() {
+        let diskState = store.load()
+        if diskState.stateVersion > lastAppliedStoreVersion {
+            // Merge any out-of-process widget/Siri AppIntent edits cleanly without reviving local dismissals.
+            let mergedFromDisk = ActionSyncMerger.mergeActions(
+                local: actionItems,
+                remote: diskState.actionItems,
+                pendingMutations: pendingMutations + diskState.pendingMutations
+            )
+            applyState(diskState)
+            actionItems = mergedFromDisk
+        }
+        let orphanedAppleItems: [(id: String, kind: ActionItemKind, appleId: String)] = actionItems.compactMap { item in
+            guard (item.status == .dismissed || item.status == .undone),
+                  let appleId = item.appleEventId, !appleId.isEmpty else { return nil }
+            return (item.id, item.kind, appleId)
+        }
+        if !orphanedAppleItems.isEmpty {
+            for entry in orphanedAppleItems {
+                if let idx = actionItems.firstIndex(where: { $0.id == entry.id }) {
+                    actionItems[idx].appleEventId = nil
+                }
+            }
+            persistAndReloadWidgets(markLocalMutation: true)
+            Task {
+                for entry in orphanedAppleItems {
+                    await self.removeAppleItem(kind: entry.kind, identifier: entry.appleId)
+                }
+            }
+        }
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions()
+        let syncIsStale = lastCloudSyncAt.map { Date().timeIntervalSince($0) > 4 } ?? true
+        if !pendingMutations.isEmpty || !cloudReachable || syncIsStale || cloudSettings.needsFirebaseTokenRefresh() || cloudSettings.needsGoogleTokenRefresh() {
+            Task {
+                await checkCloudHealthAndSync()
+            }
+        }
+        Task {
+            await refreshAppleReminders(promptIfNeeded: false)
+        }
+    }
+
+    /// Persists an in-progress transcript into SharedStore before iOS suspends the app so unsaved drafts survive jetsam.
+    func checkpointActiveDraft() {
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        upsertActiveSessionRecord(rawText: trimmed)
+        persistAndReloadWidgets(reloadWidgets: false)
+    }
+
+    private func applyState(_ state: SharedStore.PersistedState) {
+        self.sessions = state.sessions
+        self.actionItems = state.actionItems
+        self.preferences = state.preferences
+        self.cloudSettings = state.cloudSettings
+        self.dailyBriefing = state.dailyBriefing
+        self.pendingMutations = state.pendingMutations
+        self.lastAppliedStoreVersion = state.stateVersion
+        MeekerHaptics.isEnabled = state.preferences.enableHaptics
+        warmCachedReportsForResearchItems()
+    }
+
+    private func persistAndReloadWidgets(markLocalMutation: Bool = false, reloadWidgets: Bool = true) {
+        let nowISO = markLocalMutation ? ISO8601DateFormatter().string(from: Date()) : nil
+        let persisted = store.mutate { state in
+            state.sessions = sessions
+            state.actionItems = actionItems
+            state.preferences = preferences
+            state.cloudSettings = cloudSettings
+            state.dailyBriefing = dailyBriefing
+            state.pendingMutations = pendingMutations
+            if let nowISO {
+                state.lastLocalMutationAtISO = nowISO
+            }
+        }
+        lastAppliedStoreVersion = persisted.stateVersion
+        if reloadWidgets {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+    }
+
+    /// Coalesces rapid delete/complete bursts into a single Daily Briefing refresh so we don't fire
+    /// N overlapping AI calls and redundant widget timeline reloads.
+    private func scheduleBriefingRefresh(delay: Duration = .milliseconds(800)) {
+        briefingDebounceTask?.cancel()
+        briefingDebounceTask = Task { [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshBriefing()
+        }
+    }
+
+    func showToast(_ message: String) {
+        toastMessage = message
+        UIAccessibility.post(notification: .announcement, argument: message)
+        Task {
+            try? await Task.sleep(for: .seconds(4))
+            if toastMessage == message { toastMessage = nil }
+        }
+    }
+
+    func dismissToast() {
+        toastMessage = nil
+    }
+
+    // MARK: - Focus Sprint Timer
+
+    func startFocusSession(for item: ActionItem, minutes: Int = 25) {
+        guard item.kind == .task, item.status != .completed else { return }
+        activeFocusSession = FocusSessionState(
+            itemId: item.id,
+            itemTitle: item.title,
+            durationSeconds: max(5, minutes) * 60
+        )
+        MeekerHaptics.actionApproved()
+        showToast("Focus sprint (\(minutes)m) started for \"\(item.title)\"")
+    }
+
+    func toggleFocusPause() {
+        guard let session = activeFocusSession else { return }
+        activeFocusSession = session.isPaused ? session.resumed() : session.paused()
+        MeekerHaptics.lightTap()
+    }
+
+    func extendFocusSession(minutes: Int = 5) {
+        guard let session = activeFocusSession else { return }
+        activeFocusSession = session.extended(bySeconds: minutes * 60)
+        MeekerHaptics.lightTap()
+    }
+
+    func endFocusSession() {
+        activeFocusSession = nil
+        MeekerHaptics.lightTap()
+    }
+
+    func completeFocusedTask() async {
+        guard let session = activeFocusSession else { return }
+        activeFocusSession = nil
+        if let item = actionItems.first(where: { $0.id == session.itemId }), item.status != .completed {
+            await toggleTaskCompleted(item)
+        } else {
+            MeekerHaptics.actionApproved()
+        }
+    }
+
+    private static func isLegacyOfflineStubAnswer(_ text: String?) -> Bool {
+        guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return false }
+        return t.hasPrefix("Connect Meeker Cloud Run for live Gemini Google Search grounding")
+            || t.hasPrefix("In offline sandbox mode, grounded web searches")
+    }
+
+    func checkCloudHealthAndSync() async {
+        if isSyncingCloud {
+            pendingResyncRequested = true
+            return
+        }
+        isSyncingCloud = true
+        defer {
+            isSyncingCloud = false
+            if pendingResyncRequested {
+                pendingResyncRequested = false
+                Task { await self.checkCloudHealthAndSync() }
+            }
+        }
+
+        let pingStart = Date()
+        // Run public /api/config probe in parallel with Firebase auth refresh so cloudReachable flips immediately.
+        async let configTask = api.fetchConfig()
+        await ensureFirebaseAuthSession()
+        do {
+            let cfg = try await configTask
+            lastHealthLatencyMs = max(1, Int((Date().timeIntervalSince(pingStart) * 1000).rounded()))
+            cloudConfig = cfg
+            cloudReachable = true
+            if let iosId = cfg.googleIosClientId, !iosId.isEmpty, cloudSettings.googleIosClientId.isEmpty {
+                cloudSettings.googleIosClientId = iosId
+            }
+
+            // 1. Flush ALL queued local mutations (creates, deletes, completions, edits) BEFORE pulling Firestore.
+            await flushPendingCloudMutations()
+
+            // Snapshot store version before network fetch so a user delete/edit made mid-fetch
+            // can NEVER be overwritten by a pre-mutation GET response.
+            let preFetchVersion = lastAppliedStoreVersion
+
+            // 2. Fetch authoritative remote state from Firestore (even when empty!).
+            var remoteActions: [ActionItem]?
+            do {
+                remoteActions = try await api.fetchActions()
+            } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized {
+                await ensureFirebaseAuthSession(forceRefresh: true)
+                remoteActions = try? await api.fetchActions()
+            } catch {
+                remoteActions = nil
+            }
+            async let remoteSessionsTask = try? api.fetchSessions()
+            async let remoteStatsTask = try? api.fetchMemoryStats()
+            async let remoteReportsTask = try? api.fetchWhitePaperReports(limit: 50)
+            let (remoteSessions, remoteStats, remoteReports) = await (remoteSessionsTask, remoteStatsTask, remoteReportsTask)
+
+            if lastAppliedStoreVersion != preFetchVersion {
+                // User mutated state while GET was in flight — discard this stale snapshot and re-sync cleanly.
+                pendingResyncRequested = true
+                return
+            }
+
+            let trimmedDraft = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            var protectedSessionIds = Set<String>()
+            if !trimmedDraft.isEmpty && (busyPlan || busySummary || trimmedDraft != lastSyncedTranscript) {
+                protectedSessionIds.insert(activeSessionId)
+            }
+
+            if let remoteActions {
+                let previousAppleById: [String: (kind: ActionItemKind, appleId: String)] = Dictionary(
+                    uniqueKeysWithValues: actionItems.compactMap { item in
+                        guard let appleId = item.appleEventId, !appleId.isEmpty else { return nil }
+                        return (item.id, (item.kind, appleId))
+                    }
+                )
+                // Firestore is the ONE authoritative source of truth: prune stale cross-UID, demo,
+                // and hard-deleted local ghosts while keeping pending offline creates & monotonic tombstones.
+                var merged = ActionSyncMerger.mergeActions(
+                    local: actionItems,
+                    remote: remoteActions,
+                    pendingMutations: pendingMutations,
+                    authoritativeRemote: true,
+                    protectedSessionIds: protectedSessionIds
+                )
+                var appleToCleanup: [(kind: ActionItemKind, appleId: String)] = []
+                for idx in merged.indices {
+                    if (merged[idx].status == .dismissed || merged[idx].status == .undone),
+                       let old = previousAppleById[merged[idx].id] {
+                        appleToCleanup.append(old)
+                        merged[idx].appleEventId = nil
+                    }
+                }
+                actionItems = merged
+
+                // Propagate ANY remaining local terminal divergence (.dismissed, .completed, .undone)
+                // straight to Firestore so client and backend converge 100% identically.
+                let divergent = ActionSyncMerger.computeDivergentMutationsToPush(
+                    merged: merged,
+                    remote: remoteActions
+                )
+                if !divergent.isEmpty {
+                    var pushedAny = false
+                    for push in divergent {
+                        do {
+                            let res: ActionMutationResponse
+                            switch push.kind {
+                            case .dismiss:
+                                res = try await performAuthedCloudCall {
+                                    try await self.api.patchAction(id: push.itemId, patch: ActionItemPatch(status: .dismissed))
+                                }
+                            case .undo:
+                                res = try await performAuthedCloudCall {
+                                    try await self.api.undoAction(id: push.itemId)
+                                }
+                            case .complete:
+                                res = try await performAuthedCloudCall {
+                                    try await self.api.completeAction(id: push.itemId, completed: true)
+                                }
+                            default:
+                                continue
+                            }
+                            if let serverItem = res.item {
+                                replaceItem(serverItem)
+                            }
+                            pushedAny = true
+                        } catch {
+                            if !isClientDropError(error) {
+                                queueOfflineMutation(itemId: push.itemId, kind: push.kind)
+                            }
+                        }
+                    }
+                    if pushedAny {
+                        persistAndReloadWidgets(reloadWidgets: false)
+                    }
+                }
+                if !appleToCleanup.isEmpty {
+                    let cleanupList = appleToCleanup
+                    Task {
+                        for entry in cleanupList {
+                            await self.removeAppleItem(kind: entry.kind, identifier: entry.appleId)
+                        }
+                    }
+                }
+            }
+            if let remoteReports {
+                hydrateReportsFromCloud(remoteReports)
+            }
+            if let remoteSessions {
+                sessions = ActionSyncMerger.mergeSessions(
+                    local: sessions,
+                    remote: remoteSessions,
+                    authoritativeRemote: true,
+                    protectedSessionIds: protectedSessionIds
+                )
+            }
+            let localStats = ActionSyncMerger.computeLocalMemoryStats(
+                sessions: sessions,
+                actionItems: actionItems,
+                memoryBankConfigured: cfg.agentEngineId != nil
+            )
+            if let remoteStats, remoteStats.sessionCount >= localStats.sessionCount {
+                memoryStats = remoteStats
+            } else {
+                memoryStats = localStats
+            }
+            refreshLocalConflicts()
+            syncLocalBriefingWithCurrentActions()
+            let now = Date()
+            lastCloudSyncAt = now
+            cloudSettings.lastSyncISO = ISO8601DateFormatter().string(from: now)
+            await refreshBriefing()
+            persistAndReloadWidgets()
+            await refreshAppleReminders(promptIfNeeded: false)
+            await healLegacyOfflineResearchStubs()
+        } catch {
+            cloudReachable = false
+            lastHealthLatencyMs = nil
+            memoryStats = ActionSyncMerger.computeLocalMemoryStats(sessions: sessions, actionItems: actionItems)
+            buildLocalBriefingFallback()
+        }
+    }
+
+    /// Automatically repairs any older research cards previously stamped with the offline placeholder stub.
+    private func healLegacyOfflineResearchStubs() async {
+        let broken = actionItems.filter {
+            $0.kind == .searchQuery
+                && $0.status != .dismissed
+                && $0.status != .undone
+                && Self.isLegacyOfflineStubAnswer($0.condensedAnswer)
+        }
+        guard !broken.isEmpty else { return }
+        for item in broken.prefix(3) {
+            await rerunResearch(item, depth: .brief)
+        }
+    }
+
+    private func isDismissedOrUndoneLocally(id: String) -> Bool {
+        guard let current = actionItems.first(where: { $0.id == id }) else { return false }
+        return current.status == .dismissed || current.status == .undone
+    }
+
+    @discardableResult
+    func clearExportedPDFCache() -> Int {
+        let removed = ResearchPDFExporter.clearExportCache()
+        MeekerHaptics.lightTap()
+        if removed > 0 {
+            showToast("Cleared \(removed) cached PDF export\(removed == 1 ? "" : "s").")
+        } else {
+            showToast("Export PDF cache is already empty.")
+        }
+        return removed
+    }
+
+    private func ensureFirebaseAuthSession(forceRefresh: Bool = false) async {
+        // Transparently refresh Google Workspace access token when near expiry.
+        if (forceRefresh || cloudSettings.needsGoogleTokenRefresh()),
+           let gRefresh = cloudSettings.googleRefreshToken, !gRefresh.isEmpty,
+           !cloudSettings.googleIosClientId.isEmpty {
+            if let refreshedGoogle = try? await GoogleAuthManager.shared.refreshGoogleAccessToken(
+                refreshToken: gRefresh,
+                clientId: cloudSettings.googleIosClientId
+            ) {
+                cloudSettings.googleAccessToken = refreshedGoogle.accessToken
+                cloudSettings.googleTokenExpiresAtISO = ISO8601DateFormatter().string(
+                    from: Date().addingTimeInterval(TimeInterval(max(300, refreshedGoogle.expiresIn - 60)))
+                )
+                persistAndReloadWidgets()
+            }
+        }
+
+        var key = cloudSettings.firebaseWebApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.isEmpty {
+            loadBundledFirebasePlistDefaults()
+            key = cloudSettings.firebaseWebApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !key.isEmpty else { return }
+        guard forceRefresh || cloudSettings.needsFirebaseTokenRefresh() else { return }
+
+        let expiryISO = ISO8601DateFormatter().string(from: Date().addingTimeInterval(55 * 60))
+        if let refresh = cloudSettings.firebaseRefreshToken, !refresh.isEmpty {
+            if let refreshed = try? await GoogleAuthManager.shared.refreshFirebaseIdToken(refreshToken: refresh, firebaseWebApiKey: key) {
+                cloudSettings.firebaseIdToken = refreshed.idToken
+                cloudSettings.firebaseRefreshToken = refreshed.refreshToken
+                cloudSettings.firebaseTokenExpiresAtISO = expiryISO
+                cloudSettings.userId = refreshed.userId
+                persistAndReloadWidgets()
+                return
+            }
+        }
+        // Never overwrite a signed-in Google user with a random anonymous UID on a transient refresh error.
+        let hasGoogleIdentity = cloudSettings.isGoogleConnected || !(cloudSettings.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !hasGoogleIdentity && (forceRefresh || cloudSettings.firebaseIdToken == nil || cloudSettings.firebaseIdToken?.isEmpty == true) {
+            if let anon = try? await GoogleAuthManager.shared.signInAnonymously(firebaseWebApiKey: key) {
+                cloudSettings.firebaseIdToken = anon.idToken
+                cloudSettings.firebaseRefreshToken = anon.refreshToken
+                cloudSettings.firebaseTokenExpiresAtISO = expiryISO
+                cloudSettings.userId = anon.userId
+                persistAndReloadWidgets()
+            }
+        }
+    }
+
+    // MARK: - Deep Linking (from Interactive Widgets, Lock Screen, Control Center)
+
+    func handleDeepLink(_ url: URL) {
+        guard url.scheme == "meeker" else { return }
+        let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        switch url.host {
+        case "capture":
+            selectedTab = .capture
+            if queryItems?.first(where: { $0.name == "action" })?.value == "stop", speech.isRecording {
+                Task { await toggleRecording() }
+            } else if queryItems?.first(where: { $0.name == "autostart" })?.value == "true", !speech.isRecording {
+                Task { await toggleRecording() }
+            }
+        case "today", "inbox":
+            selectedTab = .today
+            if let bucket = queryItems?.first(where: { $0.name == "bucket" })?.value {
+                requestedTodayBucket = bucket.lowercased()
+            }
+        case "research":
+            selectedTab = .today
+            requestedTodayBucket = "research"
+            if let itemId = queryItems?.first(where: { $0.name == "id" })?.value,
+               let match = actionItems.first(where: { $0.id == itemId }) {
+                deepLinkedResearchItem = match
+            }
+        case "memory":
+            selectedTab = .memory
+        case "settings":
+            selectedTab = .settings
+        default:
+            break
+        }
+    }
+
+    // MARK: - Voice Capture & Debounced Live ADK Pipeline
+
+    func toggleRecording() async {
+        if speech.isRecording {
+            MeekerHaptics.recordingStopped()
+            let recordedWavURL = speech.stopRecording()
+            LiveActivityManager.shared.end()
+            await finishStoppedRecording(recordedWavURL: recordedWavURL)
+        } else {
+            MeekerHaptics.recordingStarted()
+            dismissUndoClearBanner()
+            discardPendingRetryAudio()
+            transcriptAtRecordingStart = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if transcriptAtRecordingStart.isEmpty {
+                activeSessionId = "sess_\(Int(Date().timeIntervalSince1970))"
+                proofResult = nil
+                lastPlannedText = ""
+                lastSyncedTranscript = ""
+            }
+            LiveActivityManager.shared.start(sessionId: activeSessionId)
+            await speech.startRecording(appendingTo: transcript)
+        }
+    }
+
+    private func finishStoppedRecording(recordedWavURL: URL?) async {
+        try? await Task.sleep(for: .milliseconds(250))
+
+        let afterStop = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if afterStop == transcriptAtRecordingStart, let wavURL = recordedWavURL {
+            await transcribeCapturedAudioInCloud(fileURL: wavURL)
+        } else if let wavURL = recordedWavURL {
+            try? FileManager.default.removeItem(at: wavURL)
+        }
+
+        if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await proofreadOnStop()
+            await runPipelineNow()
+        } else if pendingRetryAudioURL == nil {
+            showToast("No speech detected — check microphone permission or speak closer.")
+        }
+    }
+
+    func retryPendingAudioTranscription() async {
+        guard let url = pendingRetryAudioURL else { return }
+        await transcribeCapturedAudioInCloud(fileURL: url)
+        if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await proofreadOnStop()
+            await runPipelineNow()
+        }
+    }
+
+    func discardPendingRetryAudio() {
+        if let url = pendingRetryAudioURL {
+            try? FileManager.default.removeItem(at: url)
+            pendingRetryAudioURL = nil
+        }
+    }
+
+    private func transcribeCapturedAudioInCloud(fileURL: URL) async {
+        guard let data = try? Data(contentsOf: fileURL), data.count > 2000 else {
+            try? FileManager.default.removeItem(at: fileURL)
+            pendingRetryAudioURL = nil
+            return
+        }
+
+        busyTranscribingAudio = true
+        speech.statusMessage = "Transcribing audio with Gemini..."
+        defer { busyTranscribingAudio = false }
+
+        await ensureFirebaseAuthSession()
+        do {
+            let chunks = AudioChunker.splitWAV(data)
+            var parts: [String] = []
+            for (idx, chunk) in chunks.enumerated() {
+                if chunks.count > 1 {
+                    speech.statusMessage = "Transcribing chunk \(idx + 1) of \(chunks.count)..."
+                }
+                let text = try await api.transcribeAudio(
+                    audioData: chunk,
+                    mimeType: "audio/wav",
+                    enableDiarization: preferences.enableDiarization,
+                    maxSpeakers: preferences.maxSpeakers
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { parts.append(text) }
+            }
+
+            let transcribed = parts.joined(separator: " ")
+            try? FileManager.default.removeItem(at: fileURL)
+            pendingRetryAudioURL = nil
+
+            if !transcribed.isEmpty {
+                cloudReachable = true
+                let existing = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                transcript = existing.isEmpty ? transcribed : "\(existing) \(transcribed)"
+                speech.statusMessage = "Transcribed via Cloud Gemini."
+            } else {
+                speech.statusMessage = "No speech found in recording."
+            }
+        } catch {
+            // Preserve the captured WAV so the user can retry without losing their thoughts!
+            pendingRetryAudioURL = fileURL
+            speech.statusMessage = "Cloud transcription failed — tap Retry below to try again."
+            showToast("Transcription failed: \(error.localizedDescription)")
+        }
+    }
+
+    func onTranscriptChanged(_ newText: String) {
+        transcript = newText
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !speech.isRecording, let proof = proofResult, newText != proof.corrected {
+            proofResult = nil
+        }
+        if !trimmed.isEmpty && undoableCapture != nil {
+            dismissUndoClearBanner()
+        }
+
+        if speech.isRecording {
+            LiveActivityManager.shared.update(
+                transcript: trimmed,
+                detectedActions: activeSessionItems.count,
+                isAnalyzing: busyPlan || busySummary,
+                audioLevel: speech.audioLevel
+            )
+        }
+
+        if trimmed.isEmpty {
+            debounceTask?.cancel()
+            activePipelineTask?.cancel()
+            pendingSince = nil
+            pipelineGeneration += 1
+            busySummary = false
+            busyPlan = false
+            liveSummary = ""
+            ideasSummary = ""
+            proofResult = nil
+            compaction = nil
+            lastSentText = ""
+            lastPlannedText = ""
+            lastSyncedTranscript = ""
+
+            let nowISO = ISO8601DateFormatter().string(from: Date())
+            var prunedIds: [String] = []
+            var queuedMutations: [PendingCloudMutation] = []
+            for idx in actionItems.indices {
+                if actionItems[idx].sessionId == activeSessionId && actionItems[idx].status == .pending {
+                    actionItems[idx].status = .dismissed
+                    actionItems[idx].externalId = nil
+                    actionItems[idx].updatedAt = nowISO
+                    let itemId = actionItems[idx].id
+                    prunedIds.append(itemId)
+                    let mut = PendingCloudMutation(itemId: itemId, kind: .dismiss)
+                    pendingMutations = OfflineMutationQueue.enqueue(mut, into: pendingMutations)
+                    queuedMutations.append(mut)
+                }
+            }
+            refreshLocalConflicts()
+            syncLocalBriefingWithCurrentActions()
+            persistAndReloadWidgets()
+
+            if !prunedIds.isEmpty && hasCloudURL() {
+                let toSync = queuedMutations
+                Task {
+                    var changed = false
+                    for mut in toSync {
+                        do {
+                            _ = try await self.performAuthedCloudCall {
+                                try await self.api.patchAction(id: mut.itemId, patch: ActionItemPatch(status: .dismissed))
+                            }
+                            self.pendingMutations.removeAll { $0.id == mut.id }
+                            changed = true
+                        } catch {
+                            if self.isClientDropError(error) {
+                                self.pendingMutations.removeAll { $0.id == mut.id }
+                                changed = true
+                            }
+                        }
+                    }
+                    if changed {
+                        self.persistAndReloadWidgets()
+                        await self.refreshBriefing()
+                    }
+                }
+            }
+            return
+        }
+
+        guard trimmed.count >= 4, trimmed != lastSentText else { return }
+        if pendingSince == nil { pendingSince = Date() }
+        let waited = Date().timeIntervalSince(pendingSince ?? Date())
+        let delay: Duration = speech.isRecording
+            ? (waited >= 2.5 ? .zero : .milliseconds(600))
+            : .milliseconds(750)
+
+        debounceTask?.cancel()
+        debounceTask = Task { [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.pendingSince = nil
+            await self.runPipelineNow()
+        }
+    }
+
+    func runPipelineNow(forcePlan: Bool = false) async {
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4 else { return }
+
+        debounceTask?.cancel()
+        pendingSince = nil
+        activePipelineTask?.cancel()
+        pipelineGeneration += 1
+        let gen = pipelineGeneration
+        let targetSessionId = activeSessionId
+        lastSentText = trimmed
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let isPureAppendWhileRecording = self.speech.isRecording
+                && !self.lastPlannedText.isEmpty
+                && trimmed.hasPrefix(self.lastPlannedText)
+                && (trimmed.count - self.lastPlannedText.count) < 15
+            let withPlan = forcePlan || self.activeSessionItems.isEmpty || (trimmed != self.lastPlannedText && !isPureAppendWhileRecording)
+            let reconcileEdits = !self.speech.isRecording && !self.lastPlannedText.isEmpty && trimmed != self.lastPlannedText
+
+            self.busySummary = true
+            self.busyPlan = withPlan
+
+            await self.ensureFirebaseAuthSession()
+            guard !Task.isCancelled, self.pipelineGeneration == gen, self.activeSessionId == targetSessionId else { return }
+
+            if self.hasCloudURL() {
+                for attempt in 0..<2 {
+                    do {
+                        let stream = self.api.streamLivePipeline(
+                            text: trimmed,
+                            liveSummary: self.liveSummary,
+                            withPlan: withPlan,
+                            withProof: false,
+                            sessionId: targetSessionId,
+                            reconcileEdits: reconcileEdits
+                        )
+                        for try await frame in stream {
+                            guard !Task.isCancelled, self.pipelineGeneration == gen, self.activeSessionId == targetSessionId else { return }
+                            self.cloudReachable = true
+                            self.handleLiveFrame(frame, sourceText: trimmed)
+                        }
+                        guard !Task.isCancelled, self.pipelineGeneration == gen else { return }
+                        self.busySummary = false
+                        self.busyPlan = false
+                        if withPlan {
+                            self.lastPlannedText = trimmed
+                        }
+                        self.lastSyncedTranscript = trimmed
+                        self.upsertActiveSessionRecord(rawText: trimmed)
+                        await self.runAutonomyPassIfNeeded()
+                        self.refreshLocalConflicts()
+                        self.syncLocalBriefingWithCurrentActions()
+                        self.persistAndReloadWidgets()
+                        if reconcileEdits {
+                            let currentSess = self.sessions.first(where: { $0.id == targetSessionId })
+                            let patch = SessionPatch(
+                                title: currentSess?.title,
+                                ideasSummary: self.ideasSummary.isEmpty ? nil : self.ideasSummary,
+                                liveSummary: self.liveSummary.isEmpty ? nil : self.liveSummary,
+                                rawText: trimmed,
+                                correctedText: self.proofResult?.corrected == trimmed ? trimmed : nil
+                            )
+                            Task {
+                                _ = try? await self.performAuthedCloudCall {
+                                    try await self.api.patchSession(id: targetSessionId, patch: patch)
+                                }
+                                await self.refreshBriefing()
+                            }
+                        }
+                        return
+                    } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized && attempt == 0 {
+                        await self.ensureFirebaseAuthSession(forceRefresh: true)
+                        continue
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        guard !Task.isCancelled, self.pipelineGeneration == gen else { return }
+                        self.cloudReachable = false
+                        self.showToast("Cloud offline — using on-device parser.")
+                        break
+                    }
+                }
+            }
+
+            guard !Task.isCancelled, self.pipelineGeneration == gen, self.activeSessionId == targetSessionId else { return }
+            let local = LocalFallbackParser.analyze(text: trimmed, sessionId: targetSessionId, userId: self.cloudSettings.userId)
+            self.liveSummary = local.liveSummary
+            self.ideasSummary = local.ideasSummary
+            self.compaction = TokenMetrics.computeCompaction(rawText: trimmed, summaryText: self.liveSummary)
+            if reconcileEdits {
+                await self.reconcileOfflineEdits(incoming: local.items, editedText: trimmed, sessionId: targetSessionId)
+            } else {
+                self.mergeSessionActionItems(incoming: local.items)
+            }
+            self.lastPlannedText = trimmed
+            self.busySummary = false
+            self.busyPlan = false
+            self.upsertActiveSessionRecord(rawText: trimmed)
+            await self.runAutonomyPassIfNeeded()
+            self.refreshLocalConflicts()
+            self.syncLocalBriefingWithCurrentActions()
+            self.persistAndReloadWidgets()
+        }
+        activePipelineTask = task
+        await task.value
+    }
+
+    private func handleLiveFrame(_ frame: LiveStreamFrame, sourceText: String) {
+        if let err = frame.error {
+            showToast("Pipeline \(frame.stage): \(err)")
+            return
+        }
+        switch frame.stage {
+        case "summary":
+            if let s = frame.summary {
+                liveSummary = s
+                compaction = TokenMetrics.computeCompaction(rawText: sourceText, summaryText: s)
+            }
+            busySummary = false
+        case "plan":
+            if let plan = frame.plan {
+                if let ideas = plan.ideasSummary, !ideas.isEmpty { ideasSummary = ideas }
+                let incoming = convertPlanToItems(plan, sessionId: activeSessionId)
+                mergeSessionActionItems(incoming: incoming)
+                lastPlannedText = sourceText
+            }
+            busyPlan = false
+        case "synced":
+            if let synced = frame.actionItems {
+                reconcileSyncedSessionItems(serverItems: synced, sessionId: activeSessionId, sourceText: sourceText)
+            }
+            if let comp = frame.compaction { compaction = comp }
+        default:
+            break
+        }
+    }
+
+    private func reconcileSyncedSessionItems(serverItems: [ActionItem], sessionId: String, sourceText: String) {
+        let otherSessions = actionItems.filter { $0.sessionId != sessionId }
+        let localSessionItems = actionItems.filter { $0.sessionId == sessionId }
+        let previousLocalIds = Set(localSessionItems.map(\.id))
+
+        let rec = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: serverItems,
+            localSessionItems: localSessionItems
+        )
+        actionItems = rec.merged + otherSessions
+        lastPlannedText = sourceText
+        lastSyncedTranscript = sourceText
+
+        // Drop any queued mutations pointing to obsolete provisional local IDs that were replaced by server IDs.
+        let currentIds = Set(actionItems.map(\.id))
+        let obsoleteIds = previousLocalIds.subtracting(currentIds)
+        if !obsoleteIds.isEmpty {
+            pendingMutations.removeAll { obsoleteIds.contains($0.itemId) }
+        }
+
+        if let focus = activeFocusSession,
+           let updatedFocusItem = rec.merged.first(where: { $0.id == focus.itemId }),
+           updatedFocusItem.status == .dismissed || updatedFocusItem.status == .undone {
+            activeFocusSession = nil
+        }
+
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions()
+
+        if !rec.appleItemsToRemove.isEmpty {
+            let toRemove = rec.appleItemsToRemove
+            Task {
+                for item in toRemove {
+                    await self.removeAppleCalendarOrReminder(for: item)
+                }
+            }
+        }
+
+        if !rec.appleItemsToUpdate.isEmpty {
+            let toUpdate = rec.appleItemsToUpdate
+            Task {
+                for item in toUpdate {
+                    if item.kind == .calendarEvent && self.preferences.syncAppleCalendar {
+                        _ = try? await EventKitBridge.shared.createOrUpdateCalendarEvent(for: item)
+                    } else if item.kind == .task && self.preferences.syncAppleReminders {
+                        _ = try? await EventKitBridge.shared.createOrUpdateReminder(
+                            for: item,
+                            preferredListId: self.preferences.appleRemindersDefaultListId
+                        )
+                    }
+                }
+            }
+        }
+
+        if !rec.mutationsToPush.isEmpty {
+            let toPush = rec.mutationsToPush
+            Task {
+                for item in toPush {
+                    await self.pushReconciledMutation(for: item)
+                }
+                await self.refreshBriefing()
+            }
+        }
+    }
+
+    private func pushReconciledMutation(for item: ActionItem) async {
+        let mutationKind: CloudMutationKind
+        switch item.status {
+        case .dismissed:
+            mutationKind = .dismiss
+        case .undone:
+            mutationKind = .undo
+        case .completed:
+            mutationKind = .complete
+        default:
+            mutationKind = .update
+        }
+
+        let outboxEntry = PendingCloudMutation(itemId: item.id, kind: mutationKind)
+        pendingMutations = OfflineMutationQueue.enqueue(outboxEntry, into: pendingMutations)
+        persistAndReloadWidgets()
+
+        do {
+            switch mutationKind {
+            case .dismiss:
+                _ = try await performAuthedCloudCall {
+                    try await self.api.patchAction(id: item.id, patch: ActionItemPatch(status: .dismissed))
+                }
+            case .undo:
+                _ = try await performAuthedCloudCall {
+                    try await self.api.undoAction(id: item.id)
+                }
+            case .complete:
+                _ = try await performAuthedCloudCall {
+                    try await self.api.completeAction(id: item.id, completed: true)
+                }
+            case .update:
+                let patch = makeUpdatePatch(for: item)
+                _ = try await performAuthedCloudCall {
+                    try await self.api.patchAction(id: item.id, patch: patch)
+                }
+            case .create, .approve, .uncomplete:
+                break
+            }
+            pendingMutations.removeAll { $0.id == outboxEntry.id }
+            persistAndReloadWidgets()
+        } catch {
+            if isClientDropError(error) {
+                pendingMutations.removeAll { $0.id == outboxEntry.id }
+                persistAndReloadWidgets()
+            }
+        }
+    }
+
+    private func reconcileOfflineEdits(incoming: [ActionItem], editedText: String, sessionId: String) async {
+        let otherSessions = actionItems.filter { $0.sessionId != sessionId }
+        let currentSession = actionItems.filter { $0.sessionId == sessionId }
+        var merged = PlanMerger.merge(incoming: incoming, previous: currentSession)
+
+        let stopWords: Set<String> = [
+            "the", "and", "for", "with", "about", "from", "into", "this", "that", "your", "have", "will", "task", "event", "remind", "schedule",
+        ]
+        let editedLower = editedText.lowercased()
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        var removedAppleItems: [ActionItem] = []
+
+        for idx in merged.indices {
+            let item = merged[idx]
+            guard item.status == .created || item.status == .scheduled else { continue }
+            guard !incoming.contains(where: { PlanMerger.isSameItem($0, item) }) else { continue }
+            let cleanedTitle = String(item.title.lowercased().map { ($0.isLetter || $0.isNumber || $0.isWhitespace) ? $0 : Character(" ") })
+            let contentWords = cleanedTitle
+                .split(whereSeparator: \.isWhitespace)
+                .map(String.init)
+                .filter { $0.count >= 3 && !stopWords.contains($0) }
+            guard !contentWords.isEmpty else { continue }
+            let surviving = contentWords.filter { editedLower.contains($0) }
+            if surviving.isEmpty {
+                if item.appleEventId != nil {
+                    removedAppleItems.append(item)
+                }
+                merged[idx].status = .dismissed
+                merged[idx].appleEventId = nil
+                merged[idx].externalId = nil
+                merged[idx].updatedAt = nowISO
+                queueOfflineMutation(itemId: item.id, kind: .dismiss)
+                if activeFocusSession?.itemId == item.id {
+                    activeFocusSession = nil
+                }
+            }
+        }
+
+        actionItems = merged + otherSessions
+        for removed in removedAppleItems {
+            await removeAppleCalendarOrReminder(for: removed)
+        }
+    }
+
+    func proofreadOnStop() async {
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 15, cloudReachable else { return }
+        busyProof = true
+        defer { busyProof = false }
+        do {
+            var result = try await api.proofread(text: trimmed)
+            if result.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                result.text = trimmed
+            }
+            proofResult = result
+            if !result.corrected.isEmpty {
+                transcript = result.corrected
+                lastSentText = result.corrected
+            }
+        } catch {
+            // Proofread is cosmetic; silently keep raw transcript if offline.
+        }
+    }
+
+    func revertProofreadCorrections() {
+        guard let original = proofResult?.text?.trimmingCharacters(in: .whitespacesAndNewlines), !original.isEmpty else {
+            return
+        }
+        proofResult = nil
+        transcript = original
+        MeekerHaptics.lightTap()
+        showToast("Reverted AI proofread edits.")
+        onTranscriptChanged(original)
+    }
+
+    func dismissProofreadCorrections() {
+        guard var current = proofResult else { return }
+        current.corrections = []
+        proofResult = current
+        MeekerHaptics.lightTap()
+    }
+
+    func replaceFlaggedWord(_ token: WordToken, with replacement: String) {
+        let updated = TranscriptCorrector.applyCorrections(
+            base: transcript,
+            words: proofResult?.words ?? [token],
+            corrections: [TranscriptCorrection(index: proofResult?.words.firstIndex(of: token) ?? 0, from: token.text, to: replacement)]
+        )
+        transcript = updated
+        if var proof = proofResult, let idx = proof.words.firstIndex(of: token) {
+            proof.words[idx].text = replacement
+            proof.words[idx].confidence = 1.0
+            proof.words[idx].alternatives = nil
+            proofResult = proof
+        }
+        onTranscriptChanged(updated)
+    }
+
+    // MARK: - Action Execution, Autonomy Consent Gate & Undo
+
+    private func runAutonomyPassIfNeeded() async {
+        guard preferences.autonomyMode != .manual else { return }
+        for item in activeSessionItems {
+            guard !autoExecutingIds.contains(item.id),
+                  AutonomyGate.isAutoExecutable(item, mode: preferences.autonomyMode, allowUncertain: preferences.allowUncertain)
+            else { continue }
+            autoExecutingIds.insert(item.id)
+            await approveAction(item)
+            autoExecutingIds.remove(item.id)
+        }
+    }
+
+    func approveAction(_ item: ActionItem) async {
+        // 1. Optional native Apple Calendar / Reminders sync
+        var appleId = item.appleEventId
+        if item.kind == .calendarEvent && preferences.syncAppleCalendar {
+            appleId = try? await EventKitBridge.shared.createOrUpdateCalendarEvent(for: item)
+        } else if item.kind == .task && preferences.syncAppleReminders {
+            appleId = try? await EventKitBridge.shared.createOrUpdateReminder(
+                for: item,
+                preferredListId: preferences.appleRemindersDefaultListId
+            )
+        }
+
+        // 2. Live Cloud Run execution — ALWAYS attempt when a valid Cloud URL is configured
+        //    (never skip due to a stale `cloudReachable == false` flag!) and auto-retry once on HTTP 401.
+        let hasCloudURL = cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("http")
+        var lastCloudError: Error?
+
+        if hasCloudURL {
+            await ensureFirebaseAuthSession()
+
+            // For Research queries: try server approve first (which persists results to Firestore),
+            // then fall back directly to live /api/search with automatic 401 token-refresh retry!
+            if item.kind == .searchQuery {
+                guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+                if preferences.enableCompletionNotifications {
+                    Task { await MeekerNotificationManager.shared.requestAuthorizationIfNeeded() }
+                }
+                showToast("Researching \"\(item.title)\" with Gemini...")
+                for attempt in 0..<2 {
+                    do {
+                        let res = try await api.approveAction(id: item.id)
+                        guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+                        if var serverItem = res.item,
+                           serverItem.status == .completed,
+                           let ans = serverItem.condensedAnswer, !ans.isEmpty,
+                           !Self.isLegacyOfflineStubAnswer(ans) {
+                            cloudReachable = true
+                            serverItem.appleEventId = appleId ?? serverItem.appleEventId
+                            replaceItem(serverItem)
+                            syncLocalBriefingWithCurrentActions()
+                            persistAndReloadWidgets()
+                            MeekerHaptics.actionApproved()
+                            MeekerNotificationManager.shared.notifyResearchReady(
+                                item: serverItem,
+                                enabled: preferences.enableCompletionNotifications
+                            )
+                            showToast("Research brief ready for \"\(serverItem.title)\"")
+                            return
+                        }
+                        break
+                    } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized && attempt == 0 {
+                        await ensureFirebaseAuthSession(forceRefresh: true)
+                        continue
+                    } catch {
+                        lastCloudError = error
+                        break
+                    }
+                }
+
+                // Direct live Gemini Google Search grounding (/api/search) — works even for
+                // local-only, QuickAdd, or starter research queries not yet stored in Firestore!
+                for attempt in 0..<2 {
+                    guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+                    do {
+                        let res = try await api.searchGrounded(query: item.title, depth: .brief)
+                        guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+                        cloudReachable = true
+                        var updated = item
+                        updated.status = .completed
+                        updated.condensedAnswer = res.condensed
+                        updated.detailedAnswer = res.inDepth
+                        updated.sources = res.sources
+                        updated.error = nil
+                        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+                        replaceItem(updated)
+                        syncLocalBriefingWithCurrentActions()
+                        persistAndReloadWidgets()
+                        MeekerHaptics.actionApproved()
+                        MeekerNotificationManager.shared.notifyResearchReady(
+                            item: updated,
+                            enabled: preferences.enableCompletionNotifications
+                        )
+                        showToast("Research brief ready for \"\(item.title)\"")
+                        return
+                    } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized && attempt == 0 {
+                        await ensureFirebaseAuthSession(forceRefresh: true)
+                        continue
+                    } catch {
+                        lastCloudError = error
+                        break
+                    }
+                }
+
+                guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+                // NEVER stamp a fake ".completed" offline placeholder! Mark failed with the real reason
+                // so the user sees why and can tap "Run Search" again in 1 tap.
+                var failed = item
+                failed.status = .failed
+                failed.condensedAnswer = nil
+                failed.detailedAnswer = nil
+                failed.error = "Live search failed: \(lastCloudError?.localizedDescription ?? "Unable to reach Meeker Cloud"). Tap Run Search to retry."
+                failed.updatedAt = ISO8601DateFormatter().string(from: Date())
+                replaceItem(failed)
+                persistAndReloadWidgets()
+                MeekerHaptics.warning()
+                showToast("Search failed: \(lastCloudError?.localizedDescription ?? "Check connection")")
+                return
+            }
+
+            // Tasks & Calendar Events: execute against Cloud Run with automatic 401 refresh retry.
+            for attempt in 0..<2 {
+                guard !isDismissedOrUndoneLocally(id: item.id) else {
+                    await removeAppleItem(kind: item.kind, identifier: appleId)
+                    return
+                }
+                do {
+                    let res = try await api.approveAction(id: item.id)
+                    guard !isDismissedOrUndoneLocally(id: item.id) else {
+                        await removeAppleItem(kind: item.kind, identifier: appleId)
+                        return
+                    }
+                    if var serverItem = res.item {
+                        cloudReachable = true
+                        serverItem.appleEventId = appleId ?? serverItem.appleEventId
+                        replaceItem(serverItem)
+                        syncLocalBriefingWithCurrentActions()
+                        persistAndReloadWidgets()
+                        MeekerHaptics.actionApproved()
+                        showToast(approvalToast(for: serverItem))
+                        return
+                    }
+                    break
+                } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized && attempt == 0 {
+                    await ensureFirebaseAuthSession(forceRefresh: true)
+                    continue
+                } catch {
+                    lastCloudError = error
+                    break
+                }
+            }
+        }
+
+        guard !isDismissedOrUndoneLocally(id: item.id) else {
+            await removeAppleItem(kind: item.kind, identifier: appleId)
+            return
+        }
+
+        // 3. Offline / Local execution fallback for Tasks & Calendar Events (never for Research).
+        var updated = item
+        updated.appleEventId = appleId
+        switch item.kind {
+        case .calendarEvent:
+            updated.status = .scheduled
+            updated.externalId = updated.externalId ?? "local-evt-\(Int(Date().timeIntervalSince1970))"
+        case .task:
+            updated.status = .created
+            updated.externalId = updated.externalId ?? "local-task-\(Int(Date().timeIntervalSince1970))"
+        case .searchQuery:
+            updated.status = .failed
+            updated.error = "No Meeker Cloud Run URL configured in Settings."
+        }
+        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+        replaceItem(updated)
+        if !cloudReachable && item.kind != .searchQuery {
+            queueOfflineMutation(itemId: item.id, kind: .approve)
+        }
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets()
+        MeekerHaptics.actionApproved()
+        showToast(approvalToast(for: updated))
+    }
+
+    func toggleTaskCompleted(_ item: ActionItem) async {
+        let nextCompleted = item.status != .completed
+        if nextCompleted {
+            MeekerHaptics.actionApproved()
+        } else {
+            MeekerHaptics.taskCompleted()
+        }
+        if nextCompleted && activeFocusSession?.itemId == item.id {
+            activeFocusSession = nil
+        }
+        var updated = item
+        updated.status = nextCompleted ? .completed : (item.externalId != nil ? .created : .pending)
+        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+        replaceItem(updated)
+
+        var spawnedOccurrence: ActionItem?
+        var spawnedCreateMutationId: String?
+        if nextCompleted, let nextOccurrence = RecurrenceRule.spawnNextOccurrence(from: item) {
+            actionItems.insert(nextOccurrence, at: 0)
+            spawnedOccurrence = nextOccurrence
+            let createMut = PendingCloudMutation(itemId: nextOccurrence.id, kind: .create)
+            pendingMutations = OfflineMutationQueue.enqueue(createMut, into: pendingMutations)
+            spawnedCreateMutationId = createMut.id
+            showToast("Completed — next \"\(item.title)\" due \(nextOccurrence.dueDate ?? "soon")")
+        }
+        let kind: CloudMutationKind = nextCompleted ? .complete : .uncomplete
+        let mutation = PendingCloudMutation(itemId: item.id, kind: kind)
+        pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
+        syncLocalBriefingWithCurrentActions(removedTitle: nextCompleted ? item.title : nil)
+        persistAndReloadWidgets(markLocalMutation: true)
+
+        if let appleId = item.appleEventId, item.kind == .task {
+            Task {
+                await EventKitBridge.shared.setReminderCompleted(identifier: appleId, completed: nextCompleted)
+            }
+        }
+
+        let bgKey = "meeker-complete-\(item.id)"
+        beginManagedBackgroundTask(key: bgKey)
+        defer { endManagedBackgroundTask(key: bgKey) }
+
+        do {
+            let res = try await performAuthedCloudCall {
+                try await self.api.completeAction(id: item.id, completed: nextCompleted)
+            }
+            if let serverItem = res.item {
+                var synced = serverItem
+                if synced.appleEventId == nil { synced.appleEventId = item.appleEventId }
+                replaceItem(synced)
+            }
+            pendingMutations.removeAll { $0.id == mutation.id }
+            if let spawnedOccurrence {
+                if let serverSpawn = try? await performAuthedCloudCall({ try await self.api.createAction(spawnedOccurrence) }) {
+                    replaceItem(serverSpawn)
+                    if let cid = spawnedCreateMutationId {
+                        pendingMutations.removeAll { $0.id == cid }
+                    }
+                }
+            }
+            persistAndReloadWidgets(markLocalMutation: true)
+            scheduleBriefingRefresh()
+        } catch {
+            if isClientDropError(error) {
+                pendingMutations.removeAll { $0.id == mutation.id }
+                persistAndReloadWidgets(markLocalMutation: true)
+            }
+        }
+    }
+
+    func undoAction(_ item: ActionItem) async {
+        if activeFocusSession?.itemId == item.id {
+            activeFocusSession = nil
+        }
+        let oldAppleId = item.appleEventId
+        var updated = item
+        updated.status = .undone
+        updated.externalId = nil
+        updated.appleEventId = nil
+        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+        replaceItem(updated)
+        let mutation = PendingCloudMutation(itemId: item.id, kind: .undo)
+        pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions(removedTitle: item.title)
+        persistAndReloadWidgets(markLocalMutation: true)
+        MeekerHaptics.warning()
+        showToast("Undid \"\(item.title)\"")
+
+        let kind = item.kind
+        Task {
+            await self.removeAppleItem(kind: kind, identifier: oldAppleId)
+        }
+
+        let bgKey = "meeker-undo-\(item.id)"
+        beginManagedBackgroundTask(key: bgKey)
+        defer { endManagedBackgroundTask(key: bgKey) }
+
+        do {
+            let res = try await performAuthedCloudCall {
+                try await self.api.undoAction(id: item.id)
+            }
+            if let serverItem = res.item {
+                replaceItem(serverItem)
+            }
+            pendingMutations.removeAll { $0.id == mutation.id }
+            persistAndReloadWidgets(markLocalMutation: true)
+            scheduleBriefingRefresh()
+        } catch {
+            if isClientDropError(error) {
+                pendingMutations.removeAll { $0.id == mutation.id }
+                persistAndReloadWidgets(markLocalMutation: true)
+            }
+        }
+    }
+
+    private func queueOfflineMutation(itemId: String, kind: CloudMutationKind) {
+        pendingMutations = OfflineMutationQueue.enqueue(
+            PendingCloudMutation(itemId: itemId, kind: kind),
+            into: pendingMutations
+        )
+    }
+
+    @discardableResult
+    func flushPendingCloudMutations() async -> Int {
+        guard hasCloudURL(), !pendingMutations.isEmpty else { return 0 }
+        let snapshot = pendingMutations
+        var flushed = 0
+        for mutation in snapshot {
+            do {
+                switch mutation.kind {
+                case .create:
+                    if let localItem = actionItems.first(where: { $0.id == mutation.itemId }) {
+                        let serverItem = try await performAuthedCloudCall {
+                            try await self.api.createAction(localItem)
+                        }
+                        var synced = serverItem
+                        if synced.appleEventId == nil { synced.appleEventId = localItem.appleEventId }
+                        if synced.conflictWarning == nil { synced.conflictWarning = localItem.conflictWarning }
+                        replaceItem(synced)
+                    }
+                case .approve:
+                    let res = try await performAuthedCloudCall {
+                        try await self.api.approveAction(id: mutation.itemId)
+                    }
+                    if let serverItem = res.item { replaceItem(serverItem) }
+                case .complete:
+                    let res = try await performAuthedCloudCall {
+                        try await self.api.completeAction(id: mutation.itemId, completed: true)
+                    }
+                    if let serverItem = res.item { replaceItem(serverItem) }
+                case .uncomplete:
+                    let res = try await performAuthedCloudCall {
+                        try await self.api.completeAction(id: mutation.itemId, completed: false)
+                    }
+                    if let serverItem = res.item { replaceItem(serverItem) }
+                case .undo:
+                    let res = try await performAuthedCloudCall {
+                        try await self.api.undoAction(id: mutation.itemId)
+                    }
+                    if let serverItem = res.item { replaceItem(serverItem) }
+                case .dismiss:
+                    let res = try await performAuthedCloudCall {
+                        try await self.api.patchAction(id: mutation.itemId, patch: ActionItemPatch(status: .dismissed))
+                    }
+                    if let serverItem = res.item { replaceItem(serverItem) }
+                case .update:
+                    if let localItem = actionItems.first(where: { $0.id == mutation.itemId }) {
+                        let patch = makeUpdatePatch(for: localItem)
+                        let res = try await performAuthedCloudCall {
+                            try await self.api.patchAction(id: mutation.itemId, patch: patch)
+                        }
+                        if let serverItem = res.item { replaceItem(serverItem) }
+                    }
+                }
+                pendingMutations.removeAll { $0.id == mutation.id }
+                flushed += 1
+            } catch {
+                // Drop 404/400 mutations for items absent from Firestore; if it was a dismiss, also drop the phantom locally.
+                if isClientDropError(error) {
+                    pendingMutations.removeAll { $0.id == mutation.id }
+                    if mutation.kind == .dismiss {
+                        actionItems.removeAll { $0.id == mutation.itemId && $0.sessionId != activeSessionId }
+                    }
+                } else {
+                    pendingMutations = OfflineMutationQueue.markFailed(mutation.id, in: pendingMutations)
+                }
+            }
+        }
+        persistAndReloadWidgets(markLocalMutation: flushed > 0, reloadWidgets: false)
+        return flushed
+    }
+
+    func dismissAction(_ item: ActionItem) {
+        if activeFocusSession?.itemId == item.id {
+            activeFocusSession = nil
+        }
+        let oldAppleId = item.appleEventId
+        var updated = item
+        updated.status = .dismissed
+        updated.appleEventId = nil
+        updated.externalId = nil
+        updated.condensedAnswer = nil
+        updated.detailedAnswer = nil
+        updated.sources = nil
+        if let wpId = item.whitePaperId {
+            whitePaperPollTasks[wpId]?.cancel()
+            whitePaperPollTasks.removeValue(forKey: wpId)
+            fullAudioPollTasks[wpId]?.cancel()
+            fullAudioPollTasks.removeValue(forKey: wpId)
+            googleSlidesPollTasks[wpId]?.cancel()
+            googleSlidesPollTasks.removeValue(forKey: wpId)
+            whitePaperReports.removeValue(forKey: wpId)
+            wpCache.removeReport(reportId: wpId)
+        }
+        let briefSlidesId = Self.briefSlidesReportId(for: item.id)
+        googleSlidesPollTasks[briefSlidesId]?.cancel()
+        googleSlidesPollTasks.removeValue(forKey: briefSlidesId)
+        whitePaperReports.removeValue(forKey: briefSlidesId)
+        wpCache.removeReport(reportId: briefSlidesId)
+        updated.clearResearchArtifacts()
+        updated.error = nil
+        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+        replaceItem(updated)
+        let mutation = PendingCloudMutation(itemId: item.id, kind: .dismiss)
+        pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions(removedTitle: item.title)
+        persistAndReloadWidgets(markLocalMutation: true)
+        MeekerHaptics.lightTap()
+        showToast("Deleted \"\(item.title)\"")
+
+        let itemId = item.id
+        let itemSessionId = item.sessionId
+        let kind = item.kind
+        let mutationId = mutation.id
+
+        // Clean up Apple Calendar / Reminders asynchronously so EventKit never blocks the cloud DELETE/PATCH.
+        if let oldAppleId, !oldAppleId.isEmpty {
+            Task {
+                await self.removeAppleItem(kind: kind, identifier: oldAppleId)
+            }
+        }
+
+        // Persist the deletion to Firestore inside a background-protected task so switching apps can't drop it.
+        Task {
+            let bgKey = "meeker-dismiss-\(itemId)"
+            self.beginManagedBackgroundTask(key: bgKey)
+            defer { self.endManagedBackgroundTask(key: bgKey) }
+
+            do {
+                let res = try await self.performAuthedCloudCall {
+                    try await self.api.patchAction(id: itemId, patch: ActionItemPatch(status: .dismissed))
+                }
+                if let serverItem = res.item {
+                    self.replaceItem(serverItem)
+                }
+                self.pendingMutations.removeAll { $0.id == mutationId }
+                self.persistAndReloadWidgets(markLocalMutation: true)
+                self.scheduleBriefingRefresh()
+            } catch {
+                if self.isClientDropError(error) {
+                    // Item does not exist in Firestore (e.g. legacy cross-UID or local-only item) — remove phantom completely.
+                    self.pendingMutations.removeAll { $0.id == mutationId }
+                    if itemSessionId != self.activeSessionId {
+                        self.actionItems.removeAll { $0.id == itemId }
+                    }
+                    self.persistAndReloadWidgets(markLocalMutation: true)
+                    self.scheduleBriefingRefresh()
+                } else {
+                    self.persistAndReloadWidgets(markLocalMutation: true, reloadWidgets: false)
+                    self.showToast("Offline — deletion queued and will sync automatically.")
+                }
+            }
+        }
+    }
+
+    func togglePinAction(_ item: ActionItem) {
+        var updated = item
+        updated.pinned = !(item.pinned ?? false)
+        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+        replaceItem(updated)
+        let mutation = PendingCloudMutation(itemId: item.id, kind: .update)
+        pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets(markLocalMutation: true)
+        MeekerHaptics.lightTap()
+        let pinned = updated.pinned
+        let itemId = item.id
+        let mutationId = mutation.id
+        Task {
+            do {
+                _ = try await self.performAuthedCloudCall {
+                    try await self.api.patchAction(id: itemId, patch: ActionItemPatch(pinned: pinned))
+                }
+                self.pendingMutations.removeAll { $0.id == mutationId }
+                self.persistAndReloadWidgets()
+            } catch {
+                if self.isClientDropError(error) {
+                    self.pendingMutations.removeAll { $0.id == mutationId }
+                    self.persistAndReloadWidgets()
+                }
+            }
+        }
+    }
+
+    func snoozeTask(_ item: ActionItem, byDays days: Int = 1) {
+        guard item.kind == .task, item.status != .completed else { return }
+        if let snoozed = store.snoozeTask(itemId: item.id, byDays: days) {
+            replaceItem(snoozed)
+            let mutation = PendingCloudMutation(itemId: snoozed.id, kind: .update)
+            pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
+            syncLocalBriefingWithCurrentActions()
+            persistAndReloadWidgets(markLocalMutation: true)
+            MeekerHaptics.lightTap()
+            let label = snoozed.dueDate ?? "tomorrow"
+            showToast("Snoozed \"\(item.title)\" to \(label)")
+            let itemId = snoozed.id
+            let dueDate = snoozed.dueDate
+            let mutationId = mutation.id
+            Task {
+                if self.preferences.syncAppleReminders, snoozed.appleEventId != nil {
+                    _ = try? await EventKitBridge.shared.createOrUpdateReminder(
+                        for: snoozed,
+                        preferredListId: self.preferences.appleRemindersDefaultListId
+                    )
+                }
+                guard let dueDate else {
+                    self.pendingMutations.removeAll { $0.id == mutationId }
+                    self.persistAndReloadWidgets()
+                    return
+                }
+                do {
+                    _ = try await self.performAuthedCloudCall {
+                        try await self.api.patchAction(id: itemId, patch: ActionItemPatch(dueDate: dueDate))
+                    }
+                    self.pendingMutations.removeAll { $0.id == mutationId }
+                    self.persistAndReloadWidgets(markLocalMutation: true)
+                    self.scheduleBriefingRefresh()
+                } catch {
+                    if self.isClientDropError(error) {
+                        self.pendingMutations.removeAll { $0.id == mutationId }
+                        self.persistAndReloadWidgets()
+                    }
+                }
+            }
+        }
+    }
+
+    func snoozeTaskToNextMonday(_ item: ActionItem) {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let weekday = cal.component(.weekday, from: today) // 1 = Sun, 2 = Mon, ...
+        let daysUntilMonday = ((9 - weekday) % 7 == 0) ? 7 : ((9 - weekday) % 7)
+        snoozeTask(item, byDays: daysUntilMonday)
+    }
+
+    func duplicateAction(_ item: ActionItem) {
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let copy = ActionItem(
+            id: "act_\(UUID().uuidString.prefix(12).lowercased())",
+            userId: cloudSettings.userId,
+            sessionId: item.sessionId,
+            kind: item.kind,
+            title: item.title,
+            notes: item.notes,
+            status: .pending,
+            start: item.start,
+            end: item.end,
+            allDay: item.allDay,
+            timeZone: item.timeZone,
+            dueDate: item.dueDate,
+            uncertain: false,
+            explicitCommand: true,
+            sourceText: item.sourceText,
+            speaker: item.speaker,
+            assignee: item.assignee,
+            requestedBy: item.requestedBy,
+            pinned: false,
+            priority: item.priority,
+            tags: item.tags,
+            recurrence: item.recurrence,
+            createdAt: nowISO,
+            updatedAt: nowISO
+        )
+        if let idx = actionItems.firstIndex(where: { $0.id == item.id }) {
+            actionItems.insert(copy, at: idx + 1)
+        } else {
+            actionItems.insert(copy, at: 0)
+        }
+        let createMut = PendingCloudMutation(itemId: copy.id, kind: .create)
+        pendingMutations = OfflineMutationQueue.enqueue(createMut, into: pendingMutations)
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets(markLocalMutation: true)
+        MeekerHaptics.lightTap()
+        showToast("Duplicated \"\(item.title)\"")
+        let createMutId = createMut.id
+        Task {
+            if let serverItem = try? await self.performAuthedCloudCall({ try await self.api.createAction(copy) }) {
+                self.replaceItem(serverItem)
+                self.pendingMutations.removeAll { $0.id == createMutId }
+                self.persistAndReloadWidgets(markLocalMutation: true)
+                self.scheduleBriefingRefresh()
+            }
+        }
+    }
+
+    func convertActionKind(_ item: ActionItem) {
+        guard item.kind == .task || item.kind == .calendarEvent else { return }
+        if activeFocusSession?.itemId == item.id {
+            activeFocusSession = nil
+        }
+        let oldId = item.id
+        let oldKind = item.kind
+        let oldAppleId = item.appleEventId
+        let now = Date()
+        let nowISO = ISO8601DateFormatter().string(from: now)
+        let cal = Calendar.current
+
+        var converted = item
+        converted.id = "act_\(UUID().uuidString.prefix(12).lowercased())"
+        if item.kind == .task {
+            converted.kind = .calendarEvent
+            let baseStart: Date
+            if let due = item.dueDate, let parsed = DateFormatting.parseISO(due) {
+                baseStart = cal.date(bySettingHour: 9, minute: 0, second: 0, of: parsed) ?? parsed
+            } else {
+                let nextHour = cal.date(byAdding: .hour, value: 1, to: now) ?? now.addingTimeInterval(3600)
+                baseStart = cal.date(bySetting: .minute, value: 0, of: nextHour) ?? nextHour
+            }
+            let baseEnd = baseStart.addingTimeInterval(1800)
+            converted.start = DateFormatting.localISOString(baseStart)
+            converted.end = DateFormatting.localISOString(baseEnd)
+            converted.allDay = false
+            converted.timeZone = TimeZone.current.identifier
+            converted.dueDate = nil
+            converted.status = .pending
+            converted.externalId = nil
+            converted.appleEventId = nil
+        } else {
+            converted.kind = .task
+            if let startStr = item.start, startStr.count >= 10 {
+                converted.dueDate = String(startStr.prefix(10))
+            } else {
+                converted.dueDate = DateFormatting.ymdString(now)
+            }
+            converted.start = nil
+            converted.end = nil
+            converted.allDay = nil
+            converted.conflictWarning = nil
+            converted.status = .pending
+            converted.externalId = nil
+            converted.appleEventId = nil
+        }
+        converted.createdAt = nowISO
+        converted.updatedAt = nowISO
+
+        var dismissedOld = item
+        dismissedOld.status = .dismissed
+        dismissedOld.externalId = nil
+        dismissedOld.appleEventId = nil
+        dismissedOld.updatedAt = nowISO
+
+        if let idx = actionItems.firstIndex(where: { $0.id == oldId }) {
+            actionItems[idx] = dismissedOld
+            actionItems.insert(converted, at: idx)
+        } else {
+            actionItems.insert(converted, at: 0)
+        }
+
+        let dismissOldMutation = PendingCloudMutation(itemId: oldId, kind: .dismiss)
+        let createNewMutation = PendingCloudMutation(itemId: converted.id, kind: .create)
+        pendingMutations = OfflineMutationQueue.enqueue(dismissOldMutation, into: pendingMutations)
+        pendingMutations = OfflineMutationQueue.enqueue(createNewMutation, into: pendingMutations)
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets(markLocalMutation: true)
+        MeekerHaptics.actionApproved()
+        showToast("Converted \"\(item.title)\" to \(converted.kind.displayName)")
+
+        let dismissMutationId = dismissOldMutation.id
+        let createMutationId = createNewMutation.id
+        let newItem = converted
+        Task {
+            await self.removeAppleItem(kind: oldKind, identifier: oldAppleId)
+        }
+        Task {
+            let bgKey = "meeker-convert-\(oldId)"
+            self.beginManagedBackgroundTask(key: bgKey)
+            defer { self.endManagedBackgroundTask(key: bgKey) }
+
+            do {
+                _ = try await self.performAuthedCloudCall {
+                    try await self.api.patchAction(id: oldId, patch: ActionItemPatch(status: .dismissed))
+                }
+                self.pendingMutations.removeAll { $0.id == dismissMutationId }
+            } catch {
+                if self.isClientDropError(error) {
+                    self.pendingMutations.removeAll { $0.id == dismissMutationId }
+                }
+            }
+            if let serverItem = try? await self.performAuthedCloudCall({ try await self.api.createAction(newItem) }) {
+                self.replaceItem(serverItem)
+                self.pendingMutations.removeAll { $0.id == createMutationId }
+            }
+            self.persistAndReloadWidgets(markLocalMutation: true)
+            self.scheduleBriefingRefresh()
+        }
+    }
+
+    func saveEditedAction(_ edited: ActionItem) {
+        var next = edited
+        next.updatedAt = ISO8601DateFormatter().string(from: Date())
+        replaceItem(next)
+        let mutation = PendingCloudMutation(itemId: next.id, kind: .update)
+        pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets(markLocalMutation: true)
+
+        let patch = makeUpdatePatch(for: next)
+        let itemId = next.id
+        let mutationId = mutation.id
+        let editedSnapshot = next
+        Task {
+            if editedSnapshot.kind == .calendarEvent
+                && (editedSnapshot.appleEventId != nil || (editedSnapshot.status == .scheduled && self.preferences.syncAppleCalendar)) {
+                if let appleId = try? await EventKitBridge.shared.createOrUpdateCalendarEvent(for: editedSnapshot),
+                   appleId != editedSnapshot.appleEventId,
+                   var current = self.actionItems.first(where: { $0.id == itemId }) {
+                    current.appleEventId = appleId
+                    self.replaceItem(current)
+                    self.persistAndReloadWidgets()
+                }
+            } else if editedSnapshot.kind == .task
+                && (editedSnapshot.appleEventId != nil || (editedSnapshot.status == .created && self.preferences.syncAppleReminders)) {
+                if let appleId = try? await EventKitBridge.shared.createOrUpdateReminder(
+                    for: editedSnapshot,
+                    preferredListId: self.preferences.appleRemindersDefaultListId
+                ),
+                   appleId != editedSnapshot.appleEventId,
+                   var current = self.actionItems.first(where: { $0.id == itemId }) {
+                    current.appleEventId = appleId
+                    self.replaceItem(current)
+                    self.persistAndReloadWidgets()
+                }
+            }
+
+            do {
+                _ = try await self.performAuthedCloudCall {
+                    try await self.api.patchAction(id: itemId, patch: patch)
+                }
+                self.pendingMutations.removeAll { $0.id == mutationId }
+                self.persistAndReloadWidgets(markLocalMutation: true)
+                self.scheduleBriefingRefresh()
+            } catch {
+                if self.isClientDropError(error) {
+                    self.pendingMutations.removeAll { $0.id == mutationId }
+                    self.persistAndReloadWidgets()
+                }
+            }
+        }
+    }
+
+    func rerunResearch(_ item: ActionItem, depth: ResearchDepth = .brief) async {
+        guard item.kind == .searchQuery, !isDismissedOrUndoneLocally(id: item.id) else { return }
+        await ensureFirebaseAuthSession()
+        var lastError: Error?
+        for attempt in 0..<2 {
+            guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+            do {
+                let res = try await api.searchGrounded(query: item.title, depth: depth)
+                guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+                cloudReachable = true
+                var updated = item
+                updated.status = .completed
+                updated.condensedAnswer = res.condensed
+                updated.detailedAnswer = res.inDepth
+                updated.sources = res.sources
+                updated.error = nil
+                updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+                replaceItem(updated)
+                persistAndReloadWidgets()
+                MeekerHaptics.actionApproved()
+                MeekerNotificationManager.shared.notifyResearchReady(
+                    item: updated,
+                    enabled: preferences.enableCompletionNotifications
+                )
+                showToast("Updated \(depth.displayName.lowercased()) for \"\(item.title)\"")
+                return
+            } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized && attempt == 0 {
+                await ensureFirebaseAuthSession(forceRefresh: true)
+                continue
+            } catch {
+                lastError = error
+                break
+            }
+        }
+        guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+        MeekerHaptics.warning()
+        showToast("Research refresh failed: \(lastError?.localizedDescription ?? "Unknown error")")
+    }
+
+    // MARK: - Publication White Paper Studio
+
+    /// Pure read-only lookup for SwiftUI cards: resolves Google Slides, Google Docs, and Full Audio
+    /// states across `ActionItem` and hydrated/cached `WhitePaperReport` records without mutating state.
+    func renderedArtifactSummary(for item: ActionItem) -> ResearchArtifactSummary {
+        guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else {
+            return ResearchArtifactSummary()
+        }
+        let primary: WhitePaperReport? = {
+            let candidateId = item.whitePaperId ?? "wp_\(item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression))"
+            if let mem = whitePaperReports[candidateId] { return mem }
+            if let wpId = item.whitePaperId {
+                return wpCache.loadReport(reportId: wpId)
+            }
+            return nil
+        }()
+        let briefId = Self.briefSlidesReportId(for: item.id)
+        let briefSlides = whitePaperReports[briefId] ?? wpCache.loadReport(reportId: briefId)
+        return ResearchArtifactSummary.resolve(
+            item: item,
+            primaryReport: primary,
+            briefSlidesReport: briefSlides
+        )
+    }
+
+    private func warmCachedReportsForResearchItems() {
+        for item in actionItems where item.kind == .searchQuery && item.status != .dismissed && item.status != .undone {
+            let briefId = Self.briefSlidesReportId(for: item.id)
+            if whitePaperReports[briefId] == nil, let cachedBrief = wpCache.loadReport(reportId: briefId) {
+                whitePaperReports[briefId] = cachedBrief
+            }
+            if let wpId = item.whitePaperId,
+               whitePaperReports[wpId] == nil,
+               let cachedWP = wpCache.loadReport(reportId: wpId) {
+                whitePaperReports[wpId] = cachedWP
+            }
+        }
+    }
+
+    private func hydrateReportsFromCloud(_ reports: [WhitePaperReport]) {
+        guard !reports.isEmpty else { return }
+        let ordered = reports.sorted { lhs, rhs in
+            let lhsBrief = lhs.id.hasPrefix("slides_")
+            let rhsBrief = rhs.id.hasPrefix("slides_")
+            if lhsBrief != rhsBrief { return lhsBrief }
+            return lhs.updatedAt < rhs.updatedAt
+        }
+
+        for report in ordered {
+            let isBriefSlides = report.id.hasPrefix("slides_")
+            let matchedIdx = actionItems.firstIndex { item in
+                guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else { return false }
+                if !report.actionItemId.isEmpty && item.id == report.actionItemId { return true }
+                if let wpId = item.whitePaperId, wpId == report.id { return true }
+                if isBriefSlides && Self.briefSlidesReportId(for: item.id) == report.id { return true }
+                return false
+            }
+
+            if let idx = matchedIdx {
+                whitePaperReports[report.id] = report
+                wpCache.saveReport(report)
+                let itemId = actionItems[idx].id
+                actionItems[idx].applyArtifactMetadata(from: report, isStandaloneBrief: isBriefSlides)
+
+                if !isBriefSlides && report.status.isInProgress && whitePaperPollTasks[report.id] == nil {
+                    startPollingWhitePaper(reportId: report.id, itemId: itemId)
+                }
+                if report.isGeneratingGoogleSlides && googleSlidesPollTasks[report.id] == nil {
+                    startPollingGoogleSlides(reportId: report.id, itemId: itemId, isStandaloneBrief: isBriefSlides)
+                }
+                if !isBriefSlides && report.isGeneratingFullAudio && fullAudioPollTasks[report.id] == nil {
+                    startPollingFullAudio(reportId: report.id, itemId: itemId)
+                }
+            }
+        }
+    }
+
+    /// Plays or pauses the rendered full-paper audiobook directly from a research card pill,
+    /// sharing the exact same playback identifier (`full-audio-<reportId>`) as `ResearchReportSheet`.
+    func togglePlayFullAudio(for item: ActionItem) {
+        let summary = renderedArtifactSummary(for: item)
+        guard summary.hasCompletedAudio else { return }
+        let safeItemId = item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        let reportId = summary.fullAudioReportId ?? item.whitePaperId ?? "wp_\(safeItemId)"
+        let audioId = "full-audio-\(reportId)"
+
+        AudioBriefPlayer.shared.togglePlayFile(id: audioId) { [weak self] in
+            guard let self else { throw MeekerAPIError.offline }
+            do {
+                if let existing = await MainActor.run(body: { self.whitePaperReports[reportId] ?? self.wpCache.loadReport(reportId: reportId) }),
+                   existing.hasCompletedFullAudio {
+                    return try await self.downloadFullWhitePaperAudioFile(report: existing)
+                }
+                await self.loadWhitePaperReport(for: item)
+                guard let hydrated = await MainActor.run(body: { self.whitePaperReports[reportId] ?? self.whitePaperReport(for: item) }),
+                      hydrated.hasCompletedFullAudio else {
+                    throw MeekerAPIError.httpError(404, "Full white paper audio is not available yet.")
+                }
+                return try await self.downloadFullWhitePaperAudioFile(report: hydrated)
+            } catch {
+                await MainActor.run {
+                    MeekerHaptics.warning()
+                    self.showToast("Could not play full audio: \(error.localizedDescription)")
+                }
+                throw error
+            }
+        }
+    }
+
+    func whitePaperReport(for item: ActionItem) -> WhitePaperReport? {
+        guard let reportId = item.whitePaperId else { return nil }
+        if let inMem = whitePaperReports[reportId] { return inMem }
+        if let cached = wpCache.loadReport(reportId: reportId) {
+            whitePaperReports[reportId] = cached
+            return cached
+        }
+        return nil
+    }
+
+    func whitePaperAssetPayload(reportId: String, asset: WhitePaperAsset) -> WhitePaperAssetPayload? {
+        let key = "\(reportId)::\(asset.id)"
+        if let mem = whitePaperAssetPayloads[key] { return mem }
+        if let disk = wpCache.loadAsset(reportId: reportId, asset: asset) {
+            whitePaperAssetPayloads[key] = disk
+            return disk
+        }
+        return nil
+    }
+
+    func cachedAssetMap(for report: WhitePaperReport) -> [String: WhitePaperAssetPayload] {
+        var map = wpCache.cachedPayloads(for: report)
+        for asset in report.assets {
+            if let mem = whitePaperAssetPayloads["\(report.id)::\(asset.id)"] {
+                map[asset.fileName] = mem
+                map[asset.id] = mem
+            }
+        }
+        return map
+    }
+
+    func upgradeToWhitePaper(_ item: ActionItem, style: ReportStyle? = nil) async {
+        guard item.kind == .searchQuery, !isDismissedOrUndoneLocally(id: item.id) else { return }
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        let chosenStyle = style ?? preferences.reportStyle
+        await ensureFirebaseAuthSession()
+
+        do {
+            let response = try await performAuthedCloudCall {
+                try await self.api.startWhitePaper(
+                    itemId: item.id,
+                    style: chosenStyle,
+                    query: item.title
+                )
+            }
+            guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+            cloudReachable = true
+
+            let report = response.report
+            whitePaperReports[report.id] = report
+            wpCache.saveReport(report)
+
+            var updated = response.item ?? item
+            updated.whitePaperId = report.id
+            updated.whitePaperStatus = report.status
+            updated.whitePaperStage = report.stageLabel
+            updated.whitePaperProgress = report.progressPercent
+            updated.googleDocUrl = nil
+            updated.fullAudioStatus = nil
+            updated.fullAudioProgress = nil
+            updated.fullAudioDurationSeconds = nil
+            let briefId = Self.briefSlidesReportId(for: item.id)
+            let hasBriefSlides = (whitePaperReports[briefId] ?? wpCache.loadReport(reportId: briefId))?.hasCompletedGoogleSlides == true
+            if !hasBriefSlides {
+                updated.googleSlidesUrl = nil
+                updated.googleSlidesStatus = nil
+                updated.googleSlidesProgress = nil
+                updated.googleSlidesCount = nil
+            }
+            updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+            replaceItem(updated)
+            persistAndReloadWidgets()
+            MeekerHaptics.actionApproved()
+            showToast("White Paper Studio started — crafting charts & visuals...")
+            startPollingWhitePaper(reportId: report.id, itemId: item.id)
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not start white paper: \(error.localizedDescription)")
+        }
+    }
+
+    func loadWhitePaperReport(for item: ActionItem) async {
+        guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+        guard let reportId = item.whitePaperId else {
+            let briefSlidesId = Self.briefSlidesReportId(for: item.id)
+            if let cached = wpCache.loadReport(reportId: briefSlidesId) {
+                applyBriefSlidesReport(cached, itemId: item.id)
+                if cached.isGeneratingGoogleSlides {
+                    startPollingGoogleSlides(reportId: briefSlidesId, itemId: item.id, isStandaloneBrief: true)
+                }
+            }
+            return
+        }
+        if let cached = wpCache.loadReport(reportId: reportId) {
+            whitePaperReports[reportId] = cached
+            for asset in cached.assets {
+                if let disk = wpCache.loadAsset(reportId: reportId, asset: asset) {
+                    whitePaperAssetPayloads["\(reportId)::\(asset.id)"] = disk
+                }
+            }
+        }
+
+        await ensureFirebaseAuthSession()
+        do {
+            let remote = try await performAuthedCloudCall {
+                try await self.api.fetchWhitePaperReport(reportId: reportId)
+            }
+            guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+            applyFetchedWhitePaper(remote, itemId: item.id)
+            if remote.status.isInProgress {
+                startPollingWhitePaper(reportId: remote.id, itemId: item.id)
+            } else if remote.status == .completed {
+                await preloadWhitePaperAssets(for: remote)
+                prefetchResearchAudio(for: item, whitePaper: remote)
+                if remote.isGeneratingFullAudio {
+                    startPollingFullAudio(reportId: remote.id, itemId: item.id)
+                }
+                if remote.isGeneratingGoogleSlides {
+                    startPollingGoogleSlides(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+            }
+        } catch {
+            // Keep locally cached copy if offline
+        }
+    }
+
+    /// Guarantees a completed white paper report AND all its visual assets are hydrated before PDF export,
+    /// eliminating silent fallbacks to the text-only Research Brief exporter.
+    func ensureWhitePaperHydratedForExport(for item: ActionItem) async -> WhitePaperReport? {
+        guard item.whitePaperId != nil || item.hasCompletedWhitePaper else { return nil }
+        if let existing = whitePaperReport(for: item), existing.status == .completed {
+            await preloadWhitePaperAssets(for: existing)
+            prefetchResearchAudio(for: item, whitePaper: existing)
+            return existing
+        }
+        await loadWhitePaperReport(for: item)
+        if let hydrated = whitePaperReport(for: item), hydrated.status == .completed {
+            await preloadWhitePaperAssets(for: hydrated)
+            prefetchResearchAudio(for: item, whitePaper: hydrated)
+            return hydrated
+        }
+        return nil
+    }
+
+    /// Pre-renders the executive audio summary in the background and caches the WAV on disk
+    /// so tapping "Listen" plays immediately with zero network/synthesis lag.
+    func prefetchResearchAudio(for item: ActionItem, whitePaper: WhitePaperReport? = nil) {
+        let resolvedWP = whitePaper ?? whitePaperReport(for: item)
+        let activeWP = (resolvedWP?.status == .completed) ? resolvedWP : nil
+        let script = AudioBriefPlayer.researchScript(for: item, whitePaper: activeWP)
+        let voice = preferences.voiceName
+        AudioBriefPlayer.shared.prefetch(
+            script: script,
+            style: "research",
+            voiceName: voice
+        ) { [weak self] text, voiceName, style in
+            guard let self else {
+                let settings = SharedStore.shared.load().cloudSettings
+                return try await MeekerAPIClient(settings: settings).synthesizeSpeech(text: text, voiceName: voiceName, style: style)
+            }
+            return try await self.synthesizeResearchSpeech(text: text, voiceName: voiceName, style: style)
+        }
+    }
+
+    func synthesizeResearchSpeech(text: String, voiceName: String, style: String) async throws -> Data {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.synthesizeSpeech(text: text, voiceName: voiceName, style: style)
+        }
+    }
+
+    func preloadWhitePaperAssets(for report: WhitePaperReport) async {
+        for asset in report.assets {
+            let key = "\(report.id)::\(asset.id)"
+            if whitePaperAssetPayloads[key] != nil { continue }
+            if let disk = wpCache.loadAsset(reportId: report.id, asset: asset) {
+                whitePaperAssetPayloads[key] = disk
+                continue
+            }
+            if whitePaperLoadingAssetKeys.contains(key) { continue }
+            whitePaperLoadingAssetKeys.insert(key)
+            defer { whitePaperLoadingAssetKeys.remove(key) }
+            do {
+                let fetched = try await performAuthedCloudCall {
+                    try await self.api.fetchWhitePaperAssetData(reportId: report.id, assetId: asset.id)
+                }
+                let payload = WhitePaperAssetPayload(mimeType: fetched.contentType, data: fetched.data)
+                whitePaperAssetPayloads[key] = payload
+                wpCache.saveAsset(reportId: report.id, asset: asset, data: fetched.data, mimeType: fetched.contentType)
+            } catch {
+                // Individual asset load failure shouldn't block remaining visuals
+            }
+        }
+    }
+
+    func regenerateWhitePaperAsset(
+        reportId: String,
+        asset: WhitePaperAsset,
+        direction: String?
+    ) async {
+        await ensureFirebaseAuthSession()
+        do {
+            let res = try await performAuthedCloudCall {
+                try await self.api.regenerateWhitePaperAsset(
+                    reportId: reportId,
+                    assetId: asset.id,
+                    direction: direction
+                )
+            }
+            wpCache.invalidateAsset(reportId: reportId, asset: asset)
+            whitePaperAssetPayloads.removeValue(forKey: "\(reportId)::\(asset.id)")
+            applyFetchedWhitePaper(res.report, itemId: res.report.actionItemId)
+            await preloadWhitePaperAssets(for: res.report)
+            MeekerHaptics.actionApproved()
+            showToast("Regenerated \"\(res.asset.title)\"")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Visual regeneration failed: \(error.localizedDescription)")
+        }
+    }
+
+    func downloadWhitePaperBundleZip(report: WhitePaperReport, style: ReportStyle) async throws -> URL {
+        await ensureFirebaseAuthSession()
+        let zipData = try await performAuthedCloudCall {
+            try await self.api.downloadWhitePaperBundleZip(reportId: report.id, style: style)
+        }
+        return try ResearchPDFExporter.writeBundleZip(data: zipData, title: report.title)
+    }
+
+    /// Exports a completed White Paper (including cover, rasterized SVG charts, and visuals)
+    /// directly to the user's Google Drive as a native Google Doc, returning its live URL.
+    func exportWhitePaperToGoogleDocs(
+        report: WhitePaperReport,
+        style: ReportStyle? = nil
+    ) async throws -> WhitePaperGoogleDocExportResponse {
+        await ensureFirebaseAuthSession()
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
+            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to save white papers to Google Docs.")
+        }
+        let chosenStyle = style ?? preferences.reportStyle
+        let response = try await performAuthedCloudCall {
+            try await self.api.exportWhitePaperToGoogleDocs(reportId: report.id, style: chosenStyle)
+        }
+        applyFetchedWhitePaper(response.report, itemId: report.actionItemId)
+        MeekerHaptics.actionApproved()
+        showToast("Saved to Google Docs + Drive visuals folder!")
+        return response
+    }
+
+    static func briefSlidesReportId(for itemId: String) -> String {
+        let safe = itemId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        return String("slides_\(safe)".prefix(64))
+    }
+
+    /// Returns the report carrying Google Slides status/URL for either a full White Paper or a Research Brief.
+    func googleSlidesReport(for item: ActionItem) -> WhitePaperReport? {
+        if let wp = whitePaperReport(for: item), wp.status == .completed {
+            if wp.hasCompletedGoogleSlides || wp.isGeneratingGoogleSlides {
+                return wp
+            }
+            let briefId = Self.briefSlidesReportId(for: item.id)
+            if let brief = whitePaperReports[briefId] ?? wpCache.loadReport(reportId: briefId),
+               brief.hasCompletedGoogleSlides || brief.isGeneratingGoogleSlides {
+                return brief
+            }
+            return wp
+        }
+        let briefId = Self.briefSlidesReportId(for: item.id)
+        if let mem = whitePaperReports[briefId] { return mem }
+        if let disk = wpCache.loadReport(reportId: briefId) {
+            whitePaperReports[briefId] = disk
+            return disk
+        }
+        return nil
+    }
+
+    /// Generates an executive 10–12 slide Google Slides deck with bespoke Nano Banana visuals,
+    /// designed layouts, tables, and presenter speaker notes, saved automatically to Google Slides.
+    func startGoogleSlidesDeck(
+        for item: ActionItem,
+        report: WhitePaperReport? = nil,
+        style: ReportStyle? = nil,
+        force: Bool = false
+    ) async throws {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession(forceRefresh: cloudSettings.needsGoogleTokenRefresh())
+        if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await signInWithGoogle()
+            await ensureFirebaseAuthSession()
+        }
+        guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
+            throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to create and save Google Slides.")
+        }
+
+        let chosenStyle = style ?? report?.style ?? preferences.reportStyle
+        let isStandaloneBrief = (report == nil || report?.status != .completed)
+        let targetReportId = isStandaloneBrief ? Self.briefSlidesReportId(for: item.id) : report!.id
+
+        let fallbackSeed: WhitePaperReport = {
+            if let existing = report, existing.status == .completed,
+               !existing.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return existing
+            }
+            let bodyMd = [
+                item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                item.notes.trimmingCharacters(in: .whitespacesAndNewlines),
+            ]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty }) ?? item.title
+            let wc = max(1, bodyMd.split(whereSeparator: \.isWhitespace).count)
+            return WhitePaperReport(
+                id: targetReportId,
+                userId: cloudSettings.userId,
+                actionItemId: item.id,
+                query: item.title,
+                title: item.title,
+                abstract: item.condensedAnswer ?? String(bodyMd.prefix(280)),
+                markdown: bodyMd,
+                sources: item.sources ?? [],
+                style: chosenStyle,
+                status: .completed,
+                stageLabel: "Complete",
+                progressPercent: 100,
+                wordCount: wc,
+                estimatedReadMinutes: max(1, Int((Double(wc) / 220.0).rounded(.up)))
+            )
+        }()
+
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.startWhitePaperGoogleSlides(
+                    reportId: targetReportId,
+                    style: chosenStyle,
+                    force: force,
+                    fallbackReport: fallbackSeed
+                )
+            }
+            if isStandaloneBrief {
+                applyBriefSlidesReport(updated, itemId: item.id)
+            } else {
+                applyFetchedWhitePaper(updated, itemId: item.id)
+            }
+            if updated.isGeneratingGoogleSlides {
+                MeekerHaptics.lightTap()
+                showToast("Building Google Slides deck with Nano Banana visuals...")
+                startPollingGoogleSlides(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
+            } else if updated.hasCompletedGoogleSlides {
+                MeekerHaptics.actionApproved()
+                showToast("Google Slides deck saved!")
+            }
+        } catch {
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    private func startPollingGoogleSlides(reportId: String, itemId: String, isStandaloneBrief: Bool) {
+        googleSlidesPollTasks[reportId]?.cancel()
+        let bgKey = "meeker-google-slides-\(reportId)"
+        beginManagedBackgroundTask(key: bgKey)
+        googleSlidesPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.googleSlidesPollTasks.removeValue(forKey: reportId)
+                self.endManagedBackgroundTask(key: bgKey)
+            }
+            for _ in 0..<120 {
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: .seconds(2.5))
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if isStandaloneBrief {
+                        self.applyBriefSlidesReport(remote, itemId: itemId)
+                    } else {
+                        self.applyFetchedWhitePaper(remote, itemId: itemId)
+                    }
+                    if remote.hasCompletedGoogleSlides {
+                        MeekerHaptics.actionApproved()
+                        MeekerNotificationManager.shared.notifyGoogleSlidesReady(
+                            report: remote,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        let slideCount = remote.googleSlidesCount ?? 10
+                        self.showToast("Google Slides deck ready (\(slideCount) slides saved)!")
+                        return
+                    }
+                    if remote.googleSlidesStatus == .failed {
+                        MeekerHaptics.warning()
+                        MeekerNotificationManager.shared.notifyJobFailed(
+                            title: "Google Slides Failed",
+                            detail: "\(remote.title): \(remote.googleSlidesError ?? "Could not create presentation.")",
+                            itemId: itemId,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        self.showToast("Google Slides failed: \(remote.googleSlidesError ?? "Unknown error")")
+                        return
+                    }
+                } catch {
+                    // Keep polling through transient network hiccups
+                }
+            }
+        }
+    }
+
+    /// Starts (or refreshes) full-length audiobook narration of the entire white paper.
+    func startFullWhitePaperAudio(report: WhitePaperReport, force: Bool = false) async throws {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.startWhitePaperFullAudio(
+                    reportId: report.id,
+                    voiceName: self.preferences.voiceName,
+                    force: force,
+                    fallbackReport: report
+                )
+            }
+            applyFetchedWhitePaper(updated, itemId: report.actionItemId)
+            if force {
+                invalidateCachedFullAudio(for: updated)
+            }
+            if updated.isGeneratingFullAudio {
+                MeekerHaptics.lightTap()
+                showToast("Rendering full white paper audio (\(preferences.voiceName))...")
+                startPollingFullAudio(reportId: updated.id, itemId: report.actionItemId)
+            } else if updated.hasCompletedFullAudio {
+                _ = try? await downloadFullWhitePaperAudioFile(report: updated)
+                MeekerHaptics.actionApproved()
+            }
+        } catch {
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    func cachedFullAudioFileURL(for report: WhitePaperReport) -> URL? {
+        guard report.hasCompletedFullAudio else { return nil }
+        let url = fullAudioDiskURL(for: report)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+
+    /// Downloads (or returns cached) full white paper M4A/WAV file ready for offline playback or saving to Files.
+    func downloadFullWhitePaperAudioFile(report: WhitePaperReport) async throws -> URL {
+        let localURL = fullAudioDiskURL(for: report)
+        if FileManager.default.fileExists(atPath: localURL.path),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path),
+           let size = attrs[.size] as? Int, size > 512 {
+            return localURL
+        }
+        await ensureFirebaseAuthSession()
+        let downloaded = try await performAuthedCloudCall {
+            try await self.api.downloadWhitePaperFullAudio(reportId: report.id)
+        }
+        let dir = localURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let targetName = downloaded.fileName.isEmpty ? localURL.lastPathComponent : downloaded.fileName
+        let finalURL = dir.appendingPathComponent(targetName)
+        try downloaded.data.write(to: finalURL, options: .atomic)
+        return finalURL
+    }
+
+    private func fullAudioDiskURL(for report: WhitePaperReport) -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let safeId = report.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        let ext = (report.fullAudioMimeType?.lowercased().contains("wav") == true) ? "wav" : "m4a"
+        let defaultStem = ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: report.title)
+            .replacingOccurrences(of: ".pdf", with: "")
+        let fileName = (report.fullAudioFileName?.isEmpty == false)
+            ? report.fullAudioFileName!
+            : "\(defaultStem)-Audiobook.\(ext)"
+        return caches
+            .appendingPathComponent("MeekerFullAudio", isDirectory: true)
+            .appendingPathComponent(safeId, isDirectory: true)
+            .appendingPathComponent(fileName)
+    }
+
+    private func invalidateCachedFullAudio(for report: WhitePaperReport) {
+        let dir = fullAudioDiskURL(for: report).deletingLastPathComponent()
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func beginManagedBackgroundTask(key: String) {
+        endManagedBackgroundTask(key: key)
+        let id = UIApplication.shared.beginBackgroundTask(withName: key) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endManagedBackgroundTask(key: key)
+            }
+        }
+        if id != .invalid {
+            managedBackgroundTasks[key] = id
+        }
+    }
+
+    private func endManagedBackgroundTask(key: String) {
+        if let id = managedBackgroundTasks.removeValue(forKey: key), id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    private func startPollingFullAudio(reportId: String, itemId: String) {
+        fullAudioPollTasks[reportId]?.cancel()
+        let bgKey = "meeker-full-audio-\(reportId)"
+        beginManagedBackgroundTask(key: bgKey)
+        fullAudioPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.fullAudioPollTasks.removeValue(forKey: reportId)
+                self.endManagedBackgroundTask(key: bgKey)
+            }
+            for _ in 0..<120 {
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: .seconds(2.5))
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyFetchedWhitePaper(remote, itemId: itemId)
+                    if remote.hasCompletedFullAudio {
+                        _ = try? await self.downloadFullWhitePaperAudioFile(report: remote)
+                        MeekerHaptics.actionApproved()
+                        MeekerNotificationManager.shared.notifyFullAudioReady(
+                            report: remote,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        let dur = remote.formattedFullAudioDuration ?? "Ready"
+                        self.showToast("Full white paper audio ready (\(dur))!")
+                        return
+                    }
+                    if remote.fullAudioStatus == .failed {
+                        MeekerHaptics.warning()
+                        MeekerNotificationManager.shared.notifyJobFailed(
+                            title: "Full Audio Failed",
+                            detail: "\(remote.title): \(remote.fullAudioError ?? "Could not narrate audio.")",
+                            itemId: itemId,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        self.showToast("Full audio failed: \(remote.fullAudioError ?? "Unknown error")")
+                        return
+                    }
+                } catch {
+                    // Keep polling through transient network hiccups
+                }
+            }
+        }
+    }
+
+    private func startPollingWhitePaper(reportId: String, itemId: String) {
+        whitePaperPollTasks[reportId]?.cancel()
+        let bgKey = "meeker-whitepaper-\(reportId)"
+        beginManagedBackgroundTask(key: bgKey)
+        whitePaperPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.whitePaperPollTasks.removeValue(forKey: reportId)
+                self.endManagedBackgroundTask(key: bgKey)
+            }
+            for _ in 0..<120 {
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: .seconds(2.5))
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyFetchedWhitePaper(remote, itemId: itemId)
+                    if remote.status == .completed {
+                        await self.preloadWhitePaperAssets(for: remote)
+                        if let latestItem = self.actionItems.first(where: { $0.id == itemId }) {
+                            self.prefetchResearchAudio(for: latestItem, whitePaper: remote)
+                        }
+                        MeekerHaptics.actionApproved()
+                        MeekerNotificationManager.shared.notifyWhitePaperReady(
+                            report: remote,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        let figs = remote.figureAssets.count
+                        self.showToast("White Paper ready: \(remote.wordCount) words · \(figs) visuals")
+                        return
+                    }
+                    if remote.status == .failed {
+                        MeekerHaptics.warning()
+                        MeekerNotificationManager.shared.notifyJobFailed(
+                            title: "White Paper Failed",
+                            detail: "\(remote.title): \(remote.error ?? "Generation failed.")",
+                            itemId: itemId,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        self.showToast("White Paper failed: \(remote.error ?? "Unknown error")")
+                        return
+                    }
+                } catch {
+                    // Transient network hiccup — keep polling cleanly
+                }
+            }
+        }
+    }
+
+    private func applyBriefSlidesReport(_ report: WhitePaperReport, itemId: String) {
+        whitePaperReports[report.id] = report
+        wpCache.saveReport(report)
+
+        guard var item = actionItems.first(where: { $0.id == itemId }),
+              item.status != .dismissed, item.status != .undone else { return }
+        item.applyArtifactMetadata(from: report, isStandaloneBrief: true)
+        replaceItem(item)
+        persistAndReloadWidgets()
+    }
+
+    private func applyFetchedWhitePaper(_ report: WhitePaperReport, itemId: String) {
+        whitePaperReports[report.id] = report
+        wpCache.saveReport(report)
+
+        guard var item = actionItems.first(where: { $0.id == itemId }),
+              item.status != .dismissed, item.status != .undone else { return }
+        item.whitePaperId = report.id
+        item.whitePaperStatus = report.status
+        item.whitePaperStage = report.stageLabel
+        item.whitePaperProgress = report.progressPercent
+        item.whitePaperFigureCount = report.figureAssets.count
+        item.whitePaperWordCount = report.wordCount
+        item.applyArtifactMetadata(from: report, isStandaloneBrief: false)
+        if report.status == .completed {
+            item.status = .completed
+            if !report.abstract.isEmpty { item.condensedAnswer = report.abstract }
+            if !report.markdown.isEmpty { item.detailedAnswer = report.markdown }
+            if !report.sources.isEmpty { item.sources = report.sources }
+            item.error = nil
+        } else if report.status == .failed {
+            item.error = report.error
+        }
+        item.updatedAt = report.updatedAt
+        replaceItem(item)
+        persistAndReloadWidgets()
+    }
+
+    func refreshLocalConflicts() {
+        let now = Date()
+        let horizon = Calendar.current.date(byAdding: .day, value: 14, to: now) ?? now.addingTimeInterval(14 * 86_400)
+        let appleBlocks = EventKitBridge.shared.busyBlocks(from: now.addingTimeInterval(-86_400), to: horizon)
+
+        for idx in actionItems.indices {
+            let item = actionItems[idx]
+            guard item.kind == .calendarEvent, item.status != .dismissed, item.status != .undone else { continue }
+            let localBlocks = ScheduleConflictEngine.busyBlocks(from: actionItems, excludingId: item.id)
+            let filteredApple = appleBlocks.filter { block in
+                guard let appleId = item.appleEventId, !appleId.isEmpty else { return true }
+                // Avoid self-conflict if this item is already synced to Apple Calendar with matching title & start
+                if let start = item.start.flatMap(DateFormatting.parseISO),
+                   abs(block.start.timeIntervalSince(start)) < 60,
+                   block.title == item.title {
+                    return false
+                }
+                return true
+            }
+            let assessment = ScheduleConflictEngine.detectConflict(for: item, against: localBlocks + filteredApple)
+            actionItems[idx].conflictWarning = assessment?.warning
+        }
+    }
+
+    func moveEventToNextFreeSlot(_ item: ActionItem) {
+        guard item.kind == .calendarEvent,
+              let startStr = item.start,
+              let start = DateFormatting.parseISO(startStr) else {
+            showToast("Set a start time first before finding a free slot.")
+            return
+        }
+        let end = item.end.flatMap(DateFormatting.parseISO) ?? start.addingTimeInterval(1800)
+        let duration = max(900, end.timeIntervalSince(start))
+        let horizon = Calendar.current.date(byAdding: .day, value: 7, to: start) ?? start.addingTimeInterval(7 * 86_400)
+
+        let localBlocks = ScheduleConflictEngine.busyBlocks(from: actionItems, excludingId: item.id)
+        let appleBlocks = EventKitBridge.shared.busyBlocks(from: start.addingTimeInterval(-3600), to: horizon, excludingIdentifier: item.appleEventId)
+
+        guard let slot = ScheduleConflictEngine.findNextFreeSlot(
+            startingAt: start,
+            duration: duration,
+            busyBlocks: localBlocks + appleBlocks
+        ) else {
+            showToast("No open slot found in the next 7 days.")
+            return
+        }
+
+        var updated = item
+        updated.start = DateFormatting.localISOString(slot.start)
+        updated.end = DateFormatting.localISOString(slot.end)
+        updated.allDay = false
+        updated.conflictWarning = nil
+        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+        replaceItem(updated)
+        let mutation = PendingCloudMutation(itemId: updated.id, kind: .update)
+        pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets()
+        MeekerHaptics.actionApproved()
+        showToast("Moved \"\(item.title)\" to \(DateFormatting.shortEventString(slot.start))")
+
+        let moved = actionItems.first(where: { $0.id == updated.id }) ?? updated
+        let itemId = moved.id
+        let mutationId = mutation.id
+        Task {
+            if moved.appleEventId != nil || (moved.status == .scheduled && self.preferences.syncAppleCalendar) {
+                if let appleId = try? await EventKitBridge.shared.createOrUpdateCalendarEvent(for: moved),
+                   appleId != moved.appleEventId,
+                   var current = self.actionItems.first(where: { $0.id == itemId }) {
+                    current.appleEventId = appleId
+                    self.replaceItem(current)
+                    self.persistAndReloadWidgets()
+                }
+            }
+            let patch = ActionItemPatch(
+                start: moved.start,
+                end: moved.end,
+                allDay: false,
+                timeZone: moved.timeZone,
+                conflictWarning: moved.conflictWarning
+            )
+            do {
+                _ = try await self.performAuthedCloudCall {
+                    try await self.api.patchAction(id: itemId, patch: patch)
+                }
+                self.pendingMutations.removeAll { $0.id == mutationId }
+                self.persistAndReloadWidgets(markLocalMutation: true)
+                self.scheduleBriefingRefresh()
+            } catch {
+                if self.isClientDropError(error) {
+                    self.pendingMutations.removeAll { $0.id == mutationId }
+                    self.persistAndReloadWidgets()
+                }
+            }
+        }
+    }
+
+    func approveAllPending() async -> Int {
+        let pending = actionItems.filter { $0.status == .pending }
+        guard !pending.isEmpty else { return 0 }
+        var approvedCount = 0
+        for item in pending {
+            await approveAction(item)
+            approvedCount += 1
+        }
+        showToast("Approved \(approvedCount) item\(approvedCount == 1 ? "" : "s")")
+        return approvedCount
+    }
+
+    @discardableResult
+    func snoozeAllOverdueTasks() -> Int {
+        let todayYMD = DateFormatting.ymdString()
+        let overdue = actionItems.filter { item in
+            item.kind == .task
+                && item.status != .completed
+                && item.status != .dismissed
+                && item.status != .undone
+                && (item.dueDate.map { String($0.prefix(10)) < todayYMD } ?? false)
+        }
+        guard !overdue.isEmpty else { return 0 }
+        var moved = 0
+        var snoozedEntries: [(item: ActionItem, mutationId: String)] = []
+        for item in overdue {
+            if let snoozed = store.snoozeTask(itemId: item.id, byDays: 1) {
+                replaceItem(snoozed)
+                moved += 1
+                let mut = PendingCloudMutation(itemId: snoozed.id, kind: .update)
+                pendingMutations = OfflineMutationQueue.enqueue(mut, into: pendingMutations)
+                snoozedEntries.append((snoozed, mut.id))
+            }
+        }
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets()
+        MeekerHaptics.actionApproved()
+        showToast("Rescheduled \(moved) overdue task\(moved == 1 ? "" : "s") to tomorrow.")
+        if !snoozedEntries.isEmpty {
+            let entries = snoozedEntries
+            Task {
+                var syncedAny = false
+                for entry in entries {
+                    if self.preferences.syncAppleReminders, entry.item.appleEventId != nil {
+                        _ = try? await EventKitBridge.shared.createOrUpdateReminder(
+                            for: entry.item,
+                            preferredListId: self.preferences.appleRemindersDefaultListId
+                        )
+                    }
+                    guard let dueDate = entry.item.dueDate else {
+                        self.pendingMutations.removeAll { $0.id == entry.mutationId }
+                        continue
+                    }
+                    do {
+                        _ = try await self.performAuthedCloudCall {
+                            try await self.api.patchAction(id: entry.item.id, patch: ActionItemPatch(dueDate: dueDate))
+                        }
+                        self.pendingMutations.removeAll { $0.id == entry.mutationId }
+                        syncedAny = true
+                    } catch {
+                        if self.isClientDropError(error) {
+                            self.pendingMutations.removeAll { $0.id == entry.mutationId }
+                        }
+                    }
+                }
+                self.persistAndReloadWidgets()
+                if syncedAny {
+                    await self.refreshBriefing()
+                }
+            }
+        }
+        return moved
+    }
+
+    @discardableResult
+    func archiveCompletedTasks() -> Int {
+        // Only archive completed TASKS — never wipe completed Research briefs / White Papers!
+        let completed = actionItems.filter { $0.kind == .task && $0.status == .completed }
+        guard !completed.isEmpty else { return 0 }
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        var queued: [(itemId: String, mutationId: String)] = []
+        for idx in actionItems.indices where actionItems[idx].kind == .task && actionItems[idx].status == .completed {
+            actionItems[idx].status = .dismissed
+            actionItems[idx].externalId = nil
+            actionItems[idx].updatedAt = nowISO
+            let itemId = actionItems[idx].id
+            let mut = PendingCloudMutation(itemId: itemId, kind: .dismiss)
+            pendingMutations = OfflineMutationQueue.enqueue(mut, into: pendingMutations)
+            queued.append((itemId, mut.id))
+        }
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets(markLocalMutation: true)
+        MeekerHaptics.lightTap()
+        showToast("Archived \(queued.count) completed task\(queued.count == 1 ? "" : "s").")
+        let toSync = queued
+        Task {
+            let bgKey = "meeker-archive-completed"
+            self.beginManagedBackgroundTask(key: bgKey)
+            defer { self.endManagedBackgroundTask(key: bgKey) }
+
+            var syncedAny = false
+            for entry in toSync {
+                do {
+                    _ = try await self.performAuthedCloudCall {
+                        try await self.api.patchAction(id: entry.itemId, patch: ActionItemPatch(status: .dismissed))
+                    }
+                    self.pendingMutations.removeAll { $0.id == entry.mutationId }
+                    syncedAny = true
+                } catch {
+                    if self.isClientDropError(error) {
+                        self.pendingMutations.removeAll { $0.id == entry.mutationId }
+                        self.actionItems.removeAll { $0.id == entry.itemId }
+                    }
+                }
+            }
+            self.persistAndReloadWidgets(markLocalMutation: true)
+            if syncedAny {
+                self.scheduleBriefingRefresh()
+            }
+        }
+        return queued.count
+    }
+
+    func addManualAction(
+        kind: ActionItemKind,
+        title: String,
+        notes: String?,
+        dueDate: String?,
+        start: String?,
+        end: String?,
+        allDay: Bool,
+        approveImmediately: Bool,
+        priority: ActionPriority? = nil,
+        tags: [String]? = nil
+    ) async {
+        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedTitle.isEmpty else { return }
+        let cleanedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let inferredPriority: ActionPriority? = kind == .task
+            ? (priority ?? {
+                let p = ActionPriority.infer(from: cleanedTitle)
+                return p == .normal ? nil : p
+            }())
+            : priority
+        var item = ActionItem(
+            id: "act_manual_\(UUID().uuidString.prefix(8))",
+            userId: cloudSettings.userId,
+            sessionId: activeSessionId,
+            kind: kind,
+            title: cleanedTitle,
+            notes: cleanedNotes,
+            status: .pending,
+            start: kind == .calendarEvent ? start : nil,
+            end: kind == .calendarEvent ? end : nil,
+            allDay: kind == .calendarEvent ? allDay : nil,
+            timeZone: TimeZone.current.identifier,
+            dueDate: kind == .task ? dueDate : nil,
+            uncertain: false,
+            explicitCommand: true,
+            sourceText: "Manually added",
+            priority: inferredPriority,
+            tags: (tags?.isEmpty == false) ? tags : nil,
+            createdAt: nowISO,
+            updatedAt: nowISO
+        )
+        actionItems.insert(item, at: 0)
+        let createMut = PendingCloudMutation(itemId: item.id, kind: .create)
+        pendingMutations = OfflineMutationQueue.enqueue(createMut, into: pendingMutations)
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets(markLocalMutation: true)
+
+        // Persist to Cloud Run before approveAction so POST /api/actions/:id/approve finds it in Firestore.
+        if let serverItem = try? await performAuthedCloudCall({ try await self.api.createAction(item) }) {
+            var synced = serverItem
+            if synced.conflictWarning == nil { synced.conflictWarning = item.conflictWarning }
+            item = synced
+            replaceItem(item)
+            pendingMutations.removeAll { $0.id == createMut.id }
+            syncLocalBriefingWithCurrentActions()
+            persistAndReloadWidgets(markLocalMutation: true)
+        }
+
+        if approveImmediately {
+            await approveAction(item)
+        } else {
+            showToast("Added \"\(cleanedTitle)\" to Review")
+            scheduleBriefingRefresh()
+        }
+    }
+
+    // MARK: - Google Drive Export, Memory Bank & Daily Briefing
+
+    func saveNotesToDrive() async {
+        let body = [
+            "# Meeker Session Notes",
+            ideasSummary.isEmpty ? nil : "## Main Ideas\n\(ideasSummary)",
+            liveSummary.isEmpty ? nil : "## Live Notes\n\(liveSummary)",
+            transcript.isEmpty ? nil : "## Transcript\n\(transcript)",
+        ].compactMap { $0 }.joined(separator: "\n\n")
+        guard !body.isEmpty else { return }
+
+        isSavingDrive = true
+        defer { isSavingDrive = false }
+
+        if cloudReachable {
+            do {
+                _ = try await api.saveNotesToGoogleDrive(
+                    folderName: "Meeker Sessions",
+                    fileName: "Session-\(DateFormatting.ymdString()).md",
+                    markdown: body
+                )
+                showToast(cloudSettings.isGoogleConnected ? "Saved Markdown notes to Google Drive." : "Sandbox: simulated Drive upload succeeded.")
+                return
+            } catch {
+                showToast("Drive save failed: \(error.localizedDescription)")
+                return
+            }
+        }
+        showToast("Saved locally (connect Cloud Run + Google to upload to Drive).")
+    }
+
+    func queryMemory() async {
+        let q = memoryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        isSearchingMemory = true
+        defer { isSearchingMemory = false }
+
+        if cloudReachable {
+            do {
+                let res = try await api.retrieveMemory(query: q)
+                memoryAnswer = res.answer
+                memoryMatches = res.memories
+                return
+            } catch {
+                // Fall back to local session search
+            }
+        }
+
+        let terms = q.lowercased().split(whereSeparator: \.isWhitespace).map(String.init).filter { $0.count >= 3 }
+        let matched = sessions.filter { s in
+            let hay = "\(s.title) \(s.rawText) \(s.ideasSummary) \(s.liveSummary)".lowercased()
+            return terms.isEmpty || terms.contains { hay.contains($0) }
+        }
+        memoryMatches = matched.map { MemoryMatch(text: $0.rawText, author: "You", timestamp: $0.updatedAt) }
+        memoryAnswer = matched.first.map { "From \"\($0.title)\": \($0.ideasSummary.isEmpty ? String($0.rawText.prefix(140)) : $0.ideasSummary)" }
+            ?? "No matching past captures found locally."
+    }
+
+    func refreshBriefing() async {
+        if hasCloudURL() {
+            if let briefing = try? await performAuthedCloudCall({ try await self.api.fetchDailyBriefing(useAI: true) }) {
+                let remoteEmpty = briefing.pendingApprovalsCount == 0 && briefing.upcomingEvents.isEmpty && briefing.priorityTasks.isEmpty
+                let localHasActive = actionItems.contains { $0.status != .dismissed && $0.status != .undone }
+                if remoteEmpty && localHasActive {
+                    buildLocalBriefingFallback()
+                    return
+                }
+                var temp = SharedStore.PersistedState(actionItems: actionItems, dailyBriefing: briefing)
+                SharedStore.pruneDailyBriefing(in: &temp)
+                dailyBriefing = temp.dailyBriefing
+                persistAndReloadWidgets()
+                return
+            }
+        }
+        buildLocalBriefingFallback()
+    }
+
+    func loadAdkEvents() async {
+        guard cloudReachable else { return }
+        adkEvents = (try? await api.fetchAdkEvents()) ?? []
+    }
+
+    func clearAdkEvents() async {
+        adkEvents = []
+        guard cloudReachable else { return }
+        try? await api.clearAdkEvents()
+        showToast("Cleared your ADK event stream.")
+    }
+
+    func signInWithGoogle() async {
+        // Capture any active anonymous Firebase session before switching UIDs so we can
+        // seamlessly carry over existing white papers, visuals, sessions, and actions.
+        let wasAnonymous = (cloudSettings.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        var previousAnonToken: String? = wasAnonymous ? cloudSettings.firebaseIdToken : nil
+        let previousUserId = cloudSettings.userId
+        if wasAnonymous, previousAnonToken == nil || cloudSettings.needsFirebaseTokenRefresh() {
+            await ensureFirebaseAuthSession()
+            previousAnonToken = cloudSettings.firebaseIdToken
+        }
+
+        do {
+            let tokens = try await GoogleAuthManager.shared.signIn(
+                clientId: cloudSettings.googleIosClientId,
+                firebaseWebApiKey: cloudSettings.firebaseWebApiKey
+            )
+            cloudSettings.googleAccessToken = tokens.googleAccessToken
+            cloudSettings.googleRefreshToken = tokens.googleRefreshToken ?? cloudSettings.googleRefreshToken
+            cloudSettings.googleTokenExpiresAtISO = ISO8601DateFormatter().string(
+                from: Date().addingTimeInterval(TimeInterval(max(300, tokens.googleExpiresInSeconds - 60)))
+            )
+            if let fbToken = tokens.firebaseIdToken, !fbToken.isEmpty {
+                cloudSettings.firebaseIdToken = fbToken
+                cloudSettings.firebaseRefreshToken = tokens.firebaseRefreshToken
+                cloudSettings.firebaseTokenExpiresAtISO = ISO8601DateFormatter().string(from: Date().addingTimeInterval(55 * 60))
+                cloudSettings.userId = tokens.userId
+            } else {
+                // If Google IdP -> Firebase exchange wasn't returned, keep/mint a verified Firebase session
+                // so Cloud Run never receives an unauthenticated call!
+                cloudSettings.firebaseTokenExpiresAtISO = nil
+                await ensureFirebaseAuthSession(forceRefresh: true)
+            }
+            cloudSettings.userEmail = tokens.email
+            cloudSettings.userDisplayName = tokens.displayName
+            cloudSettings.sandboxMode = false
+            persistAndReloadWidgets()
+
+            if let anonToken = previousAnonToken, !anonToken.isEmpty,
+               previousUserId != cloudSettings.userId {
+                try? await performAuthedCloudCall {
+                    try await self.api.mergeAnonymousAccount(previousFirebaseIdToken: anonToken)
+                }
+            }
+
+            showToast("Connected as \(tokens.email ?? tokens.displayName ?? "Google user")!")
+            await checkCloudHealthAndSync()
+        } catch {
+            showToast("Google sign-in: \(error.localizedDescription)")
+        }
+    }
+
+    func signOutGoogle() {
+        cloudSettings.googleAccessToken = nil
+        cloudSettings.googleRefreshToken = nil
+        cloudSettings.googleTokenExpiresAtISO = nil
+        cloudSettings.firebaseIdToken = nil
+        cloudSettings.firebaseRefreshToken = nil
+        cloudSettings.firebaseTokenExpiresAtISO = nil
+        cloudSettings.userEmail = nil
+        cloudSettings.userDisplayName = nil
+        cloudSettings.sandboxMode = true
+        // Clear cached account-scoped items so switching users never leaves cross-UID ghosts behind.
+        actionItems = []
+        sessions = []
+        pendingMutations = []
+        whitePaperReports = [:]
+        whitePaperAssetPayloads = [:]
+        dailyBriefing = nil
+        persistAndReloadWidgets(markLocalMutation: true)
+        showToast("Switched back to Sandbox Preview Mode.")
+    }
+
+    func updatePreferences(_ mutatePrefs: (inout UserPreferences) -> Void) {
+        mutatePrefs(&preferences)
+        preferences.updatedAt = ISO8601DateFormatter().string(from: Date())
+        MeekerHaptics.isEnabled = preferences.enableHaptics
+        persistAndReloadWidgets()
+        if cloudReachable {
+            let snapshot = preferences
+            Task {
+                _ = try? await self.performAuthedCloudCall {
+                    try await self.api.updatePreferences(snapshot)
+                }
+            }
+        }
+    }
+
+    func clearCurrentCapture() {
+        let snapshot = CaptureUndoSnapshot(
+            activeSessionId: activeSessionId,
+            transcript: transcript,
+            liveSummary: liveSummary,
+            ideasSummary: ideasSummary,
+            proofResult: proofResult,
+            compaction: compaction
+        )
+        speech.stopRecording()
+        LiveActivityManager.shared.end()
+        debounceTask?.cancel()
+        activePipelineTask?.cancel()
+        pipelineGeneration += 1
+        discardPendingRetryAudio()
+        busySummary = false
+        busyPlan = false
+        busyProof = false
+        transcript = ""
+        liveSummary = ""
+        ideasSummary = ""
+        proofResult = nil
+        compaction = nil
+        lastSentText = ""
+        lastPlannedText = ""
+        lastSyncedTranscript = ""
+        activeSessionId = "sess_\(Int(Date().timeIntervalSince1970))"
+
+        if snapshot.hasContent {
+            undoableCapture = snapshot
+            undoExpiryTask?.cancel()
+            let snapshotId = snapshot.id
+            undoExpiryTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(Int(CaptureUndoSnapshot.defaultWindowSeconds)))
+                guard !Task.isCancelled, let self, self.undoableCapture?.id == snapshotId else { return }
+                self.undoableCapture = nil
+            }
+            MeekerHaptics.lightTap()
+        } else {
+            dismissUndoClearBanner()
+            showToast("Ready for a fresh brain dump.")
+        }
+    }
+
+    func undoClearCapture() {
+        guard let snap = undoableCapture, snap.isRestorable() else {
+            dismissUndoClearBanner()
+            return
+        }
+        dismissUndoClearBanner()
+        activeSessionId = snap.activeSessionId
+        transcript = snap.transcript
+        liveSummary = snap.liveSummary
+        ideasSummary = snap.ideasSummary
+        proofResult = snap.proofResult
+        compaction = snap.compaction
+        lastSentText = snap.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastPlannedText = lastSentText
+        lastSyncedTranscript = lastSentText
+        MeekerHaptics.actionApproved()
+        showToast("Restored cleared capture.")
+    }
+
+    func dismissUndoClearBanner() {
+        undoExpiryTask?.cancel()
+        undoExpiryTask = nil
+        undoableCapture = nil
+    }
+
+    func applyCaptureTemplate(_ template: CaptureTemplate) {
+        guard transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        dismissUndoClearBanner()
+        transcript = template.starterText
+        MeekerHaptics.lightTap()
+    }
+
+    func startNewBlankSession() {
+        clearCurrentCapture()
+    }
+
+    var activeSessionMarkdown: String {
+        let title = sessions.first(where: { $0.id == activeSessionId })?.title
+            ?? String(transcript.trimmingCharacters(in: .whitespacesAndNewlines).prefix(56))
+        return MarkdownExporter.formatSession(
+            title: title.isEmpty ? "Meeker Voice Session" : title,
+            transcript: transcript,
+            liveSummary: liveSummary,
+            ideasSummary: ideasSummary,
+            actionItems: activeSessionItems,
+            compaction: compaction
+        )
+    }
+
+    func archiveAndStartNewSession() {
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            upsertActiveSessionRecord(rawText: trimmed)
+            persistAndReloadWidgets()
+        }
+        speech.stopRecording()
+        LiveActivityManager.shared.end()
+        debounceTask?.cancel()
+        activePipelineTask?.cancel()
+        pipelineGeneration += 1
+        discardPendingRetryAudio()
+        busySummary = false
+        busyPlan = false
+        busyProof = false
+        transcript = ""
+        liveSummary = ""
+        ideasSummary = ""
+        proofResult = nil
+        compaction = nil
+        lastSentText = ""
+        lastPlannedText = ""
+        lastSyncedTranscript = ""
+        activeSessionId = "sess_\(Int(Date().timeIntervalSince1970))"
+        showToast("Session saved to Memory — ready for a fresh capture.")
+    }
+
+    var effectiveMemoryStats: MemoryStatsResponse {
+        memoryStats ?? ActionSyncMerger.computeLocalMemoryStats(
+            sessions: sessions,
+            actionItems: actionItems,
+            memoryBankConfigured: cloudConfig?.agentEngineId != nil
+        )
+    }
+
+    func itemsLinked(to session: MeekerSession) -> [ActionItem] {
+        let idSet = Set(session.actionItemIds)
+        return actionItems.filter {
+            ($0.sessionId == session.id || idSet.contains($0.id)) && $0.status != .dismissed
+        }
+    }
+
+    func renameSession(_ session: MeekerSession, to newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != session.title else { return }
+        guard let idx = sessions.firstIndex(where: { $0.id == session.id }) else { return }
+        sessions[idx].title = String(trimmed.prefix(120))
+        sessions[idx].updatedAt = ISO8601DateFormatter().string(from: Date())
+        let finalTitle = sessions[idx].title
+        persistAndReloadWidgets()
+        MeekerHaptics.actionApproved()
+        showToast("Renamed session to \"\(finalTitle)\"")
+        let sessionId = session.id
+        Task {
+            _ = try? await self.performAuthedCloudCall {
+                try await self.api.patchSession(id: sessionId, patch: SessionPatch(title: finalTitle))
+            }
+        }
+    }
+
+    func deleteSession(_ session: MeekerSession) {
+        let linkedIdSet = Set(session.actionItemIds)
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        var appleToRemove: [(kind: ActionItemKind, appleId: String)] = []
+        var cascadedActionIds: [String] = []
+
+        for idx in actionItems.indices {
+            let item = actionItems[idx]
+            let belongsToSession = item.sessionId == session.id || linkedIdSet.contains(item.id)
+            guard belongsToSession, item.status != .completed, item.status != .dismissed else { continue }
+            if let appleId = item.appleEventId, !appleId.isEmpty {
+                appleToRemove.append((item.kind, appleId))
+            }
+            if activeFocusSession?.itemId == item.id {
+                activeFocusSession = nil
+            }
+            actionItems[idx].status = .dismissed
+            actionItems[idx].appleEventId = nil
+            actionItems[idx].externalId = nil
+            actionItems[idx].updatedAt = nowISO
+            cascadedActionIds.append(item.id)
+        }
+
+        sessions.removeAll { $0.id == session.id }
+
+        if activeSessionId == session.id {
+            speech.stopRecording()
+            LiveActivityManager.shared.end()
+            debounceTask?.cancel()
+            activePipelineTask?.cancel()
+            pendingSince = nil
+            pipelineGeneration += 1
+            discardPendingRetryAudio()
+            busySummary = false
+            busyPlan = false
+            busyProof = false
+            transcript = ""
+            liveSummary = ""
+            ideasSummary = ""
+            proofResult = nil
+            compaction = nil
+            lastSentText = ""
+            lastPlannedText = ""
+            lastSyncedTranscript = ""
+            activeSessionId = "sess_\(Int(Date().timeIntervalSince1970))"
+        }
+
+        memoryStats = ActionSyncMerger.computeLocalMemoryStats(
+            sessions: sessions,
+            actionItems: actionItems,
+            memoryBankConfigured: cloudConfig?.agentEngineId != nil
+        )
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets()
+        showToast("Removed \"\(session.title)\" from archive.")
+
+        let sessionId = session.id
+        let toRemoveApple = appleToRemove
+        let fallbackActionIds = cascadedActionIds
+        Task {
+            for entry in toRemoveApple {
+                await self.removeAppleItem(kind: entry.kind, identifier: entry.appleId)
+            }
+            do {
+                try await self.performAuthedCloudCall {
+                    try await self.api.deleteSession(id: sessionId, cascadeActions: true)
+                }
+                await self.refreshBriefing()
+            } catch {
+                if !self.isClientDropError(error) {
+                    for actionId in fallbackActionIds {
+                        self.queueOfflineMutation(itemId: actionId, kind: .dismiss)
+                    }
+                    self.persistAndReloadWidgets()
+                }
+            }
+        }
+    }
+
+    func loadSessionIntoCapture(_ session: MeekerSession) {
+        speech.stopRecording()
+        LiveActivityManager.shared.end()
+        debounceTask?.cancel()
+        activePipelineTask?.cancel()
+        pendingSince = nil
+        pipelineGeneration += 1
+        discardPendingRetryAudio()
+        busySummary = false
+        busyPlan = false
+        busyProof = false
+        activeSessionId = session.id
+        transcript = session.correctedText ?? session.rawText
+        liveSummary = session.liveSummary
+        ideasSummary = session.ideasSummary
+        proofResult = nil
+        compaction = TokenMetrics.computeCompaction(rawText: transcript, summaryText: liveSummary)
+        lastSentText = transcript
+        lastPlannedText = transcript
+        lastSyncedTranscript = transcript
+        selectedTab = .capture
+        showToast("Resumed \"\(session.title)\" in Capture.")
+    }
+
+    // MARK: - Gemini 4 Live Co-Pilot Integration
+
+    func prepareLiveWebSocketRequest(forceRefresh: Bool = false) async throws -> URLRequest {
+        await ensureFirebaseAuthSession(forceRefresh: forceRefresh)
+        if !forceRefresh && cloudSettings.needsFirebaseTokenRefresh() {
+            await ensureFirebaseAuthSession(forceRefresh: true)
+        }
+        let path = cloudConfig?.liveWebsocketPath ?? "/ws/live"
+        return try api.makeLiveWebSocketRequest(path: path)
+    }
+
+    func toggleSpeakBriefing(_ briefing: DailyBriefing) {
+        let script = AudioBriefPlayer.briefingScript(from: briefing)
+        let voice = preferences.voiceName
+        AudioBriefPlayer.shared.togglePlay(
+            id: "daily-briefing",
+            script: script,
+            style: "briefing",
+            voiceName: voice
+        ) { [weak self] text, voiceName, style in
+            guard let self else { throw MeekerAPIError.offline }
+            let client = await MainActor.run { () -> MeekerAPIClient in
+                return self.api
+            }
+            await self.ensureFirebaseAuthSession()
+            let freshClient = await MainActor.run { self.api }
+            _ = client
+            return try await freshClient.synthesizeSpeech(text: text, voiceName: voiceName, style: style)
+        }
+    }
+
+    func applyLiveActionUpsert(_ item: ActionItem) {
+        let existing = actionItems.first(where: { $0.id == item.id })
+        if item.status == .dismissed || item.status == .undone {
+            if activeFocusSession?.itemId == item.id {
+                activeFocusSession = nil
+            }
+            let oldAppleId = existing?.appleEventId ?? item.appleEventId
+            var cleaned = item
+            cleaned.appleEventId = nil
+            cleaned.externalId = nil
+            replaceItem(cleaned)
+            refreshLocalConflicts()
+            syncLocalBriefingWithCurrentActions(removedTitle: item.title)
+            persistAndReloadWidgets()
+            if let appleId = oldAppleId, !appleId.isEmpty {
+                let kind = item.kind
+                Task {
+                    await self.removeAppleItem(kind: kind, identifier: appleId)
+                }
+            }
+            return
+        }
+
+        var merged = item
+        if merged.appleEventId == nil {
+            merged.appleEventId = existing?.appleEventId
+        }
+        replaceItem(merged)
+        refreshLocalConflicts()
+        syncLocalBriefingWithCurrentActions()
+        persistAndReloadWidgets()
+        if merged.kind == .calendarEvent && merged.status == .scheduled && preferences.syncAppleCalendar {
+            let snapshot = merged
+            Task {
+                if let appleId = try? await EventKitBridge.shared.createOrUpdateCalendarEvent(for: snapshot) {
+                    var synced = snapshot
+                    synced.appleEventId = appleId
+                    self.replaceItem(synced)
+                    self.persistAndReloadWidgets()
+                }
+            }
+        } else if merged.kind == .task && merged.status == .created && preferences.syncAppleReminders {
+            let snapshot = merged
+            Task {
+                if let appleId = try? await EventKitBridge.shared.createOrUpdateReminder(
+                    for: snapshot,
+                    preferredListId: self.preferences.appleRemindersDefaultListId
+                ) {
+                    var synced = snapshot
+                    synced.appleEventId = appleId
+                    self.replaceItem(synced)
+                    self.persistAndReloadWidgets()
+                }
+            }
+        }
+    }
+
+    // MARK: - Native Apple Reminders (EventKit-Authoritative Read/Write & Two-Way Sync)
+
+    /// Apple Reminders not already mirrored by an active Meeker cloud task (prevents duplicate cards).
+    var unlinkedAppleReminders: [AppleReminderItem] {
+        let linkedIds = Set(
+            actionItems
+                .filter { $0.kind == .task && $0.status != .dismissed && $0.status != .undone }
+                .compactMap(\.appleEventId)
+        )
+        return appleReminders.filter { !$0.isCompleted && !linkedIds.contains($0.id) }
+    }
+
+    /// Returns true if a reminder belongs in the default "Today" day-to-day focus view
+    /// (due today, overdue, or inside an Apple Reminders list named "Today").
+    static func isTodayAppleReminder(_ reminder: AppleReminderItem, todayYMD: String = DateFormatting.ymdString()) -> Bool {
+        if reminder.listName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "today" {
+            return true
+        }
+        guard let due = reminder.dueDate, due.count >= 10 else { return false }
+        return String(due.prefix(10)) <= todayYMD
+    }
+
+    func requestAppleRemindersAccess() async {
+        let granted = await EventKitBridge.shared.ensureRemindersAccess()
+        appleRemindersAuthorized = granted
+        if granted {
+            await refreshAppleReminders(promptIfNeeded: false)
+            MeekerHaptics.actionApproved()
+            showToast("Apple Reminders connected (\(appleReminderLists.count) list\(appleReminderLists.count == 1 ? "" : "s")).")
+        } else {
+            showToast("Enable Reminders access in iOS Settings → Meeker.")
+        }
+    }
+
+    func refreshAppleReminders(promptIfNeeded: Bool = false) async {
+        let authorized: Bool
+        if promptIfNeeded {
+            authorized = await EventKitBridge.shared.ensureRemindersAccess()
+        } else {
+            authorized = EventKitBridge.shared.hasRemindersAuthorization
+        }
+        appleRemindersAuthorized = authorized
+        guard authorized else {
+            appleReminders = []
+            appleReminderLists = []
+            return
+        }
+
+        let snapshot = await EventKitBridge.shared.fetchAllReminders(includeCompleted: false, promptIfNeeded: false)
+        appleReminders = snapshot.reminders
+        appleReminderLists = snapshot.lists
+
+        // Two-way sync: if the user checked off a Meeker-linked task directly in Apple's native Reminders app,
+        // automatically mark the Meeker task complete and sync to Firestore!
+        let linkedOpenTasks = actionItems.filter {
+            $0.kind == .task && $0.status != .completed && $0.status != .dismissed && $0.status != .undone && $0.appleEventId != nil
+        }
+        for item in linkedOpenTasks {
+            guard let appleId = item.appleEventId else { continue }
+            let status = EventKitBridge.shared.linkedReminderStatus(identifier: appleId)
+            if status.exists && status.isCompleted {
+                await toggleTaskCompleted(item)
+            }
+        }
+    }
+
+    func createMeekerReminderList() async {
+        do {
+            let list = try await EventKitBridge.shared.createReminderList(named: "Meeker")
+            updatePreferences { $0.appleRemindersDefaultListId = list.id }
+            await refreshAppleReminders(promptIfNeeded: false)
+            MeekerHaptics.actionApproved()
+            showToast("Created \"Meeker\" list in Apple Reminders & set as default.")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not create list: \(error.localizedDescription)")
+        }
+    }
+
+    func toggleAppleReminderCompleted(_ reminder: AppleReminderItem) async {
+        let nextCompleted = !reminder.isCompleted
+        if nextCompleted {
+            appleReminders.removeAll { $0.id == reminder.id }
+            MeekerHaptics.actionApproved()
+        } else {
+            MeekerHaptics.taskCompleted()
+        }
+        do {
+            _ = try await EventKitBridge.shared.updateNativeReminder(id: reminder.id, isCompleted: nextCompleted)
+            await refreshAppleReminders(promptIfNeeded: false)
+            showToast(nextCompleted ? "Completed \"\(reminder.title)\" in \(reminder.listName)" : "Reopened \"\(reminder.title)\"")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Reminders update failed: \(error.localizedDescription)")
+            await refreshAppleReminders(promptIfNeeded: false)
+        }
+    }
+
+    func createAppleReminder(
+        title: String,
+        notes: String = "",
+        dueDate: String? = nil,
+        dueTime: String? = nil,
+        priority: ActionPriority = .normal,
+        listId: String? = nil
+    ) async {
+        do {
+            let created = try await EventKitBridge.shared.createNativeReminder(
+                title: title,
+                notes: notes,
+                dueDate: dueDate,
+                dueTime: dueTime,
+                priority: priority,
+                listId: listId,
+                defaultListId: preferences.appleRemindersDefaultListId
+            )
+            await refreshAppleReminders(promptIfNeeded: false)
+            MeekerHaptics.actionApproved()
+            showToast("Added \"\(created.title)\" to \(created.listName)")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not add reminder: \(error.localizedDescription)")
+        }
+    }
+
+    func updateAppleReminder(
+        _ reminder: AppleReminderItem,
+        title: String,
+        notes: String,
+        dueDate: String?,
+        priority: ActionPriority,
+        listId: String?
+    ) async {
+        do {
+            let updated = try await EventKitBridge.shared.updateNativeReminder(
+                id: reminder.id,
+                title: title,
+                notes: notes,
+                dueDate: .some(dueDate),
+                priority: priority,
+                listId: listId
+            )
+            await refreshAppleReminders(promptIfNeeded: false)
+            MeekerHaptics.actionApproved()
+            showToast("Updated \"\(updated.title)\" (\(updated.listName))")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not update reminder: \(error.localizedDescription)")
+        }
+    }
+
+    func snoozeAppleReminder(_ reminder: AppleReminderItem, byDays days: Int) async {
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: Date())
+        let base: Date
+        if let due = reminder.dueDate, let parsed = DateFormatting.parseISO(due) {
+            base = max(cal.startOfDay(for: parsed), todayStart)
+        } else {
+            base = todayStart
+        }
+        let nextDate = cal.date(byAdding: .day, value: max(1, days), to: base) ?? todayStart
+        let nextYMD = DateFormatting.ymdString(nextDate)
+        do {
+            _ = try await EventKitBridge.shared.updateNativeReminder(id: reminder.id, dueDate: .some(nextYMD))
+            await refreshAppleReminders(promptIfNeeded: false)
+            MeekerHaptics.lightTap()
+            showToast("Snoozed \"\(reminder.title)\" to \(nextYMD)")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not snooze reminder: \(error.localizedDescription)")
+        }
+    }
+
+    func snoozeAppleReminderToNextMonday(_ reminder: AppleReminderItem) async {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let weekday = cal.component(.weekday, from: today)
+        let daysUntilMonday = ((9 - weekday) % 7 == 0) ? 7 : ((9 - weekday) % 7)
+        await snoozeAppleReminder(reminder, byDays: daysUntilMonday)
+    }
+
+    func deleteAppleReminder(_ reminder: AppleReminderItem) async {
+        appleReminders.removeAll { $0.id == reminder.id }
+        MeekerHaptics.lightTap()
+        do {
+            try await EventKitBridge.shared.deleteNativeReminder(id: reminder.id)
+            await refreshAppleReminders(promptIfNeeded: false)
+            showToast("Deleted \"\(reminder.title)\" from \(reminder.listName)")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not delete reminder: \(error.localizedDescription)")
+            await refreshAppleReminders(promptIfNeeded: false)
+        }
+    }
+
+    func applyLiveSavedSession(_ session: MeekerSession) {
+        if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
+            sessions[idx] = session
+        } else {
+            sessions.insert(session, at: 0)
+        }
+        persistAndReloadWidgets()
+        showToast("Saved Live Co-Pilot session to Memory.")
+    }
+
+    // MARK: - Helpers
+
+    private func convertPlanToItems(_ plan: PlanResponse, sessionId: String) -> [ActionItem] {
+        var out: [ActionItem] = []
+        for evt in plan.calendarEvents ?? [] {
+            let conflict = evt.conflictWarning ?? EventKitBridge.shared.detectLocalConflict(startISO: evt.start, endISO: evt.end, allDay: evt.allDay)
+            out.append(ActionItem(
+                userId: cloudSettings.userId,
+                sessionId: sessionId,
+                kind: .calendarEvent,
+                title: evt.title,
+                notes: evt.description ?? "",
+                status: .pending,
+                start: evt.start,
+                end: evt.end,
+                allDay: evt.allDay,
+                timeZone: evt.timeZone ?? TimeZone.current.identifier,
+                uncertain: evt.uncertain ?? false,
+                explicitCommand: evt.explicitCommand ?? false,
+                sourceText: evt.sourceText,
+                speaker: evt.speaker,
+                conflictWarning: conflict
+            ))
+        }
+        for t in plan.tasks ?? [] {
+            out.append(ActionItem(
+                userId: cloudSettings.userId,
+                sessionId: sessionId,
+                kind: .task,
+                title: t.title,
+                notes: t.notes ?? "",
+                status: .pending,
+                dueDate: (t.dueDate?.isEmpty == false) ? t.dueDate : nil,
+                uncertain: t.uncertain ?? false,
+                explicitCommand: t.explicitCommand ?? false,
+                sourceText: t.sourceText,
+                assignee: t.assignee,
+                requestedBy: t.requestedBy
+            ))
+        }
+        for q in plan.searchQueries ?? [] {
+            out.append(ActionItem(
+                userId: cloudSettings.userId,
+                sessionId: sessionId,
+                kind: .searchQuery,
+                title: q.query,
+                status: .pending,
+                explicitCommand: q.explicitCommand ?? false,
+                sourceText: q.sourceText
+            ))
+        }
+        return out
+    }
+
+    private func mergeSessionActionItems(incoming: [ActionItem]) {
+        let otherSessions = actionItems.filter { $0.sessionId != activeSessionId }
+        let currentSession = actionItems.filter { $0.sessionId == activeSessionId }
+        let mergedCurrent = PlanMerger.merge(incoming: incoming, previous: currentSession)
+        actionItems = mergedCurrent + otherSessions
+    }
+
+    private func replaceItem(_ updated: ActionItem) {
+        if let idx = actionItems.firstIndex(where: { $0.id == updated.id }) {
+            actionItems[idx] = updated
+        } else {
+            actionItems.insert(updated, at: 0)
+        }
+    }
+
+    private func upsertActiveSessionRecord(rawText: String) {
+        let title = ideasSummary
+            .components(separatedBy: .newlines)
+            .map { $0.replacingOccurrences(of: "- ", with: "").replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty }) ?? String(rawText.prefix(54))
+        let existing = sessions.first(where: { $0.id == activeSessionId })
+        let validCorrected = (proofResult?.corrected == rawText) ? proofResult?.corrected : nil
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let record = MeekerSession(
+            id: activeSessionId,
+            userId: cloudSettings.userId,
+            title: title,
+            rawText: rawText,
+            correctedText: validCorrected,
+            liveSummary: liveSummary,
+            ideasSummary: ideasSummary,
+            actionItemIds: activeSessionItems.map(\.id),
+            compactionRatio: compaction?.ratioPercent,
+            createdAt: existing?.createdAt ?? nowISO,
+            updatedAt: nowISO
+        )
+        if let idx = sessions.firstIndex(where: { $0.id == activeSessionId }) {
+            sessions[idx] = record
+        } else {
+            sessions.insert(record, at: 0)
+        }
+    }
+
+    private func buildLocalBriefingFallback(persist: Bool = true) {
+        let hour = Calendar.current.component(.hour, from: Date())
+        let greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening"
+        let active = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
+        let pending = active.filter { $0.status == .pending }
+        let upcoming = active.filter { $0.kind == .calendarEvent }.sorted { ($0.start ?? "") < ($1.start ?? "") }
+        let tasks = active.filter { $0.kind == .task && $0.status != .completed }.sorted { ($0.dueDate ?? "9999") < ($1.dueDate ?? "9999") }
+
+        let headline: String
+        if !pending.isEmpty {
+            headline = "\(pending.count) captured item\(pending.count == 1 ? "" : "s") ready to approve"
+        } else if let next = upcoming.first {
+            headline = "Up next: \(next.title)"
+        } else if !tasks.isEmpty {
+            headline = "\(tasks.count) focus task\(tasks.count == 1 ? "" : "s") on deck"
+        } else {
+            headline = "All clear — tap the mic to capture a thought"
+        }
+
+        let bullets = upcoming.prefix(2).map { "Schedule: \($0.title)" } + tasks.prefix(2).map { "Focus: \($0.title)" }
+        dailyBriefing = DailyBriefing(
+            greeting: greeting,
+            headline: headline,
+            focusBullets: bullets.isEmpty ? ["Start a voice dump to extract events, tasks, and answers."] : bullets,
+            conflicts: [],
+            upcomingEvents: Array(upcoming.prefix(5)),
+            priorityTasks: Array(tasks.prefix(5)),
+            pendingApprovalsCount: pending.count
+        )
+        if persist {
+            persistAndReloadWidgets()
+        }
+    }
+
+    private func approvalToast(for item: ActionItem) -> String {
+        switch item.kind {
+        case .calendarEvent: return "Scheduled \"\(item.title)\""
+        case .task: return "Added task \"\(item.title)\""
+        case .searchQuery: return "Researched \"\(item.title)\""
+        }
+    }
+}

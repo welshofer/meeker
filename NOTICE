@@ -1,0 +1,33 @@
+Meeker
+Copyright 2026 Jay Welshofer and Meeker Contributors
+
+This product is licensed under the Apache License, Version 2.0.
+
+================================================================================
+ATTRIBUTION & GRATITUDE
+================================================================================
+
+Meeker was born from and deeply inspired by Scribant-Agent:
+  https://github.com/milesLV/Scribant-Agent
+
+Created by the extraordinary Google engineers and developer advocates:
+  - Miles (@milesLV)
+  - Luis Sala (@LuisSala)
+  - Laxmi (@laxmi-genai)
+
+Scribant-Agent established the brilliant multi-agent architecture at the core
+of Meeker's voice-to-action capture pipeline:
+  - Composing a Google ADK (@google/adk) SequentialAgent + ParallelAgent
+    orchestrator so proofreading, rolling summarization, intent classification,
+    and deterministic date resolution stream stage-by-stage over NDJSON.
+  - Injecting Vertex AI Memory Bank context via beforeModelCallback hooks.
+  - Pairing LLM extraction with deterministic guardrails (disfluency filters,
+    chrono-node temporal resolution, and Zod-backed Google Workspace registries).
+  - Running with zero hardcoded API keys via Google Cloud Application Default
+    Credentials (ADC).
+
+Meeker also builds gratefully upon Google's open-source developer ecosystem:
+  - Google Agent Development Kit (@google/adk)
+  - Google GenAI SDK (@google/genai) — Gemini Live, Gemini TTS, Nano Banana 3/Pro
+  - Google Cloud Run, Vertex AI, Cloud Firestore, Firebase Auth, Google Workspace APIs
+  - swift-markdown-ui (https://github.com/gonzalezreal/swift-markdown-ui)

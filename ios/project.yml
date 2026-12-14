@@ -1,0 +1,123 @@
+name: Meeker
+options:
+  bundleIdPrefix: com.meeker
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: false
+
+packages:
+  MeekerCore:
+    path: Packages/MeekerCore
+  MarkdownUI:
+    url: https://github.com/gonzalezreal/swift-markdown-ui
+    from: 2.4.1
+
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  Meeker:
+    type: application
+    platform: iOS
+    sources:
+      - path: Meeker
+        excludes:
+          - "Resources/GoogleService-Info.plist"
+          - "Resources/GoogleService-Info.plist.example"
+      - path: SharedIntents
+    dependencies:
+      - package: MeekerCore
+      - package: MarkdownUI
+      - target: MeekerWidgets
+        embed: true
+    postCompileScripts:
+      - name: Copy Optional GoogleService-Info.plist
+        basedOnDependencyAnalysis: false
+        script: |
+          PLIST_SRC="${SRCROOT}/Meeker/Resources/GoogleService-Info.plist"
+          if [ -f "${PLIST_SRC}" ]; then
+            cp "${PLIST_SRC}" "${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/GoogleService-Info.plist"
+          fi
+    info:
+      path: Meeker/Info.plist
+      properties:
+        CFBundleDisplayName: Meeker
+        MEEKER_DEFAULT_SERVER_URL: $(MEEKER_DEFAULT_SERVER_URL)
+        NSSupportsLiveActivities: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSMicrophoneUsageDescription: Meeker listens to your spoken thoughts and brain dumps to organize events, tasks, and notes.
+        NSCameraUsageDescription: Meeker lets you point your camera at whiteboards, schedules, flyers, or receipts during Live Co-Pilot so Gemini Live can extract events and tasks.
+        NSSpeechRecognitionUsageDescription: Meeker transcribes your spoken thoughts in real time on-device.
+        NSCalendarsFullAccessUsageDescription: Meeker schedules your approved calendar events and checks for schedule conflicts.
+        NSRemindersFullAccessUsageDescription: Meeker reads and writes your Apple Reminders lists and syncs checkmarks across Meeker and Widgets.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.meeker.deeplink
+            CFBundleURLSchemes:
+              - meeker
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.meeker.googleoauth
+            CFBundleURLSchemes:
+              - $(MEEKER_REVERSED_OAUTH_CLIENT_ID)
+    entitlements:
+      path: Meeker/Meeker.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.meeker.shared
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.meeker.shared.tokens
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.meeker.app
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+
+  MeekerWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: MeekerWidgets
+      - path: SharedIntents
+    dependencies:
+      - package: MeekerCore
+    info:
+      path: MeekerWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: Meeker Widgets
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: MeekerWidgets/MeekerWidgets.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.meeker.shared
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.meeker.shared.tokens
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.meeker.app.widgets
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"

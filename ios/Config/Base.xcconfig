@@ -1,0 +1,8 @@
+// Open-source default build settings for Meeker.
+// Copy ios/Config/Local.xcconfig.example to ios/Config/Local.xcconfig (gitignored)
+// to set your Apple Developer Team, default Cloud Run URL, and Google OAuth scheme.
+DEVELOPMENT_TEAM =
+MEEKER_DEFAULT_SERVER_URL =
+MEEKER_REVERSED_OAUTH_CLIENT_ID = com.googleusercontent.apps.replace-with-your-ios-oauth-client-id
+
+#include? "Local.xcconfig"

@@ -1,0 +1,2158 @@
+// Gemini 4 Live Co-Pilot WebSocket bridge — full-duplex 16kHz/24kHz PCM voice + live camera frames
+// + NON_BLOCKING Meeker Workspace/Memory/Research tools over /ws/live.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import type { IncomingMessage, Server as HttpServer } from "node:http";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer, WebSocket, type RawData } from "ws";
+import {
+  Behavior,
+  FunctionResponseScheduling,
+  GoogleGenAI,
+  Modality,
+  ThinkingLevel,
+  Type,
+  type FunctionDeclaration,
+  type LiveServerMessage,
+  type Session,
+} from "@google/genai";
+import { askAgent, groundedSearcher } from "../agents/agents";
+import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
+import { verifyAuthHeaders, type DataStore } from "./firebase";
+import { ingestTranscriptToMemoryBank, retrieveFromMemoryBank } from "./memory";
+import {
+  detectCalendarConflicts,
+  gcalCreateEvent,
+  gcalDeleteEvent,
+  gcalListEvents,
+  gtasksCreateTask,
+  gtasksDeleteTask,
+  gtasksSetCompleted,
+} from "./workspace-tools";
+import {
+  buildResearchPrompt,
+  deriveSessionTitle,
+  isAutoExecutable,
+  rankPriorityTasks,
+  splitTiers,
+  type ResearchDepth,
+} from "../utils/server-utils";
+import type { ActionItemRecord, ActionPriority, LiveThinkingLevel, SessionRecord, UserPreferences } from "../types";
+
+export const CURATED_MEEKER_VOICES = [
+  "Aoede",
+  "Kore",
+  "Puck",
+  "Charon",
+  "Fenrir",
+  "Zephyr",
+] as const;
+
+export const DEFAULT_VOICE_NAME = "Aoede";
+export const DEFAULT_LIVE_THINKING_LEVEL: LiveThinkingLevel = "LOW";
+
+const MAX_AUDIO_CHUNK_BYTES = 192_000; // ~6 seconds of 16kHz mono PCM16
+const MAX_VIDEO_FRAME_BYTES = 512_000; // 512 KB JPEG cap per camera frame
+const MAX_SESSION_MS = 28 * 60_000;    // Stay safely below 30-min Live connection window
+
+export function normalizeVoiceName(raw?: string | null): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return DEFAULT_VOICE_NAME;
+  // Allow curated presets plus any valid Vertex/Gemini 2,000+ voice name (alphanumeric, hyphen, underscore)
+  return /^[A-Za-z0-9_-]{2,64}$/.test(trimmed) ? trimmed : DEFAULT_VOICE_NAME;
+}
+
+export function normalizeThinkingLevel(raw?: string | null): LiveThinkingLevel {
+  const upper = String(raw || "").trim().toUpperCase();
+  if (upper === "MINIMAL" || upper === "LOW" || upper === "MEDIUM" || upper === "HIGH") {
+    return upper;
+  }
+  return DEFAULT_LIVE_THINKING_LEVEL;
+}
+
+export function mapThinkingLevelEnum(level: LiveThinkingLevel): ThinkingLevel {
+  switch (level) {
+    case "MINIMAL": return ThinkingLevel.MINIMAL;
+    case "LOW": return ThinkingLevel.LOW;
+    case "MEDIUM": return ThinkingLevel.MEDIUM;
+    case "HIGH": return ThinkingLevel.HIGH;
+  }
+}
+
+export function resolveLiveClientConfig(): {
+  vertexai: boolean;
+  project?: string;
+  location?: string;
+  apiKey?: string;
+  model: string;
+  supportsThinkingLevel: boolean;
+} {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  const forceDeveloperApi = process.env.GOOGLE_GENAI_USE_VERTEXAI === "false" || Boolean(apiKey && process.env.GEMINI_LIVE_PREFER_API_KEY === "true");
+  if (forceDeveloperApi && apiKey) {
+    const model = process.env.GEMINI_LIVE_MODEL || "gemini-4-live";
+    return {
+      vertexai: false,
+      apiKey,
+      model,
+      supportsThinkingLevel: model.startsWith("gemini-4") || process.env.GEMINI_LIVE_ENABLE_THINKING === "true",
+    };
+  }
+  const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID;
+  const rawLoc = process.env.GEMINI_LIVE_LOCATION || process.env.GOOGLE_CLOUD_LOCATION || "us-central1";
+  // Vertex AI LlmBidiService runs on regional endpoints (us-central1) for gemini-3.8-live.
+  const location = rawLoc === "global" ? "us-central1" : rawLoc;
+  const model = process.env.GEMINI_LIVE_MODEL || "gemini-3.8-live";
+  return {
+    vertexai: true,
+    project,
+    location,
+    model,
+    supportsThinkingLevel: process.env.GEMINI_LIVE_ENABLE_THINKING === "true",
+  };
+}
+
+export const LIVE_MODEL = resolveLiveClientConfig().model;
+
+export function createLiveGenAIClient(): { ai: GoogleGenAI; model: string; supportsThinkingLevel: boolean } {
+  const cfg = resolveLiveClientConfig();
+  const ai = cfg.vertexai
+    ? new GoogleGenAI({ vertexai: true, project: cfg.project, location: cfg.location })
+    : new GoogleGenAI({ apiKey: cfg.apiKey });
+  return { ai, model: cfg.model, supportsThinkingLevel: cfg.supportsThinkingLevel };
+}
+
+export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
+  {
+    name: "get_calendar_schedule",
+    description:
+      "Read the user's real unified calendar schedule (Apple Calendar on iPhone + Google Calendar + Meeker Agenda) for a specific date or multi-day window. Returns every event with its exact local start/end time, which calendar it belongs to, and open free time slots. Use this whenever the user asks what is on their calendar, asks which calendar you are looking at, or asks when they are free.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        date_ymd: { type: Type.STRING, description: "Optional start date in YYYY-MM-DD (defaults to today in the user's timezone)" },
+        days: { type: Type.INTEGER, description: "Number of days to inspect (1 to 14, defaults to 2)" },
+      },
+    },
+  },
+  {
+    name: "schedule_event",
+    description:
+      "Propose or schedule a calendar event for the user. Checks real calendar conflicts automatically. If a conflict is returned, tell the user aloud and ask if they want the suggested next free slot.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: "Concise calendar event title" },
+        start_iso: { type: Type.STRING, description: "ISO-8601 start timestamp with timezone or local offset (e.g. 2026-12-14T10:30:00-08:00)" },
+        duration_minutes: { type: Type.INTEGER, description: "Duration in minutes (defaults to 30)" },
+        notes: { type: Type.STRING, description: "Optional event notes, attendees, or location" },
+        auto_approve: { type: Type.BOOLEAN, description: "True only if the user explicitly confirmed scheduling it now" },
+      },
+      required: ["title", "start_iso"],
+    },
+  },
+  {
+    name: "create_task",
+    description: "Create a task or reminder in Meeker Today (and Google Tasks when approved).",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: "Concise actionable task title" },
+        due_date: { type: Type.STRING, description: "Optional YYYY-MM-DD due date" },
+        priority: { type: Type.STRING, description: "One of low, normal, high, urgent" },
+        notes: { type: Type.STRING, description: "Optional task details" },
+        tags: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Up to 4 short lowercase tags without #" },
+        pin_to_widget: { type: Type.BOOLEAN, description: "True if user asked to pin this task to their Home Screen widget" },
+        auto_approve: { type: Type.BOOLEAN, description: "True if the user explicitly asked to add it" },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "complete_task",
+    description: "Mark an existing open task complete by matching its title.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title_query: { type: Type.STRING, description: "Task title or distinguishing phrase to complete" },
+      },
+      required: ["title_query"],
+    },
+  },
+  {
+    name: "resolve_conflict",
+    description: "Reschedule an existing event to a new conflict-free start time after the user agrees.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        event_title: { type: Type.STRING, description: "Title of the event to move" },
+        new_start_iso: { type: Type.STRING, description: "New conflict-free ISO-8601 start time" },
+        duration_minutes: { type: Type.INTEGER, description: "Duration in minutes (defaults to existing duration or 30)" },
+      },
+      required: ["event_title", "new_start_iso"],
+    },
+  },
+  {
+    name: "delete_action",
+    description: "Delete or dismiss an existing task, calendar event, or research query by matching its title (removes it from Meeker schedule/agenda and linked Google Calendar/Tasks).",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title_query: { type: Type.STRING, description: "Title or distinguishing phrase of the task or event to delete" },
+        kind: { type: Type.STRING, description: "Optional filter: task, calendarEvent, searchQuery, or any" },
+      },
+      required: ["title_query"],
+    },
+  },
+  {
+    name: "query_memory",
+    description: "Search the user's Meeker Second Brain (Vertex AI Memory Bank + archived voice sessions) for past decisions, promises, notes, or facts.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        question: { type: Type.STRING, description: "Natural language question to recall from past sessions" },
+      },
+      required: ["question"],
+    },
+  },
+  {
+    name: "run_research",
+    description: "Run live Google Search grounded research and save a richly formatted Markdown + PDF-ready report into the user's Research tab.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: "Specific research question or comparison" },
+        depth: { type: Type.STRING, description: "Optional: brief, deepDive, or compare (defaults to brief)" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "list_apple_reminders",
+    description:
+      "Read the user's real Apple Reminders directly from their iPhone across ALL lists (e.g. Today, Reminders, Trader Joe's, Groceries, Work, Personal). Use this whenever the user asks what is on a specific list, asks about reminders beyond Today, or asks if something is already on a list.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        list_name: { type: Type.STRING, description: "Optional Apple Reminders list name (e.g. \"Trader Joe's\", \"Work\", \"Today\"). Omit to search across all lists." },
+        query: { type: Type.STRING, description: "Optional keyword to filter reminder titles or notes" },
+        filter_due: { type: Type.STRING, description: "Optional due filter: today, overdue, upcoming, or all (defaults to all)" },
+        include_completed: { type: Type.BOOLEAN, description: "Include already-completed reminders (defaults to false)" },
+      },
+    },
+  },
+  {
+    name: "create_apple_reminders",
+    description:
+      "Add ONE OR MULTIPLE reminders/tasks directly into the user's Apple Reminders app on iPhone (any list they ask for, e.g. \"Trader Joe's\", \"Groceries\", \"Work\", or their default list if unspecified). Use this for single reminders AND for multi-item batches like adding every ingredient from a recipe to a grocery list in a single call.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        list_name: { type: Type.STRING, description: "Target Apple Reminders list name (e.g. \"Trader Joe's\", \"Work\", \"Today\"). Omit to use the user's default list." },
+        create_list_if_missing: { type: Type.BOOLEAN, description: "Create a new Apple Reminders list if no existing list matches list_name (defaults to true)" },
+        items: {
+          type: Type.ARRAY,
+          description: "One or more reminder items to create (e.g. each recipe ingredient as its own task item)",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING, description: "Concise reminder title (e.g. \"1 lb boneless chicken thighs\")" },
+              notes: { type: Type.STRING, description: "Optional extra notes (e.g. recipe name or brand preference)" },
+              due_date: { type: Type.STRING, description: "Optional YYYY-MM-DD due date" },
+              due_time: { type: Type.STRING, description: "Optional HH:mm 24-hour local reminder time" },
+              priority: { type: Type.STRING, description: "Optional: low, normal, high, or urgent" },
+            },
+            required: ["title"],
+          },
+        },
+      },
+      required: ["items"],
+    },
+  },
+  {
+    name: "complete_apple_reminder",
+    description: "Check off (or reopen) an existing Apple Reminder on iPhone by title and optional list name.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title_query: { type: Type.STRING, description: "Title or distinguishing phrase of the Apple Reminder" },
+        list_name: { type: Type.STRING, description: "Optional list name to disambiguate" },
+        completed: { type: Type.BOOLEAN, description: "True to mark complete (default), false to reopen" },
+      },
+      required: ["title_query"],
+    },
+  },
+  {
+    name: "update_apple_reminder",
+    description: "Edit, reschedule, reprioritize, or move an existing Apple Reminder to another list on iPhone.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title_query: { type: Type.STRING, description: "Current title or phrase of the reminder to update" },
+        list_name: { type: Type.STRING, description: "Optional current list name to disambiguate" },
+        new_title: { type: Type.STRING, description: "Optional new title" },
+        notes: { type: Type.STRING, description: "Optional updated notes" },
+        due_date: { type: Type.STRING, description: "Optional new YYYY-MM-DD due date (pass empty string to clear)" },
+        due_time: { type: Type.STRING, description: "Optional new HH:mm local time" },
+        priority: { type: Type.STRING, description: "Optional: low, normal, high, or urgent" },
+        move_to_list: { type: Type.STRING, description: "Optional target Apple Reminders list name to move this reminder into" },
+      },
+      required: ["title_query"],
+    },
+  },
+  {
+    name: "delete_apple_reminder",
+    description: "Permanently delete an existing Apple Reminder from iPhone by title and optional list name.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title_query: { type: Type.STRING, description: "Title or distinguishing phrase of the reminder to delete" },
+        list_name: { type: Type.STRING, description: "Optional list name to disambiguate" },
+      },
+      required: ["title_query"],
+    },
+  },
+];
+
+export interface DeviceReminderSummary {
+  id: string;
+  title: string;
+  notes?: string;
+  listId: string;
+  listName: string;
+  isCompleted: boolean;
+  dueDate?: string;
+  dueTime?: string;
+  priority: ActionPriority;
+}
+
+export interface DeviceReminderListSummary {
+  id?: string;
+  title: string;
+  isDefault?: boolean;
+  openCount: number;
+}
+
+export interface UnifiedCalendarEvent {
+  title: string;
+  start: string;
+  end?: string;
+  allDay?: boolean;
+  calendarName: string;
+  source: "Apple Calendar" | "Google Calendar" | "Meeker Agenda";
+  location?: string;
+  conflictWarning?: string;
+}
+
+function getTimeZoneOffsetMs(epochMs: number, timeZone: string): number {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(new Date(epochMs));
+    const num = (t: string) => Number(parts.find(p => p.type === t)?.value ?? 0);
+    const asUtc = Date.UTC(num("year"), num("month") - 1, num("day"), num("hour"), num("minute"), num("second"));
+    return asUtc - epochMs;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Parses an event timestamp accurately in `timeZone`:
+ * - All-day or bare `YYYY-MM-DD` dates anchor at noon UTC so calendar days never shift across timezones.
+ * - Explicit offset timestamps (`Z` or `±HH:MM`) use exact RFC 3339 epoch ms.
+ * - Naive wall-clock strings (`2026-12-14T07:00:00`) are interpreted in the user's `timeZone`
+ *   instead of Cloud Run's UTC system clock (preventing the 8-hour PST double-shift bug).
+ */
+export function parseEventTimestampMs(raw: string, timeZone: string, allDay?: boolean): number {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return NaN;
+
+  const ymdMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})$/);
+  if (ymdMatch) {
+    return Date.parse(`${ymdMatch[1]}T12:00:00.000Z`);
+  }
+  if (allDay) {
+    const leadingYmd = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (leadingYmd) return Date.parse(`${leadingYmd[1]}T12:00:00.000Z`);
+  }
+
+  // Explicit timezone designator (`Z` or `±HH:MM` / `±HHMM`) -> exact instant.
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    return Date.parse(trimmed);
+  }
+
+  // Naive local ISO datetime (e.g. `2026-12-14T07:00:00`) -> resolve wall clock in user's IANA timeZone.
+  const naive = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (naive) {
+    const year = Number(naive[1]);
+    const month = Number(naive[2]);
+    const day = Number(naive[3]);
+    const hour = Number(naive[4]);
+    const minute = Number(naive[5]);
+    const second = Number(naive[6] || "0");
+    const wallAsUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+    const tz = timeZone || "UTC";
+    const offset1 = getTimeZoneOffsetMs(wallAsUtc, tz);
+    const guess1 = wallAsUtc - offset1;
+    const offset2 = getTimeZoneOffsetMs(guess1, tz);
+    return wallAsUtc - offset2;
+  }
+
+  return Date.parse(trimmed);
+}
+
+/**
+ * Returns the exact canonical `YYYY-MM-DD` calendar date for an event in `timeZone`.
+ */
+export function eventLocalYmd(ev: Pick<UnifiedCalendarEvent, "start" | "allDay">, timeZone: string): string {
+  const trimmed = (ev.start || "").trim();
+  if (ev.allDay || /^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const m = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (m) return m[1];
+  }
+  const ms = parseEventTimestampMs(trimmed, timeZone, ev.allDay);
+  if (Number.isNaN(ms)) return trimmed.slice(0, 10);
+  try {
+    return new Intl.DateTimeFormat("en-CA", { timeZone: timeZone || "UTC" }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+}
+
+function normalizeEventTimestamp(raw: string, timeZone: string, allDay?: boolean): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  if (allDay || /^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const m = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+    return m ? m[1] : trimmed;
+  }
+  const ms = parseEventTimestampMs(trimmed, timeZone, false);
+  return Number.isNaN(ms) ? trimmed : new Date(ms).toISOString();
+}
+
+function sanitizeDeviceCalendarEvents(raw: unknown, timeZone: string): UnifiedCalendarEvent[] {
+  if (!Array.isArray(raw)) return [];
+  const out: UnifiedCalendarEvent[] = [];
+  for (const item of raw.slice(0, 150)) {
+    if (!item || typeof item !== "object") continue;
+    const title = String((item as any).title || "").trim().slice(0, 160);
+    const allDay = Boolean((item as any).allDay);
+    const startRaw = String((item as any).start || "").trim();
+    const startMs = parseEventTimestampMs(startRaw, timeZone, allDay);
+    if (!title || !startRaw || Number.isNaN(startMs)) continue;
+    const endRaw = (item as any).end ? String((item as any).end).trim() : undefined;
+    const endMs = endRaw ? parseEventTimestampMs(endRaw, timeZone, allDay) : NaN;
+    out.push({
+      title,
+      start: normalizeEventTimestamp(startRaw, timeZone, allDay),
+      end: endRaw && !Number.isNaN(endMs) ? normalizeEventTimestamp(endRaw, timeZone, allDay) : undefined,
+      allDay,
+      calendarName: String((item as any).calendarName || "Apple Calendar").trim().slice(0, 80),
+      source: "Apple Calendar",
+      location: (item as any).location ? String((item as any).location).trim().slice(0, 120) : undefined,
+    });
+  }
+  return out;
+}
+
+function mergeUnifiedCalendarEvents(lists: UnifiedCalendarEvent[][], timeZone: string): UnifiedCalendarEvent[] {
+  const seen = new Set<string>();
+  const merged: Array<{ ev: UnifiedCalendarEvent; sortMs: number }> = [];
+  for (const list of lists) {
+    for (const rawEv of list) {
+      const startMs = parseEventTimestampMs(rawEv.start, timeZone, rawEv.allDay);
+      if (Number.isNaN(startMs)) continue;
+      const ev: UnifiedCalendarEvent = {
+        ...rawEv,
+        start: normalizeEventTimestamp(rawEv.start, timeZone, rawEv.allDay),
+        end: rawEv.end ? normalizeEventTimestamp(rawEv.end, timeZone, rawEv.allDay) : undefined,
+      };
+      // Deduplicate synced events across Apple Calendar / Google Calendar / Meeker by title + day/5-min bucket
+      const normTitle = ev.title.toLowerCase().replace(/\s+/g, " ").trim();
+      const key = ev.allDay
+        ? `${normTitle}|allday|${eventLocalYmd(ev, timeZone)}`
+        : `${normTitle}|${Math.round(startMs / 300_000)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ ev, sortMs: startMs });
+    }
+  }
+  return merged
+    .sort((a, b) => {
+      const ymdA = eventLocalYmd(a.ev, timeZone);
+      const ymdB = eventLocalYmd(b.ev, timeZone);
+      if (ymdA !== ymdB) return ymdA.localeCompare(ymdB);
+      if (Boolean(a.ev.allDay) !== Boolean(b.ev.allDay)) return a.ev.allDay ? -1 : 1;
+      return a.sortMs - b.sortMs;
+    })
+    .map(entry => entry.ev);
+}
+
+export function formatCalendarEventLine(ev: UnifiedCalendarEvent, timeZone: string): string {
+  const tz = timeZone || "UTC";
+  let when = ev.start;
+  try {
+    if (ev.allDay || /^\d{4}-\d{2}-\d{2}$/.test(ev.start.trim())) {
+      const ymd = eventLocalYmd(ev, tz);
+      const dayFmt = new Intl.DateTimeFormat("en-US", {
+        timeZone: "UTC",
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      });
+      when = `${dayFmt.format(new Date(`${ymd}T12:00:00.000Z`))} (All day)`;
+    } else {
+      const startMs = parseEventTimestampMs(ev.start, tz, false);
+      const endMs = ev.end ? parseEventTimestampMs(ev.end, tz, false) : NaN;
+      const startDate = new Date(startMs);
+      const dayFmt = new Intl.DateTimeFormat("en-US", {
+        timeZone: tz,
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      });
+      const timeFmt = new Intl.DateTimeFormat("en-US", {
+        timeZone: tz,
+        hour: "numeric",
+        minute: "2-digit",
+      });
+      const startStr = `${dayFmt.format(startDate)}, ${timeFmt.format(startDate)}`;
+      when = Number.isFinite(endMs)
+        ? `${startStr}–${timeFmt.format(new Date(endMs))}`
+        : startStr;
+    }
+  } catch {
+    // Fallback to raw ISO if invalid IANA timezone string
+  }
+  const calLabel = ev.calendarName && ev.calendarName.toLowerCase() !== ev.source.toLowerCase()
+    ? `${ev.source} · ${ev.calendarName}`
+    : ev.source;
+  const loc = ev.location ? ` @ ${ev.location}` : "";
+  const conflict = ev.conflictWarning ? ` · CONFLICT: ${ev.conflictWarning}` : "";
+  return `- ${when}: ${ev.title}${loc} [${calLabel}]${conflict}`;
+}
+
+function formatDayGroupHeading(ymd: string, todayYmd: string, tomorrowYmd: string): string {
+  let label = ymd;
+  try {
+    label = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      weekday: "long",
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    }).format(new Date(`${ymd}T12:00:00.000Z`));
+  } catch {}
+  if (ymd === todayYmd) return `TODAY — ${label} (${ymd}):`;
+  if (ymd === tomorrowYmd) return `TOMORROW — ${label} (${ymd}):`;
+  return `${label} (${ymd}):`;
+}
+
+function formatEventTimeOnly(ev: UnifiedCalendarEvent, timeZone: string): string {
+  const tz = timeZone || "UTC";
+  if (ev.allDay || /^\d{4}-\d{2}-\d{2}$/.test(ev.start.trim())) {
+    return "All day";
+  }
+  try {
+    const startMs = parseEventTimestampMs(ev.start, tz, false);
+    const endMs = ev.end ? parseEventTimestampMs(ev.end, tz, false) : NaN;
+    const timeFmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    const startStr = timeFmt.format(new Date(startMs));
+    return Number.isFinite(endMs) ? `${startStr}–${timeFmt.format(new Date(endMs))}` : startStr;
+  } catch {
+    return ev.start;
+  }
+}
+
+function sanitizeDeviceReminders(raw: unknown): DeviceReminderSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DeviceReminderSummary[] = [];
+  for (const item of raw.slice(0, 180)) {
+    if (!item || typeof item !== "object") continue;
+    const id = String((item as any).id || "").trim();
+    const title = String((item as any).title || "").trim().slice(0, 200);
+    if (!id || !title) continue;
+    const listId = String((item as any).listId || "default").trim();
+    const listName = String((item as any).listName || "Reminders").trim().slice(0, 80);
+    const notes = typeof (item as any).notes === "string" ? (item as any).notes.trim().slice(0, 240) : undefined;
+    const dueDate = typeof (item as any).dueDate === "string" && (item as any).dueDate.trim()
+      ? (item as any).dueDate.trim().slice(0, 32)
+      : undefined;
+    const dueTime = typeof (item as any).dueTime === "string" && (item as any).dueTime.trim()
+      ? (item as any).dueTime.trim().slice(0, 16)
+      : undefined;
+    out.push({
+      id,
+      title,
+      notes: notes || undefined,
+      listId,
+      listName,
+      isCompleted: Boolean((item as any).isCompleted),
+      dueDate,
+      dueTime,
+      priority: normalizePriority((item as any).priority),
+    });
+  }
+  return out;
+}
+
+function sanitizeDeviceReminderLists(raw: unknown): DeviceReminderListSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DeviceReminderListSummary[] = [];
+  for (const item of raw.slice(0, 40)) {
+    if (!item || typeof item !== "object") continue;
+    const title = String((item as any).title || "").trim().slice(0, 80);
+    if (!title) continue;
+    out.push({
+      id: typeof (item as any).id === "string" ? (item as any).id.trim() : undefined,
+      title,
+      isDefault: Boolean((item as any).isDefault),
+      openCount: Math.max(0, Number((item as any).openCount) || 0),
+    });
+  }
+  return out;
+}
+
+export function isTodayReminder(r: Pick<DeviceReminderSummary, "listName" | "dueDate">, todayYmd: string): boolean {
+  if (r.listName.trim().toLowerCase() === "today") return true;
+  if (r.dueDate && r.dueDate.slice(0, 10) <= todayYmd) return true;
+  return false;
+}
+
+export function buildLiveSystemInstruction(opts: {
+  nowISO: string;
+  timeZone: string;
+  autonomyMode: UserPreferences["autonomyMode"];
+  upcomingEvents: ActionItemRecord[];
+  unifiedCalendarEvents?: UnifiedCalendarEvent[];
+  connectedCalendarSources?: string[];
+  priorityTasks: ActionItemRecord[];
+  deviceReminders?: DeviceReminderSummary[];
+  deviceReminderLists?: DeviceReminderListSummary[];
+  defaultReminderListName?: string;
+  cameraEnabled: boolean;
+}): string {
+  const tz = opts.timeZone || "UTC";
+  const nowDate = new Date(opts.nowISO);
+  let localNowLabel = opts.nowISO;
+  let todayYmd = nowDate.toISOString().slice(0, 10);
+  try {
+    localNowLabel = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
+    }).format(nowDate);
+    todayYmd = new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(nowDate);
+  } catch {}
+  const tomorrowYmd = new Date(Date.parse(`${todayYmd}T12:00:00.000Z`) + 86_400_000).toISOString().slice(0, 10);
+
+  const rawUnified = opts.unifiedCalendarEvents && opts.unifiedCalendarEvents.length > 0
+    ? opts.unifiedCalendarEvents
+    : opts.upcomingEvents
+        .filter(e => Boolean(e.start))
+        .map(e => ({
+          title: e.title,
+          start: e.start!,
+          end: e.end,
+          allDay: e.allDay,
+          calendarName: "Meeker Agenda",
+          source: "Meeker Agenda" as const,
+          conflictWarning: e.conflictWarning,
+        }));
+  const unified = mergeUnifiedCalendarEvents([rawUnified], tz);
+
+  // Group events cleanly by local calendar date so the voice model never mixes days or shifts hours!
+  const byDay = new Map<string, UnifiedCalendarEvent[]>();
+  for (const ev of unified.slice(0, 60)) {
+    const ymd = eventLocalYmd(ev, tz);
+    if (ymd < todayYmd) continue; // Keep prompt focused on today + upcoming days
+    const list = byDay.get(ymd) || [];
+    list.push(ev);
+    byDay.set(ymd, list);
+  }
+  if (!byDay.has(todayYmd)) byDay.set(todayYmd, []);
+  if (!byDay.has(tomorrowYmd)) byDay.set(tomorrowYmd, []);
+
+  const orderedDays = [...byDay.keys()].sort();
+  const eventsSummary = orderedDays
+    .map(ymd => {
+      const heading = formatDayGroupHeading(ymd, todayYmd, tomorrowYmd);
+      const dayEvents = byDay.get(ymd) || [];
+      if (dayEvents.length === 0) return `${heading}\n  - (No events scheduled)`;
+      const lines = dayEvents.map(ev => {
+        const timeRange = formatEventTimeOnly(ev, tz);
+        const calLabel = ev.calendarName && ev.calendarName.toLowerCase() !== ev.source.toLowerCase()
+          ? `${ev.source} · ${ev.calendarName}`
+          : ev.source;
+        const loc = ev.location ? ` @ ${ev.location}` : "";
+        const conflict = ev.conflictWarning ? ` · CONFLICT: ${ev.conflictWarning}` : "";
+        return `  - ${timeRange}: ${ev.title}${loc} [${calLabel}]${conflict}`;
+      });
+      return `${heading}\n${lines.join("\n")}`;
+    })
+    .join("\n");
+
+  const sourcesLine = opts.connectedCalendarSources && opts.connectedCalendarSources.length > 0
+    ? opts.connectedCalendarSources.join(", ")
+    : "Meeker Agenda (no external Apple/Google calendar events synced yet)";
+
+  const tasksSummary = opts.priorityTasks.length
+    ? opts.priorityTasks
+        .slice(0, 10)
+        .map(t => `- [${t.priority || "normal"}] ${t.title}${t.dueDate ? ` (due ${t.dueDate})` : ""}${t.pinned ? " [PINNED]" : ""}`)
+        .join("\n")
+    : "- No open Meeker tasks.";
+
+  const reminderLists = opts.deviceReminderLists || [];
+  const openDeviceReminders = (opts.deviceReminders || []).filter(r => !r.isCompleted);
+  const todayReminders = openDeviceReminders.filter(r => isTodayReminder(r, todayYmd));
+  const reminderListsLine = reminderLists.length > 0
+    ? reminderLists
+        .map(l => `${l.title} (${l.openCount} open${l.title === opts.defaultReminderListName ? ", default" : ""})`)
+        .join(", ")
+    : "Not connected yet (ask user to grant Apple Reminders access in Settings if needed)";
+  const todayRemindersSummary = todayReminders.length > 0
+    ? todayReminders
+        .slice(0, 20)
+        .map(r => {
+          const overdue = r.dueDate && r.dueDate.slice(0, 10) < todayYmd ? " [OVERDUE]" : "";
+          const due = r.dueDate ? ` (due ${r.dueDate}${r.dueTime ? ` ${r.dueTime}` : ""})` : "";
+          const prio = r.priority && r.priority !== "normal" ? `[${r.priority}] ` : "";
+          return `- ${prio}${r.title}${due}${overdue} [${r.listName}]`;
+        })
+        .join("\n")
+    : "- No Apple Reminders due today.";
+
+  return [
+    "You are Meeker Live Co-Pilot — a sharp, warm, low-latency personal chief of staff speaking with the user hands-free on iPhone.",
+    `Current local date/time: ${localNowLabel} (Today is ${todayYmd}; Tomorrow is ${tomorrowYmd}; timezone: ${tz}).`,
+    `User autonomy mode: ${opts.autonomyMode} (manual = stage everything for review unless user explicitly confirms; consent = execute explicit spoken commands; auto = execute immediately).`,
+    `CONNECTED CALENDAR SOURCES: ${sourcesLine}.`,
+    `CONNECTED APPLE REMINDERS LISTS: ${reminderListsLine}.`,
+    "",
+    "SPEAKING, CALENDAR & APPLE REMINDERS RULES:",
+    "- Keep spoken replies crisp, natural, and conversational (1–3 sentences max unless asked for details). Never read out raw markdown symbols, URLs, or JSON.",
+    "- You have DIRECT READ ACCESS to the user's real calendar schedule listed below AND via the `get_calendar_schedule` tool. NEVER say you lack access to their personal calendar when connected sources are present.",
+    `- ACCURACY RULE: Every date and time listed under USER'S UNIFIED CALENDAR SCHEDULE below is ALREADY converted to the user's local timezone (${tz}). Read the exact day header (TODAY vs TOMORROW vs later dates) and exact start times verbatim. NEVER invent events, NEVER move an event to a different day, and NEVER mentally add or subtract timezone offsets.`,
+    "- When the user asks what calendar you are looking at, explicitly name the connected calendar sources above (e.g. Apple Calendar on iPhone and/or Google Calendar).",
+    "- NEVER re-add or duplicate events that are already present on the user's calendar unless they explicitly ask you to create a new event.",
+    "- APPLE REMINDERS ACCESS: You have FULL DIRECT READ & WRITE ACCESS to ALL of the user's Apple Reminders lists on iPhone via `list_apple_reminders`, `create_apple_reminders`, `complete_apple_reminder`, `update_apple_reminder`, and `delete_apple_reminder`.",
+    "- Day-to-day, focus on TODAY's reminders below unless the user asks about another list (e.g. \"What's on my Trader Joe's list?\"), in which case call `list_apple_reminders(list_name: ...)` immediately to read the real items.",
+    `- BATCH & MULTI-LIST WRITES: Whenever the user asks to add a reminder or multiple items to a specific Apple Reminders list — such as creating a dinner recipe and following up with \"now add that to my Trader Joe's grocery list as tasks\" — call \`create_apple_reminders\` ONCE with ALL individual items/ingredients in \`items[]\` and the exact \`list_name\` (e.g. \"Trader Joe's\"). Use the user's default list (${opts.defaultReminderListName || "Reminders"}) if no list is named.`,
+    "- When calling a tool, acknowledge briefly if needed and let non-blocking tools run smoothly.",
+    "- If schedule_event returns a conflict with a suggestedStartISO, tell the user clearly what overlaps and ask if they want the suggested free slot; once they say yes, call schedule_event again with that free slot (or resolve_conflict).",
+    "- When you run_research, speak the concise 1–2 sentence takeaway aloud and mention the full formatted report & PDF are saved in their Research tab.",
+    opts.cameraEnabled
+      ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
+      : "- If the user wants you to read a whiteboard, flyer, or receipt, remind them they can tap the Camera button below.",
+    "",
+    `USER'S UNIFIED CALENDAR SCHEDULE (EXACT LOCAL TIMES IN ${tz}):`,
+    eventsSummary,
+    "",
+    "USER'S APPLE REMINDERS FOR TODAY (DUE TODAY / OVERDUE / TODAY LIST):",
+    todayRemindersSummary,
+    "",
+    "USER'S TOP OPEN MEEKER TASKS:",
+    tasksSummary,
+  ].join("\n");
+}
+
+function findNextFreeSlotISO(
+  proposedStartISO: string,
+  durationMinutes: number,
+  busyIntervals: Array<{ start?: string; end?: string; title?: string }>,
+): { startISO: string; endISO: string } {
+  const durMs = Math.max(15, Math.min(240, durationMinutes || 30)) * 60_000;
+  let cursor = new Date(proposedStartISO).getTime();
+  if (!Number.isFinite(cursor)) cursor = Date.now() + 30 * 60_000;
+  // Snap cursor up to nearest 15-minute boundary
+  const stepMs = 15 * 60_000;
+  cursor = Math.ceil(cursor / stepMs) * stepMs;
+
+  const normalized = busyIntervals
+    .map(b => {
+      const s = b.start ? new Date(b.start).getTime() : NaN;
+      const e = b.end ? new Date(b.end).getTime() : s + 30 * 60_000;
+      return { s, e };
+    })
+    .filter(b => Number.isFinite(b.s) && Number.isFinite(b.e) && b.e > b.s);
+
+  for (let attempt = 0; attempt < 48; attempt++) {
+    const end = cursor + durMs;
+    const hit = normalized.find(b => cursor < b.e && end > b.s);
+    if (!hit) {
+      return {
+        startISO: new Date(cursor).toISOString(),
+        endISO: new Date(end).toISOString(),
+      };
+    }
+    cursor = Math.ceil(hit.e / stepMs) * stepMs;
+  }
+  return {
+    startISO: new Date(cursor).toISOString(),
+    endISO: new Date(cursor + durMs).toISOString(),
+  };
+}
+
+function normalizePriority(raw?: unknown): ActionPriority {
+  const s = String(raw || "normal").toLowerCase();
+  if (s === "low" || s === "normal" || s === "high" || s === "urgent") return s;
+  return "normal";
+}
+
+interface LiveToolContext {
+  userId: string;
+  sessionId: string;
+  googleAccessToken?: string;
+  prefs: UserPreferences;
+  store: DataStore;
+  emitToClient: (payload: Record<string, unknown>) => void;
+  touchedActionIds: Set<string>;
+  deviceCalendarEvents?: UnifiedCalendarEvent[];
+  connectedCalendarSources?: string[];
+  deviceReminders?: DeviceReminderSummary[];
+  deviceReminderLists?: DeviceReminderListSummary[];
+  defaultReminderListName?: string;
+  invokeDeviceTool?: (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+}
+
+export async function executeLiveToolCall(
+  name: string,
+  args: Record<string, any>,
+  ctx: LiveToolContext,
+): Promise<Record<string, unknown>> {
+  const now = new Date().toISOString();
+
+  if (name === "get_calendar_schedule") {
+    const tz = ctx.prefs.timeZone || "UTC";
+    const days = Math.max(1, Math.min(14, Number(args.days) || 2));
+    const dateYmd = typeof args.date_ymd === "string" && /^\d{4}-\d{2}-\d{2}$/.test(args.date_ymd.trim())
+      ? args.date_ymd.trim()
+      : new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
+
+    // Wide UTC window around the requested local date(s) to guarantee timezone edge coverage
+    const windowStartMs = Date.parse(`${dateYmd}T00:00:00.000Z`) - 14 * 3_600_000;
+    const windowEndMs = Date.parse(`${dateYmd}T00:00:00.000Z`) + (days * 24 + 14) * 3_600_000;
+
+    const existing = await ctx.store.listActionItems(ctx.userId);
+    const meekerEvents: UnifiedCalendarEvent[] = existing
+      .filter(i => i.kind === "calendarEvent" && i.status !== "dismissed" && i.status !== "undone" && i.start)
+      .map(e => ({
+        title: e.title,
+        start: e.start!,
+        end: e.end,
+        allDay: Boolean(e.allDay),
+        calendarName: "Meeker Agenda",
+        source: "Meeker Agenda",
+        conflictWarning: e.conflictWarning,
+      }));
+
+    let googleEvents: UnifiedCalendarEvent[] = [];
+    if (ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox") {
+      try {
+        const remote = await gcalListEvents(
+          ctx.googleAccessToken,
+          new Date(windowStartMs).toISOString(),
+          new Date(windowEndMs).toISOString(),
+        );
+        googleEvents = remote
+          .filter(r => Boolean(r.start))
+          .map(r => ({
+            title: r.title,
+            start: r.start,
+            end: r.end,
+            allDay: Boolean(r.allDay),
+            calendarName: "Google Calendar",
+            source: "Google Calendar",
+          }));
+      } catch {
+        // Proceed with device + Meeker events
+      }
+    }
+
+    const endDateObj = new Date(Date.parse(`${dateYmd}T12:00:00.000Z`) + (days - 1) * 86_400_000);
+    const lastYmd = endDateObj.toISOString().slice(0, 10);
+
+    const merged = mergeUnifiedCalendarEvents([
+      ctx.deviceCalendarEvents || [],
+      googleEvents,
+      meekerEvents,
+    ], tz).filter(ev => {
+      const evYmd = eventLocalYmd(ev, tz);
+      return evYmd >= dateYmd && evYmd <= lastYmd;
+    });
+
+    return {
+      status: "ok",
+      title: `Calendar (${dateYmd})`,
+      dateStart: dateYmd,
+      dateEnd: lastYmd,
+      days,
+      timeZone: tz,
+      connectedSources: ctx.connectedCalendarSources || ["Meeker Agenda"],
+      eventCount: merged.length,
+      events: merged.map(ev => ({
+        title: ev.title,
+        localDate: eventLocalYmd(ev, tz),
+        localTime: formatEventTimeOnly(ev, tz),
+        start: ev.start,
+        end: ev.end,
+        allDay: Boolean(ev.allDay),
+        calendar: ev.calendarName,
+        source: ev.source,
+        location: ev.location,
+        summaryLine: formatCalendarEventLine(ev, tz),
+      })),
+    };
+  }
+
+  if (name === "schedule_event") {
+    const tz = ctx.prefs.timeZone || "UTC";
+    const title = String(args.title || "Untitled Event").trim().slice(0, 140);
+    const startISO = String(args.start_iso || "").trim();
+    const durationMin = Math.max(15, Math.min(480, Number(args.duration_minutes) || 30));
+    const notes = String(args.notes || "").trim();
+    const startMs = parseEventTimestampMs(startISO, tz, false);
+    if (!startISO || Number.isNaN(startMs)) {
+      return { error: "Could not parse start_iso timestamp. Ask the user to clarify the date and time." };
+    }
+    const startDate = new Date(startMs);
+    const endISO = new Date(startMs + durationMin * 60_000).toISOString();
+
+    const existing = await ctx.store.listActionItems(ctx.userId);
+    const localEvents = existing.filter(
+      i => i.kind === "calendarEvent" && i.status !== "dismissed" && i.status !== "undone" && i.start,
+    );
+    const busyList: Array<{ id: string; title: string; start: string; end: string; allDay: boolean }> = localEvents
+      .map(e => {
+        const sMs = parseEventTimestampMs(e.start!, tz, Boolean(e.allDay));
+        const eMs = e.end ? parseEventTimestampMs(e.end, tz, Boolean(e.allDay)) : sMs + 30 * 60_000;
+        return {
+          id: e.id,
+          title: e.title,
+          start: Number.isNaN(sMs) ? e.start! : new Date(sMs).toISOString(),
+          end: Number.isNaN(eMs) ? new Date(sMs + 30 * 60_000).toISOString() : new Date(eMs).toISOString(),
+          allDay: Boolean(e.allDay),
+        };
+      })
+      .filter(b => !Number.isNaN(Date.parse(b.start)));
+
+    // Include real iPhone Apple Calendar events so conflict checks match the user's true calendar!
+    for (const dev of ctx.deviceCalendarEvents || []) {
+      const sMs = parseEventTimestampMs(dev.start, tz, Boolean(dev.allDay));
+      if (Number.isNaN(sMs)) continue;
+      const eMs = dev.end ? parseEventTimestampMs(dev.end, tz, Boolean(dev.allDay)) : sMs + 30 * 60_000;
+      busyList.push({
+        id: `apple-${dev.title}-${sMs}`,
+        title: dev.title,
+        start: new Date(sMs).toISOString(),
+        end: Number.isNaN(eMs) ? new Date(sMs + 30 * 60_000).toISOString() : new Date(eMs).toISOString(),
+        allDay: Boolean(dev.allDay),
+      });
+    }
+
+    if (ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox") {
+      try {
+        const minISO = new Date(startDate.getTime() - 4 * 3_600_000).toISOString();
+        const maxISO = new Date(startDate.getTime() + 24 * 3_600_000).toISOString();
+        const remote = await gcalListEvents(ctx.googleAccessToken, minISO, maxISO);
+        for (const r of remote) {
+          if (r.start && r.end) busyList.push({ id: r.id, title: r.title, start: r.start, end: r.end, allDay: Boolean(r.allDay) });
+        }
+      } catch {
+        // Proceed cleanly with local schedule checks if Google Calendar fetch fails.
+      }
+    }
+
+    const overlaps = detectCalendarConflicts({ start: startDate.toISOString(), end: endISO }, busyList);
+    if (overlaps.length > 0 && args.auto_approve !== true) {
+      const nextFree = findNextFreeSlotISO(startDate.toISOString(), durationMin, busyList);
+      return {
+        status: "conflict",
+        conflictingTitle: overlaps[0].title,
+        conflictingStart: overlaps[0].start,
+        conflictingEnd: overlaps[0].end,
+        suggestedStartISO: nextFree.startISO,
+        suggestedEndISO: nextFree.endISO,
+        message: `Overlaps with "${overlaps[0].title}". Suggested next free slot: ${nextFree.startISO}.`,
+      };
+    }
+
+    const shouldExecute = Boolean(args.auto_approve) || isAutoExecutable(
+      { status: "pending", explicitCommand: true, uncertain: false },
+      ctx.prefs.autonomyMode,
+      ctx.prefs.allowUncertain,
+    );
+
+    const record: ActionItemRecord = {
+      id: `act_live_${crypto.randomUUID().slice(0, 10)}`,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "calendarEvent",
+      title,
+      notes,
+      status: shouldExecute ? "scheduled" : "pending",
+      start: startDate.toISOString(),
+      end: endISO,
+      timeZone: ctx.prefs.timeZone,
+      uncertain: false,
+      explicitCommand: true,
+      conflictWarning: overlaps.length > 0 ? `Overlaps with "${overlaps[0].title}"` : undefined,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (shouldExecute && ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox") {
+      try {
+        const createdId = await gcalCreateEvent(ctx.googleAccessToken, {
+          title: record.title,
+          description: record.notes,
+          start: record.start!,
+          end: record.end!,
+          timeZone: record.timeZone,
+        });
+        record.externalId = createdId;
+      } catch (err: any) {
+        record.error = err?.message || "Google Calendar sync deferred";
+      }
+    }
+
+    await ctx.store.upsertActionItem(record);
+    ctx.touchedActionIds.add(record.id);
+    ctx.emitToClient({ type: "action_upsert", item: record });
+    return {
+      status: record.status,
+      id: record.id,
+      title: record.title,
+      start: record.start,
+      end: record.end,
+      syncedGoogleCalendar: Boolean(record.externalId),
+    };
+  }
+
+  if (name === "create_task") {
+    const title = String(args.title || "Untitled Task").trim().slice(0, 160);
+    const notes = String(args.notes || "").trim();
+    const dueDate = typeof args.due_date === "string" && /^\d{4}-\d{2}-\d{2}/.test(args.due_date)
+      ? args.due_date.slice(0, 10)
+      : undefined;
+    const priority = normalizePriority(args.priority);
+    const tags = Array.isArray(args.tags)
+      ? args.tags
+          .map((t: unknown) => String(t || "").replace(/^#/, "").trim().toLowerCase())
+          .filter(Boolean)
+          .slice(0, 6)
+      : undefined;
+    const pinned = Boolean(args.pin_to_widget);
+    const shouldExecute = Boolean(args.auto_approve) || isAutoExecutable(
+      { status: "pending", explicitCommand: true, uncertain: false },
+      ctx.prefs.autonomyMode,
+      ctx.prefs.allowUncertain,
+    );
+
+    const record: ActionItemRecord = {
+      id: `act_live_${crypto.randomUUID().slice(0, 10)}`,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "task",
+      title,
+      notes,
+      status: shouldExecute ? "created" : "pending",
+      dueDate,
+      priority,
+      tags: tags?.length ? tags : undefined,
+      pinned: pinned || undefined,
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (shouldExecute && ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox") {
+      try {
+        const createdId = await gtasksCreateTask(ctx.googleAccessToken, {
+          title: record.title,
+          notes: record.notes,
+          dueDate: record.dueDate,
+        });
+        record.externalId = createdId;
+      } catch (err: any) {
+        record.error = err?.message || "Google Tasks sync deferred";
+      }
+    }
+
+    await ctx.store.upsertActionItem(record);
+    ctx.touchedActionIds.add(record.id);
+    ctx.emitToClient({ type: "action_upsert", item: record });
+    return {
+      status: record.status,
+      id: record.id,
+      title: record.title,
+      dueDate: record.dueDate,
+      priority: record.priority,
+      pinned: Boolean(record.pinned),
+    };
+  }
+
+  if (name === "complete_task") {
+    const query = String(args.title_query || "").trim().toLowerCase();
+    const items = await ctx.store.listActionItems(ctx.userId);
+    const match = items.find(
+      i =>
+        i.kind === "task" &&
+        i.status !== "completed" &&
+        i.status !== "dismissed" &&
+        (i.title.toLowerCase().includes(query) || query.includes(i.title.toLowerCase())),
+    );
+    if (!match) {
+      if (ctx.invokeDeviceTool) {
+        const appleRes = await ctx.invokeDeviceTool("complete_apple_reminder", {
+          title_query: args.title_query,
+          completed: true,
+        }).catch(() => null);
+        if (appleRes && appleRes.status === "completed") {
+          return appleRes;
+        }
+      }
+      return { status: "not_found", message: `No open task or Apple Reminder matched "${args.title_query}".` };
+    }
+    if (match.externalId && ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox") {
+      try {
+        await gtasksSetCompleted(ctx.googleAccessToken, match.externalId, true);
+      } catch {}
+    }
+    const updated = await ctx.store.updateActionItem(ctx.userId, match.id, { status: "completed", updatedAt: now });
+    if (updated) {
+      ctx.touchedActionIds.add(updated.id);
+      ctx.emitToClient({ type: "action_upsert", item: updated });
+    }
+    return { status: "completed", id: match.id, title: match.title };
+  }
+
+  if (name === "resolve_conflict") {
+    const query = String(args.event_title || "").trim().toLowerCase();
+    const newStart = new Date(String(args.new_start_iso || ""));
+    if (Number.isNaN(newStart.getTime())) {
+      return { error: "Invalid new_start_iso timestamp." };
+    }
+    const items = await ctx.store.listActionItems(ctx.userId);
+    const match = items.find(
+      i =>
+        i.kind === "calendarEvent" &&
+        i.status !== "dismissed" &&
+        (i.title.toLowerCase().includes(query) || query.includes(i.title.toLowerCase())),
+    );
+    if (!match) {
+      return { status: "not_found", message: `No calendar event matched "${args.event_title}".` };
+    }
+    const existingDurMs = match.start && match.end
+      ? Math.max(15 * 60_000, new Date(match.end).getTime() - new Date(match.start).getTime())
+      : 30 * 60_000;
+    const durMs = args.duration_minutes ? Math.max(15, Number(args.duration_minutes)) * 60_000 : existingDurMs;
+    const newEnd = new Date(newStart.getTime() + durMs);
+
+    const updated = await ctx.store.updateActionItem(ctx.userId, match.id, {
+      start: newStart.toISOString(),
+      end: newEnd.toISOString(),
+      conflictWarning: undefined,
+      status: "scheduled",
+      updatedAt: now,
+    });
+    if (updated) {
+      ctx.touchedActionIds.add(updated.id);
+      ctx.emitToClient({ type: "action_upsert", item: updated });
+    }
+    return { status: "rescheduled", id: match.id, title: match.title, start: newStart.toISOString(), end: newEnd.toISOString() };
+  }
+
+  if (name === "delete_action") {
+    const query = String(args.title_query || "").trim().toLowerCase();
+    const kindFilter = String(args.kind || "any").trim();
+    const items = await ctx.store.listActionItems(ctx.userId);
+    const matches = items.filter(
+      i =>
+        i.status !== "dismissed" &&
+        i.status !== "undone" &&
+        (kindFilter === "any" || !kindFilter || i.kind === kindFilter) &&
+        (i.title.toLowerCase().includes(query) || query.includes(i.title.toLowerCase())),
+    );
+    const match = matches[0];
+    if (!match) {
+      if (ctx.invokeDeviceTool && (kindFilter === "any" || !kindFilter || kindFilter === "task")) {
+        const appleRes = await ctx.invokeDeviceTool("delete_apple_reminder", {
+          title_query: args.title_query,
+        }).catch(() => null);
+        if (appleRes && appleRes.status === "deleted") {
+          return appleRes;
+        }
+      }
+      return { status: "not_found", message: `No active item or Apple Reminder matched "${args.title_query}".` };
+    }
+    // Dismiss the matched item plus any exact-title active duplicate so voice deletes stay permanent.
+    const exactNorm = match.title.trim().toLowerCase();
+    const targets = matches.filter(m => m.id === match.id || (m.kind === match.kind && m.title.trim().toLowerCase() === exactNorm));
+    for (const target of targets) {
+      if (target.externalId && !target.externalId.startsWith("sandbox-") && ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox") {
+        try {
+          if (target.kind === "calendarEvent") await gcalDeleteEvent(ctx.googleAccessToken, target.externalId);
+          else if (target.kind === "task") await gtasksDeleteTask(ctx.googleAccessToken, target.externalId);
+        } catch {}
+      }
+      const updated = await ctx.store.updateActionItem(ctx.userId, target.id, {
+        status: "dismissed",
+        externalId: undefined,
+        updatedAt: now,
+      });
+      if (updated) {
+        ctx.touchedActionIds.add(updated.id);
+        ctx.emitToClient({ type: "action_upsert", item: updated });
+      }
+      if (target.sessionId) {
+        const sess = await ctx.store.getSession(ctx.userId, target.sessionId).catch(() => null);
+        if (sess && sess.actionItemIds.includes(target.id)) {
+          await ctx.store.updateSession(ctx.userId, target.sessionId, {
+            actionItemIds: sess.actionItemIds.filter(id => id !== target.id),
+          }).catch(() => {});
+        }
+      }
+    }
+    console.log(`[actions] LIVE_DELETE ${match.id} user=${ctx.userId} count=${targets.length} title=${JSON.stringify(match.title)}`);
+    return { status: "dismissed", id: match.id, kind: match.kind, title: match.title };
+  }
+
+  if (name === "query_memory") {
+    const question = String(args.question || "").trim();
+    if (!question) return { memories: [] };
+    const result = await retrieveFromMemoryBank(question, { userId: ctx.userId });
+    return {
+      source: result.service,
+      memories: result.memories.slice(0, 6).map(m => ({
+        text: m.text,
+        timestamp: m.timestamp,
+      })),
+    };
+  }
+
+  if (name === "run_research") {
+    const query = String(args.query || "").trim();
+    if (!query) return { error: "Missing research query." };
+    const rawDepth = String(args.depth || "brief");
+    const depth: ResearchDepth = rawDepth === "deep" || rawDepth === "deepDive" ? "deep" : rawDepth === "compare" ? "compare" : "brief";
+    const prompt = buildResearchPrompt(query, depth);
+    const response = await askAgent(groundedSearcher, prompt, { userId: ctx.userId });
+    const rawChunks: any[] = response.grounding?.groundingChunks || [];
+    const seenUris = new Set<string>();
+    const sources: Array<{ uri: string; title: string }> = [];
+    for (const c of rawChunks) {
+      const uri = c?.web?.uri;
+      if (typeof uri === "string" && uri && !seenUris.has(uri)) {
+        seenUris.add(uri);
+        sources.push({ uri, title: String(c?.web?.title || uri) });
+      }
+    }
+    const { condensed, inDepth } = splitTiers(response.text || "");
+
+    const record: ActionItemRecord = {
+      id: `act_live_res_${crypto.randomUUID().slice(0, 8)}`,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "searchQuery",
+      title: query,
+      notes: "",
+      status: "completed",
+      condensedAnswer: condensed,
+      detailedAnswer: inDepth,
+      sources,
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await ctx.store.upsertActionItem(record);
+    ctx.touchedActionIds.add(record.id);
+    ctx.emitToClient({ type: "action_upsert", item: record });
+    return {
+      status: "completed",
+      id: record.id,
+      summary: condensed,
+      sourceCount: sources.length,
+    };
+  }
+
+  if (
+    name === "list_apple_reminders" ||
+    name === "create_apple_reminders" ||
+    name === "complete_apple_reminder" ||
+    name === "update_apple_reminder" ||
+    name === "delete_apple_reminder"
+  ) {
+    if (ctx.invokeDeviceTool) {
+      try {
+        const res = await ctx.invokeDeviceTool(name, args);
+        console.log(`[reminders] LIVE ${name} user=${ctx.userId} status=${String(res.status || "ok")}`);
+        return res;
+      } catch (err: any) {
+        if (name !== "list_apple_reminders") {
+          return {
+            status: "error",
+            error: err?.message || "Could not reach Apple Reminders on iPhone.",
+          };
+        }
+      }
+    }
+
+    if (name === "list_apple_reminders") {
+      const listFilter = String(args.list_name || "").trim().toLowerCase();
+      const query = String(args.query || "").trim().toLowerCase();
+      const filterDue = String(args.filter_due || "all").trim().toLowerCase();
+      const tz = ctx.prefs.timeZone || "UTC";
+      const todayYmd = new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
+      let items = (ctx.deviceReminders || []).filter(r => Boolean(args.include_completed) || !r.isCompleted);
+      if (listFilter) {
+        const stripped = listFilter.replace(/[’']/g, "").replace(/\s+(grocery|reminders?|tasks?|list)$/g, "").trim();
+        items = items.filter(r => {
+          const cand = r.listName.toLowerCase().replace(/[’']/g, "");
+          return cand.includes(stripped) || stripped.includes(cand);
+        });
+      }
+      if (filterDue === "today") {
+        items = items.filter(r => isTodayReminder(r, todayYmd));
+      } else if (filterDue === "overdue") {
+        items = items.filter(r => Boolean(r.dueDate && r.dueDate.slice(0, 10) < todayYmd));
+      }
+      if (query) {
+        items = items.filter(r => r.title.toLowerCase().includes(query) || (r.notes || "").toLowerCase().includes(query));
+      }
+      return {
+        status: "ok",
+        count: items.length,
+        lists: ctx.deviceReminderLists || [],
+        reminders: items.slice(0, 80),
+      };
+    }
+
+    return {
+      status: "unavailable",
+      error: "Apple Reminders write requires an active iPhone connection.",
+    };
+  }
+
+  return { error: `Unknown tool: ${name}` };
+}
+
+export function attachLiveCoPilotWebSocket(server: HttpServer, store: DataStore): WebSocketServer {
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+
+  server.on("upgrade", (req: IncomingMessage, socket, head) => {
+    const urlPath = (req.url || "").split("?")[0];
+    if (urlPath !== "/ws/live") {
+      socket.destroy();
+      return;
+    }
+
+    void verifyAuthHeaders(req.headers).then(auth => {
+      if (!auth.ok) {
+        console.warn(`[live-copilot] WS upgrade ${auth.status} rejected: ${auth.error}`);
+        socket.write(`HTTP/1.1 ${auth.status} Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${auth.error}`);
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, ws => {
+        wss.emit("connection", ws, req, auth);
+      });
+    }).catch(() => {
+      socket.write("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\nAuth check failed");
+      socket.destroy();
+    });
+  });
+
+  wss.on("connection", (ws: WebSocket, _req: IncomingMessage, auth: { userId: string; googleAccessToken?: string }) => {
+    const sessionId = `sess_live_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+    let liveSession: Session | null = null;
+    let isClosing = false;
+    let sessionSaved = false;
+    let currentCameraEnabled = false;
+    const touchedActionIds = new Set<string>();
+    const transcriptLog: Array<{ role: "user" | "assistant"; text: string }> = [];
+    let activeUserTurnText = "";
+    let activeModelTurnText = "";
+    const pendingDeviceTools = new Map<
+      string,
+      {
+        resolve: (value: Record<string, unknown>) => void;
+        reject: (err: Error) => void;
+        timer: NodeJS.Timeout;
+      }
+    >();
+
+    const emitToClient = (payload: Record<string, unknown>) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload));
+      }
+    };
+
+    const invokeDeviceTool = (tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      if (isClosing || ws.readyState !== WebSocket.OPEN) {
+        return Promise.reject(new Error("iPhone session is closed."));
+      }
+      const requestId = `dev_${crypto.randomUUID().slice(0, 10)}`;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingDeviceTools.delete(requestId);
+          reject(new Error(`Timed out waiting for iPhone to execute ${tool}.`));
+        }, 8_000);
+        pendingDeviceTools.set(requestId, { resolve, reject, timer });
+        emitToClient({
+          type: "device_tool_request",
+          requestId,
+          tool,
+          args,
+        });
+      });
+    };
+
+    const appendChunk = (current: string, next: string): string => {
+      if (!current) return next.trimStart();
+      const needsSpace = !current.endsWith(" ") && !next.startsWith(" ") && !/^[,.;:!?']/.test(next);
+      return current + (needsSpace ? " " : "") + next;
+    };
+
+    const flushTurns = () => {
+      if (activeUserTurnText.trim()) {
+        transcriptLog.push({ role: "user", text: activeUserTurnText.replace(/\s+/g, " ").trim() });
+        activeUserTurnText = "";
+      }
+      if (activeModelTurnText.trim()) {
+        transcriptLog.push({ role: "assistant", text: activeModelTurnText.replace(/\s+/g, " ").trim() });
+        activeModelTurnText = "";
+      }
+    };
+
+    const persistSessionIfNeeded = async (): Promise<SessionRecord | null> => {
+      if (sessionSaved) return null;
+      flushTurns();
+      if (transcriptLog.length === 0 && touchedActionIds.size === 0) return null;
+      sessionSaved = true;
+
+      const userSpeech = transcriptLog.filter(t => t.role === "user").map(t => t.text).join(" ");
+      const fullDialogue = transcriptLog
+        .map(t => `${t.role === "user" ? "You" : "Meeker"}: ${t.text}`)
+        .join("\n");
+      const now = new Date().toISOString();
+      const wordCount = fullDialogue.split(/\s+/).filter(Boolean).length;
+      const summaryLines = transcriptLog
+        .filter(t => t.role === "assistant")
+        .slice(-4)
+        .map(t => `- ${t.text}`)
+        .join("\n");
+
+      const record: SessionRecord = {
+        id: sessionId,
+        userId: auth.userId,
+        title: deriveSessionTitle(userSpeech || fullDialogue, summaryLines) || "Live Co-Pilot Session",
+        rawText: fullDialogue,
+        correctedText: fullDialogue,
+        liveSummary: summaryLines || "- Hands-free Gemini 4 Live session",
+        ideasSummary: summaryLines || "- Live Co-Pilot conversation",
+        actionItemIds: Array.from(touchedActionIds),
+        wordCount,
+        createdAt: now,
+        updatedAt: now,
+      };
+      try {
+        await store.upsertSession(record);
+        void ingestTranscriptToMemoryBank({ userId: auth.userId, sessionId, text: fullDialogue });
+        return record;
+      } catch {
+        return null;
+      }
+    };
+
+    const cleanup = async (saveSession = true) => {
+      if (isClosing) return;
+      isClosing = true;
+      clearTimeout(maxDurationTimer);
+      for (const [, pending] of pendingDeviceTools) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error("Live session closed."));
+      }
+      pendingDeviceTools.clear();
+      try { liveSession?.close(); } catch {}
+      liveSession = null;
+      if (saveSession) {
+        const saved = await persistSessionIfNeeded();
+        if (saved) emitToClient({ type: "session_saved", session: saved });
+      }
+    };
+
+    const maxDurationTimer = setTimeout(() => {
+      emitToClient({ type: "error", message: "Live session reached maximum 28-minute limit. Reconnect anytime." });
+      void cleanup(true).then(() => ws.close(1000, "Session time limit"));
+    }, MAX_SESSION_MS);
+
+    const startUpstreamSession = async (startOpts: {
+      voiceName?: string;
+      thinkingLevel?: string;
+      timeZone?: string;
+      cameraEnabled?: boolean;
+      deviceCalendarEvents?: unknown;
+      deviceCalendarNames?: unknown;
+      deviceReminders?: unknown;
+      deviceReminderLists?: unknown;
+      defaultReminderListName?: string;
+    }) => {
+      if (liveSession) return;
+      const nowMs = Date.now();
+      const calMinISO = new Date(nowMs - 24 * 3_600_000).toISOString();
+      const calMaxISO = new Date(nowMs + 14 * 24 * 3_600_000).toISOString();
+
+      const [prefs, allItems, googleCalEvents] = await Promise.all([
+        store.getPreferences(auth.userId),
+        store.listActionItems(auth.userId),
+        auth.googleAccessToken && auth.googleAccessToken !== "sandbox"
+          ? gcalListEvents(auth.googleAccessToken, calMinISO, calMaxISO).catch(() => [])
+          : Promise.resolve([]),
+      ]);
+
+      const active = allItems.filter(i => i.status !== "dismissed" && i.status !== "undone");
+      const upcomingEvents = active
+        .filter(i => i.kind === "calendarEvent")
+        .sort((a, b) => (a.start || "").localeCompare(b.start || ""));
+      const priorityTasks = rankPriorityTasks(
+        active.filter(i => i.kind === "task" && i.status !== "completed"),
+      );
+
+      const voiceName = normalizeVoiceName(startOpts.voiceName || prefs.voiceName);
+      const thinkingLevel = normalizeThinkingLevel(startOpts.thinkingLevel || prefs.liveThinkingLevel);
+      const timeZone = startOpts.timeZone || prefs.timeZone || "UTC";
+      currentCameraEnabled = Boolean(startOpts.cameraEnabled);
+
+      const deviceEvents = sanitizeDeviceCalendarEvents(startOpts.deviceCalendarEvents, timeZone);
+      const deviceCalNames = Array.isArray(startOpts.deviceCalendarNames)
+        ? startOpts.deviceCalendarNames.map((n: any) => String(n || "").trim()).filter(Boolean).slice(0, 12)
+        : [];
+      const deviceReminders = sanitizeDeviceReminders(startOpts.deviceReminders);
+      const deviceReminderLists = sanitizeDeviceReminderLists(startOpts.deviceReminderLists);
+      const defaultReminderListName = typeof startOpts.defaultReminderListName === "string" && startOpts.defaultReminderListName.trim()
+        ? startOpts.defaultReminderListName.trim().slice(0, 80)
+        : undefined;
+      const googleUnified: UnifiedCalendarEvent[] = googleCalEvents
+        .filter(r => Boolean(r.start))
+        .map(r => ({
+          title: r.title,
+          start: r.start,
+          end: r.end,
+          allDay: Boolean(r.allDay),
+          calendarName: "Google Calendar",
+          source: "Google Calendar",
+        }));
+      const meekerUnified: UnifiedCalendarEvent[] = upcomingEvents
+        .filter(e => Boolean(e.start))
+        .map(e => ({
+          title: e.title,
+          start: e.start!,
+          end: e.end,
+          allDay: Boolean(e.allDay),
+          calendarName: "Meeker Agenda",
+          source: "Meeker Agenda",
+          conflictWarning: e.conflictWarning,
+        }));
+
+      const unifiedCalendarEvents = mergeUnifiedCalendarEvents([
+        deviceEvents,
+        googleUnified,
+        meekerUnified,
+      ], timeZone);
+
+      const connectedCalendarSources: string[] = [];
+      if (deviceCalNames.length > 0 || deviceEvents.length > 0) {
+        connectedCalendarSources.push(
+          deviceCalNames.length > 0
+            ? `Apple Calendar on iPhone (${deviceCalNames.join(", ")})`
+            : "Apple Calendar on iPhone",
+        );
+      }
+      if (auth.googleAccessToken && auth.googleAccessToken !== "sandbox") {
+        connectedCalendarSources.push("Google Calendar (Primary)");
+      }
+      connectedCalendarSources.push("Meeker Agenda");
+
+      const systemInstruction = buildLiveSystemInstruction({
+        nowISO: new Date().toISOString(),
+        timeZone,
+        autonomyMode: prefs.autonomyMode,
+        upcomingEvents,
+        unifiedCalendarEvents,
+        connectedCalendarSources,
+        priorityTasks,
+        deviceReminders,
+        deviceReminderLists,
+        defaultReminderListName,
+        cameraEnabled: currentCameraEnabled,
+      });
+
+      const { ai, model: activeLiveModel, supportsThinkingLevel } = createLiveGenAIClient();
+      let setupDone = false;
+      emitAdkEvent(createEvent({
+        author: "live_copilot",
+        invocationId: `live-${Date.now()}`,
+        content: {
+          role: "model",
+          parts: [{
+            text: `Starting ${activeLiveModel} (${voiceName}, ${unifiedCalendarEvents.length} calendar events from ${connectedCalendarSources.join(" + ")})`,
+          }],
+        },
+        actions: createEventActions({
+          stateDelta: {
+            model: activeLiveModel,
+            voiceName,
+            thinkingLevel,
+            supportsThinkingLevel,
+            cameraEnabled: currentCameraEnabled,
+            calendarEventCount: unifiedCalendarEvents.length,
+            calendarSources: connectedCalendarSources,
+          },
+        }),
+      }), auth.userId);
+
+      const toolCtx: LiveToolContext = {
+        userId: auth.userId,
+        sessionId,
+        googleAccessToken: auth.googleAccessToken,
+        prefs: { ...prefs, timeZone },
+        store,
+        emitToClient,
+        touchedActionIds,
+        deviceCalendarEvents: deviceEvents,
+        connectedCalendarSources,
+        deviceReminders,
+        deviceReminderLists,
+        defaultReminderListName,
+        invokeDeviceTool,
+      };
+
+      const session = await ai.live.connect({
+        model: activeLiveModel,
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
+            },
+          },
+          ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: mapThinkingLevelEnum(thinkingLevel) } } : {}),
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          contextWindowCompression: {
+            slidingWindow: {},
+          },
+          systemInstruction: {
+            parts: [{ text: systemInstruction }],
+          },
+          tools: [
+            { functionDeclarations: LIVE_TOOL_DECLARATIONS },
+            { googleSearch: {} },
+          ],
+        },
+        callbacks: {
+          onmessage: (msg: LiveServerMessage) => {
+            if (isClosing) return;
+
+            if (msg.setupComplete && !setupDone) {
+              setupDone = true;
+              emitToClient({
+                type: "ready",
+                sessionId,
+                model: activeLiveModel,
+                voiceName,
+                thinkingLevel,
+              });
+            }
+
+            const sc = msg.serverContent;
+            if (sc) {
+              if (sc.interrupted) {
+                emitToClient({ type: "interrupted" });
+              }
+
+              if (sc.interimInputTranscription?.text) {
+                emitToClient({
+                  type: "transcript",
+                  role: "user",
+                  text: sc.interimInputTranscription.text,
+                  interim: true,
+                });
+              }
+
+              if (sc.inputTranscription?.text) {
+                activeUserTurnText = appendChunk(activeUserTurnText, sc.inputTranscription.text);
+                emitToClient({
+                  type: "transcript",
+                  role: "user",
+                  text: sc.inputTranscription.text,
+                  interim: false,
+                });
+              }
+
+              if (sc.outputTranscription?.text) {
+                activeModelTurnText = appendChunk(activeModelTurnText, sc.outputTranscription.text);
+                emitToClient({
+                  type: "transcript",
+                  role: "assistant",
+                  text: sc.outputTranscription.text,
+                  interim: false,
+                });
+              }
+
+              const parts = sc.modelTurn?.parts || [];
+              for (const part of parts) {
+                if (part.inlineData?.data && (part.inlineData.mimeType || "").startsWith("audio/")) {
+                  emitToClient({
+                    type: "audio",
+                    data: part.inlineData.data,
+                    mimeType: part.inlineData.mimeType || "audio/pcm;rate=24000",
+                    sampleRate: 24000,
+                  });
+                }
+              }
+
+              if (sc.turnComplete) {
+                flushTurns();
+                emitToClient({
+                  type: "turn_complete",
+                  interactionStatus: sc.interactionStatus,
+                });
+              }
+            }
+
+            if (msg.toolCall?.functionCalls?.length) {
+              for (const call of msg.toolCall.functionCalls) {
+                const callName = call.name || "unknown";
+                const callId = call.id || crypto.randomUUID();
+                emitToClient({ type: "tool_status", name: callName, status: "running" });
+
+                void executeLiveToolCall(callName, (call.args as Record<string, any>) || {}, toolCtx)
+                  .then(output => {
+                    emitToClient({ type: "tool_status", name: callName, status: "done", detail: String(output.title || output.status || "") });
+                    emitAdkEvent(createEvent({
+                      author: `live_copilot:${callName}`,
+                      invocationId: callId,
+                      content: { role: "model", parts: [{ text: JSON.stringify(output).slice(0, 240) }] },
+                      actions: createEventActions({ stateDelta: output }),
+                    }), auth.userId);
+                    if (!isClosing && liveSession) {
+                      liveSession.sendToolResponse({
+                        functionResponses: [{
+                          id: callId,
+                          name: callName,
+                          response: { output },
+                          scheduling: FunctionResponseScheduling.WHEN_IDLE,
+                        }],
+                      });
+                    }
+                  })
+                  .catch((err: any) => {
+                    const errMsg = err?.message || "Tool execution failed";
+                    emitToClient({ type: "tool_status", name: callName, status: "error", detail: errMsg });
+                    if (!isClosing && liveSession) {
+                      liveSession.sendToolResponse({
+                        functionResponses: [{
+                          id: callId,
+                          name: callName,
+                          response: { error: errMsg },
+                          scheduling: FunctionResponseScheduling.WHEN_IDLE,
+                        }],
+                      });
+                    }
+                  });
+              }
+            }
+          },
+          onerror: (err: any) => {
+            emitToClient({ type: "error", message: err?.message || "Gemini Live stream error" });
+          },
+          onclose: (evt: any) => {
+            if (!isClosing) {
+              if (!setupDone) {
+                emitToClient({
+                  type: "error",
+                  message: evt?.reason || `Upstream Live session closed during setup (code ${evt?.code ?? "unknown"})`,
+                });
+              } else {
+                emitToClient({
+                  type: "closed",
+                  reason: evt?.reason || "Upstream Live session closed",
+                });
+              }
+              void cleanup(setupDone);
+            }
+          },
+        },
+      });
+
+      liveSession = session;
+    };
+
+    ws.on("message", (raw: RawData, isBinary: boolean) => {
+      if (isClosing) return;
+
+      // Fast-path binary PCM16 audio frame from iOS (avoids base64 overhead on mic stream)
+      if (isBinary) {
+        if (!liveSession) return;
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+        if (buf.byteLength === 0 || buf.byteLength > MAX_AUDIO_CHUNK_BYTES) return;
+        liveSession.sendRealtimeInput({
+          audio: {
+            data: buf.toString("base64"),
+            mimeType: "audio/pcm;rate=16000",
+          },
+        });
+        return;
+      }
+
+      let msg: any;
+      try {
+        msg = JSON.parse(raw.toString("utf8"));
+      } catch {
+        emitToClient({ type: "error", message: "Malformed JSON message" });
+        return;
+      }
+
+      if (msg.type === "start") {
+        void startUpstreamSession({
+          voiceName: msg.voiceName,
+          thinkingLevel: msg.thinkingLevel,
+          timeZone: msg.timeZone,
+          cameraEnabled: msg.cameraEnabled,
+          deviceCalendarEvents: msg.deviceCalendarEvents,
+          deviceCalendarNames: msg.deviceCalendarNames,
+          deviceReminders: msg.deviceReminders,
+          deviceReminderLists: msg.deviceReminderLists,
+          defaultReminderListName: msg.defaultReminderListName,
+        }).catch((err: any) => {
+          emitToClient({ type: "error", message: err?.message || "Failed to connect to Gemini 4 Live" });
+        });
+        return;
+      }
+
+      if (msg.type === "device_tool_response" && typeof msg.requestId === "string") {
+        const pending = pendingDeviceTools.get(msg.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          pendingDeviceTools.delete(msg.requestId);
+          if (typeof msg.error === "string" && msg.error.trim()) {
+            pending.reject(new Error(msg.error));
+          } else {
+            const result = msg.result && typeof msg.result === "object"
+              ? (msg.result as Record<string, unknown>)
+              : { status: "ok" };
+            pending.resolve(result);
+          }
+        }
+        return;
+      }
+
+      if (msg.type === "audio" && typeof msg.data === "string" && liveSession) {
+        if (msg.data.length > MAX_AUDIO_CHUNK_BYTES * 2) return;
+        liveSession.sendRealtimeInput({
+          audio: {
+            data: msg.data,
+            mimeType: typeof msg.mimeType === "string" ? msg.mimeType : "audio/pcm;rate=16000",
+          },
+        });
+        return;
+      }
+
+      if (msg.type === "video" && typeof msg.data === "string" && liveSession) {
+        if (msg.data.length > MAX_VIDEO_FRAME_BYTES * 2) return;
+        liveSession.sendRealtimeInput({
+          video: {
+            data: msg.data,
+            mimeType: typeof msg.mimeType === "string" ? msg.mimeType : "image/jpeg",
+          },
+        });
+        return;
+      }
+
+      if (msg.type === "camera_state" && liveSession) {
+        currentCameraEnabled = Boolean(msg.enabled);
+        liveSession.sendClientContent({
+          turns: [{
+            role: "user",
+            parts: [{
+              text: currentCameraEnabled
+                ? "[System note: The user just enabled their live iPhone camera. You can now see video frames of what they point at.]"
+                : "[System note: The user turned their camera off.]",
+            }],
+          }],
+          turnComplete: false,
+        });
+        return;
+      }
+
+      if (msg.type === "text" && typeof msg.text === "string" && msg.text.trim() && liveSession) {
+        const clean = msg.text.trim().slice(0, 1500);
+        activeUserTurnText += (activeUserTurnText ? " " : "") + clean;
+        emitToClient({ type: "transcript", role: "user", text: clean, interim: false });
+        liveSession.sendClientContent({
+          turns: [{ role: "user", parts: [{ text: clean }] }],
+          turnComplete: true,
+        });
+        return;
+      }
+
+      if (msg.type === "audio_end" && liveSession) {
+        liveSession.sendRealtimeInput({ audioStreamEnd: true });
+        return;
+      }
+
+      if (msg.type === "stop") {
+        void cleanup(true).then(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.close(1000, "Client stopped session");
+        });
+      }
+    });
+
+    ws.on("close", () => {
+      void cleanup(true);
+    });
+
+    ws.on("error", () => {
+      void cleanup(false);
+    });
+  });
+
+  return wss;
+}
+
+if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
+  (async () => {
+    const { InMemoryStore } = await import("./firebase");
+    assert.equal(normalizeVoiceName("Kore"), "Kore");
+    assert.equal(normalizeVoiceName("bad voice!"), DEFAULT_VOICE_NAME);
+    assert.equal(normalizeThinkingLevel("medium"), "MEDIUM");
+    assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
+
+    // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 13);
+    for (const fn of LIVE_TOOL_DECLARATIONS) {
+      assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
+    }
+
+    // Verify conflict detection + next-free-slot suggestion + task creation against InMemoryStore.
+    const store = new InMemoryStore();
+    const emitted: Array<Record<string, unknown>> = [];
+    const touched = new Set<string>();
+    const prefs = await store.getPreferences("u_live");
+    const ctx: LiveToolContext = {
+      userId: "u_live",
+      sessionId: "sess_live_test",
+      prefs,
+      store,
+      emitToClient: p => emitted.push(p),
+      touchedActionIds: touched,
+      deviceCalendarEvents: [
+        {
+          title: "Exercise",
+          start: "2099-06-15T15:00:00.000Z",
+          end: "2099-06-15T16:00:00.000Z",
+          allDay: false,
+          calendarName: "Personal",
+          source: "Apple Calendar",
+        },
+      ],
+      connectedCalendarSources: ["Apple Calendar on iPhone (Personal)", "Meeker Agenda"],
+    };
+
+    const calRead = await executeLiveToolCall("get_calendar_schedule", {
+      date_ymd: "2099-06-15",
+      days: 1,
+    }, ctx);
+    assert.equal(calRead.status, "ok");
+    assert.equal(calRead.eventCount, 1);
+
+    const appleConflict = await executeLiveToolCall("schedule_event", {
+      title: "Morning Coffee",
+      start_iso: "2099-06-15T15:30:00.000Z",
+      duration_minutes: 30,
+    }, ctx);
+    assert.equal(appleConflict.status, "conflict");
+    assert.equal(appleConflict.conflictingTitle, "Exercise");
+
+    const firstEvent = await executeLiveToolCall("schedule_event", {
+      title: "Q4 Roadmap Sync",
+      start_iso: "2099-06-15T10:00:00.000Z",
+      duration_minutes: 60,
+      auto_approve: true,
+    }, ctx);
+    assert.equal(firstEvent.status, "scheduled");
+    assert.equal(emitted.length, 1);
+
+    const conflictAttempt = await executeLiveToolCall("schedule_event", {
+      title: "Design Review with Maya",
+      start_iso: "2099-06-15T10:30:00.000Z",
+      duration_minutes: 30,
+    }, ctx);
+    assert.equal(conflictAttempt.status, "conflict");
+    assert.equal(conflictAttempt.conflictingTitle, "Q4 Roadmap Sync");
+    assert.equal(conflictAttempt.suggestedStartISO, "2099-06-15T11:00:00.000Z");
+
+    const taskRes = await executeLiveToolCall("create_task", {
+      title: "Renew US passport",
+      due_date: "2099-06-20",
+      priority: "urgent",
+      tags: ["travel", "#urgent"],
+      pin_to_widget: true,
+      auto_approve: true,
+    }, ctx);
+    assert.equal(taskRes.status, "created");
+    assert.equal(taskRes.pinned, true);
+
+    const doneRes = await executeLiveToolCall("complete_task", { title_query: "passport" }, ctx);
+    assert.equal(doneRes.status, "completed");
+
+    const deletedRes = await executeLiveToolCall("delete_action", { title_query: "Roadmap Sync", kind: "calendarEvent" }, ctx);
+    assert.equal(deletedRes.status, "dismissed");
+    const afterDeleteEvents = await store.listActionItems("u_live", { kind: "calendarEvent" });
+    assert.equal(afterDeleteEvents[0].status, "dismissed");
+
+    const instr = buildLiveSystemInstruction({
+      nowISO: "2099-06-15T09:00:00.000Z",
+      timeZone: "America/Los_Angeles",
+      autonomyMode: "consent",
+      upcomingEvents: afterDeleteEvents.filter(e => e.status !== "dismissed"),
+      priorityTasks: [],
+      cameraEnabled: true,
+    });
+    assert.ok(instr.includes("CAMERA IS LIVE"));
+    assert.ok(!instr.includes("Q4 Roadmap Sync"));
+
+    // Verify PST timezone accuracy: naive local ISO, explicit -08:00 ISO, and all-day YYYY-MM-DD NEVER shift 8 hours early!
+    const tzTestNow = "2026-12-13T23:55:00.000Z"; // Sun Dec 13, 3:55 PM PST
+    const tzEvents: UnifiedCalendarEvent[] = [
+      // Naive local ISO (legacy EventKit / Meeker Agenda format) at 7:00 AM PST on Mon Dec 14
+      { title: "Math 22 Final Exam", start: "2026-12-14T07:00:00", end: "2026-12-14T09:00:00", allDay: false, calendarName: "School", source: "Apple Calendar" },
+      // Explicit -08:00 RFC 3339 duplicate of Math Final -> must dedupe cleanly!
+      { title: "Math 22 Final Exam", start: "2026-12-14T07:00:00-08:00", end: "2026-12-14T09:00:00-08:00", allDay: false, calendarName: "Google Calendar", source: "Google Calendar" },
+      // History Final at 7:00 AM PST on Tue Dec 15 -> must NEVER leak into Mon Dec 14!
+      { title: "History Final Exam", start: "2026-12-15T07:00:00-08:00", end: "2026-12-15T09:00:00-08:00", allDay: false, calendarName: "School", source: "Apple Calendar" },
+      // All-day event on Mon Dec 14 -> must NEVER shift to Sun Dec 13!
+      { title: "Finals Week Starts", start: "2026-12-14", end: "2026-12-15", allDay: true, calendarName: "School", source: "Google Calendar" },
+    ];
+    const dedupedTz = mergeUnifiedCalendarEvents([tzEvents], "America/Los_Angeles");
+    assert.equal(dedupedTz.length, 3, "Math Final naive + explicit -08:00 must deduplicate");
+    const mathEv = dedupedTz.find(e => e.title === "Math 22 Final Exam")!;
+    assert.equal(eventLocalYmd(mathEv, "America/Los_Angeles"), "2026-12-14");
+    const mathLine = formatCalendarEventLine(mathEv, "America/Los_Angeles");
+    assert.ok(mathLine.includes("Mon, Dec 14") && mathLine.includes("7:00 AM"), `Unexpected Math Final line: ${mathLine}`);
+    const allDayEv = dedupedTz.find(e => e.allDay)!;
+    const allDayLine = formatCalendarEventLine(allDayEv, "America/Los_Angeles");
+    assert.ok(allDayLine.includes("Mon, Dec 14 (All day)"), `Unexpected All-Day line: ${allDayLine}`);
+    assert.equal(dedupedTz[0].title, "Finals Week Starts", "All-day event sorts cleanly at top of Mon Dec 14");
+
+    const tzInstr = buildLiveSystemInstruction({
+      nowISO: tzTestNow,
+      timeZone: "America/Los_Angeles",
+      autonomyMode: "consent",
+      upcomingEvents: [],
+      unifiedCalendarEvents: tzEvents,
+      connectedCalendarSources: ["Apple Calendar on iPhone (School)"],
+      priorityTasks: [],
+      cameraEnabled: false,
+    });
+    const tomorrowIdx = tzInstr.indexOf("TOMORROW — Monday, Dec 14, 2026");
+    const tuesdayIdx = tzInstr.indexOf("Tuesday, Dec 15, 2026");
+    const mathIdx = tzInstr.indexOf("7:00 AM–9:00 AM: Math 22 Final Exam");
+    const histIdx = tzInstr.indexOf("7:00 AM–9:00 AM: History Final Exam");
+    assert.ok(tomorrowIdx > 0 && tuesdayIdx > tomorrowIdx, "Expected day headers for Tomorrow and Tuesday");
+    assert.ok(mathIdx > tomorrowIdx && mathIdx < tuesdayIdx, "Math Final must appear under TOMORROW (Dec 14)");
+    assert.ok(histIdx > tuesdayIdx, "History Final must appear under Tuesday (Dec 15), NOT Tomorrow");
+    assert.ok(!tzInstr.includes("11:00 PM"), "Must NEVER shift 7:00 AM PST to 11:00 PM!");
+
+    const dec14Read = await executeLiveToolCall("get_calendar_schedule", { date_ymd: "2026-12-14", days: 1 }, {
+      ...ctx,
+      prefs: { ...prefs, timeZone: "America/Los_Angeles" },
+      deviceCalendarEvents: tzEvents,
+    });
+    assert.equal(dec14Read.eventCount, 2, "Dec 14 should have ONLY Math Final + Finals Week Starts (NOT History Final)");
+
+    // Verify Apple Reminders Today-only default prompt filtering + on-demand list read + batch recipe write to Trader Joe's!
+    const sampleReminders: DeviceReminderSummary[] = [
+      { id: "r1", title: "Pick up dry cleaning", listId: "l1", listName: "Today", isCompleted: false, dueDate: "2026-12-13", priority: "high" },
+      { id: "r2", title: "Sourdough bread", listId: "l2", listName: "Trader Joe’s", isCompleted: false, priority: "normal" },
+    ];
+    const sampleLists: DeviceReminderListSummary[] = [
+      { id: "l1", title: "Today", isDefault: true, openCount: 1 },
+      { id: "l2", title: "Trader Joe’s", isDefault: false, openCount: 1 },
+    ];
+    const remInstr = buildLiveSystemInstruction({
+      nowISO: tzTestNow,
+      timeZone: "America/Los_Angeles",
+      autonomyMode: "consent",
+      upcomingEvents: [],
+      priorityTasks: [],
+      deviceReminders: sampleReminders,
+      deviceReminderLists: sampleLists,
+      defaultReminderListName: "Today",
+      cameraEnabled: false,
+    });
+    assert.ok(remInstr.includes("Pick up dry cleaning"), "Today reminder should appear in default Today section");
+    assert.ok(!remInstr.includes("Sourdough bread"), "Non-Today Trader Joe's items should NOT clutter Today section by default");
+    assert.ok(remInstr.includes("Trader Joe’s (1 open)"), "List directory should still expose Trader Joe's list");
+
+    const marketRead = await executeLiveToolCall("list_apple_reminders", { list_name: "Trader Joe's grocery list" }, {
+      ...ctx,
+      deviceReminders: sampleReminders,
+      deviceReminderLists: sampleLists,
+    });
+    assert.equal(marketRead.status, "ok");
+    assert.equal(marketRead.count, 1);
+
+    const rpcCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const batchWrite = await executeLiveToolCall("create_apple_reminders", {
+      list_name: "Trader Joe's",
+      items: [{ title: "1 lb chicken thighs" }, { title: "1 can coconut milk" }],
+    }, {
+      ...ctx,
+      invokeDeviceTool: async (tool, a) => {
+        rpcCalls.push({ tool, args: a });
+        return { status: "created", count: 2, listName: "Trader Joe’s" };
+      },
+    });
+    assert.equal(batchWrite.status, "created");
+    assert.equal(batchWrite.count, 2);
+    assert.equal(rpcCalls[0].tool, "create_apple_reminders");
+
+    console.log("live-copilot.ts: all checks passed!");
+  })();
+}

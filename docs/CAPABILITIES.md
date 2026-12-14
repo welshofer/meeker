@@ -1,0 +1,171 @@
+# Meeker — Complete Capabilities Reference
+
+This guide documents **every single capability** built into Meeker across iOS 18+, Widgets, Siri, Live Voice & Vision Co-Pilot, the Publication White Paper Studio, the Executive Google Slides Studio, Full-Paper Audio Narration, Two-Way Apple Reminders & Calendar Sync, and the Google Cloud Run + Firebase backend.
+
+---
+
+## 1. Voice Capture Studio (`Capture` Tab)
+
+- **One-Tap Streaming Dictation:** Tap the central orb (or launch via Widget, Control Center, Action Button, or Siri) to speak naturally without structure.
+- **Hybrid On-Device + Gemini Cloud STT:** Uses Apple's `SFSpeechRecognizer` for instant zero-latency live words on screen, paired with automatic **Gemini Cloud STT / Google Cloud Speech** fallback and optional multi-speaker diarization (`enableDiarization`, `maxSpeakers`).
+- **Live Audio Monitor:** Real-time 16 kHz mono reactive level meter and standby/recording waveform visualization.
+- **4-Stage Streaming ADK Pipeline (NDJSON):** Inspired directly by [`milesLV/Scribant-Agent`](https://github.com/milesLV/Scribant-Agent), Meeker streams results stage-by-stage as you talk or type:
+  1. **Proofread (`proof`):** Fixes speech-to-text homophones and punctuation while protecting intentional wording via a deterministic disfluency guard.
+  2. **Rolling Summary (`summary`):** Compacts messy speech into a crisp hierarchical Markdown outline with compaction ratio tracking.
+  3. **Intent Classification (`plan`):** Extracts structured **Calendar Events**, **Tasks**, and **Research Questions** using a 40-word rolling window enriched with Vertex AI Memory Bank context.
+  4. **Deterministic Date/Time Resolution (`plan_resolver`):** Resolves natural phrases (*"next Thursday at 3pm"*, *"in two weeks"*) against your exact local IANA timezone via `chrono-node`.
+- **Interactive Transcript Editing & Live Reconciliation:** Edit any mistyped word directly in the transcript — Meeker reconciles stale extracted items upstream so bogus transcriptions never linger in your agenda or cloud database.
+- **Capture Templates:** One-tap prompt starters (*Brain Dump*, *Meeting Notes*, *Daily Standup*, *Research Brief*) + quick-try examples for first-time setup.
+- **Autonomy Modes (`Manual` / `Consent` / `Auto`):**
+  - `Manual`: Extracts items into a review queue; nothing executes until you tap Approve.
+  - `Consent`: Auto-executes explicit commands (*"Schedule..."*, *"Remind me..."*) while holding uncertain/implicit items for confirmation.
+  - `Auto`: Executes high-confidence items automatically in real time with 1-tap Undo.
+- **Session Exports:** Export any captured voice session as a vector **PDF**, share clean **Markdown**, or **Save directly to Google Drive** (`Meeker Notes` folder).
+
+---
+
+## 2. Live Voice & Camera Co-Pilot (`Talk Live with Meeker`)
+
+Real-time duplex conversational AI over `/ws/live` backed by **Gemini Live (`gemini-3.8-live`)**:
+
+- **Zero-Self-Interruption Half-Duplex Echo Guard:** Hardware Voice Processing (`AVAudioSession.Mode.voiceChat` + voice-processing I/O) combined with intelligent playback echo gating ensures Meeker never hears her own speaker output, interrupts herself, or loops in conversation.
+- **8 Selectable Curated Gemini Voices:** `Aoede` (default), `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr` — selectable live inside the call or in Settings.
+- **Configurable Thinking Depth:** Tune Gemini Live reasoning latency vs depth (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH` — Fast / Balanced / Deep).
+- **Live Camera "Point & Organize" Mode:**
+  - Toggle the camera live during any voice call (supports rear & front camera switching and graceful portrait/landscape rotation).
+  - Streams throttled JPEG frames straight to Gemini Live so you can point at whiteboards, event flyers, conference schedules, receipts, or handwritten lists and say *"Put all of those dates on my calendar"* or *"Add those ingredients to my grocery list"*.
+  - Automatic session reconnection and clean teardown when entering/exiting camera mode repeatedly.
+- **Live Text Interjection:** Type silently mid-call when you can't speak aloud.
+- **13 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
+
+| Tool Name | Where It Runs | What It Does |
+| :--- | :--- | :--- |
+| `get_calendar_schedule` | Cloud + Device Snapshot | Reads real multi-calendar schedule (Apple Calendar + Google Calendar) with exact local timezone math — never hallucinates UTC shifts. |
+| `schedule_calendar_event` | Cloud + Device Sync | Schedules timed or all-day events with automatic overlap/conflict detection. |
+| `create_task` | Cloud Firestore + Workspace | Creates prioritized Meeker tasks with due dates, notes, and `#tags`. |
+| `complete_task` | Cloud + Apple Reminders Fallback | Marks Meeker tasks (or matching Apple Reminders) completed or reopened. |
+| `delete_action` | Cloud + Apple Reminders Fallback | Permanently dismisses/deletes Meeker actions (or matching Apple Reminders) with monotonic tombstone sync. |
+| `search_web_and_save` | Cloud (Google Search) | Runs grounded Google Search, speaks a concise answer immediately, and saves the full cited research card to your `Today → Research` inbox. |
+| `generate_white_paper` | Cloud (White Paper Studio) | Launches a full publication-grade White Paper build directly from voice command. |
+| `recall_memory` | Cloud (Vertex AI Memory Bank) | Searches your persistent cross-session Second Brain memory and quotes past context accurately. |
+| `list_apple_reminders` | **On-Device EventKit RPC** | Reads real Apple Reminders across **any** list (`Today`, `Reminders`, `Trader Joe's`, `Work`, etc.), filterable by list, due window, or keyword. |
+| `create_apple_reminders` | **On-Device EventKit RPC** | Atomically commits **1 to 40 reminders in a single `EKEventStore.commit()`** into any list (e.g., adding every ingredient from a recipe to your grocery list in one voice follow-up) with fuzzy apostrophe-safe list matching. |
+| `complete_apple_reminder` | **On-Device EventKit RPC** | Checks off or reopens any native Apple Reminder by fuzzy title & optional list name. |
+| `update_apple_reminder` | **On-Device EventKit RPC** | Renames, updates notes/due date/time/priority, or moves an Apple Reminder between lists. |
+| `delete_apple_reminder` | **On-Device EventKit RPC** | Deletes a native Apple Reminder on demand. |
+
+---
+
+## 3. Publication White Paper Studio (`ResearchReportSheet`)
+
+Start with fast grounded search (`Brief`, `Deep Dive`, or `Compare` modes), then upgrade any topic into an executive-ready illustrated White Paper on demand:
+
+- **Multi-Stage Cloud Research Pipeline:**
+  1. **Editorial Architect:** Plans thesis, section structure, quantitative data targets, and search strategy anchored to the current date.
+  2. **6 Parallel Grounded Research Tracks:** Runs concurrent Google-Search-grounded passes, resolves Vertex redirect URLs to canonical authoritative sources (prioritizing official docs, academic papers, standards bodies, and primary benchmarks over SEO aggregators), and deduplicates citations.
+  3. **Lead Author (`gemini-3.1-pro-preview`):** Writes a structured, thoroughly cited multi-thousand-word white paper with Executive Abstract, 4 Key Metric callouts, Markdown tables, and explicit figure slot contracts (`{{FIGURE:fig-1}}`..`{{FIGURE:fig-4}}`).
+  4. **Visual Art Director + Hybrid Visual Studio (5 Cohesive Assets):**
+     - **Cover Artwork:** Bespoke 16:9 widescreen hero art generated by **Nano Banana 3** (`gemini-nano-banana-3`, pure text-free editorial composition).
+     - **Quantitative Charts:** 100% mathematically accurate deterministic **Vector SVG Charts** (`bar`, `horizontalBar`, `line`, `donut`) rendered from verified paper data with clean typography and source attribution (`chart-svg.ts`).
+     - **Architecture & Process Diagrams:** Reasoning-driven diagrams generated by **Nano Banana Pro** (`gemini-3-pro-image`).
+     - **Infographics & Editorial Photography:** Generated by **Nano Banana 3** with automatic fallback to `gemini-3.1-flash-image`.
+  5. **Background Audio Summary Pre-Warming:** Automatically synthesizes an instant executive summary briefing so tapping **Listen** starts immediately with zero lag and zero prompt leak.
+- **5 Selectable Publication Design Styles** (with visual style thumbnails in Settings & inline style chooser):
+  - **Editorial Executive:** Warm charcoal headers, burnished amber (`#B45309`), editorial serif headlines, magazine hero aesthetic.
+  - **Strategy Consulting:** Deep navy (`#0F2942`), electric cobalt accents, structured KPI grids, partner-deck sharpness.
+  - **Academic Paper:** Classic serif typography, centered scholarly layout, archival rules, Oxford blue (`#1E3A5F`).
+  - **Technical Spec:** Systems blueprint dark headers, monospace metadata, cobalt (`#1D4ED8`) & cyan engineering clarity.
+  - **Swiss Minimalist:** High-contrast gallery monochrome (`#111111`), generous negative space, crisp typographic grid.
+- **Interactive Visual Lightbox & On-Demand Regeneration:** Tap any figure or cover art to inspect full-screen, zoom, or **regenerate that individual figure** with custom art direction without re-running the whole paper.
+- **Multi-Format Exports:**
+  - **Vector PDF + Quick Look Preview:** Exact print-color styled multi-page PDF via WebKit print renderer, shareable/printable from native iOS Quick Look.
+  - **Portable Markdown + Assets `.zip` Bundle:** Self-contained archive containing `report.md`, standalone `report.html`, and full-res `assets/` folder.
+  - **Research Library Compendium:** Compile multiple research reports into a single deduplicated Markdown compendium.
+
+---
+
+## 4. Executive Google Slides Studio (Nano Banana Powered)
+
+Turn any completed **White Paper** — or even a standard **Research Brief** — into a gorgeous, editable native **Google Slides** presentation saved straight to your Google Drive in one tap:
+
+- **Works Immediately with Narrow `drive.file` Scope:** Uses Google Slides API v1 (`slides.googleapis.com`) authorized under your existing `drive.file` OAuth scope — zero extra re-login or broad Drive permissions required.
+- **Executive Storyboard Architect (`gemini-3.1-pro-preview`):** Distills the paper into **10–12 punchy slides** enforcing McKinsey-style action titles (complete takeaway headlines, never vague labels), zero walls of text, varied slide rhythm, and conversational presenter **Speaker Notes** written directly into every slide's native Google Slides notes pane.
+- **10 Distinct Pixel-Exact Widescreen 16:9 Layouts (`720 × 405 pt`):**
+  1. `cover` — Dark hero canvas, editorial eyebrow pill, display headline, metadata bar, and framed Nano Banana 3 cover artwork.
+  2. `executive_summary` — Shaded thesis callout bar + 4 elevated KPI metric cards with oversized colored figures.
+  3. `section_divider` — High-contrast chapter break with oversized chapter numeral (`01`, `02`) and Nano Banana ambient visual.
+  4. `split_visual_right` — Left bold-lead-in narrative bullets + callout box; right framed Nano Banana visual or rasterized chart.
+  5. `split_visual_left` — Mirrored visual rhythm with hero artwork on the left and structured insights on the right.
+  6. `full_visual_showcase` — Center-stage 16:9 Nano Banana Pro architecture diagram or flagship chart + dark takeaway footer strip.
+  7. `three_pillars` — Three elevated rounded cards with top accent caps, numbered `01/02/03` badges, and impact tags.
+  8. `comparison_table` — Native editable Google Slides `createTable` with themed header row, alternating tint stripes, and synthesis banner.
+  9. `recommendations_roadmap` — Horizontal timeline rail + 3–4 phased milestone cards with horizons, action bullets, and impact pills.
+  10. `closing_takeaways` — Dark high-contrast closing summary pairing 3 numbered takeaways with a curated Verified Sources panel.
+- **Hybrid Nano Banana + Chart Visual Engine:** Generates **3–4 brand-new bespoke slide visuals in parallel** (`Nano Banana 3` at `4:3`/`16:9`, `Nano Banana Pro` for diagrams) + rasterizes existing SVG data charts to crisp 1800px PNGs, fits every image to exact binary pixel aspect ratio (zero stretching or clipping), and embeds via 256-bit short-lived ephemeral tokens automatically purged upon completion.
+- **5 Native Google Font Themes:** Switch theme inline right on the Slides card (`Editorial` Playfair Display + DM Sans, `Consulting` Inter, `Academic` Merriweather + Source Sans 3, `Technical` Space Grotesk + Inter, `Minimalist` Plus Jakarta Sans + Inter).
+- **Auto-Filed in Drive + Push Notification:** Files the deck into **`Meeker Presentations`** in your Google Drive, polls cleanly in the background if you close the sheet, notifies you when ready, and offers one-tap **Open in Google Slides** and **Drive** folder links.
+
+---
+
+## 5. Full-Paper Studio Audiobook (M4A) & Google Docs Export
+
+### Full-Paper M4A Audiobook Studio
+- **Complete Chapter Narration:** Splits Title, Subtitle, Executive Abstract, Key Figures, and every `##` section into naturally paced chunks (scrubbing Markdown syntax, figure paths, and bracketed citations so narration sounds like a real human podcast/audiobook with zero prompt leak).
+- **Parallel Gemini TTS + Seamless Stitching:** Synthesizes chunks in parallel via `gemini-3.8-flash-tts` in your selected voice, parses RIFF/WAV subchunks cleanly, inserts chapter pauses, and encodes fast-start **64 kbps mono AAC M4A** via `ffmpeg`.
+- **Resilient Large-Blob Storage:** Writes audio blobs using independent 350 KB Firestore chunk documents (zero `WriteBatch` transaction size limits) or optional Google Cloud Storage (`RESEARCH_STORAGE_BUCKET`), with paginated chunk streaming on download.
+- **In-App Player & Offline Device Download:** Play/pause, skip ±15s, cycle playback speed (`1×`, `1.25×`, `1.5×`, `2×`), and export the `.m4a` file directly to Apple Files, AirDrop, or podcasts/audio players.
+
+### Native Google Docs + Drive Assets Export
+- Converts any White Paper + rasterized 1600px PNG charts + optimized Nano Banana images into a native editable **Google Doc** inside `Meeker White Papers`, plus uploads all full-resolution source images and SVGs into a sibling **`<Title> — Visual Assets`** folder in Google Drive.
+
+---
+
+## 6. Two-Way Apple Reminders & Calendar Engine
+
+- **Today-First Day-to-Day Focus:** `Today → Tasks` shows only **Today's** Apple Reminders by default (reminders due today, overdue, or in a list named `"Today"`), keeping your daily workspace uncluttered.
+- **On-Demand Multi-List Browsing:** Tap the Reminders filter pill in `Today → Tasks` to inspect `All Lists`, any specific Apple Reminders list with live open counts, or `Hide Apple Reminders`.
+- **Full Native CRUD:** Create, complete, snooze (`+1d`, `+3d`, next week), reschedule, change priority, move between lists, or delete native Apple Reminders right inside Meeker — plus choose any Apple Reminders list directly inside **Quick Add**.
+- **Configurable Settings:** Choose your **Default Reminders List**, toggle **Show Apple Reminders in Today**, grant permissions inline, or create a dedicated `"Meeker"` list in Apple Reminders with one tap.
+- **Smart Fuzzy List Matching:** Normalizes curly vs straight apostrophes (`Trader Joe’s` vs `Trader Joe's`) and strips spoken suffixes (`"grocery list"`, `"reminders"`) so voice requests always land in your real list without creating duplicates.
+- **Live Two-Way Sync Without Cache Fights:** Apple EventKit stays the authoritative source of truth for Apple Reminders while Firestore stays the authoritative source of truth for Meeker tasks. `EKEventStoreChanged` refreshes changes made on Mac, Watch, or iOS Reminders in real time and automatically checks off linked Meeker tasks.
+- **Local Conflict Detection & Focus Gaps:** Reads all iOS calendars (iCloud, Work, Google, Exchange) to flag overlapping events and compute open focus blocks across your Agenda timeline.
+
+---
+
+## 7. Daily Command Center (`Today` Tab), Focus Timer & Memory (`Memory` Tab)
+
+- **Executive Daily Briefing Hero Card:** Timezone-aware morning/afternoon/evening synthesis of upcoming events, overdue rescues, and top priorities with inline refresh.
+- **Natural-Language Quick Add:** Type or speak shortcuts like `Prep Q3 slides tomorrow 2pm 45m #work !high every weekday` — parsed offline in milliseconds.
+- **Interactive Agenda Timeline:** Day-grouped schedule with free focus-gap detection, `.ics` RFC 5545 calendar invite export, and 1-tap Task ↔ Calendar Event conversion.
+- **Overdue Rescue & Smart Sorting:** Filter by `#tags`, sort by `Smart` (urgency + due date), `Due Date`, or `Newest`, pin priority cards, and bulk-archive completed tasks.
+- **Built-In Focus Sprint Timer:** Pomodoro countdown timer with pause/resume, `+5m` extend, and automatic task completion prompt.
+- **Second Brain Memory Hub:**
+  - Ask natural-language questions against your entire history (`Vertex AI Memory Bank` + Firestore fallback).
+  - Automatic topic extraction and 7-day capture cadence analytics.
+  - Inline session rename (`PATCH /api/sessions/:id`), guarded deletion confirmation, **Weekly Executive Digest PDF**, and **Full Second Brain Markdown Archive**.
+- **Adaptive Landscape & Foldable ("Duo") Split-Screen UI:** Automatically adapts Capture, Today, Research Reader, Memory, and Live Voice/Camera sheets into balanced dual-pane workspaces on wide/landscape iPhone Duo and iPad screens (`DuoAdaptiveLayout.swift`).
+
+---
+
+## 8. Interactive Widgets, Dynamic Island & Siri Shortcuts
+
+- **Meeker Action Hub (`systemSmall`, `systemMedium`, `systemLarge`):** Check off tasks, snooze `+1d`, pin priorities, approve pending AI actions, cycle `Review / Today / All` filters, and switch `Manual / Consent / Auto` autonomy right on your Home Screen.
+- **Quick Brain Dump (`systemSmall`, `systemMedium`):** Instant launch into Voice Capture, Ask Memory, Pending Review counter, and Autonomy toggle.
+- **Lock Screen Widgets (`accessoryCircular`, `accessoryRectangular`, `accessoryInline`):** Daily completion progress ring, next event / overdue alert, and quick capture launch.
+- **Control Center & Action Button (`ControlWidget`):** Bind instant Meeker Voice Capture to iOS 18 Control Center, Lock Screen bottom corners, or the iPhone Action Button.
+- **Dynamic Island & Lock Screen Live Activity (`ActivityKit`):** Live recording clock, 5-bar reactive audio visualizer, rolling transcript preview, extracted action badge, and 1-tap Stop.
+- **4 Built-In Siri & Shortcuts Intents (`AppShortcutsProvider`):**
+  - *"Hey Siri, capture a thought in Meeker"*
+  - *"Hey Siri, ask Meeker memory"*
+  - *"Hey Siri, what's my Meeker briefing"*
+  - *"Hey Siri, add a task in Meeker"*
+
+---
+
+## 9. Sync Guarantees, Notifications, Observability & Backups
+
+- **Single-Source-of-Truth Cloud Sync:** Authoritative Firestore reconciliation with monotonic `.dismissed` tombstones guarantees deleted items never resurrect across devices, widgets, or offline reconnects.
+- **Cross-Process `flock()` App Group Locking:** Eliminates race conditions between `Meeker.app` and `MeekerWidgets.appex` using POSIX file locks + monotonic `stateVersion` checks + persistent `OfflineMutationQueue`.
+- **Optional Local Completion Notifications:** Deep-linked Lock Screen & banner alerts (`meeker://research?id=...`) when long-running **White Papers**, **Research Briefs**, **Google Slides Decks**, or **Full-Paper Audiobooks** finish in the cloud.
+- **ADK Event Stream Telemetry:** Live in-app inspector showing real-time `@google/adk` agent steps, tool invocations, latencies, and model metadata.
+- **Zero-Secret JSON Backup Export:** Export your complete sessions, actions, preferences, and metadata as portable JSON while strictly stripping all Firebase & Google OAuth tokens.

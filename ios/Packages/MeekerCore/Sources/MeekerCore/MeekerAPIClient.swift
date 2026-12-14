@@ -1,0 +1,810 @@
+import Foundation
+
+public enum MeekerAPIError: Error, LocalizedError, Sendable {
+    case invalidURL(String)
+    case httpError(Int, String)
+    case rateLimited(retryAfterSeconds: Int, message: String)
+    case decodingError(String)
+    case offline
+
+    public var isUnauthorized: Bool {
+        if case .httpError(let code, _) = self { return code == 401 }
+        return false
+    }
+
+    public var isRateLimited: Bool {
+        if case .rateLimited = self { return true }
+        return false
+    }
+
+    public var isTransient: Bool {
+        switch self {
+        case .rateLimited, .offline:
+            return true
+        case .httpError(let code, _):
+            return code == 408 || code == 429 || (500...599).contains(code)
+        default:
+            return false
+        }
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL(let s): return "Invalid Cloud URL: \(s)"
+        case .httpError(let code, let msg): return "Cloud API error (\(code)): \(msg)"
+        case .rateLimited(let secs, let msg): return msg.isEmpty ? "Rate limited — retry in \(secs)s" : msg
+        case .decodingError(let msg): return "Response decode failed: \(msg)"
+        case .offline: return "Cloud server unreachable"
+        }
+    }
+}
+
+public struct ActionItemPatch: Encodable, Sendable {
+    public var title: String?
+    public var notes: String?
+    public var start: String?
+    public var end: String?
+    public var allDay: Bool?
+    public var timeZone: String?
+    public var dueDate: String?
+    public var pinned: Bool?
+    public var status: ActionItemStatus?
+    public var conflictWarning: String?
+    public var priority: ActionPriority?
+    public var tags: [String]?
+
+    public init(
+        title: String? = nil,
+        notes: String? = nil,
+        start: String? = nil,
+        end: String? = nil,
+        allDay: Bool? = nil,
+        timeZone: String? = nil,
+        dueDate: String? = nil,
+        pinned: Bool? = nil,
+        status: ActionItemStatus? = nil,
+        conflictWarning: String? = nil,
+        priority: ActionPriority? = nil,
+        tags: [String]? = nil
+    ) {
+        self.title = title
+        self.notes = notes
+        self.start = start
+        self.end = end
+        self.allDay = allDay
+        self.timeZone = timeZone
+        self.dueDate = dueDate
+        self.pinned = pinned
+        self.status = status
+        self.conflictWarning = conflictWarning
+        self.priority = priority
+        self.tags = tags
+    }
+}
+
+public struct SessionPatch: Encodable, Sendable {
+    public var title: String?
+    public var ideasSummary: String?
+    public var liveSummary: String?
+    public var rawText: String?
+    public var correctedText: String?
+
+    public init(
+        title: String? = nil,
+        ideasSummary: String? = nil,
+        liveSummary: String? = nil,
+        rawText: String? = nil,
+        correctedText: String? = nil
+    ) {
+        self.title = title
+        self.ideasSummary = ideasSummary
+        self.liveSummary = liveSummary
+        self.rawText = rawText
+        self.correctedText = correctedText
+    }
+}
+
+/// Zero-dependency async/await client for Meeker Cloud Run + Firebase + Vertex AI backend.
+public struct MeekerAPIClient: Sendable {
+    public let settings: CloudSettings
+    private let session: URLSession
+    private let maxGetRetries: Int
+    private let baseRetryDelayNanos: UInt64
+
+    public init(
+        settings: CloudSettings,
+        session: URLSession = .shared,
+        maxGetRetries: Int = 2,
+        baseRetryDelayNanos: UInt64 = 350_000_000
+    ) {
+        self.settings = settings
+        self.session = session
+        self.maxGetRetries = max(0, maxGetRetries)
+        self.baseRetryDelayNanos = baseRetryDelayNanos
+    }
+
+    private func encodePathSegment(_ raw: String) -> String {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    private func makeRequest(path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 45) throws -> URLRequest {
+        let base = settings.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: "\(base)\(path)") else {
+            throw MeekerAPIError.invalidURL("\(base)\(path)")
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if body != nil {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
+        if let token = settings.firebaseIdToken, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let gToken = settings.googleAccessToken, !gToken.isEmpty {
+            // Google Frontend (Cloud Run edge) strips `X-Google-*` headers, so use `X-Meeker-Workspace-Token`.
+            req.setValue(gToken, forHTTPHeaderField: "X-Meeker-Workspace-Token")
+        }
+        req.setValue(settings.userId, forHTTPHeaderField: "X-Meeker-User-Id")
+        req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-Request-Id")
+        return req
+    }
+
+    private struct APIErrorBody: Decodable {
+        let error: String?
+        let retryAfterSeconds: Int?
+    }
+
+    private static let retryableStatusCodes: Set<Int> = [502, 503, 504]
+
+    private func shouldRetry(urlError: URLError) -> Bool {
+        switch urlError.code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func perform<T: Decodable>(_ req: URLRequest, as type: T.Type) async throws -> T {
+        let isIdempotentGet = (req.httpMethod?.uppercased() ?? "GET") == "GET"
+        let attemptsAllowed = isIdempotentGet ? (1 + maxGetRetries) : 1
+
+        var lastError: Error = MeekerAPIError.offline
+        for attempt in 0..<attemptsAllowed {
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    throw MeekerAPIError.offline
+                }
+                if http.statusCode == 429 {
+                    let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
+                    let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+                    let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
+                    let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
+                    throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+                }
+                if !(200..<300).contains(http.statusCode) {
+                    let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
+                        ?? String(data: data, encoding: .utf8)
+                        ?? "Unknown error"
+                    let apiErr = MeekerAPIError.httpError(http.statusCode, msg)
+                    if isIdempotentGet && Self.retryableStatusCodes.contains(http.statusCode) && attempt + 1 < attemptsAllowed {
+                        lastError = apiErr
+                        let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
+                        if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                        continue
+                    }
+                    throw apiErr
+                }
+                do {
+                    return try JSONDecoder().decode(T.self, from: data)
+                } catch {
+                    throw MeekerAPIError.decodingError(error.localizedDescription)
+                }
+            } catch let urlErr as URLError {
+                if isIdempotentGet && shouldRetry(urlError: urlErr) && attempt + 1 < attemptsAllowed {
+                    lastError = urlErr
+                    let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
+                    if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                    continue
+                }
+                throw urlErr
+            }
+        }
+        throw lastError
+    }
+
+    // MARK: - Health & Config
+
+    public func fetchConfig() async throws -> CloudConfigResponse {
+        let req = try makeRequest(path: "/api/config", timeout: 10)
+        return try await perform(req, as: CloudConfigResponse.self)
+    }
+
+    // MARK: - Streaming NDJSON Live Pipeline (/api/live)
+
+    public func streamLivePipeline(
+        text: String,
+        liveSummary: String,
+        withPlan: Bool,
+        withProof: Bool = false,
+        sessionId: String,
+        reconcileEdits: Bool = false
+    ) -> AsyncThrowingStream<LiveStreamFrame, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    struct Payload: Encodable {
+                        let text: String
+                        let currentLocalTime: String
+                        let liveSummary: String
+                        let withPlan: Bool
+                        let withProof: Bool
+                        let sessionId: String
+                        let reconcileEdits: Bool
+                    }
+                    let body = try JSONEncoder().encode(Payload(
+                        text: text,
+                        currentLocalTime: DateFormatting.localISOString(),
+                        liveSummary: liveSummary,
+                        withPlan: withPlan,
+                        withProof: withProof,
+                        sessionId: sessionId,
+                        reconcileEdits: reconcileEdits
+                    ))
+                    let req = try makeRequest(path: "/api/live", method: "POST", body: body, timeout: 90)
+                    let (bytes, response) = try await session.bytes(for: req)
+                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                        throw MeekerAPIError.httpError(code, "Live stream rejected")
+                    }
+                    let decoder = JSONDecoder()
+                    for try await line in bytes.lines {
+                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { continue }
+                        if let frame = try? decoder.decode(LiveStreamFrame.self, from: data) {
+                            continuation.yield(frame)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    // MARK: - Proofread, Analyze, Audio STT, Search
+
+    public func proofread(text: String) async throws -> ProofResult {
+        let body = try JSONEncoder().encode(["text": text])
+        let req = try makeRequest(path: "/api/transcribe-correct", method: "POST", body: body)
+        return try await perform(req, as: ProofResult.self)
+    }
+
+    public func transcribeAudio(audioData: Data, mimeType: String = "audio/wav", enableDiarization: Bool = false, maxSpeakers: Int = 2) async throws -> String {
+        struct Req: Encodable {
+            let audio: String
+            let mimeType: String
+            let enableDiarization: Bool
+            let maxSpeakers: Int
+        }
+        struct Res: Decodable { let text: String }
+        let body = try JSONEncoder().encode(Req(
+            audio: audioData.base64EncodedString(),
+            mimeType: mimeType,
+            enableDiarization: enableDiarization,
+            maxSpeakers: maxSpeakers
+        ))
+        let req = try makeRequest(path: "/api/transcribe-audio", method: "POST", body: body, timeout: 60)
+        return try await perform(req, as: Res.self).text
+    }
+
+    public func searchGrounded(query: String, depth: ResearchDepth = .brief) async throws -> SearchResponse {
+        struct Req: Encodable { let query: String; let depth: String }
+        let body = try JSONEncoder().encode(Req(query: query, depth: depth.rawValue))
+        let req = try makeRequest(path: "/api/search", method: "POST", body: body, timeout: 90)
+        return try await perform(req, as: SearchResponse.self)
+    }
+
+    // MARK: - White Paper Studio
+
+    public func startWhitePaper(
+        itemId: String,
+        style: ReportStyle,
+        query: String? = nil
+    ) async throws -> WhitePaperStartResponse {
+        struct Req: Encodable {
+            let style: String
+            let query: String?
+        }
+        let body = try JSONEncoder().encode(Req(style: style.rawValue, query: query))
+        let req = try makeRequest(
+            path: "/api/research/\(encodePathSegment(itemId))/whitepaper",
+            method: "POST",
+            body: body,
+            timeout: 30
+        )
+        return try await perform(req, as: WhitePaperStartResponse.self)
+    }
+
+    public func fetchWhitePaperReports(limit: Int = 50) async throws -> [WhitePaperReport] {
+        struct Res: Decodable { let reports: [WhitePaperReport] }
+        let clamped = max(1, min(100, limit))
+        let req = try makeRequest(path: "/api/research/reports?limit=\(clamped)", timeout: 25)
+        return try await perform(req, as: Res.self).reports
+    }
+
+    public func fetchWhitePaperReport(reportId: String) async throws -> WhitePaperReport {
+        struct Res: Decodable { let report: WhitePaperReport }
+        let req = try makeRequest(path: "/api/research/reports/\(encodePathSegment(reportId))", timeout: 25)
+        return try await perform(req, as: Res.self).report
+    }
+
+    public func fetchWhitePaperAssetData(reportId: String, assetId: String) async throws -> (data: Data, contentType: String) {
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/assets/\(encodePathSegment(assetId))",
+            timeout: 45
+        )
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
+        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
+            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error) ?? "Could not load visual asset"
+            throw MeekerAPIError.httpError(http.statusCode, msg)
+        }
+        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+        return (data, mime)
+    }
+
+    public func regenerateWhitePaperAsset(
+        reportId: String,
+        assetId: String,
+        direction: String? = nil
+    ) async throws -> WhitePaperAssetMutationResponse {
+        struct Req: Encodable { let direction: String? }
+        let body = try JSONEncoder().encode(Req(direction: direction))
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/assets/\(encodePathSegment(assetId))/regenerate",
+            method: "POST",
+            body: body,
+            timeout: 90
+        )
+        return try await perform(req, as: WhitePaperAssetMutationResponse.self)
+    }
+
+    public func downloadWhitePaperBundleZip(reportId: String, style: ReportStyle) async throws -> Data {
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/bundle.zip?style=\(style.rawValue)",
+            timeout: 90
+        )
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
+        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
+            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error) ?? "Could not download white paper bundle"
+            throw MeekerAPIError.httpError(http.statusCode, msg)
+        }
+        return data
+    }
+
+    /// Exports a completed White Paper + ALL embedded visuals straight to the user's Google Drive
+    /// as a native Google Doc (plus a Drive visual assets subfolder) and returns the live Google Docs URL.
+    public func exportWhitePaperToGoogleDocs(
+        reportId: String,
+        style: ReportStyle? = nil
+    ) async throws -> WhitePaperGoogleDocExportResponse {
+        struct Req: Encodable {
+            let style: String?
+            let accessToken: String?
+        }
+        let body = try JSONEncoder().encode(Req(style: style?.rawValue, accessToken: settings.googleAccessToken))
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/google-doc",
+            method: "POST",
+            body: body,
+            timeout: 120
+        )
+        return try await perform(req, as: WhitePaperGoogleDocExportResponse.self)
+    }
+
+    /// Starts an executive Google Slides deck build (multi-layout 16:9 presentation + bespoke Nano Banana
+    /// visuals + speaker notes) saved automatically into the user's Google Slides / Drive.
+    public func startWhitePaperGoogleSlides(
+        reportId: String,
+        style: ReportStyle? = nil,
+        force: Bool = false,
+        fallbackReport: WhitePaperReport? = nil
+    ) async throws -> WhitePaperReport {
+        struct FallbackPayload: Encodable {
+            let actionItemId: String
+            let query: String
+            let title: String
+            let subtitle: String?
+            let abstract: String
+            let keyMetrics: [WhitePaperMetric]?
+            let markdown: String
+            let sources: [GroundingSource]
+            let style: ReportStyle
+            let wordCount: Int
+            let estimatedReadMinutes: Int
+        }
+        struct Req: Encodable {
+            let style: String?
+            let accessToken: String?
+            let force: Bool
+            let fallbackReport: FallbackPayload?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let fallbackPayload: FallbackPayload? = fallbackReport.flatMap { wp in
+            guard !wp.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return FallbackPayload(
+                actionItemId: wp.actionItemId,
+                query: wp.query,
+                title: wp.title,
+                subtitle: wp.subtitle,
+                abstract: wp.abstract,
+                keyMetrics: wp.keyMetrics,
+                markdown: wp.markdown,
+                sources: wp.sources,
+                style: wp.style,
+                wordCount: max(1, wp.wordCount),
+                estimatedReadMinutes: max(1, wp.estimatedReadMinutes)
+            )
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                style: style?.rawValue,
+                accessToken: settings.googleAccessToken,
+                force: force,
+                fallbackReport: fallbackPayload
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/google-slides",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
+    /// Starts (or fetches existing) full-length studio audiobook narration of an entire white paper.
+    public func startWhitePaperFullAudio(
+        reportId: String,
+        voiceName: String? = nil,
+        force: Bool = false,
+        fallbackReport: WhitePaperReport? = nil
+    ) async throws -> WhitePaperReport {
+        struct FallbackPayload: Encodable {
+            let actionItemId: String
+            let query: String
+            let title: String
+            let subtitle: String?
+            let abstract: String
+            let keyMetrics: [WhitePaperMetric]?
+            let markdown: String
+            let sources: [GroundingSource]
+            let style: ReportStyle
+            let wordCount: Int
+            let estimatedReadMinutes: Int
+        }
+        struct Req: Encodable {
+            let voiceName: String?
+            let force: Bool
+            let fallbackReport: FallbackPayload?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let fallbackPayload: FallbackPayload? = fallbackReport.flatMap { wp in
+            guard !wp.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return FallbackPayload(
+                actionItemId: wp.actionItemId,
+                query: wp.query,
+                title: wp.title,
+                subtitle: wp.subtitle,
+                abstract: wp.abstract,
+                keyMetrics: wp.keyMetrics,
+                markdown: wp.markdown,
+                sources: wp.sources,
+                style: wp.style,
+                wordCount: max(1, wp.wordCount),
+                estimatedReadMinutes: max(1, wp.estimatedReadMinutes)
+            )
+        }
+        let body = try JSONEncoder().encode(Req(voiceName: voiceName, force: force, fallbackReport: fallbackPayload))
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/audio",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
+    /// Migrates sessions, actions, memories, and white papers (plus visual assets) from a prior
+    /// anonymous Firebase session into the currently signed-in Google account.
+    public func mergeAnonymousAccount(previousFirebaseIdToken: String) async throws {
+        struct Req: Encodable { let previousFirebaseIdToken: String }
+        struct Res: Decodable { let ok: Bool }
+        let body = try JSONEncoder().encode(Req(previousFirebaseIdToken: previousFirebaseIdToken))
+        let req = try makeRequest(
+            path: "/api/account/merge-anonymous",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        _ = try await perform(req, as: Res.self)
+    }
+
+    /// Downloads the rendered full-length white paper audiobook (M4A/WAV) binary to save or play offline.
+    public func downloadWhitePaperFullAudio(
+        reportId: String
+    ) async throws -> (data: Data, contentType: String, fileName: String) {
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/audio/download",
+            timeout: 120
+        )
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
+        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
+            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error) ?? "Could not download white paper audio"
+            throw MeekerAPIError.httpError(http.statusCode, msg)
+        }
+        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? "audio/mp4"
+        let ext = mime.lowercased().contains("wav") ? "wav" : "m4a"
+        let disposition = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        var fileName = "meeker-whitepaper-audiobook.\(ext)"
+        if let range = disposition.range(of: #"filename="([^"]+)""#, options: .regularExpression) {
+            let matched = String(disposition[range])
+            let stripped = matched
+                .replacingOccurrences(of: "filename=\"", with: "")
+                .replacingOccurrences(of: "\"", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty { fileName = stripped }
+        }
+        return (data, mime, fileName)
+    }
+
+    // MARK: - Memory Bank
+
+    public func retrieveMemory(query: String) async throws -> MemoryRetrieveResponse {
+        let body = try JSONEncoder().encode(["query": query])
+        let req = try makeRequest(path: "/api/memory/retrieve", method: "POST", body: body)
+        return try await perform(req, as: MemoryRetrieveResponse.self)
+    }
+
+    public func fetchMemoryStats() async throws -> MemoryStatsResponse {
+        let req = try makeRequest(path: "/api/memory/stats", timeout: 15)
+        return try await perform(req, as: MemoryStatsResponse.self)
+    }
+
+    // MARK: - Widget, Siri, Actions & Daily Briefing
+
+    public func fetchWidgetSnapshot() async throws -> WidgetSnapshot {
+        let req = try makeRequest(path: "/api/widget/snapshot", timeout: 12)
+        return try await perform(req, as: WidgetSnapshot.self)
+    }
+
+    public func quickCapture(text: String, source: String = "siri") async throws -> QuickCaptureResponse {
+        struct Req: Encodable { let text: String; let currentLocalTime: String; let source: String }
+        let body = try JSONEncoder().encode(Req(text: text, currentLocalTime: DateFormatting.localISOString(), source: source))
+        let req = try makeRequest(path: "/api/widget/quick-capture", method: "POST", body: body, timeout: 45)
+        return try await perform(req, as: QuickCaptureResponse.self)
+    }
+
+    public func createAction(_ item: ActionItem) async throws -> ActionItem {
+        struct Req: Encodable {
+            let id: String
+            let kind: ActionItemKind
+            let title: String
+            let notes: String
+            let start: String?
+            let end: String?
+            let allDay: Bool?
+            let timeZone: String?
+            let dueDate: String?
+            let sessionId: String
+            let priority: ActionPriority?
+            let tags: [String]?
+            let status: ActionItemStatus
+        }
+        struct Res: Decodable { let item: ActionItem }
+        let body = try JSONEncoder().encode(Req(
+            id: item.id,
+            kind: item.kind,
+            title: item.title,
+            notes: item.notes,
+            start: item.start,
+            end: item.end,
+            allDay: item.allDay,
+            timeZone: item.timeZone,
+            dueDate: item.dueDate,
+            sessionId: item.sessionId,
+            priority: item.priority,
+            tags: item.tags,
+            status: item.status
+        ))
+        let req = try makeRequest(path: "/api/actions", method: "POST", body: body)
+        return try await perform(req, as: Res.self).item
+    }
+
+    public func approveAction(id: String) async throws -> ActionMutationResponse {
+        let req = try makeRequest(path: "/api/actions/\(encodePathSegment(id))/approve", method: "POST", body: Data("{}".utf8), timeout: 90)
+        return try await perform(req, as: ActionMutationResponse.self)
+    }
+
+    public func completeAction(id: String, completed: Bool) async throws -> ActionMutationResponse {
+        let body = try JSONEncoder().encode(["completed": completed])
+        let req = try makeRequest(path: "/api/actions/\(encodePathSegment(id))/complete", method: "POST", body: body)
+        return try await perform(req, as: ActionMutationResponse.self)
+    }
+
+    public func undoAction(id: String) async throws -> ActionMutationResponse {
+        let req = try makeRequest(path: "/api/actions/\(encodePathSegment(id))/undo", method: "POST", body: Data("{}".utf8))
+        return try await perform(req, as: ActionMutationResponse.self)
+    }
+
+    public func patchAction(id: String, patch: ActionItemPatch) async throws -> ActionMutationResponse {
+        let body = try JSONEncoder().encode(patch)
+        let req = try makeRequest(path: "/api/actions/\(encodePathSegment(id))", method: "PATCH", body: body)
+        return try await perform(req, as: ActionMutationResponse.self)
+    }
+
+    public func deleteAction(id: String) async throws {
+        struct Res: Decodable { let ok: Bool }
+        let req = try makeRequest(path: "/api/actions/\(encodePathSegment(id))", method: "DELETE")
+        _ = try await perform(req, as: Res.self)
+    }
+
+    public func patchSession(id: String, patch: SessionPatch) async throws -> MeekerSession {
+        struct Res: Decodable { let session: MeekerSession }
+        let body = try JSONEncoder().encode(patch)
+        let req = try makeRequest(path: "/api/sessions/\(encodePathSegment(id))", method: "PATCH", body: body)
+        return try await perform(req, as: Res.self).session
+    }
+
+    public func deleteSession(id: String, cascadeActions: Bool = false) async throws {
+        struct Res: Decodable { let ok: Bool }
+        let query = cascadeActions ? "?cascadeActions=true" : ""
+        let req = try makeRequest(path: "/api/sessions/\(encodePathSegment(id))\(query)", method: "DELETE")
+        _ = try await perform(req, as: Res.self)
+    }
+
+    public func fetchDailyBriefing(useAI: Bool = true) async throws -> DailyBriefing {
+        let req = try makeRequest(path: "/api/daily-briefing?ai=\(useAI ? "true" : "false")")
+        return try await perform(req, as: DailyBriefing.self)
+    }
+
+    public func fetchSessions() async throws -> [MeekerSession] {
+        struct Res: Decodable { let sessions: [MeekerSession] }
+        let req = try makeRequest(path: "/api/sessions")
+        return try await perform(req, as: Res.self).sessions
+    }
+
+    public func fetchActions() async throws -> [ActionItem] {
+        struct Res: Decodable { let actionItems: [ActionItem] }
+        let req = try makeRequest(path: "/api/actions")
+        return try await perform(req, as: Res.self).actionItems
+    }
+
+    public func updatePreferences(_ prefs: UserPreferences) async throws -> UserPreferences {
+        struct Res: Decodable { let preferences: UserPreferences }
+        let body = try JSONEncoder().encode(prefs)
+        let req = try makeRequest(path: "/api/preferences", method: "PUT", body: body)
+        return try await perform(req, as: Res.self).preferences
+    }
+
+    public func saveNotesToGoogleDrive(folderName: String, fileName: String, markdown: String) async throws -> String {
+        struct FolderReq: Encodable { let kind = "create_drive_folder"; let item: [String: String] }
+        struct DocReq: Encodable { let kind = "create_drive_doc"; let item: [String: String] }
+        struct IdRes: Decodable { let id: String }
+
+        let folderBody = try JSONEncoder().encode(FolderReq(item: ["folderName": folderName]))
+        let folderReq = try makeRequest(path: "/api/execute", method: "POST", body: folderBody)
+        let folderId = try await perform(folderReq, as: IdRes.self).id
+
+        let docBody = try JSONEncoder().encode(DocReq(item: ["fileName": fileName, "content": markdown, "folderId": folderId]))
+        let docReq = try makeRequest(path: "/api/execute", method: "POST", body: docBody)
+        return try await perform(docReq, as: IdRes.self).id
+    }
+
+    public func fetchAdkEvents() async throws -> [AdkEventSummary] {
+        struct Res: Decodable { let events: [AdkEventSummary] }
+        let req = try makeRequest(path: "/api/adk/events?limit=60")
+        return try await perform(req, as: Res.self).events
+    }
+
+    public func clearAdkEvents() async throws {
+        struct Res: Decodable { let ok: Bool }
+        let req = try makeRequest(path: "/api/adk/events/clear", method: "POST", body: Data("{}".utf8))
+        _ = try await perform(req, as: Res.self)
+    }
+
+    /// Synthesizes studio-grade WAV audio via Meeker Cloud's Gemini 3.8 Flash TTS endpoint.
+    public func synthesizeSpeech(
+        text: String,
+        voiceName: String = "Aoede",
+        style: String = "briefing"
+    ) async throws -> Data {
+        struct Req: Encodable {
+            let text: String
+            let voiceName: String
+            let style: String
+        }
+        let body = try JSONEncoder().encode(Req(text: text, voiceName: voiceName, style: style))
+        var req = try makeRequest(path: "/api/tts/speak", method: "POST", body: body, timeout: 45)
+        req.setValue("audio/wav", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw MeekerAPIError.offline
+        }
+        if http.statusCode == 429 {
+            let retrySecs = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init) ?? 30
+            throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: "TTS rate limited — retry in \(retrySecs)s.")
+        }
+        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
+            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
+                ?? String(data: data, encoding: .utf8)
+                ?? "Speech synthesis failed"
+            throw MeekerAPIError.httpError(http.statusCode, msg)
+        }
+        return PCM16AudioCodec.ensureWAVContainer(data, sampleRate: 24_000, channels: 1)
+    }
+
+    /// Builds an authenticated wss:// (or ws://) URLRequest targeting Meeker Cloud's Gemini 4 Live bridge.
+    public func makeLiveWebSocketRequest(path: String = "/ws/live") throws -> URLRequest {
+        let base = settings.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let wsBase: String
+        if base.lowercased().hasPrefix("https://") {
+            wsBase = "wss://" + base.dropFirst("https://".count)
+        } else if base.lowercased().hasPrefix("http://") {
+            wsBase = "ws://" + base.dropFirst("http://".count)
+        } else {
+            throw MeekerAPIError.invalidURL(base)
+        }
+        let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
+        guard let url = URL(string: "\(wsBase)\(cleanPath)") else {
+            throw MeekerAPIError.invalidURL("\(wsBase)\(cleanPath)")
+        }
+        var req = URLRequest(url: url, timeoutInterval: 30)
+        if let token = settings.firebaseIdToken, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let gToken = settings.googleAccessToken, !gToken.isEmpty {
+            // Google Frontend (Cloud Run edge) strips `X-Google-*` headers, so use `X-Meeker-Workspace-Token`.
+            req.setValue(gToken, forHTTPHeaderField: "X-Meeker-Workspace-Token")
+        }
+        req.setValue(settings.userId, forHTTPHeaderField: "X-Meeker-User-Id")
+        req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-Request-Id")
+        return req
+    }
+}
+
+public struct ActionMutationResponse: Codable, Sendable {
+    public var ok: Bool?
+    public var item: ActionItem?
+    public var snapshot: WidgetSnapshot?
+}
+
+public struct WhitePaperStartResponse: Codable, Sendable {
+    public var ok: Bool?
+    public var report: WhitePaperReport
+    public var item: ActionItem?
+}
+
+public struct WhitePaperAssetMutationResponse: Codable, Sendable {
+    public var ok: Bool?
+    public var report: WhitePaperReport
+    public var asset: WhitePaperAsset
+}
+
+public struct WhitePaperGoogleDocExportResponse: Codable, Sendable {
+    public var ok: Bool?
+    public var report: WhitePaperReport
+    public var googleDocId: String
+    public var googleDocUrl: String
+    public var googleDriveFolderUrl: String?
+    public var uploadedAssetsCount: Int?
+}

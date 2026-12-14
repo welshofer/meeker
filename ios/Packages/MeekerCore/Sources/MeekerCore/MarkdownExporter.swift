@@ -1,0 +1,88 @@
+import Foundation
+
+/// Pure Markdown formatter for exporting voice sessions via iOS ShareLink, clipboard, or Drive.
+public enum MarkdownExporter {
+    public static func formatSession(
+        title: String,
+        transcript: String,
+        liveSummary: String = "",
+        ideasSummary: String = "",
+        actionItems: [ActionItem] = [],
+        compaction: CompactionMetrics? = nil,
+        exportedAt: Date = Date()
+    ) -> String {
+        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var sections: [String] = []
+        sections.append("# \(cleanedTitle.isEmpty ? "Meeker Voice Session" : cleanedTitle)")
+
+        let words = wordCount(transcript)
+        let tokens = TokenMetrics.estimateTokens(transcript)
+        var metaParts = ["Captured \(DateFormatting.ymdString(exportedAt))"]
+        if words > 0 {
+            metaParts.append("\(words) words (~\(tokens) tokens)")
+        }
+        if let compaction, compaction.ratioPercent > 0 {
+            metaParts.append("-\(Int(compaction.ratioPercent))% compacted")
+        }
+        sections.append("*\(metaParts.joined(separator: " · "))*")
+
+        let trimmedIdeas = ideasSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedIdeas.isEmpty {
+            sections.append("## Main Takeaways\n\(trimmedIdeas)")
+        }
+
+        let trimmedSummary = liveSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSummary.isEmpty {
+            sections.append("## Live Notes\n\(trimmedSummary)")
+        }
+
+        let visibleItems = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
+        if !visibleItems.isEmpty {
+            var actionLines: [String] = ["## Extracted Actions"]
+
+            let events = visibleItems.filter { $0.kind == .calendarEvent }
+            if !events.isEmpty {
+                actionLines.append("### Schedule")
+                for e in events {
+                    let when = e.formattedScheduleLabel.map { " (\($0))" } ?? ""
+                    actionLines.append("- **\(e.title)**\(when) — *\(e.status.rawValue.capitalized)*")
+                }
+            }
+
+            let tasks = visibleItems.filter { $0.kind == .task }
+            if !tasks.isEmpty {
+                actionLines.append("### Tasks")
+                for t in tasks {
+                    let box = t.status == .completed ? "[x]" : "[ ]"
+                    let due = t.dueDate.map { " *(Due \($0))*" } ?? ""
+                    actionLines.append("- \(box) \(t.title)\(due)")
+                }
+            }
+
+            let queries = visibleItems.filter { $0.kind == .searchQuery }
+            if !queries.isEmpty {
+                actionLines.append("### Research")
+                for q in queries {
+                    if let ans = q.condensedAnswer, !ans.isEmpty {
+                        actionLines.append("- **\(q.title)**: \(ans)")
+                    } else {
+                        actionLines.append("- **\(q.title)**")
+                    }
+                }
+            }
+
+            sections.append(actionLines.joined(separator: "\n"))
+        }
+
+        let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedTranscript.isEmpty {
+            sections.append("## Full Transcript\n\(trimmedTranscript)")
+        }
+
+        return sections.joined(separator: "\n\n")
+    }
+
+    public static func wordCount(_ text: String) -> Int {
+        text.split(whereSeparator: \.isWhitespace).count
+    }
+}

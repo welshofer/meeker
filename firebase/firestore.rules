@@ -1,0 +1,645 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Meeker (iOS + Cloud Run)
+// ===============================================================
+//
+// Architecture note:
+// - The Cloud Run backend accesses Cloud Firestore via the Firebase Admin SDK,
+//   which bypasses Security Rules.
+// - Authenticated iOS clients accessing Firestore directly are strictly
+//   isolated to their own `users/{userId}` subtree where
+//   `request.auth != null && request.auth.uid == userId`.
+// - No root `/users/{userId}` profile document is written by the application;
+//   direct access to `/users/{userId}` and any undeclared subcollections is
+//   denied by default.
+// - Date/time fields are stored as ISO 8601 strings by the existing Cloud Run
+//   and Swift (`MeekerCore`) models. Rules validate strict ISO 8601 format and
+//   immutability on `createdAt`, though string dates cannot be compared against
+//   server `request.time`.
+// - Generated White Paper reports (`researchReports/{reportId}`), their visual
+//   asset metadata/blobs (`assets/{assetId}`), and binary chunks
+//   (`chunks/{chunkId}`) are written exclusively by the Cloud Run White Paper
+//   Studio via the Firebase Admin SDK; direct client creates/updates are denied
+//   to enforce least privilege and protect GCS bucket/path references.
+//
+// Collection: users/{userId}/sessions/{sessionId}  (SessionRecord)
+// Document ID: sessionId (1-128 chars, [A-Za-z0-9_-])
+// Fields:
+//   - id: string (required, immutable, must equal sessionId, 1-128 chars)
+//   - userId: string (required, immutable, must equal userId & request.auth.uid)
+//   - title: string (required, 1-256 chars)
+//   - rawText: string (required, 1-50000 chars)
+//   - correctedText: string | null (optional, 0-50000 chars)
+//   - liveSummary: string (required, 0-20000 chars)
+//   - ideasSummary: string (required, 0-20000 chars)
+//   - actionItemIds: list<string> (required, 0-50 items, each valid ID 1-128 chars)
+//   - compactionRatio: number | null (optional, 0..100)
+//   - wordCount: int (required, 0..100000)
+//   - createdAt: string (required, immutable, ISO 8601 timestamp, 19-64 chars)
+//   - updatedAt: string (required, ISO 8601 timestamp, 19-64 chars)
+//
+// Collection: users/{userId}/actionItems/{itemId}  (ActionItemRecord)
+// Document ID: itemId (1-128 chars, [A-Za-z0-9_-])
+// Fields:
+//   - id: string (required, immutable, must equal itemId, 1-128 chars)
+//   - userId: string (required, immutable, must equal userId & request.auth.uid)
+//   - sessionId: string (required, immutable, 1-128 chars)
+//   - kind: string (required, immutable, enum: 'calendarEvent' | 'task' | 'searchQuery')
+//   - title: string (required, 1-500 chars)
+//   - notes: string (required, 0-10000 chars)
+//   - status: string (required, kind-compatible enum:
+//       calendarEvent: 'pending' | 'scheduled' | 'failed' | 'undone' | 'dismissed'
+//       task:          'pending' | 'created' | 'completed' | 'failed' | 'undone' | 'dismissed'
+//       searchQuery:   'pending' | 'completed' | 'failed' | 'undone' | 'dismissed')
+//   - start: string | null (optional, ISO 8601 date or timestamp, 10-64 chars)
+//   - end: string | null (optional, ISO 8601 date or timestamp, 10-64 chars)
+//   - allDay: bool | null (optional)
+//   - timeZone: string | null (optional, IANA time zone identifier, 1-100 chars)
+//   - dueDate: string | null (optional, ISO 8601 date or timestamp, 10-64 chars)
+//   - uncertain: bool (required)
+//   - explicitCommand: bool (required)
+//   - sourceText: string | null (optional, 0-2000 chars)
+//   - speaker: string | null (optional, 0-128 chars)
+//   - assignee: string | null (optional, 0-128 chars)
+//   - requestedBy: string | null (optional, 0-128 chars)
+//   - externalId: string | null (optional, 0-256 chars)
+//   - appleEventId: string | null (optional, iOS EventKit identifier, 0-256 chars)
+//   - syncedFingerprint: string | null (optional, 0-256 chars)
+//   - condensedAnswer: string | null (optional, 0-4000 chars)
+//   - detailedAnswer: string | null (optional, 0-100000 chars; holds full white papers)
+//   - sources: list<map> | null (optional, 0-40 GroundingSource maps:
+//       { uri: http(s) URL 8-2048 chars, title: string 1-512 chars })
+//   - whitePaperId: string | null (optional, valid ID 1-128 chars, [A-Za-z0-9_-])
+//   - whitePaperStatus: string | null (optional, enum:
+//       'queued' | 'planning' | 'researching' | 'writing' |
+//       'illustrating' | 'packaging' | 'completed' | 'failed')
+//   - whitePaperStage: string | null (optional, 0-256 chars)
+//   - whitePaperProgress: number | null (optional, int or float, 0..100)
+//   - whitePaperFigureCount: int | null (optional, 0..20)
+//   - whitePaperWordCount: int | null (optional, 0..100000)
+//   - conflictWarning: string | null (optional, 0-512 chars)
+//   - error: string | null (optional, 0-2000 chars)
+//   - pinned: bool | null (optional)
+//   - priority: string | null (optional, enum: 'low' | 'normal' | 'high' | 'urgent')
+//   - tags: list<string> | null (optional, 0-12 non-empty tags, each 1-32 chars)
+//   - recurrence: string | null (optional, enum: 'daily' | 'weekdays' | 'weekly' | 'monthly')
+//   - createdAt: string (required, immutable, ISO 8601 timestamp, 19-64 chars)
+//   - updatedAt: string (required, ISO 8601 timestamp, 19-64 chars)
+//
+// Collection: users/{userId}/memories/{memoryId}  (MemoryMirrorEntry)
+// Document ID: memoryId (1-128 chars, [A-Za-z0-9_-])
+// Fields:
+//   - id: string (required, immutable, must equal memoryId, 1-128 chars)
+//   - userId: string (required, immutable, must equal userId & request.auth.uid)
+//   - sessionId: string (required, immutable, 1-128 chars)
+//   - text: string (required, 1-50000 chars)
+//   - author: string (required, 1-128 chars)
+//   - timestamp: string (required, ISO 8601 timestamp, 19-64 chars)
+//
+// Document: users/{userId}/settings/preferences  (UserPreferences singleton)
+// Document ID: literal 'preferences'
+// Fields:
+//   - autonomyMode: string (required, enum: 'manual' | 'consent' | 'auto')
+//   - allowUncertain: bool (required)
+//   - enableDiarization: bool (required)
+//   - maxSpeakers: int (required, 1..8)
+//   - syncAppleCalendar: bool (required)
+//   - syncAppleReminders: bool (required)
+//   - enableHaptics: bool | null (optional)
+//   - voiceName: string | null (optional, 0-64 chars)
+//   - liveThinkingLevel: string | null (optional, enum: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH')
+//   - reportStyle: string | null (optional, enum:
+//       'editorial' | 'consulting' | 'academic' | 'technical' | 'minimalist')
+//   - timeZone: string (required, IANA time zone identifier, 1-100 chars)
+//   - updatedAt: string (required, ISO 8601 timestamp, 19-64 chars)
+//
+// Collection: users/{userId}/researchReports/{reportId}  (WhitePaperReport)
+// Document ID: reportId (1-128 chars, [A-Za-z0-9_-], e.g. wp_<actionItemId>)
+// Access: Owner read & delete; writes performed exclusively by Cloud Run Admin SDK.
+// Fields (written by Cloud Run Admin SDK):
+//   - id: string (required, immutable, equals reportId)
+//   - userId: string (required, immutable, equals userId)
+//   - actionItemId: string (required)
+//   - query: string (required)
+//   - title: string (required)
+//   - subtitle: string | null (optional)
+//   - abstract: string (required)
+//   - keyMetrics: list<WhitePaperMetric> | null (optional)
+//   - markdown: string (required)
+//   - sources: list<GroundingSource> (required)
+//   - assets: list<WhitePaperAsset> (required)
+//   - style: string (required, ReportStyle enum)
+//   - engine: string (required)
+//   - status: string (required, WhitePaperJobStatus enum)
+//   - stageLabel: string (required)
+//   - progressPercent: number (required, 0..100)
+//   - wordCount: int (required)
+//   - estimatedReadMinutes: int (required)
+//   - error: string | null (optional)
+//   - createdAt: string (required, immutable, ISO 8601 timestamp)
+//   - updatedAt: string (required, ISO 8601 timestamp)
+//
+// Collection: users/{userId}/researchReports/{reportId}/assets/{assetId}
+// Document ID: assetId (1-128 chars, [A-Za-z0-9_-], e.g. cover, fig-1)
+// Access: Owner read & delete; writes performed exclusively by Cloud Run Admin SDK.
+// Fields (written by Cloud Run Admin SDK):
+//   - assetId: string
+//   - fileName: string
+//   - mimeType: string
+//   - storageBackend: string ('gcs' | 'firestore' | 'firestore_chunked')
+//   - gcsBucket: string (optional, when storageBackend == 'gcs')
+//   - gcsPath: string (optional, when storageBackend == 'gcs')
+//   - chunkCount: int (optional, when storageBackend != 'gcs')
+//   - byteSize: int
+//   - data: bytes (optional, when storageBackend == 'firestore')
+//   - updatedAt: string (ISO 8601 timestamp)
+//
+// Collection: users/{userId}/researchReports/{reportId}/assets/{assetId}/chunks/{chunkId}
+// Document ID: chunkId (zero-padded 4-digit index, e.g. 0000)
+// Access: Owner read & delete; writes performed exclusively by Cloud Run Admin SDK.
+// Fields (written by Cloud Run Admin SDK):
+//   - index: int
+//   - data: bytes (<= 500 KB chunk slice)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the caller is authenticated via Firebase Auth.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the userId path segment.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user matches the existing document's userId.
+    function isDocOwner() {
+      return isAuthenticated() &&
+             ('userId' in resource.data) &&
+             resource.data.userId == request.auth.uid;
+    }
+
+    // Verify userId matches both the path userId and authenticated UID on create.
+    function uidUnchanged(userId) {
+      return ('userId' in request.resource.data) &&
+             request.resource.data.userId == userId &&
+             request.resource.data.userId == request.auth.uid;
+    }
+
+    // Verify userId is not modified on update.
+    function uidNotModified() {
+      return ('userId' in request.resource.data) &&
+             ('userId' in resource.data) &&
+             request.resource.data.userId == resource.data.userId;
+    }
+
+    // Verify the document contains all required fields.
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Verify the document contains only explicitly permitted fields.
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Verify immutable fields are untouched during an update.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate safe identifier strings (prevents path traversal and control chars).
+    function isValidId(val) {
+      return val is string &&
+             val.size() >= 1 &&
+             val.size() <= 128 &&
+             val.matches("^[A-Za-z0-9_-]+$");
+    }
+
+    // Validate optional safe identifier string (absent, null, or valid ID).
+    function isOptionalValidId(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidId(data[field]);
+    }
+
+    // Validate required non-empty bounded string.
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    // Validate required bounded string (empty string permitted).
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    // Validate optional bounded string (absent, null, or bounded string).
+    function isOptionalBoundedString(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // Validate optional boolean (absent, null, or bool).
+    function isOptionalBool(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             data[field] is bool;
+    }
+
+    // Validate optional string enum (absent, null, or in allowed list).
+    function isOptionalEnum(data, field, allowed) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field] in allowed);
+    }
+
+    // Validate optional integer within inclusive bounds [minVal, maxVal].
+    function isOptionalIntInRange(data, field, minVal, maxVal) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    // Validate optional number (int or float) within inclusive bounds [minVal, maxVal].
+    function isOptionalNumberInRange(data, field, minVal, maxVal) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    // Validate HTTP(S) URL with bounded length (8..2048) and no whitespace.
+    function isValidUrl(url) {
+      return url is string &&
+             url.size() <= 2048 &&
+             url.matches("^https?://\\S+$");
+    }
+
+    // Validate ISO 8601 date-time string (YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM]).
+    function isValidIsoTimestamp(dateStr) {
+      return dateStr is string &&
+             dateStr.size() >= 19 &&
+             dateStr.size() <= 64 &&
+             dateStr.matches("^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])?$");
+    }
+
+    // Validate ISO 8601 calendar date (YYYY-MM-DD) or full date-time string.
+    function isValidIsoDateOrDateTime(dateStr) {
+      return dateStr is string &&
+             dateStr.size() >= 10 &&
+             dateStr.size() <= 64 &&
+             (dateStr.matches("^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$") ||
+              isValidIsoTimestamp(dateStr));
+    }
+
+    // Validate optional ISO date or date-time field.
+    function isOptionalIsoDateOrDateTime(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidIsoDateOrDateTime(data[field]);
+    }
+
+    // Validate IANA time zone identifier (e.g. America/Los_Angeles, UTC, Etc/GMT+5).
+    function isValidTimeZone(tz) {
+      return tz is string &&
+             tz.size() >= 1 &&
+             tz.size() <= 100 &&
+             tz.matches("^[A-Za-z0-9_/+-]+$");
+    }
+
+    // Validate optional IANA time zone field.
+    function isOptionalTimeZone(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidTimeZone(data[field]);
+    }
+
+    // Deep array inspection helpers for SessionRecord.actionItemIds (0..50 valid IDs).
+    function isValidIdChunk10(items, len, offset) {
+      return len <= offset || (
+        isValidId(items[offset]) &&
+        (len <= offset + 1 || isValidId(items[offset + 1])) &&
+        (len <= offset + 2 || isValidId(items[offset + 2])) &&
+        (len <= offset + 3 || isValidId(items[offset + 3])) &&
+        (len <= offset + 4 || isValidId(items[offset + 4])) &&
+        (len <= offset + 5 || isValidId(items[offset + 5])) &&
+        (len <= offset + 6 || isValidId(items[offset + 6])) &&
+        (len <= offset + 7 || isValidId(items[offset + 7])) &&
+        (len <= offset + 8 || isValidId(items[offset + 8])) &&
+        (len <= offset + 9 || isValidId(items[offset + 9]))
+      );
+    }
+
+    function isValidActionItemIdList(items) {
+      return items is list &&
+             items.size() <= 50 &&
+             isValidIdChunk10(items, items.size(), 0) &&
+             isValidIdChunk10(items, items.size(), 10) &&
+             isValidIdChunk10(items, items.size(), 20) &&
+             isValidIdChunk10(items, items.size(), 30) &&
+             isValidIdChunk10(items, items.size(), 40);
+    }
+
+    // Deep array inspection helpers for ActionItemRecord.tags (0..12 non-empty tags, 1..32 chars).
+    function isValidTagChunk6(items, len, offset) {
+      return len <= offset || (
+        isNonEmptyString(items[offset], 32) &&
+        (len <= offset + 1 || isNonEmptyString(items[offset + 1], 32)) &&
+        (len <= offset + 2 || isNonEmptyString(items[offset + 2], 32)) &&
+        (len <= offset + 3 || isNonEmptyString(items[offset + 3], 32)) &&
+        (len <= offset + 4 || isNonEmptyString(items[offset + 4], 32)) &&
+        (len <= offset + 5 || isNonEmptyString(items[offset + 5], 32))
+      );
+    }
+
+    function isValidTagList(items) {
+      return items is list &&
+             items.size() <= 12 &&
+             isValidTagChunk6(items, items.size(), 0) &&
+             isValidTagChunk6(items, items.size(), 6);
+    }
+
+    // Deep array inspection helpers for ActionItemRecord.sources (0..40 GroundingSources).
+    // Checking size() == 2 with both required keys guarantees exact schema {'uri', 'title'}
+    // while staying comfortably within Firestore's 1,000-expression evaluation budget at 40 items.
+    function isValidGroundingSource(src) {
+      return src is map &&
+             src.size() == 2 &&
+             ('uri' in src) &&
+             ('title' in src) &&
+             isValidUrl(src.uri) &&
+             isNonEmptyString(src.title, 512);
+    }
+
+    function isValidSourceChunk10(items, len, offset) {
+      return len <= offset || (
+        isValidGroundingSource(items[offset]) &&
+        (len <= offset + 1 || isValidGroundingSource(items[offset + 1])) &&
+        (len <= offset + 2 || isValidGroundingSource(items[offset + 2])) &&
+        (len <= offset + 3 || isValidGroundingSource(items[offset + 3])) &&
+        (len <= offset + 4 || isValidGroundingSource(items[offset + 4])) &&
+        (len <= offset + 5 || isValidGroundingSource(items[offset + 5])) &&
+        (len <= offset + 6 || isValidGroundingSource(items[offset + 6])) &&
+        (len <= offset + 7 || isValidGroundingSource(items[offset + 7])) &&
+        (len <= offset + 8 || isValidGroundingSource(items[offset + 8])) &&
+        (len <= offset + 9 || isValidGroundingSource(items[offset + 9]))
+      );
+    }
+
+    function isValidGroundingSources(items) {
+      return items is list &&
+             items.size() <= 40 &&
+             isValidSourceChunk10(items, items.size(), 0) &&
+             isValidSourceChunk10(items, items.size(), 10) &&
+             isValidSourceChunk10(items, items.size(), 20) &&
+             isValidSourceChunk10(items, items.size(), 30);
+    }
+
+    // Enforce kind-compatible ActionItemStatus values.
+    function isValidActionItemStatusForKind(kind, status) {
+      return (kind == 'calendarEvent' && status in ['pending', 'scheduled', 'failed', 'undone', 'dismissed']) ||
+             (kind == 'task' && status in ['pending', 'created', 'completed', 'failed', 'undone', 'dismissed']) ||
+             (kind == 'searchQuery' && status in ['pending', 'completed', 'failed', 'undone', 'dismissed']);
+    }
+
+    // ===============================================================
+    // Domain Validators (Invoked on BOTH create and update)
+    // ===============================================================
+
+    function isValidSession(data, userId, sessionId) {
+      return hasOnlyAllowedFields(data, [
+               'id', 'userId', 'title', 'rawText', 'correctedText',
+               'liveSummary', 'ideasSummary', 'actionItemIds',
+               'compactionRatio', 'wordCount', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(data, [
+               'id', 'userId', 'title', 'rawText', 'liveSummary',
+               'ideasSummary', 'actionItemIds', 'wordCount',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == sessionId &&
+             data.userId is string &&
+             data.userId == userId &&
+             isNonEmptyString(data.title, 256) &&
+             isNonEmptyString(data.rawText, 50000) &&
+             isOptionalBoundedString(data, 'correctedText', 50000) &&
+             isBoundedString(data.liveSummary, 20000) &&
+             isBoundedString(data.ideasSummary, 20000) &&
+             isValidActionItemIdList(data.actionItemIds) &&
+             isOptionalNumberInRange(data, 'compactionRatio', 0, 100) &&
+             data.wordCount is int &&
+             data.wordCount >= 0 &&
+             data.wordCount <= 100000 &&
+             isValidIsoTimestamp(data.createdAt) &&
+             isValidIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidActionItem(data, userId, itemId) {
+      return hasOnlyAllowedFields(data, [
+               'id', 'userId', 'sessionId', 'kind', 'title', 'notes', 'status',
+               'start', 'end', 'allDay', 'timeZone', 'dueDate',
+               'uncertain', 'explicitCommand', 'sourceText', 'speaker',
+               'assignee', 'requestedBy', 'externalId', 'appleEventId',
+               'syncedFingerprint', 'condensedAnswer', 'detailedAnswer',
+               'sources', 'whitePaperId', 'whitePaperStatus', 'whitePaperStage',
+               'whitePaperProgress', 'whitePaperFigureCount', 'whitePaperWordCount',
+               'conflictWarning', 'error', 'pinned', 'priority', 'tags',
+               'recurrence', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(data, [
+               'id', 'userId', 'sessionId', 'kind', 'title', 'notes', 'status',
+               'uncertain', 'explicitCommand', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == itemId &&
+             data.userId is string &&
+             data.userId == userId &&
+             isValidId(data.sessionId) &&
+             data.kind in ['calendarEvent', 'task', 'searchQuery'] &&
+             isNonEmptyString(data.title, 500) &&
+             isBoundedString(data.notes, 10000) &&
+             data.status is string &&
+             isValidActionItemStatusForKind(data.kind, data.status) &&
+             isOptionalIsoDateOrDateTime(data, 'start') &&
+             isOptionalIsoDateOrDateTime(data, 'end') &&
+             isOptionalBool(data, 'allDay') &&
+             isOptionalTimeZone(data, 'timeZone') &&
+             isOptionalIsoDateOrDateTime(data, 'dueDate') &&
+             data.uncertain is bool &&
+             data.explicitCommand is bool &&
+             isOptionalBoundedString(data, 'sourceText', 2000) &&
+             isOptionalBoundedString(data, 'speaker', 128) &&
+             isOptionalBoundedString(data, 'assignee', 128) &&
+             isOptionalBoundedString(data, 'requestedBy', 128) &&
+             isOptionalBoundedString(data, 'externalId', 256) &&
+             isOptionalBoundedString(data, 'appleEventId', 256) &&
+             isOptionalBoundedString(data, 'syncedFingerprint', 256) &&
+             isOptionalBoundedString(data, 'condensedAnswer', 4000) &&
+             isOptionalBoundedString(data, 'detailedAnswer', 100000) &&
+             (!('sources' in data) ||
+              data.sources == null ||
+              isValidGroundingSources(data.sources)) &&
+             isOptionalValidId(data, 'whitePaperId') &&
+             isOptionalEnum(data, 'whitePaperStatus', [
+               'queued', 'planning', 'researching', 'writing',
+               'illustrating', 'packaging', 'completed', 'failed'
+             ]) &&
+             isOptionalBoundedString(data, 'whitePaperStage', 256) &&
+             isOptionalNumberInRange(data, 'whitePaperProgress', 0, 100) &&
+             isOptionalIntInRange(data, 'whitePaperFigureCount', 0, 20) &&
+             isOptionalIntInRange(data, 'whitePaperWordCount', 0, 100000) &&
+             isOptionalBoundedString(data, 'conflictWarning', 512) &&
+             isOptionalBoundedString(data, 'error', 2000) &&
+             isOptionalBool(data, 'pinned') &&
+             isOptionalEnum(data, 'priority', ['low', 'normal', 'high', 'urgent']) &&
+             (!('tags' in data) ||
+              data.tags == null ||
+              isValidTagList(data.tags)) &&
+             isOptionalEnum(data, 'recurrence', ['daily', 'weekdays', 'weekly', 'monthly']) &&
+             isValidIsoTimestamp(data.createdAt) &&
+             isValidIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidMemoryMirrorEntry(data, userId, memoryId) {
+      return hasOnlyAllowedFields(data, [
+               'id', 'userId', 'sessionId', 'text', 'author', 'timestamp'
+             ]) &&
+             hasRequiredFields(data, [
+               'id', 'userId', 'sessionId', 'text', 'author', 'timestamp'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == memoryId &&
+             data.userId is string &&
+             data.userId == userId &&
+             isValidId(data.sessionId) &&
+             isNonEmptyString(data.text, 50000) &&
+             isNonEmptyString(data.author, 128) &&
+             isValidIsoTimestamp(data.timestamp);
+    }
+
+    function isValidUserPreferences(data) {
+      return hasOnlyAllowedFields(data, [
+               'autonomyMode', 'allowUncertain', 'enableDiarization',
+               'maxSpeakers', 'syncAppleCalendar', 'syncAppleReminders',
+               'enableHaptics', 'voiceName', 'liveThinkingLevel',
+               'reportStyle', 'timeZone', 'updatedAt'
+             ]) &&
+             hasRequiredFields(data, [
+               'autonomyMode', 'allowUncertain', 'enableDiarization',
+               'maxSpeakers', 'syncAppleCalendar', 'syncAppleReminders',
+               'timeZone', 'updatedAt'
+             ]) &&
+             data.autonomyMode in ['manual', 'consent', 'auto'] &&
+             data.allowUncertain is bool &&
+             data.enableDiarization is bool &&
+             data.maxSpeakers is int &&
+             data.maxSpeakers >= 1 &&
+             data.maxSpeakers <= 8 &&
+             data.syncAppleCalendar is bool &&
+             data.syncAppleReminders is bool &&
+             isOptionalBool(data, 'enableHaptics') &&
+             isOptionalBoundedString(data, 'voiceName', 64) &&
+             isOptionalEnum(data, 'liveThinkingLevel', ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH']) &&
+             isOptionalEnum(data, 'reportStyle', ['editorial', 'consulting', 'academic', 'technical', 'minimalist']) &&
+             isValidTimeZone(data.timeZone) &&
+             isValidIsoTimestamp(data.updatedAt);
+    }
+
+    // ===============================================================
+    // Collection & Document Rules
+    // ===============================================================
+
+    // Default deny for all unmatched paths and arbitrary nested subcollections.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /users/{userId} {
+      // No root user profile document is stored in Firestore.
+      allow read, write: if false;
+
+      // Voice capture sessions (SessionRecord)
+      match /sessions/{sessionId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         uidUnchanged(userId) &&
+                         isValidSession(request.resource.data, userId, sessionId);
+        allow update: if isOwner(userId) &&
+                         isDocOwner() &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['id', 'userId', 'createdAt']) &&
+                         isValidSession(request.resource.data, userId, sessionId);
+        allow delete: if isOwner(userId) && isDocOwner();
+      }
+
+      // Extracted calendar events, tasks, and grounded searches / white papers (ActionItemRecord)
+      match /actionItems/{itemId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         uidUnchanged(userId) &&
+                         isValidActionItem(request.resource.data, userId, itemId);
+        allow update: if isOwner(userId) &&
+                         isDocOwner() &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['id', 'userId', 'sessionId', 'kind', 'createdAt']) &&
+                         isValidActionItem(request.resource.data, userId, itemId);
+        allow delete: if isOwner(userId) && isDocOwner();
+      }
+
+      // Transcript memory mirror entries (MemoryMirrorEntry)
+      match /memories/{memoryId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         uidUnchanged(userId) &&
+                         isValidMemoryMirrorEntry(request.resource.data, userId, memoryId);
+        allow update: if isOwner(userId) &&
+                         isDocOwner() &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['id', 'userId', 'sessionId']) &&
+                         isValidMemoryMirrorEntry(request.resource.data, userId, memoryId);
+        allow delete: if isOwner(userId) && isDocOwner();
+      }
+
+      // Singleton user preferences document (UserPreferences)
+      match /settings/preferences {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidUserPreferences(request.resource.data);
+        allow update: if isOwner(userId) &&
+                         isValidUserPreferences(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+
+      // Multi-stage publication white papers (WhitePaperReport)
+      // Created and updated exclusively by Cloud Run backend via Firebase Admin SDK.
+      match /researchReports/{reportId} {
+        allow read: if isOwner(userId);
+        allow create, update: if false;
+        allow delete: if isOwner(userId) && isDocOwner();
+
+        // Visual asset metadata & GCS/Firestore binary storage documents.
+        // Written exclusively by Cloud Run Admin SDK (prevents GCS path/bucket spoofing).
+        match /assets/{assetId} {
+          allow read, delete: if isOwner(userId);
+          allow create, update: if false;
+
+          // 500 KB binary chunks for chunked Firestore asset blobs.
+          match /chunks/{chunkId} {
+            allow read, delete: if isOwner(userId);
+            allow create, update: if false;
+          }
+        }
+      }
+    }
+  }
+}

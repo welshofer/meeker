@@ -1,0 +1,648 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+import Foundation
+
+/// Persistent App Group state container shared instantaneously between the Meeker iOS app,
+/// WidgetKit Home/Lock Screen widgets, Control Center widgets, Live Activities, and Siri App Intents.
+public final class SharedStore: @unchecked Sendable {
+    public static let appGroupIdentifier = "group.com.meeker.shared"
+    public static let shared = SharedStore()
+
+    public struct PersistedState: Codable, Sendable {
+        public var sessions: [MeekerSession]
+        public var actionItems: [ActionItem]
+        public var preferences: UserPreferences
+        public var cloudSettings: CloudSettings
+        public var widgetFilter: WidgetFilterMode
+        public var dailyBriefing: DailyBriefing?
+        public var hasSeededDemo: Bool
+        public var pendingMutations: [PendingCloudMutation]
+        public var stateVersion: Int
+        public var lastLocalMutationAtISO: String?
+        public var lastWidgetCloudFetchISO: String?
+
+        public init(
+            sessions: [MeekerSession] = [],
+            actionItems: [ActionItem] = [],
+            preferences: UserPreferences = UserPreferences(),
+            cloudSettings: CloudSettings = CloudSettings(),
+            widgetFilter: WidgetFilterMode = .pending,
+            dailyBriefing: DailyBriefing? = nil,
+            hasSeededDemo: Bool = false,
+            pendingMutations: [PendingCloudMutation] = [],
+            stateVersion: Int = 0,
+            lastLocalMutationAtISO: String? = nil,
+            lastWidgetCloudFetchISO: String? = nil
+        ) {
+            self.sessions = sessions
+            self.actionItems = actionItems
+            self.preferences = preferences
+            self.cloudSettings = cloudSettings
+            self.widgetFilter = widgetFilter
+            self.dailyBriefing = dailyBriefing
+            self.hasSeededDemo = hasSeededDemo
+            self.pendingMutations = pendingMutations
+            self.stateVersion = stateVersion
+            self.lastLocalMutationAtISO = lastLocalMutationAtISO
+            self.lastWidgetCloudFetchISO = lastWidgetCloudFetchISO
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case sessions, actionItems, preferences, cloudSettings, widgetFilter, dailyBriefing, hasSeededDemo, pendingMutations
+            case stateVersion, lastLocalMutationAtISO, lastWidgetCloudFetchISO
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.sessions = try c.decodeIfPresent([MeekerSession].self, forKey: .sessions) ?? []
+            self.actionItems = try c.decodeIfPresent([ActionItem].self, forKey: .actionItems) ?? []
+            self.preferences = try c.decodeIfPresent(UserPreferences.self, forKey: .preferences) ?? UserPreferences()
+            self.cloudSettings = try c.decodeIfPresent(CloudSettings.self, forKey: .cloudSettings) ?? CloudSettings()
+            self.widgetFilter = try c.decodeIfPresent(WidgetFilterMode.self, forKey: .widgetFilter) ?? .pending
+            self.dailyBriefing = try c.decodeIfPresent(DailyBriefing.self, forKey: .dailyBriefing)
+            self.hasSeededDemo = try c.decodeIfPresent(Bool.self, forKey: .hasSeededDemo) ?? false
+            self.pendingMutations = try c.decodeIfPresent([PendingCloudMutation].self, forKey: .pendingMutations) ?? []
+            self.stateVersion = try c.decodeIfPresent(Int.self, forKey: .stateVersion) ?? 0
+            self.lastLocalMutationAtISO = try c.decodeIfPresent(String.self, forKey: .lastLocalMutationAtISO)
+            self.lastWidgetCloudFetchISO = try c.decodeIfPresent(String.self, forKey: .lastWidgetCloudFetchISO)
+        }
+    }
+
+    private let fileURL: URL
+    private let lockFileURL: URL
+    private let tokenStore: any SecureTokenBackend
+    private let lock = NSLock()
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+
+    public init(directoryURL: URL? = nil, tokenStore: (any SecureTokenBackend)? = nil) {
+        let baseDir: URL
+        if let directoryURL {
+            baseDir = directoryURL
+        } else if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupIdentifier) {
+            baseDir = groupURL
+        } else {
+            baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+        }
+        try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        self.fileURL = baseDir.appendingPathComponent("meeker-state-v1.json")
+        self.lockFileURL = baseDir.appendingPathComponent("meeker-state-v1.lock")
+        self.tokenStore = tokenStore ?? KeychainTokenBackend()
+
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        self.encoder = enc
+        self.decoder = JSONDecoder()
+    }
+
+    /// Acquires both an intra-process NSLock and a POSIX `flock()` on the App Group lockfile so
+    /// the main iOS app, WidgetKit timelines, and App Intents never suffer lost-update races.
+    private func withCrossProcessLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        let fd = open(lockFileURL.path, O_CREAT | O_RDWR, 0o600)
+        if fd >= 0 {
+            _ = flock(fd, LOCK_EX)
+            defer {
+                _ = flock(fd, LOCK_UN)
+                close(fd)
+            }
+            return body()
+        }
+        return body()
+    }
+
+    public func load() -> PersistedState {
+        withCrossProcessLock {
+            readLocked()
+        }
+    }
+
+    @discardableResult
+    public func mutate(_ transform: (inout PersistedState) -> Void) -> PersistedState {
+        withCrossProcessLock {
+            var state = readLocked()
+            transform(&state)
+            state.stateVersion += 1
+            writeLocked(state)
+            return state
+        }
+    }
+
+    public func seedStarterDataIfNeeded() -> PersistedState {
+        mutate { state in
+            guard !state.hasSeededDemo && state.actionItems.isEmpty && state.sessions.isEmpty else { return }
+            state.hasSeededDemo = true
+            let now = Date()
+            let cal = Calendar.current
+            let nextMeeting = cal.date(byAdding: .hour, value: 2, to: now) ?? now
+            let nextMeetingEnd = cal.date(byAdding: .minute, value: 30, to: nextMeeting) ?? nextMeeting
+            let tomorrowYmd = DateFormatting.ymdString(cal.date(byAdding: .day, value: 1, to: now) ?? now)
+            let todayYmd = DateFormatting.ymdString(now)
+            let sessionId = "sess_welcome"
+
+            let session = MeekerSession(
+                id: sessionId,
+                userId: state.cloudSettings.userId,
+                title: "Morning planning & quick errands",
+                rawText: "Remind me to renew my passport by tomorrow, grab oat milk today, schedule a quick sync with Alex in two hours, and look up the best pour-over coffee shops in Tokyo.",
+                correctedText: "Remind me to renew my passport by tomorrow, grab oat milk today, schedule a quick sync with Alex in two hours, and look up the best pour-over coffee shops in Tokyo.",
+                liveSummary: "- Renew passport by **tomorrow**\n- Grab oat milk today\n- Quick sync with **Alex** in 2 hours\n- Look up Tokyo pour-over coffee shops",
+                ideasSummary: "- Handle passport renewal and quick grocery run\n- Sync with **Alex** on upcoming plans",
+                actionItemIds: ["act_demo_1", "act_demo_2", "act_demo_3", "act_demo_4"],
+                compactionRatio: 52.0
+            )
+            state.sessions = [session]
+            state.actionItems = [
+                ActionItem(
+                    id: "act_demo_1",
+                    userId: state.cloudSettings.userId,
+                    sessionId: sessionId,
+                    kind: .calendarEvent,
+                    title: "Quick sync with Alex",
+                    notes: "Review priorities for the week",
+                    status: .pending,
+                    start: DateFormatting.localISOString(nextMeeting),
+                    end: DateFormatting.localISOString(nextMeetingEnd),
+                    allDay: false,
+                    timeZone: TimeZone.current.identifier,
+                    explicitCommand: true,
+                    sourceText: "schedule a quick sync with Alex in two hours"
+                ),
+                ActionItem(
+                    id: "act_demo_2",
+                    userId: state.cloudSettings.userId,
+                    sessionId: sessionId,
+                    kind: .task,
+                    title: "Grab oat milk",
+                    notes: "Stopped by the corner market",
+                    status: .created,
+                    dueDate: todayYmd,
+                    explicitCommand: true,
+                    sourceText: "grab oat milk today",
+                    pinned: true
+                ),
+                ActionItem(
+                    id: "act_demo_3",
+                    userId: state.cloudSettings.userId,
+                    sessionId: sessionId,
+                    kind: .task,
+                    title: "Renew passport",
+                    notes: "Check photo requirements and submit online",
+                    status: .pending,
+                    dueDate: tomorrowYmd,
+                    explicitCommand: true,
+                    sourceText: "Remind me to renew my passport by tomorrow"
+                ),
+                ActionItem(
+                    id: "act_demo_4",
+                    userId: state.cloudSettings.userId,
+                    sessionId: sessionId,
+                    kind: .searchQuery,
+                    title: "Best pour-over coffee shops in Tokyo",
+                    status: .pending,
+                    explicitCommand: true,
+                    sourceText: "look up the best pour-over coffee shops in Tokyo"
+                ),
+            ]
+        }
+    }
+
+    // MARK: - Interactive Widget Mutations
+
+    @discardableResult
+    public func toggleTaskCompletion(itemId: String) -> ActionItem? {
+        var updated: ActionItem?
+        mutate { state in
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
+            var item = state.actionItems[idx]
+            if item.status == .completed {
+                item.status = item.externalId != nil ? .created : .pending
+            } else {
+                item.status = .completed
+            }
+            let nowISO = ISO8601DateFormatter().string(from: Date())
+            item.updatedAt = nowISO
+            state.actionItems[idx] = item
+            state.lastLocalMutationAtISO = nowISO
+            updated = item
+            Self.pruneDailyBriefing(in: &state, removedTitle: item.status == .completed ? item.title : nil)
+        }
+        return updated
+    }
+
+    @discardableResult
+    public func approveActionLocally(itemId: String, externalId: String? = nil) -> ActionItem? {
+        var updated: ActionItem?
+        mutate { state in
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
+            var item = state.actionItems[idx]
+            switch item.kind {
+            case .calendarEvent: item.status = .scheduled
+            case .task: item.status = .created
+            case .searchQuery: item.status = .completed
+            }
+            if let externalId { item.externalId = externalId }
+            let nowISO = ISO8601DateFormatter().string(from: Date())
+            item.error = nil
+            item.updatedAt = nowISO
+            state.actionItems[idx] = item
+            state.lastLocalMutationAtISO = nowISO
+            updated = item
+            Self.pruneDailyBriefing(in: &state)
+        }
+        return updated
+    }
+
+    @discardableResult
+    public func dismissActionLocally(itemId: String) -> ActionItem? {
+        var updated: ActionItem?
+        mutate { state in
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
+            let removedTitle = state.actionItems[idx].title
+            let nowISO = ISO8601DateFormatter().string(from: Date())
+            state.actionItems[idx].status = .dismissed
+            state.actionItems[idx].externalId = nil
+            state.actionItems[idx].updatedAt = nowISO
+            state.lastLocalMutationAtISO = nowISO
+            updated = state.actionItems[idx]
+            Self.pruneDailyBriefing(in: &state, removedTitle: removedTitle)
+        }
+        return updated
+    }
+
+    @discardableResult
+    public func snoozeTask(itemId: String, byDays days: Int = 1, referenceDate: Date = Date()) -> ActionItem? {
+        var updated: ActionItem?
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: referenceDate)
+        mutate { state in
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
+            var item = state.actionItems[idx]
+            let existingStart: Date
+            if let due = item.dueDate, let parsed = Self.parseYMD(due, calendar: cal) {
+                existingStart = max(parsed, todayStart)
+            } else {
+                existingStart = todayStart
+            }
+            let nextDate = cal.date(byAdding: .day, value: max(1, days), to: existingStart) ?? existingStart
+            let nowISO = ISO8601DateFormatter().string(from: referenceDate)
+            item.dueDate = DateFormatting.ymdString(nextDate)
+            item.updatedAt = nowISO
+            state.actionItems[idx] = item
+            state.lastLocalMutationAtISO = nowISO
+            updated = item
+            Self.pruneDailyBriefing(in: &state, referenceDate: referenceDate)
+        }
+        return updated
+    }
+
+    /// Reconciles `state.dailyBriefing` in place against current `state.actionItems` so dismissed,
+    /// undone, completed, or edited items never linger in Today Hub or Home Screen widgets.
+    public static func pruneDailyBriefing(
+        in state: inout PersistedState,
+        removedTitle: String? = nil,
+        referenceDate: Date = Date()
+    ) {
+        guard var briefing = state.dailyBriefing else { return }
+
+        let active = state.actionItems.filter { $0.status != .dismissed && $0.status != .undone }
+        let pending = active.filter { $0.status == .pending }
+        let upcomingEvents = active
+            .filter { $0.kind == .calendarEvent }
+            .sorted { ($0.start ?? "9999") < ($1.start ?? "9999") }
+        let openTasks = active
+            .filter { $0.kind == .task && $0.status != .completed }
+            .sorted { a, b in
+                if (a.pinned ?? false) != (b.pinned ?? false) { return a.pinned == true }
+                if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
+                let da = a.dueDate ?? "9999-12-31"
+                let db = b.dueDate ?? "9999-12-31"
+                if da != db { return da < db }
+                return a.updatedAt > b.updatedAt
+            }
+
+        let todayYmd = DateFormatting.ymdString(referenceDate)
+        let overdueCount = openTasks.filter { task in
+            guard let due = task.dueDate, !due.isEmpty else { return false }
+            return due < todayYmd
+        }.count
+
+        var staleTitles = state.actionItems
+            .filter { $0.status == .dismissed || $0.status == .undone }
+            .map(\.title)
+        if let removedTitle, !removedTitle.isEmpty {
+            staleTitles.append(removedTitle)
+        }
+
+        let activeEventTitles = Set(upcomingEvents.map { $0.title.lowercased() })
+        briefing.upcomingEvents = Array(upcomingEvents.prefix(5))
+        briefing.priorityTasks = Array(openTasks.prefix(5))
+        briefing.pendingApprovalsCount = pending.count
+        briefing.conflicts = briefing.conflicts.filter { conflict in
+            activeEventTitles.contains(conflict.proposedTitle.lowercased())
+                && !textMentionsAnyTitle(conflict.proposedTitle, titles: staleTitles)
+        }
+
+        let cleanedBullets = briefing.focusBullets.filter { bullet in
+            !textMentionsAnyTitle(bullet, titles: staleTitles)
+        }
+        let bulletsChanged = cleanedBullets.count != briefing.focusBullets.count
+        if cleanedBullets.isEmpty || (bulletsChanged && active.isEmpty) {
+            let rebuilt = upcomingEvents.prefix(2).map { "Schedule: \($0.title)" }
+                + openTasks.prefix(2).map { "Focus: \($0.title)" }
+            briefing.focusBullets = rebuilt.isEmpty
+                ? ["Start a voice dump to extract events, tasks, and answers."]
+                : rebuilt
+        } else {
+            briefing.focusBullets = cleanedBullets
+        }
+
+        let headlineMentionsStale = textMentionsAnyTitle(briefing.headline, titles: staleTitles)
+        let headlineLower = briefing.headline.lowercased()
+        let headlineMentionsStaleCount =
+            (pending.isEmpty && (headlineLower.contains("ready to approve") || headlineLower.contains("waiting for review")))
+            || (openTasks.isEmpty && (headlineLower.contains("focus task") || headlineLower.contains("open task") || headlineLower.contains("overdue task")))
+        let noActionableItems = pending.isEmpty && upcomingEvents.isEmpty && openTasks.isEmpty
+
+        if briefing.headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || noActionableItems
+            || headlineMentionsStale
+            || headlineMentionsStaleCount {
+            briefing.headline = deterministicBriefingHeadline(
+                pendingCount: pending.count,
+                overdueCount: overdueCount,
+                nextEventTitle: upcomingEvents.first?.title,
+                openTasksCount: openTasks.count
+            )
+        }
+
+        state.dailyBriefing = briefing
+    }
+
+    private static func deterministicBriefingHeadline(
+        pendingCount: Int,
+        overdueCount: Int,
+        nextEventTitle: String?,
+        openTasksCount: Int
+    ) -> String {
+        if overdueCount > 0 {
+            return "\(overdueCount) overdue task\(overdueCount == 1 ? "" : "s") need attention"
+        } else if pendingCount > 0 {
+            return "\(pendingCount) captured item\(pendingCount == 1 ? "" : "s") ready to approve"
+        } else if let nextEventTitle, !nextEventTitle.isEmpty {
+            return "Up next: \(nextEventTitle)"
+        } else if openTasksCount > 0 {
+            return "\(openTasksCount) focus task\(openTasksCount == 1 ? "" : "s") on deck"
+        } else {
+            return "All clear — tap the mic to capture a thought"
+        }
+    }
+
+    private static func textMentionsAnyTitle(_ text: String, titles: [String]) -> Bool {
+        let haystack = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !haystack.isEmpty else { return false }
+        let stopWords: Set<String> = [
+            "the", "and", "for", "with", "about", "from", "into", "this", "that", "your", "have", "will", "task", "event",
+        ]
+        for rawTitle in titles {
+            let needle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard needle.count >= 3 else { continue }
+            if haystack.contains(needle) { return true }
+            let words = needle
+                .map { ($0.isLetter || $0.isNumber || $0.isWhitespace) ? $0 : Character(" ") }
+            let tokens = String(words)
+                .split(whereSeparator: \.isWhitespace)
+                .map(String.init)
+                .filter { $0.count >= 3 && !stopWords.contains($0) }
+            if tokens.count >= 2 && tokens.allSatisfy({ haystack.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    public func togglePin(itemId: String) -> ActionItem? {
+        var updated: ActionItem?
+        mutate { state in
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
+            var item = state.actionItems[idx]
+            let nowISO = ISO8601DateFormatter().string(from: Date())
+            item.pinned = !(item.pinned ?? false)
+            item.updatedAt = nowISO
+            state.actionItems[idx] = item
+            state.lastLocalMutationAtISO = nowISO
+            updated = item
+        }
+        return updated
+    }
+
+    private static func parseYMD(_ value: String, calendar: Calendar) -> Date? {
+        let parts = value.prefix(10).split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2]) else { return nil }
+        return calendar.date(from: DateComponents(year: year, month: month, day: day))
+    }
+
+    @discardableResult
+    public func cycleAutonomyMode() -> AutonomyMode {
+        var nextMode: AutonomyMode = .consent
+        mutate { state in
+            nextMode = state.preferences.autonomyMode.next
+            state.preferences.autonomyMode = nextMode
+            state.preferences.updatedAt = ISO8601DateFormatter().string(from: Date())
+        }
+        return nextMode
+    }
+
+    @discardableResult
+    public func cycleWidgetFilter() -> WidgetFilterMode {
+        var nextFilter: WidgetFilterMode = .today
+        mutate { state in
+            nextFilter = state.widgetFilter.next
+            state.widgetFilter = nextFilter
+        }
+        return nextFilter
+    }
+
+    // MARK: - Widget Snapshot Builder
+
+    public func buildWidgetSnapshot(referenceDate: Date = Date()) -> WidgetSnapshot {
+        let state = load()
+        return Self.makeWidgetSnapshot(from: state, referenceDate: referenceDate)
+    }
+
+    public static func makeWidgetSnapshot(from state: PersistedState, referenceDate: Date = Date()) -> WidgetSnapshot {
+        let cal = Calendar.current
+        let active = state.actionItems.filter { $0.status != .dismissed && $0.status != .undone }
+
+        let pending = active
+            .filter { $0.status == .pending }
+            .sorted {
+                if $0.explicitCommand != $1.explicitCommand { return $0.explicitCommand && !$1.explicitCommand }
+                return $0.updatedAt > $1.updatedAt
+            }
+
+        let openTasks = active
+            .filter { $0.kind == .task && $0.status != .completed }
+            .sorted { a, b in
+                if (a.pinned ?? false) != (b.pinned ?? false) { return a.pinned == true }
+                if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
+                let da = a.dueDate ?? "9999-12-31"
+                let db = b.dueDate ?? "9999-12-31"
+                if da != db { return da < db }
+                return a.updatedAt > b.updatedAt
+            }
+
+        let todayYmd = DateFormatting.ymdString(referenceDate)
+        let overdueTasksCount = openTasks.filter { task in
+            guard let due = task.dueDate, !due.isEmpty else { return false }
+            return due < todayYmd
+        }.count
+
+        let completedToday = state.actionItems.filter { item in
+            guard item.kind == .task && item.status == .completed else { return false }
+            if let date = DateFormatting.parseISO(item.updatedAt) {
+                return cal.isDate(date, inSameDayAs: referenceDate)
+            }
+            return item.updatedAt.hasPrefix(todayYmd)
+        }.count
+
+        let events = active
+            .filter { $0.kind == .calendarEvent }
+            .sorted { ($0.start ?? "9999") < ($1.start ?? "9999") }
+        let nowPrefix = DateFormatting.localISOString(referenceDate)
+        let nextEvent = events.first(where: { ($0.start ?? "") >= nowPrefix }) ?? events.first
+
+        let staleTitles = state.actionItems
+            .filter { $0.status == .dismissed || $0.status == .undone }
+            .map(\.title)
+        let hasActionableItems = !pending.isEmpty || !openTasks.isEmpty || nextEvent != nil
+        let briefingHeadlineIsFresh: Bool = {
+            guard hasActionableItems,
+                  let briefing = state.dailyBriefing,
+                  !briefing.headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return false
+            }
+            if textMentionsAnyTitle(briefing.headline, titles: staleTitles) {
+                return false
+            }
+            let lower = briefing.headline.lowercased()
+            if pending.isEmpty && (lower.contains("ready to approve") || lower.contains("waiting for review")) {
+                return false
+            }
+            if openTasks.isEmpty && (lower.contains("focus task") || lower.contains("open task") || lower.contains("overdue task")) {
+                return false
+            }
+            return true
+        }()
+
+        let headline: String
+        if briefingHeadlineIsFresh, let briefingHeadline = state.dailyBriefing?.headline {
+            headline = briefingHeadline
+        } else if overdueTasksCount > 0 {
+            headline = "\(overdueTasksCount) overdue task\(overdueTasksCount == 1 ? "" : "s") need attention"
+        } else if !pending.isEmpty {
+            headline = "\(pending.count) item\(pending.count == 1 ? "" : "s") waiting for review"
+        } else if let nextEvent {
+            headline = "Next up: \(nextEvent.title)"
+        } else if !openTasks.isEmpty {
+            headline = "\(openTasks.count) open task\(openTasks.count == 1 ? "" : "s") today"
+        } else {
+            headline = "All clear — tap to capture a thought"
+        }
+
+        return WidgetSnapshot(
+            generatedAt: ISO8601DateFormatter().string(from: referenceDate),
+            autonomyMode: state.preferences.autonomyMode,
+            allowUncertain: state.preferences.allowUncertain,
+            pendingApprovalsCount: pending.count,
+            openTasksCount: openTasks.count,
+            completedTodayCount: completedToday,
+            overdueTasksCount: overdueTasksCount,
+            nextEvent: nextEvent,
+            topTasks: Array(openTasks.prefix(6)),
+            pendingApprovals: Array(pending.prefix(5)),
+            dailyHeadline: headline,
+            recentSessionTitle: state.sessions.first?.title
+        )
+    }
+
+    private func readLocked() -> PersistedState {
+        var state: PersistedState
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? decoder.decode(PersistedState.self, from: data) {
+            state = decoded
+        } else {
+            state = PersistedState()
+        }
+
+        // Migrate any legacy plaintext tokens found on disk into secure Keychain storage
+        // and immediately rewrite the scrubbed JSON so secrets never remain in cleartext.
+        let hadPlaintextSecrets =
+            !(state.cloudSettings.firebaseIdToken ?? "").isEmpty ||
+            !(state.cloudSettings.firebaseRefreshToken ?? "").isEmpty ||
+            !(state.cloudSettings.googleAccessToken ?? "").isEmpty ||
+            !(state.cloudSettings.googleRefreshToken ?? "").isEmpty
+
+        if hadPlaintextSecrets {
+            if let idToken = state.cloudSettings.firebaseIdToken, !idToken.isEmpty {
+                tokenStore.write(idToken, account: TokenAccount.firebaseIdToken)
+            }
+            if let refreshToken = state.cloudSettings.firebaseRefreshToken, !refreshToken.isEmpty {
+                tokenStore.write(refreshToken, account: TokenAccount.firebaseRefreshToken)
+            }
+            if let googleToken = state.cloudSettings.googleAccessToken, !googleToken.isEmpty {
+                tokenStore.write(googleToken, account: TokenAccount.googleAccessToken)
+            }
+            if let googleRefresh = state.cloudSettings.googleRefreshToken, !googleRefresh.isEmpty {
+                tokenStore.write(googleRefresh, account: TokenAccount.googleRefreshToken)
+            }
+            writeScrubbedJSONLocked(state)
+        }
+
+        // Hydrate sensitive tokens from Keychain (falling back to migrated values if backend is unavailable).
+        if let storedId = tokenStore.read(account: TokenAccount.firebaseIdToken) {
+            state.cloudSettings.firebaseIdToken = storedId
+        }
+        if let storedRefresh = tokenStore.read(account: TokenAccount.firebaseRefreshToken) {
+            state.cloudSettings.firebaseRefreshToken = storedRefresh
+        }
+        if let storedGoogle = tokenStore.read(account: TokenAccount.googleAccessToken) {
+            state.cloudSettings.googleAccessToken = storedGoogle
+        }
+        if let storedGoogleRefresh = tokenStore.read(account: TokenAccount.googleRefreshToken) {
+            state.cloudSettings.googleRefreshToken = storedGoogleRefresh
+        }
+        return state
+    }
+
+    private func writeLocked(_ state: PersistedState) {
+        tokenStore.write(state.cloudSettings.firebaseIdToken, account: TokenAccount.firebaseIdToken)
+        tokenStore.write(state.cloudSettings.firebaseRefreshToken, account: TokenAccount.firebaseRefreshToken)
+        tokenStore.write(state.cloudSettings.googleAccessToken, account: TokenAccount.googleAccessToken)
+        tokenStore.write(state.cloudSettings.googleRefreshToken, account: TokenAccount.googleRefreshToken)
+        writeScrubbedJSONLocked(state)
+    }
+
+    private func writeScrubbedJSONLocked(_ state: PersistedState) {
+        var scrubbed = state
+        scrubbed.cloudSettings.firebaseIdToken = nil
+        scrubbed.cloudSettings.firebaseRefreshToken = nil
+        scrubbed.cloudSettings.googleAccessToken = nil
+        scrubbed.cloudSettings.googleRefreshToken = nil
+        guard let data = try? encoder.encode(scrubbed) else { return }
+        #if os(iOS)
+        try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try? data.write(to: fileURL, options: [.atomic])
+        #endif
+    }
+}

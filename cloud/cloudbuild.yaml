@@ -1,0 +1,25 @@
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args: ["build", "-t", "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/meeker-cloud:${SHORT_SHA}", "-t", "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/meeker-cloud:latest", "."]
+  - name: "gcr.io/cloud-builders/docker"
+    args: ["push", "--all-tags", "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/meeker-cloud"]
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    entrypoint: gcloud
+    args:
+      - "run"
+      - "deploy"
+      - "meeker-cloud"
+      - "--image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/meeker-cloud:latest"
+      - "--region=${_REGION}"
+      - "--platform=managed"
+      - "--allow-unauthenticated"
+      - "--service-account=meeker-cloud-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+      - "--set-env-vars=GOOGLE_GENAI_USE_VERTEXAI=true,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},FIREBASE_PROJECT_ID=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=global,GEMINI_MODEL=${_GEMINI_MODEL},VERTEX_AI_LOCATION=${_REGION},ALLOW_SANDBOX_AUTH=false"
+
+substitutions:
+  _REGION: "us-central1"
+  _REPO: "meeker"
+  _GEMINI_MODEL: "gemini-3.8-flash"
+
+images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/meeker-cloud:latest"

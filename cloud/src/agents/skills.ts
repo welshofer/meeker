@@ -1,0 +1,95 @@
+// Skill registry — one entry per kind of structured action item the intent classifier extracts.
+// Prompt criteria and Zod outputSchema are generated from this single source of truth.
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+
+export interface Skill {
+  name: string;
+  arrayDescription: string;
+  description: string;
+  itemSchema: z.ZodObject<z.ZodRawShape>;
+}
+
+const calendarSkill: Skill = {
+  name: "calendarEvents",
+  arrayDescription: "List of calendar events that should be scheduled.",
+  description: `(array of objects) Things that HAPPEN on a timeline — you attend them or they occur over a span of time (appointments, meetings, trips, birthdays). Use a calendar event when the TIME ITSELF matters: either a specific clock time you must be present for ("groomer tomorrow at 9", "dinner with Sam at 7"), OR a whole day/days something occupies even without a clock time ("driving to Yosemite tomorrow", "my sister's birthday Friday"). DO NOT use a calendar event for an action you merely need to finish by some point — that is a task with a dueDate (see #3). DO NOT include vague aspirations. Set "uncertain": true when the commitment, date, or time is vague, else false. Each object must have:
+   - "title": (string) Event summary/title
+   - "description": (string) Event description/context
+   - "allDay": (boolean) true if it spans whole day(s) with no specific clock time; false for timed events.
+   - "start": (string) Start as ISO-8601 (use current local time to resolve relative dates). For all-day events use 00:00.
+   - "end": (string) End as ISO-8601. Default to 30 minutes after start when no duration is implied.
+   - "uncertain": (boolean)
+   - "explicitCommand": (boolean) true ONLY when the speaker directly instructs that this be put on their calendar ("add that to my calendar", "schedule it for 5pm"). Merely mentioning a plan is false.
+   - "sourceText": (string) The exact verbatim words from the transcript that triggered this event.
+   - "speaker": (string) Optional speaker label who mentioned or is participating in this event. Empty string "" if unspecified.`,
+  itemSchema: z.object({
+    title: z.string().describe("Event summary/title"),
+    description: z.string().describe("Event description/context"),
+    start: z.string().describe("Start time as ISO-8601 string"),
+    end: z.string().describe("End time as ISO-8601 string"),
+    uncertain: z.boolean().describe("Whether there is uncertainty about the event commitment or details"),
+    allDay: z.boolean().describe("True if it spans whole day(s) with no specific clock time"),
+    explicitCommand: z.boolean().describe("True only when the speaker directly instructed adding this to their calendar"),
+    sourceText: z.string().describe("Verbatim transcript phrase that triggered this event"),
+    speaker: z.string().optional().describe("Speaker or participant associated with this event"),
+  }),
+};
+
+const tasksSkill: Skill = {
+  name: "tasks",
+  arrayDescription: "Actionable todo checklist items found in the text.",
+  description: `(array of objects) Things you DO and check off — actions you can complete at any time rather than at a fixed clock time ("water the plants", "renew my passport", "email John", "buy groceries"). Actively capture all conversational commitments, obligations, follow-ups, and action items ("I need to...", "I will handle...", "We should follow up with...", "Don't forget to..."). If the action has a deadline, capture it in "dueDate"; if it must happen AT a specific clock time you attend, it is a calendar event. DO NOT include vague moods. Set "uncertain": true when the task or details are vague, else false. Each object must have:
+   - "title": (string) Compact, widget-friendly title of the task
+   - "notes": (string) Any descriptions, sub-items, or context
+   - "dueDate": (string) Deadline as ISO date "YYYY-MM-DD" if bounded; empty string "" if open-ended.
+   - "uncertain": (boolean)
+   - "explicitCommand": (boolean) true ONLY when the speaker directly instructs logging it ("add that to my to-do list", "remind me to..."). Plain statements of intent are false. Also false if they say NOT to add it yet.
+   - "sourceText": (string) The exact verbatim words from the transcript that triggered this task.
+   - "assignee": (string) Optional speaker who committed to or was assigned this task. Empty string "" if unspecified.
+   - "requestedBy": (string) Optional speaker who requested this task. Empty string "" if unspecified.
+GUIDANCE (tasks vs events): prefer a TASK WITH A dueDate over inventing a fake event time.`,
+  itemSchema: z.object({
+    title: z.string().describe("Compact title of the task"),
+    notes: z.string().describe("Any descriptions, sub-items, or context"),
+    uncertain: z.boolean().describe("Whether the task itself or its details are vague or uncertain"),
+    dueDate: z.string().describe("Deadline as ISO date YYYY-MM-DD if bounded, else empty string"),
+    explicitCommand: z.boolean().describe("True only when the speaker directly instructed logging this to their to-do list"),
+    sourceText: z.string().describe("Verbatim transcript phrase that triggered this task"),
+    assignee: z.string().optional().describe("Speaker assigned to or volunteering for this task"),
+    requestedBy: z.string().optional().describe("Speaker who requested or assigned this task"),
+  }),
+};
+
+const searchSkill: Skill = {
+  name: "searchQueries",
+  arrayDescription: "Questions or topics they explicitly mentioned searching or finding info on.",
+  description: `(array of objects) ONLY include searchable, well-defined questions or queries (YES: "best coffee shops in Kyoto", "what is the mileage on a Toyota Sienna"; NO: "what is in my fridge"). Each object must have:
+   - "query": (string) The search query text
+   - "explicitCommand": (boolean) true ONLY when the speaker directly asks for the search to be run ("look that up for me", "search for it", "write a white paper on..."). Passing curiosity is false.
+   - "whitePaper": (boolean) true ONLY when the speaker explicitly asks for a full white paper, formal research paper, or visual report with charts/diagrams ("write a white paper on...", "generate a full research paper with charts on..."). Normal questions are false.
+   - "sourceText": (string) The exact verbatim words from the transcript that triggered this query.`,
+  itemSchema: z.object({
+    query: z.string(),
+    explicitCommand: z.boolean().describe("True only when the speaker directly asked for this search to be run"),
+    whitePaper: z.boolean().optional().describe("True only when the speaker explicitly requested a full white paper or formal visual report"),
+    sourceText: z.string().describe("Verbatim transcript phrase that triggered this query"),
+  }),
+};
+
+// Keep calendar -> tasks -> search order so calendar's "(see #3)" reference holds.
+export const SKILLS: Skill[] = [calendarSkill, tasksSkill, searchSkill];
+
+export function skillSchemaProperties(): Record<string, z.ZodTypeAny> {
+  return Object.fromEntries(
+    SKILLS.map(s => [s.name, z.array(s.itemSchema).describe(s.arrayDescription)]),
+  );
+}
+
+if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
+  const props = skillSchemaProperties();
+  assert.deepEqual(Object.keys(props), ["calendarEvents", "tasks", "searchQueries"]);
+  assert.equal(SKILLS.findIndex(s => s.name === "tasks"), 1);
+  console.log("skills self-check ✓");
+}

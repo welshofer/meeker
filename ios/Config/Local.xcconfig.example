@@ -1,0 +1,7 @@
+// Copy this file to ios/Config/Local.xcconfig (gitignored) and fill in your personal values.
+// Never commit ios/Config/Local.xcconfig or ios/Meeker/Resources/GoogleService-Info.plist.
+//
+// Tip: In Xcode .xcconfig files, write URLs with `/$()/` instead of `//` because `//` starts a comment.
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+MEEKER_DEFAULT_SERVER_URL = https:/$()/your-meeker-cloud-service.run.app
+MEEKER_REVERSED_OAUTH_CLIENT_ID = com.googleusercontent.apps.YOUR-IOS-OAUTH-CLIENT-ID

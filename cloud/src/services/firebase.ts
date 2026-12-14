@@ -1,0 +1,1748 @@
+// Firebase Admin + Firestore data layer with seamless InMemory fallback for local sandbox/tests.
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import crypto from "node:crypto";
+import type { Request, Response, NextFunction } from "express";
+import admin from "firebase-admin";
+import type {
+  ActionItemRecord,
+  ActionPriority,
+  EphemeralSlideMediaToken,
+  PlanPayload,
+  SessionRecord,
+  UserPreferences,
+  WhitePaperAssetBlob,
+  WhitePaperReport,
+  WidgetSnapshot,
+} from "../types";
+import { deriveSessionTitle, isSameItem, safeSeg } from "../utils/server-utils";
+
+export interface MemoryMirrorEntry {
+  id: string;
+  userId: string;
+  sessionId: string;
+  text: string;
+  author: string;
+  timestamp: string;
+}
+
+export interface SyncPlanOptions {
+  reconcileEdits?: boolean;
+  transcriptText?: string;
+}
+
+export interface SyncPlanResult {
+  items: ActionItemRecord[];
+  prunedExternal: ActionItemRecord[];
+  refinedExternal: ActionItemRecord[];
+}
+
+export interface AccountMergeResult {
+  sessionsMerged: number;
+  actionsMerged: number;
+  reportsMerged: number;
+  assetsMerged: number;
+  memoriesMerged: number;
+}
+
+export interface DataStore {
+  readonly backend: "firestore" | "memory";
+  upsertSession(session: SessionRecord): Promise<SessionRecord>;
+  updateSession(
+    userId: string,
+    sessionId: string,
+    patch: Partial<Pick<SessionRecord, "title" | "ideasSummary" | "liveSummary" | "rawText" | "correctedText" | "wordCount" | "actionItemIds">>,
+  ): Promise<SessionRecord | null>;
+  listSessions(userId: string, limit?: number): Promise<SessionRecord[]>;
+  getSession(userId: string, sessionId: string): Promise<SessionRecord | null>;
+  deleteSession(userId: string, sessionId: string): Promise<void>;
+
+  syncPlanActionItems(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<ActionItemRecord[]>;
+  syncPlanActionItemsDetailed(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<SyncPlanResult>;
+  listActionItems(userId: string, filter?: { status?: string; kind?: string; sessionId?: string }): Promise<ActionItemRecord[]>;
+  getActionItem(userId: string, itemId: string): Promise<ActionItemRecord | null>;
+  upsertActionItem(item: ActionItemRecord): Promise<ActionItemRecord>;
+  updateActionItem(userId: string, itemId: string, patch: Partial<ActionItemRecord>): Promise<ActionItemRecord | null>;
+  deleteActionItem(userId: string, itemId: string): Promise<void>;
+
+  getPreferences(userId: string): Promise<UserPreferences>;
+  updatePreferences(userId: string, patch: Partial<UserPreferences>): Promise<UserPreferences>;
+
+  saveMemoryMirror(entry: MemoryMirrorEntry): Promise<void>;
+  deleteMemoryMirror(userId: string, sessionId: string): Promise<void>;
+  searchMemoryMirror(userId: string, query: string, limit?: number): Promise<MemoryMirrorEntry[]>;
+
+  upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport>;
+  getWhitePaperReport(userId: string, reportId: string): Promise<WhitePaperReport | null>;
+  listWhitePaperReports(userId: string, limit?: number): Promise<WhitePaperReport[]>;
+  deleteWhitePaperReport(userId: string, reportId: string): Promise<void>;
+  saveWhitePaperAssetBlob(userId: string, reportId: string, blob: WhitePaperAssetBlob): Promise<void>;
+  getWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<WhitePaperAssetBlob | null>;
+
+  saveEphemeralSlideMediaToken(entry: EphemeralSlideMediaToken): Promise<void>;
+  getEphemeralSlideMediaToken(token: string): Promise<EphemeralSlideMediaToken | null>;
+  deleteEphemeralSlideMediaToken(token: string): Promise<void>;
+
+  mergeAccountData(fromUserId: string, toUserId: string): Promise<AccountMergeResult>;
+
+  buildWidgetSnapshot(userId: string): Promise<WidgetSnapshot>;
+}
+
+export const defaultPreferences = (): UserPreferences => ({
+  autonomyMode: "consent",
+  allowUncertain: false,
+  enableDiarization: false,
+  maxSpeakers: 2,
+  syncAppleCalendar: true,
+  syncAppleReminders: true,
+  enableHaptics: true,
+  reportStyle: "editorial",
+  timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Los_Angeles",
+  updatedAt: new Date().toISOString(),
+});
+
+const PRIORITY_RANK: Record<ActionPriority, number> = {
+  low: 0,
+  normal: 1,
+  high: 2,
+  urgent: 3,
+};
+
+export function inferPriorityFromText(text: string): ActionPriority {
+  const lower = (text || "").toLowerCase();
+  if (/\b(urgent|asap|emergency|immediately|critical|right now)\b/.test(lower)) return "urgent";
+  if (/\b(important|priority|deadline|must|crucial|high priority)\b/.test(lower)) return "high";
+  if (/\b(someday|whenever|eventually|low priority|maybe later)\b/.test(lower)) return "low";
+  return "normal";
+}
+
+const EDIT_STOPWORDS = new Set([
+  "a", "an", "the", "my", "our", "your", "this", "that", "some", "it", "to", "of", "for", "and",
+  "on", "at", "in", "with", "about", "me", "i", "we", "need", "should", "remind", "schedule",
+  "add", "put", "calendar", "task", "todo", "please", "today", "tomorrow", "up", "out", "get",
+]);
+
+function significantTokens(text?: string): string[] {
+  const cleaned = (text || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
+  const kept = cleaned.filter(w => w.length >= 2 && !EDIT_STOPWORDS.has(w));
+  return kept.length > 0 ? kept : cleaned;
+}
+
+/**
+ * Returns true when an existing item's distinctive title words are still substantially represented
+ * in the edited transcript. Used during `reconcileEdits` so editing away a misheard phrase
+ * (e.g. "call frog" -> "call Frank") prunes the obsolete auto-created item instead of leaving
+ * ghost tasks/events behind, while preserving legitimate items if the LLM omits them by mistake.
+ */
+export function itemStillSupportedByTranscript(item: Pick<ActionItemRecord, "title" | "sourceText">, transcriptText: string): boolean {
+  const editedNorm = (transcriptText || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  if (!editedNorm) return false;
+  const editedWords = new Set(editedNorm.split(" ").filter(Boolean));
+  const titleTokens = significantTokens(item.title);
+  if (titleTokens.length === 0) return false;
+  const matchedCount = titleTokens.filter(t => editedWords.has(t) || (t.length >= 4 && editedNorm.includes(t))).length;
+  const threshold = titleTokens.length <= 2 ? 1.0 : 0.75;
+  return matchedCount / titleTokens.length >= threshold;
+}
+
+function didRefinableFieldsChange(before: ActionItemRecord, after: ActionItemRecord): boolean {
+  return (
+    before.title !== after.title ||
+    before.notes !== after.notes ||
+    (before.start || "") !== (after.start || "") ||
+    (before.end || "") !== (after.end || "") ||
+    Boolean(before.allDay) !== Boolean(after.allDay) ||
+    (before.dueDate || "") !== (after.dueDate || "")
+  );
+}
+
+// Merge newly extracted plan items into existing durable ActionItemRecords without duplicating settled items.
+function mergePlanIntoActionItems(
+  userId: string,
+  sessionId: string,
+  plan: PlanPayload,
+  existingForSession: ActionItemRecord[],
+  options?: SyncPlanOptions,
+): SyncPlanResult {
+  const now = new Date().toISOString();
+  const out: ActionItemRecord[] = [];
+  const claimed = new Set<string>();
+  const prunedExternal: ActionItemRecord[] = [];
+  const refinedExternal: ActionItemRecord[] = [];
+
+  const upsertFrom = (
+    kind: ActionItemRecord["kind"],
+    listKey: "calendarEvents" | "tasks" | "searchQueries",
+    candidate: Record<string, any>,
+    title: string,
+    notes: string,
+  ) => {
+    const match = existingForSession.find(
+      ex => ex.kind === kind && !claimed.has(ex.id) && isSameItem(listKey, ex, candidate),
+    );
+    if (match) claimed.add(match.id);
+    const settled = match && match.status !== "pending";
+    const refinable = match && (match.status === "scheduled" || match.status === "created");
+
+    const record: ActionItemRecord = match
+      ? {
+          ...match,
+          ...(settled && !refinable
+            ? {}
+            : {
+                title: title || match.title,
+                notes: notes || match.notes,
+                start: candidate.start ?? match.start,
+                end: candidate.end ?? match.end,
+                allDay: candidate.allDay ?? match.allDay,
+                timeZone: candidate.timeZone ?? match.timeZone,
+                dueDate: candidate.dueDate || match.dueDate,
+                uncertain: Boolean(candidate.uncertain),
+                explicitCommand: Boolean(candidate.explicitCommand),
+                sourceText: candidate.sourceText ?? match.sourceText,
+                speaker: candidate.speaker ?? match.speaker,
+                assignee: candidate.assignee ?? match.assignee,
+                requestedBy: candidate.requestedBy ?? match.requestedBy,
+              }),
+          updatedAt: now,
+        }
+      : {
+          id: candidate.id || `act_${crypto.randomUUID().slice(0, 12)}`,
+          userId,
+          sessionId,
+          kind,
+          title,
+          notes,
+          status: "pending",
+          start: candidate.start,
+          end: candidate.end,
+          allDay: candidate.allDay,
+          timeZone: candidate.timeZone,
+          dueDate: candidate.dueDate || undefined,
+          uncertain: Boolean(candidate.uncertain),
+          explicitCommand: Boolean(candidate.explicitCommand),
+          sourceText: candidate.sourceText,
+          speaker: candidate.speaker,
+          assignee: candidate.assignee,
+          requestedBy: candidate.requestedBy,
+          priority: kind === "task" ? (candidate.priority ?? inferPriorityFromText(`${title} ${candidate.sourceText || ""}`)) : undefined,
+          createdAt: now,
+          updatedAt: now,
+        };
+    if (match && refinable && didRefinableFieldsChange(match, record)) {
+      refinedExternal.push(record);
+    }
+    if (!out.some(o => o.kind === kind && isSameItem(listKey, o, record))) out.push(record);
+  };
+
+  for (const evt of plan.calendarEvents || []) {
+    if (evt?.title?.trim()) upsertFrom("calendarEvent", "calendarEvents", evt, evt.title.trim(), evt.description || "");
+  }
+  for (const task of plan.tasks || []) {
+    if (task?.title?.trim()) upsertFrom("task", "tasks", task, task.title.trim(), task.notes || "");
+  }
+  for (const q of plan.searchQueries || []) {
+    if (q?.query?.trim()) {
+      upsertFrom("searchQuery", "searchQueries", { ...q, title: q.query.trim() }, q.query.trim(), "");
+    }
+  }
+
+  // Carry settled items that fell out of the classifier window so Undo/History stay intact —
+  // EXCEPT during explicit transcript edit reconciliation (`reconcileEdits: true`), where any
+  // uncompleted created/scheduled item whose words were edited out of the transcript is dismissed
+  // and queued for Google Calendar/Tasks cleanup.
+  const shouldReconcileEdits = Boolean(options?.reconcileEdits && typeof options.transcriptText === "string");
+  for (const ex of existingForSession) {
+    if (ex.status === "pending" || claimed.has(ex.id)) continue;
+    if (
+      shouldReconcileEdits &&
+      (ex.status === "created" || ex.status === "scheduled") &&
+      !itemStillSupportedByTranscript(ex, options!.transcriptText!)
+    ) {
+      if (ex.externalId) prunedExternal.push(ex);
+      out.push({
+        ...ex,
+        status: "dismissed",
+        externalId: undefined,
+        updatedAt: now,
+      });
+      continue;
+    }
+    out.push(ex);
+  }
+  return { items: out, prunedExternal, refinedExternal };
+}
+
+export function localIsoMinuteForTimeZone(date: Date, timeZone?: string): string {
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).formatToParts(date);
+      const get = (t: string) => parts.find(p => p.type === t)?.value;
+      const y = get("year"), m = get("month"), d = get("day"), h = get("hour"), min = get("minute");
+      if (y && m && d && h && min) return `${y}-${m}-${d}T${h}:${min}`;
+    } catch {
+      // Fall back to UTC if user stored an unrecognized IANA timezone.
+    }
+  }
+  return date.toISOString().slice(0, 16);
+}
+
+function localYmdForTimeZone(date: Date, timeZone?: string): string {
+  return localIsoMinuteForTimeZone(date, timeZone).slice(0, 10);
+}
+
+function assembleWidgetSnapshot(
+  prefs: UserPreferences,
+  items: ActionItemRecord[],
+  sessions: SessionRecord[],
+): WidgetSnapshot {
+  const now = new Date();
+  const todayYmd = localYmdForTimeZone(now, prefs.timeZone);
+
+  const active = items.filter(i => i.status !== "dismissed" && i.status !== "undone");
+  const pendingApprovals = active
+    .filter(i => i.status === "pending")
+    .sort((a, b) => Number(b.explicitCommand) - Number(a.explicitCommand) || b.updatedAt.localeCompare(a.updatedAt));
+
+  const openTasks = active
+    .filter(i => i.kind === "task" && i.status !== "completed")
+    .sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      const pA = PRIORITY_RANK[a.priority ?? "normal"];
+      const pB = PRIORITY_RANK[b.priority ?? "normal"];
+      if (pA !== pB) return pB - pA;
+      if (a.dueDate && b.dueDate) return a.dueDate.localeCompare(b.dueDate);
+      if (a.dueDate) return -1;
+      if (b.dueDate) return 1;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+
+  const overdueTasksCount = openTasks.filter(
+    i => Boolean(i.dueDate && i.dueDate.slice(0, 10) < todayYmd),
+  ).length;
+
+  const completedTodayCount = items.filter(
+    i => i.kind === "task" && i.status === "completed" && i.updatedAt.startsWith(todayYmd),
+  ).length;
+
+  const nowLocalMinute = localIsoMinuteForTimeZone(now, prefs.timeZone);
+  const upcomingEvents = active
+    .filter(i => i.kind === "calendarEvent" && i.start && i.start.slice(0, 16) >= nowLocalMinute)
+    .sort((a, b) => (a.start || "").localeCompare(b.start || ""));
+
+  const nextEvent = upcomingEvents[0] ?? active.find(i => i.kind === "calendarEvent") ?? null;
+  const recentSession = sessions[0];
+
+  const headline = overdueTasksCount > 0
+    ? `${overdueTasksCount} overdue task${overdueTasksCount === 1 ? "" : "s"} need attention`
+    : pendingApprovals.length > 0
+      ? `${pendingApprovals.length} item${pendingApprovals.length === 1 ? "" : "s"} waiting for review`
+      : nextEvent
+        ? `Next up: ${nextEvent.title}`
+        : openTasks.length > 0
+          ? `${openTasks.length} open task${openTasks.length === 1 ? "" : "s"} today`
+          : "All clear — tap to capture a thought";
+
+  return {
+    generatedAt: now.toISOString(),
+    autonomyMode: prefs.autonomyMode,
+    allowUncertain: prefs.allowUncertain,
+    pendingApprovalsCount: pendingApprovals.length,
+    openTasksCount: openTasks.length,
+    completedTodayCount,
+    overdueTasksCount,
+    nextEvent,
+    topTasks: openTasks.slice(0, 6),
+    pendingApprovals: pendingApprovals.slice(0, 5),
+    dailyHeadline: headline,
+    recentSessionTitle: recentSession?.title,
+  };
+}
+
+// ---- InMemory Store (Local Dev & Self-Checks) ------------------------------
+
+export class InMemoryStore implements DataStore {
+  readonly backend = "memory" as const;
+  private sessions = new Map<string, SessionRecord>();
+  private actions = new Map<string, ActionItemRecord>();
+  private prefs = new Map<string, UserPreferences>();
+  private memories: MemoryMirrorEntry[] = [];
+  private reports = new Map<string, WhitePaperReport>();
+  private reportAssets = new Map<string, WhitePaperAssetBlob>();
+  private slideMediaTokens = new Map<string, EphemeralSlideMediaToken>();
+
+  private sk = (u: string, id: string) => `${u}::${id}`;
+  private ak = (u: string, reportId: string, assetId: string) => `${u}::${reportId}::${assetId}`;
+
+  async upsertSession(session: SessionRecord): Promise<SessionRecord> {
+    const clean: SessionRecord = {
+      ...session,
+      title: session.title || deriveSessionTitle(session.rawText, session.ideasSummary),
+      updatedAt: new Date().toISOString(),
+    };
+    this.sessions.set(this.sk(session.userId, session.id), clean);
+    return clean;
+  }
+
+  async updateSession(
+    userId: string,
+    sessionId: string,
+    patch: Partial<Pick<SessionRecord, "title" | "ideasSummary" | "liveSummary" | "rawText" | "correctedText" | "wordCount" | "actionItemIds">>,
+  ): Promise<SessionRecord | null> {
+    const cur = this.sessions.get(this.sk(userId, sessionId));
+    if (!cur) return null;
+    const next: SessionRecord = {
+      ...cur,
+      ...patch,
+      id: cur.id,
+      userId: cur.userId,
+      updatedAt: new Date().toISOString(),
+    };
+    this.sessions.set(this.sk(userId, sessionId), next);
+    return next;
+  }
+
+  async listSessions(userId: string, limit = 50): Promise<SessionRecord[]> {
+    return [...this.sessions.values()]
+      .filter(s => s.userId === userId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, limit);
+  }
+
+  async getSession(userId: string, sessionId: string): Promise<SessionRecord | null> {
+    return this.sessions.get(this.sk(userId, sessionId)) ?? null;
+  }
+
+  async deleteSession(userId: string, sessionId: string): Promise<void> {
+    this.sessions.delete(this.sk(userId, sessionId));
+  }
+
+  async syncPlanActionItems(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<ActionItemRecord[]> {
+    const res = await this.syncPlanActionItemsDetailed(userId, sessionId, plan, options);
+    return res.items;
+  }
+
+  async syncPlanActionItemsDetailed(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<SyncPlanResult> {
+    const existing = [...this.actions.values()].filter(a => a.userId === userId && a.sessionId === sessionId);
+    const result = mergePlanIntoActionItems(userId, sessionId, plan, existing, options);
+    const keepIds = new Set(result.items.map(m => m.id));
+    for (const ex of existing) {
+      if (!keepIds.has(ex.id) && ex.status === "pending") this.actions.delete(this.sk(userId, ex.id));
+    }
+    for (const item of result.items) this.actions.set(this.sk(userId, item.id), item);
+    return result;
+  }
+
+  async listActionItems(
+    userId: string,
+    filter?: { status?: string; kind?: string; sessionId?: string },
+  ): Promise<ActionItemRecord[]> {
+    return [...this.actions.values()]
+      .filter(a =>
+        a.userId === userId &&
+        (!filter?.status || a.status === filter.status) &&
+        (!filter?.kind || a.kind === filter.kind) &&
+        (!filter?.sessionId || a.sessionId === filter.sessionId),
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async getActionItem(userId: string, itemId: string): Promise<ActionItemRecord | null> {
+    return this.actions.get(this.sk(userId, itemId)) ?? null;
+  }
+
+  async upsertActionItem(item: ActionItemRecord): Promise<ActionItemRecord> {
+    this.actions.set(this.sk(item.userId, item.id), item);
+    return item;
+  }
+
+  async updateActionItem(userId: string, itemId: string, patch: Partial<ActionItemRecord>): Promise<ActionItemRecord | null> {
+    const cur = this.actions.get(this.sk(userId, itemId));
+    if (!cur) return null;
+    const next: ActionItemRecord = { ...cur, ...patch, id: cur.id, userId: cur.userId, updatedAt: new Date().toISOString() };
+    this.actions.set(this.sk(userId, itemId), next);
+    return next;
+  }
+
+  async deleteActionItem(userId: string, itemId: string): Promise<void> {
+    this.actions.delete(this.sk(userId, itemId));
+  }
+
+  async getPreferences(userId: string): Promise<UserPreferences> {
+    let p = this.prefs.get(userId);
+    if (!p) {
+      p = defaultPreferences();
+      this.prefs.set(userId, p);
+    }
+    return p;
+  }
+
+  async updatePreferences(userId: string, patch: Partial<UserPreferences>): Promise<UserPreferences> {
+    const cur = await this.getPreferences(userId);
+    const next: UserPreferences = { ...cur, ...patch, updatedAt: new Date().toISOString() };
+    this.prefs.set(userId, next);
+    return next;
+  }
+
+  async saveMemoryMirror(entry: MemoryMirrorEntry): Promise<void> {
+    const idx = this.memories.findIndex(
+      m => m.userId === entry.userId && (m.id === entry.id || m.sessionId === entry.sessionId),
+    );
+    if (idx >= 0) this.memories[idx] = entry;
+    else this.memories.unshift(entry);
+  }
+
+  async deleteMemoryMirror(userId: string, sessionId: string): Promise<void> {
+    this.memories = this.memories.filter(
+      m => !(m.userId === userId && (m.sessionId === sessionId || m.id === sessionId)),
+    );
+  }
+
+  async searchMemoryMirror(userId: string, query: string, limit = 8): Promise<MemoryMirrorEntry[]> {
+    const terms = query.toLowerCase().split(/\s+/).filter(t => t.length >= 3);
+    return this.memories
+      .filter(m => m.userId === userId)
+      .map(m => {
+        const lower = m.text.toLowerCase();
+        const score = terms.reduce((acc, t) => acc + (lower.includes(t) ? 1 : 0), 0);
+        return { m, score };
+      })
+      .filter(x => x.score > 0 || !terms.length)
+      .sort((a, b) => b.score - a.score || b.m.timestamp.localeCompare(a.m.timestamp))
+      .slice(0, limit)
+      .map(x => x.m);
+  }
+
+  async upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport> {
+    const clean: WhitePaperReport = { ...report, updatedAt: new Date().toISOString() };
+    this.reports.set(this.sk(report.userId, report.id), clean);
+    return clean;
+  }
+
+  async getWhitePaperReport(userId: string, reportId: string): Promise<WhitePaperReport | null> {
+    return this.reports.get(this.sk(userId, reportId)) ?? null;
+  }
+
+  async listWhitePaperReports(userId: string, limit = 30): Promise<WhitePaperReport[]> {
+    return [...this.reports.values()]
+      .filter(r => r.userId === userId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, limit);
+  }
+
+  async deleteWhitePaperReport(userId: string, reportId: string): Promise<void> {
+    this.reports.delete(this.sk(userId, reportId));
+    const prefix = `${userId}::${reportId}::`;
+    for (const k of [...this.reportAssets.keys()]) {
+      if (k.startsWith(prefix)) this.reportAssets.delete(k);
+    }
+  }
+
+  async saveWhitePaperAssetBlob(userId: string, reportId: string, blob: WhitePaperAssetBlob): Promise<void> {
+    this.reportAssets.set(this.ak(userId, reportId, blob.assetId), {
+      ...blob,
+      data: Buffer.from(blob.data),
+    });
+  }
+
+  async getWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<WhitePaperAssetBlob | null> {
+    return this.reportAssets.get(this.ak(userId, reportId, assetId)) ?? null;
+  }
+
+  async saveEphemeralSlideMediaToken(entry: EphemeralSlideMediaToken): Promise<void> {
+    this.slideMediaTokens.set(entry.token, { ...entry });
+  }
+
+  async getEphemeralSlideMediaToken(token: string): Promise<EphemeralSlideMediaToken | null> {
+    const entry = this.slideMediaTokens.get(token);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      this.slideMediaTokens.delete(token);
+      return null;
+    }
+    return entry;
+  }
+
+  async deleteEphemeralSlideMediaToken(token: string): Promise<void> {
+    this.slideMediaTokens.delete(token);
+  }
+
+  async mergeAccountData(fromUserId: string, toUserId: string): Promise<AccountMergeResult> {
+    const out: AccountMergeResult = {
+      sessionsMerged: 0,
+      actionsMerged: 0,
+      reportsMerged: 0,
+      assetsMerged: 0,
+      memoriesMerged: 0,
+    };
+    if (!fromUserId || !toUserId || fromUserId === toUserId) return out;
+
+    for (const s of [...this.sessions.values()].filter(x => x.userId === fromUserId)) {
+      const targetKey = this.sk(toUserId, s.id);
+      const ex = this.sessions.get(targetKey);
+      if (!ex || (s.updatedAt || "") > (ex.updatedAt || "")) {
+        this.sessions.set(targetKey, { ...s, userId: toUserId });
+        out.sessionsMerged++;
+      }
+    }
+    for (const a of [...this.actions.values()].filter(x => x.userId === fromUserId)) {
+      const targetKey = this.sk(toUserId, a.id);
+      const ex = this.actions.get(targetKey);
+      // Monotonic dismissal: never let a stale non-dismissed copy overwrite an already-dismissed action.
+      if (ex?.status === "dismissed") continue;
+      if (!ex || a.status === "dismissed" || (a.updatedAt || "") > (ex.updatedAt || "")) {
+        this.actions.set(targetKey, { ...a, userId: toUserId });
+        out.actionsMerged++;
+      }
+    }
+    for (const m of this.memories.filter(x => x.userId === fromUserId)) {
+      const exists = this.memories.some(x => x.userId === toUserId && x.id === m.id);
+      if (!exists) {
+        this.memories.push({ ...m, userId: toUserId });
+        out.memoriesMerged++;
+      }
+    }
+    for (const r of [...this.reports.values()].filter(x => x.userId === fromUserId)) {
+      const targetKey = this.sk(toUserId, r.id);
+      const ex = this.reports.get(targetKey);
+      if (!ex || (r.updatedAt || "") > (ex.updatedAt || "")) {
+        this.reports.set(targetKey, { ...r, userId: toUserId });
+        out.reportsMerged++;
+      }
+      const prefix = `${fromUserId}::${r.id}::`;
+      for (const [k, blob] of [...this.reportAssets.entries()]) {
+        if (!k.startsWith(prefix)) continue;
+        const dstKey = this.ak(toUserId, r.id, blob.assetId);
+        if (!this.reportAssets.has(dstKey)) {
+          this.reportAssets.set(dstKey, { ...blob, data: Buffer.from(blob.data) });
+          out.assetsMerged++;
+        }
+      }
+    }
+    return out;
+  }
+
+  async buildWidgetSnapshot(userId: string): Promise<WidgetSnapshot> {
+    const [prefs, items, sessions] = await Promise.all([
+      this.getPreferences(userId),
+      this.listActionItems(userId),
+      this.listSessions(userId, 5),
+    ]);
+    return assembleWidgetSnapshot(prefs, items, sessions);
+  }
+}
+
+export function briefSlidesReportIdForItem(actionItemId: string): string {
+  const safe = String(actionItemId || "item").replace(/[^A-Za-z0-9_-]/g, "_");
+  return `slides_${safe}`.slice(0, 64);
+}
+
+function hasActiveOrCompletedSlides(report?: WhitePaperReport): boolean {
+  if (!report) return false;
+  if (
+    report.googleSlidesStatus === "queued"
+    || report.googleSlidesStatus === "planning"
+    || report.googleSlidesStatus === "illustrating"
+    || report.googleSlidesStatus === "building"
+  ) {
+    return true;
+  }
+  return Boolean(
+    report.googleSlidesUrl?.trim()
+    && (!report.googleSlidesStatus || report.googleSlidesStatus === "completed"),
+  );
+}
+
+function hasActiveOrCompletedAudio(report?: WhitePaperReport): boolean {
+  if (!report) return false;
+  if (
+    report.fullAudioStatus === "queued"
+    || report.fullAudioStatus === "synthesizing"
+    || report.fullAudioStatus === "encoding"
+  ) {
+    return true;
+  }
+  return report.fullAudioStatus === "completed" && Boolean(report.fullAudioAssetId);
+}
+
+/**
+ * Enriches active `searchQuery` action items with rendered artifact metadata (Google Slides,
+ * Google Docs, Full Paper Audio) from their associated `WhitePaperReport` records so clients
+ * immediately render artifact pills even for reports created before artifact mirroring existed.
+ */
+export function hydrateResearchArtifacts(
+  items: ActionItemRecord[],
+  reports: WhitePaperReport[],
+): ActionItemRecord[] {
+  if (!items.length || !reports.length) return items;
+
+  const byId = new Map<string, WhitePaperReport>();
+  const primaryByActionId = new Map<string, WhitePaperReport>();
+  const briefSlidesByActionId = new Map<string, WhitePaperReport>();
+
+  for (const r of reports) {
+    byId.set(r.id, r);
+    if (!r.actionItemId) continue;
+    if (r.id.startsWith("slides_")) {
+      const prev = briefSlidesByActionId.get(r.actionItemId);
+      if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
+        briefSlidesByActionId.set(r.actionItemId, r);
+      }
+    } else {
+      const prev = primaryByActionId.get(r.actionItemId);
+      if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
+        primaryByActionId.set(r.actionItemId, r);
+      }
+    }
+  }
+
+  return items.map(item => {
+    if (item.kind !== "searchQuery" || item.status === "dismissed" || item.status === "undone") {
+      return item;
+    }
+    const primary = (item.whitePaperId ? byId.get(item.whitePaperId) : undefined)
+      ?? primaryByActionId.get(item.id);
+    const briefSlides = byId.get(briefSlidesReportIdForItem(item.id))
+      ?? briefSlidesByActionId.get(item.id);
+
+    if (!primary && !briefSlides) return item;
+
+    const patch: Partial<ActionItemRecord> = {};
+
+    const docUrl = primary?.googleDocUrl?.trim() || briefSlides?.googleDocUrl?.trim() || item.googleDocUrl;
+    if (docUrl) patch.googleDocUrl = docUrl;
+
+    const slidesSrc = hasActiveOrCompletedSlides(primary)
+      ? primary
+      : hasActiveOrCompletedSlides(briefSlides)
+        ? briefSlides
+        : undefined;
+    if (slidesSrc) {
+      if (slidesSrc.googleSlidesUrl) patch.googleSlidesUrl = slidesSrc.googleSlidesUrl;
+      patch.googleSlidesStatus = slidesSrc.googleSlidesStatus ?? (slidesSrc.googleSlidesUrl ? "completed" : undefined);
+      if (slidesSrc.googleSlidesProgress !== undefined) patch.googleSlidesProgress = slidesSrc.googleSlidesProgress;
+      if (slidesSrc.googleSlidesCount !== undefined) patch.googleSlidesCount = slidesSrc.googleSlidesCount;
+    }
+
+    if (hasActiveOrCompletedAudio(primary) && primary) {
+      patch.fullAudioStatus = primary.fullAudioStatus;
+      if (primary.fullAudioProgress !== undefined) patch.fullAudioProgress = primary.fullAudioProgress;
+      if (primary.fullAudioDurationSeconds !== undefined) {
+        patch.fullAudioDurationSeconds = primary.fullAudioDurationSeconds;
+      }
+    }
+
+    if (Object.keys(patch).length === 0) return item;
+    return { ...item, ...patch };
+  });
+}
+
+export function planChunkBatchRanges(
+  chunkCount: number,
+  maxChunksPerBatch = 4,
+): Array<{ start: number; end: number }> {
+  const safeTotal = Math.max(0, Math.floor(chunkCount));
+  const step = Math.max(1, Math.floor(maxChunksPerBatch));
+  const out: Array<{ start: number; end: number }> = [];
+  for (let start = 0; start < safeTotal; start += step) {
+    out.push({ start, end: Math.min(safeTotal, start + step) });
+  }
+  return out;
+}
+
+// ---- Cloud Firestore Store (Production Cloud Run + Firebase) ---------------
+
+export class FirestoreStore implements DataStore {
+  readonly backend = "firestore" as const;
+  constructor(private readonly db: FirebaseFirestore.Firestore) {}
+
+  private userRef(userId: string) {
+    return this.db.collection("users").doc(safeSeg(userId, "default_user"));
+  }
+
+  async upsertSession(session: SessionRecord): Promise<SessionRecord> {
+    const clean: SessionRecord = {
+      ...session,
+      title: session.title || deriveSessionTitle(session.rawText, session.ideasSummary),
+      updatedAt: new Date().toISOString(),
+    };
+    // Full overwrite (not merge) ensures cleared optional fields like stale correctedText do not persist.
+    await this.userRef(session.userId).collection("sessions").doc(safeSeg(session.id, "session")).set(clean);
+    return clean;
+  }
+
+  async updateSession(
+    userId: string,
+    sessionId: string,
+    patch: Partial<Pick<SessionRecord, "title" | "ideasSummary" | "liveSummary" | "rawText" | "correctedText" | "wordCount" | "actionItemIds">>,
+  ): Promise<SessionRecord | null> {
+    const ref = this.userRef(userId).collection("sessions").doc(safeSeg(sessionId, "session"));
+    const doc = await ref.get();
+    if (!doc.exists) return null;
+    const cur = doc.data() as SessionRecord;
+    const next: SessionRecord = {
+      ...cur,
+      ...patch,
+      id: cur.id,
+      userId: cur.userId,
+      updatedAt: new Date().toISOString(),
+    };
+    await ref.set(next);
+    return next;
+  }
+
+  async listSessions(userId: string, limit = 50): Promise<SessionRecord[]> {
+    const snap = await this.userRef(userId).collection("sessions").orderBy("updatedAt", "desc").limit(limit).get();
+    return snap.docs.map(d => d.data() as SessionRecord);
+  }
+
+  async getSession(userId: string, sessionId: string): Promise<SessionRecord | null> {
+    const doc = await this.userRef(userId).collection("sessions").doc(safeSeg(sessionId, "session")).get();
+    return doc.exists ? (doc.data() as SessionRecord) : null;
+  }
+
+  async deleteSession(userId: string, sessionId: string): Promise<void> {
+    await this.userRef(userId).collection("sessions").doc(safeSeg(sessionId, "session")).delete();
+  }
+
+  async syncPlanActionItems(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<ActionItemRecord[]> {
+    const res = await this.syncPlanActionItemsDetailed(userId, sessionId, plan, options);
+    return res.items;
+  }
+
+  async syncPlanActionItemsDetailed(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<SyncPlanResult> {
+    const col = this.userRef(userId).collection("actionItems");
+    const snap = await col.where("sessionId", "==", sessionId).get();
+    const existing = snap.docs.map(d => d.data() as ActionItemRecord);
+    const result = mergePlanIntoActionItems(userId, sessionId, plan, existing, options);
+
+    const keepIds = new Set(result.items.map(m => m.id));
+    const ops: Array<(batch: FirebaseFirestore.WriteBatch) => void> = [];
+    for (const ex of existing) {
+      if (!keepIds.has(ex.id) && ex.status === "pending") {
+        ops.push(b => b.delete(col.doc(ex.id)));
+      }
+    }
+    for (const item of result.items) {
+      // Full document write guarantees cleared optional fields like externalId are removed.
+      ops.push(b => b.set(col.doc(item.id), item));
+    }
+    // Chunk commits under Firestore's 500-op WriteBatch hard limit.
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+      const batch = this.db.batch();
+      for (const op of ops.slice(i, i + CHUNK_SIZE)) op(batch);
+      await batch.commit();
+    }
+    return result;
+  }
+
+  async listActionItems(
+    userId: string,
+    filter?: { status?: string; kind?: string; sessionId?: string },
+  ): Promise<ActionItemRecord[]> {
+    let q: FirebaseFirestore.Query = this.userRef(userId).collection("actionItems");
+    const hasFilter = Boolean(filter?.sessionId || filter?.kind || filter?.status);
+    if (filter?.sessionId) q = q.where("sessionId", "==", filter.sessionId);
+    if (filter?.kind) q = q.where("kind", "==", filter.kind);
+    if (filter?.status) q = q.where("status", "==", filter.status);
+    if (!hasFilter) {
+      // Single-field orderBy uses Firestore's automatic index.
+      const snap = await q.orderBy("updatedAt", "desc").limit(200).get();
+      return snap.docs.map(d => d.data() as ActionItemRecord);
+    }
+    // Avoid requiring multi-field composite indexes for arbitrary filter combinations.
+    const snap = await q.limit(250).get();
+    return snap.docs
+      .map(d => d.data() as ActionItemRecord)
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+  }
+
+  async getActionItem(userId: string, itemId: string): Promise<ActionItemRecord | null> {
+    const doc = await this.userRef(userId).collection("actionItems").doc(safeSeg(itemId, "item")).get();
+    return doc.exists ? (doc.data() as ActionItemRecord) : null;
+  }
+
+  async upsertActionItem(item: ActionItemRecord): Promise<ActionItemRecord> {
+    await this.userRef(item.userId).collection("actionItems").doc(safeSeg(item.id, "item")).set(item, { merge: true });
+    return item;
+  }
+
+  async updateActionItem(userId: string, itemId: string, patch: Partial<ActionItemRecord>): Promise<ActionItemRecord | null> {
+    const ref = this.userRef(userId).collection("actionItems").doc(safeSeg(itemId, "item"));
+    const doc = await ref.get();
+    if (!doc.exists) return null;
+    const cur = doc.data() as ActionItemRecord;
+    const next: ActionItemRecord = { ...cur, ...patch, id: cur.id, userId: cur.userId, updatedAt: new Date().toISOString() };
+    await ref.set(next);
+    return next;
+  }
+
+  async deleteActionItem(userId: string, itemId: string): Promise<void> {
+    await this.userRef(userId).collection("actionItems").doc(safeSeg(itemId, "item")).delete();
+  }
+
+  async getPreferences(userId: string): Promise<UserPreferences> {
+    const doc = await this.userRef(userId).collection("settings").doc("preferences").get();
+    return doc.exists ? { ...defaultPreferences(), ...(doc.data() as Partial<UserPreferences>) } : defaultPreferences();
+  }
+
+  async updatePreferences(userId: string, patch: Partial<UserPreferences>): Promise<UserPreferences> {
+    const cur = await this.getPreferences(userId);
+    const next: UserPreferences = { ...cur, ...patch, updatedAt: new Date().toISOString() };
+    await this.userRef(userId).collection("settings").doc("preferences").set(next, { merge: true });
+    return next;
+  }
+
+  async saveMemoryMirror(entry: MemoryMirrorEntry): Promise<void> {
+    await this.userRef(entry.userId).collection("memories").doc(safeSeg(entry.id, "mem")).set(entry);
+  }
+
+  async deleteMemoryMirror(userId: string, sessionId: string): Promise<void> {
+    await this.userRef(userId).collection("memories").doc(safeSeg(sessionId, "mem")).delete();
+  }
+
+  async searchMemoryMirror(userId: string, query: string, limit = 8): Promise<MemoryMirrorEntry[]> {
+    const snap = await this.userRef(userId).collection("memories").orderBy("timestamp", "desc").limit(100).get();
+    const terms = query.toLowerCase().split(/\s+/).filter(t => t.length >= 3);
+    return snap.docs
+      .map(d => d.data() as MemoryMirrorEntry)
+      .map(m => ({ m, score: terms.reduce((acc, t) => acc + (m.text.toLowerCase().includes(t) ? 1 : 0), 0) }))
+      .filter(x => x.score > 0 || !terms.length)
+      .sort((a, b) => b.score - a.score || b.m.timestamp.localeCompare(a.m.timestamp))
+      .slice(0, limit)
+      .map(x => x.m);
+  }
+
+  private reportRef(userId: string, reportId: string) {
+    return this.userRef(userId).collection("researchReports").doc(safeSeg(reportId, "wp"));
+  }
+
+  async upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport> {
+    const clean: WhitePaperReport = { ...report, updatedAt: new Date().toISOString() };
+    await this.reportRef(report.userId, report.id).set(clean);
+    return clean;
+  }
+
+  async getWhitePaperReport(userId: string, reportId: string): Promise<WhitePaperReport | null> {
+    const doc = await this.reportRef(userId, reportId).get();
+    return doc.exists ? (doc.data() as WhitePaperReport) : null;
+  }
+
+  async listWhitePaperReports(userId: string, limit = 30): Promise<WhitePaperReport[]> {
+    const snap = await this.userRef(userId)
+      .collection("researchReports")
+      .orderBy("updatedAt", "desc")
+      .limit(limit)
+      .get();
+    return snap.docs.map(d => d.data() as WhitePaperReport);
+  }
+
+  async deleteWhitePaperReport(userId: string, reportId: string): Promise<void> {
+    const ref = this.reportRef(userId, reportId);
+    const assetsSnap = await ref.collection("assets").get().catch(() => null);
+    if (assetsSnap) {
+      for (const assetDoc of assetsSnap.docs) {
+        const chunksSnap = await assetDoc.ref.collection("chunks").get().catch(() => null);
+        if (chunksSnap) {
+          for (const c of chunksSnap.docs) await c.ref.delete().catch(() => {});
+        }
+        await assetDoc.ref.delete().catch(() => {});
+      }
+    }
+    await ref.delete().catch(() => {});
+  }
+
+  async saveWhitePaperAssetBlob(userId: string, reportId: string, blob: WhitePaperAssetBlob): Promise<void> {
+    const assetId = safeSeg(blob.assetId, "asset");
+    const bucketName = (process.env.RESEARCH_STORAGE_BUCKET || "").trim();
+    const assetDocRef = this.reportRef(userId, reportId).collection("assets").doc(assetId);
+
+    if (bucketName) {
+      try {
+        const gcsPath = `users/${safeSeg(userId, "u")}/reports/${safeSeg(reportId, "wp")}/${assetId}-${blob.fileName.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+        const file = admin.storage().bucket(bucketName).file(gcsPath);
+        await file.save(blob.data, { contentType: blob.mimeType, resumable: false });
+        await assetDocRef.set({
+          assetId,
+          fileName: blob.fileName,
+          mimeType: blob.mimeType,
+          storageBackend: "gcs",
+          gcsBucket: bucketName,
+          gcsPath,
+          byteSize: blob.data.length,
+          updatedAt: new Date().toISOString(),
+        });
+        return;
+      } catch (err: any) {
+        console.warn("[firebase] GCS upload fallback to chunked Firestore:", err?.message || err);
+      }
+    }
+
+    // Store raw Buffer in Firestore without multi-doc WriteBatch transactions so large full-paper
+    // audiobooks (10-50+ MiB) can NEVER trigger `3 INVALID_ARGUMENT: datastore transaction or write too big`.
+    // 350 KB per document stays far under Firestore's 1 MiB single-document limit even with framing overhead.
+    const CHUNK_BYTES = 350_000;
+    if (blob.data.length <= CHUNK_BYTES) {
+      await assetDocRef.set({
+        assetId,
+        fileName: blob.fileName,
+        mimeType: blob.mimeType,
+        storageBackend: "firestore",
+        chunkCount: 0,
+        byteSize: blob.data.length,
+        data: blob.data,
+        updatedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const chunkCount = Math.ceil(blob.data.length / CHUNK_BYTES);
+    const chunksCol = assetDocRef.collection("chunks");
+    // Write each chunk as an independent single-document set() in small parallel windows (concurrency = 4)
+    // instead of a shared WriteBatch transaction, completely eliminating the 10 MiB transaction size cap.
+    const batchRanges = planChunkBatchRanges(chunkCount, 4);
+    for (const { start, end } of batchRanges) {
+      const writes: Array<Promise<unknown>> = [];
+      for (let i = start; i < end; i++) {
+        const slice = Buffer.from(
+          blob.data.subarray(i * CHUNK_BYTES, Math.min(blob.data.length, (i + 1) * CHUNK_BYTES)),
+        );
+        writes.push(
+          chunksCol.doc(String(i).padStart(4, "0")).set({
+            index: i,
+            data: slice,
+          }),
+        );
+      }
+      await Promise.all(writes);
+    }
+
+    // Remove any trailing stale chunks if overwriting a previously larger asset (in safe bounded slices).
+    const existingChunks = await chunksCol.where("index", ">=", chunkCount).get().catch(() => null);
+    if (existingChunks && !existingChunks.empty) {
+      const staleDocs = existingChunks.docs;
+      for (let offset = 0; offset < staleDocs.length; offset += 25) {
+        await Promise.all(staleDocs.slice(offset, offset + 25).map(stale => stale.ref.delete().catch(() => {})));
+      }
+    }
+
+    // Write parent metadata LAST so readers only observe a complete, consistent set of chunks.
+    await assetDocRef.set({
+      assetId,
+      fileName: blob.fileName,
+      mimeType: blob.mimeType,
+      storageBackend: "firestore_chunked",
+      chunkCount,
+      byteSize: blob.data.length,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  async getWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<WhitePaperAssetBlob | null> {
+    const cleanAssetId = safeSeg(assetId, "asset");
+    const assetDocRef = this.reportRef(userId, reportId).collection("assets").doc(cleanAssetId);
+    const doc = await assetDocRef.get();
+    if (!doc.exists) return null;
+    const meta = doc.data() as Record<string, any>;
+
+    if (meta.storageBackend === "gcs" && meta.gcsBucket && meta.gcsPath) {
+      const [buf] = await admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath)).download();
+      return {
+        assetId: cleanAssetId,
+        fileName: String(meta.fileName || `${cleanAssetId}.bin`),
+        mimeType: String(meta.mimeType || "application/octet-stream"),
+        data: buf,
+      };
+    }
+
+    if (meta.storageBackend === "firestore_chunked" && Number(meta.chunkCount) > 0) {
+      const chunksCol = assetDocRef.collection("chunks");
+      const parts: Buffer[] = [];
+      let lastIndex = -1;
+      const PAGE_SIZE = 16;
+      while (true) {
+        const snap = await chunksCol
+          .orderBy("index", "asc")
+          .startAfter(lastIndex)
+          .limit(PAGE_SIZE)
+          .get();
+        if (snap.empty) break;
+        for (const d of snap.docs) {
+          const row = d.data();
+          const raw = row.data;
+          parts.push(Buffer.isBuffer(raw) ? raw : Buffer.from(raw));
+          if (typeof row.index === "number") lastIndex = row.index;
+        }
+        if (snap.docs.length < PAGE_SIZE) break;
+      }
+      return {
+        assetId: cleanAssetId,
+        fileName: String(meta.fileName || `${cleanAssetId}.bin`),
+        mimeType: String(meta.mimeType || "application/octet-stream"),
+        data: Buffer.concat(parts),
+      };
+    }
+
+    const raw = meta.data;
+    if (!raw) return null;
+    return {
+      assetId: cleanAssetId,
+      fileName: String(meta.fileName || `${cleanAssetId}.bin`),
+      mimeType: String(meta.mimeType || "application/octet-stream"),
+      data: Buffer.isBuffer(raw) ? raw : Buffer.from(raw),
+    };
+  }
+
+  async saveEphemeralSlideMediaToken(entry: EphemeralSlideMediaToken): Promise<void> {
+    const cleanToken = safeSeg(entry.token, "");
+    if (!cleanToken) return;
+    await this.db.collection("ephemeral_slide_media").doc(cleanToken).set({
+      token: cleanToken,
+      userId: entry.userId,
+      reportId: entry.reportId,
+      assetId: entry.assetId,
+      expiresAt: entry.expiresAt,
+      createdAt: Date.now(),
+    });
+  }
+
+  async getEphemeralSlideMediaToken(token: string): Promise<EphemeralSlideMediaToken | null> {
+    const cleanToken = safeSeg(token, "");
+    if (!cleanToken) return null;
+    const ref = this.db.collection("ephemeral_slide_media").doc(cleanToken);
+    const snap = await ref.get();
+    if (!snap.exists) return null;
+    const d = snap.data() as Record<string, any>;
+    const expiresAt = Number(d.expiresAt || 0);
+    if (expiresAt <= Date.now()) {
+      await ref.delete().catch(() => {});
+      return null;
+    }
+    return {
+      token: cleanToken,
+      userId: String(d.userId || ""),
+      reportId: String(d.reportId || ""),
+      assetId: String(d.assetId || ""),
+      expiresAt,
+    };
+  }
+
+  async deleteEphemeralSlideMediaToken(token: string): Promise<void> {
+    const cleanToken = safeSeg(token, "");
+    if (!cleanToken) return;
+    await this.db.collection("ephemeral_slide_media").doc(cleanToken).delete().catch(() => {});
+  }
+
+  async mergeAccountData(fromUserId: string, toUserId: string): Promise<AccountMergeResult> {
+    const out: AccountMergeResult = {
+      sessionsMerged: 0,
+      actionsMerged: 0,
+      reportsMerged: 0,
+      assetsMerged: 0,
+      memoriesMerged: 0,
+    };
+    const fromSafe = safeSeg(fromUserId, "");
+    const toSafe = safeSeg(toUserId, "");
+    if (!fromSafe || !toSafe || fromSafe === toSafe) return out;
+
+    const fromRef = this.userRef(fromSafe);
+    const toRef = this.userRef(toSafe);
+
+    const copyFlat = async (colName: "sessions" | "actionItems" | "memories"): Promise<number> => {
+      const snap = await fromRef.collection(colName).get();
+      let copied = 0;
+      for (const doc of snap.docs) {
+        const targetRef = toRef.collection(colName).doc(doc.id);
+        const existing = await targetRef.get();
+        const srcData = { ...doc.data(), userId: toSafe } as Record<string, any>;
+        if (existing.exists) {
+          const exData = existing.data() as Record<string, any>;
+          // Monotonic dismissal: never let an anonymous non-dismissed copy resurrect a dismissed action.
+          if (colName === "actionItems" && exData?.status === "dismissed") continue;
+          const exTs = String(exData?.updatedAt || exData?.timestamp || "");
+          const srcTs = String(srcData?.updatedAt || srcData?.timestamp || "");
+          if (!(colName === "actionItems" && srcData?.status === "dismissed") && exTs >= srcTs) continue;
+        }
+        await targetRef.set(srcData);
+        copied++;
+      }
+      return copied;
+    };
+
+    out.sessionsMerged = await copyFlat("sessions");
+    out.actionsMerged = await copyFlat("actionItems");
+    out.memoriesMerged = await copyFlat("memories");
+
+    const fromReports = await fromRef.collection("researchReports").get();
+    for (const rDoc of fromReports.docs) {
+      const targetReportRef = toRef.collection("researchReports").doc(rDoc.id);
+      const existing = await targetReportRef.get();
+      const srcData = { ...rDoc.data(), userId: toSafe } as Record<string, any>;
+      if (!existing.exists || String(srcData.updatedAt || "") > String((existing.data() as any)?.updatedAt || "")) {
+        await targetReportRef.set(srcData);
+        out.reportsMerged++;
+      }
+      const assetsSnap = await rDoc.ref.collection("assets").get();
+      for (const aDoc of assetsSnap.docs) {
+        const targetAssetRef = targetReportRef.collection("assets").doc(aDoc.id);
+        const existingAsset = await targetAssetRef.get();
+        if (!existingAsset.exists) {
+          await targetAssetRef.set(aDoc.data());
+          const chunksSnap = await aDoc.ref.collection("chunks").get();
+          for (const cDoc of chunksSnap.docs) {
+            await targetAssetRef.collection("chunks").doc(cDoc.id).set(cDoc.data());
+          }
+          out.assetsMerged++;
+        }
+      }
+    }
+
+    return out;
+  }
+
+  async buildWidgetSnapshot(userId: string): Promise<WidgetSnapshot> {
+    const [prefs, items, sessions] = await Promise.all([
+      this.getPreferences(userId),
+      this.listActionItems(userId),
+      this.listSessions(userId, 5),
+    ]);
+    return assembleWidgetSnapshot(prefs, items, sessions);
+  }
+}
+
+// ---- Firebase Admin Initialization & Auth Middleware -----------------------
+
+let firebaseInitialized = false;
+let storeInstance: DataStore | null = null;
+
+export function initFirebaseAndStore(): { store: DataStore; firebaseReady: boolean } {
+  if (storeInstance) return { store: storeInstance, firebaseReady: firebaseInitialized };
+
+  const projectId = process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT;
+  const forceMemory = process.env.MEEKER_STORE === "memory";
+
+  if (!forceMemory && projectId && (process.env.K_SERVICE || process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.FIRESTORE_EMULATOR_HOST)) {
+    try {
+      if (!admin.apps.length) {
+        admin.initializeApp({ projectId });
+      }
+      const db = admin.firestore();
+      db.settings({ ignoreUndefinedProperties: true });
+      firebaseInitialized = true;
+      storeInstance = new FirestoreStore(db);
+      console.log(`[firebase] Connected to Cloud Firestore (project: ${projectId})`);
+      return { store: storeInstance, firebaseReady: true };
+    } catch (err: any) {
+      console.warn(`[firebase] Falling back to InMemoryStore: ${err?.message || err}`);
+    }
+  }
+
+  storeInstance = new InMemoryStore();
+  return { store: storeInstance, firebaseReady: false };
+}
+
+export function getStore(): DataStore {
+  return initFirebaseAndStore().store;
+}
+
+export interface AuthedRequest extends Request {
+  userId?: string;
+  googleAccessToken?: string;
+}
+
+export function getAuthContext(req: Request): { userId: string; googleAccessToken?: string } {
+  const authed = req as unknown as { userId?: string; googleAccessToken?: string };
+  return { userId: authed.userId || "sandbox_user", googleAccessToken: authed.googleAccessToken };
+}
+
+export interface AuthResolution {
+  ok: true;
+  userId: string;
+  googleAccessToken?: string;
+}
+
+export interface AuthFailure {
+  ok: false;
+  status: number;
+  error: string;
+}
+
+function readHeader(
+  headers: Record<string, string | string[] | undefined>,
+  name: string,
+): string {
+  const raw = headers[name.toLowerCase()];
+  if (Array.isArray(raw)) return (raw[0] || "").trim();
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+/**
+ * Shared Firebase / Sandbox authentication verifier used by both Express routes
+ * and WebSocket upgrades (/ws/live). Never trusts arbitrary user IDs in production
+ * unless ALLOW_SANDBOX_AUTH === "true".
+ */
+export async function verifyAuthHeaders(
+  headers: Record<string, string | string[] | undefined>,
+): Promise<AuthResolution | AuthFailure> {
+  // Note: Google Frontend (Cloud Run edge) strips all `X-Google-*` headers before forwarding,
+  // so clients send `X-Meeker-Workspace-Token` (falling back to `X-Google-Access-Token` for local dev).
+  const googleAccessToken =
+    readHeader(headers, "x-meeker-workspace-token")
+    || readHeader(headers, "x-google-access-token")
+    || undefined;
+  const authHeader = readHeader(headers, "authorization");
+  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+
+  if (bearer && firebaseInitialized) {
+    try {
+      const decoded = await admin.auth().verifyIdToken(bearer);
+      return {
+        ok: true,
+        userId: safeSeg(decoded.uid, "user"),
+        googleAccessToken,
+      };
+    } catch (err: any) {
+      if (process.env.ALLOW_SANDBOX_AUTH !== "true") {
+        return {
+          ok: false,
+          status: 401,
+          error: `Invalid Firebase auth token: ${err?.message || "unauthorized"}`,
+        };
+      }
+    }
+  }
+
+  const allowSandbox = process.env.ALLOW_SANDBOX_AUTH === "true" || process.env.NODE_ENV !== "production";
+  if (allowSandbox) {
+    const fallbackUser = readHeader(headers, "x-meeker-user-id") || readHeader(headers, "x-meeker-sandbox-user");
+    return {
+      ok: true,
+      userId: safeSeg(fallbackUser, "sandbox_user"),
+      googleAccessToken,
+    };
+  }
+
+  return {
+    ok: false,
+    status: 401,
+    error: "Authorization Bearer <firebase-id-token> required.",
+  };
+}
+
+/**
+ * Verifies a previous anonymous Firebase ID token before merging its data into a newly
+ * authenticated Google/permanent account. Strictly rejects non-anonymous source accounts.
+ */
+export async function verifyAnonymousFirebaseToken(
+  idToken: string,
+): Promise<{ ok: true; userId: string } | AuthFailure> {
+  const token = (idToken || "").trim();
+  if (!token) {
+    return { ok: false, status: 400, error: "previousFirebaseIdToken is required." };
+  }
+  if (firebaseInitialized) {
+    try {
+      const decoded = await admin.auth().verifyIdToken(token);
+      const provider = decoded.firebase?.sign_in_provider;
+      if (provider && provider !== "anonymous") {
+        return {
+          ok: false,
+          status: 403,
+          error: "Only anonymous Firebase accounts can be merged automatically.",
+        };
+      }
+      return { ok: true, userId: safeSeg(decoded.uid, "user") };
+    } catch (err: any) {
+      return {
+        ok: false,
+        status: 401,
+        error: `Invalid previous Firebase token: ${err?.message || "unauthorized"}`,
+      };
+    }
+  }
+  const allowSandbox = process.env.ALLOW_SANDBOX_AUTH === "true" || process.env.NODE_ENV !== "production";
+  if (allowSandbox && token.startsWith("sandbox:")) {
+    return { ok: true, userId: safeSeg(token.slice(8), "sandbox_user") };
+  }
+  return { ok: false, status: 401, error: "Firebase Auth is not configured for account merge." };
+}
+
+// Verifies Firebase ID token from Authorization header. When ALLOW_SANDBOX_AUTH !== "false" in
+// non-production (or explicitly enabled), permits X-Meeker-Sandbox-User for instant local/sandbox use.
+export async function verifyFirebaseAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const authed = req as AuthedRequest;
+  const resolved = await verifyAuthHeaders(req.headers);
+  if (!resolved.ok) {
+    console.warn(`[auth] ${resolved.status} ${req.method} ${(req.originalUrl || req.url).split("?")[0]}: ${resolved.error}`);
+    res.status(resolved.status).json({ error: resolved.error });
+    return;
+  }
+  authed.userId = resolved.userId;
+  if (resolved.googleAccessToken) authed.googleAccessToken = resolved.googleAccessToken;
+  next();
+}
+
+if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
+  (async () => {
+    const store = new InMemoryStore();
+    await store.upsertSession({
+      id: "sess-1",
+      userId: "u1",
+      title: "",
+      rawText: "Remind me to buy oat milk tomorrow and schedule dentist Friday at 3pm",
+      liveSummary: "- Buy oat milk\n- Dentist **Friday** 3pm",
+      ideasSummary: "- Errands and dental visit **Friday**",
+      actionItemIds: [],
+      wordCount: 12,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const items = await store.syncPlanActionItems("u1", "sess-1", {
+      ideasSummary: "- Errands",
+      calendarEvents: [{ title: "Dentist", description: "", start: "2099-07-03T15:00:00", end: "2099-07-03T15:30:00", status: "pending", explicitCommand: true }],
+      tasks: [{ title: "Buy oat milk", notes: "", dueDate: "2099-07-02", status: "pending", explicitCommand: true }],
+      searchQueries: [],
+    });
+    assert.equal(items.length, 2);
+
+    // Approve the task, then re-sync an updated plan — status must be preserved, details refined.
+    const task = items.find(i => i.kind === "task")!;
+    await store.updateActionItem("u1", task.id, { status: "created", externalId: "gtask-1" });
+    const resynced = await store.syncPlanActionItems("u1", "sess-1", {
+      ideasSummary: "- Errands",
+      calendarEvents: [{ title: "Dentist", description: "Cleaning", start: "2099-07-03T15:00:00", end: "2099-07-03T15:30:00", status: "pending", explicitCommand: true }],
+      tasks: [{ title: "Buy organic oat milk", notes: "2 cartons", dueDate: "2099-07-02", status: "pending", explicitCommand: true }],
+      searchQueries: [],
+    });
+    const updatedTask = resynced.find(i => i.kind === "task")!;
+    assert.equal(updatedTask.status, "created");
+    assert.equal(updatedTask.externalId, "gtask-1");
+    assert.equal(updatedTask.notes, "2 cartons");
+
+    const snap = await store.buildWidgetSnapshot("u1");
+    assert.equal(snap.pendingApprovalsCount, 1);
+    assert.equal(snap.openTasksCount, 1);
+    assert.equal(snap.overdueTasksCount, 0);
+    assert.equal(snap.nextEvent?.title, "Dentist");
+
+    // Overdue task detection & headline parity
+    await store.upsertActionItem({
+      id: "overdue-1",
+      userId: "u1",
+      sessionId: "sess-1",
+      kind: "task",
+      title: "Renew registration",
+      notes: "",
+      status: "created",
+      dueDate: "2020-01-01",
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const overdueSnap = await store.buildWidgetSnapshot("u1");
+    assert.equal(overdueSnap.overdueTasksCount, 1);
+    assert.ok(overdueSnap.dailyHeadline.includes("overdue"));
+
+    // Priority-aware task ordering & urgency inference parity
+    assert.equal(inferPriorityFromText("Urgent: fix prod ASAP"), "urgent");
+    assert.equal(inferPriorityFromText("Important client deadline"), "high");
+    assert.equal(inferPriorityFromText("Clean desk someday"), "low");
+    await store.upsertActionItem({
+      id: "urgent-later",
+      userId: "u1",
+      sessionId: "sess-1",
+      kind: "task",
+      title: "Critical security patch",
+      notes: "",
+      status: "created",
+      dueDate: "2099-12-31",
+      priority: "urgent",
+      tags: ["sec"],
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const prioSnap = await store.buildWidgetSnapshot("u1");
+    assert.equal(prioSnap.topTasks[0].id, "urgent-later");
+
+    // Timezone-aware local minute formatting avoids UTC skew for evening events
+    assert.equal(localIsoMinuteForTimeZone(new Date("2026-12-14T01:00:00Z"), "America/Los_Angeles"), "2026-12-13T17:00");
+    assert.equal(localIsoMinuteForTimeZone(new Date("2026-12-14T01:00:00Z"), "Invalid/Zone"), "2026-12-14T01:00");
+
+    // Session PATCH & strict cross-tenant isolation negative controls
+    const renamed = await store.updateSession("u1", "sess-1", { title: "Morning Errands & Dentist" });
+    assert.equal(renamed?.title, "Morning Errands & Dentist");
+    assert.equal(renamed?.userId, "u1");
+    assert.equal(await store.updateSession("u2", "sess-1", { title: "Cross-tenant hijack" }), null);
+    assert.equal(await store.getSession("u2", "sess-1"), null);
+    assert.equal(await store.updateActionItem("u2", task.id, { title: "Cross-tenant hijack" }), null);
+    assert.equal((await store.getSession("u1", "sess-1"))?.title, "Morning Errands & Dentist");
+
+    // Preferences enableHaptics isolation
+    const u1Prefs = await store.updatePreferences("u1", { enableHaptics: false });
+    const u2Prefs = await store.getPreferences("u2");
+    assert.equal(u1Prefs.enableHaptics, false);
+    assert.equal(u2Prefs.enableHaptics, true);
+
+    // Reconciling edited transcripts: misheard created task disappears & dismissed items never resurrect
+    const badItems = await store.syncPlanActionItems("u1", "sess-edit", {
+      ideasSummary: "- Call frog",
+      calendarEvents: [{ title: "Dentist", description: "", start: "2099-07-03T15:00:00", end: "2099-07-03T15:30:00", status: "pending", explicitCommand: true }],
+      tasks: [{ title: "Call frog", notes: "", status: "pending", explicitCommand: true }],
+      searchQueries: [],
+    });
+    const frogTask = badItems.find(i => i.kind === "task")!;
+    const dentistEvt = badItems.find(i => i.kind === "calendarEvent")!;
+    await store.updateActionItem("u1", frogTask.id, { status: "created", externalId: "gtask-frog" });
+    await store.updateActionItem("u1", dentistEvt.id, { status: "scheduled", externalId: "gcal-dentist" });
+
+    // User fixes transcript: "Remind me to call Frank and schedule dentist at 4pm"
+    const reconciled = await store.syncPlanActionItemsDetailed(
+      "u1",
+      "sess-edit",
+      {
+        ideasSummary: "- Call Frank",
+        calendarEvents: [{ title: "Dentist", description: "", start: "2099-07-03T16:00:00", end: "2099-07-03T16:30:00", status: "pending", explicitCommand: true }],
+        tasks: [{ title: "Call Frank", notes: "", status: "pending", explicitCommand: true }],
+        searchQueries: [],
+      },
+      { reconcileEdits: true, transcriptText: "Remind me to call Frank and schedule dentist at 4pm" },
+    );
+    assert.equal(reconciled.prunedExternal.length, 1);
+    assert.equal(reconciled.prunedExternal[0].externalId, "gtask-frog");
+    assert.equal(reconciled.refinedExternal.length, 1);
+    assert.equal(reconciled.refinedExternal[0].start, "2099-07-03T16:00:00");
+    assert.equal(reconciled.items.find(i => i.id === frogTask.id)?.status, "dismissed");
+    assert.equal(reconciled.items.find(i => i.id === frogTask.id)?.externalId, undefined);
+    assert.ok(reconciled.items.some(i => i.title === "Call Frank" && i.status === "pending"));
+
+    // Dismissed item stays dismissed even if re-extracted in the same session (tasks AND searchQueries without sourceText!)
+    const afterReextract = await store.syncPlanActionItems("u1", "sess-edit", {
+      ideasSummary: "- Call frog",
+      calendarEvents: [],
+      tasks: [{ title: "Call frog", notes: "", status: "pending", explicitCommand: true }],
+      searchQueries: [],
+    });
+    assert.equal(afterReextract.find(i => i.id === frogTask.id)?.status, "dismissed");
+
+    const researchInit = await store.syncPlanActionItems("u1", "sess-res", {
+      ideasSummary: "- Research",
+      calendarEvents: [],
+      tasks: [],
+      searchQueries: [{ query: "Wrong misheard research query", status: "pending", explicitCommand: true }],
+    });
+    assert.equal(researchInit.length, 1);
+    const resItem = researchInit[0];
+    await store.updateActionItem("u1", resItem.id, { status: "dismissed" });
+    // Re-syncing the same research query (without sourceText) must match the dismissed record by title/query and NOT spawn a duplicate!
+    const researchAfter = await store.syncPlanActionItems("u1", "sess-res", {
+      ideasSummary: "- Research",
+      calendarEvents: [],
+      tasks: [],
+      searchQueries: [{ query: "Wrong misheard research query", status: "pending", explicitCommand: true }],
+    });
+    assert.equal(researchAfter.length, 1);
+    assert.equal(researchAfter[0].id, resItem.id);
+    assert.equal(researchAfter[0].status, "dismissed");
+
+    // Memory mirror overwrites on edit and deletes cleanly
+    await store.saveMemoryMirror({ id: "sess-edit", userId: "u1", sessionId: "sess-edit", text: "Call frog", author: "user", timestamp: new Date().toISOString() });
+    await store.saveMemoryMirror({ id: "sess-edit", userId: "u1", sessionId: "sess-edit", text: "Call Frank", author: "user", timestamp: new Date().toISOString() });
+    const frankHits = await store.searchMemoryMirror("u1", "Frank");
+    const frogHits = await store.searchMemoryMirror("u1", "frog");
+    assert.equal(frankHits.length, 1);
+    assert.equal(frogHits.length, 0);
+    await store.deleteMemoryMirror("u1", "sess-edit");
+    assert.equal((await store.searchMemoryMirror("u1", "Frank")).length, 0);
+
+    // White paper report & binary asset persistence + cross-tenant isolation
+    const wpReport: WhitePaperReport = {
+      id: "wp_act_1",
+      userId: "u1",
+      actionItemId: "act_1",
+      query: "Solid-state battery roadmap",
+      title: "Solid-State Batteries: 2026–2032 Industrial Roadmap",
+      subtitle: "Manufacturing milestones, energy density benchmarks, and supply chain economics",
+      abstract: "Solid-state cells are crossing key pilot-line yield milestones.",
+      keyMetrics: [{ label: "Energy Density", value: "450 Wh/kg" }],
+      markdown: "## 1. Executive Context\n\n![Figure 1](assets/fig-1.svg)\n",
+      sources: [{ uri: "https://example.com/battery", title: "Battery Report" }],
+      assets: [{
+        id: "fig-1",
+        kind: "chart",
+        figureNumber: 1,
+        title: "Energy Density",
+        caption: "Comparison of cell chemistries.",
+        fileName: "fig-1.svg",
+        mimeType: "image/svg+xml",
+        createdAt: new Date().toISOString(),
+      }],
+      style: "consulting",
+      engine: "vertex-adk-multi-agent",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 3200,
+      estimatedReadMinutes: 15,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    await store.upsertWhitePaperReport(wpReport);
+    await store.saveWhitePaperAssetBlob("u1", wpReport.id, {
+      assetId: "fig-1",
+      fileName: "fig-1.svg",
+      mimeType: "image/svg+xml",
+      data: Buffer.from("<svg>ok</svg>", "utf8"),
+    });
+    assert.equal((await store.getWhitePaperReport("u1", wpReport.id))?.title, wpReport.title);
+    assert.equal(await store.getWhitePaperReport("u2", wpReport.id), null);
+    assert.equal((await store.getWhitePaperAssetBlob("u1", wpReport.id, "fig-1"))?.data.toString("utf8"), "<svg>ok</svg>");
+    assert.equal(await store.getWhitePaperAssetBlob("u2", wpReport.id, "fig-1"), null);
+
+    // Anonymous -> Google account migration copies white papers + binary assets + sessions/actions without losing ownership
+    const merged = await store.mergeAccountData("u1", "u_google");
+    assert.ok(merged.reportsMerged >= 1);
+    assert.ok(merged.assetsMerged >= 1);
+    assert.ok(merged.sessionsMerged >= 1);
+    assert.ok(merged.actionsMerged >= 1);
+    assert.equal((await store.getWhitePaperReport("u_google", wpReport.id))?.userId, "u_google");
+    assert.equal((await store.getWhitePaperAssetBlob("u_google", wpReport.id, "fig-1"))?.data.toString("utf8"), "<svg>ok</svg>");
+
+    await store.deleteWhitePaperReport("u1", wpReport.id);
+    assert.equal(await store.getWhitePaperReport("u1", wpReport.id), null);
+    assert.equal(await store.getWhitePaperAssetBlob("u1", wpReport.id, "fig-1"), null);
+
+    // Chunk batch planner keeps every Firestore WriteBatch well under the 10 MiB limit
+    const ranges = planChunkBatchRanges(25, 4);
+    assert.equal(ranges.length, 7);
+    assert.deepEqual(ranges[0], { start: 0, end: 4 });
+    assert.deepEqual(ranges[6], { start: 24, end: 25 });
+
+    // Monotonic dismissal during account merge: an active anonymous item must NEVER resurrect a dismissed Google item
+    await store.upsertActionItem({
+      id: "act_mono",
+      userId: "u_google",
+      sessionId: "sess-mono",
+      kind: "task",
+      title: "Already deleted on Google",
+      notes: "",
+      status: "dismissed",
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    await store.upsertActionItem({
+      id: "act_mono",
+      userId: "u_anon_late",
+      sessionId: "sess-mono",
+      kind: "task",
+      title: "Already deleted on Google",
+      notes: "",
+      status: "created",
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2099-01-01T00:00:00.000Z",
+    });
+    await store.mergeAccountData("u_anon_late", "u_google");
+    assert.equal((await store.getActionItem("u_google", "act_mono"))?.status, "dismissed");
+
+    // Research artifact hydration enriches both White Papers and standalone Research Briefs without touching dismissed items
+    const hydrated = hydrateResearchArtifacts(
+      [
+        {
+          id: "act_wp_1",
+          userId: "u1",
+          sessionId: "s1",
+          kind: "searchQuery",
+          title: "Quantum Networking",
+          notes: "",
+          status: "completed",
+          uncertain: false,
+          explicitCommand: true,
+          whitePaperId: "wp_act_wp_1",
+          whitePaperStatus: "completed",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "act_brief_1",
+          userId: "u1",
+          sessionId: "s1",
+          kind: "searchQuery",
+          title: "Espresso Grinders",
+          notes: "",
+          status: "completed",
+          uncertain: false,
+          explicitCommand: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "act_dismissed_1",
+          userId: "u1",
+          sessionId: "s1",
+          kind: "searchQuery",
+          title: "Old Deleted Research",
+          notes: "",
+          status: "dismissed",
+          uncertain: false,
+          explicitCommand: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      [
+        {
+          ...wpReport,
+          id: "wp_act_wp_1",
+          actionItemId: "act_wp_1",
+          googleDocUrl: "https://docs.google.com/document/d/doc123/edit",
+          googleSlidesUrl: "https://docs.google.com/presentation/d/slides123/edit",
+          googleSlidesStatus: "completed",
+          googleSlidesCount: 11,
+          fullAudioStatus: "completed",
+          fullAudioAssetId: "audio-full",
+          fullAudioDurationSeconds: 412,
+        },
+        {
+          ...wpReport,
+          id: briefSlidesReportIdForItem("act_brief_1"),
+          actionItemId: "act_brief_1",
+          googleSlidesUrl: "https://docs.google.com/presentation/d/briefslides/edit",
+          googleSlidesStatus: "completed",
+          googleSlidesCount: 10,
+        },
+        {
+          ...wpReport,
+          id: "wp_act_dismissed_1",
+          actionItemId: "act_dismissed_1",
+          googleDocUrl: "https://docs.google.com/document/d/should-not-appear/edit",
+        },
+      ],
+    );
+    assert.equal(hydrated[0].googleDocUrl, "https://docs.google.com/document/d/doc123/edit");
+    assert.equal(hydrated[0].googleSlidesUrl, "https://docs.google.com/presentation/d/slides123/edit");
+    assert.equal(hydrated[0].googleSlidesCount, 11);
+    assert.equal(hydrated[0].fullAudioStatus, "completed");
+    assert.equal(hydrated[0].fullAudioDurationSeconds, 412);
+    assert.equal(hydrated[1].googleSlidesUrl, "https://docs.google.com/presentation/d/briefslides/edit");
+    assert.equal(hydrated[1].googleSlidesCount, 10);
+    assert.equal(hydrated[1].whitePaperId, undefined);
+    assert.equal(hydrated[2].googleDocUrl, undefined);
+
+    console.log("firebase store self-check ✓");
+  })();
+}

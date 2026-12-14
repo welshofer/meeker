@@ -1,0 +1,711 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0389CF2FB954DDBE6D66B9F3 /* MarkdownUI in Frameworks */ = {isa = PBXBuildFile; productRef = 6093A32A63AC3BBAECDEB50B /* MarkdownUI */; };
+		0758222249A1D5A590F33F5F /* QuickCaptureWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AAE6D3FC4FB4333D09E3C53 /* QuickCaptureWidget.swift */; };
+		0FEA8D5BD53E57CCEFCAC3EC /* MeekerWidgetsBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFD18030E1B3710A5EEC405A /* MeekerWidgetsBundle.swift */; };
+		10FA7ECE86BCC67A247ED2D8 /* MemoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 659258C61547A425C2710BAE /* MemoryView.swift */; };
+		13D400F8BC4D4970E4088D64 /* MeekerWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 2F88CAB5BFB25AF70182EA65 /* MeekerWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		1499AF799C03FA0AB8E126F4 /* LiveActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A9BC7D546810ED03917FB6 /* LiveActivityManager.swift */; };
+		1A8FB9AF5024B49CDFAEAFAF /* ReportStylePickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CCA7FCE9F16D2D20B518297 /* ReportStylePickerView.swift */; };
+		1B5330FF561D0AFC2D2173ED /* MeekerAppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F78E9778CB8DF538B60AC60 /* MeekerAppModel.swift */; };
+		2253E80D45A8A05AA97961CD /* ResearchPDFExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B025AB47DF4C5D784588B11E /* ResearchPDFExporter.swift */; };
+		225CCC2F4702B31B7207A4EF /* WhitePaperFigureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEFF452BD5734059114006BC /* WhitePaperFigureView.swift */; };
+		43F40BF6A83A90D099CADCA9 /* SpeechCaptureEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FB2C4C51A7D27F917AF9BFD /* SpeechCaptureEngine.swift */; };
+		476EC6646846DB5D47FB3C0A /* MeekerAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9881754FC3DA6401339A65C0 /* MeekerAppIntents.swift */; };
+		499E5F42FDD4F3A7CB9E0EDE /* MeekerShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE0E6C848C9F142BB7B9D6B4 /* MeekerShortcuts.swift */; };
+		57E3F8B4E9597CA5C487769E /* LockScreenWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1680CA9127DE8A02F4976451 /* LockScreenWidgets.swift */; };
+		5C8ED638E44252F9834EDC5F /* TodayInboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B218F17AAE1DA5CB6E3B4EC /* TodayInboxView.swift */; };
+		5FABC4A983588AB1F1872E0C /* TodayActionHubWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99B5A9544D56B21914CC386F /* TodayActionHubWidget.swift */; };
+		618C4A8731982541637DF6C2 /* WhitePaperAssetCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3FFAEE55746D82C1DFC31C3 /* WhitePaperAssetCache.swift */; };
+		6B158536912BC5CF4F73262D /* MeekerTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A340DD199E1057F0A162100B /* MeekerTheme.swift */; };
+		744A088B7E91EA3F72982014 /* GoogleAuthManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2C2A1BD1B7E28E5A59CE7FD /* GoogleAuthManager.swift */; };
+		7DC93F84C045444B46857E27 /* MeekerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 474C64AD987EE13134993C58 /* MeekerApp.swift */; };
+		93B72E5FB3F87DA2C8A289B7 /* EventKitBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4938599A2E37A4123F84419D /* EventKitBridge.swift */; };
+		967625BE5CB5D4794DCF4DF7 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4EC402F2A91E9DB749A5B018 /* Assets.xcassets */; };
+		9762E105113D92DB6875ACCA /* AudioBriefPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 409556F67E28BC7E98553E02 /* AudioBriefPlayer.swift */; };
+		98CB34722E173A3908A2E458 /* MeekerWidgetProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B6DDB51220420674EF2BA0C /* MeekerWidgetProvider.swift */; };
+		B0F790293B50975A967B0691 /* DuoAdaptiveLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4C38540421E8A9401D88156 /* DuoAdaptiveLayout.swift */; };
+		BDD924EF8A3BEB231ABA82F6 /* EditActionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6341DD4EAD3429F1C22ED0EE /* EditActionSheet.swift */; };
+		C1F7A6DAFA2AE9FCD2BD9FD6 /* LiveCoPilotSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD0675DAF99AB4C6B8277187 /* LiveCoPilotSheet.swift */; };
+		D004557430518D247CB479D0 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 604B9C87FF5B0C387F10B6A6 /* SettingsView.swift */; };
+		D8056A9A54E7B0F6622192DD /* MeekerCore in Frameworks */ = {isa = PBXBuildFile; productRef = 89EE09BFE3A8EA3D517AE6BA /* MeekerCore */; };
+		D9630E6F91E72DD1B8CF2F2A /* MeekerLiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 682A63328626CF27A926EEC7 /* MeekerLiveActivityWidget.swift */; };
+		D9C0B66D3864454222B6F1FA /* MeekerNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6EEA34977FF8CE5CF3A41CB /* MeekerNotificationManager.swift */; };
+		DCFDA20C58F68B95CB2BDA18 /* LiveCameraCaptureBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCC349F619DC72E37B144BC8 /* LiveCameraCaptureBridge.swift */; };
+		DD0FA97031BEB3C86F67DEFE /* CaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9740778130EE6F7F418119B4 /* CaptureView.swift */; };
+		E023F76401E7E4E0654BA318 /* MeekerCore in Frameworks */ = {isa = PBXBuildFile; productRef = 6D6D8D8CBE7EA8D37C241B51 /* MeekerCore */; };
+		E1B85BCCE39D8B2471F525D0 /* LiveCoPilotEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8386D56B951CF611879D0606 /* LiveCoPilotEngine.swift */; };
+		EA4D00609EDE640DA09A78E9 /* ActionItemCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF58F01EBFBDA8DD19481D60 /* ActionItemCard.swift */; };
+		EBD9CF098E3478EEF46AAB54 /* MeekerAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9881754FC3DA6401339A65C0 /* MeekerAppIntents.swift */; };
+		F0A575C9F36C12DBE8905F8C /* ResearchReportSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A61CC5CA9DC4418E5C573078 /* ResearchReportSheet.swift */; };
+		FE45211EAA3FD3774A2A6DF2 /* QuickCaptureControlWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04285260532091CFA83A7697 /* QuickCaptureControlWidget.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		5B41B638A24213FBB1D343FE /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = C49F818C80CED5C635537A78 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9C8F6F9154B4A2955C0458A4;
+			remoteInfo = MeekerWidgets;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		275300F3613E9004FE7033CA /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				13D400F8BC4D4970E4088D64 /* MeekerWidgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		04285260532091CFA83A7697 /* QuickCaptureControlWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickCaptureControlWidget.swift; sourceTree = "<group>"; };
+		0B218F17AAE1DA5CB6E3B4EC /* TodayInboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayInboxView.swift; sourceTree = "<group>"; };
+		1680CA9127DE8A02F4976451 /* LockScreenWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LockScreenWidgets.swift; sourceTree = "<group>"; };
+		2F88CAB5BFB25AF70182EA65 /* MeekerWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = MeekerWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		2FB2C4C51A7D27F917AF9BFD /* SpeechCaptureEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechCaptureEngine.swift; sourceTree = "<group>"; };
+		409556F67E28BC7E98553E02 /* AudioBriefPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioBriefPlayer.swift; sourceTree = "<group>"; };
+		474C64AD987EE13134993C58 /* MeekerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerApp.swift; sourceTree = "<group>"; };
+		4938599A2E37A4123F84419D /* EventKitBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventKitBridge.swift; sourceTree = "<group>"; };
+		4EC402F2A91E9DB749A5B018 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		604B9C87FF5B0C387F10B6A6 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		6341DD4EAD3429F1C22ED0EE /* EditActionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditActionSheet.swift; sourceTree = "<group>"; };
+		659258C61547A425C2710BAE /* MemoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryView.swift; sourceTree = "<group>"; };
+		66740A1D640DA8BD661A28BD /* Meeker.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Meeker.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		67A5414F6DDB59C5763CBB84 /* MeekerWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MeekerWidgets.entitlements; sourceTree = "<group>"; };
+		682A63328626CF27A926EEC7 /* MeekerLiveActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerLiveActivityWidget.swift; sourceTree = "<group>"; };
+		6AAE6D3FC4FB4333D09E3C53 /* QuickCaptureWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickCaptureWidget.swift; sourceTree = "<group>"; };
+		6B6DDB51220420674EF2BA0C /* MeekerWidgetProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerWidgetProvider.swift; sourceTree = "<group>"; };
+		8386D56B951CF611879D0606 /* LiveCoPilotEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCoPilotEngine.swift; sourceTree = "<group>"; };
+		9740778130EE6F7F418119B4 /* CaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureView.swift; sourceTree = "<group>"; };
+		9881754FC3DA6401339A65C0 /* MeekerAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerAppIntents.swift; sourceTree = "<group>"; };
+		99B5A9544D56B21914CC386F /* TodayActionHubWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayActionHubWidget.swift; sourceTree = "<group>"; };
+		9CCA7FCE9F16D2D20B518297 /* ReportStylePickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReportStylePickerView.swift; sourceTree = "<group>"; };
+		9F78E9778CB8DF538B60AC60 /* MeekerAppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerAppModel.swift; sourceTree = "<group>"; };
+		A340DD199E1057F0A162100B /* MeekerTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerTheme.swift; sourceTree = "<group>"; };
+		A61CC5CA9DC4418E5C573078 /* ResearchReportSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResearchReportSheet.swift; sourceTree = "<group>"; };
+		AC74CBAE5BAAC3C6DA9F5F76 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		B025AB47DF4C5D784588B11E /* ResearchPDFExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResearchPDFExporter.swift; sourceTree = "<group>"; };
+		B4B1B958F773728F94FB057F /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
+		B4C38540421E8A9401D88156 /* DuoAdaptiveLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DuoAdaptiveLayout.swift; sourceTree = "<group>"; };
+		CFD18030E1B3710A5EEC405A /* MeekerWidgetsBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerWidgetsBundle.swift; sourceTree = "<group>"; };
+		D7A9BC7D546810ED03917FB6 /* LiveActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityManager.swift; sourceTree = "<group>"; };
+		DB1898F451D1D8EC070B65C2 /* Meeker.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Meeker.entitlements; sourceTree = "<group>"; };
+		DE0E6C848C9F142BB7B9D6B4 /* MeekerShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerShortcuts.swift; sourceTree = "<group>"; };
+		DEFF452BD5734059114006BC /* WhitePaperFigureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhitePaperFigureView.swift; sourceTree = "<group>"; };
+		E2C2A1BD1B7E28E5A59CE7FD /* GoogleAuthManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleAuthManager.swift; sourceTree = "<group>"; };
+		E3FFAEE55746D82C1DFC31C3 /* WhitePaperAssetCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhitePaperAssetCache.swift; sourceTree = "<group>"; };
+		E6EC0B53780C77E5E998B872 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		EA433D8C862DB2D1B89F74D0 /* MeekerCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MeekerCore; path = Packages/MeekerCore; sourceTree = SOURCE_ROOT; };
+		F6EEA34977FF8CE5CF3A41CB /* MeekerNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerNotificationManager.swift; sourceTree = "<group>"; };
+		FCC349F619DC72E37B144BC8 /* LiveCameraCaptureBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCameraCaptureBridge.swift; sourceTree = "<group>"; };
+		FD0675DAF99AB4C6B8277187 /* LiveCoPilotSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCoPilotSheet.swift; sourceTree = "<group>"; };
+		FF58F01EBFBDA8DD19481D60 /* ActionItemCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionItemCard.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		0F98204C695E31CA1E171542 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D8056A9A54E7B0F6622192DD /* MeekerCore in Frameworks */,
+				0389CF2FB954DDBE6D66B9F3 /* MarkdownUI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9CA310AF2CD7EA12C93E789D /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E023F76401E7E4E0654BA318 /* MeekerCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		4E2A4F86B128F38E294DBAA7 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				66740A1D640DA8BD661A28BD /* Meeker.app */,
+				2F88CAB5BFB25AF70182EA65 /* MeekerWidgets.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		55C33DFA2320D5CF1BBB8EEE /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				B4B1B958F773728F94FB057F /* Base.xcconfig */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		782ACAFCAD4234E9DA76C615 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				409556F67E28BC7E98553E02 /* AudioBriefPlayer.swift */,
+				4938599A2E37A4123F84419D /* EventKitBridge.swift */,
+				E2C2A1BD1B7E28E5A59CE7FD /* GoogleAuthManager.swift */,
+				D7A9BC7D546810ED03917FB6 /* LiveActivityManager.swift */,
+				FCC349F619DC72E37B144BC8 /* LiveCameraCaptureBridge.swift */,
+				8386D56B951CF611879D0606 /* LiveCoPilotEngine.swift */,
+				9F78E9778CB8DF538B60AC60 /* MeekerAppModel.swift */,
+				F6EEA34977FF8CE5CF3A41CB /* MeekerNotificationManager.swift */,
+				B025AB47DF4C5D784588B11E /* ResearchPDFExporter.swift */,
+				2FB2C4C51A7D27F917AF9BFD /* SpeechCaptureEngine.swift */,
+				E3FFAEE55746D82C1DFC31C3 /* WhitePaperAssetCache.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		7901B65983E735516FC9E793 = {
+			isa = PBXGroup;
+			children = (
+				55C33DFA2320D5CF1BBB8EEE /* Config */,
+				E6A25DB9A3A36E92E063759F /* Meeker */,
+				9D853F600DDE04169746A352 /* MeekerWidgets */,
+				9CAB25817DEC0DB76C943494 /* Packages */,
+				D87280367929D878CDCC5314 /* SharedIntents */,
+				4E2A4F86B128F38E294DBAA7 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		9CAB25817DEC0DB76C943494 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				EA433D8C862DB2D1B89F74D0 /* MeekerCore */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
+		9D853F600DDE04169746A352 /* MeekerWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				E6EC0B53780C77E5E998B872 /* Info.plist */,
+				1680CA9127DE8A02F4976451 /* LockScreenWidgets.swift */,
+				682A63328626CF27A926EEC7 /* MeekerLiveActivityWidget.swift */,
+				6B6DDB51220420674EF2BA0C /* MeekerWidgetProvider.swift */,
+				67A5414F6DDB59C5763CBB84 /* MeekerWidgets.entitlements */,
+				CFD18030E1B3710A5EEC405A /* MeekerWidgetsBundle.swift */,
+				04285260532091CFA83A7697 /* QuickCaptureControlWidget.swift */,
+				6AAE6D3FC4FB4333D09E3C53 /* QuickCaptureWidget.swift */,
+				99B5A9544D56B21914CC386F /* TodayActionHubWidget.swift */,
+			);
+			path = MeekerWidgets;
+			sourceTree = "<group>";
+		};
+		A469A5C9C94057ED94F6E1FE /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				4EC402F2A91E9DB749A5B018 /* Assets.xcassets */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		A6BB399698A7035C33E91DAC /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				FF58F01EBFBDA8DD19481D60 /* ActionItemCard.swift */,
+				9740778130EE6F7F418119B4 /* CaptureView.swift */,
+				B4C38540421E8A9401D88156 /* DuoAdaptiveLayout.swift */,
+				6341DD4EAD3429F1C22ED0EE /* EditActionSheet.swift */,
+				FD0675DAF99AB4C6B8277187 /* LiveCoPilotSheet.swift */,
+				A340DD199E1057F0A162100B /* MeekerTheme.swift */,
+				659258C61547A425C2710BAE /* MemoryView.swift */,
+				9CCA7FCE9F16D2D20B518297 /* ReportStylePickerView.swift */,
+				A61CC5CA9DC4418E5C573078 /* ResearchReportSheet.swift */,
+				604B9C87FF5B0C387F10B6A6 /* SettingsView.swift */,
+				0B218F17AAE1DA5CB6E3B4EC /* TodayInboxView.swift */,
+				DEFF452BD5734059114006BC /* WhitePaperFigureView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		D2057217F610C1C829A7ADFA /* App */ = {
+			isa = PBXGroup;
+			children = (
+				474C64AD987EE13134993C58 /* MeekerApp.swift */,
+				DE0E6C848C9F142BB7B9D6B4 /* MeekerShortcuts.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		D87280367929D878CDCC5314 /* SharedIntents */ = {
+			isa = PBXGroup;
+			children = (
+				9881754FC3DA6401339A65C0 /* MeekerAppIntents.swift */,
+			);
+			path = SharedIntents;
+			sourceTree = "<group>";
+		};
+		E6A25DB9A3A36E92E063759F /* Meeker */ = {
+			isa = PBXGroup;
+			children = (
+				AC74CBAE5BAAC3C6DA9F5F76 /* Info.plist */,
+				DB1898F451D1D8EC070B65C2 /* Meeker.entitlements */,
+				D2057217F610C1C829A7ADFA /* App */,
+				A469A5C9C94057ED94F6E1FE /* Resources */,
+				782ACAFCAD4234E9DA76C615 /* Services */,
+				A6BB399698A7035C33E91DAC /* Views */,
+			);
+			path = Meeker;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		91EF9724972B25D619786F3F /* Meeker */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = EE48D695331F94311EF291B3 /* Build configuration list for PBXNativeTarget "Meeker" */;
+			buildPhases = (
+				3A68C03A4F172057E4AC4E55 /* Sources */,
+				45B48F0378EE53E6136EAC50 /* Copy Optional GoogleService-Info.plist */,
+				632D2FCA499788CD0F5512D5 /* Resources */,
+				0F98204C695E31CA1E171542 /* Frameworks */,
+				275300F3613E9004FE7033CA /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				4F023D39F32547ECE734AD54 /* PBXTargetDependency */,
+			);
+			name = Meeker;
+			packageProductDependencies = (
+				89EE09BFE3A8EA3D517AE6BA /* MeekerCore */,
+				6093A32A63AC3BBAECDEB50B /* MarkdownUI */,
+			);
+			productName = Meeker;
+			productReference = 66740A1D640DA8BD661A28BD /* Meeker.app */;
+			productType = "com.apple.product-type.application";
+		};
+		9C8F6F9154B4A2955C0458A4 /* MeekerWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 784BA26A4FC066FC64D54114 /* Build configuration list for PBXNativeTarget "MeekerWidgets" */;
+			buildPhases = (
+				564E9346E541DB4D4CED35A6 /* Sources */,
+				9CA310AF2CD7EA12C93E789D /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MeekerWidgets;
+			packageProductDependencies = (
+				6D6D8D8CBE7EA8D37C241B51 /* MeekerCore */,
+			);
+			productName = MeekerWidgets;
+			productReference = 2F88CAB5BFB25AF70182EA65 /* MeekerWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		C49F818C80CED5C635537A78 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					91EF9724972B25D619786F3F = {
+						DevelopmentTeam = "";
+					};
+					9C8F6F9154B4A2955C0458A4 = {
+						DevelopmentTeam = "";
+					};
+				};
+			};
+			buildConfigurationList = C565B90855FF3871DBD759FB /* Build configuration list for PBXProject "Meeker" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 7901B65983E735516FC9E793;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				224838AFCF12E999C1FE670C /* XCRemoteSwiftPackageReference "swift-markdown-ui" */,
+				EF9932A739C9C1A861D9C130 /* XCLocalSwiftPackageReference "Packages/MeekerCore" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 4E2A4F86B128F38E294DBAA7 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				91EF9724972B25D619786F3F /* Meeker */,
+				9C8F6F9154B4A2955C0458A4 /* MeekerWidgets */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		632D2FCA499788CD0F5512D5 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				967625BE5CB5D4794DCF4DF7 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		45B48F0378EE53E6136EAC50 /* Copy Optional GoogleService-Info.plist */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Copy Optional GoogleService-Info.plist";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "PLIST_SRC=\"${SRCROOT}/Meeker/Resources/GoogleService-Info.plist\"\nif [ -f \"${PLIST_SRC}\" ]; then\n  cp \"${PLIST_SRC}\" \"${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/GoogleService-Info.plist\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		3A68C03A4F172057E4AC4E55 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EA4D00609EDE640DA09A78E9 /* ActionItemCard.swift in Sources */,
+				9762E105113D92DB6875ACCA /* AudioBriefPlayer.swift in Sources */,
+				DD0FA97031BEB3C86F67DEFE /* CaptureView.swift in Sources */,
+				B0F790293B50975A967B0691 /* DuoAdaptiveLayout.swift in Sources */,
+				BDD924EF8A3BEB231ABA82F6 /* EditActionSheet.swift in Sources */,
+				93B72E5FB3F87DA2C8A289B7 /* EventKitBridge.swift in Sources */,
+				744A088B7E91EA3F72982014 /* GoogleAuthManager.swift in Sources */,
+				1499AF799C03FA0AB8E126F4 /* LiveActivityManager.swift in Sources */,
+				DCFDA20C58F68B95CB2BDA18 /* LiveCameraCaptureBridge.swift in Sources */,
+				E1B85BCCE39D8B2471F525D0 /* LiveCoPilotEngine.swift in Sources */,
+				C1F7A6DAFA2AE9FCD2BD9FD6 /* LiveCoPilotSheet.swift in Sources */,
+				7DC93F84C045444B46857E27 /* MeekerApp.swift in Sources */,
+				476EC6646846DB5D47FB3C0A /* MeekerAppIntents.swift in Sources */,
+				1B5330FF561D0AFC2D2173ED /* MeekerAppModel.swift in Sources */,
+				D9C0B66D3864454222B6F1FA /* MeekerNotificationManager.swift in Sources */,
+				499E5F42FDD4F3A7CB9E0EDE /* MeekerShortcuts.swift in Sources */,
+				6B158536912BC5CF4F73262D /* MeekerTheme.swift in Sources */,
+				10FA7ECE86BCC67A247ED2D8 /* MemoryView.swift in Sources */,
+				1A8FB9AF5024B49CDFAEAFAF /* ReportStylePickerView.swift in Sources */,
+				2253E80D45A8A05AA97961CD /* ResearchPDFExporter.swift in Sources */,
+				F0A575C9F36C12DBE8905F8C /* ResearchReportSheet.swift in Sources */,
+				D004557430518D247CB479D0 /* SettingsView.swift in Sources */,
+				43F40BF6A83A90D099CADCA9 /* SpeechCaptureEngine.swift in Sources */,
+				5C8ED638E44252F9834EDC5F /* TodayInboxView.swift in Sources */,
+				618C4A8731982541637DF6C2 /* WhitePaperAssetCache.swift in Sources */,
+				225CCC2F4702B31B7207A4EF /* WhitePaperFigureView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		564E9346E541DB4D4CED35A6 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				57E3F8B4E9597CA5C487769E /* LockScreenWidgets.swift in Sources */,
+				EBD9CF098E3478EEF46AAB54 /* MeekerAppIntents.swift in Sources */,
+				D9630E6F91E72DD1B8CF2F2A /* MeekerLiveActivityWidget.swift in Sources */,
+				98CB34722E173A3908A2E458 /* MeekerWidgetProvider.swift in Sources */,
+				0FEA8D5BD53E57CCEFCAC3EC /* MeekerWidgetsBundle.swift in Sources */,
+				FE45211EAA3FD3774A2A6DF2 /* QuickCaptureControlWidget.swift in Sources */,
+				0758222249A1D5A590F33F5F /* QuickCaptureWidget.swift in Sources */,
+				5FABC4A983588AB1F1872E0C /* TodayActionHubWidget.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		4F023D39F32547ECE734AD54 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9C8F6F9154B4A2955C0458A4 /* MeekerWidgets */;
+			targetProxy = 5B41B638A24213FBB1D343FE /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		3088669CC198A92F875B8194 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Meeker/Meeker.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = Meeker/Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.meeker.app;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		3F067D3662EBB9D449ED7858 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B4B1B958F773728F94FB057F /* Base.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		663C54FC57A285C99EAB465A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = MeekerWidgets/MeekerWidgets.entitlements;
+				INFOPLIST_FILE = MeekerWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.meeker.app.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		8ED0494C207A43834C638E7C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Meeker/Meeker.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = Meeker/Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.meeker.app;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		DB1E4EA9007F08BA4B5EE422 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B4B1B958F773728F94FB057F /* Base.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		FC9FE892C7C613EAE0AD2493 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = MeekerWidgets/MeekerWidgets.entitlements;
+				INFOPLIST_FILE = MeekerWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.meeker.app.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		784BA26A4FC066FC64D54114 /* Build configuration list for PBXNativeTarget "MeekerWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				663C54FC57A285C99EAB465A /* Debug */,
+				FC9FE892C7C613EAE0AD2493 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C565B90855FF3871DBD759FB /* Build configuration list for PBXProject "Meeker" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3F067D3662EBB9D449ED7858 /* Debug */,
+				DB1E4EA9007F08BA4B5EE422 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		EE48D695331F94311EF291B3 /* Build configuration list for PBXNativeTarget "Meeker" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				8ED0494C207A43834C638E7C /* Debug */,
+				3088669CC198A92F875B8194 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		EF9932A739C9C1A861D9C130 /* XCLocalSwiftPackageReference "Packages/MeekerCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/MeekerCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		224838AFCF12E999C1FE670C /* XCRemoteSwiftPackageReference "swift-markdown-ui" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/gonzalezreal/swift-markdown-ui";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.4.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		6093A32A63AC3BBAECDEB50B /* MarkdownUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 224838AFCF12E999C1FE670C /* XCRemoteSwiftPackageReference "swift-markdown-ui" */;
+			productName = MarkdownUI;
+		};
+		6D6D8D8CBE7EA8D37C241B51 /* MeekerCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MeekerCore;
+		};
+		89EE09BFE3A8EA3D517AE6BA /* MeekerCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MeekerCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = C49F818C80CED5C635537A78 /* Project object */;
+}

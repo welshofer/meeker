@@ -1,0 +1,25 @@
+{
+  "auth": {
+    "providers": {
+      "anonymous": true,
+      "emailPassword": true,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Meeker",
+        "supportEmail": "support@example.com",
+        "authorizedRedirectUris": [
+          "https://YOUR-FIREBASE-PROJECT-ID.firebaseapp.com/__/auth/handler",
+          "http://localhost:8080"
+        ]
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "emulators": {
+    "auth": { "port": 9099 },
+    "firestore": { "port": 8081 },
+    "ui": { "enabled": true, "port": 4000 }
+  }
+}

@@ -1,0 +1,2492 @@
+import Foundation
+import Testing
+@testable import MeekerCore
+
+@Suite("MeekerCore Scribant Logic & Widget Store")
+struct MeekerCoreTests {
+
+    @Test("Autonomy consent gate enforces manual, consent, and auto rules")
+    func autonomyGate() {
+        let commanded = ActionItem(kind: .calendarEvent, title: "Dentist", status: .pending, uncertain: false, explicitCommand: true)
+        let mentioned = ActionItem(kind: .calendarEvent, title: "Dentist", status: .pending, uncertain: false, explicitCommand: false)
+        let vague = ActionItem(kind: .calendarEvent, title: "Lunch sometime", status: .pending, uncertain: true, explicitCommand: true)
+        let undone = ActionItem(kind: .calendarEvent, title: "Dentist", status: .undone, uncertain: false, explicitCommand: true)
+
+        #expect(!AutonomyGate.isAutoExecutable(commanded, mode: .manual, allowUncertain: true))
+        #expect(AutonomyGate.isAutoExecutable(commanded, mode: .consent, allowUncertain: false))
+        #expect(!AutonomyGate.isAutoExecutable(mentioned, mode: .consent, allowUncertain: true))
+        #expect(!AutonomyGate.isAutoExecutable(vague, mode: .consent, allowUncertain: true))
+        #expect(AutonomyGate.isAutoExecutable(mentioned, mode: .auto, allowUncertain: false))
+        #expect(!AutonomyGate.isAutoExecutable(vague, mode: .auto, allowUncertain: false))
+        #expect(AutonomyGate.isAutoExecutable(vague, mode: .auto, allowUncertain: true))
+        #expect(!AutonomyGate.isAutoExecutable(undone, mode: .auto, allowUncertain: true))
+    }
+
+    @Test("PlanMerger preserves settled status & IDs while refining details")
+    func planMergerPreservesAndRefines() {
+        let previous = [
+            ActionItem(id: "t1", kind: .task, title: "Call plumber", notes: "", status: .created, dueDate: "2026-08-21", externalId: "gtask-1"),
+            ActionItem(id: "e1", kind: .calendarEvent, title: "Dentist", status: .undone, start: "2026-08-22T09:00:00"),
+        ]
+        let incoming = [
+            ActionItem(id: "new-t", kind: .task, title: "Call the plumber", notes: "Fix kitchen leak", status: .pending),
+            ActionItem(id: "new-e", kind: .calendarEvent, title: "Dentist", status: .pending, start: "2026-08-22T09:00:00"),
+            ActionItem(id: "new-t2", kind: .task, title: "Call dentist", status: .pending),
+        ]
+
+        let merged = PlanMerger.merge(incoming: incoming, previous: previous)
+        #expect(merged.count == 3)
+
+        let plumber = merged.first { $0.id == "t1" }
+        #expect(plumber?.status == .created)
+        #expect(plumber?.externalId == "gtask-1")
+        #expect(plumber?.notes == "Fix kitchen leak")
+        #expect(plumber?.dueDate == "2026-08-21")
+
+        let dentistEvent = merged.first { $0.id == "e1" }
+        #expect(dentistEvent?.status == .undone)
+    }
+
+    @Test("TranscriptCorrector applies fixes and disfluency deletions with running offset")
+    func transcriptCorrector() {
+        let base = "I went to the stork store tomorow."
+        let words = [
+            WordToken(text: "I", start: 0, end: 1),
+            WordToken(text: "went", start: 2, end: 6),
+            WordToken(text: "to", start: 7, end: 9),
+            WordToken(text: "the", start: 10, end: 13),
+            WordToken(text: "stork", start: 14, end: 19),
+            WordToken(text: "store", start: 20, end: 25),
+            WordToken(text: "tomorow.", start: 26, end: 34),
+        ]
+        let fixed = TranscriptCorrector.applyCorrections(base: base, words: words, corrections: [
+            TranscriptCorrection(index: 4, from: "stork", to: ""),
+            TranscriptCorrection(index: 6, from: "tomorow.", to: "tomorrow"),
+        ])
+        #expect(fixed == "I went to the store tomorrow.")
+    }
+
+    @Test("LocalFallbackParser extracts calendar events, tasks, and search queries offline")
+    func localFallbackParser() {
+        let text = "Remind me to buy oat milk tomorrow. Schedule dentist Friday at 3pm. Look up best espresso beans in Kyoto."
+        let parsed = LocalFallbackParser.analyze(text: text, sessionId: "sess-local")
+        #expect(parsed.items.contains { $0.kind == .task && $0.title.lowercased().contains("oat milk") })
+        #expect(parsed.items.contains { $0.kind == .calendarEvent && $0.title.lowercased().contains("dentist") })
+        #expect(parsed.items.contains { $0.kind == .searchQuery && $0.title.lowercased().contains("kyoto") })
+        #expect(!parsed.liveSummary.isEmpty)
+    }
+
+    @Test("SharedStore persists state and computes interactive widget snapshots")
+    func sharedStoreAndWidgetMutations() {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-test-\(UUID().uuidString)")
+        let store = SharedStore(directoryURL: tmpDir)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let seeded = store.seedStarterDataIfNeeded()
+        #expect(seeded.actionItems.count == 4)
+
+        let snap1 = store.buildWidgetSnapshot()
+        #expect(snap1.pendingApprovalsCount == 3)
+        #expect(snap1.openTasksCount == 2)
+        #expect(snap1.nextEvent?.title == "Quick sync with Alex")
+
+        let toggled = store.toggleTaskCompletion(itemId: "act_demo_2")
+        #expect(toggled?.status == .completed)
+
+        let approved = store.approveActionLocally(itemId: "act_demo_1", externalId: "evt-99")
+        #expect(approved?.status == .scheduled)
+
+        let mode = store.cycleAutonomyMode()
+        #expect(mode == .auto)
+
+        let snap2 = store.buildWidgetSnapshot()
+        #expect(snap2.pendingApprovalsCount == 2)
+        #expect(snap2.completedTodayCount == 1)
+        #expect(snap2.autonomyMode == .auto)
+    }
+
+    @Test("AudioChunker splits oversized WAV buffers into valid bounded RIFF chunks conserving PCM bytes")
+    func audioChunkerSplitsValidWAV() {
+        let pcm = Data((0..<2400).map { UInt8($0 % 251) })
+        let wav = AudioChunker.makeSyntheticPCM16WAV(sampleRate: 16_000, pcmPayload: pcm)
+        #expect(wav.count == 2444)
+
+        // Small WAV stays untouched
+        let untouched = AudioChunker.splitWAV(wav, maxChunkBytes: 4096)
+        #expect(untouched.count == 1)
+        #expect(untouched[0] == wav)
+
+        // Oversized WAV splits into valid standalone RIFF chunks <= maxChunkBytes
+        let chunks = AudioChunker.splitWAV(wav, maxChunkBytes: 1000)
+        #expect(chunks.count == 3)
+
+        var reassembledPCM = Data()
+        for chunk in chunks {
+            #expect(chunk.count <= 1000)
+            let meta = AudioChunker.parseWAVMetadata(chunk)
+            #expect(meta != nil)
+            if let meta {
+                #expect(meta.dataSize % meta.blockAlign == 0)
+                reassembledPCM.append(chunk.subdata(in: meta.dataOffset..<(meta.dataOffset + meta.dataSize)))
+            }
+        }
+        #expect(reassembledPCM == pcm)
+    }
+
+    @Test("CloudSettings caches Firebase ID token until within 5 minutes of expiry")
+    func firebaseTokenRefreshWindow() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let freshExp = ISO8601DateFormatter().string(from: now.addingTimeInterval(1800))
+        let soonExp = ISO8601DateFormatter().string(from: now.addingTimeInterval(120))
+        let pastExp = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))
+
+        var settings = CloudSettings(firebaseIdToken: "tok_abc", firebaseTokenExpiresAtISO: freshExp)
+        #expect(!settings.needsFirebaseTokenRefresh(now: now))
+
+        settings.firebaseTokenExpiresAtISO = soonExp
+        #expect(settings.needsFirebaseTokenRefresh(now: now))
+
+        settings.firebaseTokenExpiresAtISO = pastExp
+        #expect(settings.needsFirebaseTokenRefresh(now: now))
+
+        settings.firebaseIdToken = nil
+        settings.firebaseTokenExpiresAtISO = freshExp
+        #expect(settings.needsFirebaseTokenRefresh(now: now))
+
+        #expect(MeekerAPIError.httpError(401, "expired").isUnauthorized)
+        #expect(!MeekerAPIError.httpError(500, "boom").isUnauthorized)
+    }
+
+    @Test("SharedStore keeps OAuth & Firebase tokens in secure token backend and scrubs plaintext JSON")
+    func sharedStoreScrubsTokensFromDiskAndMigratesLegacy() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-sec-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let tokenBackend = InMemoryTokenBackend()
+
+        let store = SharedStore(directoryURL: tmpDir, tokenStore: tokenBackend)
+        store.mutate { state in
+            state.cloudSettings.firebaseIdToken = "secret-fb-id-token-991"
+            state.cloudSettings.firebaseRefreshToken = "secret-fb-refresh-992"
+            state.cloudSettings.googleAccessToken = "secret-google-oauth-993"
+            state.cloudSettings.userId = "uid_secure_1"
+        }
+
+        let jsonURL = tmpDir.appendingPathComponent("meeker-state-v1.json")
+        let rawJSON = try String(contentsOf: jsonURL, encoding: .utf8)
+        #expect(!rawJSON.contains("secret-fb-id-token-991"))
+        #expect(!rawJSON.contains("secret-fb-refresh-992"))
+        #expect(!rawJSON.contains("secret-google-oauth-993"))
+        #expect(rawJSON.contains("uid_secure_1"))
+
+        // Fresh SharedStore instance sharing the secure token backend restores all tokens
+        let reloaded = SharedStore(directoryURL: tmpDir, tokenStore: tokenBackend).load()
+        #expect(reloaded.cloudSettings.firebaseIdToken == "secret-fb-id-token-991")
+        #expect(reloaded.cloudSettings.firebaseRefreshToken == "secret-fb-refresh-992")
+        #expect(reloaded.cloudSettings.googleAccessToken == "secret-google-oauth-993")
+
+        // Clearing tokens removes them from secure backend
+        store.mutate { state in
+            state.cloudSettings.firebaseIdToken = nil
+            state.cloudSettings.firebaseRefreshToken = nil
+            state.cloudSettings.googleAccessToken = nil
+        }
+        #expect(tokenBackend.read(account: TokenAccount.firebaseIdToken) == nil)
+        #expect(tokenBackend.read(account: TokenAccount.firebaseRefreshToken) == nil)
+        #expect(tokenBackend.read(account: TokenAccount.googleAccessToken) == nil)
+
+        // Legacy migration: plaintext tokens written directly on disk get moved into backend and scrubbed
+        var legacyState = SharedStore.PersistedState()
+        legacyState.cloudSettings.firebaseIdToken = "legacy-plain-id-777"
+        legacyState.cloudSettings.firebaseRefreshToken = "legacy-plain-ref-778"
+        legacyState.cloudSettings.googleAccessToken = "legacy-plain-goog-779"
+        let legacyData = try JSONEncoder().encode(legacyState)
+        try legacyData.write(to: jsonURL, options: [.atomic])
+
+        let migratedStore = SharedStore(directoryURL: tmpDir, tokenStore: tokenBackend)
+        let migrated = migratedStore.load()
+        #expect(migrated.cloudSettings.firebaseIdToken == "legacy-plain-id-777")
+        #expect(migrated.cloudSettings.firebaseRefreshToken == "legacy-plain-ref-778")
+        #expect(migrated.cloudSettings.googleAccessToken == "legacy-plain-goog-779")
+        #expect(tokenBackend.read(account: TokenAccount.firebaseIdToken) == "legacy-plain-id-777")
+
+        let postMigrationJSON = try String(contentsOf: jsonURL, encoding: .utf8)
+        #expect(!postMigrationJSON.contains("legacy-plain-id-777"))
+        #expect(!postMigrationJSON.contains("legacy-plain-ref-778"))
+        #expect(!postMigrationJSON.contains("legacy-plain-goog-779"))
+    }
+
+    @Test("ActionSyncMerger reconciles local & remote state preserving EventKit IDs, pins, and offline items")
+    func actionSyncMergerAndSearchFilter() {
+        let local = [
+            ActionItem(
+                id: "shared-1",
+                kind: .calendarEvent,
+                title: "Sync with Alex",
+                status: .pending,
+                appleEventId: "ek-local-42",
+                pinned: true,
+                updatedAt: "2026-08-21T10:00:00Z"
+            ),
+            ActionItem(
+                id: "local-newer",
+                kind: .task,
+                title: "Buy espresso beans",
+                notes: "Ethiopia natural",
+                status: .completed,
+                updatedAt: "2026-08-21T12:00:00Z"
+            ),
+            ActionItem(
+                id: "offline-only",
+                kind: .task,
+                title: "Call Mom",
+                status: .pending,
+                updatedAt: "2026-08-21T11:00:00Z"
+            ),
+        ]
+
+        let remote = [
+            ActionItem(
+                id: "shared-1",
+                kind: .calendarEvent,
+                title: "Sync with Alex (Confirmed)",
+                status: .scheduled,
+                externalId: "gcal-99",
+                appleEventId: nil,
+                pinned: nil,
+                updatedAt: "2026-08-21T10:30:00Z"
+            ),
+            ActionItem(
+                id: "local-newer",
+                kind: .task,
+                title: "Buy espresso beans",
+                status: .pending,
+                externalId: "gtask-77",
+                updatedAt: "2026-08-21T09:00:00Z"
+            ),
+            ActionItem(
+                id: "remote-siri",
+                kind: .task,
+                title: "Send Q3 deck",
+                status: .pending,
+                updatedAt: "2026-08-21T13:00:00Z"
+            ),
+        ]
+
+        let merged = ActionSyncMerger.mergeActions(local: local, remote: remote)
+        #expect(merged.count == 4)
+
+        let shared = merged.first { $0.id == "shared-1" }
+        #expect(shared?.status == .scheduled)
+        #expect(shared?.title == "Sync with Alex (Confirmed)")
+        #expect(shared?.appleEventId == "ek-local-42")
+        #expect(shared?.pinned == true)
+        #expect(shared?.externalId == "gcal-99")
+
+        let newerLocal = merged.first { $0.id == "local-newer" }
+        #expect(newerLocal?.status == .completed)
+        #expect(newerLocal?.externalId == "gtask-77")
+
+        #expect(merged.contains { $0.id == "offline-only" })
+        #expect(merged.contains { $0.id == "remote-siri" })
+
+        let hits = ActionSyncMerger.filterActions(merged, query: "ethiopia beans")
+        #expect(hits.count == 1)
+        #expect(hits.first?.id == "local-newer")
+    }
+
+    @Test("SharedStore snooze advances overdue tasks past today, toggles pins, and computes overdue counts")
+    func widgetSnoozeOverdueAndPin() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-snooze-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SharedStore(directoryURL: tmpDir, tokenStore: InMemoryTokenBackend())
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+        let refDate = cal.date(from: DateComponents(year: 2026, month: 8, day: 21, hour: 10, minute: 0))!
+
+        store.mutate { state in
+            state.actionItems = [
+                ActionItem(id: "t-overdue", kind: .task, title: "File taxes", status: .created, dueDate: "2026-08-15"),
+                ActionItem(id: "t-future", kind: .task, title: "Book flights", status: .created, dueDate: "2026-08-25"),
+            ]
+        }
+
+        let snapBefore = store.buildWidgetSnapshot(referenceDate: refDate)
+        #expect(snapBefore.overdueTasksCount == 1)
+        #expect(snapBefore.topTasks.first?.id == "t-overdue")
+
+        // Snoozing an overdue task by +1 day must land on tomorrow (2026-08-22), NOT 2026-08-16!
+        let snoozedOverdue = store.snoozeTask(itemId: "t-overdue", byDays: 1, referenceDate: refDate)
+        #expect(snoozedOverdue?.dueDate == "2026-08-22")
+
+        // Snoozing a future task advances from its existing dueDate (+1 day -> 2026-08-26)
+        let snoozedFuture = store.snoozeTask(itemId: "t-future", byDays: 1, referenceDate: refDate)
+        #expect(snoozedFuture?.dueDate == "2026-08-26")
+
+        // Pinning the future task sorts it ahead of the earlier task
+        let pinned = store.togglePin(itemId: "t-future")
+        #expect(pinned?.pinned == true)
+
+        let snapAfter = store.buildWidgetSnapshot(referenceDate: refDate)
+        #expect(snapAfter.overdueTasksCount == 0)
+        #expect(snapAfter.topTasks.first?.id == "t-future")
+
+        // Backwards-compatible WidgetSnapshot JSON decoding without overdueTasksCount field
+        let legacyJSON = #"{"generatedAt":"2026-08-21T10:00:00Z","autonomyMode":"consent","allowUncertain":false,"pendingApprovalsCount":1,"openTasksCount":2,"completedTodayCount":0,"topTasks":[],"pendingApprovals":[],"dailyHeadline":"Hello"}"#
+        let decoded = try JSONDecoder().decode(WidgetSnapshot.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.overdueTasksCount == 0)
+        #expect(decoded.dailyHeadline == "Hello")
+    }
+
+    @Test("MarkdownExporter formats structured sessions with checkboxes and omits empty sections")
+    func markdownExporterFormatsSessions() {
+        let items = [
+            ActionItem(id: "e1", kind: .calendarEvent, title: "Design Review", status: .scheduled, start: "2026-08-22T14:00:00"),
+            ActionItem(id: "t1", kind: .task, title: "Send slides", status: .completed, dueDate: "2026-08-22"),
+            ActionItem(id: "t2", kind: .task, title: "Book train", status: .pending, dueDate: "2026-08-23"),
+            ActionItem(id: "q1", kind: .searchQuery, title: "Kyoto weather", status: .completed, condensedAnswer: "Warm and sunny, 28C."),
+            ActionItem(id: "d1", kind: .task, title: "Dismissed noise", status: .dismissed),
+        ]
+
+        let full = MarkdownExporter.formatSession(
+            title: "Trip Planning",
+            transcript: "Let's book the train and check Kyoto weather.",
+            liveSummary: "- Book train\n- Check weather",
+            ideasSummary: "- Prepare for Kyoto trip",
+            actionItems: items,
+            compaction: CompactionMetrics(rawTokens: 200, compactedTokens: 80, savedTokens: 120, ratioPercent: 60.0)
+        )
+
+        #expect(full.contains("# Trip Planning"))
+        #expect(full.contains("-60% compacted"))
+        #expect(full.contains("## Main Takeaways"))
+        #expect(full.contains("## Live Notes"))
+        #expect(full.contains("### Schedule"))
+        #expect(full.contains("- [x] Send slides"))
+        #expect(full.contains("- [ ] Book train *(Due 2026-08-23)*"))
+        #expect(full.contains("**Kyoto weather**: Warm and sunny, 28C."))
+        #expect(!full.contains("Dismissed noise"))
+
+        let sparse = MarkdownExporter.formatSession(title: "", transcript: "Quick note")
+        #expect(sparse.contains("# Meeker Voice Session"))
+        #expect(!sparse.contains("## Main Takeaways"))
+        #expect(!sparse.contains("## Extracted Actions"))
+        #expect(MarkdownExporter.wordCount("one two  three\nfour") == 4)
+    }
+
+    @Test("ScheduleConflictEngine detects overlaps, ignores adjacent slots, and rolls over waking hours")
+    func scheduleConflictEngineFindsNextFreeSlot() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+
+        func dt(_ day: Int, _ hour: Int, _ min: Int) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: 9, day: day, hour: hour, minute: min))!
+        }
+
+        let blocks = [
+            BusyBlock(title: "Standup", start: dt(10, 14, 0), end: dt(10, 14, 30)),
+            BusyBlock(title: "Design Sync", start: dt(10, 14, 30), end: dt(10, 15, 15)),
+            BusyBlock(title: "Late Dinner", start: dt(10, 19, 30), end: dt(10, 20, 0)),
+        ]
+
+        // Overlapping proposed event at 14:15-14:45 -> skips stacked 14:00-15:15 -> lands at 15:15-15:45
+        let colliding = ActionItem(
+            id: "evt-1",
+            kind: .calendarEvent,
+            title: "Dentist",
+            start: DateFormatting.localISOString(dt(10, 14, 15)),
+            end: DateFormatting.localISOString(dt(10, 14, 45))
+        )
+        let assessment = ScheduleConflictEngine.detectConflict(for: colliding, against: blocks, calendar: cal)
+        #expect(assessment?.conflictingTitle == "Standup")
+        #expect(assessment?.suggestedStart == dt(10, 15, 15))
+        #expect(assessment?.suggestedEnd == dt(10, 15, 45))
+
+        // Back-to-back touching event at 15:15-15:45 has NO conflict
+        let adjacent = ActionItem(
+            id: "evt-2",
+            kind: .calendarEvent,
+            title: "Focus Block",
+            start: DateFormatting.localISOString(dt(10, 15, 15)),
+            end: DateFormatting.localISOString(dt(10, 15, 45))
+        )
+        #expect(ScheduleConflictEngine.detectConflict(for: adjacent, against: blocks, calendar: cal) == nil)
+
+        // Late-evening conflict at 19:45-20:15 rolls over past 20:00 to next morning 08:00-08:30
+        let late = ActionItem(
+            id: "evt-3",
+            kind: .calendarEvent,
+            title: "Evening Call",
+            start: DateFormatting.localISOString(dt(10, 19, 45)),
+            end: DateFormatting.localISOString(dt(10, 20, 15))
+        )
+        let rollover = ScheduleConflictEngine.detectConflict(for: late, against: blocks, calendar: cal)
+        #expect(rollover?.suggestedStart == dt(11, 8, 0))
+        #expect(rollover?.suggestedEnd == dt(11, 8, 30))
+    }
+
+    @Test("ActionSyncMerger filters sessions and computes deterministic memory archive stats")
+    func sessionFilterAndMemoryStats() {
+        let s1 = MeekerSession(
+            id: "s1",
+            title: "Kyoto Trip Ideas",
+            rawText: "We should book shinkansen tickets to Kyoto and stay near Gion with an early morning visit to Arashiyama bamboo grove.",
+            liveSummary: "- Book shinkansen to Kyoto\n- Stay near Gion",
+            ideasSummary: "- Kyoto itinerary"
+        )
+        let s2 = MeekerSession(
+            id: "s2",
+            title: "Q3 Hiring Plan",
+            rawText: "Interview two iOS engineers next Tuesday.",
+            liveSummary: "- Interview iOS engineers"
+        )
+
+        let hits = ActionSyncMerger.filterSessions([s1, s2], query: "gion bamboo")
+        #expect(hits.count == 1)
+        #expect(hits.first?.id == "s1")
+        #expect(ActionSyncMerger.filterSessions([s1, s2], query: "   ").count == 2)
+
+        let stats = ActionSyncMerger.computeLocalMemoryStats(
+            sessions: [s1, s2],
+            actionItems: [
+                ActionItem(kind: .task, title: "Open task", status: .pending),
+                ActionItem(kind: .task, title: "Done task", status: .completed),
+            ],
+            memoryBankConfigured: true
+        )
+        #expect(stats.sessionCount == 2)
+        #expect(stats.openActionsCount == 1)
+        #expect(stats.savedTokensEstimate > 0)
+        #expect(stats.avgCompactionPercent > 0)
+        #expect(stats.memoryBankConfigured == true)
+
+        let emptyStats = ActionSyncMerger.computeLocalMemoryStats(sessions: [], actionItems: [])
+        #expect(emptyStats.avgCompactionPercent == 0)
+        #expect(emptyStats.totalWords == 0)
+    }
+
+    @Test("ResearchMarkdownHTMLConverter renders GFM tables, blockquotes, lists, sources, and escapes raw HTML")
+    func researchMarkdownHTMLConverterRendersRichPDFHTML() {
+        let markdown = """
+        ## Overview
+        Tokyo has **world-class** specialty coffee with `light roasts` and *precision pour-overs*.
+
+        | Shop | Neighborhood | Specialty |
+        | :--- | :---: | ---: |
+        | Glitch Coffee | Jimbocho | Rare single-origin |
+        | Koffee Mameya | Omotesando | Omakase tasting |
+
+        > **Pro Tip:** Arrive before 10am to skip lines.
+
+        - [x] Try Ethiopian Geisha
+        - [ ] Pick up whole beans
+
+        Check [Glitch](https://glitchcoffee.com) or bad [xss](javascript:alert(1)) and <script>alert(1)</script>.
+        """
+
+        let html = ResearchMarkdownHTMLConverter.buildPrintableHTML(
+            title: "Best Pour-Over Coffee Shops in Tokyo",
+            condensed: "Glitch Coffee and Koffee Mameya lead Tokyo's specialty pour-over scene.",
+            detailed: markdown,
+            sources: [
+                GroundingSource(uri: "https://glitchcoffee.com", title: "Glitch Coffee & Roasters"),
+            ]
+        )
+
+        #expect(html.contains("<!DOCTYPE html>"))
+        #expect(html.contains("Best Pour-Over Coffee Shops in Tokyo"))
+        #expect(html.contains("EXECUTIVE SUMMARY"))
+        #expect(html.contains("<h2>Overview</h2>"))
+        #expect(html.contains("<strong>world-class</strong>"))
+        #expect(html.contains("<code>light roasts</code>"))
+        #expect(html.contains("<em>precision pour-overs</em>"))
+        #expect(html.contains("<table>"))
+        #expect(html.contains("<th style=\"text-align:center\">Neighborhood</th>"))
+        #expect(html.contains("<td style=\"text-align:left\">Glitch Coffee</td>"))
+        #expect(html.contains("<blockquote>"))
+        #expect(html.contains("☑"))
+        #expect(html.contains("☐"))
+        #expect(html.contains("href=\"https://glitchcoffee.com\""))
+        #expect(!html.contains("javascript:alert"))
+        #expect(!html.contains("<script>"))
+        #expect(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+        #expect(html.contains("Grounded Sources"))
+        #expect(ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: "Best Pour-Over Coffee Shops in Tokyo?!") == "Best-Pour-Over-Coffee-Shops-in-Tokyo.pdf")
+    }
+
+    @Test("CloudSettings googleRefreshToken stays in Keychain and triggers refresh near expiry")
+    func googleRefreshTokenKeychainAndExpiryWindow() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-gref-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let backend = InMemoryTokenBackend()
+        let store = SharedStore(directoryURL: tmpDir, tokenStore: backend)
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let freshExp = ISO8601DateFormatter().string(from: now.addingTimeInterval(2400))
+        let soonExp = ISO8601DateFormatter().string(from: now.addingTimeInterval(120))
+
+        store.mutate { state in
+            state.cloudSettings.googleAccessToken = "g-access-123"
+            state.cloudSettings.googleRefreshToken = "g-refresh-secret-999"
+            state.cloudSettings.googleTokenExpiresAtISO = freshExp
+        }
+
+        let rawJSON = try String(contentsOf: tmpDir.appendingPathComponent("meeker-state-v1.json"), encoding: .utf8)
+        #expect(!rawJSON.contains("g-refresh-secret-999"))
+        #expect(backend.read(account: TokenAccount.googleRefreshToken) == "g-refresh-secret-999")
+
+        var loaded = SharedStore(directoryURL: tmpDir, tokenStore: backend).load().cloudSettings
+        #expect(loaded.googleRefreshToken == "g-refresh-secret-999")
+        #expect(!loaded.needsGoogleTokenRefresh(now: now))
+
+        loaded.googleTokenExpiresAtISO = soonExp
+        #expect(loaded.needsGoogleTokenRefresh(now: now))
+
+        loaded.googleRefreshToken = nil
+        #expect(!loaded.needsGoogleTokenRefresh(now: now))
+    }
+
+    @Test("OfflineMutationQueue coalesces redundant edits, supersedes with undo, and persists in SharedStore")
+    func offlineMutationQueueCoalescesAndPersists() throws {
+        var q: [PendingCloudMutation] = []
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m1", itemId: "a1", kind: .approve), into: q)
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m2", itemId: "a1", kind: .complete), into: q)
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m3", itemId: "a1", kind: .uncomplete), into: q)
+        // Approve preserved, complete collapsed into latest uncomplete
+        #expect(q.count == 2)
+        #expect(q.map(\.kind) == [.approve, .uncomplete])
+
+        // Undo supersedes all prior mutations for a1
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m4", itemId: "a1", kind: .undo), into: q)
+        #expect(q.count == 1)
+        #expect(q.first?.kind == .undo)
+
+        // Retry exhaustion drops stuck entry after maxRetries
+        for _ in 0...OfflineMutationQueue.maxRetries {
+            q = OfflineMutationQueue.markFailed("m4", in: q)
+        }
+        #expect(q.isEmpty)
+
+        // Legacy PersistedState JSON without pendingMutations decodes cleanly
+        let legacyJSON = #"{"sessions":[],"actionItems":[],"preferences":{"autonomyMode":"consent","allowUncertain":false,"enableDiarization":false,"maxSpeakers":2,"syncAppleCalendar":true,"syncAppleReminders":true,"timeZone":"UTC","updatedAt":"2026-08-21T00:00:00Z"},"cloudSettings":{"serverURL":"https://example.com","userId":"u1","googleIosClientId":"","firebaseWebApiKey":"","sandboxMode":true},"widgetFilter":"pending","hasSeededDemo":true}"#
+        let decoded = try JSONDecoder().decode(SharedStore.PersistedState.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.pendingMutations.isEmpty)
+    }
+
+    @Test("ResearchMarkdownHTMLConverter builds general Voice Session printable HTML with custom kicker and escaping")
+    func generalSessionPrintableHTML() {
+        let html = ResearchMarkdownHTMLConverter.buildDocumentPrintableHTML(
+            kicker: "Meeker Voice Session",
+            title: "Sprint Retro <Q4>",
+            subtitle: "Captured 2026-12-12 · 42 words",
+            summaryCalloutLabel: "TAKEAWAYS",
+            summaryCalloutText: "Shipped **10 rounds** cleanly.",
+            markdownBody: "## Action Items\n- [x] Deploy Cloud Run\n- [ ] Share PDF"
+        )
+        #expect(html.contains("Meeker Voice Session"))
+        #expect(html.contains("Sprint Retro &lt;Q4&gt;"))
+        #expect(html.contains("TAKEAWAYS"))
+        #expect(html.contains("<strong>10 rounds</strong>"))
+        #expect(html.contains("<h2>Action Items</h2>"))
+        #expect(html.contains("☑"))
+    }
+
+    @Test("ActionPriority infers urgency from natural speech and sorts open tasks ahead of lower priorities")
+    func actionPriorityInferenceAndSorting() {
+        #expect(ActionPriority.infer(from: "Urgent: pay invoice ASAP") == .urgent)
+        #expect(ActionPriority.infer(from: "Important deadline before noon") == .high)
+        #expect(ActionPriority.infer(from: "Clean garage someday when I have time") == .low)
+        #expect(ActionPriority.infer(from: "Grab oat milk") == .normal)
+        #expect(ActionPriority.urgent > ActionPriority.high)
+
+        let parsed = LocalFallbackParser.analyze(text: "Remind me urgently to submit taxes ASAP.", sessionId: "s-prio")
+        #expect(parsed.items.first?.effectivePriority == .urgent)
+
+        let state = SharedStore.PersistedState(actionItems: [
+            ActionItem(id: "t-norm", kind: .task, title: "Routine errand", status: .created, dueDate: "2026-08-21"),
+            ActionItem(id: "t-urg", kind: .task, title: "Critical outage fix", status: .created, dueDate: "2026-08-25", priority: .urgent),
+            ActionItem(id: "t-pin", kind: .task, title: "Pinned note", status: .created, dueDate: "2026-09-01", pinned: true),
+        ])
+        let snap = SharedStore.makeWidgetSnapshot(from: state)
+        #expect(snap.topTasks.map(\.id) == ["t-pin", "t-urg", "t-norm"])
+    }
+
+    @Test("CaptureTemplate presets and CaptureUndoSnapshot expiry behave deterministically")
+    func captureTemplatesAndUndoSnapshot() {
+        #expect(CaptureTemplate.presets.count == 4)
+        #expect(Set(CaptureTemplate.presets.map(\.id)).count == 4)
+        #expect(CaptureTemplate.presets.allSatisfy { !$0.starterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let emptySnap = CaptureUndoSnapshot(activeSessionId: "s0", transcript: "   \n ", capturedAt: t0)
+        #expect(!emptySnap.hasContent)
+        #expect(!emptySnap.isRestorable(now: t0))
+
+        let snap = CaptureUndoSnapshot(
+            activeSessionId: "s1",
+            transcript: "Book flight to Lisbon and schedule architecture sync on Friday afternoon with the mobile leads",
+            liveSummary: "- Book flight to Lisbon",
+            capturedAt: t0
+        )
+        #expect(snap.hasContent)
+        #expect(snap.isRestorable(now: t0.addingTimeInterval(4)))
+        #expect(!snap.isRestorable(now: t0.addingTimeInterval(9)))
+        #expect(snap.previewSnippet.hasSuffix("…"))
+        #expect(snap.previewSnippet.count <= 48)
+    }
+
+    @Test("ProofResult filters meaningful corrections, detects deletions, and validates revertability")
+    func proofResultDiffFilteringAndRevertCheck() {
+        let proof = ProofResult(
+            text: "um call sarah about the quoterly deck",
+            corrected: "call Sarah about the quarterly deck",
+            corrections: [
+                TranscriptCorrection(index: 0, from: "um", to: ""),
+                TranscriptCorrection(index: 2, from: "sarah", to: "Sarah"),
+                TranscriptCorrection(index: 3, from: "about", to: "about"), // no-op
+                TranscriptCorrection(index: 5, from: "quoterly", to: "quarterly"),
+            ],
+            words: []
+        )
+        #expect(proof.meaningfulCorrections.count == 3)
+        #expect(proof.meaningfulCorrections.first?.isDeletion == true)
+        #expect(proof.canRevert == true)
+
+        let unchanged = ProofResult(text: "Already clean", corrected: "Already clean", corrections: [], words: [])
+        #expect(unchanged.meaningfulCorrections.isEmpty)
+        #expect(unchanged.canRevert == false)
+
+        let missingOriginal = ProofResult(text: nil, corrected: "Clean", corrections: [], words: [])
+        #expect(missingOriginal.canRevert == false)
+    }
+
+    @Test("MemoryTopicExtractor extracts ranked topics, computes 7-day cadence, and formats full archive Markdown")
+    func memoryTopicExtractionCadenceAndArchive() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let ref = cal.date(from: DateComponents(year: 2026, month: 12, day: 13, hour: 12))!
+        let dayMinus2 = cal.date(byAdding: .day, value: -2, to: ref)!
+        let fmt = ISO8601DateFormatter()
+
+        let s1 = MeekerSession(
+            id: "s1",
+            title: "Kyoto Itinerary Planning",
+            rawText: "Need to book shinkansen tickets to Kyoto and review iOS offline maps.",
+            liveSummary: "- Kyoto shinkansen booking",
+            createdAt: fmt.string(from: dayMinus2),
+            updatedAt: fmt.string(from: dayMinus2)
+        )
+        let s2 = MeekerSession(
+            id: "s2",
+            title: "Kyoto Coffee & iOS App Polish",
+            rawText: "Search best matcha cafes in Kyoto and finish iOS SwiftUI widgets.",
+            liveSummary: "- Kyoto matcha cafes\n- iOS widgets",
+            createdAt: fmt.string(from: ref),
+            updatedAt: fmt.string(from: ref)
+        )
+
+        let topics = MemoryTopicExtractor.extractTopTopics(from: [s1, s2], limit: 5)
+        #expect(topics.first?.id == "kyoto")
+        #expect(topics.first?.sessionCount == 2)
+        #expect(topics.contains(where: { $0.id == "ios" && $0.label == "iOS" && $0.sessionCount == 2 }))
+        #expect(!topics.contains(where: { $0.id == "need" || $0.id == "book" }))
+
+        let cadence = MemoryTopicExtractor.sevenDayCadence(from: [s1, s2], referenceDate: ref, calendar: cal)
+        #expect(cadence.count == 7)
+        #expect(cadence.last?.id == "2026-12-13")
+        #expect(cadence.last?.count == 1)
+        #expect(cadence.map(\.count).reduce(0, +) == 2)
+
+        let archive = MemoryTopicExtractor.formatFullArchiveMarkdown(sessions: [s1, s2], actionItems: [], exportedAt: ref)
+        #expect(archive.contains("# Meeker Second Brain Archive"))
+        #expect(archive.contains("`Kyoto` (2)"))
+        #expect(archive.contains("Kyoto Itinerary Planning"))
+        #expect(archive.contains("Kyoto Coffee & iOS App Polish"))
+
+        let emptyArchive = MemoryTopicExtractor.formatFullArchiveMarkdown(sessions: [], actionItems: [], exportedAt: ref)
+        #expect(emptyArchive.contains("No archived voice sessions yet."))
+        #expect(MemoryTopicExtractor.extractTopTopics(from: []).isEmpty)
+    }
+
+    @Test("WeeklyDigestBuilder compiles 7-day KPI table, prioritized tasks, deduplicated sources, and handles empty weeks")
+    func weeklyDigestBuilderOutputAndEdgeCases() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let ref = cal.date(from: DateComponents(year: 2026, month: 12, day: 13, hour: 15))!
+        let twoDaysAgo = cal.date(byAdding: .day, value: -2, to: ref)!
+        let tenDaysAgo = cal.date(byAdding: .day, value: -10, to: ref)!
+        let fmt = ISO8601DateFormatter()
+
+        let recentSess = MeekerSession(
+            id: "s-recent",
+            title: "Launch Readiness Sync",
+            rawText: "We need to finish Cloud Run deployment and verify iOS widgets.",
+            ideasSummary: "- Cloud Run deploy\n- Widget check",
+            createdAt: fmt.string(from: twoDaysAgo),
+            updatedAt: fmt.string(from: twoDaysAgo)
+        )
+        let staleSess = MeekerSession(
+            id: "s-old",
+            title: "Ancient Brainstorm",
+            rawText: "Old note from ten days ago",
+            createdAt: fmt.string(from: tenDaysAgo),
+            updatedAt: fmt.string(from: tenDaysAgo)
+        )
+
+        let src = GroundingSource(uri: "https://cloud.google.com/run", title: "Cloud Run Docs")
+        let items: [ActionItem] = [
+            ActionItem(id: "t-done", kind: .task, title: "Ship Round 23", status: .completed, updatedAt: fmt.string(from: twoDaysAgo)),
+            ActionItem(id: "t-urg", kind: .task, title: "Verify TLS certs", status: .created, dueDate: "2026-12-14", priority: .urgent, tags: ["infra"]),
+            ActionItem(id: "e-1", kind: .calendarEvent, title: "Demo Review", status: .scheduled, start: "2026-12-14T10:00:00Z"),
+            ActionItem(id: "q-1", kind: .searchQuery, title: "Cloud Run cold starts", status: .completed, condensedAnswer: "Min instances eliminate cold starts.", sources: [src, src], updatedAt: fmt.string(from: ref)),
+        ]
+
+        let digest = WeeklyDigestBuilder.build(sessions: [recentSess, staleSess], actionItems: items, referenceDate: ref, calendar: cal)
+        #expect(digest.sessionsCount == 1)
+        #expect(digest.completedTasksCount == 1)
+        #expect(digest.openTasksCount == 1)
+        #expect(digest.upcomingEventsCount == 1)
+        #expect(digest.researchBriefsCount == 1)
+        #expect(digest.sources.count == 1)
+        #expect(digest.markdownBody.contains("## Week at a Glance"))
+        #expect(digest.markdownBody.contains("50% completion rate"))
+        #expect(digest.markdownBody.contains("`URGENT`"))
+        #expect(digest.markdownBody.contains("`#infra`"))
+        #expect(digest.markdownBody.contains("Launch Readiness Sync"))
+        #expect(!digest.markdownBody.contains("Ancient Brainstorm"))
+
+        let empty = WeeklyDigestBuilder.build(sessions: [], actionItems: [], referenceDate: ref, calendar: cal)
+        #expect(empty.sessionsCount == 0)
+        #expect(empty.executiveSummary.contains("Quiet week"))
+        #expect(!empty.markdownBody.isEmpty)
+    }
+
+    @Test("SharedStore recovers cleanly from corrupt disk JSON while preserving Keychain tokens")
+    func sharedStoreCorruptJSONRecovery() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-corrupt-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let backend = InMemoryTokenBackend()
+        backend.write("saved-id-token", account: TokenAccount.firebaseIdToken)
+        backend.write("saved-g-refresh", account: TokenAccount.googleRefreshToken)
+
+        let stateURL = tmpDir.appendingPathComponent("meeker-state-v1.json")
+        try Data("{corrupted-truncated-json".utf8).write(to: stateURL)
+
+        let store = SharedStore(directoryURL: tmpDir, tokenStore: backend)
+        let recovered = store.load()
+        #expect(recovered.sessions.isEmpty)
+        #expect(recovered.cloudSettings.firebaseIdToken == "saved-id-token")
+        #expect(recovered.cloudSettings.googleRefreshToken == "saved-g-refresh")
+
+        // Subsequent mutation heals the corrupt file on disk cleanly.
+        store.mutate { $0.sessions.append(MeekerSession(id: "healed", title: "Fresh", rawText: "Recovered cleanly")) }
+        let reloaded = SharedStore(directoryURL: tmpDir, tokenStore: backend).load()
+        #expect(reloaded.sessions.count == 1)
+        #expect(reloaded.sessions.first?.id == "healed")
+    }
+
+    @Test("ResearchMarkdownHTMLConverter handles CJK, emoji, unclosed code fences, malformed pipe tables, and hyphen filenames")
+    func researchHTMLUnicodeAndMalformedMarkdownEdgeCases() {
+        let gnarlyMarkdown = """
+        ## 東京抹茶 ☕️ & "Quotes"
+        | Incomplete | Pipe | Header |
+        Plain paragraph right after a malformed pipe line without separator.
+
+        ```swift
+        let unclosed = "still renders safely <tag>"
+        """
+
+        let html = ResearchMarkdownHTMLConverter.buildPrintableHTML(
+            title: "東京抹茶 ☕️ Brief",
+            condensed: "Top Kyoto & Tokyo matcha picks.",
+            detailed: gnarlyMarkdown,
+            sources: nil
+        )
+        #expect(html.contains("東京抹茶 ☕️"))
+        #expect(html.contains("&amp;"))
+        #expect(html.contains("<pre><code>"))
+        #expect(html.contains("&lt;tag&gt;"))
+        #expect(ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: "   --- ??? ---  ") == "Meeker-Research-Brief.pdf")
+        #expect(ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: "東京抹茶") == "Meeker-Research-Brief.pdf")
+    }
+
+    @Test("OfflineMutationQueue caps at maxQueueSize keeping newest entries and isolates distinct items")
+    func offlineMutationQueueCapAndIsolation() {
+        var queue: [PendingCloudMutation] = []
+        let total = OfflineMutationQueue.maxQueueSize + 25
+        for i in 0..<total {
+            queue = OfflineMutationQueue.enqueue(
+                PendingCloudMutation(id: "m-\(i)", itemId: "item-\(i)", kind: .approve),
+                into: queue
+            )
+        }
+        #expect(queue.count == OfflineMutationQueue.maxQueueSize)
+        #expect(queue.first?.itemId == "item-25")
+        #expect(queue.last?.itemId == "item-\(total - 1)")
+
+        // Undo on item-25 removes only item-25's prior mutations, leaving item-26 untouched
+        queue = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m-undo", itemId: "item-25", kind: .undo), into: queue)
+        #expect(queue.contains(where: { $0.itemId == "item-26" && $0.kind == .approve }))
+        #expect(queue.filter { $0.itemId == "item-25" }.map(\.kind) == [.undo])
+
+        // Dismiss on item-26 supersedes its prior approve cleanly while leaving item-25 intact
+        queue = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m-dismiss", itemId: "item-26", kind: .dismiss), into: queue)
+        #expect(queue.filter { $0.itemId == "item-26" }.map(\.kind) == [.dismiss])
+        #expect(queue.filter { $0.itemId == "item-25" }.map(\.kind) == [.undo])
+    }
+
+    @Test("ScheduleConflictEngine touching slots do not conflict and AudioChunker passes non-WAV buffers through safely")
+    func scheduleBoundaryAndAudioChunkerPassthrough() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        func utc(_ hour: Int, _ min: Int = 0) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: hour, minute: min))!
+        }
+
+        let existing = [BusyBlock(title: "Standup", start: utc(9, 0), end: utc(9, 30))]
+        let touching = ActionItem(
+            id: "evt-touch",
+            kind: .calendarEvent,
+            title: "Design Review",
+            start: DateFormatting.localISOString(utc(9, 30)),
+            end: DateFormatting.localISOString(utc(10, 0))
+        )
+        #expect(ScheduleConflictEngine.detectConflict(for: touching, against: existing, calendar: cal) == nil)
+
+        // Non-WAV / arbitrary binary buffer passes through untouched as a single chunk
+        let nonWav = Data("NOT_A_RIFF_WAV_PAYLOAD_12345".utf8)
+        let chunks = AudioChunker.splitWAV(nonWav, maxChunkBytes: 10)
+        #expect(chunks.count == 1)
+        #expect(chunks.first == nonWav)
+    }
+
+    @Test("MeekerAPIClient parses HTTP 429 Retry-After, retries transient GET 503s, and percent-encodes PATCH paths")
+    func apiClientRateLimitRetryAndPatch() async throws {
+        final class StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+
+            static func setHandler(_ block: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
+                lock.lock()
+                defer { lock.unlock() }
+                handler = block
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.lock.lock()
+                let fn = Self.handler
+                Self.lock.unlock()
+                guard let fn else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                    return
+                }
+                do {
+                    let (resp, data) = try fn(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+
+            override func stopLoading() {}
+        }
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.test", userId: "u1"),
+            session: mockSession,
+            maxGetRetries: 2,
+            baseRetryDelayNanos: 1_000_000
+        )
+
+        // 1. Transient 503 on GET /api/config recovers automatically on attempt 2
+        let attempts = Counter()
+        StubProtocol.setHandler { req in
+            let n = attempts.increment()
+            if n == 1 {
+                let r = HTTPURLResponse(url: req.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+                return (r, Data(#"{"error":"Cold start"}"#.utf8))
+            }
+            let r = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (r, Data(#"{"service":"meeker-cloud","model":"gemini-3.8-flash","store":"firestore","firebaseReady":true}"#.utf8))
+        }
+        let config = try await client.fetchConfig()
+        #expect(config.service == "meeker-cloud")
+        #expect(attempts.increment() == 3) // 2 attempts made
+
+        // 2. HTTP 429 parses Retry-After header into .rateLimited
+        StubProtocol.setHandler { req in
+            let r = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "17"])!
+            return (r, Data(#"{"error":"Slow down"}"#.utf8))
+        }
+        do {
+            _ = try await client.searchGrounded(query: "test")
+            Issue.record("Expected rateLimited error")
+        } catch let err as MeekerAPIError {
+            if case .rateLimited(let secs, _) = err {
+                #expect(secs == 17)
+                #expect(err.isRateLimited)
+            } else {
+                Issue.record("Unexpected MeekerAPIError: \(err)")
+            }
+        }
+
+        // 3. PATCH percent-encodes special IDs and never retries POST 503
+        StubProtocol.setHandler { req in
+            #expect(req.httpMethod == "PATCH")
+            #expect(req.url?.absoluteString.contains("act%201%2F2") == true)
+            let r = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (r, Data(#"{"item":{"id":"act 1/2","userId":"u1","sessionId":"s1","kind":"task","title":"Updated","notes":"","status":"created","uncertain":false,"explicitCommand":true,"createdAt":"2026-12-13T00:00:00Z","updatedAt":"2026-12-13T00:00:00Z"}}"#.utf8))
+        }
+        let patched = try await client.patchAction(id: "act 1/2", patch: ActionItemPatch(title: "Updated", pinned: true))
+        #expect(patched.item?.title == "Updated")
+    }
+
+    @Test("NaturalDateQuickParser extracts clean titles, #tags, !priority, relative dates, times, and durations")
+    func naturalDateQuickParserTokens() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        // Sunday, Dec 13, 2026 at 10:00 UTC
+        let ref = cal.date(from: DateComponents(year: 2026, month: 12, day: 13, hour: 10, minute: 0))!
+
+        let task = NaturalDateQuickParser.parse("Submit Q4 expenses tomorrow #finance #Work !urgent", referenceDate: ref, calendar: cal)
+        #expect(task.cleanTitle == "Submit Q4 expenses")
+        #expect(task.priority == .urgent)
+        #expect(task.tags == ["finance", "work"])
+        #expect(task.dueDate.map { cal.dateComponents([.year, .month, .day], from: $0) } == DateComponents(year: 2026, month: 12, day: 14))
+
+        let event = NaturalDateQuickParser.parse("Dentist appointment Friday at 3:30pm 45m #health", referenceDate: ref, calendar: cal)
+        #expect(event.cleanTitle == "Dentist appointment")
+        #expect(event.durationMinutes == 45)
+        #expect(event.tags == ["health"])
+        let startComps = event.eventStart.map { cal.dateComponents([.year, .month, .day, .hour, .minute], from: $0) }
+        #expect(startComps == DateComponents(year: 2026, month: 12, day: 18, hour: 15, minute: 30))
+
+        let plain = NaturalDateQuickParser.parse("Buy fresh sourdough bread", referenceDate: ref, calendar: cal)
+        #expect(plain.cleanTitle == "Buy fresh sourdough bread")
+        #expect(!plain.hasDetectedTokens)
+    }
+
+    @Test("RecurrenceRule computes daily, weekdays, weekly, and month-end clamped dates and spawns next occurrence")
+    func recurrenceRuleCadencesAndSpawning() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let fri = cal.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 9))! // Friday
+        let jan31 = cal.date(from: DateComponents(year: 2026, month: 1, day: 31, hour: 9))!
+
+        #expect(RecurrenceRule.daily.nextDueDate(after: "2026-12-18", referenceDate: fri, calendar: cal) == "2026-12-19")
+        #expect(RecurrenceRule.weekdays.nextDueDate(after: "2026-12-18", referenceDate: fri, calendar: cal) == "2026-12-21") // skips Sat/Sun -> Mon
+        #expect(RecurrenceRule.weekly.nextDueDate(after: "2026-12-18", referenceDate: fri, calendar: cal) == "2026-12-25")
+        #expect(RecurrenceRule.monthly.nextDueDate(after: "2026-01-31", referenceDate: jan31, calendar: cal) == "2026-02-28")
+
+        let recurring = ActionItem(
+            id: "t-rec",
+            kind: .task,
+            title: "Weekly team sync notes",
+            status: .created,
+            dueDate: "2026-12-18",
+            priority: .high,
+            tags: ["work"],
+            recurrence: .weekly
+        )
+        let spawned = RecurrenceRule.spawnNextOccurrence(from: recurring, referenceDate: fri, calendar: cal)
+        #expect(spawned != nil)
+        #expect(spawned?.id != recurring.id)
+        #expect(spawned?.dueDate == "2026-12-25")
+        #expect(spawned?.priority == .high)
+        #expect(spawned?.tags == ["work"])
+        #expect(spawned?.recurrence == .weekly)
+
+        let oneOff = ActionItem(kind: .task, title: "One-off errand", status: .created)
+        #expect(RecurrenceRule.spawnNextOccurrence(from: oneOff, referenceDate: fri, calendar: cal) == nil)
+    }
+
+    @Test("FocusSessionState counts down, freezes on pause, resumes seamlessly, extends, and clamps at 00:00")
+    func focusSessionTimerMath() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let focus = FocusSessionState(itemId: "t1", itemTitle: "Write RFC", durationSeconds: 25 * 60, startedAt: t0)
+        #expect(focus.formattedRemaining(at: t0) == "25:00")
+        #expect(focus.remainingSeconds(at: t0.addingTimeInterval(300)) == 20 * 60)
+        #expect(focus.formattedRemaining(at: t0.addingTimeInterval(300)) == "20:00")
+
+        let paused = focus.paused(at: t0.addingTimeInterval(300))
+        #expect(paused.isPaused)
+        #expect(paused.remainingSeconds(at: t0.addingTimeInterval(900)) == 20 * 60)
+
+        let resumed = paused.resumed(at: t0.addingTimeInterval(900))
+        #expect(!resumed.isPaused)
+        #expect(resumed.remainingSeconds(at: t0.addingTimeInterval(960)) == 19 * 60)
+
+        let extended = resumed.extended(bySeconds: 5 * 60, at: t0.addingTimeInterval(960))
+        #expect(extended.remainingSeconds(at: t0.addingTimeInterval(960)) == 24 * 60)
+        #expect(extended.isFinished(at: t0.addingTimeInterval(960 + 25 * 60)))
+        #expect(extended.formattedRemaining(at: t0.addingTimeInterval(960 + 25 * 60)) == "00:00")
+        #expect(extended.progress(at: t0.addingTimeInterval(960 + 25 * 60)) == 1.0)
+    }
+
+    @Test("ScheduleConflictEngine groups agenda by day and computes merged open focus gaps")
+    func agendaDayGroupingAndFreeFocusGaps() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        func utc(_ day: Int, _ hour: Int, _ min: Int = 0) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: 12, day: day, hour: hour, minute: min))!
+        }
+
+        let ref = utc(13, 8, 0)
+        let iso = ISO8601DateFormatter()
+        // Two overlapping events today (09:00-10:30 & 10:00-11:00) + afternoon 14:00-15:00 + 15:15-16:00 (15m tiny gap filtered out)
+        let e1 = ActionItem(id: "e1", kind: .calendarEvent, title: "Standup", start: iso.string(from: utc(13, 9, 0)), end: iso.string(from: utc(13, 10, 30)))
+        let e2 = ActionItem(id: "e2", kind: .calendarEvent, title: "Overlap Sync", start: iso.string(from: utc(13, 10, 0)), end: iso.string(from: utc(13, 11, 0)))
+        let e3 = ActionItem(id: "e3", kind: .calendarEvent, title: "Demo", start: iso.string(from: utc(13, 14, 0)), end: iso.string(from: utc(13, 15, 0)))
+        let e4 = ActionItem(id: "e4", kind: .calendarEvent, title: "Retro", start: iso.string(from: utc(13, 15, 15)), end: iso.string(from: utc(13, 16, 0)))
+        let tomorrowEvt = ActionItem(id: "e5", kind: .calendarEvent, title: "Dentist", start: iso.string(from: utc(14, 11, 0)), end: iso.string(from: utc(14, 12, 0)))
+
+        let sections = ScheduleConflictEngine.groupAgendaByDay(
+            events: [tomorrowEvt, e3, e1, e4, e2],
+            referenceDate: ref,
+            workStartHour: 8,
+            workEndHour: 18,
+            minGapMinutes: 45,
+            calendar: cal
+        )
+        #expect(sections.count == 2)
+        #expect(sections[0].title == "Today")
+        #expect(sections[0].events.count == 4)
+        // Gaps on Dec 13 within 08:00..18:00: 08:00-09:00 (60m), 11:00-14:00 (180m), 16:00-18:00 (120m). 15m gap is filtered out!
+        #expect(sections[0].freeGaps.map(\.durationMinutes) == [60, 180, 120])
+        #expect(sections[1].title == "Tomorrow")
+    }
+
+    @Test("ICSExporter emits RFC 5545 VCALENDAR with CRLF, escaped TEXT, all-day exclusive end, and 75-octet line folding")
+    func icsExporterRFC5545Compliance() {
+        let timed = ActionItem(
+            id: "evt_1",
+            kind: .calendarEvent,
+            title: "Design Sync, Q4; Mobile & Cloud",
+            notes: "Agenda line 1\nBring notes\\slides and review the very long roadmap paragraph that easily exceeds seventy-five UTF-8 octets for folding verification.",
+            status: .scheduled,
+            start: "2026-12-15T15:00:00Z",
+            end: "2026-12-15T16:30:00Z",
+            allDay: false,
+            tags: ["work", "design"]
+        )
+        let allDay = ActionItem(
+            id: "evt_2",
+            kind: .calendarEvent,
+            title: "Kyoto Offsite",
+            status: .scheduled,
+            start: "2026-12-20T00:00:00Z",
+            allDay: true
+        )
+        let ignoredTask = ActionItem(id: "t_1", kind: .task, title: "Should not appear in ICS", status: .created)
+
+        let ics = ICSExporter.exportCalendar(
+            events: [timed, allDay, ignoredTask],
+            generatedAt: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+
+        #expect(ics.contains("BEGIN:VCALENDAR\r\n"))
+        #expect(ics.contains("END:VCALENDAR\r\n"))
+        #expect(ics.contains("SUMMARY:Design Sync\\, Q4\\; Mobile & Cloud\r\n"))
+        #expect(ics.contains("DTSTART:20261215T150000Z\r\n"))
+        #expect(ics.contains("DTEND:20261215T163000Z\r\n"))
+        #expect(ics.contains("CATEGORIES:work,design\r\n"))
+        #expect(ics.contains("DTSTART;VALUE=DATE:20261220\r\n"))
+        #expect(ics.contains("DTEND;VALUE=DATE:20261221\r\n"))
+        #expect(!ics.contains("Should not appear in ICS"))
+        // Every individual CRLF-delimited line must be <= 75 UTF-8 octets
+        let rawLines = ics.components(separatedBy: "\r\n").filter { !$0.isEmpty }
+        #expect(rawLines.allSatisfy { $0.utf8.count <= 75 })
+    }
+
+    @Test("ResearchMarkdownHTMLConverter splits ## sections while ignoring fenced code blocks and estimates read time")
+    func markdownSectionSplittingAndReadTime() {
+        let md = """
+        Intro paragraph before first section.
+
+        ## Overview
+        Core findings here.
+
+        ```bash
+        ## Not a real section heading inside code fence
+        echo "hello"
+        ```
+
+        ## Actionable Next Steps
+        - Step one
+        - Step two
+        """
+        let slices = ResearchMarkdownHTMLConverter.splitSections(md)
+        #expect(slices.count == 3)
+        #expect(slices[0].heading == nil)
+        #expect(slices[1].heading == "Overview")
+        #expect(slices[1].markdown.contains("## Not a real section heading"))
+        #expect(slices[2].heading == "Actionable Next Steps")
+        #expect(ResearchMarkdownHTMLConverter.estimatedReadMinutes(for: md) == 1)
+        #expect(ResearchMarkdownHTMLConverter.estimatedReadMinutes(for: Array(repeating: "word", count: 500).joined(separator: " ")) == 3)
+    }
+
+    @Test("MeekerAPIClient never auto-retries non-idempotent POST 503 responses")
+    func apiClientPostNeverRetries503() async {
+        final class PostStubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) private static var count = 0
+            static func reset() { lock.lock(); defer { lock.unlock() }; count = 0 }
+            static func currentCount() -> Int { lock.lock(); defer { lock.unlock() }; return count }
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                Self.lock.lock()
+                Self.count += 1
+                Self.lock.unlock()
+                let r = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: r, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(#"{"error":"Busy"}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        PostStubProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [PostStubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.test", userId: "u1"),
+            session: URLSession(configuration: cfg),
+            maxGetRetries: 3,
+            baseRetryDelayNanos: 1_000_000
+        )
+
+        do {
+            _ = try await client.approveAction(id: "act_once")
+            Issue.record("Expected HTTP 503 error")
+        } catch let err as MeekerAPIError {
+            #expect(err.isTransient)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(PostStubProtocol.currentCount() == 1)
+    }
+
+    @Test("NaturalDateQuickParser handles past-time rollover, 24h times, +Nd offsets, and 6-tag deduplication cap")
+    func naturalDateQuickParserEdgeCases() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let ref = cal.date(from: DateComponents(year: 2026, month: 12, day: 13, hour: 14, minute: 0))!
+
+        // Past time "9am" at 14:00 rolls forward to Dec 14 09:00
+        let morning = NaturalDateQuickParser.parse("Coffee chat 9am", referenceDate: ref, calendar: cal)
+        #expect(morning.eventStart.map { cal.dateComponents([.day, .hour], from: $0) } == DateComponents(day: 14, hour: 9))
+
+        // 24-hour clock + +5d offset
+        let offset = NaturalDateQuickParser.parse("Deploy check +5d 16:45 2h", referenceDate: ref, calendar: cal)
+        #expect(offset.durationMinutes == 120)
+        #expect(offset.eventStart.map { cal.dateComponents([.day, .hour, .minute], from: $0) } == DateComponents(day: 18, hour: 16, minute: 45))
+
+        // Tag cap (<= 6) & dedupe + non-empty cleanTitle fallback on tag-only input
+        let tagHeavy = NaturalDateQuickParser.parse("Review #a #b #a #c #d #e #f #g", referenceDate: ref, calendar: cal)
+        #expect(tagHeavy.tags == ["a", "b", "c", "d", "e", "f"])
+        let onlyTags = NaturalDateQuickParser.parse("#solo", referenceDate: ref, calendar: cal)
+        #expect(onlyTags.cleanTitle == "#solo")
+    }
+
+    @Test("RecurrenceRule clamps leap-year Feb 29 and jumps overdue tasks past today")
+    func recurrenceRuleLeapYearAndOverdueJump() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let leapJan31 = cal.date(from: DateComponents(year: 2028, month: 1, day: 31, hour: 9))!
+        #expect(RecurrenceRule.monthly.nextDueDate(after: "2028-01-31", referenceDate: leapJan31, calendar: cal) == "2028-02-29")
+
+        // Overdue task from 2020 completed on 2026-12-13 advances from today -> 2026-12-14
+        let today = cal.date(from: DateComponents(year: 2026, month: 12, day: 13, hour: 12))!
+        #expect(RecurrenceRule.daily.nextDueDate(after: "2020-01-01", referenceDate: today, calendar: cal) == "2026-12-14")
+    }
+
+    @Test("ICSExporter folds multibyte CJK and emoji summaries cleanly within 75 UTF-8 octets")
+    func icsExporterMultibyteUTF8Folding() {
+        let longCJK = String(repeating: "東京会議☕️", count: 12)
+        let folded = ICSExporter.foldLine("SUMMARY:\(longCJK)")
+        let segments = folded.components(separatedBy: "\r\n")
+        #expect(segments.count > 1)
+        #expect(segments.allSatisfy { $0.utf8.count <= 75 })
+        // Unfolding per RFC 5545 (removing CRLF + single leading space) restores exact string
+        let unfolded = folded.replacingOccurrences(of: "\r\n ", with: "")
+        #expect(unfolded == "SUMMARY:\(longCJK)")
+    }
+
+    @Test("MeekerBackupCodec round-trips zero-secret backups and rejects unsupported schema versions or corrupt JSON")
+    func backupCodecZeroSecretAndValidation() throws {
+        let sess = MeekerSession(id: "s-bak", title: "Weekly Planning", rawText: "Ship release Friday")
+        let item = ActionItem(id: "a-bak", kind: .task, title: "Ship release", status: .created, priority: .high, tags: ["work"])
+        let prefs = UserPreferences(autonomyMode: .auto, enableHaptics: false, timeZone: "America/Los_Angeles")
+
+        let data = try MeekerBackupCodec.encode(
+            sessions: [sess],
+            actionItems: [item],
+            preferences: prefs,
+            exportedAt: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        let jsonText = String(decoding: data, as: UTF8.self)
+        // Zero-secret guarantee: no credential fields exist in backup JSON
+        #expect(!jsonText.contains("firebaseIdToken"))
+        #expect(!jsonText.contains("googleAccessToken"))
+        #expect(!jsonText.contains("firebaseRefreshToken"))
+        #expect(!jsonText.contains("firebaseWebApiKey"))
+
+        let decoded = try MeekerBackupCodec.decode(data)
+        #expect(decoded.schemaVersion == MeekerBackupDocument.currentSchemaVersion)
+        #expect(decoded.sessions.count == 1)
+        #expect(decoded.actionItems.first?.title == "Ship release")
+        #expect(decoded.preferences.enableHaptics == false)
+
+        // Unsupported version rejection
+        let futureData = Data(#"{"schemaVersion":99,"exportedAt":"2026-12-13T00:00:00Z","app":"Meeker","sessions":[],"actionItems":[],"preferences":{}}"#.utf8)
+        do {
+            _ = try MeekerBackupCodec.decode(futureData)
+            Issue.record("Expected unsupportedSchemaVersion(99)")
+        } catch let err as MeekerBackupError {
+            #expect(err == .unsupportedSchemaVersion(99))
+        }
+
+        // Corrupt JSON rejection
+        do {
+            _ = try MeekerBackupCodec.decode(Data("not valid json".utf8))
+            Issue.record("Expected invalidPayload")
+        } catch let err as MeekerBackupError {
+            if case .invalidPayload = err {
+                // expected
+            } else {
+                Issue.record("Unexpected MeekerBackupError: \(err)")
+            }
+        }
+    }
+
+    @Test("LocalFallbackParser extracts offline #tags, !priority, +Nd dates, custom durations, questions, and recurrence")
+    func localFallbackParserTagsDatesRecurrence() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+        let ref = cal.date(from: DateComponents(year: 2026, month: 12, day: 13, hour: 10, minute: 0))!
+        let text = "Remind me to water the plants every weekday !urgent #home +2d. Schedule sprint review tomorrow at 2pm 45m #work. Best pour-over coffee in Kyoto?"
+        let result = LocalFallbackParser.analyze(text: text, sessionId: "s-off", referenceDate: ref)
+
+        let task = result.items.first { $0.kind == .task }
+        #expect(task != nil)
+        #expect(task?.effectivePriority == .urgent)
+        #expect(task?.tags == ["home"])
+        #expect(task?.recurrence == .weekdays)
+        #expect(task?.title.contains("#home") == false)
+        #expect(task?.title.contains("!urgent") == false)
+
+        let evt = result.items.first { $0.kind == .calendarEvent }
+        #expect(evt != nil)
+        #expect(evt?.tags == ["work"])
+        if let start = evt?.start.flatMap(DateFormatting.parseISO),
+           let end = evt?.end.flatMap(DateFormatting.parseISO) {
+            #expect(Int(end.timeIntervalSince(start) / 60) == 45)
+        } else {
+            Issue.record("Expected valid start and end on offline event")
+        }
+
+        let search = result.items.first { $0.kind == .searchQuery }
+        #expect(search != nil)
+        #expect(search?.title.lowercased().contains("kyoto") == true)
+
+        // Negative controls for recurrence inference
+        #expect(LocalFallbackParser.inferRecurrence(from: "Take vitamins daily") == .daily)
+        #expect(LocalFallbackParser.inferRecurrence(from: "Pay rent every month") == .monthly)
+        #expect(LocalFallbackParser.inferRecurrence(from: "Buy oat milk tomorrow") == nil)
+    }
+
+    @Test("ResearchMarkdownHTMLConverter compiles multi-report Research Library compendium with deduplicated sources")
+    func researchLibraryCompendiumFormatting() {
+        let srcShared = GroundingSource(uri: "https://example.com/guide", title: "Coffee Guide")
+        let srcTwo = GroundingSource(uri: "https://example.com/map", title: "Tokyo Map")
+        let r1 = ActionItem(
+            id: "r1",
+            kind: .searchQuery,
+            title: "Tokyo pour-over spots",
+            status: .completed,
+            condensedAnswer: "Glitch and Koffee Mameya stand out.",
+            detailedAnswer: "## Top Picks\n- **Glitch Coffee** in Jimbocho",
+            sources: [srcShared, srcTwo]
+        )
+        let r2 = ActionItem(
+            id: "r2",
+            kind: .searchQuery,
+            title: "Kyoto matcha cafes",
+            status: .completed,
+            condensedAnswer: "Ippodo Tea main shop.",
+            sources: [srcShared]
+        )
+        let dismissedResearch = ActionItem(id: "r3", kind: .searchQuery, title: "Ignored dismissed", status: .dismissed)
+        let unrelatedTask = ActionItem(id: "t1", kind: .task, title: "Ignored task", status: .created)
+
+        let md = ResearchMarkdownHTMLConverter.formatResearchCompendium(
+            items: [r1, r2, dismissedResearch, unrelatedTask],
+            generatedAt: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        #expect(md.contains("# Meeker Research Library"))
+        #expect(md.contains("2 topics · 2 answered · 2 verified sources"))
+        #expect(md.contains("## 1. Tokyo pour-over spots"))
+        #expect(md.contains("## 2. Kyoto matcha cafes"))
+        #expect(md.contains("## Verified Source Index"))
+        #expect(!md.contains("Ignored dismissed"))
+        #expect(!md.contains("Ignored task"))
+
+        let empty = ResearchMarkdownHTMLConverter.formatResearchCompendium(items: [unrelatedTask])
+        #expect(empty.contains("No research reports available yet"))
+    }
+
+    @Test("ActionSyncMerger extracts active #tags, searches tags, and sorts tasks by Smart, Due Date, and Newest")
+    func actionSyncMergerTagsAndSortOrders() {
+        let t1 = ActionItem(
+            id: "t1",
+            kind: .task,
+            title: "File taxes",
+            status: .created,
+            dueDate: "2026-12-20",
+            priority: .normal,
+            tags: ["Finance", "work"],
+            updatedAt: "2026-12-10T09:00:00Z"
+        )
+        let t2 = ActionItem(
+            id: "t2",
+            kind: .task,
+            title: "Urgent incident follow-up",
+            status: .created,
+            dueDate: "2026-12-25",
+            priority: .urgent,
+            tags: ["work"],
+            updatedAt: "2026-12-12T09:00:00Z"
+        )
+        let t3 = ActionItem(
+            id: "t3",
+            kind: .task,
+            title: "Pinned grocery list",
+            status: .created,
+            dueDate: "2026-12-30",
+            pinned: true,
+            priority: .low,
+            tags: ["home"],
+            updatedAt: "2026-12-11T09:00:00Z"
+        )
+
+        let tags = ActionSyncMerger.extractActiveTags(from: [t1, t2, t3])
+        #expect(tags.first == TagCount(tag: "work", count: 2))
+        #expect(tags.count == 3)
+
+        #expect(ActionSyncMerger.filterActions([t1, t2, t3], query: "#finance").map(\.id) == ["t1"])
+        #expect(ActionSyncMerger.sortTasks([t1, t2, t3], by: .smart).map(\.id) == ["t3", "t2", "t1"])
+        #expect(ActionSyncMerger.sortTasks([t1, t2, t3], by: .dueDate).map(\.id) == ["t1", "t2", "t3"])
+        #expect(ActionSyncMerger.sortTasks([t1, t2, t3], by: .newest).map(\.id) == ["t2", "t3", "t1"])
+    }
+
+    @Test("UserPreferences decodes legacy JSON missing enableHaptics safely defaulting to true")
+    func legacyUserPreferencesDecodesEnableHapticsDefault() throws {
+        let legacyJSON = Data("""
+        {
+          "autonomyMode": "consent",
+          "allowUncertain": false,
+          "enableDiarization": true,
+          "maxSpeakers": 3,
+          "syncAppleCalendar": true,
+          "syncAppleReminders": false,
+          "timeZone": "America/New_York",
+          "updatedAt": "2026-12-01T00:00:00Z"
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(UserPreferences.self, from: legacyJSON)
+        #expect(decoded.enableHaptics == true)
+        #expect(decoded.enableDiarization == true)
+        #expect(decoded.maxSpeakers == 3)
+        #expect(decoded.syncAppleReminders == false)
+    }
+
+    @Test("MeekerAPIClient.patchSession sends PATCH with percent-encoded session ID and decodes updated session")
+    func apiClientPatchSession() async throws {
+        final class SessionPatchStub: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                #expect(request.httpMethod == "PATCH")
+                #expect(request.url?.absoluteString.contains("/api/sessions/sess%2042%2Fa") == true)
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let json = #"{"session":{"id":"sess 42/a","userId":"u1","title":"Renamed Capture","rawText":"Hello","liveSummary":"","ideasSummary":"","actionItemIds":[],"wordCount":1,"createdAt":"2026-12-13T00:00:00Z","updatedAt":"2026-12-13T01:00:00Z"}}"#
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SessionPatchStub.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.test", userId: "u1"),
+            session: URLSession(configuration: cfg),
+            maxGetRetries: 0
+        )
+        let updated = try await client.patchSession(id: "sess 42/a", patch: SessionPatch(title: "Renamed Capture"))
+        #expect(updated.id == "sess 42/a")
+        #expect(updated.title == "Renamed Capture")
+    }
+
+    @Test("PCM16AudioCodec round-trips Float32 samples, computes RMS, and wraps raw PCM into valid 44-byte WAV")
+    func pcm16CodecAndWavWrapping() {
+        let samples: [Float] = [0.0, 0.5, -0.5, 1.0, -1.0]
+        let pcm = PCM16AudioCodec.encodeFloat32ToPCM16(samples)
+        #expect(pcm.count == samples.count * 2)
+        #expect(!PCM16AudioCodec.isWAVContainer(pcm))
+
+        let decoded = PCM16AudioCodec.decodePCM16ToFloat32(pcm)
+        #expect(decoded.count == samples.count)
+        #expect(abs(decoded[1] - 0.5) < 0.001)
+        #expect(abs(decoded[2] + 0.5) < 0.001)
+
+        let rms = PCM16AudioCodec.rmsLevel(pcm16: pcm)
+        #expect(rms > 0.5 && rms <= 1.0)
+
+        let wav = PCM16AudioCodec.ensureWAVContainer(pcm, sampleRate: 24_000, channels: 1)
+        #expect(wav.count == 44 + pcm.count)
+        #expect(PCM16AudioCodec.isWAVContainer(wav))
+        // Already-wrapped WAV passes through unchanged
+        #expect(PCM16AudioCodec.ensureWAVContainer(wav).count == wav.count)
+    }
+
+    @Test("UserPreferences defaults voiceName & liveThinkingLevel on legacy JSON and MeekerAPIClient builds wss Live URL")
+    func voicePreferencesAndLiveWebSocketRequest() throws {
+        let legacy = Data(#"{"autonomyMode":"consent","allowUncertain":false,"enableDiarization":false,"maxSpeakers":2,"syncAppleCalendar":true,"syncAppleReminders":true,"timeZone":"UTC","updatedAt":"2026-12-01T00:00:00Z"}"#.utf8)
+        let prefs = try JSONDecoder().decode(UserPreferences.self, from: legacy)
+        #expect(prefs.voiceName == "Aoede")
+        #expect(prefs.liveThinkingLevel == .low)
+
+        let client = MeekerAPIClient(
+            settings: CloudSettings(
+                serverURL: "https://meeker-cloud.example.run.app/",
+                userId: "uid_123",
+                firebaseIdToken: "fb_tok",
+                googleAccessToken: "g_tok"
+            )
+        )
+        let wsReq = try client.makeLiveWebSocketRequest()
+        #expect(wsReq.url?.absoluteString == "wss://meeker-cloud.example.run.app/ws/live")
+        #expect(wsReq.value(forHTTPHeaderField: "Authorization") == "Bearer fb_tok")
+        #expect(wsReq.value(forHTTPHeaderField: "X-Meeker-Workspace-Token") == "g_tok")
+        #expect(wsReq.value(forHTTPHeaderField: "X-Google-Access-Token") == nil)
+        #expect(wsReq.value(forHTTPHeaderField: "X-Meeker-User-Id") == "uid_123")
+    }
+
+    @Test("ActionSyncMerger.reconcileSyncedSessionItems eliminates split-brain IDs, propagates local dismissals/edits, prunes pending items, and flags EventKit cleanup/updates")
+    func reconcileSyncedSessionItemsEndToEnd() {
+        let localItems: [ActionItem] = [
+            // 1. User dismissed a provisional plan-frame item BEFORE synced arrived with real Firestore ID
+            ActionItem(
+                id: "act_local_dismissed",
+                sessionId: "sess_1",
+                kind: .task,
+                title: "Buy weird misheard cactus",
+                status: .dismissed,
+                sourceText: "buy weird misheard cactus",
+                updatedAt: "2026-12-13T20:00:01Z"
+            ),
+            // 2. Server pruned this pending item after the user edited it out of the transcript
+            ActionItem(
+                id: "act_local_pruned",
+                sessionId: "sess_1",
+                kind: .task,
+                title: "Stale hallucinated task",
+                status: .pending,
+                updatedAt: "2026-12-13T20:00:01Z"
+            ),
+            // 3. Previously scheduled item that server dismissed during reconcileEdits -> must remove from Apple Calendar!
+            ActionItem(
+                id: "act_server_removed",
+                sessionId: "sess_1",
+                kind: .calendarEvent,
+                title: "Wrong Dentist Appointment",
+                status: .scheduled,
+                start: "2026-12-14T15:00:00",
+                externalId: "gcal_old",
+                appleEventId: "ek_old_dentist",
+                updatedAt: "2026-12-13T20:00:00Z"
+            ),
+            // 4. Scheduled item refined by server (new time/notes) -> must update Apple Calendar!
+            ActionItem(
+                id: "act_server_refined",
+                sessionId: "sess_1",
+                kind: .calendarEvent,
+                title: "Design Sync",
+                notes: "Initial note",
+                status: .scheduled,
+                start: "2026-12-14T10:00:00",
+                end: "2026-12-14T10:30:00",
+                appleEventId: "ek_design_sync",
+                pinned: true,
+                updatedAt: "2026-12-13T20:00:00Z"
+            ),
+            // 5. Item edited locally after server timestamp -> must preserve local edit and push!
+            ActionItem(
+                id: "act_local_edited",
+                sessionId: "sess_1",
+                kind: .task,
+                title: "Call Alex Smith",
+                notes: "Ask about budget",
+                status: .pending,
+                dueDate: "2026-12-15",
+                sourceText: "call alex",
+                updatedAt: "2026-12-13T20:05:00Z"
+            ),
+        ]
+
+        let serverItems: [ActionItem] = [
+            // Matches local #1 via PlanMerger.isSameItem, but has real Firestore ID and newer timestamp
+            ActionItem(
+                id: "act_firestore_1",
+                sessionId: "sess_1",
+                kind: .task,
+                title: "Buy weird misheard cactus",
+                status: .pending,
+                sourceText: "buy weird misheard cactus",
+                updatedAt: "2026-12-13T20:00:04Z"
+            ),
+            // Matches local #3 by exact ID — dismissed by backend reconcileEdits
+            ActionItem(
+                id: "act_server_removed",
+                sessionId: "sess_1",
+                kind: .calendarEvent,
+                title: "Wrong Dentist Appointment",
+                status: .dismissed,
+                updatedAt: "2026-12-13T20:02:00Z"
+            ),
+            // Matches local #4 by exact ID — time refined by backend
+            ActionItem(
+                id: "act_server_refined",
+                sessionId: "sess_1",
+                kind: .calendarEvent,
+                title: "Design Sync",
+                notes: "Bring Q4 roadmap",
+                status: .scheduled,
+                start: "2026-12-14T11:00:00",
+                end: "2026-12-14T11:30:00",
+                updatedAt: "2026-12-13T20:02:00Z"
+            ),
+            // Matches local #5 via sourceText — older server timestamp
+            ActionItem(
+                id: "act_firestore_5",
+                sessionId: "sess_1",
+                kind: .task,
+                title: "Call Alex",
+                notes: "",
+                status: .pending,
+                sourceText: "call alex",
+                updatedAt: "2026-12-13T20:01:00Z"
+            ),
+        ]
+
+        let rec = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: serverItems,
+            localSessionItems: localItems
+        )
+
+        // Pruned pending item is gone; split-brain local IDs are gone
+        #expect(!rec.merged.contains { $0.id == "act_local_pruned" })
+        #expect(!rec.merged.contains { $0.id == "act_local_dismissed" })
+        #expect(!rec.merged.contains { $0.id == "act_local_edited" })
+
+        // #1 adopted real Firestore ID, kept .dismissed status, and scheduled push to Firestore ID
+        let reconciledDismissed = rec.merged.first { $0.id == "act_firestore_1" }
+        #expect(reconciledDismissed?.status == .dismissed)
+        #expect(rec.mutationsToPush.contains { $0.id == "act_firestore_1" && $0.status == .dismissed })
+
+        // #3 server dismissal cleared appleEventId and flagged EventKit removal
+        let reconciledRemoved = rec.merged.first { $0.id == "act_server_removed" }
+        #expect(reconciledRemoved?.status == .dismissed)
+        #expect(reconciledRemoved?.appleEventId == nil)
+        #expect(rec.appleItemsToRemove.map(\.appleEventId) == ["ek_old_dentist"])
+
+        // #4 server refinement preserved appleEventId & pinned and flagged EventKit update
+        let reconciledRefined = rec.merged.first { $0.id == "act_server_refined" }
+        #expect(reconciledRefined?.start == "2026-12-14T11:00:00")
+        #expect(reconciledRefined?.appleEventId == "ek_design_sync")
+        #expect(reconciledRefined?.pinned == true)
+        #expect(rec.appleItemsToUpdate.map(\.id) == ["act_server_refined"])
+
+        // #5 adopted Firestore ID, preserved newer local edit, and queued push
+        let reconciledEdited = rec.merged.first { $0.id == "act_firestore_5" }
+        #expect(reconciledEdited?.title == "Call Alex Smith")
+        #expect(reconciledEdited?.notes == "Ask about budget")
+        #expect(reconciledEdited?.dueDate == "2026-12-15")
+        #expect(rec.mutationsToPush.contains { $0.id == "act_firestore_5" && $0.title == "Call Alex Smith" })
+
+        // Empty serverItems array drops all unmatched pending items cleanly
+        let emptyRec = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [],
+            localSessionItems: [
+                ActionItem(id: "p1", sessionId: "sess_2", kind: .task, title: "Pending pruned", status: .pending),
+                ActionItem(id: "d1", sessionId: "sess_2", kind: .task, title: "Kept tombstone", status: .dismissed),
+            ]
+        )
+        #expect(emptyRec.merged.map(\.id) == ["d1"])
+    }
+
+    @Test("ActionSyncMerger.mergeActions honors queued .dismiss, .undo, and .update mutations even when remote updatedAt is newer")
+    func mergeActionsHonorsPendingMutations() {
+        let local: [ActionItem] = [
+            ActionItem(
+                id: "item-dismissed",
+                kind: .task,
+                title: "Bad transcription task",
+                status: .dismissed,
+                updatedAt: "2026-12-13T10:00:00Z"
+            ),
+            ActionItem(
+                id: "item-edited",
+                kind: .task,
+                title: "Edited local title",
+                notes: "Edited local notes",
+                status: .created,
+                dueDate: "2026-12-20",
+                pinned: true,
+                priority: .urgent,
+                tags: ["fixed"],
+                updatedAt: "2026-12-13T10:00:00Z"
+            ),
+            ActionItem(
+                id: "item-tombstone-equal",
+                kind: .task,
+                title: "Already dismissed locally",
+                status: .dismissed,
+                updatedAt: "2026-12-13T12:00:00Z"
+            ),
+        ]
+
+        let remote: [ActionItem] = [
+            ActionItem(
+                id: "item-dismissed",
+                kind: .task,
+                title: "Bad transcription task",
+                status: .created,
+                externalId: "gtask-99",
+                updatedAt: "2026-12-13T15:00:00Z" // newer than local!
+            ),
+            ActionItem(
+                id: "item-edited",
+                kind: .task,
+                title: "Stale server title",
+                notes: "Stale server notes",
+                status: .created,
+                dueDate: "2026-12-14",
+                externalId: "gtask-42",
+                pinned: false,
+                priority: .low,
+                tags: ["old"],
+                updatedAt: "2026-12-13T15:00:00Z" // newer than local!
+            ),
+            ActionItem(
+                id: "item-tombstone-equal",
+                kind: .task,
+                title: "Already dismissed locally",
+                status: .pending,
+                updatedAt: "2026-12-13T12:00:00Z" // equal timestamp
+            ),
+        ]
+
+        let pending = [
+            PendingCloudMutation(id: "m-d", itemId: "item-dismissed", kind: .dismiss),
+            PendingCloudMutation(id: "m-u", itemId: "item-edited", kind: .update),
+        ]
+
+        let merged = ActionSyncMerger.mergeActions(local: local, remote: remote, pendingMutations: pending)
+
+        let dismissed = merged.first { $0.id == "item-dismissed" }
+        #expect(dismissed?.status == .dismissed)
+        #expect(dismissed?.externalId == nil)
+
+        let edited = merged.first { $0.id == "item-edited" }
+        #expect(edited?.title == "Edited local title")
+        #expect(edited?.notes == "Edited local notes")
+        #expect(edited?.dueDate == "2026-12-20")
+        #expect(edited?.priority == .urgent)
+        #expect(edited?.tags == ["fixed"])
+        #expect(edited?.pinned == true)
+        #expect(edited?.externalId == "gtask-42")
+
+        let tombstone = merged.first { $0.id == "item-tombstone-equal" }
+        #expect(tombstone?.status == .dismissed)
+    }
+
+    @Test("OfflineMutationQueue coalesces .update without overwriting .approve or superseding .dismiss/.undo")
+    func offlineMutationQueueUpdateAndDismissCoalescing() {
+        var q: [PendingCloudMutation] = []
+
+        // .approve followed by repeated .update keeps order [.approve, .update] and deduplicates .update
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m1", itemId: "a1", kind: .approve), into: q)
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m2", itemId: "a1", kind: .update), into: q)
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m3", itemId: "a1", kind: .update), into: q)
+        #expect(q.map(\.id) == ["m1", "m3"])
+        #expect(q.map(\.kind) == [.approve, .update])
+
+        // .dismiss supersedes ALL prior mutations for a1
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m4", itemId: "a1", kind: .dismiss), into: q)
+        #expect(q.map(\.id) == ["m4"])
+        #expect(q.map(\.kind) == [.dismiss])
+
+        // .update does NOT supersede an existing .dismiss
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m5", itemId: "a1", kind: .update), into: q)
+        #expect(q.map(\.id) == ["m4"])
+        #expect(q.map(\.kind) == [.dismiss])
+
+        // .undo followed by .update preserves .undo order (does not supersede .undo)
+        var q2: [PendingCloudMutation] = []
+        q2 = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "u1", itemId: "a2", kind: .undo), into: q2)
+        q2 = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "u2", itemId: "a2", kind: .update), into: q2)
+        #expect(q2.map(\.kind) == [.undo, .update])
+    }
+
+    @Test("SharedStore.dismissActionLocally prunes stale dailyBriefing references and widget headline immediately")
+    func sharedStoreDismissPrunesDailyBriefing() {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-brief-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SharedStore(directoryURL: tmpDir, tokenStore: InMemoryTokenBackend())
+
+        let badTask = ActionItem(
+            id: "t-bad",
+            kind: .task,
+            title: "Buy twelve llamas",
+            status: .pending,
+            dueDate: "2026-12-14"
+        )
+        let goodEvent = ActionItem(
+            id: "e-good",
+            kind: .calendarEvent,
+            title: "Team Standup",
+            status: .scheduled,
+            start: "2026-12-14T10:00:00"
+        )
+
+        store.mutate { state in
+            state.actionItems = [badTask, goodEvent]
+            state.dailyBriefing = DailyBriefing(
+                greeting: "Good morning",
+                headline: "Remember to buy twelve llamas today",
+                focusBullets: [
+                    "Focus: Buy twelve llamas",
+                    "Schedule: Team Standup",
+                ],
+                conflicts: [],
+                upcomingEvents: [goodEvent],
+                priorityTasks: [badTask],
+                pendingApprovalsCount: 1
+            )
+        }
+
+        let dismissed = store.dismissActionLocally(itemId: "t-bad")
+        #expect(dismissed?.status == .dismissed)
+
+        let reloaded = store.load()
+        #expect(reloaded.dailyBriefing?.priorityTasks.isEmpty == true)
+        #expect(reloaded.dailyBriefing?.pendingApprovalsCount == 0)
+        #expect(reloaded.dailyBriefing?.focusBullets.contains { $0.lowercased().contains("llamas") } == false)
+        #expect(reloaded.dailyBriefing?.headline.lowercased().contains("llamas") == false)
+        #expect(reloaded.dailyBriefing?.headline == "Up next: Team Standup")
+
+        let snap = store.buildWidgetSnapshot()
+        #expect(!snap.dailyHeadline.lowercased().contains("llamas"))
+        #expect(snap.pendingApprovalsCount == 0)
+
+        // Dismissing the last remaining event clears briefing & widget snapshot to all-clear state
+        _ = store.dismissActionLocally(itemId: "e-good")
+        let finalState = store.load()
+        #expect(finalState.dailyBriefing?.upcomingEvents.isEmpty == true)
+        #expect(finalState.dailyBriefing?.headline.contains("All clear") == true)
+        let emptySnap = store.buildWidgetSnapshot()
+        #expect(emptySnap.dailyHeadline.contains("All clear"))
+    }
+
+    @Test("MeekerAPIClient supports createAction with explicit ID/status, cascadeActions session deletion, and SessionPatch transcript fields")
+    func apiClientCreateActionAndCascadeSessionDelete() async throws {
+        final class SyncEndpointStub: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+            static func setHandler(_ fn: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
+                lock.lock(); defer { lock.unlock() }; handler = fn
+            }
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                Self.lock.lock(); let fn = Self.handler; Self.lock.unlock()
+                guard let fn else { return }
+                do {
+                    let (resp, data) = try fn(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SyncEndpointStub.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.test", userId: "u1"),
+            session: URLSession(configuration: cfg),
+            maxGetRetries: 0
+        )
+
+        // 1. POST /api/actions
+        let manual = ActionItem(
+            id: "act_manual_123",
+            userId: "u1",
+            sessionId: "sess_9",
+            kind: .task,
+            title: "Ship iOS sync fix",
+            notes: "With tests",
+            status: .pending,
+            timeZone: "America/Los_Angeles",
+            dueDate: "2026-12-15",
+            priority: .high,
+            tags: ["ios"]
+        )
+        SyncEndpointStub.setHandler { req in
+            #expect(req.httpMethod == "POST")
+            #expect(req.url?.path == "/api/actions")
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!
+            let json = #"{"item":{"id":"act_manual_123","userId":"u1","sessionId":"sess_9","kind":"task","title":"Ship iOS sync fix","notes":"With tests","status":"pending","timeZone":"America/Los_Angeles","dueDate":"2026-12-15","uncertain":false,"explicitCommand":true,"priority":"high","tags":["ios"],"createdAt":"2026-12-13T00:00:00Z","updatedAt":"2026-12-13T00:00:00Z"}}"#
+            return (resp, Data(json.utf8))
+        }
+        let created = try await client.createAction(manual)
+        #expect(created.id == "act_manual_123")
+        #expect(created.timeZone == "America/Los_Angeles")
+
+        // 2. DELETE /api/sessions/:id?cascadeActions=true
+        SyncEndpointStub.setHandler { req in
+            #expect(req.httpMethod == "DELETE")
+            #expect(req.url?.absoluteString == "https://meeker.test/api/sessions/sess_9?cascadeActions=true")
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"ok":true}"#.utf8))
+        }
+        try await client.deleteSession(id: "sess_9", cascadeActions: true)
+
+        // 3. SessionPatch encodes rawText & correctedText
+        let patchData = try JSONEncoder().encode(SessionPatch(title: "Fixed", rawText: "Clean text", correctedText: "Clean text."))
+        let patchStr = String(decoding: patchData, as: UTF8.self)
+        #expect(patchStr.contains("Clean text"))
+        #expect(patchStr.contains("correctedText"))
+    }
+
+    @Test("ActionSyncMerger.mergeActions treats .dismissed as a terminal tombstone regardless of remote clock skew and deduplicates legacy split-brain research ghosts")
+    func mergeActionsTerminalDismissalAndLegacyGhostDedup() {
+        let localDismissed = ActionItem(
+            id: "act_res_1",
+            sessionId: "sess_r1",
+            kind: .searchQuery,
+            title: "Completely wrong research query",
+            status: .dismissed,
+            updatedAt: "2026-12-13T20:47:12Z"
+        )
+        // Remote finished 845ms later (or clock skew ahead) with status = .completed — must NEVER resurrect!
+        let remoteCompletedLater = ActionItem(
+            id: "act_res_1",
+            sessionId: "sess_r1",
+            kind: .searchQuery,
+            title: "Completely wrong research query",
+            status: .completed,
+            condensedAnswer: "Stale completed answer",
+            updatedAt: "2026-12-13T20:47:12.845Z"
+        )
+        // Legacy split-brain duplicate in the same session with a different server UUID — must be tombstoned!
+        let legacySplitBrainDuplicate = ActionItem(
+            id: "act_server_dup_999",
+            sessionId: "sess_r1",
+            kind: .searchQuery,
+            title: "Completely wrong research query",
+            status: .completed,
+            condensedAnswer: "Zombie duplicate from old build",
+            updatedAt: "2026-12-13T20:48:00.000Z"
+        )
+
+        let merged = ActionSyncMerger.mergeActions(
+            local: [localDismissed],
+            remote: [remoteCompletedLater, legacySplitBrainDuplicate],
+            pendingMutations: []
+        )
+
+        let item1 = merged.first(where: { $0.id == "act_res_1" })
+        #expect(item1?.status == .dismissed)
+        #expect(item1?.condensedAnswer == nil)
+
+        let dup = merged.first(where: { $0.id == "act_server_dup_999" })
+        #expect(dup?.status == .dismissed)
+        #expect(dup?.condensedAnswer == nil)
+    }
+
+    @Test("White paper HTML renders all 5 ReportStyles with inline SVG charts, figures, and citations")
+    func whitePaperAllFiveStylesAndBlocks() throws {
+        let svgData = Data("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\"><rect width=\"100\" height=\"50\"/></svg>".utf8)
+        let pngData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        let report = WhitePaperReport(
+            id: "wp_test_1",
+            actionItemId: "act_res_wp",
+            query: "Solid-state battery manufacturing",
+            title: "Solid-State Batteries: 2026 Industrial Scale-Up",
+            subtitle: "Electrolyte economics and OEM timelines",
+            abstract: "Pilot lines are crossing 450 Wh/kg energy density [1].",
+            keyMetrics: [
+                WhitePaperMetric(label: "Energy Density", value: "450 Wh/kg", note: "Pilot cell"),
+                WhitePaperMetric(label: "Target Pack Cost", value: "$78/kWh", note: "2030 forecast"),
+            ],
+            markdown: """
+            ## 1. Benchmark Data
+
+            Energy density jumped significantly in 2026 [1].
+
+            ![Figure 1: Energy Density](assets/fig-1-density.svg)
+            *Figure 1: Gravimetric density across chemistries.*
+
+            ## 2. Architecture
+
+            ![Figure 2: Cell Stack](assets/fig-2-stack.png)
+            *Figure 2: Sulfide electrolyte cell architecture.*
+            """,
+            sources: [GroundingSource(uri: "https://example.com/doe", title: "DOE Report 2026")],
+            assets: [
+                WhitePaperAsset(id: "cover", kind: .cover, title: "Cover", caption: "Hero", fileName: "cover.png", mimeType: "image/png"),
+                WhitePaperAsset(id: "fig-1", kind: .chart, figureNumber: 1, title: "Energy Density", caption: "Gravimetric density.", sourceNote: "Source: DOE [1]", fileName: "fig-1-density.svg", mimeType: "image/svg+xml"),
+                WhitePaperAsset(id: "fig-2", kind: .diagram, figureNumber: 2, title: "Cell Stack", caption: "Sulfide cell stack.", fileName: "fig-2-stack.png", mimeType: "image/png"),
+            ],
+            style: .consulting,
+            status: .completed,
+            stageLabel: "White paper ready",
+            progressPercent: 100,
+            wordCount: 3400,
+            estimatedReadMinutes: 16
+        )
+
+        let payloads: [String: WhitePaperAssetPayload] = [
+            "cover.png": WhitePaperAssetPayload(mimeType: "image/png", data: pngData),
+            "fig-1-density.svg": WhitePaperAssetPayload(mimeType: "image/svg+xml", data: svgData),
+            "fig-2-stack.png": WhitePaperAssetPayload(mimeType: "image/png", data: pngData),
+        ]
+
+        for style in ReportStyle.allCases {
+            let html = ResearchMarkdownHTMLConverter.buildWhitePaperPrintableHTML(
+                report: report,
+                assetsByFileName: payloads,
+                style: style
+            )
+            #expect(html.contains(style.badgeLabel))
+            #expect(html.contains("<div class=\"svg-frame\"><svg"))
+            #expect(html.contains("data:image/png;base64,"))
+            #expect(html.contains("<sup class=\"cite\">[1]</sup>"))
+            #expect(html.contains("450 Wh/kg"))
+        }
+
+        let sections = ResearchMarkdownHTMLConverter.splitSections(report.markdown)
+        #expect(sections.count == 2)
+        let blocks0 = ResearchMarkdownHTMLConverter.splitSectionContentBlocks(
+            sections[0].markdown,
+            assets: report.assets,
+            sectionId: sections[0].id
+        )
+        #expect(blocks0.count == 2)
+        if case let .figure(_, asset, cap) = blocks0[1] {
+            #expect(asset.id == "fig-1")
+            #expect(cap?.contains("Gravimetric") == true)
+        } else {
+            Issue.record("Expected inline figure block")
+        }
+
+        // Backward-compatible UserPreferences decoding defaults reportStyle to .editorial & enableCompletionNotifications to true
+        let legacyJSON = Data(#"{"autonomyMode":"consent","allowUncertain":false,"enableDiarization":false,"maxSpeakers":2,"syncAppleCalendar":true,"syncAppleReminders":true,"timeZone":"UTC","updatedAt":"2026-01-01T00:00:00Z"}"#.utf8)
+        let decodedPrefs = try JSONDecoder().decode(UserPreferences.self, from: legacyJSON)
+        #expect(decodedPrefs.reportStyle == .editorial)
+        #expect(decodedPrefs.enableCompletionNotifications == true)
+    }
+
+    @Test("White paper HTML enforces exact print colors, clean captions, nested ordered lists, and clean source URLs")
+    func whitePaperV2PrintAndFormattingFixes() {
+        let svgData = Data("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 920 520\"></svg>".utf8)
+        let report = WhitePaperReport(
+            id: "wp_v2_check",
+            actionItemId: "act_v2",
+            query: "Autonomous SDLC",
+            title: "Autonomous SDLC 2026",
+            abstract: "Summary text.",
+            markdown: """
+            ## 1. Exhibit
+
+            ![Figure 1: Adoption](assets/fig-1.svg)
+            *Figure 1: Adoption surged in 2026. (Source: Gartner [1])*
+
+            ## 2. Roadmap
+
+            1. Step one
+            2. Step two
+            3. Step three
+            4. Step four with details:
+              - Sub-bullet A
+              - Sub-bullet B
+            5. Step five stays numbered 5
+
+            | Metric | 2026 |
+            | --- | --- |
+            | SWE-bench | 91% |
+            """,
+            sources: [
+                GroundingSource(uri: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc123", title: "google.com"),
+                GroundingSource(uri: "https://cloud.google.com/blog/ai/gemini-4-sdlc", title: "cloud.google.com — Gemini 4 SDLC"),
+            ],
+            assets: [
+                WhitePaperAsset(
+                    id: "fig-1",
+                    kind: .chart,
+                    figureNumber: 1,
+                    title: "Adoption",
+                    caption: "Figure 1: Adoption surged in 2026. (Source: Gartner [1])",
+                    sourceNote: "Source: Gartner [1]",
+                    fileName: "fig-1.svg",
+                    mimeType: "image/svg+xml"
+                ),
+            ],
+            style: .consulting,
+            status: .completed,
+            stageLabel: "White paper ready",
+            progressPercent: 100,
+            wordCount: 400,
+            estimatedReadMinutes: 2
+        )
+
+        let html = ResearchMarkdownHTMLConverter.buildWhitePaperPrintableHTML(
+            report: report,
+            assetsByFileName: ["fig-1.svg": WhitePaperAssetPayload(mimeType: "image/svg+xml", data: svgData)],
+            style: .consulting
+        )
+
+        // 1. Exact print color adjustment prevents WKWebView whiteout of navy banners & table headers
+        #expect(html.contains("-webkit-print-color-adjust: exact !important"))
+        #expect(html.contains("print-color-adjust: exact !important"))
+
+        // 2. No duplicate "Figure 1" or "(Source: ...)" inside figcaption span
+        #expect(html.contains("<span class=\"fig-tag\">Figure 1</span>"))
+        #expect(html.contains("<span>Adoption surged in 2026.</span>"))
+        #expect(!html.contains("<span>Figure 1:"))
+        #expect(!html.contains("(Source: Gartner [1])</span>"))
+
+        // 3. Ordered list nests sub-bullets inside step 4 so step 5 stays in the SAME <ol>
+        #expect(html.contains("<ul class=\"nested-list\">"))
+        #expect(html.contains("<li>Step five stays numbered 5</li>"))
+        let olCount = html.components(separatedBy: "<ol>").count - 1
+        #expect(olCount == 1)
+
+        // 4. Compact table stays intact inside table-keep wrapper
+        #expect(html.contains("<div class=\"table-keep\">"))
+        #expect(html.contains("<table>"))
+
+        // 5. Redirect host hidden while real resolved host/path is shown cleanly
+        #expect(!html.contains("<div class=\"src-host\">vertexaisearch.cloud.google.com</div>"))
+        #expect(html.contains("<div class=\"src-host\">cloud.google.com/blog/ai/gemini-4-sdlc</div>"))
+    }
+
+    @Test("WhitePaperReport decodes Google Docs export & full-paper audio fields with backward compatibility")
+    func whitePaperGoogleDocsAndFullAudioModelDecoding() throws {
+        let enrichedJSON = Data(#"""
+        {
+          "id": "wp_docs_audio",
+          "userId": "u1",
+          "actionItemId": "act_1",
+          "query": "Gemini 4 Neon",
+          "title": "Gemini 4 Neon Architecture",
+          "abstract": "Overview.",
+          "markdown": "## 1. Intro",
+          "sources": [],
+          "assets": [],
+          "style": "consulting",
+          "engine": "vertex-adk-multi-agent",
+          "status": "completed",
+          "stageLabel": "White paper ready",
+          "progressPercent": 100,
+          "wordCount": 2900,
+          "estimatedReadMinutes": 14,
+          "googleDocId": "1AbCdEfGhIjK",
+          "googleDocUrl": "https://docs.google.com/document/d/1AbCdEfGhIjK/edit",
+          "googleDriveFolderUrl": "https://drive.google.com/drive/folders/9ZzYyXx",
+          "exportedToDriveAt": "2026-12-13T22:55:00Z",
+          "fullAudioStatus": "completed",
+          "fullAudioProgress": 100,
+          "fullAudioStage": "Full audio ready · 14:05",
+          "fullAudioAssetId": "audio-full",
+          "fullAudioFileName": "gemini-4-neon-audiobook.m4a",
+          "fullAudioMimeType": "audio/mp4",
+          "fullAudioDurationSeconds": 845,
+          "fullAudioByteSize": 6812000,
+          "fullAudioVoiceName": "Aoede",
+          "createdAt": "2026-12-13T22:00:00Z",
+          "updatedAt": "2026-12-13T22:55:00Z"
+        }
+        """#.utf8)
+
+        let decoded = try JSONDecoder().decode(WhitePaperReport.self, from: enrichedJSON)
+        #expect(decoded.googleDocUrl == "https://docs.google.com/document/d/1AbCdEfGhIjK/edit")
+        #expect(decoded.hasCompletedFullAudio == true)
+        #expect(decoded.isGeneratingFullAudio == false)
+        #expect(decoded.formattedFullAudioDuration == "14:05")
+        #expect(decoded.fullAudioFileName == "gemini-4-neon-audiobook.m4a")
+    }
+
+    @Test("CloudSettings inspects embedded JWT exp claim so expired tokens are never treated as fresh")
+    func cloudSettingsJwtExpiryDetection() {
+        func makeJWT(exp: Int) -> String {
+            let header = Data(#"{"alg":"RS256","typ":"JWT"}"#.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            let payload = Data(#"{"sub":"uid1","exp":\#(exp)}"#.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            return "\(header).\(payload).sig"
+        }
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let expiredJWT = makeJWT(exp: 1_799_999_000)
+        let freshJWT = makeJWT(exp: 1_800_003_600)
+        let futureISO = ISO8601DateFormatter().string(from: now.addingTimeInterval(3600))
+
+        // Even if persisted ISO timestamp claims the token is still fresh, an expired JWT MUST trigger refresh!
+        let stale = CloudSettings(firebaseIdToken: expiredJWT, firebaseTokenExpiresAtISO: futureISO)
+        #expect(stale.needsFirebaseTokenRefresh(now: now) == true)
+
+        let fresh = CloudSettings(firebaseIdToken: freshJWT, firebaseTokenExpiresAtISO: nil)
+        #expect(fresh.needsFirebaseTokenRefresh(now: now) == false)
+    }
+
+    @Test("Authoritative remote sync prunes stale cross-UID/demo ghosts, protects pending offline creates, and detects divergent completions")
+    func authoritativeSingleSourceOfTruthSync() throws {
+        let local: [ActionItem] = [
+            // Ghost item from an old anonymous UID that does NOT exist in signed-in Firestore
+            ActionItem(id: "act_old_anon", userId: "anon_1", sessionId: "s_old", kind: .task, title: "Ghost task", status: .created, updatedAt: "2026-12-13T04:30:00Z"),
+            // Starter demo item that does NOT exist in Firestore
+            ActionItem(id: "act_demo_2", userId: "anon_1", sessionId: "sess_welcome", kind: .task, title: "Grab oat milk", status: .created, updatedAt: "2026-12-13T04:00:00Z"),
+            // Genuine offline-created task with a queued .create mutation -> MUST survive!
+            ActionItem(id: "act_offline_new", userId: "g_1", sessionId: "s_manual", kind: .task, title: "Offline task", status: .pending, updatedAt: "2026-12-14T00:40:00Z"),
+            // Active capture draft item in protectedSessionIds -> MUST survive until synced frame arrives!
+            ActionItem(id: "act_in_flight", userId: "g_1", sessionId: "s_live_draft", kind: .task, title: "In-flight draft", status: .pending, updatedAt: "2026-12-14T00:45:00Z"),
+            // Locally completed task whose prior /complete returned 404 while Firestore still has "created"
+            ActionItem(id: "act_anita", userId: "g_1", sessionId: "s_1", kind: .task, title: "Email Anita about kitchen plans", status: .completed, updatedAt: "2026-12-13T20:42:32Z"),
+            // Locally dismissed task while Firestore still has "created"
+            ActionItem(id: "act_zombie", userId: "g_1", sessionId: "s_1", kind: .task, title: "Deleted task", status: .dismissed, updatedAt: "2026-12-13T20:00:00Z"),
+        ]
+
+        let remote: [ActionItem] = [
+            ActionItem(id: "act_anita", userId: "g_1", sessionId: "s_1", kind: .task, title: "Email Anita about kitchen plans", status: .created, updatedAt: "2026-12-13T04:33:59Z"),
+            ActionItem(id: "act_zombie", userId: "g_1", sessionId: "s_1", kind: .task, title: "Deleted task", status: .created, updatedAt: "2026-12-14T01:00:00Z"),
+            ActionItem(id: "act_remote_only", userId: "g_1", sessionId: "s_2", kind: .task, title: "Created on another device", status: .created, updatedAt: "2026-12-14T00:50:00Z"),
+        ]
+
+        let pending = [
+            PendingCloudMutation(id: "m_create", itemId: "act_offline_new", kind: .create),
+        ]
+
+        let merged = ActionSyncMerger.mergeActions(
+            local: local,
+            remote: remote,
+            pendingMutations: pending,
+            authoritativeRemote: true,
+            protectedSessionIds: ["s_live_draft"]
+        )
+        let mergedIds = Set(merged.map(\.id))
+        #expect(!mergedIds.contains("act_old_anon"))
+        #expect(!mergedIds.contains("act_demo_2"))
+        #expect(mergedIds.contains("act_offline_new"))
+        #expect(mergedIds.contains("act_in_flight"))
+        #expect(mergedIds.contains("act_remote_only"))
+        #expect(merged.first(where: { $0.id == "act_zombie" })?.status == .dismissed)
+        #expect(merged.first(where: { $0.id == "act_anita" })?.status == .completed)
+
+        // Divergent push detector must flag BOTH the unpropagated completion AND the dismissal for Firestore sync!
+        let pushes = ActionSyncMerger.computeDivergentMutationsToPush(merged: merged, remote: remote)
+        #expect(pushes.contains(DivergentActionPush(itemId: "act_anita", kind: .complete)))
+        #expect(pushes.contains(DivergentActionPush(itemId: "act_zombie", kind: .dismiss)))
+
+        // Empty authoritative remote clears all non-pending local tasks cleanly (no stuck zombies when Firestore is empty).
+        let cleared = ActionSyncMerger.mergeActions(
+            local: [ActionItem(id: "act_stale", kind: .task, title: "Deleted remotely", status: .created)],
+            remote: [],
+            pendingMutations: [],
+            authoritativeRemote: true
+        )
+        #expect(cleared.isEmpty)
+
+        // SharedStore monotonically bumps stateVersion and stamps lastLocalMutationAtISO under cross-process lock.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-ver-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SharedStore(directoryURL: tmpDir, tokenStore: InMemoryTokenBackend())
+        let s1 = store.mutate { $0.actionItems = [ActionItem(id: "t1", kind: .task, title: "Test", status: .created)] }
+        let v1 = s1.stateVersion
+        #expect(v1 >= 1)
+        _ = store.dismissActionLocally(itemId: "t1")
+        let s2 = store.load()
+        #expect(s2.stateVersion == v1 + 1)
+        #expect(s2.lastLocalMutationAtISO != nil)
+        #expect(s2.actionItems.first?.status == .dismissed)
+
+        // OfflineMutationQueue: .create preserved before .complete, superseded by .dismiss.
+        var q: [PendingCloudMutation] = []
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "c1", itemId: "x1", kind: .create), into: q)
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "c2", itemId: "x1", kind: .complete), into: q)
+        #expect(q.map(\.kind) == [.create, .complete])
+        q = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "c3", itemId: "x1", kind: .dismiss), into: q)
+        #expect(q.map(\.kind) == [.dismiss])
+    }
+
+    @Test("UserPreferences decodes legacy JSON missing Apple Reminders list prefs and AppleReminderItem formats due labels")
+    func appleRemindersModelsAndBackwardCompatiblePrefs() throws {
+        let legacyPrefsJSON = Data(#"{"autonomyMode":"consent","allowUncertain":false,"enableDiarization":false,"maxSpeakers":2,"syncAppleCalendar":true,"syncAppleReminders":true,"timeZone":"America/Los_Angeles","updatedAt":"2026-12-13T00:00:00Z"}"#.utf8)
+        let decoded = try JSONDecoder().decode(UserPreferences.self, from: legacyPrefsJSON)
+        #expect(decoded.appleRemindersDefaultListId == nil)
+        #expect(decoded.showAppleRemindersInToday == true)
+
+        let timed = AppleReminderItem(
+            id: "rem_1",
+            title: "1 lb chicken thighs",
+            notes: "Thai curry recipe",
+            listId: "cal_market",
+            listName: "Trader Joe’s",
+            listColorHex: "#E07A1A",
+            dueDate: "2026-12-14",
+            dueTime: "17:30",
+            priority: .high
+        )
+        #expect(timed.formattedDueLabel == "Due 2026-12-14 · 17:30")
+
+        let undated = AppleReminderItem(id: "rem_2", title: "Coconut milk", listId: "cal_market", listName: "Trader Joe’s")
+        #expect(undated.formattedDueLabel == nil)
+    }
+
+    @Test("WhitePaperReport decodes Google Slides studio metadata and remains backward-compatible with older reports")
+    func whitePaperGoogleSlidesCodableRoundTrip() throws {
+        let legacyJSON = Data(#"{"id":"wp_old","userId":"u1","actionItemId":"act_1","query":"Q","title":"Old Paper","abstract":"Abs","markdown":"Body","sources":[],"assets":[],"style":"editorial","engine":"vertex","status":"completed","stageLabel":"Complete","progressPercent":100,"wordCount":1200,"estimatedReadMinutes":6,"createdAt":"2026-12-13T00:00:00Z","updatedAt":"2026-12-13T00:00:00Z"}"#.utf8)
+        let legacy = try JSONDecoder().decode(WhitePaperReport.self, from: legacyJSON)
+        #expect(legacy.googleSlidesUrl == nil)
+        #expect(legacy.hasCompletedGoogleSlides == false)
+        #expect(legacy.isGeneratingGoogleSlides == false)
+
+        let withSlides = WhitePaperReport(
+            id: "wp_new",
+            actionItemId: "act_2",
+            query: "AI Agents",
+            title: "Enterprise AI Agents",
+            status: .completed,
+            googleSlidesId: "pres_abc123",
+            googleSlidesUrl: "https://docs.google.com/presentation/d/pres_abc123/edit",
+            googleSlidesFolderUrl: "https://drive.google.com/drive/folders/fld_1",
+            googleSlidesTitle: "Enterprise AI Agents",
+            googleSlidesStyle: .consulting,
+            googleSlidesCount: 11,
+            googleSlidesVisualCount: 5,
+            googleSlidesStatus: .completed,
+            googleSlidesProgress: 100
+        )
+        let encoded = try JSONEncoder().encode(withSlides)
+        let decoded = try JSONDecoder().decode(WhitePaperReport.self, from: encoded)
+        #expect(decoded.hasCompletedGoogleSlides == true)
+        #expect(decoded.isGeneratingGoogleSlides == false)
+        #expect(decoded.googleSlidesCount == 11)
+        #expect(decoded.googleSlidesVisualCount == 5)
+        #expect(decoded.googleSlidesStyle == .consulting)
+    }
+
+    @Test("ResearchArtifactSummary resolves Slides, Docs, and Audio across ActionItem, WhitePaperReport, and standalone Brief slides")
+    func researchArtifactSummaryResolution() throws {
+        // 1. Plain research brief with no artifacts
+        let plainBrief = ActionItem(
+            id: "act_plain",
+            kind: .searchQuery,
+            title: "Solar storage cost curves",
+            status: .completed,
+            condensedAnswer: "LFP pack costs continue to decline."
+        )
+        let plainSummary = ResearchArtifactSummary.resolve(item: plainBrief)
+        #expect(plainSummary.hasAnyArtifacts == false)
+        #expect(plainSummary.hasCompletedSlides == false)
+        #expect(plainSummary.hasCompletedDoc == false)
+        #expect(plainSummary.hasCompletedAudio == false)
+
+        // 2. Non-research items never report artifacts
+        let taskItem = ActionItem(
+            id: "act_task",
+            kind: .task,
+            title: "Send deck",
+            status: .created,
+            googleDocUrl: "https://docs.google.com/document/d/ignored"
+        )
+        #expect(ResearchArtifactSummary.resolve(item: taskItem).hasAnyArtifacts == false)
+
+        // 3. Standalone Research Brief with Google Slides only
+        let briefSlides = WhitePaperReport(
+            id: "slides_act_plain",
+            actionItemId: "act_plain",
+            query: plainBrief.title,
+            title: plainBrief.title,
+            status: .completed,
+            googleSlidesUrl: "https://docs.google.com/presentation/d/brief123/edit",
+            googleSlidesCount: 10,
+            googleSlidesStatus: .completed,
+            googleSlidesProgress: 100
+        )
+        let briefSummary = ResearchArtifactSummary.resolve(item: plainBrief, primaryReport: nil, briefSlidesReport: briefSlides)
+        #expect(briefSummary.hasAnyArtifacts == true)
+        #expect(briefSummary.hasCompletedSlides == true)
+        #expect(briefSummary.googleSlidesCount == 10)
+        #expect(briefSummary.googleSlidesUrl == "https://docs.google.com/presentation/d/brief123/edit")
+        #expect(briefSummary.hasCompletedDoc == false)
+        #expect(briefSummary.hasCompletedAudio == false)
+
+        // 4. Upgraded White Paper with Docs + Audio preserves prior brief slides until White Paper generates its own
+        let wpItem = ActionItem(
+            id: "act_plain",
+            kind: .searchQuery,
+            title: plainBrief.title,
+            status: .completed,
+            whitePaperId: "wp_act_plain",
+            whitePaperStatus: .completed
+        )
+        let wpWithDocAndAudio = WhitePaperReport(
+            id: "wp_act_plain",
+            actionItemId: "act_plain",
+            query: plainBrief.title,
+            title: plainBrief.title,
+            status: .completed,
+            googleDocUrl: "https://docs.google.com/document/d/doc777/edit",
+            fullAudioStatus: .completed,
+            fullAudioProgress: 100,
+            fullAudioAssetId: "audio-full",
+            fullAudioDurationSeconds: 384
+        )
+        let combined = ResearchArtifactSummary.resolve(
+            item: wpItem,
+            primaryReport: wpWithDocAndAudio,
+            briefSlidesReport: briefSlides
+        )
+        #expect(combined.hasCompletedSlides == true)
+        #expect(combined.googleSlidesUrl == "https://docs.google.com/presentation/d/brief123/edit")
+        #expect(combined.hasCompletedDoc == true)
+        #expect(combined.googleDocUrl == "https://docs.google.com/document/d/doc777/edit")
+        #expect(combined.hasCompletedAudio == true)
+        #expect(combined.formattedAudioDuration == "6:24")
+        #expect(combined.fullAudioReportId == "wp_act_plain")
+
+        // 5. Regenerating slides/audio surfaces live in-progress state rather than stale completed link
+        var regeneratingWP = wpWithDocAndAudio
+        regeneratingWP.googleSlidesUrl = "https://docs.google.com/presentation/d/old/edit"
+        regeneratingWP.googleSlidesStatus = .illustrating
+        regeneratingWP.googleSlidesProgress = 48
+        regeneratingWP.fullAudioStatus = .synthesizing
+        regeneratingWP.fullAudioProgress = 62
+        let liveSummary = ResearchArtifactSummary.resolve(item: wpItem, primaryReport: regeneratingWP, briefSlidesReport: briefSlides)
+        #expect(liveSummary.isGeneratingSlides == true)
+        #expect(liveSummary.hasCompletedSlides == false)
+        #expect(liveSummary.googleSlidesProgress == 48)
+        #expect(liveSummary.isGeneratingAudio == true)
+        #expect(liveSummary.hasCompletedAudio == false)
+        #expect(liveSummary.fullAudioProgress == 62)
+
+        // 6. Mirrored ActionItem fields resolve offline without any loaded WhitePaperReport and survive JSON Codable
+        var mirrored = wpItem
+        mirrored.applyArtifactMetadata(from: briefSlides, isStandaloneBrief: true)
+        mirrored.applyArtifactMetadata(from: wpWithDocAndAudio, isStandaloneBrief: false)
+        let roundTripped = try JSONDecoder().decode(ActionItem.self, from: JSONEncoder().encode(mirrored))
+        let offlineSummary = ResearchArtifactSummary.resolve(item: roundTripped)
+        #expect(offlineSummary.hasCompletedSlides == true)
+        #expect(offlineSummary.googleSlidesCount == 10)
+        #expect(offlineSummary.hasCompletedDoc == true)
+        #expect(offlineSummary.hasCompletedAudio == true)
+        #expect(offlineSummary.formattedAudioDuration == "6:24")
+
+        // 7. Legacy ActionItem JSON without artifact fields still decodes cleanly
+        let legacyActionJSON = Data(#"{"id":"act_leg","userId":"u1","sessionId":"s1","kind":"searchQuery","title":"Legacy Q","notes":"","status":"completed","uncertain":false,"explicitCommand":true,"createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(ActionItem.self, from: legacyActionJSON)
+        #expect(decodedLegacy.hasAnyRenderedArtifacts == false)
+    }
+
+    @Test("ActionSyncMerger preserves rendered artifact pills across sync, clears on dismiss, and supports artifact keyword search")
+    func actionSyncMergerArtifactPersistenceAndSearch() {
+        let localHydrated = ActionItem(
+            id: "act_r1",
+            kind: .searchQuery,
+            title: "Solid-State Batteries",
+            status: .completed,
+            condensedAnswer: "Pilot lines reaching 450 Wh/kg.",
+            whitePaperId: "wp_act_r1",
+            whitePaperStatus: .completed,
+            googleDocUrl: "https://docs.google.com/document/d/doc_r1/edit",
+            googleSlidesUrl: "https://docs.google.com/presentation/d/slides_r1/edit",
+            googleSlidesStatus: .completed,
+            googleSlidesCount: 12,
+            fullAudioStatus: .completed,
+            fullAudioDurationSeconds: 510,
+            updatedAt: "2026-12-13T10:00:00Z"
+        )
+        // Simulate an older backend /api/actions response with a newer timestamp that omits artifact fields
+        let remoteWithoutArtifactFields = ActionItem(
+            id: "act_r1",
+            kind: .searchQuery,
+            title: "Solid-State Batteries",
+            status: .completed,
+            condensedAnswer: "Pilot lines reaching 450 Wh/kg.",
+            whitePaperId: "wp_act_r1",
+            whitePaperStatus: .completed,
+            updatedAt: "2026-12-13T12:00:00Z"
+        )
+
+        let merged = ActionSyncMerger.mergeActions(
+            local: [localHydrated],
+            remote: [remoteWithoutArtifactFields],
+            authoritativeRemote: true
+        )
+        #expect(merged.count == 1)
+        #expect(merged[0].googleDocUrl == "https://docs.google.com/document/d/doc_r1/edit")
+        #expect(merged[0].googleSlidesUrl == "https://docs.google.com/presentation/d/slides_r1/edit")
+        #expect(merged[0].googleSlidesCount == 12)
+        #expect(merged[0].fullAudioStatus == .completed)
+        #expect(merged[0].fullAudioDurationSeconds == 510)
+
+        // Searching "slides", "docs", or "audio" matches the item with those artifacts
+        #expect(ActionSyncMerger.filterActions(merged, query: "slides").map(\.id) == ["act_r1"])
+        #expect(ActionSyncMerger.filterActions(merged, query: "docs").map(\.id) == ["act_r1"])
+        #expect(ActionSyncMerger.filterActions(merged, query: "audio").map(\.id) == ["act_r1"])
+
+        // Dismissing clears all artifact metadata
+        let dismissed = ActionSyncMerger.mergeActions(
+            local: [localHydrated],
+            remote: [remoteWithoutArtifactFields],
+            pendingMutations: [PendingCloudMutation(itemId: "act_r1", kind: .dismiss)],
+            authoritativeRemote: true
+        )
+        #expect(dismissed[0].status == .dismissed)
+        #expect(dismissed[0].hasAnyRenderedArtifacts == false)
+        #expect(dismissed[0].googleDocUrl == nil)
+        #expect(dismissed[0].googleSlidesUrl == nil)
+        #expect(dismissed[0].fullAudioStatus == nil)
+    }
+}

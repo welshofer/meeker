@@ -1,0 +1,1837 @@
+import Foundation
+
+// MARK: - Autonomy & Filters
+
+public enum AutonomyMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    case manual
+    case consent
+    case auto
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .manual: return "Manual"
+        case .consent: return "Consent"
+        case .auto: return "Auto"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .manual: return "Review every item before acting"
+        case .consent: return "Act only on explicit spoken commands"
+        case .auto: return "Auto-execute confident actions"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .manual: return "hand.raised.fill"
+        case .consent: return "checkmark.shield.fill"
+        case .auto: return "bolt.fill"
+        }
+    }
+
+    public var next: AutonomyMode {
+        switch self {
+        case .manual: return .consent
+        case .consent: return .auto
+        case .auto: return .manual
+        }
+    }
+}
+
+public enum ResearchDepth: String, Codable, CaseIterable, Sendable, Identifiable {
+    case brief
+    case deep
+    case compare
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .brief: return "Brief"
+        case .deep: return "Deep Dive"
+        case .compare: return "Compare"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .brief: return "bolt.fill"
+        case .deep: return "text.book.closed.fill"
+        case .compare: return "tablecells.fill"
+        }
+    }
+}
+
+public enum ReportStyle: String, Codable, CaseIterable, Sendable, Identifiable {
+    case editorial
+    case consulting
+    case academic
+    case technical
+    case minimalist
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .editorial: return "Editorial Executive"
+        case .consulting: return "Strategy Consulting"
+        case .academic: return "Academic Paper"
+        case .technical: return "Technical Spec"
+        case .minimalist: return "Swiss Minimalist"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .editorial: return "Editorial"
+        case .consulting: return "Consulting"
+        case .academic: return "Academic"
+        case .technical: return "Technical"
+        case .minimalist: return "Minimalist"
+        }
+    }
+
+    public var tagline: String {
+        switch self {
+        case .editorial: return "Warm amber & serif headlines, magazine hero art"
+        case .consulting: return "Deep navy header bands, KPI cards & structured grids"
+        case .academic: return "Classic journal serif, centered abstract & crisp rules"
+        case .technical: return "Cobalt accents, monospace spec metadata & clean tables"
+        case .minimalist: return "Stark monochrome Swiss grid with generous whitespace"
+        }
+    }
+
+    public var accentHex: String {
+        switch self {
+        case .editorial: return "#B45309"
+        case .consulting: return "#0F2942"
+        case .academic: return "#1E3A5F"
+        case .technical: return "#1D4ED8"
+        case .minimalist: return "#111111"
+        }
+    }
+
+    public var badgeLabel: String {
+        switch self {
+        case .editorial: return "MAGAZINE"
+        case .consulting: return "EXECUTIVE"
+        case .academic: return "JOURNAL"
+        case .technical: return "RFC / SPEC"
+        case .minimalist: return "SWISS"
+        }
+    }
+}
+
+public enum WhitePaperAssetKind: String, Codable, Hashable, Sendable {
+    case cover
+    case chart
+    case diagram
+    case infographic
+    case photo
+
+    public var displayName: String {
+        switch self {
+        case .cover: return "Cover Art"
+        case .chart: return "Data Chart"
+        case .diagram: return "Diagram"
+        case .infographic: return "Infographic"
+        case .photo: return "Editorial Visual"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .cover: return "photo.artframe"
+        case .chart: return "chart.bar.xaxis"
+        case .diagram: return "point.3.connected.trianglepath.dotted"
+        case .infographic: return "rectangle.3.group.fill"
+        case .photo: return "camera.aperture"
+        }
+    }
+}
+
+public enum WhitePaperJobStatus: String, Codable, Hashable, Sendable {
+    case queued
+    case planning
+    case researching
+    case writing
+    case illustrating
+    case packaging
+    case completed
+    case failed
+
+    public var isInProgress: Bool {
+        switch self {
+        case .queued, .planning, .researching, .writing, .illustrating, .packaging:
+            return true
+        case .completed, .failed:
+            return false
+        }
+    }
+}
+
+public enum WhitePaperAudioStatus: String, Codable, Hashable, Sendable {
+    case queued
+    case synthesizing
+    case encoding
+    case completed
+    case failed
+
+    public var isInProgress: Bool {
+        switch self {
+        case .queued, .synthesizing, .encoding: return true
+        case .completed, .failed: return false
+        }
+    }
+}
+
+public enum WhitePaperSlidesStatus: String, Codable, Hashable, Sendable {
+    case queued
+    case planning
+    case illustrating
+    case building
+    case completed
+    case failed
+
+    public var isInProgress: Bool {
+        switch self {
+        case .queued, .planning, .illustrating, .building: return true
+        case .completed, .failed: return false
+        }
+    }
+}
+
+public struct WhitePaperMetric: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(label)-\(value)" }
+    public var label: String
+    public var value: String
+    public var note: String?
+
+    public init(label: String, value: String, note: String? = nil) {
+        self.label = label
+        self.value = value
+        self.note = note
+    }
+}
+
+public struct WhitePaperAsset: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var kind: WhitePaperAssetKind
+    public var figureNumber: Int?
+    public var title: String
+    public var caption: String
+    public var sourceNote: String?
+    public var fileName: String
+    public var mimeType: String
+    public var width: Int?
+    public var height: Int?
+    public var prompt: String?
+    public var model: String?
+    public var byteSize: Int?
+    public var createdAt: String
+
+    public init(
+        id: String,
+        kind: WhitePaperAssetKind,
+        figureNumber: Int? = nil,
+        title: String,
+        caption: String,
+        sourceNote: String? = nil,
+        fileName: String,
+        mimeType: String,
+        width: Int? = nil,
+        height: Int? = nil,
+        prompt: String? = nil,
+        model: String? = nil,
+        byteSize: Int? = nil,
+        createdAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.id = id
+        self.kind = kind
+        self.figureNumber = figureNumber
+        self.title = title
+        self.caption = caption
+        self.sourceNote = sourceNote
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.width = width
+        self.height = height
+        self.prompt = prompt
+        self.model = model
+        self.byteSize = byteSize
+        self.createdAt = createdAt
+    }
+
+    public var isSVG: Bool {
+        mimeType.lowercased().contains("svg") || fileName.lowercased().hasSuffix(".svg")
+    }
+}
+
+public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var userId: String
+    public var actionItemId: String
+    public var query: String
+    public var title: String
+    public var subtitle: String?
+    public var abstract: String
+    public var keyMetrics: [WhitePaperMetric]?
+    public var markdown: String
+    public var sources: [GroundingSource]
+    public var assets: [WhitePaperAsset]
+    public var style: ReportStyle
+    public var engine: String
+    public var status: WhitePaperJobStatus
+    public var stageLabel: String
+    public var progressPercent: Int
+    public var wordCount: Int
+    public var estimatedReadMinutes: Int
+    public var googleDocId: String?
+    public var googleDocUrl: String?
+    public var googleDriveFolderUrl: String?
+    public var exportedToDriveAt: String?
+    public var googleSlidesId: String?
+    public var googleSlidesUrl: String?
+    public var googleSlidesFolderUrl: String?
+    public var googleSlidesTitle: String?
+    public var googleSlidesStyle: ReportStyle?
+    public var googleSlidesCount: Int?
+    public var googleSlidesVisualCount: Int?
+    public var googleSlidesStatus: WhitePaperSlidesStatus?
+    public var googleSlidesProgress: Int?
+    public var googleSlidesStage: String?
+    public var googleSlidesError: String?
+    public var exportedToSlidesAt: String?
+    public var fullAudioStatus: WhitePaperAudioStatus?
+    public var fullAudioProgress: Int?
+    public var fullAudioStage: String?
+    public var fullAudioAssetId: String?
+    public var fullAudioFileName: String?
+    public var fullAudioMimeType: String?
+    public var fullAudioDurationSeconds: Int?
+    public var fullAudioByteSize: Int?
+    public var fullAudioVoiceName: String?
+    public var fullAudioError: String?
+    public var error: String?
+    public var createdAt: String
+    public var updatedAt: String
+
+    public init(
+        id: String,
+        userId: String = "local",
+        actionItemId: String,
+        query: String,
+        title: String,
+        subtitle: String? = nil,
+        abstract: String = "",
+        keyMetrics: [WhitePaperMetric]? = nil,
+        markdown: String = "",
+        sources: [GroundingSource] = [],
+        assets: [WhitePaperAsset] = [],
+        style: ReportStyle = .editorial,
+        engine: String = "vertex-adk-multi-agent",
+        status: WhitePaperJobStatus = .queued,
+        stageLabel: String = "Queued...",
+        progressPercent: Int = 0,
+        wordCount: Int = 0,
+        estimatedReadMinutes: Int = 1,
+        googleDocId: String? = nil,
+        googleDocUrl: String? = nil,
+        googleDriveFolderUrl: String? = nil,
+        exportedToDriveAt: String? = nil,
+        googleSlidesId: String? = nil,
+        googleSlidesUrl: String? = nil,
+        googleSlidesFolderUrl: String? = nil,
+        googleSlidesTitle: String? = nil,
+        googleSlidesStyle: ReportStyle? = nil,
+        googleSlidesCount: Int? = nil,
+        googleSlidesVisualCount: Int? = nil,
+        googleSlidesStatus: WhitePaperSlidesStatus? = nil,
+        googleSlidesProgress: Int? = nil,
+        googleSlidesStage: String? = nil,
+        googleSlidesError: String? = nil,
+        exportedToSlidesAt: String? = nil,
+        fullAudioStatus: WhitePaperAudioStatus? = nil,
+        fullAudioProgress: Int? = nil,
+        fullAudioStage: String? = nil,
+        fullAudioAssetId: String? = nil,
+        fullAudioFileName: String? = nil,
+        fullAudioMimeType: String? = nil,
+        fullAudioDurationSeconds: Int? = nil,
+        fullAudioByteSize: Int? = nil,
+        fullAudioVoiceName: String? = nil,
+        fullAudioError: String? = nil,
+        error: String? = nil,
+        createdAt: String = ISO8601DateFormatter().string(from: Date()),
+        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.id = id
+        self.userId = userId
+        self.actionItemId = actionItemId
+        self.query = query
+        self.title = title
+        self.subtitle = subtitle
+        self.abstract = abstract
+        self.keyMetrics = keyMetrics
+        self.markdown = markdown
+        self.sources = sources
+        self.assets = assets
+        self.style = style
+        self.engine = engine
+        self.status = status
+        self.stageLabel = stageLabel
+        self.progressPercent = progressPercent
+        self.wordCount = wordCount
+        self.estimatedReadMinutes = estimatedReadMinutes
+        self.googleDocId = googleDocId
+        self.googleDocUrl = googleDocUrl
+        self.googleDriveFolderUrl = googleDriveFolderUrl
+        self.exportedToDriveAt = exportedToDriveAt
+        self.googleSlidesId = googleSlidesId
+        self.googleSlidesUrl = googleSlidesUrl
+        self.googleSlidesFolderUrl = googleSlidesFolderUrl
+        self.googleSlidesTitle = googleSlidesTitle
+        self.googleSlidesStyle = googleSlidesStyle
+        self.googleSlidesCount = googleSlidesCount
+        self.googleSlidesVisualCount = googleSlidesVisualCount
+        self.googleSlidesStatus = googleSlidesStatus
+        self.googleSlidesProgress = googleSlidesProgress
+        self.googleSlidesStage = googleSlidesStage
+        self.googleSlidesError = googleSlidesError
+        self.exportedToSlidesAt = exportedToSlidesAt
+        self.fullAudioStatus = fullAudioStatus
+        self.fullAudioProgress = fullAudioProgress
+        self.fullAudioStage = fullAudioStage
+        self.fullAudioAssetId = fullAudioAssetId
+        self.fullAudioFileName = fullAudioFileName
+        self.fullAudioMimeType = fullAudioMimeType
+        self.fullAudioDurationSeconds = fullAudioDurationSeconds
+        self.fullAudioByteSize = fullAudioByteSize
+        self.fullAudioVoiceName = fullAudioVoiceName
+        self.fullAudioError = fullAudioError
+        self.error = error
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var coverAsset: WhitePaperAsset? {
+        assets.first(where: { $0.kind == .cover })
+    }
+
+    public var figureAssets: [WhitePaperAsset] {
+        assets.filter { $0.kind != .cover }
+    }
+
+    public var hasCompletedFullAudio: Bool {
+        fullAudioStatus == .completed && (fullAudioAssetId?.isEmpty == false)
+    }
+
+    public var isGeneratingFullAudio: Bool {
+        fullAudioStatus?.isInProgress == true
+    }
+
+    public var hasCompletedGoogleSlides: Bool {
+        googleSlidesStatus == .completed && (googleSlidesUrl?.isEmpty == false)
+    }
+
+    public var isGeneratingGoogleSlides: Bool {
+        googleSlidesStatus?.isInProgress == true
+    }
+
+    public var formattedFullAudioDuration: String? {
+        guard let secs = fullAudioDurationSeconds, secs > 0 else { return nil }
+        let mins = secs / 60
+        let rem = secs % 60
+        return String(format: "%d:%02d", mins, rem)
+    }
+}
+
+public enum WidgetFilterMode: String, Codable, CaseIterable, Sendable {
+    case pending
+    case today
+    case all
+
+    public var label: String {
+        switch self {
+        case .pending: return "Review"
+        case .today: return "Today"
+        case .all: return "All"
+        }
+    }
+
+    public var next: WidgetFilterMode {
+        switch self {
+        case .pending: return .today
+        case .today: return .all
+        case .all: return .pending
+        }
+    }
+}
+
+// MARK: - Action Items
+
+public enum ActionPriority: String, Codable, CaseIterable, Sendable, Comparable, Identifiable {
+    case low
+    case normal
+    case high
+    case urgent
+
+    public var id: String { rawValue }
+
+    public var rank: Int {
+        switch self {
+        case .low: return 0
+        case .normal: return 1
+        case .high: return 2
+        case .urgent: return 3
+        }
+    }
+
+    public static func < (lhs: ActionPriority, rhs: ActionPriority) -> Bool {
+        lhs.rank < rhs.rank
+    }
+
+    public var displayName: String {
+        switch self {
+        case .low: return "Low"
+        case .normal: return "Normal"
+        case .high: return "High"
+        case .urgent: return "Urgent"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .low: return "arrow.down"
+        case .normal: return "minus"
+        case .high: return "exclamationmark"
+        case .urgent: return "flame.fill"
+        }
+    }
+
+    /// Deterministically infers task/event urgency from natural-language phrasing.
+    public static func infer(from text: String) -> ActionPriority {
+        let lower = text.lowercased()
+        let urgentCues = ["urgent", "asap", "immediately", "critical", "emergency", "right away", "right now", "overdue"]
+        if urgentCues.contains(where: { lower.contains($0) }) { return .urgent }
+
+        let highCues = ["important", "high priority", "deadline", "must ", "don't forget", "before noon", "eod", "end of day"]
+        if highCues.contains(where: { lower.contains($0) }) { return .high }
+
+        let lowCues = ["someday", "eventually", "when i have time", "no rush", "low priority", "maybe later"]
+        if lowCues.contains(where: { lower.contains($0) }) { return .low }
+
+        return .normal
+    }
+}
+
+public enum ActionItemKind: String, Codable, CaseIterable, Sendable {
+    case calendarEvent
+    case task
+    case searchQuery
+
+    public var displayName: String {
+        switch self {
+        case .calendarEvent: return "Event"
+        case .task: return "Task"
+        case .searchQuery: return "Research"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .calendarEvent: return "calendar"
+        case .task: return "checklist"
+        case .searchQuery: return "magnifyingglass"
+        }
+    }
+}
+
+public enum ActionItemStatus: String, Codable, CaseIterable, Sendable {
+    case pending
+    case scheduled
+    case created
+    case completed
+    case failed
+    case undone
+    case dismissed
+
+    public var isSettled: Bool { self != .pending }
+    public var isRefinable: Bool { self == .scheduled || self == .created }
+    public var isDone: Bool { self == .completed || self == .scheduled || self == .created }
+}
+
+public struct GroundingSource: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { uri }
+    public var uri: String
+    public var title: String
+
+    public init(uri: String, title: String) {
+        self.uri = uri
+        self.title = title
+    }
+}
+
+public enum RecurrenceRule: String, Codable, CaseIterable, Sendable, Identifiable {
+    case daily
+    case weekdays
+    case weekly
+    case monthly
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .daily: return "Daily"
+        case .weekdays: return "Weekdays"
+        case .weekly: return "Weekly"
+        case .monthly: return "Monthly"
+        }
+    }
+
+    public func nextDueDate(
+        after currentDueYMD: String?,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let todayStart = calendar.startOfDay(for: referenceDate)
+        let baseDate: Date
+        if let raw = currentDueYMD, let parsed = Self.parseYMD(raw, calendar: calendar) {
+            baseDate = max(parsed, todayStart)
+        } else {
+            baseDate = todayStart
+        }
+
+        let next: Date
+        switch self {
+        case .daily:
+            next = calendar.date(byAdding: .day, value: 1, to: baseDate) ?? baseDate
+        case .weekdays:
+            var candidate = calendar.date(byAdding: .day, value: 1, to: baseDate) ?? baseDate
+            while calendar.isDateInWeekend(candidate) {
+                candidate = calendar.date(byAdding: .day, value: 1, to: candidate) ?? candidate
+            }
+            next = candidate
+        case .weekly:
+            next = calendar.date(byAdding: .day, value: 7, to: baseDate) ?? baseDate
+        case .monthly:
+            next = calendar.date(byAdding: .month, value: 1, to: baseDate) ?? baseDate
+        }
+        let comps = calendar.dateComponents([.year, .month, .day], from: next)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+    }
+
+    public static func spawnNextOccurrence(
+        from item: ActionItem,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> ActionItem? {
+        guard item.kind == .task, let rule = item.recurrence else { return nil }
+        let nextDue = rule.nextDueDate(after: item.dueDate, referenceDate: referenceDate, calendar: calendar)
+        let nowISO = ISO8601DateFormatter().string(from: referenceDate)
+        return ActionItem(
+            id: "act_rec_\(UUID().uuidString.prefix(10).lowercased())",
+            userId: item.userId,
+            sessionId: item.sessionId,
+            kind: .task,
+            title: item.title,
+            notes: item.notes,
+            status: .created,
+            dueDate: nextDue,
+            uncertain: false,
+            explicitCommand: item.explicitCommand,
+            sourceText: item.sourceText,
+            assignee: item.assignee,
+            requestedBy: item.requestedBy,
+            pinned: item.pinned,
+            priority: item.priority,
+            tags: item.tags,
+            recurrence: rule,
+            createdAt: nowISO,
+            updatedAt: nowISO
+        )
+    }
+
+    private static func parseYMD(_ ymd: String, calendar: Calendar) -> Date? {
+        let parts = ymd.prefix(10).split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+    }
+}
+
+public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var userId: String
+    public var sessionId: String
+    public var kind: ActionItemKind
+    public var title: String
+    public var notes: String
+    public var status: ActionItemStatus
+    public var start: String?
+    public var end: String?
+    public var allDay: Bool?
+    public var timeZone: String?
+    public var dueDate: String?
+    public var uncertain: Bool
+    public var explicitCommand: Bool
+    public var sourceText: String?
+    public var speaker: String?
+    public var assignee: String?
+    public var requestedBy: String?
+    public var externalId: String?
+    public var appleEventId: String?
+    public var syncedFingerprint: String?
+    public var condensedAnswer: String?
+    public var detailedAnswer: String?
+    public var sources: [GroundingSource]?
+    public var whitePaperId: String?
+    public var whitePaperStatus: WhitePaperJobStatus?
+    public var whitePaperStage: String?
+    public var whitePaperProgress: Int?
+    public var whitePaperFigureCount: Int?
+    public var whitePaperWordCount: Int?
+    public var googleDocUrl: String?
+    public var googleSlidesUrl: String?
+    public var googleSlidesStatus: WhitePaperSlidesStatus?
+    public var googleSlidesProgress: Int?
+    public var googleSlidesCount: Int?
+    public var fullAudioStatus: WhitePaperAudioStatus?
+    public var fullAudioProgress: Int?
+    public var fullAudioDurationSeconds: Int?
+    public var conflictWarning: String?
+    public var error: String?
+    public var pinned: Bool?
+    public var priority: ActionPriority?
+    public var tags: [String]?
+    public var recurrence: RecurrenceRule?
+    public var createdAt: String
+    public var updatedAt: String
+
+    public init(
+        id: String = "act_\(UUID().uuidString.prefix(12).lowercased())",
+        userId: String = "local",
+        sessionId: String = "local",
+        kind: ActionItemKind,
+        title: String,
+        notes: String = "",
+        status: ActionItemStatus = .pending,
+        start: String? = nil,
+        end: String? = nil,
+        allDay: Bool? = nil,
+        timeZone: String? = nil,
+        dueDate: String? = nil,
+        uncertain: Bool = false,
+        explicitCommand: Bool = false,
+        sourceText: String? = nil,
+        speaker: String? = nil,
+        assignee: String? = nil,
+        requestedBy: String? = nil,
+        externalId: String? = nil,
+        appleEventId: String? = nil,
+        syncedFingerprint: String? = nil,
+        condensedAnswer: String? = nil,
+        detailedAnswer: String? = nil,
+        sources: [GroundingSource]? = nil,
+        whitePaperId: String? = nil,
+        whitePaperStatus: WhitePaperJobStatus? = nil,
+        whitePaperStage: String? = nil,
+        whitePaperProgress: Int? = nil,
+        whitePaperFigureCount: Int? = nil,
+        whitePaperWordCount: Int? = nil,
+        googleDocUrl: String? = nil,
+        googleSlidesUrl: String? = nil,
+        googleSlidesStatus: WhitePaperSlidesStatus? = nil,
+        googleSlidesProgress: Int? = nil,
+        googleSlidesCount: Int? = nil,
+        fullAudioStatus: WhitePaperAudioStatus? = nil,
+        fullAudioProgress: Int? = nil,
+        fullAudioDurationSeconds: Int? = nil,
+        conflictWarning: String? = nil,
+        error: String? = nil,
+        pinned: Bool? = nil,
+        priority: ActionPriority? = nil,
+        tags: [String]? = nil,
+        recurrence: RecurrenceRule? = nil,
+        createdAt: String = ISO8601DateFormatter().string(from: Date()),
+        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.id = id
+        self.userId = userId
+        self.sessionId = sessionId
+        self.kind = kind
+        self.title = title
+        self.notes = notes
+        self.status = status
+        self.start = start
+        self.end = end
+        self.allDay = allDay
+        self.timeZone = timeZone
+        self.dueDate = dueDate
+        self.uncertain = uncertain
+        self.explicitCommand = explicitCommand
+        self.sourceText = sourceText
+        self.speaker = speaker
+        self.assignee = assignee
+        self.requestedBy = requestedBy
+        self.externalId = externalId
+        self.appleEventId = appleEventId
+        self.syncedFingerprint = syncedFingerprint
+        self.condensedAnswer = condensedAnswer
+        self.detailedAnswer = detailedAnswer
+        self.sources = sources
+        self.whitePaperId = whitePaperId
+        self.whitePaperStatus = whitePaperStatus
+        self.whitePaperStage = whitePaperStage
+        self.whitePaperProgress = whitePaperProgress
+        self.whitePaperFigureCount = whitePaperFigureCount
+        self.whitePaperWordCount = whitePaperWordCount
+        self.googleDocUrl = googleDocUrl
+        self.googleSlidesUrl = googleSlidesUrl
+        self.googleSlidesStatus = googleSlidesStatus
+        self.googleSlidesProgress = googleSlidesProgress
+        self.googleSlidesCount = googleSlidesCount
+        self.fullAudioStatus = fullAudioStatus
+        self.fullAudioProgress = fullAudioProgress
+        self.fullAudioDurationSeconds = fullAudioDurationSeconds
+        self.conflictWarning = conflictWarning
+        self.error = error
+        self.pinned = pinned
+        self.priority = priority
+        self.tags = tags
+        self.recurrence = recurrence
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var effectivePriority: ActionPriority {
+        priority ?? .normal
+    }
+
+    public var hasCompletedWhitePaper: Bool {
+        whitePaperId != nil && whitePaperStatus == .completed
+    }
+
+    public var isWhitePaperGenerating: Bool {
+        whitePaperStatus?.isInProgress == true
+    }
+
+    public var hasCompletedGoogleDoc: Bool {
+        guard let url = googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !url.isEmpty
+    }
+
+    public var hasCompletedGoogleSlides: Bool {
+        guard let url = googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty else {
+            return false
+        }
+        return googleSlidesStatus == nil || googleSlidesStatus == .completed
+    }
+
+    public var isGeneratingGoogleSlides: Bool {
+        googleSlidesStatus?.isInProgress == true
+    }
+
+    public var hasCompletedFullAudio: Bool {
+        fullAudioStatus == .completed
+    }
+
+    public var isGeneratingFullAudio: Bool {
+        fullAudioStatus?.isInProgress == true
+    }
+
+    public var formattedFullAudioDuration: String? {
+        guard let secs = fullAudioDurationSeconds, secs > 0 else { return nil }
+        let mins = secs / 60
+        let rem = secs % 60
+        return String(format: "%d:%02d", mins, rem)
+    }
+
+    public var hasAnyRenderedArtifacts: Bool {
+        hasCompletedGoogleSlides || isGeneratingGoogleSlides
+            || hasCompletedGoogleDoc
+            || hasCompletedFullAudio || isGeneratingFullAudio
+    }
+
+    /// Mirrors lightweight rendered-artifact status/URLs from a `WhitePaperReport` onto this `ActionItem`
+    /// so research cards can display artifact pills immediately without hydrating full report payloads.
+    public mutating func applyArtifactMetadata(from report: WhitePaperReport, isStandaloneBrief: Bool = false) {
+        if let slidesStatus = report.googleSlidesStatus {
+            self.googleSlidesStatus = slidesStatus
+            self.googleSlidesProgress = report.googleSlidesProgress
+            if let url = report.googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+                self.googleSlidesUrl = url
+            }
+            if let count = report.googleSlidesCount {
+                self.googleSlidesCount = count
+            }
+        } else if let url = report.googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+            self.googleSlidesUrl = url
+            self.googleSlidesStatus = .completed
+            if let count = report.googleSlidesCount {
+                self.googleSlidesCount = count
+            }
+        }
+
+        guard !isStandaloneBrief else { return }
+
+        if let docUrl = report.googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !docUrl.isEmpty {
+            self.googleDocUrl = docUrl
+        }
+        if let audioStatus = report.fullAudioStatus {
+            self.fullAudioStatus = audioStatus
+            self.fullAudioProgress = report.fullAudioProgress
+            if let secs = report.fullAudioDurationSeconds {
+                self.fullAudioDurationSeconds = secs
+            }
+        }
+    }
+
+    /// Clears all rendered research artifact metadata (used when dismissing/deleting an item).
+    public mutating func clearResearchArtifacts() {
+        whitePaperId = nil
+        whitePaperStatus = nil
+        whitePaperStage = nil
+        whitePaperProgress = nil
+        whitePaperFigureCount = nil
+        whitePaperWordCount = nil
+        googleDocUrl = nil
+        googleSlidesUrl = nil
+        googleSlidesStatus = nil
+        googleSlidesProgress = nil
+        googleSlidesCount = nil
+        fullAudioStatus = nil
+        fullAudioProgress = nil
+        fullAudioDurationSeconds = nil
+    }
+
+    public var formattedScheduleLabel: String? {
+        if kind == .calendarEvent, let start {
+            if allDay == true { return String(start.prefix(10)) + " · All day" }
+            if let date = DateFormatting.parseISO(start) {
+                return DateFormatting.shortEventString(date)
+            }
+            return start
+        }
+        if kind == .task, let dueDate, !dueDate.isEmpty {
+            return "Due \(dueDate)"
+        }
+        return nil
+    }
+}
+
+/// Consolidated summary of rendered cloud artifacts (Google Slides, Google Docs, Full Paper Audio)
+/// resolved across an `ActionItem` and any hydrated `WhitePaperReport` records.
+public struct ResearchArtifactSummary: Equatable, Sendable {
+    public var googleSlidesUrl: String?
+    public var googleSlidesStatus: WhitePaperSlidesStatus?
+    public var googleSlidesProgress: Int?
+    public var googleSlidesCount: Int?
+    public var googleDocUrl: String?
+    public var fullAudioStatus: WhitePaperAudioStatus?
+    public var fullAudioProgress: Int?
+    public var fullAudioDurationSeconds: Int?
+    public var fullAudioReportId: String?
+
+    public init(
+        googleSlidesUrl: String? = nil,
+        googleSlidesStatus: WhitePaperSlidesStatus? = nil,
+        googleSlidesProgress: Int? = nil,
+        googleSlidesCount: Int? = nil,
+        googleDocUrl: String? = nil,
+        fullAudioStatus: WhitePaperAudioStatus? = nil,
+        fullAudioProgress: Int? = nil,
+        fullAudioDurationSeconds: Int? = nil,
+        fullAudioReportId: String? = nil
+    ) {
+        self.googleSlidesUrl = googleSlidesUrl
+        self.googleSlidesStatus = googleSlidesStatus
+        self.googleSlidesProgress = googleSlidesProgress
+        self.googleSlidesCount = googleSlidesCount
+        self.googleDocUrl = googleDocUrl
+        self.fullAudioStatus = fullAudioStatus
+        self.fullAudioProgress = fullAudioProgress
+        self.fullAudioDurationSeconds = fullAudioDurationSeconds
+        self.fullAudioReportId = fullAudioReportId
+    }
+
+    public var hasCompletedSlides: Bool {
+        guard let url = googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty else {
+            return false
+        }
+        return googleSlidesStatus == nil || googleSlidesStatus == .completed
+    }
+
+    public var isGeneratingSlides: Bool {
+        googleSlidesStatus?.isInProgress == true
+    }
+
+    public var hasCompletedDoc: Bool {
+        guard let url = googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !url.isEmpty
+    }
+
+    public var hasCompletedAudio: Bool {
+        fullAudioStatus == .completed
+    }
+
+    public var isGeneratingAudio: Bool {
+        fullAudioStatus?.isInProgress == true
+    }
+
+    public var formattedAudioDuration: String? {
+        guard let secs = fullAudioDurationSeconds, secs > 0 else { return nil }
+        let mins = secs / 60
+        let rem = secs % 60
+        return String(format: "%d:%02d", mins, rem)
+    }
+
+    public var hasAnyArtifacts: Bool {
+        hasCompletedSlides || isGeneratingSlides || hasCompletedDoc || hasCompletedAudio || isGeneratingAudio
+    }
+
+    public static func resolve(
+        item: ActionItem,
+        primaryReport: WhitePaperReport? = nil,
+        briefSlidesReport: WhitePaperReport? = nil
+    ) -> ResearchArtifactSummary {
+        guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else {
+            return ResearchArtifactSummary()
+        }
+
+        let slidesSourceReport: WhitePaperReport? = {
+            if let primary = primaryReport,
+               primary.isGeneratingGoogleSlides || primary.hasCompletedGoogleSlides {
+                return primary
+            }
+            if let brief = briefSlidesReport,
+               brief.isGeneratingGoogleSlides || brief.hasCompletedGoogleSlides {
+                return brief
+            }
+            return nil
+        }()
+
+        let slidesUrl: String?
+        let slidesStatus: WhitePaperSlidesStatus?
+        let slidesProgress: Int?
+        let slidesCount: Int?
+        if let src = slidesSourceReport {
+            slidesUrl = src.googleSlidesUrl
+            slidesStatus = src.googleSlidesStatus
+            slidesProgress = src.googleSlidesProgress
+            slidesCount = src.googleSlidesCount
+        } else {
+            slidesUrl = item.googleSlidesUrl
+            slidesStatus = item.googleSlidesStatus
+            slidesProgress = item.googleSlidesProgress
+            slidesCount = item.googleSlidesCount
+        }
+
+        let docUrl = [primaryReport?.googleDocUrl, briefSlidesReport?.googleDocUrl, item.googleDocUrl]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+
+        let audioStatus: WhitePaperAudioStatus?
+        let audioProgress: Int?
+        let audioDuration: Int?
+        let audioReportId: String?
+        if let primary = primaryReport,
+           primary.isGeneratingFullAudio || primary.hasCompletedFullAudio {
+            audioStatus = primary.fullAudioStatus
+            audioProgress = primary.fullAudioProgress
+            audioDuration = primary.fullAudioDurationSeconds
+            audioReportId = primary.id
+        } else if item.isGeneratingFullAudio || item.hasCompletedFullAudio {
+            audioStatus = item.fullAudioStatus
+            audioProgress = item.fullAudioProgress
+            audioDuration = item.fullAudioDurationSeconds
+            audioReportId = primaryReport?.id ?? item.whitePaperId
+        } else {
+            audioStatus = nil
+            audioProgress = nil
+            audioDuration = nil
+            audioReportId = nil
+        }
+
+        return ResearchArtifactSummary(
+            googleSlidesUrl: slidesUrl,
+            googleSlidesStatus: slidesStatus,
+            googleSlidesProgress: slidesProgress,
+            googleSlidesCount: slidesCount,
+            googleDocUrl: docUrl,
+            fullAudioStatus: audioStatus,
+            fullAudioProgress: audioProgress,
+            fullAudioDurationSeconds: audioDuration,
+            fullAudioReportId: audioReportId
+        )
+    }
+}
+
+// MARK: - Proofread & Sessions
+
+public struct WordToken: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(start)-\(end)-\(text)" }
+    public var text: String
+    public var start: Int
+    public var end: Int
+    public var confidence: Double
+    public var alternatives: [String]?
+
+    public init(text: String, start: Int, end: Int, confidence: Double = 1.0, alternatives: [String]? = nil) {
+        self.text = text
+        self.start = start
+        self.end = end
+        self.confidence = confidence
+        self.alternatives = alternatives
+    }
+
+    public var isFlagged: Bool { confidence < 0.7 }
+}
+
+public struct TranscriptCorrection: Codable, Hashable, Sendable {
+    public var index: Int
+    public var from: String
+    public var to: String
+
+    public init(index: Int, from: String, to: String) {
+        self.index = index
+        self.from = from
+        self.to = to
+    }
+
+    public var isDeletion: Bool {
+        to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var isMeaningful: Bool {
+        from.trimmingCharacters(in: .whitespacesAndNewlines) != to.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+public struct ProofResult: Codable, Hashable, Sendable {
+    public var text: String?
+    public var corrected: String
+    public var corrections: [TranscriptCorrection]
+    public var words: [WordToken]
+
+    public init(text: String? = nil, corrected: String, corrections: [TranscriptCorrection], words: [WordToken]) {
+        self.text = text
+        self.corrected = corrected
+        self.corrections = corrections
+        self.words = words
+    }
+
+    public var meaningfulCorrections: [TranscriptCorrection] {
+        corrections.filter(\.isMeaningful)
+    }
+
+    public var canRevert: Bool {
+        guard let original = text?.trimmingCharacters(in: .whitespacesAndNewlines), !original.isEmpty else {
+            return false
+        }
+        return original != corrected.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+public struct MeekerSession: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var userId: String
+    public var title: String
+    public var rawText: String
+    public var correctedText: String?
+    public var liveSummary: String
+    public var ideasSummary: String
+    public var actionItemIds: [String]
+    public var compactionRatio: Double?
+    public var wordCount: Int
+    public var createdAt: String
+    public var updatedAt: String
+
+    public init(
+        id: String = "sess_\(Int(Date().timeIntervalSince1970))",
+        userId: String = "local",
+        title: String = "Voice Capture",
+        rawText: String,
+        correctedText: String? = nil,
+        liveSummary: String = "",
+        ideasSummary: String = "",
+        actionItemIds: [String] = [],
+        compactionRatio: Double? = nil,
+        wordCount: Int = 0,
+        createdAt: String = ISO8601DateFormatter().string(from: Date()),
+        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.id = id
+        self.userId = userId
+        self.title = title
+        self.rawText = rawText
+        self.correctedText = correctedText
+        self.liveSummary = liveSummary
+        self.ideasSummary = ideasSummary
+        self.actionItemIds = actionItemIds
+        self.compactionRatio = compactionRatio
+        self.wordCount = wordCount > 0 ? wordCount : rawText.split(whereSeparator: \.isWhitespace).count
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+// MARK: - Preferences, Settings, Widgets & Briefings
+
+public enum LiveThinkingLevel: String, Codable, CaseIterable, Sendable, Identifiable {
+    case minimal = "MINIMAL"
+    case low = "LOW"
+    case medium = "MEDIUM"
+    case high = "HIGH"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .minimal: return "Instant"
+        case .low: return "Balanced"
+        case .medium: return "Thoughtful"
+        case .high: return "Deep"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .minimal: return "Fastest ~0.4s conversational turn-taking"
+        case .low: return "Fast speech with background tool reasoning"
+        case .medium: return "Deeper planning for complex schedules"
+        case .high: return "Maximum multi-step reasoning"
+        }
+    }
+}
+
+public struct MeekerVoicePreset: Hashable, Sendable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let tagline: String
+
+    public init(name: String, tagline: String) {
+        self.name = name
+        self.tagline = tagline
+    }
+
+    public static let curated: [MeekerVoicePreset] = [
+        MeekerVoicePreset(name: "Aoede", tagline: "Warm & clear"),
+        MeekerVoicePreset(name: "Kore", tagline: "Crisp executive"),
+        MeekerVoicePreset(name: "Puck", tagline: "Upbeat & quick"),
+        MeekerVoicePreset(name: "Charon", tagline: "Deep & calm"),
+        MeekerVoicePreset(name: "Fenrir", tagline: "Bold & direct"),
+        MeekerVoicePreset(name: "Zephyr", tagline: "Light & friendly"),
+    ]
+}
+
+public struct UserPreferences: Codable, Hashable, Sendable {
+    public var autonomyMode: AutonomyMode
+    public var allowUncertain: Bool
+    public var enableDiarization: Bool
+    public var maxSpeakers: Int
+    public var syncAppleCalendar: Bool
+    public var syncAppleReminders: Bool
+    public var appleRemindersDefaultListId: String?
+    public var showAppleRemindersInToday: Bool
+    public var enableHaptics: Bool
+    public var enableCompletionNotifications: Bool
+    public var voiceName: String
+    public var liveThinkingLevel: LiveThinkingLevel
+    public var reportStyle: ReportStyle
+    public var timeZone: String
+    public var updatedAt: String
+
+    public init(
+        autonomyMode: AutonomyMode = .consent,
+        allowUncertain: Bool = false,
+        enableDiarization: Bool = false,
+        maxSpeakers: Int = 2,
+        syncAppleCalendar: Bool = true,
+        syncAppleReminders: Bool = true,
+        appleRemindersDefaultListId: String? = nil,
+        showAppleRemindersInToday: Bool = true,
+        enableHaptics: Bool = true,
+        enableCompletionNotifications: Bool = true,
+        voiceName: String = "Aoede",
+        liveThinkingLevel: LiveThinkingLevel = .low,
+        reportStyle: ReportStyle = .editorial,
+        timeZone: String = TimeZone.current.identifier,
+        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.autonomyMode = autonomyMode
+        self.allowUncertain = allowUncertain
+        self.enableDiarization = enableDiarization
+        self.maxSpeakers = maxSpeakers
+        self.syncAppleCalendar = syncAppleCalendar
+        self.syncAppleReminders = syncAppleReminders
+        self.appleRemindersDefaultListId = appleRemindersDefaultListId
+        self.showAppleRemindersInToday = showAppleRemindersInToday
+        self.enableHaptics = enableHaptics
+        self.enableCompletionNotifications = enableCompletionNotifications
+        self.voiceName = voiceName
+        self.liveThinkingLevel = liveThinkingLevel
+        self.reportStyle = reportStyle
+        self.timeZone = timeZone
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, voiceName, liveThinkingLevel, reportStyle, timeZone, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.autonomyMode = try c.decodeIfPresent(AutonomyMode.self, forKey: .autonomyMode) ?? .consent
+        self.allowUncertain = try c.decodeIfPresent(Bool.self, forKey: .allowUncertain) ?? false
+        self.enableDiarization = try c.decodeIfPresent(Bool.self, forKey: .enableDiarization) ?? false
+        self.maxSpeakers = try c.decodeIfPresent(Int.self, forKey: .maxSpeakers) ?? 2
+        self.syncAppleCalendar = try c.decodeIfPresent(Bool.self, forKey: .syncAppleCalendar) ?? true
+        self.syncAppleReminders = try c.decodeIfPresent(Bool.self, forKey: .syncAppleReminders) ?? true
+        self.appleRemindersDefaultListId = try c.decodeIfPresent(String.self, forKey: .appleRemindersDefaultListId)
+        self.showAppleRemindersInToday = try c.decodeIfPresent(Bool.self, forKey: .showAppleRemindersInToday) ?? true
+        self.enableHaptics = try c.decodeIfPresent(Bool.self, forKey: .enableHaptics) ?? true
+        self.enableCompletionNotifications = try c.decodeIfPresent(Bool.self, forKey: .enableCompletionNotifications) ?? true
+        self.voiceName = try c.decodeIfPresent(String.self, forKey: .voiceName) ?? "Aoede"
+        self.liveThinkingLevel = try c.decodeIfPresent(LiveThinkingLevel.self, forKey: .liveThinkingLevel) ?? .low
+        self.reportStyle = try c.decodeIfPresent(ReportStyle.self, forKey: .reportStyle) ?? .editorial
+        self.timeZone = try c.decodeIfPresent(String.self, forKey: .timeZone) ?? TimeZone.current.identifier
+        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ISO8601DateFormatter().string(from: Date())
+    }
+}
+
+// MARK: - Apple Reminders Domain Models (EventKit-Authoritative)
+
+public struct AppleReminderList: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var colorHex: String?
+    public var isDefault: Bool
+    public var openCount: Int
+
+    public init(
+        id: String,
+        title: String,
+        colorHex: String? = nil,
+        isDefault: Bool = false,
+        openCount: Int = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.colorHex = colorHex
+        self.isDefault = isDefault
+        self.openCount = openCount
+    }
+}
+
+public struct AppleReminderItem: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var notes: String
+    public var listId: String
+    public var listName: String
+    public var listColorHex: String?
+    public var isCompleted: Bool
+    public var dueDate: String?
+    public var dueTime: String?
+    public var priority: ActionPriority
+    public var updatedAt: String
+
+    public init(
+        id: String,
+        title: String,
+        notes: String = "",
+        listId: String,
+        listName: String,
+        listColorHex: String? = nil,
+        isCompleted: Bool = false,
+        dueDate: String? = nil,
+        dueTime: String? = nil,
+        priority: ActionPriority = .normal,
+        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.id = id
+        self.title = title
+        self.notes = notes
+        self.listId = listId
+        self.listName = listName
+        self.listColorHex = listColorHex
+        self.isCompleted = isCompleted
+        self.dueDate = dueDate
+        self.dueTime = dueTime
+        self.priority = priority
+        self.updatedAt = updatedAt
+    }
+
+    public var formattedDueLabel: String? {
+        guard let dueDate, !dueDate.isEmpty else { return nil }
+        if let dueTime, !dueTime.isEmpty {
+            return "Due \(dueDate) · \(dueTime)"
+        }
+        return "Due \(dueDate)"
+    }
+}
+
+public struct CloudSettings: Codable, Hashable, Sendable {
+    public var serverURL: String
+    public var userId: String
+    public var userEmail: String?
+    public var userDisplayName: String?
+    public var firebaseIdToken: String?
+    public var firebaseRefreshToken: String?
+    public var firebaseTokenExpiresAtISO: String?
+    public var googleAccessToken: String?
+    public var googleRefreshToken: String?
+    public var googleTokenExpiresAtISO: String?
+    public var googleIosClientId: String
+    public var firebaseWebApiKey: String
+    public var sandboxMode: Bool
+    public var lastSyncISO: String?
+
+    public init(
+        serverURL: String = "http://127.0.0.1:8080",
+        userId: String = "sandbox_user",
+        userEmail: String? = nil,
+        userDisplayName: String? = nil,
+        firebaseIdToken: String? = nil,
+        firebaseRefreshToken: String? = nil,
+        firebaseTokenExpiresAtISO: String? = nil,
+        googleAccessToken: String? = nil,
+        googleRefreshToken: String? = nil,
+        googleTokenExpiresAtISO: String? = nil,
+        googleIosClientId: String = "",
+        firebaseWebApiKey: String = "",
+        sandboxMode: Bool = true,
+        lastSyncISO: String? = nil
+    ) {
+        self.serverURL = serverURL
+        self.userId = userId
+        self.userEmail = userEmail
+        self.userDisplayName = userDisplayName
+        self.firebaseIdToken = firebaseIdToken
+        self.firebaseRefreshToken = firebaseRefreshToken
+        self.firebaseTokenExpiresAtISO = firebaseTokenExpiresAtISO
+        self.googleAccessToken = googleAccessToken
+        self.googleRefreshToken = googleRefreshToken
+        self.googleTokenExpiresAtISO = googleTokenExpiresAtISO
+        self.googleIosClientId = googleIosClientId
+        self.firebaseWebApiKey = firebaseWebApiKey
+        self.sandboxMode = sandboxMode
+        self.lastSyncISO = lastSyncISO
+    }
+
+    public var isGoogleConnected: Bool {
+        guard let token = googleAccessToken else { return false }
+        return !token.isEmpty && token != "sandbox"
+    }
+
+    /// True when the cached Firebase ID token is missing or within 5 minutes of expiring
+    /// (verifying BOTH the embedded JWT `exp` claim when present and the cached expiry timestamp).
+    public func needsFirebaseTokenRefresh(now: Date = Date()) -> Bool {
+        guard let token = firebaseIdToken, !token.isEmpty else { return true }
+        if let jwtExp = Self.decodeJWTExpiration(token) {
+            return jwtExp.timeIntervalSince(now) <= 300
+        }
+        guard let expISO = firebaseTokenExpiresAtISO,
+              let expDate = DateFormatting.parseISO(expISO) else {
+            return true
+        }
+        return expDate.timeIntervalSince(now) <= 300
+    }
+
+    /// Lightweight base64url JWT `exp` decoder so widgets and app never send an expired Firebase ID token
+    /// even if persisted metadata drifted from Keychain.
+    public static func decodeJWTExpiration(_ jwt: String) -> Date? {
+        let segments = jwt.split(separator: ".")
+        guard segments.count >= 2 else { return nil }
+        var base64 = String(segments[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = base64.count % 4
+        if rem != 0 {
+            base64 += String(repeating: "=", count: 4 - rem)
+        }
+        guard let data = Data(base64Encoded: base64),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let expNum = json["exp"] as? Double {
+            return Date(timeIntervalSince1970: expNum)
+        }
+        if let expInt = json["exp"] as? Int {
+            return Date(timeIntervalSince1970: Double(expInt))
+        }
+        return nil
+    }
+
+    /// True when a connected Google OAuth access token is within 5 minutes of expiring and can be refreshed.
+    public func needsGoogleTokenRefresh(now: Date = Date()) -> Bool {
+        guard let refresh = googleRefreshToken, !refresh.isEmpty else { return false }
+        guard let access = googleAccessToken, !access.isEmpty, access != "sandbox" else { return true }
+        guard let expISO = googleTokenExpiresAtISO,
+              let expDate = DateFormatting.parseISO(expISO) else {
+            return true
+        }
+        return expDate.timeIntervalSince(now) <= 300
+    }
+}
+
+public struct WidgetSnapshot: Codable, Hashable, Sendable {
+    public var generatedAt: String
+    public var autonomyMode: AutonomyMode
+    public var allowUncertain: Bool
+    public var pendingApprovalsCount: Int
+    public var openTasksCount: Int
+    public var completedTodayCount: Int
+    public var overdueTasksCount: Int
+    public var nextEvent: ActionItem?
+    public var topTasks: [ActionItem]
+    public var pendingApprovals: [ActionItem]
+    public var dailyHeadline: String
+    public var recentSessionTitle: String?
+
+    public init(
+        generatedAt: String = ISO8601DateFormatter().string(from: Date()),
+        autonomyMode: AutonomyMode = .consent,
+        allowUncertain: Bool = false,
+        pendingApprovalsCount: Int = 0,
+        openTasksCount: Int = 0,
+        completedTodayCount: Int = 0,
+        overdueTasksCount: Int = 0,
+        nextEvent: ActionItem? = nil,
+        topTasks: [ActionItem] = [],
+        pendingApprovals: [ActionItem] = [],
+        dailyHeadline: String = "All clear — tap to capture a thought",
+        recentSessionTitle: String? = nil
+    ) {
+        self.generatedAt = generatedAt
+        self.autonomyMode = autonomyMode
+        self.allowUncertain = allowUncertain
+        self.pendingApprovalsCount = pendingApprovalsCount
+        self.openTasksCount = openTasksCount
+        self.completedTodayCount = completedTodayCount
+        self.overdueTasksCount = overdueTasksCount
+        self.nextEvent = nextEvent
+        self.topTasks = topTasks
+        self.pendingApprovals = pendingApprovals
+        self.dailyHeadline = dailyHeadline
+        self.recentSessionTitle = recentSessionTitle
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case generatedAt, autonomyMode, allowUncertain, pendingApprovalsCount, openTasksCount
+        case completedTodayCount, overdueTasksCount, nextEvent, topTasks, pendingApprovals
+        case dailyHeadline, recentSessionTitle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ISO8601DateFormatter().string(from: Date())
+        self.autonomyMode = try c.decodeIfPresent(AutonomyMode.self, forKey: .autonomyMode) ?? .consent
+        self.allowUncertain = try c.decodeIfPresent(Bool.self, forKey: .allowUncertain) ?? false
+        self.pendingApprovalsCount = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalsCount) ?? 0
+        self.openTasksCount = try c.decodeIfPresent(Int.self, forKey: .openTasksCount) ?? 0
+        self.completedTodayCount = try c.decodeIfPresent(Int.self, forKey: .completedTodayCount) ?? 0
+        self.overdueTasksCount = try c.decodeIfPresent(Int.self, forKey: .overdueTasksCount) ?? 0
+        self.nextEvent = try c.decodeIfPresent(ActionItem.self, forKey: .nextEvent)
+        self.topTasks = try c.decodeIfPresent([ActionItem].self, forKey: .topTasks) ?? []
+        self.pendingApprovals = try c.decodeIfPresent([ActionItem].self, forKey: .pendingApprovals) ?? []
+        self.dailyHeadline = try c.decodeIfPresent(String.self, forKey: .dailyHeadline) ?? "All clear — tap to capture a thought"
+        self.recentSessionTitle = try c.decodeIfPresent(String.self, forKey: .recentSessionTitle)
+    }
+}
+
+public struct BriefingConflict: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(proposedTitle)-\(conflictingTitle)-\(window)" }
+    public var proposedTitle: String
+    public var conflictingTitle: String
+    public var window: String
+
+    public init(proposedTitle: String, conflictingTitle: String, window: String) {
+        self.proposedTitle = proposedTitle
+        self.conflictingTitle = conflictingTitle
+        self.window = window
+    }
+}
+
+public struct DailyBriefing: Codable, Hashable, Sendable {
+    public var generatedAt: String
+    public var greeting: String
+    public var headline: String
+    public var focusBullets: [String]
+    public var conflicts: [BriefingConflict]
+    public var upcomingEvents: [ActionItem]
+    public var priorityTasks: [ActionItem]
+    public var pendingApprovalsCount: Int
+
+    public init(
+        generatedAt: String = ISO8601DateFormatter().string(from: Date()),
+        greeting: String = "Hello",
+        headline: String = "Ready to organize your day",
+        focusBullets: [String] = [],
+        conflicts: [BriefingConflict] = [],
+        upcomingEvents: [ActionItem] = [],
+        priorityTasks: [ActionItem] = [],
+        pendingApprovalsCount: Int = 0
+    ) {
+        self.generatedAt = generatedAt
+        self.greeting = greeting
+        self.headline = headline
+        self.focusBullets = focusBullets
+        self.conflicts = conflicts
+        self.upcomingEvents = upcomingEvents
+        self.priorityTasks = priorityTasks
+        self.pendingApprovalsCount = pendingApprovalsCount
+    }
+}
+
+// MARK: - API Payloads
+
+public struct PlanResponse: Codable, Sendable {
+    public var ideasSummary: String?
+    public var calendarEvents: [RawCalendarEvent]?
+    public var tasks: [RawTaskItem]?
+    public var searchQueries: [RawSearchQuery]?
+
+    public struct RawCalendarEvent: Codable, Sendable {
+        public var title: String
+        public var description: String?
+        public var start: String
+        public var end: String?
+        public var allDay: Bool?
+        public var timeZone: String?
+        public var uncertain: Bool?
+        public var explicitCommand: Bool?
+        public var sourceText: String?
+        public var speaker: String?
+        public var conflictWarning: String?
+    }
+
+    public struct RawTaskItem: Codable, Sendable {
+        public var title: String
+        public var notes: String?
+        public var dueDate: String?
+        public var uncertain: Bool?
+        public var explicitCommand: Bool?
+        public var sourceText: String?
+        public var assignee: String?
+        public var requestedBy: String?
+    }
+
+    public struct RawSearchQuery: Codable, Sendable {
+        public var query: String
+        public var explicitCommand: Bool?
+        public var sourceText: String?
+    }
+}
+
+public struct CompactionMetrics: Codable, Hashable, Sendable {
+    public var rawTokens: Int
+    public var compactedTokens: Int
+    public var savedTokens: Int
+    public var ratioPercent: Double
+}
+
+public struct LiveStreamFrame: Codable, Sendable {
+    public var stage: String
+    public var sessionId: String?
+    public var summary: String?
+    public var text: String?
+    public var plan: PlanResponse?
+    public var actionItems: [ActionItem]?
+    public var compaction: CompactionMetrics?
+    public var corrected: String?
+    public var corrections: [TranscriptCorrection]?
+    public var words: [WordToken]?
+    public var error: String?
+}
+
+public struct MemoryMatch: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(timestamp)-\(text.prefix(24))" }
+    public var text: String
+    public var author: String
+    public var timestamp: String
+
+    public init(text: String, author: String, timestamp: String) {
+        self.text = text
+        self.author = author
+        self.timestamp = timestamp
+    }
+}
+
+public struct MemoryRetrieveResponse: Codable, Sendable {
+    public var ok: Bool
+    public var query: String
+    public var answer: String?
+    public var memories: [MemoryMatch]
+    public var count: Int
+    public var service: String?
+}
+
+public struct SearchResponse: Codable, Sendable {
+    public var query: String
+    public var condensed: String
+    public var inDepth: String
+    public var sources: [GroundingSource]
+}
+
+public struct QuickCaptureResponse: Codable, Sendable {
+    public var ok: Bool
+    public var sessionId: String
+    public var spokenSummary: String
+    public var actionItems: [ActionItem]
+    public var autoExecutedCount: Int
+    public var snapshot: WidgetSnapshot
+}
+
+public struct CloudConfigResponse: Codable, Sendable {
+    public var service: String
+    public var model: String
+    public var liveModel: String?
+    public var ttsModel: String?
+    public var liveWebsocketPath: String?
+    public var voices: [String]?
+    public var store: String
+    public var firebaseReady: Bool
+    public var projectId: String?
+    public var location: String?
+    public var agentEngineId: String?
+    public var googleIosClientId: String?
+    public var sandboxAuthEnabled: Bool?
+}
+
+public struct MemoryStatsResponse: Codable, Hashable, Sendable {
+    public var sessionCount: Int
+    public var totalWords: Int
+    public var rawTokensEstimate: Int
+    public var compactedTokensEstimate: Int
+    public var savedTokensEstimate: Int
+    public var avgCompactionPercent: Double
+    public var openActionsCount: Int
+    public var memoryBankConfigured: Bool
+
+    public init(
+        sessionCount: Int = 0,
+        totalWords: Int = 0,
+        rawTokensEstimate: Int = 0,
+        compactedTokensEstimate: Int = 0,
+        savedTokensEstimate: Int = 0,
+        avgCompactionPercent: Double = 0,
+        openActionsCount: Int = 0,
+        memoryBankConfigured: Bool = false
+    ) {
+        self.sessionCount = sessionCount
+        self.totalWords = totalWords
+        self.rawTokensEstimate = rawTokensEstimate
+        self.compactedTokensEstimate = compactedTokensEstimate
+        self.savedTokensEstimate = savedTokensEstimate
+        self.avgCompactionPercent = avgCompactionPercent
+        self.openActionsCount = openActionsCount
+        self.memoryBankConfigured = memoryBankConfigured
+    }
+}
+
+public struct AdkEventSummary: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var author: String?
+    public var timestamp: Double?
+    public var errorCode: String?
+    public var summaryText: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, author, timestamp, errorCode, content, actions
+    }
+
+    public init(id: String, author: String?, timestamp: Double?, errorCode: String?, summaryText: String) {
+        self.id = id
+        self.author = author
+        self.timestamp = timestamp
+        self.errorCode = errorCode
+        self.summaryText = summaryText
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        self.author = try? c.decode(String.self, forKey: .author)
+        self.timestamp = try? c.decode(Double.self, forKey: .timestamp)
+        if let codeStr = try? c.decode(String.self, forKey: .errorCode) {
+            self.errorCode = codeStr
+        } else if let codeInt = try? c.decode(Int.self, forKey: .errorCode) {
+            self.errorCode = String(codeInt)
+        } else {
+            self.errorCode = nil
+        }
+
+        struct ContentPayload: Decodable {
+            struct Part: Decodable { let text: String? }
+            let parts: [Part]?
+        }
+        let content = try? c.decode(ContentPayload.self, forKey: .content)
+        let joined = content?.parts?.compactMap(\.text).joined(separator: " ") ?? ""
+        self.summaryText = joined.isEmpty ? (author ?? "adk_event") : joined
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(author, forKey: .author)
+        try c.encodeIfPresent(timestamp, forKey: .timestamp)
+        try c.encodeIfPresent(errorCode, forKey: .errorCode)
+    }
+}
+
+// MARK: - Date Formatting Helpers
+
+public enum DateFormatting {
+    public static func parseISO(_ iso: String) -> Date? {
+        let full = ISO8601DateFormatter()
+        full.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = full.date(from: iso) { return d }
+
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        if let d = standard.date(from: iso) { return d }
+
+        let local = DateFormatter()
+        local.locale = Locale(identifier: "en_US_POSIX")
+        local.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        if let d = local.date(from: iso) { return d }
+
+        local.dateFormat = "yyyy-MM-dd"
+        return local.date(from: iso)
+    }
+
+    public static func shortEventString(_ date: Date) -> String {
+        let cal = Calendar.current
+        let timeFmt = DateFormatter()
+        timeFmt.timeStyle = .short
+        timeFmt.dateStyle = .none
+        if cal.isDateInToday(date) {
+            return "Today, \(timeFmt.string(from: date))"
+        }
+        if cal.isDateInTomorrow(date) {
+            return "Tomorrow, \(timeFmt.string(from: date))"
+        }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "EEE, MMM d · h:mm a"
+        return fmt.string(from: date)
+    }
+
+    public static func localISOString(_ date: Date = Date()) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return fmt.string(from: date)
+    }
+
+    public static func ymdString(_ date: Date = Date()) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: date)
+    }
+}

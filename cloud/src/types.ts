@@ -1,0 +1,318 @@
+// Core domain types shared across the Meeker Cloud Run backend and mirrored in MeekerCore (Swift).
+
+export type AutonomyMode = "manual" | "consent" | "auto";
+export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
+export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist";
+export type WhitePaperAssetKind = "cover" | "chart" | "diagram" | "infographic" | "photo";
+export type WhitePaperJobStatus =
+  | "queued"
+  | "planning"
+  | "researching"
+  | "writing"
+  | "illustrating"
+  | "packaging"
+  | "completed"
+  | "failed";
+
+export type WhitePaperAudioStatus =
+  | "queued"
+  | "synthesizing"
+  | "encoding"
+  | "completed"
+  | "failed";
+
+export type WhitePaperSlidesStatus =
+  | "queued"
+  | "planning"
+  | "illustrating"
+  | "building"
+  | "completed"
+  | "failed";
+
+export interface EphemeralSlideMediaToken {
+  token: string;
+  userId: string;
+  reportId: string;
+  assetId: string;
+  expiresAt: number;
+}
+
+export interface WhitePaperMetric {
+  label: string;
+  value: string;
+  note?: string;
+}
+
+export interface WhitePaperAsset {
+  id: string;
+  kind: WhitePaperAssetKind;
+  figureNumber?: number;
+  title: string;
+  caption: string;
+  sourceNote?: string;
+  fileName: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  prompt?: string;
+  model?: string;
+  byteSize?: number;
+  createdAt: string;
+}
+
+export interface WhitePaperReport {
+  id: string;
+  userId: string;
+  actionItemId: string;
+  query: string;
+  title: string;
+  subtitle?: string;
+  abstract: string;
+  keyMetrics?: WhitePaperMetric[];
+  markdown: string;
+  sources: GroundingSource[];
+  assets: WhitePaperAsset[];
+  style: ReportStyle;
+  engine: string;
+  status: WhitePaperJobStatus;
+  stageLabel: string;
+  progressPercent: number;
+  wordCount: number;
+  estimatedReadMinutes: number;
+  googleDocId?: string;
+  googleDocUrl?: string;
+  googleDriveFolderUrl?: string;
+  exportedToDriveAt?: string;
+  googleSlidesId?: string;
+  googleSlidesUrl?: string;
+  googleSlidesFolderUrl?: string;
+  googleSlidesTitle?: string;
+  googleSlidesStyle?: ReportStyle;
+  googleSlidesCount?: number;
+  googleSlidesVisualCount?: number;
+  googleSlidesStatus?: WhitePaperSlidesStatus;
+  googleSlidesProgress?: number;
+  googleSlidesStage?: string;
+  googleSlidesError?: string;
+  exportedToSlidesAt?: string;
+  fullAudioStatus?: WhitePaperAudioStatus;
+  fullAudioProgress?: number;
+  fullAudioStage?: string;
+  fullAudioAssetId?: string;
+  fullAudioFileName?: string;
+  fullAudioMimeType?: string;
+  fullAudioDurationSeconds?: number;
+  fullAudioByteSize?: number;
+  fullAudioVoiceName?: string;
+  fullAudioError?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WhitePaperAssetBlob {
+  assetId: string;
+  fileName: string;
+  mimeType: string;
+  data: Buffer;
+}
+
+export interface Word {
+  text: string;
+  start: number;
+  end: number;
+  confidence: number;
+  alternatives?: string[];
+}
+
+export interface Correction {
+  index: number;
+  from: string;
+  to: string;
+}
+
+export interface ProofResult {
+  text: string;
+  corrected: string;
+  corrections: Correction[];
+  words: Word[];
+}
+
+export interface GroundingSource {
+  uri: string;
+  title: string;
+}
+
+export interface CalendarEventDraft {
+  id?: string;
+  sourceText?: string;
+  title: string;
+  description: string;
+  start: string;
+  end: string;
+  allDay?: boolean;
+  timeZone?: string;
+  status: "pending" | "scheduled" | "failed" | "undone" | "dismissed";
+  eventId?: string;
+  synced?: string;
+  error?: string;
+  uncertain?: boolean;
+  explicitCommand?: boolean;
+  speaker?: string;
+  conflictWarning?: string;
+}
+
+export interface TaskDraft {
+  id?: string;
+  sourceText?: string;
+  title: string;
+  notes: string;
+  dueDate?: string;
+  status: "pending" | "created" | "completed" | "failed" | "undone" | "dismissed";
+  taskId?: string;
+  synced?: string;
+  error?: string;
+  uncertain?: boolean;
+  explicitCommand?: boolean;
+  assignee?: string;
+  requestedBy?: string;
+}
+
+export interface SearchQueryDraft {
+  id?: string;
+  sourceText?: string;
+  query: string;
+  condensed?: string;
+  answer?: string;
+  sources?: GroundingSource[];
+  status: "pending" | "completed" | "failed" | "dismissed";
+  error?: string;
+  explicitCommand?: boolean;
+  whitePaper?: boolean;
+}
+
+export interface PlanPayload {
+  ideasSummary: string;
+  calendarEvents: CalendarEventDraft[];
+  tasks: TaskDraft[];
+  searchQueries: SearchQueryDraft[];
+}
+
+export type ActionItemKind = "calendarEvent" | "task" | "searchQuery";
+
+export type ActionPriority = "low" | "normal" | "high" | "urgent";
+
+export type ActionItemStatus =
+  | "pending"
+  | "scheduled"
+  | "created"
+  | "completed"
+  | "failed"
+  | "undone"
+  | "dismissed";
+
+export interface ActionItemRecord {
+  id: string;
+  userId: string;
+  sessionId: string;
+  kind: ActionItemKind;
+  title: string;
+  notes: string;
+  status: ActionItemStatus;
+  start?: string;
+  end?: string;
+  allDay?: boolean;
+  timeZone?: string;
+  dueDate?: string;
+  uncertain: boolean;
+  explicitCommand: boolean;
+  sourceText?: string;
+  speaker?: string;
+  assignee?: string;
+  requestedBy?: string;
+  externalId?: string;
+  syncedFingerprint?: string;
+  condensedAnswer?: string;
+  detailedAnswer?: string;
+  sources?: GroundingSource[];
+  whitePaperId?: string;
+  whitePaperStatus?: WhitePaperJobStatus;
+  whitePaperStage?: string;
+  whitePaperProgress?: number;
+  whitePaperFigureCount?: number;
+  whitePaperWordCount?: number;
+  googleDocUrl?: string;
+  googleSlidesUrl?: string;
+  googleSlidesStatus?: WhitePaperSlidesStatus;
+  googleSlidesProgress?: number;
+  googleSlidesCount?: number;
+  fullAudioStatus?: WhitePaperAudioStatus;
+  fullAudioProgress?: number;
+  fullAudioDurationSeconds?: number;
+  conflictWarning?: string;
+  error?: string;
+  pinned?: boolean;
+  priority?: ActionPriority;
+  tags?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  userId: string;
+  title: string;
+  rawText: string;
+  correctedText?: string;
+  liveSummary: string;
+  ideasSummary: string;
+  actionItemIds: string[];
+  compactionRatio?: number;
+  wordCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UserPreferences {
+  autonomyMode: AutonomyMode;
+  allowUncertain: boolean;
+  enableDiarization: boolean;
+  maxSpeakers: number;
+  syncAppleCalendar: boolean;
+  syncAppleReminders: boolean;
+  appleRemindersDefaultListId?: string | null;
+  showAppleRemindersInToday?: boolean;
+  enableHaptics?: boolean;
+  enableCompletionNotifications?: boolean;
+  voiceName?: string;
+  liveThinkingLevel?: LiveThinkingLevel;
+  reportStyle?: ReportStyle;
+  timeZone: string;
+  updatedAt: string;
+}
+
+export interface WidgetSnapshot {
+  generatedAt: string;
+  autonomyMode: AutonomyMode;
+  allowUncertain: boolean;
+  pendingApprovalsCount: number;
+  openTasksCount: number;
+  completedTodayCount: number;
+  overdueTasksCount: number;
+  nextEvent: ActionItemRecord | null;
+  topTasks: ActionItemRecord[];
+  pendingApprovals: ActionItemRecord[];
+  dailyHeadline: string;
+  recentSessionTitle?: string;
+}
+
+export interface DailyBriefing {
+  generatedAt: string;
+  greeting: string;
+  headline: string;
+  focusBullets: string[];
+  conflicts: Array<{ proposedTitle: string; conflictingTitle: string; window: string }>;
+  upcomingEvents: ActionItemRecord[];
+  priorityTasks: ActionItemRecord[];
+  pendingApprovalsCount: number;
+}
