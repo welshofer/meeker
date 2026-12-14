@@ -688,8 +688,11 @@ struct MeekerCoreTests {
         let topics = MemoryTopicExtractor.extractTopTopics(from: [s1, s2], limit: 5)
         #expect(topics.first?.id == "kyoto")
         #expect(topics.first?.sessionCount == 2)
-        #expect(topics.contains(where: { $0.id == "ios" && $0.label == "iOS" && $0.sessionCount == 2 }))
-        #expect(!topics.contains(where: { $0.id == "need" || $0.id == "book" }))
+        let iosTopic = topics.first { $0.id == "ios" }
+        #expect(iosTopic?.label == "iOS")
+        #expect(iosTopic?.sessionCount == 2)
+        let hasStopwordTopic = topics.contains { $0.id == "need" || $0.id == "book" }
+        #expect(!hasStopwordTopic)
 
         let cadence = MemoryTopicExtractor.sevenDayCadence(from: [s1, s2], referenceDate: ref, calendar: cal)
         #expect(cadence.count == 7)
@@ -828,13 +831,17 @@ struct MeekerCoreTests {
 
         // Undo on item-25 removes only item-25's prior mutations, leaving item-26 untouched
         queue = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m-undo", itemId: "item-25", kind: .undo), into: queue)
-        #expect(queue.contains(where: { $0.itemId == "item-26" && $0.kind == .approve }))
-        #expect(queue.filter { $0.itemId == "item-25" }.map(\.kind) == [.undo])
+        let hasItem26Approve = queue.contains { $0.itemId == "item-26" && $0.kind == .approve }
+        let item25KindsAfterUndo = queue.filter { $0.itemId == "item-25" }.map(\.kind)
+        #expect(hasItem26Approve)
+        #expect(item25KindsAfterUndo == [.undo])
 
         // Dismiss on item-26 supersedes its prior approve cleanly while leaving item-25 intact
         queue = OfflineMutationQueue.enqueue(PendingCloudMutation(id: "m-dismiss", itemId: "item-26", kind: .dismiss), into: queue)
-        #expect(queue.filter { $0.itemId == "item-26" }.map(\.kind) == [.dismiss])
-        #expect(queue.filter { $0.itemId == "item-25" }.map(\.kind) == [.undo])
+        let item26KindsAfterDismiss = queue.filter { $0.itemId == "item-26" }.map(\.kind)
+        let item25KindsAfterDismiss = queue.filter { $0.itemId == "item-25" }.map(\.kind)
+        #expect(item26KindsAfterDismiss == [.dismiss])
+        #expect(item25KindsAfterDismiss == [.undo])
     }
 
     @Test("ScheduleConflictEngine touching slots do not conflict and AudioChunker passes non-WAV buffers through safely")
@@ -1615,8 +1622,9 @@ struct MeekerCoreTests {
 
         // #1 adopted real Firestore ID, kept .dismissed status, and scheduled push to Firestore ID
         let reconciledDismissed = rec.merged.first { $0.id == "act_firestore_1" }
+        let pushedDismissed = rec.mutationsToPush.contains { $0.id == "act_firestore_1" && $0.status == .dismissed }
         #expect(reconciledDismissed?.status == .dismissed)
-        #expect(rec.mutationsToPush.contains { $0.id == "act_firestore_1" && $0.status == .dismissed })
+        #expect(pushedDismissed)
 
         // #3 server dismissal cleared appleEventId and flagged EventKit removal
         let reconciledRemoved = rec.merged.first { $0.id == "act_server_removed" }
@@ -1633,10 +1641,11 @@ struct MeekerCoreTests {
 
         // #5 adopted Firestore ID, preserved newer local edit, and queued push
         let reconciledEdited = rec.merged.first { $0.id == "act_firestore_5" }
+        let pushedEdited = rec.mutationsToPush.contains { $0.id == "act_firestore_5" && $0.title == "Call Alex Smith" }
         #expect(reconciledEdited?.title == "Call Alex Smith")
         #expect(reconciledEdited?.notes == "Ask about budget")
         #expect(reconciledEdited?.dueDate == "2026-12-15")
-        #expect(rec.mutationsToPush.contains { $0.id == "act_firestore_5" && $0.title == "Call Alex Smith" })
+        #expect(pushedEdited)
 
         // Empty serverItems array drops all unmatched pending items cleanly
         let emptyRec = ActionSyncMerger.reconcileSyncedSessionItems(
