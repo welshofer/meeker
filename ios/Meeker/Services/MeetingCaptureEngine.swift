@@ -21,11 +21,25 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
 
     static let meterIntervalSeconds: TimeInterval = 0.08
 
-    init(sampleRate: Double, channels: UInt32, chunkDurationSeconds: Double = 25) {
+    init(
+        sampleRate: Double,
+        channels: UInt32,
+        chunkDurationSeconds: Double = 25,
+        startingChunkIndex: Int = 0,
+        startingOffsetSeconds: Double = 0
+    ) {
         self.sampleRate = max(8_000, sampleRate)
         self.channels = max(1, channels)
         self.chunkMaxFrames = Int64(max(8, chunkDurationSeconds) * self.sampleRate)
+        self.chunkCounter = max(0, startingChunkIndex)
+        self.totalSeconds = max(0, startingOffsetSeconds)
         self.openNextChunkLocked()
+    }
+
+    func snapshotProgress() -> (nextChunkIndex: Int, totalSeconds: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (chunkCounter, totalSeconds)
     }
 
     func setPaused(_ paused: Bool) {
@@ -131,6 +145,9 @@ final class MeetingCaptureEngine {
     var isStarting = false
     var isFinalizing = false
     var uploadingChunksCount = 0
+    var failedChunksCount = 0
+    var isRetryingFailedChunks = false
+    var isAudioInterrupted = false
     var elapsedSeconds = 0
     var waveformSamples: [Double] = Array(repeating: 0.08, count: 16)
     var statusMessage = "Ready to capture a multi-speaker meeting."
@@ -140,6 +157,15 @@ final class MeetingCaptureEngine {
     private var tapWriter: MeetingRollingTapWriter?
     private var elapsedTimer: Timer?
     private var inFlightUploads: [Task<Void, Never>] = []
+    private var failedChunks: [MeetingRollingTapWriter.CompletedChunk] = []
+    private var activeModel: MeekerAppModel?
+    private var activeMeetingId: String?
+    private var nextChunkIndexSeed = 0
+    private var totalCapturedSecondsSeed: Double = 0
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
+
+    private static let maxRetainedFailedChunks = 12
 
     var formattedElapsed: String {
         let mins = elapsedSeconds / 60
@@ -168,16 +194,26 @@ final class MeetingCaptureEngine {
         do {
             let started = try await model.startCloudMeetingSession(title: title.trimmingCharacters(in: .whitespacesAndNewlines))
             self.meeting = started
+            self.activeModel = model
+            self.activeMeetingId = started.id
+            self.nextChunkIndexSeed = 0
+            self.totalCapturedSecondsSeed = 0
+            self.clearFailedChunks()
             try startAudioCapture(meetingId: started.id, model: model)
+            installAudioSessionObservers()
             isRecording = true
             isPaused = false
-            statusMessage = "Recording & diarizing live in 25s rolling segments..."
+            isAudioInterrupted = false
+            statusMessage = "Recording & diarizing live in 25s rolling segments (background audio active)..."
             startTimer()
+            LiveActivityManager.shared.start(sessionId: started.id)
+            updateMeetingLiveActivity(audioLevel: 0.14)
             MeekerHaptics.lightTap()
         } catch {
             lastError = error.localizedDescription
             statusMessage = "Could not start meeting."
             stopAudioInternal()
+            LiveActivityManager.shared.end()
         }
     }
 
@@ -187,7 +223,8 @@ final class MeetingCaptureEngine {
         tapWriter?.setPaused(isPaused)
         statusMessage = isPaused
             ? "Paused — tap Resume when discussion continues."
-            : "Recording & diarizing live in 25s rolling segments..."
+            : "Recording & diarizing live in 25s rolling segments (background audio active)..."
+        updateMeetingLiveActivity(audioLevel: isPaused ? 0.05 : 0.2)
         MeekerHaptics.lightTap()
     }
 
@@ -220,9 +257,12 @@ final class MeetingCaptureEngine {
         stopTimer()
 
         let finalChunk = tapWriter?.flushFinal()
+        removeAudioSessionObservers()
         stopAudioInternal()
         isRecording = false
         isPaused = false
+        isAudioInterrupted = false
+        LiveActivityManager.shared.end()
 
         if let finalChunk {
             enqueueChunkUpload(finalChunk, meetingId: mtgId, model: model)
@@ -235,12 +275,19 @@ final class MeetingCaptureEngine {
         }
         inFlightUploads.removeAll()
 
+        // Retry any network-queued segments before final synthesis so nothing spoken during a Wi-Fi blip is lost
+        if !failedChunks.isEmpty {
+            statusMessage = "Uploading \(failedChunks.count) queued segment\(failedChunks.count == 1 ? "" : "s") before finalizing..."
+            await retryFailedChunks(model: model)
+        }
+
         statusMessage = "Synthesizing executive Meeting Minutes & Memory..."
         do {
             let result = try await model.finalizeCloudMeetingSession(meetingId: mtgId, title: titleOverride)
             self.meeting = result.meeting
             self.extractedActions = result.actionItems
             self.finalizedReport = result.report
+            clearFailedChunks()
             statusMessage = "Minutes saved! Export to Google Docs or Slides below."
             MeekerHaptics.actionApproved()
         } catch {
@@ -250,12 +297,40 @@ final class MeetingCaptureEngine {
         isFinalizing = false
     }
 
+    func retryFailedChunks(model: MeekerAppModel) async {
+        guard let mtgId = meeting?.id ?? activeMeetingId, !failedChunks.isEmpty, !isRetryingFailedChunks else { return }
+        isRetryingFailedChunks = true
+        defer { isRetryingFailedChunks = false }
+
+        let queued = failedChunks
+        failedChunks.removeAll()
+        failedChunksCount = 0
+
+        for chunk in queued {
+            let ok = await uploadChunkWithRetries(chunk, meetingId: mtgId, model: model, maxAttempts: 2)
+            if ok {
+                try? FileManager.default.removeItem(at: chunk.fileURL)
+            } else {
+                retainFailedChunk(chunk)
+            }
+        }
+        if failedChunks.isEmpty {
+            lastError = nil
+        }
+    }
+
     func cancelAndCleanup() {
         stopTimer()
+        removeAudioSessionObservers()
         _ = tapWriter?.flushFinal().map { try? FileManager.default.removeItem(at: $0.fileURL) }
         stopAudioInternal()
+        clearFailedChunks()
+        LiveActivityManager.shared.end()
         isRecording = false
         isPaused = false
+        isAudioInterrupted = false
+        activeModel = nil
+        activeMeetingId = nil
         for t in inFlightUploads { t.cancel() }
         inFlightUploads.removeAll()
     }
@@ -296,7 +371,9 @@ final class MeetingCaptureEngine {
         let writer = MeetingRollingTapWriter(
             sampleRate: inputFormat.sampleRate,
             channels: inputFormat.channelCount,
-            chunkDurationSeconds: 25
+            chunkDurationSeconds: 25,
+            startingChunkIndex: nextChunkIndexSeed,
+            startingOffsetSeconds: totalCapturedSecondsSeed
         )
         self.tapWriter = writer
 
@@ -309,6 +386,7 @@ final class MeetingCaptureEngine {
                     guard let self, self.isRecording, !self.isPaused else { return }
                     self.waveformSamples.removeFirst()
                     self.waveformSamples.append(rms)
+                    self.updateMeetingLiveActivity(audioLevel: rms)
                 }
             },
             onChunkReady: { [weak self] chunk in
@@ -339,39 +417,169 @@ final class MeetingCaptureEngine {
             self.uploadingChunksCount += 1
             defer {
                 self.uploadingChunksCount = max(0, self.uploadingChunksCount - 1)
-                try? FileManager.default.removeItem(at: chunk.fileURL)
             }
-            guard let rawData = try? Data(contentsOf: chunk.fileURL), rawData.count > 1200 else { return }
-            let maxSpeakers = max(2, model.preferences.maxSpeakers)
-            // Retry once if cellular/Wi-Fi blips mid-meeting
-            for attempt in 0..<2 {
-                do {
-                    let resp = try await model.uploadCloudMeetingChunk(
-                        meetingId: meetingId,
-                        chunkIndex: chunk.chunkIndex,
-                        startSeconds: chunk.startSeconds,
-                        durationSeconds: chunk.durationSeconds,
-                        audioData: rawData,
-                        maxSpeakers: maxSpeakers
-                    )
-                    self.meeting = resp.meeting
-                    if !resp.newActionItems.isEmpty {
-                        for item in resp.newActionItems where !self.extractedActions.contains(where: { $0.id == item.id }) {
-                            self.extractedActions.append(item)
-                        }
-                    }
-                    self.lastError = nil
-                    return
-                } catch {
-                    if attempt == 0 {
-                        try? await Task.sleep(nanoseconds: 1_200_000_000)
-                        continue
-                    }
-                    self.lastError = "Segment #\(chunk.chunkIndex + 1) sync issue: \(error.localizedDescription)"
-                }
+            let succeeded = await self.uploadChunkWithRetries(chunk, meetingId: meetingId, model: model, maxAttempts: 3)
+            if succeeded {
+                try? FileManager.default.removeItem(at: chunk.fileURL)
+                self.updateMeetingLiveActivity(audioLevel: self.waveformSamples.last ?? 0.2)
+            } else {
+                // Keep WAV safely on disk (bounded queue) so temporary Wi-Fi drops never lose spoken content
+                self.retainFailedChunk(chunk)
             }
         }
         inFlightUploads.append(task)
+    }
+
+    private func uploadChunkWithRetries(
+        _ chunk: MeetingRollingTapWriter.CompletedChunk,
+        meetingId: String,
+        model: MeekerAppModel,
+        maxAttempts: Int
+    ) async -> Bool {
+        guard let rawData = try? Data(contentsOf: chunk.fileURL), rawData.count > 1200 else {
+            return true
+        }
+        let maxSpeakers = max(2, model.preferences.maxSpeakers)
+        let backoffNs: [UInt64] = [1_000_000_000, 2_500_000_000, 5_000_000_000]
+        for attempt in 0..<max(1, maxAttempts) {
+            do {
+                let resp = try await model.uploadCloudMeetingChunk(
+                    meetingId: meetingId,
+                    chunkIndex: chunk.chunkIndex,
+                    startSeconds: chunk.startSeconds,
+                    durationSeconds: chunk.durationSeconds,
+                    audioData: rawData,
+                    maxSpeakers: maxSpeakers
+                )
+                self.meeting = resp.meeting
+                if !resp.newActionItems.isEmpty {
+                    for item in resp.newActionItems where !self.extractedActions.contains(where: { $0.id == item.id }) {
+                        self.extractedActions.append(item)
+                    }
+                }
+                self.lastError = nil
+                return true
+            } catch {
+                if attempt + 1 < maxAttempts {
+                    let wait = backoffNs[min(attempt, backoffNs.count - 1)]
+                    try? await Task.sleep(nanoseconds: wait)
+                    continue
+                }
+                self.lastError = "Segment #\(chunk.chunkIndex + 1) queued for retry: \(error.localizedDescription)"
+            }
+        }
+        return false
+    }
+
+    private func retainFailedChunk(_ chunk: MeetingRollingTapWriter.CompletedChunk) {
+        failedChunks.append(chunk)
+        while failedChunks.count > Self.maxRetainedFailedChunks {
+            let dropped = failedChunks.removeFirst()
+            try? FileManager.default.removeItem(at: dropped.fileURL)
+        }
+        failedChunksCount = failedChunks.count
+    }
+
+    private func clearFailedChunks() {
+        for c in failedChunks {
+            try? FileManager.default.removeItem(at: c.fileURL)
+        }
+        failedChunks.removeAll()
+        failedChunksCount = 0
+    }
+
+    private func updateMeetingLiveActivity(audioLevel: Double) {
+        guard isRecording else { return }
+        let latestLine = meeting?.segments.last.map { "\($0.speakerLabel): \($0.text)" }
+            ?? (isPaused ? "Meeting paused" : "Recording meeting live...")
+        LiveActivityManager.shared.update(
+            transcript: latestLine,
+            detectedActions: extractedActions.count,
+            isAnalyzing: uploadingChunksCount > 0,
+            audioLevel: audioLevel
+        )
+    }
+
+    private func installAudioSessionObservers() {
+        removeAudioSessionObservers()
+        let nc = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+
+        interruptionObserver = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] notification in
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let rawOpts = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, self.isRecording else { return }
+                guard let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+                switch type {
+                case .began:
+                    self.isAudioInterrupted = true
+                    self.tapWriter?.setPaused(true)
+                    if let flushed = self.tapWriter?.flushFinal(), let mtgId = self.activeMeetingId, let model = self.activeModel {
+                        self.enqueueChunkUpload(flushed, meetingId: mtgId, model: model)
+                    }
+                    if let progress = self.tapWriter?.snapshotProgress() {
+                        self.nextChunkIndexSeed = progress.nextChunkIndex
+                        self.totalCapturedSecondsSeed = progress.totalSeconds
+                    }
+                    self.audioEngine?.pause()
+                    self.statusMessage = "Paused for audio interruption (call/Siri) — will resume automatically."
+                case .ended:
+                    self.isAudioInterrupted = false
+                    let shouldResume = rawOpts.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? true
+                    guard shouldResume, !self.isPaused, let mtgId = self.activeMeetingId, let model = self.activeModel else { return }
+                    do {
+                        try self.startAudioCapture(meetingId: mtgId, model: model)
+                        self.statusMessage = "Audio recovered — recording & diarizing live..."
+                    } catch {
+                        self.lastError = "Could not resume audio after interruption: \(error.localizedDescription)"
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        routeChangeObserver = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, self.isRecording, !self.isAudioInterrupted else { return }
+                guard let rawReason, let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+                guard reason == .newDeviceAvailable || reason == .oldDeviceUnavailable else { return }
+                // Flush cleanly and rebuild AVAudioEngine on the new hardware sample rate (e.g. AirPods connect/disconnect)
+                if let flushed = self.tapWriter?.flushFinal(), let mtgId = self.activeMeetingId, let model = self.activeModel {
+                    self.enqueueChunkUpload(flushed, meetingId: mtgId, model: model)
+                }
+                if let progress = self.tapWriter?.snapshotProgress() {
+                    self.nextChunkIndexSeed = progress.nextChunkIndex
+                    self.totalCapturedSecondsSeed = progress.totalSeconds
+                }
+                if let mtgId = self.activeMeetingId, let model = self.activeModel {
+                    do {
+                        try self.startAudioCapture(meetingId: mtgId, model: model)
+                        self.tapWriter?.setPaused(self.isPaused)
+                    } catch {
+                        self.lastError = "Audio route switch error: \(error.localizedDescription)"
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeAudioSessionObservers() {
+        let nc = NotificationCenter.default
+        if let obs = interruptionObserver { nc.removeObserver(obs) }
+        if let obs = routeChangeObserver { nc.removeObserver(obs) }
+        interruptionObserver = nil
+        routeChangeObserver = nil
     }
 
     private func stopAudioInternal() {

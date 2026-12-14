@@ -241,6 +241,7 @@ final class LiveCompanionEngine {
     private var playbackFormat: AVAudioFormat?
     private var tapBridge: LiveMicAudioTapBridge?
     private var routeObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
     private var ownsActiveAudioSession = false
     private static var activeAudioEngineCount = 0
     private var scheduledPlaybackBuffers = 0
@@ -561,6 +562,40 @@ final class LiveCompanionEngine {
                 self.tapBridge?.setSpeakerphoneRoute(nowSpeaker)
             }
         }
+
+        // Cleanly pause & recover audio engine if a phone call or Siri interrupts Live Companion.
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] notification in
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let rawOpts = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+                switch type {
+                case .began:
+                    self.playerNode?.pause()
+                    self.audioEngine?.pause()
+                    self.activeToolLabel = "Paused for audio interruption"
+                case .ended:
+                    let shouldResume = rawOpts.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? true
+                    guard shouldResume, self.state == .connected else { return }
+                    do {
+                        try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
+                        try self.audioEngine?.start()
+                        self.playerNode?.play()
+                        if self.activeToolLabel == "Paused for audio interruption" {
+                            self.activeToolLabel = nil
+                        }
+                    } catch {
+                        self.activeToolLabel = "Audio paused — tap Mute/Unmute to resume"
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
     }
 
     private nonisolated static func installTapOffMain(
@@ -577,6 +612,10 @@ final class LiveCompanionEngine {
         if let obs = routeObserver {
             NotificationCenter.default.removeObserver(obs)
             routeObserver = nil
+        }
+        if let obs = interruptionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            interruptionObserver = nil
         }
         audioEngine?.inputNode.removeTap(onBus: 0)
         playerNode?.stop()

@@ -21,7 +21,15 @@ import type {
   WhitePaperReport,
   WhitePaperSlidesStatus,
 } from "../types";
-import { BRAND_FONT_PRESETS, darkenHex, isValidHexColor, mixWithWhiteHex, sanitizeBrandKit } from "./brand-kit";
+import {
+  BRAND_FONT_PRESETS,
+  darkenHex,
+  ensureAccessibleColorOnBg,
+  isValidHexColor,
+  mixWithWhiteHex,
+  pickContrastingInkHex,
+  sanitizeBrandKit,
+} from "./brand-kit";
 import type { DataStore } from "./firebase";
 import { cleanJsonString } from "../utils/server-utils";
 import { normalizeReportStyle } from "./report-html";
@@ -151,11 +159,13 @@ export interface SlideTheme {
   cardBorder: RgbColor;
   accent: RgbColor;
   accentSecondary: RgbColor;
+  accentOnDark: RgbColor;
   accentSoft: RgbColor;
   ink: RgbColor;
   inkMuted: RgbColor;
   inkOnDark: RgbColor;
   inkMutedOnDark: RgbColor;
+  inkOnAccent: RgbColor;
   tableHeaderBg: RgbColor;
   tableHeaderInk: RgbColor;
   tableStripeBg: RgbColor;
@@ -182,11 +192,16 @@ export function getSlideTheme(style: ReportStyle, brandKit?: BrandKit): SlideThe
   const bk = brandKit?.enabled ? sanitizeBrandKit(brandKit) : undefined;
   if (!bk) return base;
 
-  const primaryHex = isValidHexColor(bk.primaryHex) ? bk.primaryHex : base.accentHex;
-  const secondaryHex = isValidHexColor(bk.secondaryHex) ? bk.secondaryHex : primaryHex;
+  const rawPrimaryHex = isValidHexColor(bk.primaryHex) ? bk.primaryHex : base.accentHex;
+  const rawSecondaryHex = isValidHexColor(bk.secondaryHex) ? bk.secondaryHex : rawPrimaryHex;
   const canvasBgHex = bk.canvasHex && isValidHexColor(bk.canvasHex) ? bk.canvasHex : base.canvasBgHex;
-  const darkBgHex = darkenHex(primaryHex, 0.24);
-  const darkSurfaceHex = darkenHex(primaryHex, 0.36);
+  // Guarantee WCAG AA contrast against both light canvas and dark covers/dividers
+  const primaryHex = ensureAccessibleColorOnBg(rawPrimaryHex, canvasBgHex, 4.5);
+  const secondaryHex = ensureAccessibleColorOnBg(rawSecondaryHex, canvasBgHex, 3.8);
+  const darkBgHex = darkenHex(primaryHex, 0.22);
+  const darkSurfaceHex = darkenHex(primaryHex, 0.34);
+  const accentOnDarkHex = ensureAccessibleColorOnBg(rawSecondaryHex, darkBgHex, 4.5);
+  const inkOnAccentHex = pickContrastingInkHex(primaryHex, "#FFFFFF", "#0F172A");
   const accentSoftHex = mixWithWhiteHex(primaryHex, 0.12);
   const fontOverride = bk.fontPreset ? BRAND_FONT_PRESETS[bk.fontPreset] : undefined;
 
@@ -201,8 +216,11 @@ export function getSlideTheme(style: ReportStyle, brandKit?: BrandKit): SlideThe
     darkSurface: hexToRgb(darkSurfaceHex),
     accent: hexToRgb(primaryHex),
     accentSecondary: hexToRgb(secondaryHex),
+    accentOnDark: hexToRgb(accentOnDarkHex),
     accentSoft: hexToRgb(accentSoftHex),
+    inkOnAccent: hexToRgb(inkOnAccentHex),
     tableHeaderBg: hexToRgb(primaryHex),
+    tableHeaderInk: hexToRgb(inkOnAccentHex),
     ...(fontOverride ? { displayFont: fontOverride.displayFont, bodyFont: fontOverride.bodyFont } : {}),
   };
 }
@@ -224,11 +242,13 @@ function getBaseSlideTheme(style: ReportStyle): SlideTheme {
         cardBorder: hexToRgb("#CBD5E1"),
         accent: hexToRgb("#0F2942"),
         accentSecondary: hexToRgb("#0284C7"),
+        accentOnDark: hexToRgb("#38BDF8"),
         accentSoft: hexToRgb("#E0F2FE"),
         ink: hexToRgb("#0F172A"),
         inkMuted: hexToRgb("#475569"),
         inkOnDark: hexToRgb("#FFFFFF"),
         inkMutedOnDark: hexToRgb("#CBD5E1"),
+        inkOnAccent: hexToRgb("#FFFFFF"),
         tableHeaderBg: hexToRgb("#0F2942"),
         tableHeaderInk: hexToRgb("#FFFFFF"),
         tableStripeBg: hexToRgb("#F1F5F9"),
@@ -251,11 +271,13 @@ function getBaseSlideTheme(style: ReportStyle): SlideTheme {
         cardBorder: hexToRgb("#D6D3CD"),
         accent: hexToRgb("#1E3A5F"),
         accentSecondary: hexToRgb("#881337"),
+        accentOnDark: hexToRgb("#FDA4AF"),
         accentSoft: hexToRgb("#EEF2F6"),
         ink: hexToRgb("#18181B"),
         inkMuted: hexToRgb("#52525B"),
         inkOnDark: hexToRgb("#FAFAFA"),
         inkMutedOnDark: hexToRgb("#CBD5E1"),
+        inkOnAccent: hexToRgb("#FFFFFF"),
         tableHeaderBg: hexToRgb("#1E3A5F"),
         tableHeaderInk: hexToRgb("#FFFFFF"),
         tableStripeBg: hexToRgb("#F4F5F7"),
@@ -278,11 +300,13 @@ function getBaseSlideTheme(style: ReportStyle): SlideTheme {
         cardBorder: hexToRgb("#CBD5E1"),
         accent: hexToRgb("#1D4ED8"),
         accentSecondary: hexToRgb("#0891B2"),
+        accentOnDark: hexToRgb("#22D3EE"),
         accentSoft: hexToRgb("#DBEAFE"),
         ink: hexToRgb("#0F172A"),
         inkMuted: hexToRgb("#475569"),
         inkOnDark: hexToRgb("#F8FAFC"),
         inkMutedOnDark: hexToRgb("#94A3B8"),
+        inkOnAccent: hexToRgb("#FFFFFF"),
         tableHeaderBg: hexToRgb("#0F172A"),
         tableHeaderInk: hexToRgb("#F8FAFC"),
         tableStripeBg: hexToRgb("#EFF6FF"),
@@ -305,11 +329,13 @@ function getBaseSlideTheme(style: ReportStyle): SlideTheme {
         cardBorder: hexToRgb("#E2E2E2"),
         accent: hexToRgb("#111111"),
         accentSecondary: hexToRgb("#DC2626"),
+        accentOnDark: hexToRgb("#F87171"),
         accentSoft: hexToRgb("#F3F4F6"),
         ink: hexToRgb("#111111"),
         inkMuted: hexToRgb("#525252"),
         inkOnDark: hexToRgb("#FFFFFF"),
         inkMutedOnDark: hexToRgb("#A3A3A3"),
+        inkOnAccent: hexToRgb("#FFFFFF"),
         tableHeaderBg: hexToRgb("#111111"),
         tableHeaderInk: hexToRgb("#FFFFFF"),
         tableStripeBg: hexToRgb("#F5F5F5"),
@@ -333,11 +359,13 @@ function getBaseSlideTheme(style: ReportStyle): SlideTheme {
         cardBorder: hexToRgb("#E6DDD2"),
         accent: hexToRgb("#B45309"),
         accentSecondary: hexToRgb("#0F766E"),
+        accentOnDark: hexToRgb("#F59E0B"),
         accentSoft: hexToRgb("#FEF3C7"),
         ink: hexToRgb("#1C1917"),
         inkMuted: hexToRgb("#57534E"),
         inkOnDark: hexToRgb("#FAF7F2"),
         inkMutedOnDark: hexToRgb("#D6CFC7"),
+        inkOnAccent: hexToRgb("#FFFFFF"),
         tableHeaderBg: hexToRgb("#292320"),
         tableHeaderInk: hexToRgb("#FAF7F2"),
         tableStripeBg: hexToRgb("#F5EFE6"),
@@ -503,6 +531,369 @@ export interface SlideTextTrackEntry {
   layout: SlideLayoutKind;
   titleIds: Array<{ id: string; fontSize: number }>;
   bodyIds: Array<{ id: string; fontSize: number; lineSpacing: number }>;
+  tableIds: Array<{ id: string; rows: number; cols: number; fontSize: number }>;
+}
+
+// ---- 2b. Deterministic Typography & Layout Geometry Solver -----------------
+
+export interface FitTextOptions {
+  fontSize: number;
+  minFontSize?: number;
+  lineSpacing?: number;
+  fontFamily?: string;
+  weight?: number;
+  shapeType?: "TEXT_BOX" | "ROUND_RECTANGLE" | "RECTANGLE" | "CHEVRON" | "ELLIPSE";
+  spaceBelow?: number;
+  allowTruncate?: boolean;
+}
+
+export interface FitTextResult {
+  text: string;
+  fontSize: number;
+  lineSpacing: number;
+  estimatedLines: number;
+  estimatedHeight: number;
+  wasShrunk: boolean;
+  wasTruncated: boolean;
+}
+
+function estimateCharWidthRatio(fontFamily: string, weight: number, text: string): number {
+  const fam = fontFamily.toLowerCase();
+  const isMono = fam.includes("mono") || fam.includes("courier");
+  const isSerif = fam.includes("playfair") || fam.includes("merriweather") || fam.includes("georgia") || fam.includes("serif");
+  let base = isMono ? 0.62 : isSerif ? 0.54 : 0.52;
+  if (weight >= 650) base += 0.04;
+  else if (weight >= 550) base += 0.02;
+  const letters = text.replace(/[^A-Za-z]/g, "");
+  if (letters.length > 0) {
+    const upperCount = letters.replace(/[^A-Z]/g, "").length;
+    base += (upperCount / letters.length) * 0.09;
+  }
+  // Conservative 7% buffer to absorb Google Fonts kerning & word-wrap variance
+  return base * 1.07;
+}
+
+function countWrappedLinesForText(text: string, maxCharsPerLine: number): { totalLines: number; paragraphs: number } {
+  const safeMax = Math.max(4, Math.floor(maxCharsPerLine));
+  const paras = text.split("\n");
+  let totalLines = 0;
+  for (const para of paras) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      totalLines += 1;
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    let lineLen = 0;
+    let paraLines = 1;
+    for (const word of words) {
+      if (word.length > safeMax) {
+        if (lineLen > 0) {
+          paraLines += 1;
+          lineLen = 0;
+        }
+        const chunks = Math.ceil(word.length / safeMax);
+        paraLines += Math.max(0, chunks - 1);
+        lineLen = word.length % safeMax || safeMax;
+      } else if (lineLen === 0) {
+        lineLen = word.length;
+      } else if (lineLen + 1 + word.length <= safeMax) {
+        lineLen += 1 + word.length;
+      } else {
+        paraLines += 1;
+        lineLen = word.length;
+      }
+    }
+    totalLines += paraLines;
+  }
+  return { totalLines: Math.max(1, totalLines), paragraphs: Math.max(1, paras.length) };
+}
+
+function truncateTextToMaxLines(text: string, maxCharsPerLine: number, maxLines: number): string {
+  const safeMax = Math.max(6, Math.floor(maxCharsPerLine));
+  const allowedLines = Math.max(1, Math.floor(maxLines));
+  if (countWrappedLinesForText(text, safeMax).totalLines <= allowedLines) return text;
+  const words = text.replace(/\n+/g, " ").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return "";
+  let lo = 1;
+  let hi = words.length;
+  let best = `${words[0].slice(0, Math.max(4, safeMax - 1))}…`;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = `${words.slice(0, mid).join(" ").replace(/[,;:\-–—\s]+$/, "")}…`;
+    if (countWrappedLinesForText(candidate, safeMax).totalLines <= allowedLines) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+/**
+ * Deterministically solves font size, line spacing, and worst-case truncation so text ALWAYS fits
+ * cleanly inside a Google Slides shape (accounting for Slides' hidden 7.2pt L/R + 3.6pt T/B margins
+ * and angled CHEVRON edge insets).
+ */
+export function fitTextToBox(
+  textRaw: string,
+  boxW: number,
+  boxH: number,
+  opts: FitTextOptions,
+): FitTextResult {
+  const text = sanitizeSlideText(textRaw);
+  const startSize = opts.fontSize;
+  const startLineSpacing = opts.lineSpacing ?? 116;
+  if (!text) {
+    return {
+      text: "",
+      fontSize: startSize,
+      lineSpacing: startLineSpacing,
+      estimatedLines: 0,
+      estimatedHeight: 0,
+      wasShrunk: false,
+      wasTruncated: false,
+    };
+  }
+
+  const shape = opts.shapeType || "TEXT_BOX";
+  const padX = shape === "CHEVRON"
+    ? Math.max(22, boxW * 0.28)
+    : shape === "ELLIPSE"
+      ? Math.max(6, boxW * 0.16)
+      : shape === "ROUND_RECTANGLE" && boxH <= 26
+        ? 10
+        : 14.4;
+  const padY = boxH <= 24 ? 3.2 : 7.2;
+  const usableW = Math.max(18, boxW - padX);
+  const usableH = Math.max(10, boxH - padY);
+  const charRatio = estimateCharWidthRatio(opts.fontFamily || "Inter", opts.weight || 400, text);
+  const spaceBelow = opts.spaceBelow ?? 0;
+  const minSize = Math.min(startSize, opts.minFontSize ?? Math.max(7.2, Number((startSize * 0.66).toFixed(1))));
+
+  const measure = (candidateText: string, size: number, ls: number) => {
+    const maxChars = usableW / Math.max(2.5, size * charRatio);
+    const { totalLines, paragraphs } = countWrappedLinesForText(candidateText, maxChars);
+    // 1.18 accounts for real Google Fonts ascender+descender line-box height at 100% lineSpacing
+    const lineH = size * (ls / 100) * 1.18;
+    const height = totalLines * lineH + Math.max(0, paragraphs - 1) * spaceBelow;
+    return { totalLines, height, maxChars };
+  };
+
+  let chosenSize = startSize;
+  let chosenLs = startLineSpacing;
+  let m = measure(text, chosenSize, chosenLs);
+
+  while (m.height > usableH && chosenSize > minSize) {
+    chosenSize = Math.max(minSize, Number((chosenSize - 0.5).toFixed(1)));
+    if (chosenLs > 108 && chosenSize <= startSize - 1.5) {
+      chosenLs = Math.max(106, chosenLs - 4);
+    }
+    m = measure(text, chosenSize, chosenLs);
+  }
+
+  // Final spacing tighten pass at minSize before ever truncating
+  if (m.height > usableH && chosenLs > 104) {
+    chosenLs = 104;
+    m = measure(text, chosenSize, chosenLs);
+  }
+
+  let finalText = text;
+  let wasTruncated = false;
+  if (m.height > usableH && opts.allowTruncate !== false) {
+    const lineH = chosenSize * (chosenLs / 100) * 1.18;
+    const maxLines = Math.max(1, Math.floor(usableH / lineH));
+    finalText = truncateTextToMaxLines(text, m.maxChars, maxLines);
+    m = measure(finalText, chosenSize, chosenLs);
+    wasTruncated = finalText !== text;
+  }
+
+  return {
+    text: finalText,
+    fontSize: chosenSize,
+    lineSpacing: chosenLs,
+    estimatedLines: m.totalLines,
+    estimatedHeight: Number((m.height + padY).toFixed(2)),
+    wasShrunk: chosenSize < startSize,
+    wasTruncated,
+  };
+}
+
+export interface FitBulletsResult {
+  bullets: SlideBullet[];
+  fontSize: number;
+  lineSpacing: number;
+  spaceBelow: number;
+  estimatedHeight: number;
+  wasShrunk: boolean;
+}
+
+/**
+ * Fits a multi-bullet hanging-indent list cleanly inside `(boxW, boxH)` by stepping fontSize,
+ * lineSpacing, and inter-bullet spaceBelow downward before gently clamping outlier bullet bodies.
+ */
+export function fitBulletsToBox(
+  bullets: SlideBullet[],
+  boxW: number,
+  boxH: number,
+  opts: {
+    fontFamily?: string;
+    fontSize: number;
+    minFontSize?: number;
+    lineSpacing: number;
+    spaceBelow: number;
+  },
+): FitBulletsResult {
+  const cleaned = bullets
+    .map(b => ({ lead: sanitizeSlideText(b.lead), body: sanitizeSlideText(b.body) }))
+    .filter(b => b.lead || b.body);
+  if (!cleaned.length) {
+    return {
+      bullets: [],
+      fontSize: opts.fontSize,
+      lineSpacing: opts.lineSpacing,
+      spaceBelow: opts.spaceBelow,
+      estimatedHeight: 0,
+      wasShrunk: false,
+    };
+  }
+
+  // 14.4pt shape L/R padding + 13pt hanging indentStart
+  const usableW = Math.max(40, boxW - 27.4);
+  const usableH = Math.max(24, boxH - 7.2);
+  const minSize = Math.min(opts.fontSize, opts.minFontSize ?? 8.6);
+  const sampleText = cleaned.map(b => `${b.lead} ${b.body}`).join(" ");
+  const charRatio = estimateCharWidthRatio(opts.fontFamily || "Inter", 500, sampleText);
+
+  const measureList = (items: SlideBullet[], size: number, ls: number, sb: number) => {
+    const maxChars = usableW / Math.max(2.5, size * charRatio);
+    let totalLines = 0;
+    for (const item of items) {
+      const full = item.lead && item.body ? `${item.lead} — ${item.body}` : (item.lead || item.body);
+      totalLines += countWrappedLinesForText(full, maxChars).totalLines;
+    }
+    const lineH = size * (ls / 100) * 1.18;
+    const height = totalLines * lineH + Math.max(0, items.length - 1) * sb;
+    return { height, totalLines, maxChars };
+  };
+
+  let size = opts.fontSize;
+  let ls = opts.lineSpacing;
+  let sb = opts.spaceBelow;
+  let m = measureList(cleaned, size, ls, sb);
+
+  while (m.height > usableH && size > minSize) {
+    size = Math.max(minSize, Number((size - 0.5).toFixed(1)));
+    ls = Math.max(108, ls - 2);
+    sb = Math.max(4.5, Number((sb - 0.8).toFixed(1)));
+    m = measureList(cleaned, size, ls, sb);
+  }
+
+  let finalItems = cleaned;
+  if (m.height > usableH) {
+    ls = Math.min(ls, 108);
+    sb = Math.min(sb, 4.5);
+    const lineH = size * (ls / 100) * 1.18;
+    const availPerBullet = Math.max(lineH, (usableH - Math.max(0, cleaned.length - 1) * sb) / cleaned.length);
+    const maxLinesEach = Math.max(1, Math.floor(availPerBullet / lineH));
+    finalItems = cleaned.map(item => {
+      if (!item.body) return item;
+      const budget = Math.max(16, Math.floor(m.maxChars * maxLinesEach * 0.9) - item.lead.length - 4);
+      if (item.body.length <= budget) return item;
+      return {
+        lead: item.lead,
+        body: truncateTextToMaxLines(item.body, budget, 1),
+      };
+    });
+    m = measureList(finalItems, size, ls, sb);
+  }
+
+  return {
+    bullets: finalItems,
+    fontSize: size,
+    lineSpacing: ls,
+    spaceBelow: sb,
+    estimatedHeight: Number((m.height + 7.2).toFixed(2)),
+    wasShrunk: size < opts.fontSize,
+  };
+}
+
+export interface TableLayoutPlan {
+  colWidths: number[];
+  headerFontSize: number;
+  cellFontSize: number;
+  lineSpacing: number;
+  rowHeights: number[];
+}
+
+/**
+ * Computes proportional column widths and row-safe font sizing for Google Slides tables so wide prose
+ * columns get room to breathe, compact numeric columns don't waste space, and total height stays <= totalH.
+ */
+export function computeTableLayout(
+  headers: string[],
+  rows: string[][],
+  numericCols: Set<number>,
+  totalW: number,
+  totalH: number,
+  bodyFont = "Inter",
+): TableLayoutPlan {
+  const cols = Math.max(1, headers.length);
+  const allRows = [headers, ...rows];
+
+  const colWeights: number[] = [];
+  for (let c = 0; c < cols; c++) {
+    const lens = allRows.map(r => sanitizeSlideText(r[c] || "").length).sort((a, b) => a - b);
+    const p85 = lens[Math.min(lens.length - 1, Math.floor(lens.length * 0.85))] || 8;
+    if (c === 0) {
+      colWeights.push(Math.max(18, Math.min(44, p85 * 1.15)));
+    } else if (numericCols.has(c)) {
+      colWeights.push(Math.max(10, Math.min(20, Math.max(p85, sanitizeSlideText(headers[c] || "").length) * 0.95)));
+    } else {
+      colWeights.push(Math.max(14, Math.min(42, p85)));
+    }
+  }
+  const sumW = colWeights.reduce((a, b) => a + b, 0) || 1;
+  const rawWidths = colWeights.map(w => Math.max(58, (w / sumW) * totalW));
+  const scale = totalW / rawWidths.reduce((a, b) => a + b, 0);
+  const colWidths = rawWidths.map(w => Number((w * scale).toFixed(2)));
+  // Adjust last column for rounding so sum equals exact totalW
+  const drift = Number((totalW - colWidths.reduce((a, b) => a + b, 0)).toFixed(2));
+  colWidths[colWidths.length - 1] = Number((colWidths[colWidths.length - 1] + drift).toFixed(2));
+
+  const charRatio = estimateCharWidthRatio(bodyFont, 500, allRows.flat().join(" "));
+  const estimateHeights = (headerSize: number, cellSize: number, ls: number) => {
+    const heights: number[] = [];
+    for (let r = 0; r < allRows.length; r++) {
+      const fs = r === 0 ? headerSize : cellSize;
+      let maxLines = 1;
+      for (let c = 0; c < cols; c++) {
+        const cellUsableW = Math.max(36, colWidths[c] - 11);
+        const maxChars = cellUsableW / Math.max(2.5, fs * charRatio);
+        const lines = countWrappedLinesForText(sanitizeSlideText(allRows[r]?.[c] || "—"), maxChars).totalLines;
+        if (lines > maxLines) maxLines = lines;
+      }
+      heights.push(Number((maxLines * fs * (ls / 100) * 1.22 + 9).toFixed(2)));
+    }
+    return heights;
+  };
+
+  let headerFontSize = 10.2;
+  let cellFontSize = 9.8;
+  let lineSpacing = 112;
+  let rowHeights = estimateHeights(headerFontSize, cellFontSize, lineSpacing);
+  let totalEst = rowHeights.reduce((a, b) => a + b, 0);
+
+  while (totalEst > totalH && cellFontSize > 7.8) {
+    cellFontSize = Math.max(7.8, Number((cellFontSize - 0.4).toFixed(1)));
+    headerFontSize = Math.max(8.2, Number((headerFontSize - 0.4).toFixed(1)));
+    lineSpacing = Math.max(104, lineSpacing - 2);
+    rowHeights = estimateHeights(headerFontSize, cellFontSize, lineSpacing);
+    totalEst = rowHeights.reduce((a, b) => a + b, 0);
+  }
+
+  return { colWidths, headerFontSize, cellFontSize, lineSpacing, rowHeights };
 }
 
 // ---- 3. Image Dimension Parser & Optimization ------------------------------
@@ -577,6 +968,7 @@ export function fitBoxToAspect(
 async function optimizeSlideImageBlob(
   blob: WhitePaperAssetBlob,
   svgWidthPx = 2400,
+  coverTarget?: { widthPx: number; heightPx: number },
 ): Promise<{ data: Buffer; mimeType: string; fileName: string } | null> {
   // 1. Rasterize vector SVG charts at ultra-crisp 2400px retina resolution for projection slides
   if (blob.mimeType.toLowerCase().includes("svg") || blob.fileName.toLowerCase().endsWith(".svg")) {
@@ -589,9 +981,10 @@ async function optimizeSlideImageBlob(
     };
   }
 
-  // 2. Keep already compact PNG/JPEG untouched
+  // 2. Keep already compact PNG/JPEG untouched when no full-bleed aspect cover-crop is requested
   if (
-    blob.data.length <= 1_400_000
+    !coverTarget
+    && blob.data.length <= 1_400_000
     && (blob.mimeType.includes("png") || blob.mimeType.includes("jpeg") || blob.mimeType.includes("jpg"))
   ) {
     return {
@@ -601,7 +994,7 @@ async function optimizeSlideImageBlob(
     };
   }
 
-  // 3. Compress multi-MB 2K PNG/WebP into razor-sharp 2000px high-quality JPEG
+  // 3. Optimize (and center cover-crop for full-bleed cover/divider panels so there is ZERO letterboxing)
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-slide-img-"));
   try {
     const ext = blob.mimeType.includes("jpeg") || blob.mimeType.includes("jpg") ? "jpg"
@@ -609,9 +1002,12 @@ async function optimizeSlideImageBlob(
     const inPath = path.join(tmpDir, `in.${ext}`);
     const outPath = path.join(tmpDir, "out.jpg");
     await fs.writeFile(inPath, blob.data);
+    const vf = coverTarget
+      ? `scale=${coverTarget.widthPx}:${coverTarget.heightPx}:force_original_aspect_ratio=increase,crop=${coverTarget.widthPx}:${coverTarget.heightPx}`
+      : "scale='min(2000,iw)':-2";
     await execFileAsync(
       "ffmpeg",
-      ["-y", "-i", inPath, "-vf", "scale='min(2000,iw)':-2", "-q:v", "2", outPath],
+      ["-y", "-i", inPath, "-vf", vf, "-q:v", "2", outPath],
       { timeout: 20_000 },
     );
     const jpeg = await fs.readFile(outPath);
@@ -1298,13 +1694,20 @@ async function materializeSlideImages(opts: {
           }
         }
 
-        // Path B: Reuse pre-existing white paper chart/visual asset (2400px PNG if SVG)
+        // Exact full-bleed pixel targets for edge-to-edge cover (344x405pt) and divider (324x400pt) panels
+        const coverTarget = slide.layout === "cover"
+          ? { widthPx: 1376, heightPx: 1620 }
+          : slide.layout === "section_divider"
+            ? { widthPx: 1296, heightPx: 1600 }
+            : undefined;
+
+        // Path B: Reuse pre-existing white paper chart/visual asset (2400px PNG if SVG; cover-cropped if full-bleed)
         if (!finalData && directive.source === "existing_asset" && directive.existingAssetId) {
           const meta = report.assets.find(a => a.id === directive.existingAssetId);
           const rawBlob = await store.getWhitePaperAssetBlob(userId, report.id, directive.existingAssetId);
           if (rawBlob) {
             const isSvg = rawBlob.mimeType.toLowerCase().includes("svg") || rawBlob.fileName.toLowerCase().endsWith(".svg");
-            const optimized = await optimizeSlideImageBlob(rawBlob, 2400);
+            const optimized = await optimizeSlideImageBlob(rawBlob, 2400, isSvg ? undefined : coverTarget);
             if (optimized) {
               finalData = optimized.data;
               finalMime = optimized.mimeType;
@@ -1351,7 +1754,7 @@ async function materializeSlideImages(opts: {
             fileName: `slide-${idx + 1}-${slugifyTitle(slide.title).slice(0, 28)}.${ext}`,
             mimeType: gen.mimeType,
             data: gen.data,
-          });
+          }, 2400, coverTarget);
           if (optimized) {
             finalData = optimized.data;
             finalMime = optimized.mimeType;
@@ -1475,11 +1878,12 @@ export function buildSlidesApiRequests(opts: {
   const ensureTrack = (slideId: string, layout: SlideLayoutKind): SlideTextTrackEntry => {
     let entry = slideTextRegistry.get(slideId);
     if (!entry) {
-      entry = { slideId, layout, titleIds: [], bodyIds: [] };
+      entry = { slideId, layout, titleIds: [], bodyIds: [], tableIds: [] };
       slideTextRegistry.set(slideId, entry);
     }
     return entry;
   };
+  let currentLayout: SlideLayoutKind = "cover";
 
   const setSlideBg = (slideId: string, color: RgbColor) => {
     reqs.push({
@@ -1613,6 +2017,9 @@ export function buildSlidesApiRequests(opts: {
       fontFamily?: string;
       weight?: number;
       fontSize: number;
+      minFontSize?: number;
+      autoFit?: boolean;
+      allowTruncate?: boolean;
       color: RgbColor;
       italic?: boolean;
       align?: "START" | "CENTER" | "END";
@@ -1623,13 +2030,36 @@ export function buildSlidesApiRequests(opts: {
       fillAlpha?: number;
       borderColor?: RgbColor;
       shapeType?: "TEXT_BOX" | "ROUND_RECTANGLE" | "RECTANGLE" | "CHEVRON" | "ELLIPSE";
-      trackRole?: "title" | "body";
+      trackRole?: "title" | "body" | "none";
       layoutForTrack?: SlideLayoutKind;
     },
   ): string | null => {
-    const text = sanitizeSlideText(textRaw);
-    if (!text) return null;
-    const id = addShape(slideId, opts.shapeType || "TEXT_BOX", x, y, w, h, {
+    const rawClean = sanitizeSlideText(textRaw);
+    if (!rawClean) return null;
+    const fontFamily = opts.fontFamily || theme.bodyFont;
+    const weight = opts.weight || 400;
+    const shapeType = opts.shapeType || "TEXT_BOX";
+    const fitted = opts.autoFit === false
+      ? {
+          text: rawClean,
+          fontSize: opts.fontSize,
+          lineSpacing: opts.lineSpacing ?? 116,
+        }
+      : fitTextToBox(rawClean, w, h, {
+          fontSize: opts.fontSize,
+          minFontSize: opts.minFontSize,
+          lineSpacing: opts.lineSpacing ?? 116,
+          fontFamily,
+          weight,
+          shapeType,
+          spaceBelow: opts.spaceBelow,
+          allowTruncate: opts.allowTruncate,
+        });
+    const text = fitted.text;
+    const finalFontSize = fitted.fontSize;
+    const lineSpacing = fitted.lineSpacing;
+
+    const id = addShape(slideId, shapeType, x, y, w, h, {
       fill: opts.fill,
       fillAlpha: opts.fillAlpha,
       borderColor: opts.borderColor,
@@ -1648,17 +2078,16 @@ export function buildSlidesApiRequests(opts: {
         textRange: { type: "ALL" },
         style: {
           weightedFontFamily: {
-            fontFamily: opts.fontFamily || theme.bodyFont,
-            weight: opts.weight || 400,
+            fontFamily,
+            weight,
           },
-          fontSize: pt(opts.fontSize),
+          fontSize: pt(finalFontSize),
           foregroundColor: { opaqueColor: { rgbColor: opts.color } },
           italic: Boolean(opts.italic),
         },
         fields: "weightedFontFamily,fontSize,foregroundColor,italic",
       },
     });
-    const lineSpacing = opts.lineSpacing ?? 116;
     reqs.push({
       updateParagraphStyle: {
         objectId: id,
@@ -1671,12 +2100,17 @@ export function buildSlidesApiRequests(opts: {
         fields: opts.spaceBelow !== undefined ? "alignment,lineSpacing,spaceBelow" : "alignment,lineSpacing",
       },
     });
-    if (opts.trackRole && opts.layoutForTrack) {
-      const entry = ensureTrack(slideId, opts.layoutForTrack);
-      if (opts.trackRole === "title") {
-        entry.titleIds.push({ id, fontSize: opts.fontSize });
-      } else {
-        entry.bodyIds.push({ id, fontSize: opts.fontSize, lineSpacing });
+    const trackLayout = opts.layoutForTrack || currentLayout;
+    if (opts.trackRole !== "none") {
+      const role: "title" | "body" | null = opts.trackRole
+        ?? (finalFontSize >= 17 && h >= 32 ? "title" : finalFontSize >= 9 && h >= 22 ? "body" : null);
+      if (role) {
+        const entry = ensureTrack(slideId, trackLayout);
+        if (role === "title") {
+          entry.titleIds.push({ id, fontSize: finalFontSize });
+        } else {
+          entry.bodyIds.push({ id, fontSize: finalFontSize, lineSpacing });
+        }
       }
     }
     return id;
@@ -1684,7 +2118,8 @@ export function buildSlidesApiRequests(opts: {
 
   /**
    * Projection-grade bullets with native Google Slides hanging indentation
-   * (`indentStart: 13pt, indentFirstLine: 0pt`) so wrapped lines align crisply under the text, never under `▸`.
+   * (`indentStart: 13pt, indentFirstLine: 0pt`) and deterministic box-height fitting
+   * so wrapped bullets NEVER collide with callouts, cards, or slide footers.
    */
   const addStyledBullets = (
     slideId: string,
@@ -1697,20 +2132,31 @@ export function buildSlidesApiRequests(opts: {
     opts: {
       dark?: boolean;
       fontSize?: number;
+      minFontSize?: number;
       accentColor?: RgbColor;
       spaceBelow?: number;
       lineSpacing?: number;
     } = {},
   ) => {
-    const valid = bullets.filter(b => sanitizeSlideText(b.lead) || sanitizeSlideText(b.body));
+    const initialValid = bullets.filter(b => sanitizeSlideText(b.lead) || sanitizeSlideText(b.body));
+    if (!initialValid.length) return;
+    const fitted = fitBulletsToBox(initialValid, w, h, {
+      fontFamily: theme.bodyFont,
+      fontSize: opts.fontSize ?? (initialValid.length >= 4 ? 12.0 : 13.0),
+      minFontSize: opts.minFontSize ?? (w < 180 ? 8.2 : 9.0),
+      lineSpacing: opts.lineSpacing ?? 122,
+      spaceBelow: opts.spaceBelow ?? (initialValid.length >= 4 ? 9.5 : 12),
+    });
+    const valid = fitted.bullets;
     if (!valid.length) return;
+
     const id = addShape(slideId, "TEXT_BOX", x, y, w, h, { contentAlignment: "TOP" });
 
-    const accent = opts.accentColor || (opts.dark ? theme.accentSecondary : theme.accent);
+    const accent = opts.accentColor || (opts.dark ? theme.accentOnDark : theme.accent);
     const bodyColor = opts.dark ? theme.inkOnDark : theme.ink;
     const mutedBody = opts.dark ? theme.inkMutedOnDark : theme.inkMuted;
-    const fontSize = opts.fontSize ?? (valid.length >= 4 ? 12.0 : 13.0);
-    const lineSpacing = opts.lineSpacing ?? 124;
+    const fontSize = fitted.fontSize;
+    const lineSpacing = fitted.lineSpacing;
 
     interface RunSpan { start: number; end: number; color: RgbColor; weight: number }
     const spans: RunSpan[] = [];
@@ -1776,7 +2222,7 @@ export function buildSlidesApiRequests(opts: {
           indentStart: pt(13),
           indentFirstLine: pt(0),
           lineSpacing,
-          spaceBelow: pt(opts.spaceBelow ?? (valid.length >= 4 ? 10 : 13)),
+          spaceBelow: pt(fitted.spaceBelow),
         },
         fields: "alignment,indentStart,indentFirstLine,lineSpacing,spaceBelow",
       },
@@ -1882,7 +2328,13 @@ export function buildSlidesApiRequests(opts: {
     const captionBandH = showCaption ? 28 : 0;
 
     if (opts?.fullBleed) {
-      const fitted = fitBoxToAspect(frame, img.width, img.height);
+      // Images materialized for cover/section_divider are pre-cropped via ffmpeg to the exact panel ratio;
+      // use exact edge-to-edge frame when ratio matches within 5%, else aspect-fit safely.
+      const imgRatio = Math.max(1, img.width) / Math.max(1, img.height);
+      const frameRatio = frame.w / frame.h;
+      const box = Math.abs(imgRatio - frameRatio) / frameRatio <= 0.05
+        ? frame
+        : fitBoxToAspect(frame, img.width, img.height);
       const imgId = nextId("img");
       imageRequests.push({
         slideId,
@@ -1891,7 +2343,7 @@ export function buildSlidesApiRequests(opts: {
           createImage: {
             objectId: imgId,
             url: img.url,
-            elementProperties: elemProps(slideId, fitted.x, fitted.y, fitted.w, fitted.h),
+            elementProperties: elemProps(slideId, box.x, box.y, box.w, box.h),
           },
         },
       });
@@ -1953,6 +2405,7 @@ export function buildSlidesApiRequests(opts: {
     const slideId = slide.id;
     const slideNum = idx + 1;
     const img = imagesBySlideId.get(slideId);
+    currentLayout = slide.layout;
 
     reqs.push({
       createSlide: {
@@ -2005,12 +2458,14 @@ export function buildSlidesApiRequests(opts: {
 
         const coverSub = slide.subtitle || storyboard.deckSubtitle;
         if (coverSub) {
-          addText(slideId, coverSub, MARGIN_X, 238, textW, 86, {
+          const subMaxH = brandLogoUrl ? 74 : 92;
+          addText(slideId, coverSub, MARGIN_X, 238, textW, subMaxH, {
             fontFamily: theme.bodyFont,
             weight: 400,
             fontSize: coverSub.length > 140 ? 11.2 : 13,
+            minFontSize: 9.5,
             color: theme.inkMutedOnDark,
-            lineSpacing: 126,
+            lineSpacing: 124,
             trackRole: "body",
             layoutForTrack: slide.layout,
           });
@@ -2136,7 +2591,7 @@ export function buildSlidesApiRequests(opts: {
           fontFamily: theme.bodyFont,
           weight: 700,
           fontSize: 14,
-          color: theme.accentSecondary,
+          color: theme.accentOnDark,
           lineSpacing: 116,
         });
         if (hero.note) {
@@ -2208,10 +2663,11 @@ export function buildSlidesApiRequests(opts: {
         };
 
         const hasCallout = Boolean(slide.callout);
-        const colW = 310;
+        const colGap = 34;
+        const colW = (CONTENT_WIDTH - colGap) / 2; // 307 pt each with crisp 34pt VS gutter
         const colH = hasCallout ? 206 : 258;
         const topY = 102;
-        const rightX = MARGIN_X + colW + 28;
+        const rightX = MARGIN_X + colW + colGap;
 
         // Left Card (Neutral Baseline)
         addElevatedCard(slideId, MARGIN_X, topY, colW, colH, { accentTop: theme.inkMuted });
@@ -2269,16 +2725,18 @@ export function buildSlidesApiRequests(opts: {
           lineSpacing: 120,
         });
 
-        // Crisp circular VS divider badge between columns
-        addText(slideId, "VS", MARGIN_X + colW + 1, topY + colH / 2 - 13, 26, 26, {
+        // Crisp circular VS divider badge centered cleanly inside the 34pt gutter
+        addText(slideId, "VS", MARGIN_X + colW + (colGap - 28) / 2, topY + colH / 2 - 14, 28, 28, {
           fontFamily: theme.monoFont,
           weight: 700,
           fontSize: 8.5,
+          autoFit: false,
           color: theme.inkOnDark,
           fill: theme.darkBg,
           shapeType: "ELLIPSE",
           align: "CENTER",
           valign: "MIDDLE",
+          trackRole: "none",
         });
 
         if (slide.callout) {
@@ -2316,17 +2774,19 @@ export function buildSlidesApiRequests(opts: {
             fontFamily: theme.monoFont,
             weight: 600,
             fontSize: 9,
-            color: theme.accentSecondary,
+            color: theme.accentOnDark,
           });
         }
 
-        // Oversized editorial opening quotation mark
+        // Oversized editorial opening quotation mark (decorative — skip autoFit & QA tracking)
         addText(slideId, "“", MARGIN_X + 12, 62, 90, 92, {
           fontFamily: theme.displayFont,
           weight: 700,
           fontSize: 92,
-          color: theme.accent,
+          autoFit: false,
+          color: theme.accentOnDark,
           lineSpacing: 100,
+          trackRole: "none",
         });
 
         const quoteSize = q.quote.length > 210 ? 18 : q.quote.length > 145 ? 21 : 25;
@@ -2601,8 +3061,10 @@ export function buildSlidesApiRequests(opts: {
           fontFamily: theme.monoFont,
           weight: 700,
           fontSize: 56,
-          color: theme.accent,
+          autoFit: false,
+          color: theme.accentOnDark,
           lineSpacing: 100,
+          trackRole: "none",
         });
         if (slide.eyebrow) {
           addText(slideId, slide.eyebrow, MARGIN_X, 128, leftW, 16, {
@@ -2820,11 +3282,13 @@ export function buildSlidesApiRequests(opts: {
             fontFamily: theme.monoFont,
             weight: 700,
             fontSize: 11,
-            color: theme.inkOnDark,
+            autoFit: false,
+            color: theme.inkOnAccent,
             fill: capColor,
             shapeType: "ROUND_RECTANGLE",
             align: "CENTER",
             valign: "MIDDLE",
+            trackRole: "none",
           });
 
           addText(slideId, p.title, cx + 16, topY + 56, cardW - 32, 46, {
@@ -2884,6 +3348,15 @@ export function buildSlidesApiRequests(opts: {
             }
           }
 
+          const tablePlan = computeTableLayout(
+            slide.table.headers,
+            slide.table.rows,
+            numericCols,
+            CONTENT_WIDTH,
+            tableH,
+            theme.bodyFont,
+          );
+
           reqs.push({
             createTable: {
               objectId: tableId,
@@ -2893,9 +3366,34 @@ export function buildSlidesApiRequests(opts: {
             },
           });
 
+          // Apply proportional column widths so prose columns breathe and numeric columns stay tight
+          for (let c = 0; c < cols; c++) {
+            reqs.push({
+              updateTableColumnProperties: {
+                objectId: tableId,
+                columnIndices: [c],
+                tableColumnProperties: {
+                  columnWidth: pt(tablePlan.colWidths[c]),
+                },
+                fields: "columnWidth",
+              },
+            });
+          }
+
           const allRows: string[][] = [slide.table.headers, ...slide.table.rows];
           for (let r = 0; r < totalRows; r++) {
             const isHeader = r === 0;
+            const rowFontSize = isHeader ? tablePlan.headerFontSize : tablePlan.cellFontSize;
+            reqs.push({
+              updateTableRowProperties: {
+                objectId: tableId,
+                rowIndices: [r],
+                tableRowProperties: {
+                  minRowHeight: pt(Math.max(20, Math.min(44, tablePlan.rowHeights[r] || 24))),
+                },
+                fields: "minRowHeight",
+              },
+            });
             for (let c = 0; c < cols; c++) {
               const isHighlighted = highlightCol !== undefined && c === highlightCol;
               const bg = isHeader
@@ -2906,7 +3404,7 @@ export function buildSlidesApiRequests(opts: {
                     ? theme.tableStripeBg
                     : theme.cardBg;
               const fg = isHeader
-                ? theme.tableHeaderInk
+                ? isHighlighted ? theme.inkOnAccent : theme.tableHeaderInk
                 : isHighlighted
                   ? theme.accent
                   : theme.ink;
@@ -2949,7 +3447,7 @@ export function buildSlidesApiRequests(opts: {
                         fontFamily: theme.bodyFont,
                         weight: isHeader || c === 0 || isHighlighted ? 700 : 400,
                       },
-                      fontSize: pt(isHeader ? 10.2 : 9.8),
+                      fontSize: pt(rowFontSize),
                       foregroundColor: { opaqueColor: { rgbColor: fg } },
                     },
                     fields: "weightedFontFamily,fontSize,foregroundColor",
@@ -2962,7 +3460,7 @@ export function buildSlidesApiRequests(opts: {
                     textRange: { type: "ALL" },
                     style: {
                       alignment: cellAlign,
-                      lineSpacing: 112,
+                      lineSpacing: tablePlan.lineSpacing,
                     },
                     fields: "alignment,lineSpacing",
                   },
@@ -2970,6 +3468,13 @@ export function buildSlidesApiRequests(opts: {
               }
             }
           }
+
+          ensureTrack(slideId, slide.layout).tableIds.push({
+            id: tableId,
+            rows: totalRows,
+            cols,
+            fontSize: tablePlan.cellFontSize,
+          });
 
           const fullTableRange = {
             location: { rowIndex: 0, columnIndex: 0 },
@@ -3056,7 +3561,8 @@ export function buildSlidesApiRequests(opts: {
             fontFamily: theme.monoFont,
             weight: 700,
             fontSize: 8.4,
-            color: theme.inkOnDark,
+            minFontSize: 7.0,
+            color: theme.inkOnAccent,
             fill: pillColor,
             shapeType: "ROUND_RECTANGLE",
             align: "CENTER",
@@ -3106,7 +3612,7 @@ export function buildSlidesApiRequests(opts: {
           fontFamily: theme.monoFont,
           weight: 600,
           fontSize: 8.5,
-          color: theme.accentSecondary,
+          color: theme.accentOnDark,
         });
         addText(slideId, slide.title, MARGIN_X, 42, 400, 48, {
           fontFamily: theme.displayFont,
@@ -3131,11 +3637,13 @@ export function buildSlidesApiRequests(opts: {
             fontFamily: theme.monoFont,
             weight: 700,
             fontSize: 10.5,
-            color: theme.inkOnDark,
+            autoFit: false,
+            color: theme.inkOnAccent,
             fill: theme.accent,
             shapeType: "ROUND_RECTANGLE",
             align: "CENTER",
             valign: "MIDDLE",
+            trackRole: "none",
           });
           addText(slideId, tk.lead || `Takeaway ${tIdx + 1}`, MARGIN_X + 58, ty + 10, 322, 18, {
             fontFamily: theme.bodyFont,
@@ -3166,12 +3674,14 @@ export function buildSlidesApiRequests(opts: {
           fontFamily: theme.monoFont,
           weight: 700,
           fontSize: 8.5,
-          color: theme.accentSecondary,
+          color: theme.accentOnDark,
         });
 
         const curatedSources = sources.slice(0, 6);
         if (curatedSources.length > 0) {
-          const srcBoxId = addShape(slideId, "TEXT_BOX", panelX + 16, 80, panelW - 32, 224, {
+          const srcBoxW = panelW - 32;
+          const srcBoxH = 224;
+          const srcBoxId = addShape(slideId, "TEXT_BOX", panelX + 16, 80, srcBoxW, srcBoxH, {
             contentAlignment: "TOP",
           });
           const srcLines: string[] = [];
@@ -3189,7 +3699,7 @@ export function buildSlidesApiRequests(opts: {
               }
             } catch {}
             const prefix = `[${sIdx + 1}]  `;
-            const label = sanitizeSlideText(s.title || host || s.uri).slice(0, 60);
+            const label = sanitizeSlideText(s.title || host || s.uri).slice(0, 56);
             const line = `${prefix}${label}`;
             if (validUrl && label.length > 0) {
               linkSpans.push({
@@ -3202,6 +3712,15 @@ export function buildSlidesApiRequests(opts: {
             cursor += line.length + 1;
           });
 
+          const fittedSources = fitTextToBox(srcLines.join("\n"), srcBoxW - 18, srcBoxH, {
+            fontFamily: theme.bodyFont,
+            fontSize: 9.0,
+            minFontSize: 7.4,
+            lineSpacing: 126,
+            spaceBelow: 5,
+            allowTruncate: false,
+          });
+
           reqs.push({ insertText: { objectId: srcBoxId, insertionIndex: 0, text: srcLines.join("\n") } });
           reqs.push({
             updateTextStyle: {
@@ -3209,7 +3728,7 @@ export function buildSlidesApiRequests(opts: {
               textRange: { type: "ALL" },
               style: {
                 weightedFontFamily: { fontFamily: theme.bodyFont, weight: 400 },
-                fontSize: pt(9.0),
+                fontSize: pt(fittedSources.fontSize),
                 foregroundColor: { opaqueColor: { rgbColor: theme.inkMutedOnDark } },
               },
               fields: "weightedFontFamily,fontSize,foregroundColor",
@@ -3237,11 +3756,16 @@ export function buildSlidesApiRequests(opts: {
                 alignment: "START",
                 indentStart: pt(18),
                 indentFirstLine: pt(0),
-                lineSpacing: 132,
-                spaceBelow: pt(6),
+                lineSpacing: fittedSources.lineSpacing,
+                spaceBelow: pt(5),
               },
               fields: "alignment,indentStart,indentFirstLine,lineSpacing,spaceBelow",
             },
+          });
+          ensureTrack(slideId, slide.layout).bodyIds.push({
+            id: srcBoxId,
+            fontSize: fittedSources.fontSize,
+            lineSpacing: fittedSources.lineSpacing,
           });
         } else {
           addText(slideId, "Grounded via Meeker Research Studio & Google Search.", panelX + 16, 80, panelW - 32, 120, {
@@ -3286,7 +3810,7 @@ export function buildSlidesApiRequests(opts: {
 
 interface VisionQaIssue {
   slideId: string;
-  issue: "shrink_body_text" | "shrink_title" | "tighten_spacing";
+  issue: "shrink_body_text" | "shrink_title" | "tighten_spacing" | "shrink_table_text";
   reason?: string;
 }
 
@@ -3297,7 +3821,7 @@ export function buildVisionQaPatchRequests(
   const patchReqs: Array<Record<string, unknown>> = [];
   const seenKey = new Set<string>();
 
-  for (const item of issues.slice(0, 8)) {
+  for (const item of issues.slice(0, 12)) {
     const entry = slideTextRegistry.get(item.slideId);
     if (!entry) continue;
     const dedupe = `${item.slideId}::${item.issue}`;
@@ -3306,8 +3830,9 @@ export function buildVisionQaPatchRequests(
 
     if (item.issue === "shrink_title") {
       for (const t of entry.titleIds) {
-        const nextSize = Math.max(15, Number((t.fontSize - 2.2).toFixed(1)));
+        const nextSize = Math.max(13.5, Number((t.fontSize - 2.0).toFixed(1)));
         if (nextSize < t.fontSize) {
+          t.fontSize = nextSize;
           patchReqs.push({
             updateTextStyle: {
               objectId: t.id,
@@ -3320,8 +3845,9 @@ export function buildVisionQaPatchRequests(
       }
     } else if (item.issue === "shrink_body_text") {
       for (const b of entry.bodyIds) {
-        const nextSize = Math.max(9.2, Number((b.fontSize - 1.5).toFixed(1)));
+        const nextSize = Math.max(7.8, Number((b.fontSize - 1.3).toFixed(1)));
         if (nextSize < b.fontSize) {
+          b.fontSize = nextSize;
           patchReqs.push({
             updateTextStyle: {
               objectId: b.id,
@@ -3334,15 +3860,36 @@ export function buildVisionQaPatchRequests(
       }
     } else if (item.issue === "tighten_spacing") {
       for (const b of entry.bodyIds) {
-        const nextLine = Math.max(106, b.lineSpacing - 12);
+        const nextLine = Math.max(104, b.lineSpacing - 10);
+        b.lineSpacing = nextLine;
         patchReqs.push({
           updateParagraphStyle: {
             objectId: b.id,
             textRange: { type: "ALL" },
-            style: { lineSpacing: nextLine, spaceBelow: pt(4) },
+            style: { lineSpacing: nextLine, spaceBelow: pt(3.5) },
             fields: "lineSpacing,spaceBelow",
           },
         });
+      }
+    } else if (item.issue === "shrink_table_text") {
+      for (const tbl of entry.tableIds) {
+        const nextSize = Math.max(7.4, Number((tbl.fontSize - 1.0).toFixed(1)));
+        if (nextSize < tbl.fontSize) {
+          tbl.fontSize = nextSize;
+          for (let r = 0; r < tbl.rows; r++) {
+            for (let c = 0; c < tbl.cols; c++) {
+              patchReqs.push({
+                updateTextStyle: {
+                  objectId: tbl.id,
+                  cellLocation: { rowIndex: r, columnIndex: c },
+                  textRange: { type: "ALL" },
+                  style: { fontSize: pt(r === 0 ? nextSize + 0.4 : nextSize) },
+                  fields: "fontSize",
+                },
+              });
+            }
+          }
+        }
       }
     }
   }
@@ -3358,93 +3905,106 @@ async function runVisualQaAndPatch(opts: {
 }): Promise<number> {
   const { ai, googleAccessToken, presentationId, storyboard, slideTextRegistry } = opts;
 
-  // Inspect up to 8 text-bearing slides via Google Slides PNG thumbnails
-  const targetSlides = storyboard.slides
+  // Inspect up to 12 text/table slides so late roadmap & closing slides are never skipped
+  let slidesToInspect = storyboard.slides
     .filter(s => {
       const reg = slideTextRegistry.get(s.id);
-      return Boolean(reg && (reg.titleIds.length > 0 || reg.bodyIds.length > 0));
+      return Boolean(reg && (reg.titleIds.length > 0 || reg.bodyIds.length > 0 || reg.tableIds.length > 0));
     })
-    .slice(0, 8);
+    .slice(0, 12);
 
-  if (!targetSlides.length) return 0;
+  if (!slidesToInspect.length) return 0;
 
-  const renderedThumbs: Array<{ slideId: string; layout: SlideLayoutKind; pngBase64: string }> = [];
-  // Fetch thumbnails in small parallel batches of 4 to stay polite to Slides API quotas
-  for (let i = 0; i < targetSlides.length; i += 4) {
-    const batch = targetSlides.slice(i, i + 4);
-    const results = await Promise.all(
-      batch.map(async slide => {
-        try {
-          const thumb = await gslidesGetPageThumbnail(googleAccessToken, presentationId, slide.id, "MEDIUM");
-          const resp = await fetch(thumb.contentUrl, { signal: AbortSignal.timeout(12_000) });
-          if (!resp.ok) return null;
-          const buf = Buffer.from(await resp.arrayBuffer());
-          if (buf.length < 500) return null;
-          return { slideId: slide.id, layout: slide.layout, pngBase64: buf.toString("base64") };
-        } catch {
-          return null;
-        }
-      }),
-    );
-    for (const r of results) {
-      if (r) renderedThumbs.push(r);
+  let totalPatchedCount = 0;
+
+  // Up to 2 passes: Pass 1 checks the whole deck; Pass 2 re-verifies ONLY slides patched in Pass 1
+  for (let pass = 1; pass <= 2 && slidesToInspect.length > 0; pass++) {
+    const renderedThumbs: Array<{ slideId: string; layout: SlideLayoutKind; pngBase64: string }> = [];
+    for (let i = 0; i < slidesToInspect.length; i += 4) {
+      const batch = slidesToInspect.slice(i, i + 4);
+      const results = await Promise.all(
+        batch.map(async slide => {
+          try {
+            const thumb = await gslidesGetPageThumbnail(googleAccessToken, presentationId, slide.id, "MEDIUM");
+            const resp = await fetch(thumb.contentUrl, { signal: AbortSignal.timeout(12_000) });
+            if (!resp.ok) return null;
+            const buf = Buffer.from(await resp.arrayBuffer());
+            if (buf.length < 500) return null;
+            return { slideId: slide.id, layout: slide.layout, pngBase64: buf.toString("base64") };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const r of results) {
+        if (r) renderedThumbs.push(r);
+      }
     }
-  }
 
-  if (!renderedThumbs.length) return 0;
+    if (!renderedThumbs.length) break;
 
-  const parts: Array<Record<string, unknown>> = [
-    {
-      text: [
-        "You are an executive Presentation Visual QA Inspector examining rendered 16:9 Google Slides PNG thumbnails.",
-        "Flag ONLY genuine visual defects where text actually overflows its card/container, overlaps another shape/footer/divider line, or gets visibly clipped.",
-        "Do NOT nitpick clean slides. If a slide looks clean and legible, omit it completely!",
-        "",
-        "Return ONLY valid JSON: { \"issues\": [ { \"slideId\": \"slide_04\", \"issue\": \"shrink_body_text\" | \"shrink_title\" | \"tighten_spacing\", \"reason\": \"brief cause\" } ] }",
-        "Slides attached in order:",
-        renderedThumbs.map(t => `- ${t.slideId} (${t.layout})`).join("\n"),
-      ].join("\n"),
-    },
-  ];
-
-  for (const t of renderedThumbs) {
-    parts.push({ text: `Slide ${t.slideId} (${t.layout}):` });
-    parts.push({
-      inlineData: {
-        mimeType: "image/png",
-        data: t.pngBase64,
+    const parts: Array<Record<string, unknown>> = [
+      {
+        text: [
+          `You are an executive Presentation Visual QA Inspector examining rendered 16:9 Google Slides PNG thumbnails (Pass ${pass}).`,
+          "Flag ONLY genuine visual defects where text overflows a card/pill/table, collides with another element/footer/divider line, or gets visibly clipped.",
+          "Do NOT nitpick clean slides. If a slide looks crisp and legible, omit it completely!",
+          "",
+          "Return ONLY valid JSON: { \"issues\": [ { \"slideId\": \"slide_04\", \"issue\": \"shrink_body_text\" | \"shrink_title\" | \"tighten_spacing\" | \"shrink_table_text\", \"reason\": \"brief cause\" } ] }",
+          "Slides attached in order:",
+          renderedThumbs.map(t => `- ${t.slideId} (${t.layout})`).join("\n"),
+        ].join("\n"),
       },
+    ];
+
+    for (const t of renderedThumbs) {
+      parts.push({ text: `Slide ${t.slideId} (${t.layout}):` });
+      parts.push({
+        inlineData: {
+          mimeType: "image/png",
+          data: t.pngBase64,
+        },
+      });
+    }
+
+    const res = await ai.models.generateContent({
+      model: WHITEPAPER_FAST_MODEL,
+      contents: [{ role: "user", parts: parts as any }],
+      config: { responseMimeType: "application/json", temperature: 0.1 },
     });
+
+    const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+    const validIssues: VisionQaIssue[] = Array.isArray(parsed?.issues)
+      ? parsed.issues
+          .filter((i: any) =>
+            typeof i?.slideId === "string"
+            && (i.issue === "shrink_body_text"
+              || i.issue === "shrink_title"
+              || i.issue === "tighten_spacing"
+              || i.issue === "shrink_table_text"),
+          )
+          .map((i: any) => ({
+            slideId: i.slideId,
+            issue: i.issue,
+            reason: typeof i.reason === "string" ? i.reason.slice(0, 100) : undefined,
+          }))
+      : [];
+
+    if (!validIssues.length) break;
+
+    const patchReqs = buildVisionQaPatchRequests(validIssues, slideTextRegistry);
+    if (!patchReqs.length) break;
+
+    await gslidesBatchUpdate(googleAccessToken, presentationId, patchReqs, 45_000);
+    const patchedIds = new Set(validIssues.map(v => v.slideId));
+    totalPatchedCount += patchedIds.size;
+    console.log(`[slides-studio] Vision QA pass ${pass} patched ${patchedIds.size} slide(s) (${patchReqs.length} ops) in ${presentationId}`);
+
+    // Narrow Pass 2 strictly to the slides just modified
+    slidesToInspect = storyboard.slides.filter(s => patchedIds.has(s.id));
   }
 
-  const res = await ai.models.generateContent({
-    model: WHITEPAPER_FAST_MODEL,
-    contents: [{ role: "user", parts: parts as any }],
-    config: { responseMimeType: "application/json", temperature: 0.1 },
-  });
-
-  const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
-  const validIssues: VisionQaIssue[] = Array.isArray(parsed?.issues)
-    ? parsed.issues
-        .filter((i: any) =>
-          typeof i?.slideId === "string"
-          && (i.issue === "shrink_body_text" || i.issue === "shrink_title" || i.issue === "tighten_spacing"),
-        )
-        .map((i: any) => ({
-          slideId: i.slideId,
-          issue: i.issue,
-          reason: typeof i.reason === "string" ? i.reason.slice(0, 100) : undefined,
-        }))
-    : [];
-
-  if (!validIssues.length) return 0;
-
-  const patchReqs = buildVisionQaPatchRequests(validIssues, slideTextRegistry);
-  if (!patchReqs.length) return 0;
-
-  await gslidesBatchUpdate(googleAccessToken, presentationId, patchReqs, 45_000);
-  console.log(`[slides-studio] Vision QA patched ${validIssues.length} slide(s) (${patchReqs.length} ops) in ${presentationId}`);
-  return validIssues.length;
+  return totalPatchedCount;
 }
 
 // ---- 8. Public Async Job Orchestrator --------------------------------------
@@ -4070,15 +4630,70 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     "Expected CHEVRON shapes in process_chevron_flow",
   );
 
-  // Verify Vision QA patch builder produces surgical updates
+  // Verify proportional table column widths & row heights emitted for comparison_table
+  assert.ok(
+    built.structureRequests.some(r => Boolean(r.updateTableColumnProperties)),
+    "Expected proportional updateTableColumnProperties in comparison_table",
+  );
+  assert.ok(
+    built.structureRequests.some(r => Boolean(r.updateTableRowProperties)),
+    "Expected updateTableRowProperties in comparison_table",
+  );
+
+  // Verify deterministic geometry solver prevents overflow in tight boxes, chevrons & tables
+  const tightRoadmapFit = fitTextToBox(
+    "Enterprise Multi-Region Autonomous Rollout & Governance Enforcement Architecture Phase",
+    130,
+    38,
+    { fontSize: 13, fontFamily: "Playfair Display", weight: 700 },
+  );
+  assert.ok(tightRoadmapFit.wasShrunk, "Expected narrow roadmap title to shrink cleanly");
+  assert.ok(tightRoadmapFit.estimatedHeight <= 38.5, `Expected fitted height <= 38.5pt, got ${tightRoadmapFit.estimatedHeight}`);
+
+  const tightChevronFit = fitTextToBox("01  Enterprise Discovery & Governance Intake", 122, 44, {
+    fontSize: 11,
+    shapeType: "CHEVRON",
+    weight: 700,
+  });
+  assert.ok(tightChevronFit.wasShrunk, "Expected chevron label to account for angled edge inset");
+  assert.ok(tightChevronFit.estimatedHeight <= 44.5);
+
+  const tablePlanCheck = computeTableLayout(
+    ["Architecture Pattern & Deployment Topology", "P95", "Pass", "Cost"],
+    [
+      ["Single Frontier Prompt Without Verification Harness", "1.8 s", "61%", "$12/M"],
+      ["Multi-Stage ADK Plan + Sandboxed CI Verify Loop", "4.2 s", "94%", "$5/M"],
+    ],
+    new Set([1, 2, 3]),
+    CONTENT_WIDTH,
+    212,
+  );
+  assert.ok(tablePlanCheck.colWidths[0] > tablePlanCheck.colWidths[1], "Expected prose column wider than numeric column");
+  assert.ok(
+    Math.abs(tablePlanCheck.colWidths.reduce((a, b) => a + b, 0) - CONTENT_WIDTH) < 0.1,
+    "Expected proportional column widths to sum exactly to CONTENT_WIDTH",
+  );
+
+  // Verify WCAG Brand Kit theme safety for bright yellow primary color on white canvas
+  const yellowBrandTheme = getSlideTheme("minimalist", {
+    enabled: true,
+    brandName: "Solar Labs",
+    primaryHex: "#FACC15",
+    secondaryHex: "#38BDF8",
+    canvasHex: "#FFFFFF",
+  });
+  assert.notEqual(yellowBrandTheme.accentHex, "#FACC15", "Expected bright yellow accent on white canvas to auto-darken for WCAG AA");
+
+  // Verify Vision QA patch builder produces surgical updates including shrink_table_text
   const qaOps = buildVisionQaPatchRequests(
     [
       { slideId: "slide_06", issue: "shrink_body_text", reason: "Dense 4 bullets" },
       { slideId: "slide_06", issue: "tighten_spacing", reason: "Near callout" },
+      { slideId: "slide_13", issue: "shrink_table_text", reason: "Dense comparison table" },
     ],
     built.slideTextRegistry,
   );
-  assert.ok(qaOps.length >= 2, "Expected Vision QA patch ops for flagged slide");
+  assert.ok(qaOps.length >= 10, "Expected Vision QA patch ops for flagged slides + table cells");
 
   // Verify zero empty insertText & valid unique objectIds across all 15 layouts
   const createdIds = new Set<string>();

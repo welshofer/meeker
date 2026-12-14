@@ -16,6 +16,7 @@ struct MeetingModeSheet: View {
     @State private var isStartingSlides = false
     @State private var slidesStarted = false
     @State private var exportError: String?
+    @State private var showDiscardConfirmation = false
 
     private var speakerPalette: [Color] {
         [MeekerTheme.amber, MeekerTheme.cobalt, MeekerTheme.sage, MeekerTheme.coral, .purple, .teal]
@@ -56,11 +57,30 @@ struct MeetingModeSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") {
                         if engine.isRecording {
-                            engine.cancelAndCleanup()
+                            showDiscardConfirmation = true
+                        } else {
+                            dismiss()
                         }
-                        dismiss()
                     }
+                    .disabled(engine.isFinalizing)
                 }
+            }
+            .interactiveDismissDisabled(engine.isRecording || engine.isFinalizing)
+            .confirmationDialog(
+                "Discard Active Meeting Recording?",
+                isPresented: $showDiscardConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("End & Save Minutes") {
+                    Task { await engine.finishAndSynthesize(titleOverride: meetingTitle.isEmpty ? nil : meetingTitle, model: model) }
+                }
+                Button("Discard Recording", role: .destructive) {
+                    engine.cancelAndCleanup()
+                    dismiss()
+                }
+                Button("Keep Recording", role: .cancel) {}
+            } message: {
+                Text("You can save structured Minutes now or discard this live meeting capture.")
             }
             .alert("Rename Speaker", isPresented: Binding(
                 get: { renamingSpeakerId != nil },
@@ -144,6 +164,32 @@ struct MeetingModeSheet: View {
                 Text(err)
                     .font(.caption2)
                     .foregroundStyle(MeekerTheme.coral)
+            }
+
+            if engine.failedChunksCount > 0 {
+                Button {
+                    Task { await engine.retryFailedChunks(model: model) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if engine.isRetryingFailedChunks {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise.circle.fill")
+                        }
+                        Text(
+                            engine.isRetryingFailedChunks
+                                ? "Retrying queued audio..."
+                                : "Retry \(engine.failedChunksCount) Queued Segment\(engine.failedChunksCount == 1 ? "" : "s")"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
+                    .foregroundStyle(MeekerTheme.amber)
+                }
+                .buttonStyle(.plain)
+                .disabled(engine.isRetryingFailedChunks)
             }
 
             HStack(spacing: 10) {

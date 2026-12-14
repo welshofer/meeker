@@ -144,6 +144,67 @@ export function darkenHex(hex: string, factor = 0.28): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
+/**
+ * Computes WCAG 2.1 relative luminance in [0, 1] for a #RRGGBB hex color.
+ */
+export function relativeLuminance(hex: string): number {
+  if (!isValidHexColor(hex)) return 0.5;
+  const n = parseInt(hex.slice(1), 16);
+  const channels = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(c => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+/**
+ * Computes WCAG 2.1 contrast ratio in [1, 21].
+ */
+export function contrastRatio(hexA: string, hexB: string): number {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/**
+ * Picks whichever ink color (light vs dark) delivers stronger WCAG contrast on `bgHex`.
+ */
+export function pickContrastingInkHex(
+  bgHex: string,
+  lightHex = "#FFFFFF",
+  darkHex = "#0F172A",
+): string {
+  return contrastRatio(lightHex, bgHex) >= contrastRatio(darkHex, bgHex) ? lightHex : darkHex;
+}
+
+/**
+ * Adjusts a foreground accent color if needed so it meets at least `minRatio` WCAG contrast
+ * against `bgHex` (darkening on light backgrounds, lightening on dark backgrounds).
+ */
+export function ensureAccessibleColorOnBg(fgHex: string, bgHex: string, minRatio = 4.5): string {
+  if (!isValidHexColor(fgHex) || !isValidHexColor(bgHex)) return fgHex;
+  if (contrastRatio(fgHex, bgHex) >= minRatio) return fgHex.toUpperCase();
+  const bgLum = relativeLuminance(bgHex);
+  const n = parseInt(fgHex.slice(1), 16);
+  const r0 = (n >> 16) & 255;
+  const g0 = (n >> 8) & 255;
+  const b0 = n & 255;
+  const toHex = (c: number) => Math.max(0, Math.min(255, Math.round(c))).toString(16).padStart(2, "0").toUpperCase();
+
+  for (let step = 1; step <= 18; step++) {
+    const t = step / 18;
+    const candidate = bgLum > 0.4
+      ? `#${toHex(r0 * (1 - t))}${toHex(g0 * (1 - t))}${toHex(b0 * (1 - t))}`
+      : `#${toHex(r0 + (255 - r0) * t)}${toHex(g0 + (255 - g0) * t)}${toHex(b0 + (255 - b0) * t)}`;
+    if (contrastRatio(candidate, bgHex) >= minRatio) {
+      return candidate;
+    }
+  }
+  return pickContrastingInkHex(bgHex);
+}
+
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const clean = sanitizeBrandKit({
     enabled: true,
@@ -176,5 +237,14 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(withLogo?.logoDataUrl?.startsWith("data:image/png;base64,"));
   assert.ok(mixWithWhiteHex("#0F2942").startsWith("#"));
   assert.ok(darkenHex("#0F2942").startsWith("#"));
+
+  // WCAG 2.1 contrast assertions: bright yellow on white gets auto-darkened to >= 4.5:1
+  assert.ok(contrastRatio("#FFFFFF", "#0F2942") > 12);
+  assert.equal(pickContrastingInkHex("#0F2942"), "#FFFFFF");
+  assert.equal(pickContrastingInkHex("#FEF08A"), "#0F172A");
+  const safeYellowOnWhite = ensureAccessibleColorOnBg("#FACC15", "#FFFFFF", 4.5);
+  assert.ok(contrastRatio(safeYellowOnWhite, "#FFFFFF") >= 4.5);
+  const safeNavyOnDark = ensureAccessibleColorOnBg("#1E3A8A", "#0B1120", 4.5);
+  assert.ok(contrastRatio(safeNavyOnDark, "#0B1120") >= 4.5);
   console.log("brand-kit self-check ✓");
 }
