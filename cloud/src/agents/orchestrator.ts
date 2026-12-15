@@ -6,6 +6,7 @@ import type { Event, InvocationContext } from "@google/adk";
 import { nextAttempt, classifyError, sleep, sessionService, proofreader, liveSummarizer, intentClassifier } from "./agents";
 import { buildProofreadPrompt, parseProofread } from "./transcriber";
 import { applyCorrections, cleanJsonString, resolvePlanDates } from "../utils/server-utils";
+import { isMeekerSelfKnowledgeQuery } from "../utils/meeker-knowledge";
 import { getMemoryService } from "../services/memory";
 import { emitAdkEvent } from "../services/adk-events";
 
@@ -42,7 +43,7 @@ const correctionApplier = () => new Step("correction_applier", (s) => {
   return { corrected, proof: { text, corrected, corrections, words } };
 });
 
-export const DEFAULT_ORCHESTRATOR_TIMEOUT_MS = Number(process.env.ORCHESTRATOR_TIMEOUT_MS) || 45_000;
+export const DEFAULT_ORCHESTRATOR_TIMEOUT_MS = Number(process.env.ORCHESTRATOR_TIMEOUT_MS) || 55_000;
 
 export function safeParsePlanJson(raw: unknown): { parsed: Record<string, any>; parseError?: string } {
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -267,6 +268,19 @@ export function reclassifyStudioDeliverables(plan: Record<string, any>, transcri
           ...(detected.audience ? { audience: detected.audience } : {}),
           ...(richInstructions ? { instructions: richInstructions } : {}),
           ...(detected.artifact === "whitepaper" ? { whitePaper: true } : {}),
+          sourceText: t.sourceText || transcript.slice(0, 240),
+        });
+      }
+    } else if (!looksLikeHumanChore && (isMeekerSelfKnowledgeQuery(itemText) || isMeekerSelfKnowledgeQuery(transcript))) {
+      const cleanQuery = String(t.title || transcript || "List Meeker's capabilities").trim();
+      const alreadyPresent = searchQueries.some(
+        sq => String(sq?.query || "").trim().toLowerCase() === cleanQuery.toLowerCase(),
+      );
+      if (!alreadyPresent) {
+        searchQueries.push({
+          query: cleanQuery,
+          explicitCommand: true,
+          requestedArtifact: "research",
           sourceText: t.sourceText || transcript.slice(0, 240),
         });
       }
@@ -542,6 +556,22 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(videoRescued.plan.searchQueries.length, 1);
     assert.equal(videoRescued.plan.searchQueries[0].requestedArtifact, "video");
     assert.ok(/Millennium Prize Problems/i.test(videoRescued.plan.searchQueries[0].query));
+
+    // Meeker self-knowledge request accidentally placed in tasks must be rescued into searchQueries
+    const selfRescued = await drive(planResolver(), {
+      refISO: "2026-12-15T12:34:00",
+      rawText: "Create a list of Meeker's capabilities as a bulleted list",
+      planRaw: JSON.stringify({
+        ideasSummary: "Bulleted list of Meeker capabilities",
+        calendarEvents: [],
+        tasks: [{ title: "Create a list of Meeker's capabilities as a bulleted list", notes: "", explicitCommand: true }],
+        searchQueries: [],
+      }),
+    });
+    assert.equal(selfRescued.plan.tasks.length, 0);
+    assert.equal(selfRescued.plan.searchQueries.length, 1);
+    assert.equal(selfRescued.plan.searchQueries[0].requestedArtifact, "research");
+    assert.equal(selfRescued.plan.searchQueries[0].explicitCommand, true);
 
     // withTimeout resolves fast work and rejects hung promises
     assert.equal(await withTimeout(Promise.resolve(42), 200, "fast"), 42);

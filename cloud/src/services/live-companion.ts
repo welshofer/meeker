@@ -16,7 +16,7 @@ import {
   type LiveServerMessage,
   type Session,
 } from "@google/genai";
-import { askAgent, groundedSearcher } from "../agents/agents";
+import { askResearchAgent } from "../agents/agents";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import { briefSheetReportIdForItem, briefSlidesReportIdForItem, verifyAuthHeaders, type DataStore } from "./firebase";
 import { ingestTranscriptToMemoryBank, retrieveFromMemoryBank } from "./memory";
@@ -57,7 +57,6 @@ import {
   gtasksSetCompleted,
 } from "./workspace-tools";
 import {
-  buildResearchPrompt,
   deriveSessionTitle,
   isAutoExecutable,
   rankPriorityTasks,
@@ -1792,10 +1791,9 @@ export async function executeLiveToolCall(
     const executeSearch =
       ctx.runGroundedResearch ||
       (async (q: string, d: ResearchDepth) => {
-        const prompt = buildResearchPrompt(q, d);
-        const response = await askAgent(groundedSearcher, prompt, { userId: ctx.userId });
+        const response = await askResearchAgent(q, d, { userId: ctx.userId });
         const rawSources = extractUniqueGroundingSources(response.grounding);
-        const sources = await resolveGroundingSources(rawSources, 12);
+        const sources = rawSources.length ? await resolveGroundingSources(rawSources, 12) : [];
         const { condensed, inDepth } = splitTiers(response.text || "");
         return { condensed, inDepth, sources };
       });
@@ -2994,10 +2992,9 @@ export async function executeLiveToolCall(
     const executeSearch =
       ctx.runGroundedResearch ||
       (async (q: string, d: ResearchDepth) => {
-        const prompt = buildResearchPrompt(q, d);
-        const response = await askAgent(groundedSearcher, prompt, { userId: ctx.userId });
+        const response = await askResearchAgent(q, d, { userId: ctx.userId });
         const rawSources = extractUniqueGroundingSources(response.grounding);
-        const sources = await resolveGroundingSources(rawSources, 12);
+        const sources = rawSources.length ? await resolveGroundingSources(rawSources, 12) : [];
         const { condensed, inDepth } = splitTiers(response.text || "");
         return { condensed, inDepth, sources };
       });

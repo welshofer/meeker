@@ -266,16 +266,17 @@ export function synthesizeSourceTitle(resolvedUri: string, originalTitle?: strin
   }
 }
 
-async function resolveSingleRedirectUrl(uri: string): Promise<string> {
+async function resolveSingleRedirectUrl(uri: string, perRequestTimeoutMs = 2_500): Promise<string> {
   if (!/vertexaisearch\.cloud\.google\.com\/grounding-api-redirect/i.test(uri)) {
     return cleanResolvedUrl(uri);
   }
+  const timeoutMs = Math.max(500, Math.min(4_000, perRequestTimeoutMs));
   const headers = { "User-Agent": "Mozilla/5.0 (compatible; MeekerResearch/2.0)" };
   try {
     const head = await fetch(uri, {
       method: "HEAD",
       redirect: "manual",
-      signal: AbortSignal.timeout(4_000),
+      signal: AbortSignal.timeout(timeoutMs),
       headers,
     });
     const loc = head.headers.get("location");
@@ -286,7 +287,7 @@ async function resolveSingleRedirectUrl(uri: string): Promise<string> {
       const get = await fetch(uri, {
         method: "GET",
         redirect: "manual",
-        signal: AbortSignal.timeout(4_000),
+        signal: AbortSignal.timeout(timeoutMs),
         headers,
       });
       const loc2 = get.headers.get("location");
@@ -304,17 +305,22 @@ async function resolveSingleRedirectUrl(uri: string): Promise<string> {
 export async function resolveGroundingSources(
   rawSources: GroundingSource[],
   maxOut = 26,
+  maxTotalMs = 6_000,
 ): Promise<GroundingSource[]> {
   if (!rawSources.length) return [];
   const concurrency = 10;
+  const deadline = Date.now() + Math.max(1_000, maxTotalMs);
   const resolved: Array<{ uri: string; title: string; host: string; score: number; origIdx: number }> = [];
 
   for (let start = 0; start < rawSources.length; start += concurrency) {
     const batch = rawSources.slice(start, start + concurrency);
+    const remainingMs = deadline - Date.now();
     const results = await Promise.all(
       batch.map(async (src, offset) => {
         if (!src?.uri) return null;
-        const finalUri = await resolveSingleRedirectUrl(src.uri);
+        const finalUri = remainingMs > 400
+          ? await resolveSingleRedirectUrl(src.uri, Math.min(2_500, remainingMs))
+          : cleanResolvedUrl(src.uri);
         let host = "";
         try { host = new URL(finalUri).hostname.replace(/^www\./i, "").toLowerCase(); } catch {}
         const title = synthesizeSourceTitle(finalUri, src.title);

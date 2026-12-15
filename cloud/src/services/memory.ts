@@ -278,6 +278,23 @@ export function extractMemoryRecallQuery(text: string): string | null {
   return null;
 }
 
+export const MEMORY_CALLBACK_RECALL_TIMEOUT_MS = Number(process.env.MEMORY_CALLBACK_RECALL_TIMEOUT_MS) || 2_500;
+
+async function withOptionalTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export const memoryBankBeforeModelCallback: SingleBeforeModelCallback = async ({ context, request }) => {
   try {
     const memoryService = context.invocationContext?.memoryService ?? getMemoryService();
@@ -295,12 +312,20 @@ export const memoryBankBeforeModelCallback: SingleBeforeModelCallback = async ({
     ).trim();
     if (!text) return undefined;
 
+    // Never block intent_classifier on Vertex AI Memory Bank ingest latency; /api/live also persists
+    // asynchronously after the pipeline finishes.
+    void ingestTranscriptToMemoryBank({ text, ...ids, memoryService }).catch((err: any) => {
+      console.warn("[memoryBankBeforeModelCallback] Async ingest warning:", err?.message || err);
+    });
+
     const recallQuery = extractMemoryRecallQuery(text);
-    const [, found] = await Promise.all([
-      ingestTranscriptToMemoryBank({ text, ...ids, memoryService }),
-      recallQuery ? retrieveFromMemoryBank(recallQuery, { userId: ids.userId, appName: ids.appName, memoryService }) : null,
-    ]);
-    if (found) injectMemoryIntoUserMessage(request, found.memories.map(m => m.text));
+    if (recallQuery) {
+      const found = await withOptionalTimeout(
+        retrieveFromMemoryBank(recallQuery, { userId: ids.userId, appName: ids.appName, memoryService }),
+        MEMORY_CALLBACK_RECALL_TIMEOUT_MS,
+      );
+      if (found) injectMemoryIntoUserMessage(request, found.memories.map(m => m.text));
+    }
   } catch (e: any) {
     console.warn("[memoryBankBeforeModelCallback] Callback error:", e?.message || e);
   }
@@ -347,6 +372,25 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
     assert.equal(extractMemoryRecallQuery("What did we decide about Cloud Run last week?"), "What did we decide about Cloud Run last week");
     assert.equal(extractMemoryRecallQuery("Buy milk tomorrow"), null);
+
+    // Before-model callback must NOT block on a slow/hung Vertex AI Memory Bank ingest
+    const slowIngestSvc = {
+      addEventsToMemory: () => new Promise(() => {}),
+      addSessionToMemory: () => new Promise(() => {}),
+      searchMemory: async () => ({ memories: [] }),
+    } as any;
+    const cbStart = Date.now();
+    await memoryBankBeforeModelCallback({
+      context: {
+        invocationContext: {
+          memoryService: slowIngestSvc,
+          session: { id: "cb-sess", userId: "u-cb", appName: "meeker" },
+        },
+        state: { get: (k: string) => (k === "corrected" ? "Create a list of Meeker capabilities" : undefined) },
+      } as any,
+      request: { contents: [{ role: "user", parts: [{ text: "Create a list of Meeker capabilities" }] }] } as any,
+    });
+    assert.ok(Date.now() - cbStart < 500, "memoryBankBeforeModelCallback should not stall on slow ingest");
     console.log("memory self-check ✓");
   })();
 }

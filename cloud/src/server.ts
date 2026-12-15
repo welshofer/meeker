@@ -5,7 +5,7 @@ import express from "express";
 import cors from "cors";
 import { z } from "zod";
 import { setLogLevel, LogLevel } from "@google/adk";
-import { MODEL, askAgent, groundedSearcher, audioTranscriber, memoryAnswerer, dailyBriefingSynthesizer } from "./agents/agents";
+import { MODEL, askAgent, askResearchAgent, audioTranscriber, memoryAnswerer, dailyBriefingSynthesizer } from "./agents/agents";
 import { runOrchestrator, type Stage } from "./agents/orchestrator";
 import {
   emitDecisionTelemetry,
@@ -22,7 +22,6 @@ import {
   applySecurityHeaders,
   applyShareReaderSecurityHeaders,
   buildOpenApiSpec,
-  buildResearchPrompt,
   cleanJsonString,
   computeCompaction,
   computeMemoryArchiveStats,
@@ -1251,16 +1250,13 @@ api.post("/search", aiRateLimit, async (req, res) => {
   const { userId } = getAuthContext(req);
   const depth = data.depth ?? "brief";
   try {
-    const response = await askAgent(
-      groundedSearcher,
-      buildResearchPrompt(data.query, depth),
-      { userId },
-    );
+    const response = await askResearchAgent(data.query, depth, { userId });
     const rawSources = extractUniqueGroundingSources(response.grounding);
-    const sources = await resolveGroundingSources(rawSources, 12);
+    const sources = rawSources.length ? await resolveGroundingSources(rawSources, 12) : [];
     const { condensed, inDepth } = splitTiers(response.text || "");
     res.json({ query: data.query, depth, condensed, inDepth, sources });
   } catch (error: any) {
+    console.warn("[search] Grounded search failed:", { userId, query: data.query.slice(0, 120), error: error?.message || String(error) });
     res.status(500).json({ error: error?.message || "Grounded search failed" });
   }
 });
@@ -3427,15 +3423,11 @@ async function executeActionItemRecord(
           let detailed = item.detailedAnswer || "";
           let sources = item.sources || [];
           if ((detailed || condensed).trim().length < 80) {
-            const response = await askAgent(
-              groundedSearcher,
-              buildResearchPrompt(item.title, researchDepth),
-              { userId: item.userId },
-            );
+            const response = await askResearchAgent(item.title, researchDepth, { userId: item.userId });
             const check = await isDeletedOrUndone();
             if (check.aborted) return check.latest;
             const rawSources = extractUniqueGroundingSources(response.grounding);
-            sources = await resolveGroundingSources(rawSources, 12);
+            sources = rawSources.length ? await resolveGroundingSources(rawSources, 12) : [];
             const split = splitTiers(response.text || "");
             condensed = split.condensed;
             detailed = split.inDepth;
@@ -3498,18 +3490,14 @@ async function executeActionItemRecord(
         return started.item;
       }
 
-      const response = await askAgent(
-        groundedSearcher,
-        buildResearchPrompt(item.title, researchDepth),
-        { userId: item.userId },
-      );
-      // Guard against concurrent delete/dismiss while Gemini grounded search was running (5-15s).
+      const response = await askResearchAgent(item.title, researchDepth, { userId: item.userId });
+      // Guard against concurrent delete/dismiss while Gemini research was running.
       const check = await isDeletedOrUndone();
       if (check.aborted) {
         return check.latest;
       }
       const rawSources = extractUniqueGroundingSources(response.grounding);
-      const sources = await resolveGroundingSources(rawSources, 12);
+      const sources = rawSources.length ? await resolveGroundingSources(rawSources, 12) : [];
       const { condensed, inDepth } = splitTiers(response.text || "");
       return await store.updateActionItem(item.userId, item.id, {
         status: "completed",
@@ -3521,6 +3509,12 @@ async function executeActionItemRecord(
     }
     return item;
   } catch (err: any) {
+    console.warn("[approve] Action execution failed:", {
+      itemId: item.id,
+      kind: item.kind,
+      title: item.title?.slice(0, 120),
+      error: err?.message || String(err),
+    });
     const check = await isDeletedOrUndone();
     if (check.aborted) return check.latest;
     return await store.updateActionItem(item.userId, item.id, { status: "failed", error: err?.message || String(err) });

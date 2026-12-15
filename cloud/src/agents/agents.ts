@@ -8,6 +8,8 @@ import { SKILLS, skillSchemaProperties } from "./skills";
 import { PROOFREAD_CORRECT_INSTRUCTION, buildProofreadPrompt } from "./transcriber";
 import { getMemoryService, memoryBankBeforeModelCallback } from "../services/memory";
 import { emitAdkEvent } from "../services/adk-events";
+import { buildResearchPrompt, type ResearchDepth } from "../utils/server-utils";
+import { buildMeekerSelfKnowledgePrompt, isMeekerSelfKnowledgeQuery } from "../utils/meeker-knowledge";
 
 try { (process as any).loadEnvFile?.(); } catch {}
 
@@ -31,6 +33,16 @@ export function createGeminiModel(): Gemini {
   return new Gemini({ model: MODEL });
 }
 
+// Gemini 3.8 Flash defaults to heavy thinking (~600+ thinking tokens / 7-60s latency) when
+// thinkingConfig is omitted. ThinkingLevel "LOW" keeps real-time ADK agents snappy (~1.5-11s)
+// while preserving structured JSON and search grounding quality.
+type AdkThinkingConfig = NonNullable<
+  NonNullable<ConstructorParameters<typeof LlmAgent>[0]["generateContentConfig"]>["thinkingConfig"]
+>;
+const LOW_THINKING_CONFIG: AdkThinkingConfig = {
+  thinkingLevel: "LOW" as AdkThinkingConfig["thinkingLevel"],
+};
+
 export type AgentFactory = () => LlmAgent;
 
 export const liveSummarizer: AgentFactory = () => new LlmAgent({
@@ -48,6 +60,7 @@ FORMAT:
 
 Raw draft thoughts:
 "${corrected(ctx)}"`,
+  generateContentConfig: { thinkingConfig: LOW_THINKING_CONFIG },
   outputKey: "summary",
   includeContents: "none",
 });
@@ -57,7 +70,7 @@ export const proofreader: AgentFactory = () => new LlmAgent({
   model: createGeminiModel(),
   instruction: (ctx) =>
     `${PROOFREAD_CORRECT_INSTRUCTION}\n\n${buildProofreadPrompt(ctx.state.get<string>("rawText") ?? "").contents}`,
-  generateContentConfig: { responseMimeType: "application/json" },
+  generateContentConfig: { responseMimeType: "application/json", thinkingConfig: LOW_THINKING_CONFIG },
   outputKey: "proofRaw",
   includeContents: "none",
 });
@@ -66,18 +79,33 @@ export const groundedSearcher: AgentFactory = () => new LlmAgent({
   name: "grounded_searcher",
   model: createGeminiModel(),
   instruction: [
-    "You are Meeker's senior personal research analyst.",
+    "You are Meeker's senior personal research analyst inside the Meeker iOS + Google Cloud voice-to-action assistant and AI Artifact Studio.",
     "Always use Google Search to gather up-to-date, accurate facts, figures, locations, dates, and comparisons.",
+    "Never confuse the Meeker app with Mary Meeker or Meeker, Colorado unless the user explicitly asks about Mary Meeker or Colorado.",
     "Deliver publication-quality GitHub-Flavored Markdown briefs that read like an executive memo — crisp headings, bold lead-in bullets, Markdown comparison tables when weighing options, blockquotes for standout insights, and concrete next steps.",
     "Follow the exact CONDENSED / DETAILED output format requested in the user prompt.",
   ].join(" "),
+  generateContentConfig: { thinkingConfig: LOW_THINKING_CONFIG },
   tools: [GOOGLE_SEARCH],
+});
+
+export const meekerSelfAnswerer: AgentFactory = () => new LlmAgent({
+  name: "meeker_self_answerer",
+  model: createGeminiModel(),
+  instruction: [
+    "You are Meeker, an iOS + Google Cloud voice-to-action personal assistant and AI Research & Artifact Studio.",
+    "Answer questions about Meeker's own capabilities accurately from the authoritative capability reference provided in the prompt.",
+    "Follow the user's exact formatting request (such as bulleted lists) and the exact CONDENSED / DETAILED output format.",
+  ].join(" "),
+  generateContentConfig: { thinkingConfig: LOW_THINKING_CONFIG },
+  includeContents: "default",
 });
 
 export const audioTranscriber: AgentFactory = () => new LlmAgent({
   name: "audio_transcriber",
   model: createGeminiModel(),
   instruction: `Transcribe the spoken audio verbatim. If multiple distinct speakers are talking, separate turns and prefix each turn with a speaker label ('Speaker 1: ...', 'Speaker 2: ...', or their spoken names). If only one person is speaking, transcribe verbatim without labels. Return only the transcribed speech with no markdown or commentary. If silent, return empty string.`,
+  generateContentConfig: { thinkingConfig: LOW_THINKING_CONFIG },
   includeContents: "none",
 });
 
@@ -85,6 +113,7 @@ export const memoryAnswerer: AgentFactory = () => new LlmAgent({
   name: "memory_answerer",
   model: createGeminiModel(),
   instruction: "You are Meeker's personal memory assistant. Based strictly on the user's past session memories provided in the prompt, answer their question clearly and concisely (1-2 sentences, suitable to be spoken aloud by Siri or shown on an iOS widget). If the memories don't contain the answer, say so briefly.",
+  generateContentConfig: { thinkingConfig: LOW_THINKING_CONFIG },
   includeContents: "default",
 });
 
@@ -101,7 +130,7 @@ Rules:
 - Keep headline under 60 characters so it fits cleanly on an iOS widget.
 - Return 2-4 crisp focus bullets highlighting top priorities, time-sensitive commitments, or calendar conflicts.
 - Never invent tasks or events not present in the input.`,
-  generateContentConfig: { responseMimeType: "application/json" },
+  generateContentConfig: { responseMimeType: "application/json", thinkingConfig: LOW_THINKING_CONFIG },
   includeContents: "default",
 });
 
@@ -144,6 +173,7 @@ Stream of thoughts (Active Recent Window):
 "${recentWindow(ctx)}"`,
   outputSchema: analyzeOutputSchema,
   outputKey: "planRaw",
+  generateContentConfig: { thinkingConfig: LOW_THINKING_CONFIG },
   includeContents: "none",
   disallowTransferToParent: true,
   disallowTransferToPeers: true,
@@ -152,11 +182,40 @@ Stream of thoughts (Active Recent Window):
 
 // ---- Runner & Bounded Backoff ----------------------------------------------
 
-export const nextAttempt = (attempt: number, statedDelayS: number | null): number | null =>
-  attempt >= 3 ? null : statedDelayS ?? 15 * attempt;
+export const DEFAULT_ASK_AGENT_TIMEOUT_MS = Number(process.env.ASK_AGENT_TIMEOUT_MS) || 35_000;
+
+export const nextAttempt = (attempt: number, statedDelayS: number | null): number | null => {
+  if (attempt >= 3) return null;
+  if (statedDelayS != null && Number.isFinite(statedDelayS) && statedDelayS > 0) {
+    return Math.min(12, Math.max(1, statedDelayS));
+  }
+  return attempt === 1 ? 2 : 5;
+};
 
 export const sessionService = new InMemorySessionService();
 export const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+class AgentAttemptTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Agent request timed out after ${timeoutMs}ms`);
+    this.name = "AgentAttemptTimeoutError";
+  }
+}
+
+async function runWithAttemptTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new AgentAttemptTimeoutError(timeoutMs)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export function classifyError(errEvent: { errorCode?: unknown; errorMessage?: unknown }) {
   const msg = String(errEvent.errorMessage || "");
@@ -170,9 +229,10 @@ export function classifyError(errEvent: { errorCode?: unknown; errorMessage?: un
 export async function askAgent(
   make: AgentFactory,
   input: string | any[],
-  options?: { userId?: string },
+  options?: { userId?: string; timeoutMs?: number },
 ): Promise<{ text: string; grounding?: any }> {
   const parts = typeof input === "string" ? [{ text: input }] : input;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_ASK_AGENT_TIMEOUT_MS;
   for (let attempt = 1; ; attempt++) {
     const agent = make();
     const runner = new Runner({ appName: "meeker", agent, sessionService, memoryService: getMemoryService() });
@@ -180,20 +240,34 @@ export async function askAgent(
     let grounding: any;
     let errEvent: any = null;
     const effectiveUserId = options?.userId || "local";
-    for await (const ev of runner.runEphemeral({
-      userId: effectiveUserId,
-      newMessage: { role: "user", parts },
-    })) {
-      emitAdkEvent(ev, effectiveUserId);
-      if (ev.errorCode && String(ev.errorCode).toUpperCase() !== "STOP") errEvent = ev;
-      const t = ev.content?.parts?.map((p: any) => p.text).filter(Boolean).join("") ?? "";
-      if (t) out = t;
-      if (ev.groundingMetadata?.groundingChunks?.length) {
-        grounding = ev.groundingMetadata;
-      } else if (ev.groundingMetadata && !grounding) {
-        grounding = ev.groundingMetadata;
+
+    const drain = async () => {
+      for await (const ev of runner.runEphemeral({
+        userId: effectiveUserId,
+        newMessage: { role: "user", parts },
+      })) {
+        emitAdkEvent(ev, effectiveUserId);
+        if (ev.errorCode && String(ev.errorCode).toUpperCase() !== "STOP") errEvent = ev;
+        const t = ev.content?.parts?.map((p: any) => p.text).filter(Boolean).join("") ?? "";
+        if (t) out = t;
+        if (ev.groundingMetadata?.groundingChunks?.length) {
+          grounding = ev.groundingMetadata;
+        } else if (ev.groundingMetadata && !grounding) {
+          grounding = ev.groundingMetadata;
+        }
       }
+    };
+
+    try {
+      await runWithAttemptTimeout(drain(), timeoutMs);
+    } catch (err: any) {
+      if (err instanceof AgentAttemptTimeoutError && attempt < 2) {
+        await sleep(1_500);
+        continue;
+      }
+      throw err;
     }
+
     if (!errEvent) return { text: out, grounding };
 
     const { msg, isQuota, isOverload, stated } = classifyError(errEvent);
@@ -203,15 +277,42 @@ export async function askAgent(
   }
 }
 
+/**
+ * Unified research entrypoint: answers Meeker self-knowledge queries directly in ~2s from
+ * Meeker's authoritative capability reference, and routes external queries through Google Search.
+ */
+export async function askResearchAgent(
+  query: string,
+  depth: ResearchDepth = "brief",
+  options?: { userId?: string; timeoutMs?: number },
+): Promise<{ text: string; grounding?: any; selfKnowledge?: boolean }> {
+  if (isMeekerSelfKnowledgeQuery(query)) {
+    const resp = await askAgent(
+      meekerSelfAnswerer,
+      buildMeekerSelfKnowledgePrompt(query, depth),
+      { ...options, timeoutMs: options?.timeoutMs ?? 25_000 },
+    );
+    return { ...resp, selfKnowledge: true };
+  }
+  const resp = await askAgent(
+    groundedSearcher,
+    buildResearchPrompt(query, depth),
+    options,
+  );
+  return { ...resp, selfKnowledge: false };
+}
+
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   process.env.GOOGLE_CLOUD_PROJECT ||= "meeker-selfcheck";
   process.env.GOOGLE_CLOUD_LOCATION ||= "global";
   (async () => {
-    assert.equal(nextAttempt(1, null), 15);
-    assert.equal(nextAttempt(2, null), 30);
+    assert.equal(nextAttempt(1, null), 2);
+    assert.equal(nextAttempt(2, null), 5);
     assert.equal(nextAttempt(3, null), null);
-    assert.equal(nextAttempt(1, 19), 19);
+    assert.equal(nextAttempt(1, 19), 12);
+    assert.equal(nextAttempt(1, 4), 4);
     assert.ok(liveSummarizer().canonicalModel instanceof Gemini);
+    assert.ok(meekerSelfAnswerer().canonicalModel instanceof Gemini);
     assert.equal(intentClassifier().canonicalBeforeModelCallbacks.length, 1);
     assert.ok(dailyBriefingSynthesizer().canonicalModel instanceof Gemini);
     console.log("agents self-check ✓");
