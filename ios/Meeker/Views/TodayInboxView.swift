@@ -54,7 +54,7 @@ struct TodayInboxView: View {
     private func rawItems(for target: Bucket) -> [ActionItem] {
         switch target {
         case .review:
-            return visibleActions.filter { $0.status == .pending }
+            return visibleActions.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }
         case .tasks:
             return visibleActions.filter { $0.kind == .task && $0.status != .completed && $0.status != .undone }
         case .events:
@@ -664,8 +664,9 @@ struct TodayInboxView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.78)
                 Spacer()
-                if briefing.pendingApprovalsCount > 0 {
-                    Text("\(briefing.pendingApprovalsCount) to review")
+                let reviewCount = rawItems(for: .review).count
+                if reviewCount > 0 {
+                    Text("\(reviewCount) to review")
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)

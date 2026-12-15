@@ -112,6 +112,7 @@ final class MeekerAppModel {
     private var lastPlannedText = ""
     private var lastSyncedTranscript = ""
     private var transcriptAtRecordingStart = ""
+    private var isFinalizingRecording = false
     private var autoExecutingIds = Set<String>()
 
     /// Reads the optional default Cloud Run URL injected at build time from `ios/Config/Local.xcconfig`
@@ -239,11 +240,32 @@ final class MeekerAppModel {
         await removeAppleItem(kind: item.kind, identifier: item.appleEventId)
     }
 
+    private func reconcileBriefingPendingCount(_ briefing: inout DailyBriefing) {
+        let awaitingReview = pendingCount
+        briefing.pendingApprovalsCount = awaitingReview
+        let lower = briefing.headline.lowercased()
+        if awaitingReview == 0 && (lower.contains("ready to approve") || lower.contains("waiting for review") || lower.contains("ready to review")) {
+            if let nextEvent = briefing.upcomingEvents.first {
+                briefing.headline = "Up next: \(nextEvent.title)"
+            } else if !briefing.priorityTasks.isEmpty {
+                let count = briefing.priorityTasks.count
+                briefing.headline = "\(count) focus task\(count == 1 ? "" : "s") on deck"
+            } else {
+                briefing.headline = "All clear — tap the mic to capture a thought"
+            }
+        }
+    }
+
     private func syncLocalBriefingWithCurrentActions(removedTitle: String? = nil) {
         if dailyBriefing != nil {
             var temp = SharedStore.PersistedState(actionItems: actionItems, dailyBriefing: dailyBriefing)
             SharedStore.pruneDailyBriefing(in: &temp, removedTitle: removedTitle)
-            dailyBriefing = temp.dailyBriefing
+            if var pruned = temp.dailyBriefing {
+                reconcileBriefingPendingCount(&pruned)
+                dailyBriefing = pruned
+            } else {
+                dailyBriefing = nil
+            }
         } else {
             buildLocalBriefingFallback(persist: false)
         }
@@ -254,7 +276,7 @@ final class MeekerAppModel {
     }
 
     var pendingCount: Int {
-        actionItems.filter { $0.status == .pending }.count
+        actionItems.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }.count
     }
 
     // MARK: - Lifecycle & Sync
@@ -389,7 +411,24 @@ final class MeekerAppModel {
             if merged.appleEventId == nil {
                 merged.appleEventId = existing?.appleEventId
             }
-            replaceItem(merged)
+            if existing == nil,
+               let provisionalIdx = actionItems.firstIndex(where: { local in
+                   local.sessionId == remoteItem.sessionId
+                       && local.kind == remoteItem.kind
+                       && local.requestedArtifact == remoteItem.requestedArtifact
+                       && local.status == .pending
+                       && local.externalId == nil
+                       && !local.isAnyBackgroundJobActive
+                       && !pendingMutations.contains(where: { $0.itemId == local.id })
+                       && PlanMerger.isSameItem(local, remoteItem)
+               }) {
+                if merged.appleEventId == nil {
+                    merged.appleEventId = actionItems[provisionalIdx].appleEventId
+                }
+                actionItems[provisionalIdx] = merged
+            } else {
+                replaceItem(merged)
+            }
             refreshLocalConflicts()
             syncLocalBriefingWithCurrentActions()
             persistAndReloadWidgets()
@@ -1146,6 +1185,15 @@ final class MeekerAppModel {
     }
 
     private func finishStoppedRecording(recordedWavURL: URL?) async {
+        // Cancel any in-flight mid-speech preview pipeline so stale fragments cannot race
+        // with final audio transcription, proofreading, or post-stop auto-execution.
+        isFinalizingRecording = true
+        debounceTask?.cancel()
+        activePipelineTask?.cancel()
+        pendingSince = nil
+        pipelineGeneration += 1
+        defer { isFinalizingRecording = false }
+
         try? await Task.sleep(for: .milliseconds(250))
 
         let afterStop = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1157,7 +1205,8 @@ final class MeekerAppModel {
 
         if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             await proofreadOnStop()
-            await runPipelineNow()
+            isFinalizingRecording = false
+            await runPipelineNow(forcePlan: true)
         } else if pendingRetryAudioURL == nil {
             showToast("No speech detected — check microphone permission or speak closer.")
         }
@@ -1168,7 +1217,7 @@ final class MeekerAppModel {
         await transcribeCapturedAudioInCloud(fileURL: url)
         if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             await proofreadOnStop()
-            await runPipelineNow()
+            await runPipelineNow(forcePlan: true)
         }
     }
 
@@ -1307,6 +1356,7 @@ final class MeekerAppModel {
             return
         }
 
+        guard !isFinalizingRecording else { return }
         guard trimmed.count >= 4, trimmed != lastSentText else { return }
         if pendingSince == nil { pendingSince = Date() }
         let waited = Date().timeIntervalSince(pendingSince ?? Date())
@@ -1339,12 +1389,13 @@ final class MeekerAppModel {
 
         let task = Task { [weak self] in
             guard let self else { return }
-            let isPureAppendWhileRecording = self.speech.isRecording
+            let startedWhileRecording = self.speech.isRecording
+            let isPureAppendWhileRecording = startedWhileRecording
                 && !self.lastPlannedText.isEmpty
                 && trimmed.hasPrefix(self.lastPlannedText)
                 && (trimmed.count - self.lastPlannedText.count) < 15
             let withPlan = forcePlan || self.activeSessionItems.isEmpty || (trimmed != self.lastPlannedText && !isPureAppendWhileRecording)
-            let reconcileEdits = !self.speech.isRecording && !self.lastPlannedText.isEmpty && trimmed != self.lastPlannedText
+            let reconcileEdits = !startedWhileRecording && !self.lastPlannedText.isEmpty && trimmed != self.lastPlannedText
 
             self.busySummary = true
             self.busyPlan = withPlan
@@ -1380,7 +1431,9 @@ final class MeekerAppModel {
                         }
                         self.lastSyncedTranscript = trimmed
                         self.upsertActiveSessionRecord(rawText: trimmed)
-                        await self.runAutonomyPassIfNeeded()
+                        if !startedWhileRecording && !self.speech.isRecording && !self.isFinalizingRecording {
+                            await self.runAutonomyPassIfNeeded()
+                        }
                         self.refreshLocalConflicts()
                         self.syncLocalBriefingWithCurrentActions()
                         self.persistAndReloadWidgets()
@@ -1429,7 +1482,9 @@ final class MeekerAppModel {
             self.busySummary = false
             self.busyPlan = false
             self.upsertActiveSessionRecord(rawText: trimmed)
-            await self.runAutonomyPassIfNeeded()
+            if !startedWhileRecording && !self.speech.isRecording && !self.isFinalizingRecording {
+                await self.runAutonomyPassIfNeeded()
+            }
             self.refreshLocalConflicts()
             self.syncLocalBriefingWithCurrentActions()
             self.persistAndReloadWidgets()
@@ -1684,8 +1739,12 @@ final class MeekerAppModel {
 
     private func runAutonomyPassIfNeeded() async {
         guard preferences.autonomyMode != .manual else { return }
+        // Never auto-execute half-spoken fragments while the microphone is still open or finalizing.
+        guard !speech.isRecording, !isFinalizingRecording else { return }
         for item in activeSessionItems {
             guard !autoExecutingIds.contains(item.id),
+                  !inFlightActionIds.contains(item.id),
+                  !item.isAnyBackgroundJobActive,
                   AutonomyGate.isAutoExecutable(item, mode: preferences.autonomyMode, allowUncertain: preferences.allowUncertain)
             else { continue }
             autoExecutingIds.insert(item.id)
@@ -1727,6 +1786,10 @@ final class MeekerAppModel {
             // to a quick text search!
             if item.kind == .searchQuery {
                 guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+                if item.isAnyBackgroundJobActive && item.status != .failed {
+                    showToast("Already generating \"\(item.title)\" in background.")
+                    return
+                }
                 if preferences.enableCompletionNotifications {
                     Task { await MeekerNotificationManager.shared.requestAuthorizationIfNeeded() }
                 }
@@ -1749,11 +1812,10 @@ final class MeekerAppModel {
                 }
                 if effectiveArtifact == .sheet && (!item.hasCompletedGoogleSheet || item.status == .failed) && !item.isGeneratingGoogleSheet {
                     do {
-                        if (item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && !item.hasCompletedGoogleSheet {
-                            _ = try await startStandaloneGoogleSheet(query: item.title)
-                        } else {
-                            try await startGoogleSheet(for: item, force: item.status == .failed || item.hasCompletedGoogleSheet)
-                        }
+                        try await startGoogleSheet(
+                            for: item,
+                            force: item.status == .failed || item.hasCompletedGoogleSheet
+                        )
                     } catch {
                         showToast("Google Sheet: \(error.localizedDescription)")
                     }
@@ -2585,22 +2647,8 @@ final class MeekerAppModel {
 
     private func warmCachedReportsForResearchItems() {
         var idsToWarm: [String] = []
-        for item in actionItems where item.kind == .searchQuery && item.status != .dismissed && item.status != .undone {
-            let briefId = Self.briefSlidesReportId(for: item.id)
-            if whitePaperReports[briefId] == nil {
-                idsToWarm.append(briefId)
-            }
-            let briefSheetId = Self.briefSheetReportId(for: item.id)
-            if whitePaperReports[briefSheetId] == nil {
-                idsToWarm.append(briefSheetId)
-            }
-            let briefInfoId = Self.briefInfographicReportId(for: item.id)
-            if whitePaperReports[briefInfoId] == nil {
-                idsToWarm.append(briefInfoId)
-            }
-            if let wpId = item.whitePaperId, whitePaperReports[wpId] == nil {
-                idsToWarm.append(wpId)
-            }
+        for idx in actionItems.indices {
+            warmCachedReports(for: actionItems[idx], into: &idsToWarm)
         }
         guard !idsToWarm.isEmpty else { return }
         warmCacheTask?.cancel()
@@ -2608,9 +2656,34 @@ final class MeekerAppModel {
             guard let self else { return }
             let loaded = await self.wpCache.warmReportsInBackground(reportIds: idsToWarm)
             guard !Task.isCancelled, !loaded.isEmpty else { return }
-            for (id, report) in loaded where self.whitePaperReports[id] == nil {
-                self.whitePaperReports[id] = report
-            }
+            self.applyWarmedCachedReports(loaded)
+        }
+    }
+
+    @inline(never)
+    private func warmCachedReports(for item: ActionItem, into idsToWarm: inout [String]) {
+        guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else { return }
+        let briefId = Self.briefSlidesReportId(for: item.id)
+        if whitePaperReports.index(forKey: briefId) == nil {
+            idsToWarm.append(briefId)
+        }
+        let briefSheetId = Self.briefSheetReportId(for: item.id)
+        if whitePaperReports.index(forKey: briefSheetId) == nil {
+            idsToWarm.append(briefSheetId)
+        }
+        let briefInfoId = Self.briefInfographicReportId(for: item.id)
+        if whitePaperReports.index(forKey: briefInfoId) == nil {
+            idsToWarm.append(briefInfoId)
+        }
+        if let wpId = item.whitePaperId, whitePaperReports.index(forKey: wpId) == nil {
+            idsToWarm.append(wpId)
+        }
+    }
+
+    @inline(never)
+    private func applyWarmedCachedReports(_ loaded: [String: WhitePaperReport]) {
+        for (id, report) in loaded where whitePaperReports.index(forKey: id) == nil {
+            whitePaperReports[id] = report
         }
     }
 
@@ -3267,6 +3340,13 @@ final class MeekerAppModel {
                     )
                 }
             } else {
+                // If this item has a queued offline `.create` mutation (not yet persisted to Firestore),
+                // flush it best-effort first so `POST /api/research/infographic` finds & reuses `item.id` in place.
+                if let pendingCreate = pendingMutations.first(where: { $0.itemId == item.id && $0.kind == .create }) {
+                    if (try? await performAuthedCloudCall({ try await self.api.createAction(item) })) != nil {
+                        pendingMutations.removeAll { $0.id == pendingCreate.id }
+                    }
+                }
                 updated = try await performAuthedCloudCall {
                     try await self.api.startStandaloneInfographic(
                         query: item.title,
@@ -3589,11 +3669,12 @@ final class MeekerAppModel {
         return whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId)
     }
 
-    /// Generates an executive multi-tab Google Sheet from a White Paper or Research Brief (with live formulas).
+    /// Generates an executive multi-tab Google Sheet from a White Paper, Research Brief, or fresh Capture item.
     func startGoogleSheet(
         for item: ActionItem,
         report: WhitePaperReport? = nil,
         style: ReportStyle? = nil,
+        freshDataQuery: String? = nil,
         force: Bool = false
     ) async throws {
         if preferences.enableCompletionNotifications {
@@ -3612,18 +3693,35 @@ final class MeekerAppModel {
         let isStandaloneBrief = (report == nil || report?.status != .completed)
         let targetReportId = isStandaloneBrief ? Self.briefSheetReportId(for: item.id) : report!.id
 
+        let completedReportMd = (report?.status == .completed)
+            ? report?.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        let detailedAnswerMd = item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSubstantiveResearch = (completedReportMd?.isEmpty == false)
+            || ((detailedAnswerMd?.count ?? 0) >= 40)
+        let trimmedFreshQuery = freshDataQuery?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveFreshQuery: String? = (trimmedFreshQuery?.isEmpty == false)
+            ? trimmedFreshQuery
+            : (hasSubstantiveResearch ? nil : item.title)
+
         let fallbackSeed: WhitePaperReport = {
             if let existing = report, existing.status == .completed,
                !existing.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return existing
             }
-            let bodyMd = [
-                item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
-                item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
-                item.notes.trimmingCharacters(in: .whitespacesAndNewlines),
-            ]
-            .compactMap { $0 }
-            .first(where: { !$0.isEmpty }) ?? item.title
+            // NEVER fall back to `item.notes` when `effectiveFreshQuery != nil`: short deliverable briefs
+            // passed as markdown trick the backend into skipping live Google Search grounding!
+            let bodyMd: String
+            if hasSubstantiveResearch {
+                bodyMd = [
+                    detailedAnswerMd,
+                    item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                ]
+                .compactMap { $0 }
+                .first(where: { !$0.isEmpty }) ?? ""
+            } else {
+                bodyMd = ""
+            }
             let wc = max(1, bodyMd.split(whereSeparator: \.isWhitespace).count)
             return WhitePaperReport(
                 id: targetReportId,
@@ -3631,9 +3729,9 @@ final class MeekerAppModel {
                 actionItemId: item.id,
                 query: item.title,
                 title: item.title,
-                abstract: item.condensedAnswer ?? String(bodyMd.prefix(280)),
-                markdown: bodyMd,
-                sources: item.sources ?? [],
+                abstract: hasSubstantiveResearch ? (item.condensedAnswer ?? String(bodyMd.prefix(280))) : "",
+                markdown: hasSubstantiveResearch ? bodyMd : "",
+                sources: hasSubstantiveResearch ? (item.sources ?? []) : [],
                 style: chosenStyle,
                 status: .completed,
                 stageLabel: "Complete",
@@ -3646,14 +3744,17 @@ final class MeekerAppModel {
         // Immediate optimistic in-progress update so BOTH ResearchReportSheet and ActionItemCard flip instantaneously
         let previousReport = whitePaperReports[targetReportId]
         let previousItem = actionItems.first(where: { $0.id == item.id })
+        let initialSheetStatus: WhitePaperSheetStatus = effectiveFreshQuery != nil ? .researching : .queued
         var optimisticReport = previousReport ?? fallbackSeed
-        optimisticReport.googleSheetStatus = .queued
+        optimisticReport.googleSheetStatus = initialSheetStatus
         optimisticReport.googleSheetProgress = 6
-        optimisticReport.googleSheetStage = "Starting Google Sheets Studio..."
+        optimisticReport.googleSheetStage = effectiveFreshQuery != nil
+            ? "Gathering verified data via Google Search..."
+            : "Starting Google Sheets Studio..."
         optimisticReport.googleSheetError = nil
         whitePaperReports[targetReportId] = optimisticReport
         if var optItem = previousItem {
-            optItem.googleSheetStatus = .queued
+            optItem.googleSheetStatus = initialSheetStatus
             optItem.googleSheetProgress = 6
             optItem.error = nil
             if optItem.status == .failed { optItem.status = .pending }
@@ -3665,6 +3766,7 @@ final class MeekerAppModel {
                 try await self.api.startWhitePaperGoogleSheet(
                     reportId: targetReportId,
                     style: chosenStyle,
+                    freshDataQuery: effectiveFreshQuery,
                     force: force,
                     fallbackReport: fallbackSeed
                 )
@@ -3676,7 +3778,11 @@ final class MeekerAppModel {
             }
             if updated.isGeneratingGoogleSheet {
                 MeekerHaptics.lightTap()
-                showToast("Building structured Google Sheet with formulas...")
+                showToast(
+                    effectiveFreshQuery != nil
+                        ? "Researching data & building Google Sheet..."
+                        : "Building structured Google Sheet with formulas..."
+                )
                 startPollingGoogleSheet(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
             } else if updated.hasCompletedGoogleSheet {
                 MeekerHaptics.actionApproved()
@@ -3695,7 +3801,11 @@ final class MeekerAppModel {
     }
 
     /// Launches a standalone grounded data-research + multi-tab Google Sheet job ("find me this data & make a sheet").
-    func startStandaloneGoogleSheet(query: String, style: ReportStyle? = nil) async throws -> ActionItem {
+    func startStandaloneGoogleSheet(
+        query: String,
+        style: ReportStyle? = nil,
+        actionItemId: String? = nil
+    ) async throws -> ActionItem {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw MeekerAPIError.httpError(400, "Enter a topic or dataset to research.")
@@ -3713,7 +3823,11 @@ final class MeekerAppModel {
         }
         let chosenStyle = style ?? preferences.reportStyle
         let result = try await performAuthedCloudCall {
-            try await self.api.startStandaloneGoogleSheet(query: trimmed, style: chosenStyle)
+            try await self.api.startStandaloneGoogleSheet(
+                query: trimmed,
+                style: chosenStyle,
+                actionItemId: actionItemId
+            )
         }
         replaceItem(result.item)
         applyBriefSheetReport(result.report, itemId: result.item.id)
@@ -4620,14 +4734,22 @@ final class MeekerAppModel {
     }
 
     func approveAllPending() async -> Int {
-        let pending = actionItems.filter { $0.status == .pending }
+        let pending = actionItems.filter {
+            $0.status == .pending && !$0.isAnyBackgroundJobActive && !inFlightActionIds.contains($0.id)
+        }
         guard !pending.isEmpty else { return 0 }
         var approvedCount = 0
         for item in pending {
-            await approveAction(item)
+            guard let live = actionItems.first(where: { $0.id == item.id }),
+                  live.status == .pending,
+                  !live.isAnyBackgroundJobActive,
+                  !inFlightActionIds.contains(live.id) else { continue }
+            await approveAction(live)
             approvedCount += 1
         }
-        showToast("Approved \(approvedCount) item\(approvedCount == 1 ? "" : "s")")
+        if approvedCount > 0 {
+            showToast("Approved \(approvedCount) item\(approvedCount == 1 ? "" : "s")")
+        }
         return approvedCount
     }
 
@@ -4880,7 +5002,12 @@ final class MeekerAppModel {
                 }
                 var temp = SharedStore.PersistedState(actionItems: actionItems, dailyBriefing: briefing)
                 SharedStore.pruneDailyBriefing(in: &temp)
-                dailyBriefing = temp.dailyBriefing
+                if var pruned = temp.dailyBriefing {
+                    reconcileBriefingPendingCount(&pruned)
+                    dailyBriefing = pruned
+                } else {
+                    dailyBriefing = nil
+                }
                 persistAndReloadWidgets()
                 return
             }
@@ -5524,14 +5651,29 @@ final class MeekerAppModel {
 
     // MARK: - Native Apple Reminders (EventKit-Authoritative Read/Write & Two-Way Sync)
 
-    /// Apple Reminders not already mirrored by an active Meeker cloud task (prevents duplicate cards).
+    private static func normalizedTaskDedupeKey(_ title: String) -> String {
+        let cleaned = title.lowercased().map { ($0.isLetter || $0.isNumber || $0.isWhitespace) ? $0 : Character(" ") }
+        return String(cleaned).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Apple Reminders not already mirrored by an active Meeker cloud task (prevents duplicate cards
+    /// both by exact EventKit ID and by normalized title across iCloud-synced Apple devices).
     var unlinkedAppleReminders: [AppleReminderItem] {
-        let linkedIds = Set(
-            actionItems
-                .filter { $0.kind == .task && $0.status != .dismissed && $0.status != .undone }
-                .compactMap(\.appleEventId)
+        let activeTasks = actionItems.filter {
+            $0.kind == .task && $0.status != .dismissed && $0.status != .undone
+        }
+        let linkedIds = Set(activeTasks.compactMap(\.appleEventId))
+        let openMeekerTaskTitles = Set(
+            activeTasks
+                .filter { $0.status != .completed }
+                .map { Self.normalizedTaskDedupeKey($0.title) }
+                .filter { !$0.isEmpty }
         )
-        return appleReminders.filter { !$0.isCompleted && !linkedIds.contains($0.id) }
+        return appleReminders.filter { reminder in
+            guard !reminder.isCompleted, !linkedIds.contains(reminder.id) else { return false }
+            let key = Self.normalizedTaskDedupeKey(reminder.title)
+            return key.isEmpty || !openMeekerTaskTitles.contains(key)
+        }
     }
 
     /// Returns true if a reminder belongs in the default "Today" day-to-day focus view
@@ -5820,7 +5962,19 @@ final class MeekerAppModel {
     private func mergeSessionActionItems(incoming: [ActionItem]) {
         let otherSessions = actionItems.filter { $0.sessionId != activeSessionId }
         let currentSession = actionItems.filter { $0.sessionId == activeSessionId }
-        let mergedCurrent = PlanMerger.merge(incoming: incoming, previous: currentSession)
+        var mergedCurrent = PlanMerger.merge(incoming: incoming, previous: currentSession)
+        // Preserve any in-progress cloud studio job whose status is still `.pending`
+        // so streaming provisional `plan` frames never drop or duplicate it.
+        for activeJob in currentSession where activeJob.status == .pending && activeJob.isAnyBackgroundJobActive {
+            if let idx = mergedCurrent.firstIndex(where: {
+                $0.id == activeJob.id
+                    || ($0.kind == activeJob.kind && $0.requestedArtifact == activeJob.requestedArtifact && PlanMerger.isSameItem($0, activeJob))
+            }) {
+                mergedCurrent[idx] = activeJob
+            } else {
+                mergedCurrent.append(activeJob)
+            }
+        }
         actionItems = mergedCurrent + otherSessions
     }
 
@@ -5864,7 +6018,7 @@ final class MeekerAppModel {
         let hour = Calendar.current.component(.hour, from: Date())
         let greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening"
         let active = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
-        let pending = active.filter { $0.status == .pending }
+        let pending = active.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }
         let upcoming = active.filter { $0.kind == .calendarEvent }.sorted { ($0.start ?? "") < ($1.start ?? "") }
         let tasks = active.filter { $0.kind == .task && $0.status != .completed }.sorted { ($0.dueDate ?? "9999") < ($1.dueDate ?? "9999") }
 

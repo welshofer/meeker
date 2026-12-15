@@ -487,7 +487,7 @@ public final class SharedStore: @unchecked Sendable {
         let active = state.actionItems.filter { $0.status != .dismissed && $0.status != .undone }
 
         let pending = active
-            .filter { $0.status == .pending }
+            .filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }
             .sorted {
                 if $0.explicitCommand != $1.explicitCommand { return $0.explicitCommand && !$1.explicitCommand }
                 return $0.updatedAt > $1.updatedAt

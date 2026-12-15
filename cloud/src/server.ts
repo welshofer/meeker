@@ -236,7 +236,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.3.0",
+  version: "2.3.1",
   store: store.backend,
   firebaseReady,
   decisionsApiEnabled: isDecisionsApiEnabled(),
@@ -256,7 +256,7 @@ app.get("/api/openapi.json", (_req, res) => { res.json(buildOpenApiSpec(MODEL));
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.3.0",
+    version: "2.3.1",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -1556,25 +1556,33 @@ api.post("/research/infographic", aiRateLimit, async (req, res) => {
       ? safeSeg(data.actionItemId, `info_${crypto.randomUUID().slice(0, 12)}`)
       : `info_${crypto.randomUUID().slice(0, 12)}`;
     const existingItem = await store.getActionItem(userId, actionItemId).catch(() => null);
-    const actionItem = existingItem ?? await store.upsertActionItem({
-      id: actionItemId,
-      userId,
-      sessionId: "infographic-studio",
-      kind: "searchQuery",
-      title: data.query.trim(),
-      notes: `${orientLabel} Infographic`,
-      status: "pending",
-      requestedArtifact: "infographic",
-      requestedInfographicOrientation: orientation,
-      deliverableInstructions: data.instructions,
-      infographicStatus: "researching",
-      infographicProgress: 6,
-      infographicOrientation: orientation,
-      uncertain: false,
-      explicitCommand: true,
-      createdAt: now,
-      updatedAt: now,
-    });
+    const actionItem = existingItem
+      ? (await store.updateActionItem(userId, actionItemId, {
+          infographicStatus: "researching",
+          infographicProgress: 6,
+          infographicOrientation: orientation,
+          ...(data.instructions ? { deliverableInstructions: data.instructions } : {}),
+          error: undefined,
+        })) ?? existingItem
+      : await store.upsertActionItem({
+          id: actionItemId,
+          userId,
+          sessionId: "infographic-studio",
+          kind: "searchQuery",
+          title: data.query.trim(),
+          notes: `${orientLabel} Infographic`,
+          status: "pending",
+          requestedArtifact: "infographic",
+          requestedInfographicOrientation: orientation,
+          deliverableInstructions: data.instructions,
+          infographicStatus: "researching",
+          infographicProgress: 6,
+          infographicOrientation: orientation,
+          uncertain: false,
+          explicitCommand: true,
+          createdAt: now,
+          updatedAt: now,
+        });
     emitUserSyncEvent(userId, { type: "action_upsert", item: actionItem });
     const report = await startStandaloneInfographic({
       store,
@@ -1705,16 +1713,23 @@ api.post("/research/reports/:reportId/refine", aiRateLimit, async (req, res) => 
   }
 });
 
+const OptionalMarkdownFallbackSchema = FallbackWhitePaperSchema.extend({
+  markdown: z.string().max(200_000).optional(),
+  wordCount: z.number().int().min(0).max(200_000).optional(),
+});
+
 const GoogleSheetSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  freshDataQuery: z.string().max(MAX_QUERY_CHARS).optional(),
   accessToken: z.string().min(10).optional(),
   force: z.boolean().optional(),
-  fallbackReport: FallbackWhitePaperSchema.optional(),
+  fallbackReport: OptionalMarkdownFallbackSchema.optional(),
 });
 
 const StandaloneGoogleSheetSchema = z.object({
   query: z.string().min(2).max(MAX_QUERY_CHARS),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  actionItemId: z.string().max(120).optional(),
   accessToken: z.string().min(10).optional(),
 });
 
@@ -1731,6 +1746,7 @@ api.post("/research/reports/:reportId/google-sheet", aiRateLimit, async (req, re
     return;
   }
   const reportId = safeSeg(req.params.reportId, "sheet");
+  const trimmedFreshDataQuery = data.freshDataQuery?.trim() || undefined;
   try {
     const report = await startGoogleSheetJob({
       store,
@@ -1738,6 +1754,7 @@ api.post("/research/reports/:reportId/google-sheet", aiRateLimit, async (req, re
       reportId,
       googleAccessToken: token,
       style: data.style,
+      freshDataQuery: trimmedFreshDataQuery,
       force: data.force,
       fallbackReport: data.fallbackReport
         ? {
@@ -1745,7 +1762,7 @@ api.post("/research/reports/:reportId/google-sheet", aiRateLimit, async (req, re
             query: data.fallbackReport.query || data.fallbackReport.title,
             title: data.fallbackReport.title,
             abstract: data.fallbackReport.abstract || "",
-            markdown: data.fallbackReport.markdown,
+            markdown: data.fallbackReport.markdown || "",
             sources: data.fallbackReport.sources || [],
           }
         : undefined,
@@ -1773,41 +1790,56 @@ api.post("/research/google-sheet", aiRateLimit, async (req, res) => {
   }
   try {
     const now = new Date().toISOString();
-    const actionItemId = `sheet_${crypto.randomUUID().slice(0, 12)}`;
+    const trimmedQuery = data.query.trim();
+    const requestedItemId = data.actionItemId?.trim();
+    const actionItemId = requestedItemId
+      ? safeSeg(requestedItemId, `sheet_${crypto.randomUUID().slice(0, 12)}`)
+      : `sheet_${crypto.randomUUID().slice(0, 12)}`;
     const reportId = briefSheetReportIdForItem(actionItemId);
-    const createdItem = await store.upsertActionItem({
-      id: actionItemId,
-      userId,
-      sessionId: "sheets-studio",
-      kind: "searchQuery",
-      title: data.query.trim(),
-      notes: "Data research & Google Sheet queued via Sheets Studio",
-      status: "pending",
-      googleSheetStatus: "researching",
-      googleSheetProgress: 6,
-      uncertain: false,
-      explicitCommand: true,
-      createdAt: now,
-      updatedAt: now,
-    });
-    emitUserSyncEvent(userId, { type: "action_upsert", item: createdItem });
+    const existingItem = requestedItemId
+      ? await store.getActionItem(userId, actionItemId).catch(() => null)
+      : null;
+    const targetItem = existingItem
+      ? (await store.updateActionItem(userId, actionItemId, {
+          googleSheetStatus: "researching",
+          googleSheetProgress: 6,
+          error: undefined,
+        })) ?? existingItem
+      : await store.upsertActionItem({
+          id: actionItemId,
+          userId,
+          sessionId: "sheets-studio",
+          kind: "searchQuery",
+          title: trimmedQuery,
+          notes: "Data research & Google Sheet queued via Sheets Studio",
+          status: "pending",
+          requestedArtifact: "sheet",
+          googleSheetStatus: "researching",
+          googleSheetProgress: 6,
+          uncertain: false,
+          explicitCommand: true,
+          createdAt: now,
+          updatedAt: now,
+        });
+    emitUserSyncEvent(userId, { type: "action_upsert", item: targetItem });
+    const existingDetail = (targetItem.detailedAnswer || "").trim();
     const report = await startGoogleSheetJob({
       store,
       userId,
       reportId,
       googleAccessToken: token,
       style: data.style,
-      freshDataQuery: data.query.trim(),
+      freshDataQuery: trimmedQuery,
       fallbackReport: {
-        actionItemId,
-        query: data.query.trim(),
-        title: data.query.trim(),
-        abstract: "",
-        markdown: "",
-        sources: [],
+        actionItemId: targetItem.id,
+        query: trimmedQuery,
+        title: targetItem.title || trimmedQuery,
+        abstract: targetItem.condensedAnswer || "",
+        markdown: existingDetail.length >= 40 ? existingDetail : "",
+        sources: targetItem.sources || [],
       },
     });
-    res.status(202).json({ ok: true, item: createdItem, report });
+    res.status(202).json({ ok: true, item: targetItem, report });
   } catch (error: any) {
     const msg = String(error?.message || "Could not start standalone Google Sheet research");
     console.warn(`[google-sheet] Standalone start failed (user=${userId}):`, msg);
@@ -2737,6 +2769,30 @@ api.post("/execute", async (req, res) => {
   }
 });
 
+const IN_PROGRESS_STUDIO_STATUSES = new Set([
+  "queued",
+  "planning",
+  "researching",
+  "writing",
+  "illustrating",
+  "packaging",
+  "structuring",
+  "building",
+  "rendering",
+  "synthesizing",
+  "encoding",
+]);
+
+function isActionBackgroundJobActive(item: ActionItemRecord): boolean {
+  return (
+    (item.whitePaperStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.whitePaperStatus)) ||
+    (item.googleSlidesStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.googleSlidesStatus)) ||
+    (item.googleSheetStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.googleSheetStatus)) ||
+    (item.infographicStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.infographicStatus)) ||
+    (item.fullAudioStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.fullAudioStatus))
+  );
+}
+
 // Daily Briefing (synthesizes schedule, tasks, conflicts, and pending approvals)
 api.get("/daily-briefing", aiRateLimit, async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -2749,7 +2805,7 @@ api.get("/daily-briefing", aiRateLimit, async (req, res) => {
     const greeting = localGreetingForTimeZone(now, prefs.timeZone);
 
     const active = items.filter(i => i.status !== "dismissed" && i.status !== "undone");
-    const pendingApprovals = active.filter(i => i.status === "pending");
+    const pendingApprovals = active.filter(i => i.status === "pending" && !isActionBackgroundJobActive(i));
     const upcomingEvents = active
       .filter(i => i.kind === "calendarEvent")
       .sort((a, b) => (a.start || "").localeCompare(b.start || ""))

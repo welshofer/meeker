@@ -99,6 +99,11 @@ private struct DuoHingeProbeRepresentable: UIViewRepresentable {
 
 // MARK: - Native Adaptive Duo Split Container (iOS 27.1+ ArrangementView + iOS 18–26 Fallback)
 
+private struct _DuoPaneHost<Content: View>: View {
+    let build: () -> Content
+    var body: some View { build() }
+}
+
 /// Renders a two-pane adaptive layout tailored for unfolded iPhone Duo landscape (and wide iPad canvases)
 /// while keeping a clean single-column stacked layout on compact cover screens and tall portrait layouts.
 ///
@@ -146,7 +151,7 @@ struct DuoSplitContainer<Primary: View, Secondary: View, Compact: View>: View {
             let useSplit = (horizontalSizeClass == .regular && (isLandscapeWide || isUltraWide)) || isLandscapeWide
 
             if !useSplit {
-                compact()
+                _DuoPaneHost(build: compact)
                     .frame(width: geo.size.width, height: geo.size.height)
             } else if supportsTabletopFlip && hingePosture == .partiallyOpen && geo.size.width > geo.size.height {
                 // Ergonomic half-folded tabletop pose: visual content (transcript/actions) on upper half,
@@ -162,9 +167,9 @@ struct DuoSplitContainer<Primary: View, Secondary: View, Compact: View>: View {
         let clampedRatio = min(0.48, max(0.35, primaryRatio))
         let leftWidth = max(290, floor((size.width - spacing) * clampedRatio))
         return HStack(alignment: .top, spacing: spacing) {
-            primary()
+            _DuoPaneHost(build: primary)
                 .frame(width: leftWidth, height: size.height)
-            secondary()
+            _DuoPaneHost(build: secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: size.width, height: size.height)
@@ -173,9 +178,9 @@ struct DuoSplitContainer<Primary: View, Secondary: View, Compact: View>: View {
     private func tabletopSplit(size: CGSize) -> some View {
         let lowerHeight = max(230, floor((size.height - spacing) * 0.46))
         return VStack(spacing: spacing) {
-            secondary()
+            _DuoPaneHost(build: secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            primary()
+            _DuoPaneHost(build: primary)
                 .frame(maxWidth: .infinity)
                 .frame(height: lowerHeight)
         }

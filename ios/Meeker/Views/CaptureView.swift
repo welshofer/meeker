@@ -917,7 +917,7 @@ struct CaptureView: View {
 
     private var extractedActionsSection: some View {
         let sessionItems = model.activeSessionItems
-        let pendingItems = sessionItems.filter { $0.status == .pending }
+        let pendingItems = sessionItems.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }
         let eventCount = sessionItems.filter { $0.kind == .calendarEvent }.count
         let taskCount = sessionItems.filter { $0.kind == .task }.count
         let researchCount = sessionItems.filter { $0.kind == .searchQuery }.count

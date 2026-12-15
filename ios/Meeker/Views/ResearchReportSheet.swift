@@ -227,6 +227,11 @@ extension MarkdownUI.Theme {
 
 // MARK: - Full-Screen Research Report Sheet with PDF Export & Quick Look
 
+private struct _IsolatedSection<Content: View>: View {
+    @ViewBuilder let build: () -> Content
+    var body: some View { build() }
+}
+
 struct ResearchReportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -300,122 +305,220 @@ struct ResearchReportSheet: View {
         appModel?.infographicReport(for: liveItem)
     }
 
-    private var artifactSummary: ResearchArtifactSummary {
-        appModel?.renderedArtifactSummary(for: liveItem) ?? ResearchArtifactSummary.resolve(
-            item: liveItem,
-            primaryReport: whitePaper,
-            briefSlidesReport: slidesReport,
-            briefSheetReport: sheetReport,
-            briefInfographicReport: liveInfographicReport
+    private func resolvedSlidesReport(includePrimary: Bool) -> WhitePaperReport? {
+        let current = liveItem
+        if let sl = appModel?.googleSlidesReport(for: current) {
+            return sl
+        }
+        return includePrimary ? appModel?.whitePaperReport(for: current) : nil
+    }
+
+    private func resolvedSheetReport(includePrimary: Bool) -> WhitePaperReport? {
+        let current = liveItem
+        if let sh = appModel?.googleSheetReport(for: current) {
+            return sh
+        }
+        return includePrimary ? appModel?.whitePaperReport(for: current) : nil
+    }
+
+    private func resolvedInfographicReport(includePrimary: Bool) -> WhitePaperReport? {
+        let current = liveItem
+        if let inf = appModel?.infographicReport(for: current) {
+            return inf
+        }
+        return includePrimary ? appModel?.whitePaperReport(for: current) : nil
+    }
+
+    @inline(never)
+    private func resolveArtifactSummary(for current: ActionItem) -> ResearchArtifactSummary {
+        if let appModel {
+            return appModel.renderedArtifactSummary(for: current)
+        }
+        return ResearchArtifactSummary.resolve(
+            item: current,
+            primaryReport: nil,
+            briefSlidesReport: nil,
+            briefSheetReport: nil,
+            briefInfographicReport: nil
         )
     }
 
-    private var showStandaloneStudioCards: Bool {
-        if isWhitePaperRunning {
-            return slidesReport != nil
-                || sheetReport != nil
-                || liveInfographicReport != nil
-                || liveItem.isGeneratingGoogleSlides
-                || liveItem.hasCompletedGoogleSlides
-                || liveItem.isGeneratingGoogleSheet
-                || liveItem.hasCompletedGoogleSheet
-                || liveItem.isGeneratingInfographic
-                || liveItem.hasCompletedInfographic
+    private var artifactSummary: ResearchArtifactSummary {
+        let current = liveItem
+        return resolveArtifactSummary(for: current)
+    }
+
+    @inline(never)
+    private func hasSlidesReport(for current: ActionItem) -> Bool {
+        if case .some = appModel?.googleSlidesReport(for: current) { return true }
+        return false
+    }
+
+    @inline(never)
+    private func hasSheetReport(for current: ActionItem) -> Bool {
+        if case .some = appModel?.googleSheetReport(for: current) { return true }
+        return false
+    }
+
+    @inline(never)
+    private func hasInfographicReport(for current: ActionItem) -> Bool {
+        if case .some = appModel?.infographicReport(for: current) { return true }
+        return false
+    }
+
+    @inline(never)
+    private func hasAnyStudioReport(for current: ActionItem) -> Bool {
+        if hasSlidesReport(for: current) { return true }
+        if hasSheetReport(for: current) { return true }
+        if hasInfographicReport(for: current) { return true }
+        return false
+    }
+
+    private func computeShowStandaloneStudioCards(
+        current: ActionItem,
+        wpRunning: Bool,
+        words: Int
+    ) -> Bool {
+        if current.isGeneratingGoogleSlides || current.hasCompletedGoogleSlides { return true }
+        if current.isGeneratingGoogleSheet || current.hasCompletedGoogleSheet { return true }
+        if current.isGeneratingInfographic || current.hasCompletedInfographic { return true }
+        if hasAnyStudioReport(for: current) { return true }
+        if wpRunning { return false }
+        if words >= 40 { return true }
+        if current.requestedArtifact == .slides
+            || current.requestedArtifact == .sheet
+            || current.requestedArtifact == .infographic {
+            return true
         }
-        return wordCount >= 40
-            || slidesReport != nil
-            || sheetReport != nil
-            || liveInfographicReport != nil
-            || liveItem.isGeneratingGoogleSlides
-            || liveItem.hasCompletedGoogleSlides
-            || liveItem.isGeneratingGoogleSheet
-            || liveItem.hasCompletedGoogleSheet
-            || liveItem.isGeneratingInfographic
-            || liveItem.hasCompletedInfographic
-            || liveItem.requestedArtifact == .slides
-            || liveItem.requestedArtifact == .sheet
-            || liveItem.requestedArtifact == .infographic
+        return false
+    }
+
+    private var showStandaloneStudioCards: Bool {
+        let current = liveItem
+        if current.isGeneratingGoogleSlides || current.hasCompletedGoogleSlides { return true }
+        if current.isGeneratingGoogleSheet || current.hasCompletedGoogleSheet { return true }
+        if current.isGeneratingInfographic || current.hasCompletedInfographic { return true }
+        if hasAnyStudioReport(for: current) { return true }
+        let wpRunning: Bool
+        let bodyMd: String
+        if let wp = appModel?.whitePaperReport(for: current) {
+            wpRunning = isStartingWhitePaper || wp.status.isInProgress || current.isWhitePaperGenerating
+            bodyMd = resolveFullMarkdownBody(current: current, wp: wp)
+        } else {
+            wpRunning = isStartingWhitePaper || current.isWhitePaperGenerating
+            bodyMd = fallbackMarkdownBody(for: current)
+        }
+        if wpRunning { return false }
+        if current.requestedArtifact == .slides
+            || current.requestedArtifact == .sheet
+            || current.requestedArtifact == .infographic {
+            return true
+        }
+        return MarkdownExporter.wordCount(bodyMd) >= 40
     }
 
     /// Composite phase token for `.task(id:)` so starting or finishing any cloud artifact
     /// immediately hydrates its report & attaches polling without re-fetching on every % tick.
     private var hydrationTaskId: String {
-        let wpPhase = liveItem.isWhitePaperGenerating ? "run" : (liveItem.hasCompletedWhitePaper ? "done" : "none")
-        let slidesPhase = liveItem.isGeneratingGoogleSlides ? "run" : (liveItem.hasCompletedGoogleSlides ? "done" : "none")
-        let sheetPhase = liveItem.isGeneratingGoogleSheet ? "run" : (liveItem.hasCompletedGoogleSheet ? "done" : "none")
-        let infoPhase = liveItem.isGeneratingInfographic ? "run" : (liveItem.hasCompletedInfographic ? "done" : "none")
-        let audioPhase = liveItem.isGeneratingFullAudio ? "run" : (liveItem.hasCompletedFullAudio ? "done" : "none")
-        return "\(liveItem.id)|\(liveItem.whitePaperId ?? "")|\(wpPhase)|\(slidesPhase)|\(sheetPhase)|\(infoPhase)|\(audioPhase)"
+        let current = liveItem
+        let wpPhase = current.isWhitePaperGenerating ? "run" : (current.hasCompletedWhitePaper ? "done" : "none")
+        let slidesPhase = current.isGeneratingGoogleSlides ? "run" : (current.hasCompletedGoogleSlides ? "done" : "none")
+        let sheetPhase = current.isGeneratingGoogleSheet ? "run" : (current.hasCompletedGoogleSheet ? "done" : "none")
+        let infoPhase = current.isGeneratingInfographic ? "run" : (current.hasCompletedInfographic ? "done" : "none")
+        let audioPhase = current.isGeneratingFullAudio ? "run" : (current.hasCompletedFullAudio ? "done" : "none")
+        return "\(current.id)|\(current.whitePaperId ?? "")|\(wpPhase)|\(slidesPhase)|\(sheetPhase)|\(infoPhase)|\(audioPhase)"
+    }
+
+    @inline(never)
+    private func combineWhitePaperObservation(for current: ActionItem, into hasher: inout Hasher) -> Int? {
+        guard let wp = appModel?.whitePaperReport(for: current) else { return nil }
+        hasher.combine(wp.updatedAt)
+        hasher.combine(wp.status.rawValue)
+        hasher.combine(wp.progressPercent)
+        hasher.combine(wp.stageLabel)
+        hasher.combine(wp.editorialVoice?.rawValue)
+        hasher.combine(wp.qualityScore)
+        hasher.combine(wp.narrativeArcName)
+        hasher.combine(wp.googleSlidesStatus?.rawValue)
+        hasher.combine(wp.googleSlidesProgress)
+        hasher.combine(wp.googleSlidesStage)
+        hasher.combine(wp.googleSheetStatus?.rawValue)
+        hasher.combine(wp.googleSheetProgress)
+        hasher.combine(wp.googleSheetStage)
+        hasher.combine(wp.infographicStatus?.rawValue)
+        hasher.combine(wp.infographicProgress)
+        hasher.combine(wp.infographicStage)
+        hasher.combine(wp.infographicAssetId)
+        hasher.combine(wp.fullAudioStatus?.rawValue)
+        hasher.combine(wp.fullAudioProgress)
+        hasher.combine(wp.fullAudioStage)
+        hasher.combine(wp.fullAudioFormat?.rawValue)
+        hasher.combine(wp.fullAudioPodcastStyle?.rawValue)
+        return appModel?.infographicImageCache[wp.id]?.count
+    }
+
+    @inline(never)
+    private func combineSlidesObservation(for current: ActionItem, into hasher: inout Hasher) {
+        guard let sl = appModel?.googleSlidesReport(for: current) else { return }
+        hasher.combine(sl.updatedAt)
+        hasher.combine(sl.googleSlidesStatus?.rawValue)
+        hasher.combine(sl.googleSlidesProgress)
+        hasher.combine(sl.googleSlidesStage)
+        hasher.combine(sl.narrativeArcName)
+    }
+
+    @inline(never)
+    private func combineSheetObservation(for current: ActionItem, into hasher: inout Hasher) {
+        guard let sh = appModel?.googleSheetReport(for: current) else { return }
+        hasher.combine(sh.updatedAt)
+        hasher.combine(sh.googleSheetStatus?.rawValue)
+        hasher.combine(sh.googleSheetProgress)
+        hasher.combine(sh.googleSheetStage)
+    }
+
+    @inline(never)
+    private func combineInfographicObservation(for current: ActionItem, into hasher: inout Hasher) -> Int? {
+        guard let inf = appModel?.infographicReport(for: current) else { return nil }
+        hasher.combine(inf.updatedAt)
+        hasher.combine(inf.infographicStatus?.rawValue)
+        hasher.combine(inf.infographicProgress)
+        hasher.combine(inf.infographicStage)
+        hasher.combine(inf.infographicAssetId)
+        return appModel?.infographicImageCache[inf.id]?.count
     }
 
     /// Touches every reactive live-progress field directly inside `body` so SwiftUI's `@Observable`
     /// tracking always invalidates `ResearchReportSheet` on every progress tick even across
     /// `DuoSplitContainer`'s `@escaping` `GeometryReader` view builders.
-    private var liveObservationFingerprint: String {
-        let wp = whitePaper
-        let sl = slidesReport
-        let sh = sheetReport
-        let inf = liveInfographicReport
-        let infCacheBytes = inf.flatMap { appModel?.infographicImageCache[$0.id]?.count }
-            ?? wp.flatMap { appModel?.infographicImageCache[$0.id]?.count }
-            ?? -1
-        return [
-            liveItem.updatedAt,
-            liveItem.status.rawValue,
-            liveItem.whitePaperStatus?.rawValue ?? "",
-            "\(liveItem.whitePaperProgress ?? -1)",
-            liveItem.whitePaperStage ?? "",
-            liveItem.googleSlidesStatus?.rawValue ?? "",
-            "\(liveItem.googleSlidesProgress ?? -1)",
-            liveItem.googleSlidesUrl ?? "",
-            liveItem.googleSheetStatus?.rawValue ?? "",
-            "\(liveItem.googleSheetProgress ?? -1)",
-            liveItem.googleSheetUrl ?? "",
-            liveItem.infographicStatus?.rawValue ?? "",
-            "\(liveItem.infographicProgress ?? -1)",
-            liveItem.infographicOrientation?.rawValue ?? "",
-            liveItem.infographicDriveUrl ?? "",
-            liveItem.fullAudioStatus?.rawValue ?? "",
-            "\(liveItem.fullAudioProgress ?? -1)",
-            liveItem.fullAudioFormat?.rawValue ?? "",
-            wp?.updatedAt ?? "",
-            wp?.status.rawValue ?? "",
-            "\(wp?.progressPercent ?? -1)",
-            wp?.stageLabel ?? "",
-            wp?.editorialVoice?.rawValue ?? "",
-            "\(wp?.qualityScore ?? -1)",
-            wp?.narrativeArcName ?? "",
-            wp?.googleSlidesStatus?.rawValue ?? "",
-            "\(wp?.googleSlidesProgress ?? -1)",
-            wp?.googleSlidesStage ?? "",
-            wp?.googleSheetStatus?.rawValue ?? "",
-            "\(wp?.googleSheetProgress ?? -1)",
-            wp?.googleSheetStage ?? "",
-            wp?.infographicStatus?.rawValue ?? "",
-            "\(wp?.infographicProgress ?? -1)",
-            wp?.infographicStage ?? "",
-            wp?.infographicAssetId ?? "",
-            wp?.fullAudioStatus?.rawValue ?? "",
-            "\(wp?.fullAudioProgress ?? -1)",
-            wp?.fullAudioStage ?? "",
-            wp?.fullAudioFormat?.rawValue ?? "",
-            wp?.fullAudioPodcastStyle?.rawValue ?? "",
-            sl?.updatedAt ?? "",
-            sl?.googleSlidesStatus?.rawValue ?? "",
-            "\(sl?.googleSlidesProgress ?? -1)",
-            sl?.googleSlidesStage ?? "",
-            sl?.narrativeArcName ?? "",
-            sh?.updatedAt ?? "",
-            sh?.googleSheetStatus?.rawValue ?? "",
-            "\(sh?.googleSheetProgress ?? -1)",
-            sh?.googleSheetStage ?? "",
-            inf?.updatedAt ?? "",
-            inf?.infographicStatus?.rawValue ?? "",
-            "\(inf?.infographicProgress ?? -1)",
-            inf?.infographicStage ?? "",
-            inf?.infographicAssetId ?? "",
-            "\(infCacheBytes)",
-        ].joined(separator: "|")
+    @inline(never)
+    private var liveObservationFingerprint: Int {
+        let current = liveItem
+        var hasher = Hasher()
+        hasher.combine(current.updatedAt)
+        hasher.combine(current.status.rawValue)
+        hasher.combine(current.whitePaperStatus?.rawValue)
+        hasher.combine(current.whitePaperProgress)
+        hasher.combine(current.whitePaperStage)
+        hasher.combine(current.googleSlidesStatus?.rawValue)
+        hasher.combine(current.googleSlidesProgress)
+        hasher.combine(current.googleSlidesUrl)
+        hasher.combine(current.googleSheetStatus?.rawValue)
+        hasher.combine(current.googleSheetProgress)
+        hasher.combine(current.googleSheetUrl)
+        hasher.combine(current.infographicStatus?.rawValue)
+        hasher.combine(current.infographicProgress)
+        hasher.combine(current.infographicOrientation?.rawValue)
+        hasher.combine(current.infographicDriveUrl)
+        hasher.combine(current.fullAudioStatus?.rawValue)
+        hasher.combine(current.fullAudioProgress)
+        hasher.combine(current.fullAudioFormat?.rawValue)
+
+        let wpCacheBytes = combineWhitePaperObservation(for: current, into: &hasher)
+        combineSlidesObservation(for: current, into: &hasher)
+        combineSheetObservation(for: current, into: &hasher)
+        let infCacheBytes = combineInfographicObservation(for: current, into: &hasher)
+        hasher.combine(infCacheBytes ?? wpCacheBytes ?? -1)
+        return hasher.finalize()
     }
 
     private var activeStyle: ReportStyle {
@@ -423,31 +526,52 @@ struct ResearchReportSheet: View {
     }
 
     private var chosenEditorialVoice: EditorialVoice {
-        selectedEditorialVoiceOverride
-            ?? whitePaper?.editorialVoice
-            ?? appModel?.preferences.editorialVoice
-            ?? .briefer
+        if let override = selectedEditorialVoiceOverride { return override }
+        if let wpVoice = whitePaper?.editorialVoice { return wpVoice }
+        if let prefVoice = appModel?.preferences.editorialVoice { return prefVoice }
+        return .briefer
+    }
+
+    @inline(never)
+    private func infographicReportOrientation(for current: ActionItem) -> InfographicOrientation? {
+        guard let inf = appModel?.infographicReport(for: current) else { return nil }
+        return inf.infographicOrientation
+    }
+
+    @inline(never)
+    private func whitePaperOrientation(for current: ActionItem) -> InfographicOrientation? {
+        guard let wp = appModel?.whitePaperReport(for: current) else { return nil }
+        return wp.infographicOrientation
+    }
+
+    @inline(never)
+    private func resolveInfographicOrientation(for current: ActionItem) -> InfographicOrientation {
+        if let override = selectedInfographicOrientationOverride { return override }
+        if let orient = infographicReportOrientation(for: current) { return orient }
+        if let orient = whitePaperOrientation(for: current) { return orient }
+        if let orient = current.infographicOrientation { return orient }
+        if let orient = current.requestedInfographicOrientation { return orient }
+        if let orient = appModel?.preferences.defaultInfographicOrientation { return orient }
+        return .portrait
     }
 
     private var chosenInfographicOrientation: InfographicOrientation {
-        selectedInfographicOrientationOverride
-            ?? liveInfographicReport?.infographicOrientation
-            ?? whitePaper?.infographicOrientation
-            ?? liveItem.infographicOrientation
-            ?? liveItem.requestedInfographicOrientation
-            ?? appModel?.preferences.defaultInfographicOrientation
-            ?? .portrait
+        if let override = selectedInfographicOrientationOverride { return override }
+        let current = liveItem
+        return resolveInfographicOrientation(for: current)
     }
 
     private var chosenSlidesStyle: ReportStyle {
-        selectedSlidesStyleOverride ?? slidesReport?.googleSlidesStyle ?? activeStyle
+        if let override = selectedSlidesStyleOverride { return override }
+        if let sl = slidesReport, let style = sl.googleSlidesStyle { return style }
+        return activeStyle
     }
 
     private var chosenSlidesDeckMode: SlideDeckMode {
-        selectedSlidesDeckModeOverride
-            ?? slidesReport?.googleSlidesMode
-            ?? appModel?.preferences.brandKit?.defaultDeckMode
-            ?? .strategy
+        if let override = selectedSlidesDeckModeOverride { return override }
+        if let sl = slidesReport, let mode = sl.googleSlidesMode { return mode }
+        if let mode = appModel?.preferences.brandKit?.defaultDeckMode { return mode }
+        return .strategy
     }
 
     private var chosenSlideCount: Int? {
@@ -458,41 +582,74 @@ struct ResearchReportSheet: View {
     }
 
     private var isWhitePaperCompleted: Bool {
-        whitePaper?.status == .completed || liveItem.hasCompletedWhitePaper
+        let current = liveItem
+        if current.hasCompletedWhitePaper { return true }
+        if let wp = appModel?.whitePaperReport(for: current) {
+            return wp.status == .completed
+        }
+        return false
     }
 
     private var isWhitePaperRunning: Bool {
-        isStartingWhitePaper || whitePaper?.status.isInProgress == true || liveItem.isWhitePaperGenerating
+        if isStartingWhitePaper { return true }
+        let current = liveItem
+        if current.isWhitePaperGenerating { return true }
+        if let wp = appModel?.whitePaperReport(for: current) {
+            return wp.status.isInProgress
+        }
+        return false
     }
 
     private var displayTitle: String {
-        if let wpTitle = whitePaper?.title, !wpTitle.isEmpty, isWhitePaperCompleted {
-            return wpTitle
+        let current = liveItem
+        if let wp = appModel?.whitePaperReport(for: current),
+           (wp.status == .completed || current.hasCompletedWhitePaper),
+           !wp.title.isEmpty {
+            return wp.title
         }
-        return liveItem.title
+        return current.title
     }
 
     private var displaySummary: String? {
-        if let abs = whitePaper?.abstract, !abs.isEmpty, isWhitePaperCompleted {
-            return abs
+        let current = liveItem
+        if let wp = appModel?.whitePaperReport(for: current),
+           (wp.status == .completed || current.hasCompletedWhitePaper),
+           !wp.abstract.isEmpty {
+            return wp.abstract
         }
-        return liveItem.condensedAnswer
+        return current.condensedAnswer
     }
 
     private var displaySources: [GroundingSource] {
-        if let wpSources = whitePaper?.sources, !wpSources.isEmpty, isWhitePaperCompleted {
-            return wpSources
+        let current = liveItem
+        if let wp = appModel?.whitePaperReport(for: current),
+           (wp.status == .completed || current.hasCompletedWhitePaper),
+           !wp.sources.isEmpty {
+            return wp.sources
         }
-        return liveItem.sources ?? []
+        return current.sources ?? []
+    }
+
+    private func fallbackMarkdownBody(for current: ActionItem) -> String {
+        let detailed = current.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !detailed.isEmpty { return detailed }
+        return current.condensedAnswer ?? ""
+    }
+
+    private func resolveFullMarkdownBody(current: ActionItem, wp: WhitePaperReport) -> String {
+        if wp.status == .completed || current.hasCompletedWhitePaper {
+            let wpMd = wp.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !wpMd.isEmpty { return wpMd }
+        }
+        return fallbackMarkdownBody(for: current)
     }
 
     private var fullMarkdownBody: String {
-        if let wpMd = whitePaper?.markdown.trimmingCharacters(in: .whitespacesAndNewlines), !wpMd.isEmpty, isWhitePaperCompleted {
-            return wpMd
+        let current = liveItem
+        if let wp = appModel?.whitePaperReport(for: current) {
+            return resolveFullMarkdownBody(current: current, wp: wp)
         }
-        let detailed = liveItem.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !detailed.isEmpty { return detailed }
-        return liveItem.condensedAnswer ?? ""
+        return fallbackMarkdownBody(for: current)
     }
 
     private var sections: [MarkdownSectionSlice] {
@@ -511,12 +668,117 @@ struct ResearchReportSheet: View {
         ResearchMarkdownHTMLConverter.estimatedReadMinutes(for: fullMarkdownBody)
     }
 
+    @inline(never)
     private var exportableMarkdown: String {
-        ResearchMarkdownHTMLConverter.formatResearchMarkdown(
-            title: displayTitle,
-            condensed: displaySummary,
-            detailed: fullMarkdownBody,
-            sources: displaySources
+        let current = liveItem
+        let title: String
+        let summary: String?
+        let bodyMd: String
+        let sources: [GroundingSource]
+        if let wp = appModel?.whitePaperReport(for: current),
+           (wp.status == .completed || current.hasCompletedWhitePaper) {
+            title = wp.title.isEmpty ? current.title : wp.title
+            summary = wp.abstract.isEmpty ? current.condensedAnswer : wp.abstract
+            bodyMd = resolveFullMarkdownBody(current: current, wp: wp)
+            sources = wp.sources.isEmpty ? (current.sources ?? []) : wp.sources
+        } else {
+            title = current.title
+            summary = current.condensedAnswer
+            bodyMd = fallbackMarkdownBody(for: current)
+            sources = current.sources ?? []
+        }
+        return ResearchMarkdownHTMLConverter.formatResearchMarkdown(
+            title: title,
+            condensed: summary,
+            detailed: bodyMd,
+            sources: sources
+        )
+    }
+
+    private struct PaneFlags {
+        let isWhitePaperCompleted: Bool
+        let isWhitePaperRunning: Bool
+        let hasCompletedWhitePaper: Bool
+        let hasCoverAsset: Bool
+        let hasKeyMetrics: Bool
+        let hasFigures: Bool
+        let showStandaloneStudioCards: Bool
+        let isAnyArtifactGenerating: Bool
+        let hasSummary: Bool
+        let hasSections: Bool
+        let hasJumpableSections: Bool
+        let showCompactJumpStrip: Bool
+        let hasSources: Bool
+    }
+
+    @inline(never)
+    private func resolvePaneFlags() -> PaneFlags {
+        let current = liveItem
+        let wpCompleted: Bool
+        let wpRunning: Bool
+        let hasCompletedWP: Bool
+        let hasCover: Bool
+        let hasMetrics: Bool
+        let hasFigures: Bool
+        let hasSummary: Bool
+        let hasSources: Bool
+        let bodyMd: String
+
+        if let wp = appModel?.whitePaperReport(for: current) {
+            wpCompleted = wp.status == .completed || current.hasCompletedWhitePaper
+            wpRunning = isStartingWhitePaper || wp.status.isInProgress || current.isWhitePaperGenerating
+            hasCompletedWP = wpCompleted
+            hasCover = wpCompleted && (wp.coverAsset != nil)
+            hasMetrics = wpCompleted && (wp.keyMetrics?.isEmpty == false)
+            hasFigures = wpCompleted && !wp.figureAssets.isEmpty
+            hasSummary = (wpCompleted && !wp.abstract.isEmpty) || (current.condensedAnswer?.isEmpty == false)
+            hasSources = (wpCompleted && !wp.sources.isEmpty) || (current.sources?.isEmpty == false)
+            bodyMd = resolveFullMarkdownBody(current: current, wp: wp)
+        } else {
+            wpCompleted = current.hasCompletedWhitePaper
+            wpRunning = isStartingWhitePaper || current.isWhitePaperGenerating
+            hasCompletedWP = false
+            hasCover = false
+            hasMetrics = false
+            hasFigures = false
+            hasSummary = current.condensedAnswer?.isEmpty == false
+            hasSources = current.sources?.isEmpty == false
+            bodyMd = fallbackMarkdownBody(for: current)
+        }
+
+        let splitSections = ResearchMarkdownHTMLConverter.splitSections(bodyMd)
+        let hasSections = !splitSections.isEmpty
+        let jumpCount = splitSections.reduce(0) { $0 + ($1.heading != nil ? 1 : 0) }
+        let words = MarkdownExporter.wordCount(bodyMd)
+
+        let showStandalone = hasCompletedWP
+            ? false
+            : computeShowStandaloneStudioCards(current: current, wpRunning: wpRunning, words: words)
+
+        let isAnyGenerating: Bool
+        if wpRunning || current.isBackgroundResearching {
+            isAnyGenerating = true
+        } else {
+            let summary = resolveArtifactSummary(for: current)
+            isAnyGenerating = summary.isGeneratingSlides
+                || summary.isGeneratingSheet
+                || summary.isGeneratingInfographic
+        }
+
+        return PaneFlags(
+            isWhitePaperCompleted: wpCompleted,
+            isWhitePaperRunning: wpRunning,
+            hasCompletedWhitePaper: hasCompletedWP,
+            hasCoverAsset: hasCover,
+            hasKeyMetrics: hasMetrics,
+            hasFigures: hasFigures,
+            showStandaloneStudioCards: showStandalone,
+            isAnyArtifactGenerating: isAnyGenerating,
+            hasSummary: hasSummary,
+            hasSections: hasSections,
+            hasJumpableSections: jumpCount > 0,
+            showCompactJumpStrip: jumpCount >= 2 && words >= 250,
+            hasSources: hasSources
         )
     }
 
@@ -524,167 +786,23 @@ struct ResearchReportSheet: View {
         // Subscribe `body` directly to all live action + studio report progress changes
         // before entering `DuoSplitContainer`'s escaping closures.
         let _ = liveObservationFingerprint
+        let isCompleted = isWhitePaperCompleted
         NavigationStack {
             ScrollViewReader { proxy in
                 DuoSplitContainer(primaryRatio: 0.38, minSplitWidth: 640) {
-                    // Left Pane — Report Desk, Visual Index & Table of Contents
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            heroHeader
-
-                            if isWhitePaperRunning {
-                                whitePaperProgressCard
-                            } else if !isWhitePaperCompleted {
-                                upgradeToWhitePaperCard
-                            }
-
-                            if onRerunResearch != nil && !isWhitePaperRunning && !isWhitePaperCompleted {
-                                depthModeStrip
-                            }
-
-                            exportActionBar
-
-                            if let wp = whitePaper, isWhitePaperCompleted {
-                                googleSlidesStudioCard(wp: slidesReport ?? wp)
-                                googleSheetsStudioCard(wp: sheetReport ?? wp)
-                                infographicStudioCard(wp: liveInfographicReport ?? wp)
-                                googleDocsCard(wp)
-                                fullAudioStudioCard(wp)
-                                shareableReaderCard(wp)
-                            } else if showStandaloneStudioCards {
-                                googleSlidesStudioCard(wp: slidesReport)
-                                googleSheetsStudioCard(wp: sheetReport)
-                                infographicStudioCard(wp: liveInfographicReport)
-                            }
-
-                            if let exportError {
-                                exportErrorBanner(exportError)
-                            }
-
-                            if let condensed = displaySummary, !condensed.isEmpty {
-                                executiveSummaryCard(condensed)
-                            }
-
-                            if let wp = whitePaper, !wp.figureAssets.isEmpty, isWhitePaperCompleted {
-                                duoFiguresGalleryCard(wp, proxy: proxy)
-                            }
-
-                            if !jumpableSections.isEmpty || !displaySources.isEmpty {
-                                duoContentsCard(proxy: proxy)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, 16)
-                        .padding(.trailing, 8)
-                        .padding(.top, 8)
-                        .padding(.bottom, 28)
-                    }
+                    primaryPane(proxy: proxy)
                 } secondary: {
-                    // Right Pane — Illustrated Editorial Reader
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
-                            if let wp = whitePaper, isWhitePaperCompleted {
-                                whitePaperCoverBanner(wp)
-                                if let metrics = wp.keyMetrics, !metrics.isEmpty {
-                                    keyMetricsGrid(metrics)
-                                }
-                            }
-
-                            if !sections.isEmpty {
-                                reportSectionsCard(padding: 22)
-                            } else if isWhitePaperRunning || liveItem.isBackgroundResearching || artifactSummary.isGeneratingSlides || artifactSummary.isGeneratingSheet || artifactSummary.isGeneratingInfographic {
-                                duoGeneratingReaderPlaceholder
-                            } else if displaySources.isEmpty {
-                                ContentUnavailableView(
-                                    "Research Pending",
-                                    systemImage: "sparkles",
-                                    description: Text("Run research with Gemini & Google Search to populate this report.")
-                                )
-                                .frame(maxWidth: .infinity)
-                                .padding(.top, 48)
-                            }
-
-                            if !displaySources.isEmpty {
-                                sourcesCard(displaySources)
-                                    .id("sources-card")
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, 8)
-                        .padding(.trailing, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 32)
-                    }
+                    secondaryPane
                 } compact: {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
-                            heroHeader
-
-                            if let wp = whitePaper, isWhitePaperCompleted {
-                                whitePaperCoverBanner(wp)
-                                if let metrics = wp.keyMetrics, !metrics.isEmpty {
-                                    keyMetricsGrid(metrics)
-                                }
-                            }
-
-                            if isWhitePaperRunning {
-                                whitePaperProgressCard
-                            } else if !isWhitePaperCompleted {
-                                upgradeToWhitePaperCard
-                            }
-
-                            if onRerunResearch != nil && !isWhitePaperRunning && !isWhitePaperCompleted {
-                                depthModeStrip
-                            }
-
-                            exportActionBar
-
-                            if let wp = whitePaper, isWhitePaperCompleted {
-                                googleSlidesStudioCard(wp: slidesReport ?? wp)
-                                googleSheetsStudioCard(wp: sheetReport ?? wp)
-                                infographicStudioCard(wp: liveInfographicReport ?? wp)
-                                googleDocsCard(wp)
-                                fullAudioStudioCard(wp)
-                                shareableReaderCard(wp)
-                            } else if showStandaloneStudioCards {
-                                googleSlidesStudioCard(wp: slidesReport)
-                                googleSheetsStudioCard(wp: sheetReport)
-                                infographicStudioCard(wp: liveInfographicReport)
-                            }
-
-                            if jumpableSections.count >= 2 && wordCount >= 250 {
-                                contentsJumpStrip(proxy: proxy)
-                            }
-
-                            if let exportError {
-                                exportErrorBanner(exportError)
-                            }
-
-                            if let condensed = displaySummary, !condensed.isEmpty {
-                                executiveSummaryCard(condensed)
-                            }
-
-                            if !sections.isEmpty {
-                                reportSectionsCard(padding: 18)
-                            }
-
-                            if !displaySources.isEmpty {
-                                sourcesCard(displaySources)
-                                    .id("sources-card")
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 32)
-                    }
+                    compactPane(proxy: proxy)
                 }
             }
             .background(MeekerTheme.groupedBackground)
-            .navigationTitle(isWhitePaperCompleted ? "White Paper" : "Research Brief")
+            .navigationTitle(isCompleted ? "White Paper" : "Research Brief")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
-                    if isWhitePaperCompleted {
+                    if isCompleted {
                         Menu {
                             if let wp = whitePaper {
                                 Button {
@@ -728,9 +846,11 @@ struct ResearchReportSheet: View {
                 }
             }
             .task(id: hydrationTaskId) {
-                await appModel?.loadWhitePaperReport(for: liveItem)
-                let wp = appModel?.whitePaperReport(for: liveItem)
-                appModel?.prefetchResearchAudio(for: liveItem, whitePaper: wp)
+                let current = liveItem
+                await appModel?.loadWhitePaperReport(for: current)
+                let refreshed = liveItem
+                let wp = appModel?.whitePaperReport(for: refreshed)
+                appModel?.prefetchResearchAudio(for: refreshed, whitePaper: wp)
             }
             .quickLookPreview($previewPDFURL)
             .sheet(item: Binding(
@@ -815,23 +935,255 @@ struct ResearchReportSheet: View {
                 .presentationDetents([.medium, .large])
             }
             .onAppear {
-                MeekerNotificationManager.shared.activeVisibleResearchItemId = liveItem.id
+                MeekerNotificationManager.shared.activeVisibleResearchItemId = item.id
             }
             .onDisappear {
-                if MeekerNotificationManager.shared.activeVisibleResearchItemId == liveItem.id {
+                if MeekerNotificationManager.shared.activeVisibleResearchItemId == item.id {
                     MeekerNotificationManager.shared.activeVisibleResearchItemId = nil
                 }
-                if AudioBriefPlayer.shared.activeItemId == "research-\(liveItem.id)" {
+                if AudioBriefPlayer.shared.activeItemId == "research-\(item.id)" {
                     AudioBriefPlayer.shared.stop()
                 }
             }
         }
     }
 
+    // Left Pane — Report Desk, Visual Index & Table of Contents
+    private func primaryPane(proxy: ScrollViewProxy) -> some View {
+        let flags = resolvePaneFlags()
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                _IsolatedSection { heroHeader }
+
+                if flags.isWhitePaperRunning {
+                    _IsolatedSection { whitePaperProgressCard }
+                } else if !flags.isWhitePaperCompleted {
+                    _IsolatedSection { upgradeToWhitePaperCard }
+                }
+
+                if onRerunResearch != nil && !flags.isWhitePaperRunning && !flags.isWhitePaperCompleted {
+                    _IsolatedSection { depthModeStrip }
+                }
+
+                _IsolatedSection { exportActionBar }
+
+                if flags.hasCompletedWhitePaper {
+                    _IsolatedSection { googleSlidesStudioCard(wp: resolvedSlidesReport(includePrimary: true)) }
+                    _IsolatedSection { googleSheetsStudioCard(wp: resolvedSheetReport(includePrimary: true)) }
+                    _IsolatedSection { infographicStudioCard(wp: resolvedInfographicReport(includePrimary: true)) }
+                    _IsolatedSection {
+                        if let wp = whitePaper {
+                            googleDocsCard(wp)
+                        }
+                    }
+                    _IsolatedSection {
+                        if let wp = whitePaper {
+                            fullAudioStudioCard(wp)
+                        }
+                    }
+                    _IsolatedSection {
+                        if let wp = whitePaper {
+                            shareableReaderCard(wp)
+                        }
+                    }
+                } else if flags.showStandaloneStudioCards {
+                    _IsolatedSection { googleSlidesStudioCard(wp: slidesReport) }
+                    _IsolatedSection { googleSheetsStudioCard(wp: sheetReport) }
+                    _IsolatedSection { infographicStudioCard(wp: liveInfographicReport) }
+                }
+
+                if let exportError {
+                    _IsolatedSection { exportErrorBanner(exportError) }
+                }
+
+                if flags.hasSummary {
+                    _IsolatedSection {
+                        if let condensed = displaySummary, !condensed.isEmpty {
+                            executiveSummaryCard(condensed)
+                        }
+                    }
+                }
+
+                if flags.hasFigures {
+                    _IsolatedSection {
+                        if let wp = whitePaper, !wp.figureAssets.isEmpty, isWhitePaperCompleted {
+                            duoFiguresGalleryCard(wp, proxy: proxy)
+                        }
+                    }
+                }
+
+                if flags.hasJumpableSections || flags.hasSources {
+                    _IsolatedSection { duoContentsCard(proxy: proxy) }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 16)
+            .padding(.trailing, 8)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+        }
+    }
+
+    // Right Pane — Illustrated Editorial Reader
+    private var secondaryPane: some View {
+        let flags = resolvePaneFlags()
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if flags.hasCoverAsset {
+                    _IsolatedSection {
+                        if let wp = whitePaper {
+                            whitePaperCoverBanner(wp)
+                        }
+                    }
+                }
+
+                if flags.hasKeyMetrics {
+                    _IsolatedSection {
+                        if let metrics = whitePaper?.keyMetrics, !metrics.isEmpty {
+                            keyMetricsGrid(metrics)
+                        }
+                    }
+                }
+
+                if flags.hasSections {
+                    _IsolatedSection { reportSectionsCard(padding: 22) }
+                } else if flags.isAnyArtifactGenerating {
+                    _IsolatedSection { duoGeneratingReaderPlaceholder }
+                } else if !flags.hasSources {
+                    _IsolatedSection {
+                        ContentUnavailableView(
+                            "Research Pending",
+                            systemImage: "sparkles",
+                            description: Text("Run research with Gemini & Google Search to populate this report.")
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 48)
+                    }
+                }
+
+                if flags.hasSources {
+                    _IsolatedSection { sourcesCard(displaySources) }
+                        .id("sources-card")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 8)
+            .padding(.trailing, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 32)
+        }
+    }
+
+    // Compact Single-Column Pane
+    private func compactPane(proxy: ScrollViewProxy) -> some View {
+        let flags = resolvePaneFlags()
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                _IsolatedSection { heroHeader }
+
+                if flags.hasCoverAsset {
+                    _IsolatedSection {
+                        if let wp = whitePaper {
+                            whitePaperCoverBanner(wp)
+                        }
+                    }
+                }
+
+                if flags.hasKeyMetrics {
+                    _IsolatedSection {
+                        if let metrics = whitePaper?.keyMetrics, !metrics.isEmpty {
+                            keyMetricsGrid(metrics)
+                        }
+                    }
+                }
+
+                if flags.isWhitePaperRunning {
+                    _IsolatedSection { whitePaperProgressCard }
+                } else if !flags.isWhitePaperCompleted {
+                    _IsolatedSection { upgradeToWhitePaperCard }
+                }
+
+                if onRerunResearch != nil && !flags.isWhitePaperRunning && !flags.isWhitePaperCompleted {
+                    _IsolatedSection { depthModeStrip }
+                }
+
+                _IsolatedSection { exportActionBar }
+
+                if flags.hasCompletedWhitePaper {
+                    _IsolatedSection { googleSlidesStudioCard(wp: resolvedSlidesReport(includePrimary: true)) }
+                    _IsolatedSection { googleSheetsStudioCard(wp: resolvedSheetReport(includePrimary: true)) }
+                    _IsolatedSection { infographicStudioCard(wp: resolvedInfographicReport(includePrimary: true)) }
+                    _IsolatedSection {
+                        if let wp = whitePaper {
+                            googleDocsCard(wp)
+                        }
+                    }
+                    _IsolatedSection {
+                        if let wp = whitePaper {
+                            fullAudioStudioCard(wp)
+                        }
+                    }
+                    _IsolatedSection {
+                        if let wp = whitePaper {
+                            shareableReaderCard(wp)
+                        }
+                    }
+                } else if flags.showStandaloneStudioCards {
+                    _IsolatedSection { googleSlidesStudioCard(wp: slidesReport) }
+                    _IsolatedSection { googleSheetsStudioCard(wp: sheetReport) }
+                    _IsolatedSection { infographicStudioCard(wp: liveInfographicReport) }
+                }
+
+                if flags.showCompactJumpStrip {
+                    _IsolatedSection { contentsJumpStrip(proxy: proxy) }
+                }
+
+                if let exportError {
+                    _IsolatedSection { exportErrorBanner(exportError) }
+                }
+
+                if flags.hasSummary {
+                    _IsolatedSection {
+                        if let condensed = displaySummary, !condensed.isEmpty {
+                            executiveSummaryCard(condensed)
+                        }
+                    }
+                }
+
+                if flags.hasSections {
+                    _IsolatedSection { reportSectionsCard(padding: 18) }
+                }
+
+                if flags.hasSources {
+                    _IsolatedSection { sourcesCard(displaySources) }
+                        .id("sources-card")
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 32)
+        }
+    }
+
+    @inline(never)
+    private func resolveReportSectionsData() -> (wpId: String?, wpAssets: [WhitePaperAsset], sections: [MarkdownSectionSlice]) {
+        let current = liveItem
+        if let wp = appModel?.whitePaperReport(for: current) {
+            let completed = wp.status == .completed || current.hasCompletedWhitePaper
+            let wpAssets = completed ? wp.assets : []
+            let sectionList = ResearchMarkdownHTMLConverter.splitSections(resolveFullMarkdownBody(current: current, wp: wp))
+            return (wp.id, wpAssets, sectionList)
+        }
+        let sectionList = ResearchMarkdownHTMLConverter.splitSections(fallbackMarkdownBody(for: current))
+        return (nil, [], sectionList)
+    }
+
     private func reportSectionsCard(padding: CGFloat) -> some View {
-        let wpAssets = isWhitePaperCompleted ? (whitePaper?.assets ?? []) : []
+        let data = resolveReportSectionsData()
+        let wpAssets = data.wpAssets
+        let wpId = data.wpId
         return VStack(alignment: .leading, spacing: 14) {
-            ForEach(sections) { slice in
+            ForEach(data.sections) { slice in
                 let blocks = ResearchMarkdownHTMLConverter.splitSectionContentBlocks(
                     slice.markdown,
                     assets: wpAssets,
@@ -845,11 +1197,11 @@ struct ResearchReportSheet: View {
                                 .markdownTheme(.meekerEditorial)
                                 .textSelection(.enabled)
                         case let .figure(_, asset, captionOverride):
-                            if let wp = whitePaper {
-                                let key = "\(wp.id)::\(asset.id)"
+                            if let wpId {
+                                let key = "\(wpId)::\(asset.id)"
                                 WhitePaperFigureView(
                                     asset: asset,
-                                    payload: appModel?.whitePaperAssetPayload(reportId: wp.id, asset: asset),
+                                    payload: appModel?.whitePaperAssetPayload(reportId: wpId, asset: asset),
                                     captionOverride: captionOverride,
                                     isLoading: appModel?.whitePaperLoadingAssetKeys.contains(key) == true
                                 ) {
@@ -932,9 +1284,10 @@ struct ResearchReportSheet: View {
     }
 
     private var upgradeToWhitePaperCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let style = activeStyle
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
-                ReportStyleThumbnail(style: activeStyle, isSelected: true, size: CGSize(width: 44, height: 58))
+                ReportStyleThumbnail(style: style, isSelected: true, size: CGSize(width: 44, height: 58))
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
@@ -943,7 +1296,7 @@ struct ResearchReportSheet: View {
                             .tracking(0.8)
                             .foregroundStyle(MeekerTheme.amber)
                         Spacer()
-                        Text(activeStyle.shortName)
+                        Text(style.shortName)
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
@@ -962,7 +1315,7 @@ struct ResearchReportSheet: View {
                 }
             }
 
-            editorialVoicePickerRow
+            _IsolatedSection { editorialVoicePickerRow }
 
             HStack(spacing: 8) {
                 Button {
@@ -1001,7 +1354,8 @@ struct ResearchReportSheet: View {
     }
 
     private var editorialVoicePickerRow: some View {
-        Menu {
+        let selectedVoice = chosenEditorialVoice
+        return Menu {
             ForEach(EditorialVoice.allCases) { voice in
                 Button {
                     MeekerHaptics.lightTap()
@@ -1011,13 +1365,13 @@ struct ResearchReportSheet: View {
                         Text(voice.displayName)
                         Text(voice.tagline)
                     } icon: {
-                        Image(systemName: voice == chosenEditorialVoice ? "checkmark" : voice.iconName)
+                        Image(systemName: voice == selectedVoice ? "checkmark" : voice.iconName)
                     }
                 }
             }
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: chosenEditorialVoice.iconName)
+                Image(systemName: selectedVoice.iconName)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(MeekerTheme.amber)
                     .frame(width: 24, height: 24)
@@ -1028,12 +1382,12 @@ struct ResearchReportSheet: View {
                         Text("Editorial Voice:")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
-                        Text(chosenEditorialVoice.displayName)
+                        Text(selectedVoice.displayName)
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                     }
-                    Text(chosenEditorialVoice.tagline)
+                    Text(selectedVoice.tagline)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1057,10 +1411,22 @@ struct ResearchReportSheet: View {
         .accessibilityLabel("Choose White Paper editorial voice")
     }
 
+    @inline(never)
+    private func resolveWhitePaperProgressState() -> (pct: Int, stage: String, status: WhitePaperJobStatus) {
+        let current = liveItem
+        if let wp = appModel?.whitePaperReport(for: current) {
+            let pct = max(5, min(99, wp.progressPercent ?? current.whitePaperProgress ?? 8))
+            let stage = wp.stageLabel ?? current.whitePaperStage ?? "Initializing White Paper Studio..."
+            return (pct, stage, wp.status)
+        }
+        let pct = max(5, min(99, current.whitePaperProgress ?? 8))
+        let stage = current.whitePaperStage ?? "Initializing White Paper Studio..."
+        let status = current.whitePaperStatus ?? .queued
+        return (pct, stage, status)
+    }
+
     private var whitePaperProgressCard: some View {
-        let pct = max(5, min(99, whitePaper?.progressPercent ?? liveItem.whitePaperProgress ?? 8))
-        let stage = whitePaper?.stageLabel ?? liveItem.whitePaperStage ?? "Initializing White Paper Studio..."
-        let currentStatus = whitePaper?.status ?? liveItem.whitePaperStatus ?? .queued
+        let state = resolveWhitePaperProgressState()
         let stages: [(String, WhitePaperJobStatus)] = [
             ("Plan", .planning),
             ("Research", .researching),
@@ -1077,21 +1443,21 @@ struct ResearchReportSheet: View {
                 Text("Writing Publication White Paper")
                     .font(.subheadline.weight(.bold))
                 Spacer()
-                Text("\(pct)%")
+                Text("\(state.pct)%")
                     .font(.caption.monospacedDigit().weight(.bold))
                     .foregroundStyle(MeekerTheme.amber)
             }
 
-            ProgressView(value: Double(pct), total: 100)
+            ProgressView(value: Double(state.pct), total: 100)
                 .tint(MeekerTheme.amber)
 
-            Text(stage)
+            Text(state.stage)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.primary)
 
             HStack(spacing: 6) {
                 ForEach(stages, id: \.0) { label, st in
-                    let active = currentStatus == st
+                    let active = state.status == st
                     Text(label)
                         .font(.system(size: 10, weight: active ? .bold : .medium))
                         .padding(.horizontal, 7)
@@ -1169,100 +1535,143 @@ struct ResearchReportSheet: View {
         guard !isWhitePaperRunning else { return }
         isStartingWhitePaper = true
         exportError = nil
+        let targetItem = liveItem
         let voice = chosenEditorialVoice
+        let style = activeStyle
         Task {
-            await appModel?.upgradeToWhitePaper(liveItem, style: activeStyle, editorialVoice: voice)
+            await appModel?.upgradeToWhitePaper(targetItem, style: style, editorialVoice: voice)
             isStartingWhitePaper = false
         }
     }
 
+    private struct HeroHeaderModel {
+        let isCompleted: Bool
+        let styleBadge: String
+        let sourcesCount: Int
+        let titleText: String
+        let subtitleText: String?
+        let listenId: String
+        let listenScript: String
+        let metaLine: String
+        let editorialVoice: EditorialVoice?
+        let citationCoverage: Double?
+        let qualityScore: Int?
+    }
+
+    @inline(never)
+    private func makeListenScript(for current: ActionItem, wp: WhitePaperReport) -> String {
+        AudioBriefPlayer.researchScript(for: current, whitePaper: wp)
+    }
+
+    @inline(never)
+    private func makeFallbackListenScript(for current: ActionItem) -> String {
+        AudioBriefPlayer.researchScript(for: current, whitePaper: nil)
+    }
+
+    @inline(never)
+    private func buildHeroHeaderModel() -> HeroHeaderModel {
+        let current = liveItem
+        let isCompleted: Bool
+        let sourcesCount: Int
+        let titleText: String
+        let subtitleText: String?
+        let bodyMd: String
+        let figSummary: String
+        let listenScript: String
+        let editorialVoice: EditorialVoice?
+        let citationCoverage: Double?
+        let qualityScore: Int?
+
+        if let wp = appModel?.whitePaperReport(for: current) {
+            let completed = wp.status == .completed || current.hasCompletedWhitePaper
+            isCompleted = completed
+            if completed {
+                sourcesCount = wp.sources.isEmpty ? (current.sources?.count ?? 0) : wp.sources.count
+                titleText = wp.title.isEmpty ? current.title : wp.title
+                subtitleText = (wp.subtitle?.isEmpty == false) ? wp.subtitle : nil
+                figSummary = " · \(wp.figureAssets.count) visuals"
+                listenScript = makeListenScript(for: current, wp: wp)
+                editorialVoice = wp.editorialVoice
+                citationCoverage = wp.citationCoverage
+                qualityScore = wp.qualityScore
+            } else {
+                sourcesCount = current.sources?.count ?? 0
+                titleText = current.title
+                subtitleText = nil
+                figSummary = ""
+                listenScript = makeFallbackListenScript(for: current)
+                editorialVoice = nil
+                citationCoverage = nil
+                qualityScore = nil
+            }
+            bodyMd = resolveFullMarkdownBody(current: current, wp: wp)
+        } else {
+            isCompleted = current.hasCompletedWhitePaper
+            sourcesCount = current.sources?.count ?? 0
+            titleText = current.title
+            subtitleText = nil
+            bodyMd = fallbackMarkdownBody(for: current)
+            figSummary = isCompleted ? " · \(current.whitePaperFigureCount ?? 0) visuals" : ""
+            listenScript = makeFallbackListenScript(for: current)
+            editorialVoice = nil
+            citationCoverage = nil
+            qualityScore = nil
+        }
+
+        let words = MarkdownExporter.wordCount(bodyMd)
+        let minutes = ResearchMarkdownHTMLConverter.estimatedReadMinutes(for: bodyMd)
+        let metaLine = "Grounded with Gemini & Google Search · \(String(current.updatedAt.prefix(10))) · \(minutes) min read (\(words) words)\(figSummary)"
+        return HeroHeaderModel(
+            isCompleted: isCompleted,
+            styleBadge: activeStyle.badgeLabel,
+            sourcesCount: sourcesCount,
+            titleText: titleText,
+            subtitleText: subtitleText,
+            listenId: "research-\(current.id)",
+            listenScript: listenScript,
+            metaLine: metaLine,
+            editorialVoice: editorialVoice,
+            citationCoverage: citationCoverage,
+            qualityScore: qualityScore
+        )
+    }
+
     private var heroHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label(
-                    isWhitePaperCompleted ? "WHITE PAPER · \(activeStyle.badgeLabel)" : "RESEARCH BRIEF",
-                    systemImage: isWhitePaperCompleted ? "book.pages.fill" : "sparkles"
+        let meta = buildHeroHeaderModel()
+        return VStack(alignment: .leading, spacing: 10) {
+            _IsolatedSection {
+                heroTopBar(
+                    isCompleted: meta.isCompleted,
+                    styleBadge: meta.styleBadge,
+                    sourcesCount: meta.sourcesCount,
+                    listenId: meta.listenId,
+                    listenScript: meta.listenScript
                 )
-                    .font(.caption2.weight(.bold))
-                    .tracking(1.0)
-                    .foregroundStyle(MeekerTheme.warmGold)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                Spacer()
-                if !displaySources.isEmpty {
-                    Text("\(displaySources.count) src")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.white.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.white)
-                }
-                let audioPlayer = AudioBriefPlayer.shared
-                let listenId = "research-\(liveItem.id)"
-                let isSpeaking = audioPlayer.isActive(id: listenId)
-                let _ = audioPlayer.cacheGeneration
-                let activeVoice = appModel?.preferences.voiceName ?? SharedStore.shared.load().preferences.voiceName
-                let activeWP = isWhitePaperCompleted ? whitePaper : nil
-                let listenScript = AudioBriefPlayer.researchScript(for: liveItem, whitePaper: activeWP)
-                let isAudioReady = audioPlayer.isAudioCached(script: listenScript, style: "research", voiceName: activeVoice)
-                Button {
-                    MeekerHaptics.lightTap()
-                    let settings = appModel?.cloudSettings ?? SharedStore.shared.load().cloudSettings
-                    let modelRef = appModel
-                    audioPlayer.togglePlay(
-                        id: listenId,
-                        script: listenScript,
-                        style: "research",
-                        voiceName: activeVoice
-                    ) { text, voiceName, style in
-                        if let modelRef {
-                            return try await modelRef.synthesizeResearchSpeech(text: text, voiceName: voiceName, style: style)
-                        }
-                        let client = MeekerAPIClient(settings: settings)
-                        return try await client.synthesizeSpeech(text: text, voiceName: voiceName, style: style)
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        if isSpeaking && audioPlayer.isLoading {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(.white)
-                        } else {
-                            Image(systemName: isSpeaking ? "stop.fill" : (isAudioReady ? "play.fill" : "speaker.wave.2.fill"))
-                                .font(.caption2.weight(.bold))
-                        }
-                        Text(isSpeaking ? "Stop" : "Listen")
-                            .font(.caption2.weight(.bold))
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(isSpeaking ? MeekerTheme.amber : .white.opacity(0.16), in: Capsule())
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isSpeaking ? "Stop reading research brief" : "Listen to executive audio summary")
             }
 
-            Text(displayTitle)
+            Text(meta.titleText)
                 .font(.title2.weight(.bold))
                 .foregroundStyle(.white)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let subtitle = whitePaper?.subtitle, !subtitle.isEmpty, isWhitePaperCompleted {
+            if let subtitle = meta.subtitleText {
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.86))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if let wp = whitePaper, isWhitePaperCompleted {
-                whitePaperQualityBadges(wp)
+            if meta.isCompleted {
+                _IsolatedSection {
+                    whitePaperQualityBadges(
+                        voice: meta.editorialVoice,
+                        coverage: meta.citationCoverage,
+                        score: meta.qualityScore
+                    )
+                }
             }
 
-            let figSummary = isWhitePaperCompleted
-                ? " · \(whitePaper?.figureAssets.count ?? liveItem.whitePaperFigureCount ?? 0) visuals"
-                : ""
-            Text("Grounded with Gemini & Google Search · \(String(liveItem.updatedAt.prefix(10))) · \(readMinutes) min read (\(wordCount) words)\(figSummary)")
+            Text(meta.metaLine)
                 .font(.caption2)
                 .foregroundStyle(.white.opacity(0.76))
         }
@@ -1271,22 +1680,98 @@ struct ResearchReportSheet: View {
         .background(MeekerTheme.heroGradient, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
+    @inline(never)
+    private func heroTopBar(
+        isCompleted: Bool,
+        styleBadge: String,
+        sourcesCount: Int,
+        listenId: String,
+        listenScript: String
+    ) -> some View {
+        let audioPlayer = AudioBriefPlayer.shared
+        let isSpeaking = audioPlayer.isActive(id: listenId)
+        let _ = audioPlayer.cacheGeneration
+        let activeVoice = appModel?.preferences.voiceName ?? SharedStore.shared.load().preferences.voiceName
+        let isAudioReady = audioPlayer.isAudioCached(script: listenScript, style: "research", voiceName: activeVoice)
+
+        return HStack {
+            Label(
+                isCompleted ? "WHITE PAPER · \(styleBadge)" : "RESEARCH BRIEF",
+                systemImage: isCompleted ? "book.pages.fill" : "sparkles"
+            )
+            .font(.caption2.weight(.bold))
+            .tracking(1.0)
+            .foregroundStyle(MeekerTheme.warmGold)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+
+            Spacer()
+
+            if sourcesCount > 0 {
+                Text("\(sourcesCount) src")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.white.opacity(0.14), in: Capsule())
+                    .foregroundStyle(.white)
+            }
+
+            Button {
+                MeekerHaptics.lightTap()
+                let settings = appModel?.cloudSettings ?? SharedStore.shared.load().cloudSettings
+                let modelRef = appModel
+                audioPlayer.togglePlay(
+                    id: listenId,
+                    script: listenScript,
+                    style: "research",
+                    voiceName: activeVoice
+                ) { text, voiceName, style in
+                    if let modelRef {
+                        return try await modelRef.synthesizeResearchSpeech(text: text, voiceName: voiceName, style: style)
+                    }
+                    let client = MeekerAPIClient(settings: settings)
+                    return try await client.synthesizeSpeech(text: text, voiceName: voiceName, style: style)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if isSpeaking && audioPlayer.isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: isSpeaking ? "stop.fill" : (isAudioReady ? "play.fill" : "speaker.wave.2.fill"))
+                            .font(.caption2.weight(.bold))
+                    }
+                    Text(isSpeaking ? "Stop" : "Listen")
+                        .font(.caption2.weight(.bold))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(isSpeaking ? MeekerTheme.amber : .white.opacity(0.16), in: Capsule())
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isSpeaking ? "Stop reading research brief" : "Listen to executive audio summary")
+        }
+    }
+
     @ViewBuilder
-    private func whitePaperQualityBadges(_ wp: WhitePaperReport) -> some View {
-        let hasVoice = wp.editorialVoice != nil
-        let hasCoverage = wp.citationCoverage != nil
-        let hasQuality = wp.qualityScore != nil
-        if hasVoice || hasCoverage || hasQuality {
+    private func whitePaperQualityBadges(
+        voice: EditorialVoice?,
+        coverage: Double?,
+        score: Int?
+    ) -> some View {
+        if voice != nil || coverage != nil || score != nil {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    if let voice = wp.editorialVoice {
+                    if let voice {
                         heroMetaBadge(
                             voice.shortName,
                             systemImage: voice.iconName,
                             tint: MeekerTheme.warmGold
                         )
                     }
-                    if let cov = wp.citationCoverage {
+                    if let cov = coverage {
                         let pct = max(0, min(100, Int((cov <= 1.0 ? cov * 100.0 : cov).rounded())))
                         heroMetaBadge(
                             "\(pct)% cited",
@@ -1294,7 +1779,7 @@ struct ResearchReportSheet: View {
                             tint: pct >= 70 ? Color(red: 0.44, green: 0.88, blue: 0.68) : MeekerTheme.warmGold
                         )
                     }
-                    if let score = wp.qualityScore {
+                    if let score {
                         heroMetaBadge(
                             "Quality \(score)/100",
                             systemImage: "star.fill",
@@ -1331,8 +1816,27 @@ struct ResearchReportSheet: View {
             .background(MeekerTheme.coral.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
+    @inline(never)
+    private func resolveJumpAndSourceMeta() -> (jumpSections: [MarkdownSectionSlice], sourcesCount: Int) {
+        let current = liveItem
+        let sourcesCount: Int
+        let bodyMd: String
+        if let wp = appModel?.whitePaperReport(for: current) {
+            let completed = wp.status == .completed || current.hasCompletedWhitePaper
+            sourcesCount = (completed && !wp.sources.isEmpty) ? wp.sources.count : (current.sources?.count ?? 0)
+            bodyMd = resolveFullMarkdownBody(current: current, wp: wp)
+        } else {
+            sourcesCount = current.sources?.count ?? 0
+            bodyMd = fallbackMarkdownBody(for: current)
+        }
+        let jump = ResearchMarkdownHTMLConverter.splitSections(bodyMd).filter { $0.heading != nil }
+        return (jump, sourcesCount)
+    }
+
     private func duoContentsCard(proxy: ScrollViewProxy) -> some View {
-        let sourcesCount = displaySources.count
+        let meta = resolveJumpAndSourceMeta()
+        let jumpSections = meta.jumpSections
+        let sourcesCount = meta.sourcesCount
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label("TABLE OF CONTENTS", systemImage: "list.bullet.indent")
@@ -1340,14 +1844,14 @@ struct ResearchReportSheet: View {
                     .tracking(1.0)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(jumpableSections.count + (sourcesCount > 0 ? 1 : 0))")
+                Text("\(jumpSections.count + (sourcesCount > 0 ? 1 : 0))")
                     .font(.caption2.monospacedDigit().weight(.bold))
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 2)
 
             VStack(spacing: 6) {
-                ForEach(Array(jumpableSections.enumerated()), id: \.element.id) { idx, slice in
+                ForEach(Array(jumpSections.enumerated()), id: \.element.id) { idx, slice in
                     if let heading = slice.heading {
                         Button {
                             MeekerHaptics.lightTap()
@@ -1421,13 +1925,14 @@ struct ResearchReportSheet: View {
     }
 
     private func contentsJumpStrip(proxy: ScrollViewProxy) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let meta = resolveJumpAndSourceMeta()
+        return VStack(alignment: .leading, spacing: 6) {
             Text("Jump to Section")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(jumpableSections) { slice in
+                    ForEach(meta.jumpSections) { slice in
                         if let heading = slice.heading {
                             Button {
                                 MeekerHaptics.lightTap()
@@ -1448,14 +1953,14 @@ struct ResearchReportSheet: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    if !displaySources.isEmpty {
+                    if meta.sourcesCount > 0 {
                         Button {
                             MeekerHaptics.lightTap()
                             withAnimation(.snappy) {
                                 proxy.scrollTo("sources-card", anchor: .top)
                             }
                         } label: {
-                            Label("Sources (\(displaySources.count))", systemImage: "safari")
+                            Label("Sources (\(meta.sourcesCount))", systemImage: "safari")
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
@@ -1514,13 +2019,27 @@ struct ResearchReportSheet: View {
         }
     }
 
+    @inline(never)
+    private func resolveExportActionState() -> (isCompleted: Bool, hasCompletedWP: Bool) {
+        let current = liveItem
+        if let wp = appModel?.whitePaperReport(for: current) {
+            let completed = wp.status == .completed || current.hasCompletedWhitePaper
+            return (completed, completed)
+        }
+        return (current.hasCompletedWhitePaper, false)
+    }
+
     private var exportActionBar: some View {
-        HStack(spacing: 10) {
+        let style = activeStyle
+        let exportState = resolveExportActionState()
+        let isCompleted = exportState.isCompleted
+        let hasCompletedWP = exportState.hasCompletedWP
+        return HStack(spacing: 10) {
             Menu {
                 Button {
                     exportPDF(openQuickLook: true)
                 } label: {
-                    Label("Preview PDF (\(activeStyle.shortName))", systemImage: "doc.text.magnifyingglass")
+                    Label("Preview PDF (\(style.shortName))", systemImage: "doc.text.magnifyingglass")
                 }
                 Button {
                     exportPDF(openQuickLook: false)
@@ -1549,14 +2068,18 @@ struct ResearchReportSheet: View {
             .accessibilityLabel("Export or preview research report PDF")
 
             Menu {
-                if let wp = whitePaper, isWhitePaperCompleted {
+                if hasCompletedWP {
                     Button {
-                        exportToGoogleDocs(wp)
+                        if let wp = whitePaper {
+                            exportToGoogleDocs(wp)
+                        }
                     } label: {
                         Label("Save as Google Doc (with Visuals)", systemImage: "doc.badge.arrow.up")
                     }
                     Button {
-                        downloadBundleZip(wp)
+                        if let wp = whitePaper {
+                            downloadBundleZip(wp)
+                        }
                     } label: {
                         Label("Markdown + Assets Bundle (.zip)", systemImage: "doc.zipper")
                     }
@@ -1580,8 +2103,8 @@ struct ResearchReportSheet: View {
                 }
             } label: {
                 Label(
-                    isDownloadingBundle ? "Bundling..." : (copiedBanner ? "Copied MD" : (isWhitePaperCompleted ? "MD + Assets" : "Markdown")),
-                    systemImage: isDownloadingBundle ? "arrow.down.circle" : (copiedBanner ? "checkmark" : (isWhitePaperCompleted ? "doc.zipper" : "doc.text"))
+                    isDownloadingBundle ? "Bundling..." : (copiedBanner ? "Copied MD" : (isCompleted ? "MD + Assets" : "Markdown")),
+                    systemImage: isDownloadingBundle ? "arrow.down.circle" : (copiedBanner ? "checkmark" : (isCompleted ? "doc.zipper" : "doc.text"))
                 )
                     .font(.caption.weight(.bold))
                     .lineLimit(1)
@@ -1705,8 +2228,9 @@ struct ResearchReportSheet: View {
         Task {
             defer { isExportingPDF = false }
             do {
-                let resolvedWP = await appModel?.ensureWhitePaperHydratedForExport(for: liveItem)
-                appModel?.prefetchResearchAudio(for: liveItem, whitePaper: resolvedWP)
+                let current = liveItem
+                let resolvedWP = await appModel?.ensureWhitePaperHydratedForExport(for: current)
+                appModel?.prefetchResearchAudio(for: current, whitePaper: resolvedWP)
 
                 let url: URL
                 if let wp = resolvedWP {
@@ -1717,7 +2241,7 @@ struct ResearchReportSheet: View {
                         style: chosenStyle
                     )
                 } else {
-                    url = try ResearchPDFExporter.exportPDF(for: liveItem, style: chosenStyle)
+                    url = try ResearchPDFExporter.exportPDF(for: current, style: chosenStyle)
                 }
                 MeekerHaptics.actionApproved()
                 if openQuickLook {
@@ -1750,64 +2274,139 @@ struct ResearchReportSheet: View {
         }
     }
 
+    private struct GeneratingPlaceholderModel {
+        let accent: Color
+        let title: String
+        let pct: Int?
+        let stage: String
+    }
+
+    @inline(never)
+    private func resolveWhitePaperPlaceholder(for current: ActionItem) -> GeneratingPlaceholderModel? {
+        if let wp = appModel?.whitePaperReport(for: current) {
+            let running = isStartingWhitePaper || wp.status.isInProgress || current.isWhitePaperGenerating
+            guard running else { return nil }
+            return GeneratingPlaceholderModel(
+                accent: MeekerTheme.amber,
+                title: "Writing Publication White Paper",
+                pct: wp.progressPercent ?? current.whitePaperProgress,
+                stage: wp.stageLabel ?? current.whitePaperStage ?? "Authoring sections, charts & citations..."
+            )
+        }
+        guard isStartingWhitePaper || current.isWhitePaperGenerating else { return nil }
+        return GeneratingPlaceholderModel(
+            accent: MeekerTheme.amber,
+            title: "Writing Publication White Paper",
+            pct: current.whitePaperProgress,
+            stage: current.whitePaperStage ?? "Authoring sections, charts & citations..."
+        )
+    }
+
+    @inline(never)
+    private func resolveSlidesPlaceholder(for current: ActionItem) -> GeneratingPlaceholderModel {
+        if let sl = appModel?.googleSlidesReport(for: current) {
+            let status = sl.googleSlidesStatus ?? current.googleSlidesStatus ?? .queued
+            return GeneratingPlaceholderModel(
+                accent: MeekerTheme.slidesGold,
+                title: "Building Google Slides Deck",
+                pct: sl.googleSlidesProgress ?? current.googleSlidesProgress,
+                stage: sl.googleSlidesStage ?? Self.fallbackSlidesStage(for: status)
+            )
+        }
+        let status = current.googleSlidesStatus ?? .queued
+        return GeneratingPlaceholderModel(
+            accent: MeekerTheme.slidesGold,
+            title: "Building Google Slides Deck",
+            pct: current.googleSlidesProgress,
+            stage: Self.fallbackSlidesStage(for: status)
+        )
+    }
+
+    @inline(never)
+    private func resolveSheetPlaceholder(for current: ActionItem) -> GeneratingPlaceholderModel {
+        if let sh = appModel?.googleSheetReport(for: current) {
+            let status = sh.googleSheetStatus ?? current.googleSheetStatus ?? .queued
+            return GeneratingPlaceholderModel(
+                accent: MeekerTheme.sheetsGreen,
+                title: "Building Google Sheet Workbook",
+                pct: sh.googleSheetProgress ?? current.googleSheetProgress,
+                stage: sh.googleSheetStage ?? Self.fallbackSheetStage(for: status)
+            )
+        }
+        let status = current.googleSheetStatus ?? .queued
+        return GeneratingPlaceholderModel(
+            accent: MeekerTheme.sheetsGreen,
+            title: "Building Google Sheet Workbook",
+            pct: current.googleSheetProgress,
+            stage: Self.fallbackSheetStage(for: status)
+        )
+    }
+
+    @inline(never)
+    private func resolveInfographicPlaceholder(for current: ActionItem) -> GeneratingPlaceholderModel {
+        if let inf = appModel?.infographicReport(for: current) {
+            let status = inf.infographicStatus ?? current.infographicStatus ?? .queued
+            return GeneratingPlaceholderModel(
+                accent: Self.infographicAccent,
+                title: "Designing Publication Infographic",
+                pct: inf.infographicProgress ?? current.infographicProgress,
+                stage: inf.infographicStage ?? Self.fallbackInfographicStage(for: status)
+            )
+        }
+        let status = current.infographicStatus ?? .queued
+        return GeneratingPlaceholderModel(
+            accent: Self.infographicAccent,
+            title: "Designing Publication Infographic",
+            pct: current.infographicProgress,
+            stage: Self.fallbackInfographicStage(for: status)
+        )
+    }
+
+    @inline(never)
+    private func resolveGeneratingPlaceholderModel() -> GeneratingPlaceholderModel {
+        let current = liveItem
+        if let wpModel = resolveWhitePaperPlaceholder(for: current) {
+            return wpModel
+        }
+        let summary = resolveArtifactSummary(for: current)
+        if summary.isGeneratingSlides {
+            return resolveSlidesPlaceholder(for: current)
+        }
+        if summary.isGeneratingSheet {
+            return resolveSheetPlaceholder(for: current)
+        }
+        if summary.isGeneratingInfographic {
+            return resolveInfographicPlaceholder(for: current)
+        }
+        return GeneratingPlaceholderModel(
+            accent: MeekerTheme.amber,
+            title: "Researching with Gemini & Google Search",
+            pct: nil,
+            stage: "Gathering verified live web sources..."
+        )
+    }
+
     private var duoGeneratingReaderPlaceholder: some View {
-        let isSlides = artifactSummary.isGeneratingSlides && !isWhitePaperRunning
-        let isSheet = artifactSummary.isGeneratingSheet && !isWhitePaperRunning && !isSlides
-        let isInfographic = artifactSummary.isGeneratingInfographic && !isWhitePaperRunning && !isSlides && !isSheet
-        let accent: Color = {
-            if isSlides { return MeekerTheme.slidesGold }
-            if isSheet { return MeekerTheme.sheetsGreen }
-            if isInfographic { return Self.infographicAccent }
-            return MeekerTheme.amber
-        }()
-        let title: String = {
-            if isWhitePaperRunning { return "Writing Publication White Paper" }
-            if isSlides { return "Building Google Slides Deck" }
-            if isSheet { return "Building Google Sheet Workbook" }
-            if isInfographic { return "Designing Publication Infographic" }
-            return "Researching with Gemini & Google Search"
-        }()
-        let pct: Int? = {
-            if isWhitePaperRunning { return whitePaper?.progressPercent ?? liveItem.whitePaperProgress }
-            if isSlides { return slidesReport?.googleSlidesProgress ?? liveItem.googleSlidesProgress }
-            if isSheet { return sheetReport?.googleSheetProgress ?? liveItem.googleSheetProgress }
-            if isInfographic { return liveInfographicReport?.infographicProgress ?? liveItem.infographicProgress }
-            return nil
-        }()
-        let stage: String = {
-            if isWhitePaperRunning {
-                return whitePaper?.stageLabel ?? liveItem.whitePaperStage ?? "Authoring sections, charts & citations..."
-            }
-            if isSlides {
-                return slidesReport?.googleSlidesStage ?? Self.fallbackSlidesStage(for: slidesReport?.googleSlidesStatus ?? liveItem.googleSlidesStatus ?? .queued)
-            }
-            if isSheet {
-                return sheetReport?.googleSheetStage ?? Self.fallbackSheetStage(for: sheetReport?.googleSheetStatus ?? liveItem.googleSheetStatus ?? .queued)
-            }
-            if isInfographic {
-                return liveInfographicReport?.infographicStage ?? Self.fallbackInfographicStage(for: liveInfographicReport?.infographicStatus ?? liveItem.infographicStatus ?? .queued)
-            }
-            return "Gathering verified live web sources..."
-        }()
+        let meta = resolveGeneratingPlaceholderModel()
         return VStack(spacing: 14) {
             ProgressView()
                 .controlSize(.large)
-                .tint(accent)
-            Text(title)
+                .tint(meta.accent)
+            Text(meta.title)
                 .font(.headline.weight(.bold))
                 .foregroundStyle(.primary)
-            Text(stage)
+            Text(meta.stage)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            if let pct {
+            if let pct = meta.pct {
                 VStack(spacing: 6) {
                     ProgressView(value: Double(max(5, min(99, pct))), total: 100)
-                        .tint(accent)
+                        .tint(meta.accent)
                         .frame(maxWidth: 280)
                     Text("\(max(5, min(99, pct)))%")
                         .font(.caption.monospacedDigit().weight(.bold))
-                        .foregroundStyle(accent)
+                        .foregroundStyle(meta.accent)
                 }
             }
             Text("Updating live in the cloud — safe to browse or close while it completes.")
@@ -1820,7 +2419,7 @@ struct ResearchReportSheet: View {
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(accent.opacity(0.24), lineWidth: 1)
+                .stroke(meta.accent.opacity(0.24), lineWidth: 1)
         )
     }
 
@@ -1859,28 +2458,118 @@ struct ResearchReportSheet: View {
 
     // MARK: - Google Slides Studio Card (Nano Banana Visual Deck)
 
-    private func googleSlidesStudioCard(wp: WhitePaperReport?) -> some View {
-        let slidesGold = MeekerTheme.slidesGold
-        let isRunning = isStartingGoogleSlides || wp?.isGeneratingGoogleSlides == true || liveItem.isGeneratingGoogleSlides
-        let hasCompleted = !isRunning && (wp?.hasCompletedGoogleSlides == true || liveItem.hasCompletedGoogleSlides)
-        let slideCount = wp?.googleSlidesCount ?? liveItem.googleSlidesCount ?? chosenSlideCount ?? 10
-        let visualCount = wp?.googleSlidesVisualCount ?? 0
-        let currentStatus = wp?.googleSlidesStatus ?? liveItem.googleSlidesStatus ?? .queued
-        let slidesURLString = wp?.googleSlidesUrl ?? liveItem.googleSlidesUrl
-        let stages: [(String, WhitePaperSlidesStatus)] = [
-            ("SCQA & Critic", .planning),
-            ("Art & Charts", .illustrating),
-            ("Slides & QA", .building),
-        ]
+    private struct SlidesCardState {
+        let isRunning: Bool
+        let hasCompleted: Bool
+        let subtitleText: String
+        let currentStatus: WhitePaperSlidesStatus
+        let pct: Int
+        let stageText: String
+        let slidesURL: URL?
+        let folderURL: URL?
+        let chosenDeckMode: SlideDeckMode
+        let chosenCount: Int?
+        let chosenStyle: ReportStyle
+        let errorText: String?
+        let arcName: String
+        let scoreSummary: String
+    }
+
+    @inline(never)
+    private func resolveSlidesCardState(wp: WhitePaperReport?) -> SlidesCardState {
+        let current = liveItem
+        let chosenCount: Int? = {
+            if let override = selectedSlideCountOverride {
+                return override > 0 ? override : nil
+            }
+            return current.requestedSlideCount
+        }()
+        let defaultDeckMode = appModel?.preferences.brandKit?.defaultDeckMode ?? .strategy
+        let fallbackStyle = activeStyle
+
+        let isRunning: Bool
+        let hasCompleted: Bool
+        let chosenStyle: ReportStyle
+        let chosenDeckMode: SlideDeckMode
+        let slideCount: Int
+        let visualCount: Int
+        let currentStatus: WhitePaperSlidesStatus
+        let slidesURL: URL?
+        let folderURL: URL?
+        let pct: Int
+        let stageText: String
+        let styleLabel: String
+        let modeLabel: String
+        let qaCount: Int
+        let errorText: String?
+        let arcName: String
+        let scoreSummary: String
+
+        if let wp {
+            isRunning = isStartingGoogleSlides || wp.isGeneratingGoogleSlides || current.isGeneratingGoogleSlides
+            hasCompleted = !isRunning && (wp.hasCompletedGoogleSlides || current.hasCompletedGoogleSlides)
+            chosenStyle = selectedSlidesStyleOverride ?? wp.googleSlidesStyle ?? fallbackStyle
+            chosenDeckMode = selectedSlidesDeckModeOverride ?? wp.googleSlidesMode ?? defaultDeckMode
+            slideCount = wp.googleSlidesCount ?? current.googleSlidesCount ?? chosenCount ?? 10
+            visualCount = wp.googleSlidesVisualCount ?? 0
+            currentStatus = wp.googleSlidesStatus ?? current.googleSlidesStatus ?? .queued
+            slidesURL = (wp.googleSlidesUrl ?? current.googleSlidesUrl).flatMap(URL.init(string:))
+            folderURL = wp.googleSlidesFolderUrl.flatMap(URL.init(string:))
+            pct = max(5, min(99, wp.googleSlidesProgress ?? current.googleSlidesProgress ?? 8))
+            stageText = wp.googleSlidesStage ?? Self.fallbackSlidesStage(for: currentStatus)
+            styleLabel = (wp.googleSlidesStyle ?? chosenStyle).shortName
+            modeLabel = (wp.googleSlidesMode ?? chosenDeckMode).shortName
+            qaCount = wp.googleSlidesQaFixes ?? 0
+            errorText = googleSlidesError ?? wp.googleSlidesError
+            arcName = wp.narrativeArcName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            scoreSummary = wp.editorialScoreSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        } else {
+            isRunning = isStartingGoogleSlides || current.isGeneratingGoogleSlides
+            hasCompleted = !isRunning && current.hasCompletedGoogleSlides
+            chosenStyle = selectedSlidesStyleOverride ?? fallbackStyle
+            chosenDeckMode = selectedSlidesDeckModeOverride ?? defaultDeckMode
+            slideCount = current.googleSlidesCount ?? chosenCount ?? 10
+            visualCount = 0
+            currentStatus = current.googleSlidesStatus ?? .queued
+            slidesURL = current.googleSlidesUrl.flatMap(URL.init(string:))
+            folderURL = nil
+            pct = max(5, min(99, current.googleSlidesProgress ?? 8))
+            stageText = Self.fallbackSlidesStage(for: currentStatus)
+            styleLabel = chosenStyle.shortName
+            modeLabel = chosenDeckMode.shortName
+            qaCount = 0
+            errorText = googleSlidesError
+            arcName = ""
+            scoreSummary = ""
+        }
 
         let visualSuffix = visualCount > 0 ? " · \(visualCount) visuals" : ""
-        let styleLabel = (wp?.googleSlidesStyle ?? chosenSlidesStyle).shortName
-        let modeLabel = (wp?.googleSlidesMode ?? chosenSlidesDeckMode).shortName
-        let qaCount = wp?.googleSlidesQaFixes ?? 0
         let qaSuffix = qaCount > 0 ? " · Vision QA" : ""
         let subtitleText = hasCompleted
             ? "\(slideCount) slides\(visualSuffix) · \(modeLabel) · \(styleLabel)\(qaSuffix)"
             : "15 executive layouts, 2-pass SCQA critic, Nano Banana Art Bible, on-demand charts & Multimodal Vision QA."
+
+        return SlidesCardState(
+            isRunning: isRunning,
+            hasCompleted: hasCompleted,
+            subtitleText: subtitleText,
+            currentStatus: currentStatus,
+            pct: pct,
+            stageText: stageText,
+            slidesURL: slidesURL,
+            folderURL: folderURL,
+            chosenDeckMode: chosenDeckMode,
+            chosenCount: chosenCount,
+            chosenStyle: chosenStyle,
+            errorText: errorText,
+            arcName: arcName,
+            scoreSummary: scoreSummary
+        )
+    }
+
+    private func googleSlidesStudioCard(wp: WhitePaperReport?) -> some View {
+        let slidesGold = MeekerTheme.slidesGold
+        let state = resolveSlidesCardState(wp: wp)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
@@ -1891,7 +2580,7 @@ struct ResearchReportSheet: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(hasCompleted ? "Saved to Google Slides" : "Google Slides Studio")
+                        Text(state.hasCompleted ? "Saved to Google Slides" : "Google Slides Studio")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.primary)
                         Text("Nano Banana")
@@ -1902,7 +2591,7 @@ struct ResearchReportSheet: View {
                             .foregroundStyle(slidesGold)
                     }
 
-                    Text(subtitleText)
+                    Text(state.subtitleText)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1911,102 +2600,18 @@ struct ResearchReportSheet: View {
                 Spacer(minLength: 4)
 
                 // Quick Deck Mode & Theme switcher pills for slides deck
-                if !isRunning {
-                    HStack(spacing: 5) {
-                        Menu {
-                            ForEach(SlideDeckMode.allCases) { mode in
-                                Button {
-                                    MeekerHaptics.lightTap()
-                                    selectedSlidesDeckModeOverride = mode
-                                } label: {
-                                    if mode == chosenSlidesDeckMode {
-                                        Label("\(mode.displayName) (\(mode.slideRangeLabel))", systemImage: "checkmark")
-                                    } else {
-                                        Text("\(mode.displayName) (\(mode.slideRangeLabel))")
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: chosenSlidesDeckMode.iconName)
-                                    .font(.system(size: 9))
-                                Text(chosenSlidesDeckMode.shortName)
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(slidesGold.opacity(0.13), in: Capsule())
-                            .foregroundStyle(slidesGold)
-                        }
-                        .accessibilityLabel("Choose Google Slides deck mode")
-
-                        Menu {
-                            Button {
-                                MeekerHaptics.lightTap()
-                                selectedSlideCountOverride = 0
-                            } label: {
-                                if chosenSlideCount == nil {
-                                    Label("Auto (\(chosenSlidesDeckMode.slideRangeLabel))", systemImage: "checkmark")
-                                } else {
-                                    Text("Auto (\(chosenSlidesDeckMode.slideRangeLabel))")
-                                }
-                            }
-                            ForEach([10, 15, 20, 25, 30], id: \.self) { count in
-                                Button {
-                                    MeekerHaptics.lightTap()
-                                    selectedSlideCountOverride = count
-                                } label: {
-                                    if chosenSlideCount == count {
-                                        Label("\(count) Slides", systemImage: "checkmark")
-                                    } else {
-                                        Text("\(count) Slides")
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "rectangle.stack")
-                                    .font(.system(size: 9))
-                                Text(chosenSlideCount.map { "\($0)p" } ?? "Auto")
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                            .foregroundStyle(.secondary)
-                        }
-                        .accessibilityLabel("Choose target slide count")
-
-                        Menu {
-                            ForEach(ReportStyle.allCases, id: \.self) { st in
-                                Button {
-                                    MeekerHaptics.lightTap()
-                                    selectedSlidesStyleOverride = st
-                                } label: {
-                                    if st == chosenSlidesStyle {
-                                        Label(st.displayName, systemImage: "checkmark")
-                                    } else {
-                                        Text(st.displayName)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "paintbrush.pointed.fill")
-                                    .font(.system(size: 9))
-                                Text(chosenSlidesStyle.shortName)
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                            .foregroundStyle(.secondary)
-                        }
-                        .accessibilityLabel("Choose Google Slides theme")
+                if !state.isRunning {
+                    _IsolatedSection {
+                        slidesHeaderOptionsMenus(
+                            deckMode: state.chosenDeckMode,
+                            slideCount: state.chosenCount,
+                            style: state.chosenStyle,
+                            accent: slidesGold
+                        )
                     }
                 }
 
-                if hasCompleted && !isRunning {
+                if state.hasCompleted && !state.isRunning {
                     Button {
                         triggerGoogleSlidesBuild(force: true)
                     } label: {
@@ -2019,146 +2624,35 @@ struct ResearchReportSheet: View {
                 }
             }
 
-            if let wp, hasCompleted {
-                slidesNarrativeMetadataStrip(wp, accent: slidesGold)
+            if state.hasCompleted && (!state.arcName.isEmpty || !state.scoreSummary.isEmpty) {
+                slidesNarrativeMetadataStrip(arcName: state.arcName, scoreSummary: state.scoreSummary, accent: slidesGold)
             }
 
-            if isRunning {
-                let pct = max(5, min(99, wp?.googleSlidesProgress ?? liveItem.googleSlidesProgress ?? 8))
-                let stageText = wp?.googleSlidesStage ?? Self.fallbackSlidesStage(for: currentStatus)
-                VStack(alignment: .leading, spacing: 7) {
-                    ProgressView(value: Double(pct), total: 100)
-                        .tint(slidesGold)
-
-                    HStack {
-                        Text(stageText)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        Spacer()
-                        Text("\(pct)%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(slidesGold)
-                    }
-
-                    HStack(spacing: 6) {
-                        ForEach(stages, id: \.0) { label, st in
-                            let active = currentStatus == st
-                            Text(label)
-                                .font(.system(size: 9.5, weight: active ? .bold : .medium))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(active ? slidesGold : Color.primary.opacity(0.06), in: Capsule())
-                                .foregroundStyle(active ? .white : .secondary)
-                        }
-                    }
-
-                    Text("Building in the cloud (~40–70s). You can keep using Meeker — we'll notify you when your deck is ready in Google Slides.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            if state.isRunning {
+                _IsolatedSection {
+                    slidesGeneratingBody(
+                        pct: state.pct,
+                        stageText: state.stageText,
+                        currentStatus: state.currentStatus,
+                        accent: slidesGold
+                    )
                 }
-            } else if let slidesURLString, let slidesURL = URL(string: slidesURLString), hasCompleted {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Link(destination: slidesURL) {
-                            Label("Open in Google Slides", systemImage: "arrow.up.right.square.fill")
-                                .font(.caption.weight(.bold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(slidesGold, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                .foregroundStyle(.white)
-                        }
-
-                        if let folderString = wp?.googleSlidesFolderUrl, let folderURL = URL(string: folderString) {
-                            Link(destination: folderURL) {
-                                Image(systemName: "folder.fill")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 9)
-                                    .background(slidesGold.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                    .foregroundStyle(slidesGold)
-                            }
-                            .accessibilityLabel("Open Meeker Presentations folder in Drive")
-                        }
-                    }
-
-                    if let wp {
-                        HStack(spacing: 8) {
-                            Menu {
-                                ForEach(SlideCritiquePreset.allCases) { preset in
-                                    Button {
-                                        runSlideCritique(report: wp, preset: preset)
-                                    } label: {
-                                        Label(preset.displayName, systemImage: preset.iconName)
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    if isRunningSlideCritique {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                            .tint(slidesGold)
-                                        Text(runningCritiquePreset?.displayName ?? "Critiquing...")
-                                            .lineLimit(1)
-                                    } else {
-                                        Image(systemName: "checkmark.bubble.fill")
-                                        Text("Critique")
-                                    }
-                                }
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(slidesGold.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                .foregroundStyle(slidesGold)
-                            }
-                            .disabled(isRunningSlideCritique)
-                            .accessibilityLabel("Run narrative critique on Google Slides deck")
-
-                            Button {
-                                refineInitialInstructions = ""
-                                activeRefineTarget = .slides(wp)
-                            } label: {
-                                Label("Refine", systemImage: "sparkles")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 9)
-                                    .background(slidesGold.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                    .foregroundStyle(slidesGold)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Refine Google Slides deck")
-                        }
-                    }
-
-                    if let slideCritiqueError, !slideCritiqueError.isEmpty {
-                        Text(slideCritiqueError)
-                            .font(.caption2)
-                            .foregroundStyle(MeekerTheme.coral)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+            } else if let slidesURL = state.slidesURL, state.hasCompleted {
+                _IsolatedSection {
+                    slidesCompletedBody(
+                        wp: wp,
+                        slidesURL: slidesURL,
+                        folderURL: state.folderURL,
+                        accent: slidesGold
+                    )
                 }
             } else {
-                Button {
-                    triggerGoogleSlidesBuild(force: false)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles.rectangle.stack.fill")
-                        Text("Create Google Slides Deck")
-                    }
-                    .font(.caption.weight(.bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9.5)
-                    .background(slidesGold, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-                .disabled(isRunning)
-
-                if let err = googleSlidesError ?? wp?.googleSlidesError, !err.isEmpty {
-                    Text(err)
-                        .font(.caption2)
-                        .foregroundStyle(MeekerTheme.coral)
-                        .fixedSize(horizontal: false, vertical: true)
+                _IsolatedSection {
+                    slidesIdleBody(
+                        isRunning: state.isRunning,
+                        errorText: state.errorText,
+                        accent: slidesGold
+                    )
                 }
             }
         }
@@ -2171,10 +2665,274 @@ struct ResearchReportSheet: View {
         )
     }
 
+    @inline(never)
+    private func slidesHeaderOptionsMenus(
+        deckMode: SlideDeckMode,
+        slideCount: Int?,
+        style: ReportStyle,
+        accent: Color
+    ) -> some View {
+        HStack(spacing: 5) {
+            Menu {
+                ForEach(SlideDeckMode.allCases) { mode in
+                    Button {
+                        MeekerHaptics.lightTap()
+                        selectedSlidesDeckModeOverride = mode
+                    } label: {
+                        if mode == deckMode {
+                            Label("\(mode.displayName) (\(mode.slideRangeLabel))", systemImage: "checkmark")
+                        } else {
+                            Text("\(mode.displayName) (\(mode.slideRangeLabel))")
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: deckMode.iconName)
+                        .font(.system(size: 9))
+                    Text(deckMode.shortName)
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(accent.opacity(0.13), in: Capsule())
+                .foregroundStyle(accent)
+            }
+            .accessibilityLabel("Choose Google Slides deck mode")
+
+            Menu {
+                Button {
+                    MeekerHaptics.lightTap()
+                    selectedSlideCountOverride = 0
+                } label: {
+                    if slideCount == nil {
+                        Label("Auto (\(deckMode.slideRangeLabel))", systemImage: "checkmark")
+                    } else {
+                        Text("Auto (\(deckMode.slideRangeLabel))")
+                    }
+                }
+                ForEach([10, 15, 20, 25, 30], id: \.self) { count in
+                    Button {
+                        MeekerHaptics.lightTap()
+                        selectedSlideCountOverride = count
+                    } label: {
+                        if slideCount == count {
+                            Label("\(count) Slides", systemImage: "checkmark")
+                        } else {
+                            Text("\(count) Slides")
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "rectangle.stack")
+                        .font(.system(size: 9))
+                    Text(slideCount.map { "\($0)p" } ?? "Auto")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+                .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("Choose target slide count")
+
+            Menu {
+                ForEach(ReportStyle.allCases, id: \.self) { st in
+                    Button {
+                        MeekerHaptics.lightTap()
+                        selectedSlidesStyleOverride = st
+                    } label: {
+                        if st == style {
+                            Label(st.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(st.displayName)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "paintbrush.pointed.fill")
+                        .font(.system(size: 9))
+                    Text(style.shortName)
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+                .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("Choose Google Slides theme")
+        }
+    }
+
+    @inline(never)
+    private func slidesGeneratingBody(
+        pct: Int,
+        stageText: String,
+        currentStatus: WhitePaperSlidesStatus,
+        accent: Color
+    ) -> some View {
+        let stages: [(String, WhitePaperSlidesStatus)] = [
+            ("SCQA & Critic", .planning),
+            ("Art & Charts", .illustrating),
+            ("Slides & QA", .building),
+        ]
+        return VStack(alignment: .leading, spacing: 7) {
+            ProgressView(value: Double(pct), total: 100)
+                .tint(accent)
+
+            HStack {
+                Text(stageText)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                Spacer()
+                Text("\(pct)%")
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundStyle(accent)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(stages, id: \.0) { label, st in
+                    let active = currentStatus == st
+                    Text(label)
+                        .font(.system(size: 9.5, weight: active ? .bold : .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(active ? accent : Color.primary.opacity(0.06), in: Capsule())
+                        .foregroundStyle(active ? .white : .secondary)
+                }
+            }
+
+            Text("Building in the cloud (~40–70s). You can keep using Meeker — we'll notify you when your deck is ready in Google Slides.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @inline(never)
+    private func slidesCompletedBody(
+        wp: WhitePaperReport?,
+        slidesURL: URL,
+        folderURL: URL?,
+        accent: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Link(destination: slidesURL) {
+                    Label("Open in Google Slides", systemImage: "arrow.up.right.square.fill")
+                        .font(.caption.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .foregroundStyle(.white)
+                }
+
+                if let folderURL {
+                    Link(destination: folderURL) {
+                        Image(systemName: "folder.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 9)
+                            .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .foregroundStyle(accent)
+                    }
+                    .accessibilityLabel("Open Meeker Presentations folder in Drive")
+                }
+            }
+
+            if let wp {
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(SlideCritiquePreset.allCases) { preset in
+                            Button {
+                                runSlideCritique(report: wp, preset: preset)
+                            } label: {
+                                Label(preset.displayName, systemImage: preset.iconName)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isRunningSlideCritique {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(accent)
+                                Text(runningCritiquePreset?.displayName ?? "Critiquing...")
+                                    .lineLimit(1)
+                            } else {
+                                Image(systemName: "checkmark.bubble.fill")
+                                Text("Critique")
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .foregroundStyle(accent)
+                    }
+                    .disabled(isRunningSlideCritique)
+                    .accessibilityLabel("Run narrative critique on Google Slides deck")
+
+                    Button {
+                        refineInitialInstructions = ""
+                        activeRefineTarget = .slides(wp)
+                    } label: {
+                        Label("Refine", systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .foregroundStyle(accent)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Refine Google Slides deck")
+                }
+            }
+
+            if let slideCritiqueError, !slideCritiqueError.isEmpty {
+                Text(slideCritiqueError)
+                    .font(.caption2)
+                    .foregroundStyle(MeekerTheme.coral)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @inline(never)
+    private func slidesIdleBody(
+        isRunning: Bool,
+        errorText: String?,
+        accent: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                triggerGoogleSlidesBuild(force: false)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles.rectangle.stack.fill")
+                    Text("Create Google Slides Deck")
+                }
+                .font(.caption.weight(.bold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9.5)
+                .background(accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            .disabled(isRunning)
+
+            if let err = errorText, !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(MeekerTheme.coral)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     @ViewBuilder
-    private func slidesNarrativeMetadataStrip(_ wp: WhitePaperReport, accent: Color) -> some View {
-        let arcName = wp.narrativeArcName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let scoreSummary = wp.editorialScoreSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    private func slidesNarrativeMetadataStrip(arcName: String, scoreSummary: String, accent: Color) -> some View {
         if !arcName.isEmpty || !scoreSummary.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
@@ -2393,15 +3151,37 @@ struct ResearchReportSheet: View {
         }
     }
 
+    @inline(never)
+    private func resolveSlidesLaunchOptions(for current: ActionItem) -> (style: ReportStyle, deckMode: SlideDeckMode) {
+        let defaultDeckMode = appModel?.preferences.brandKit?.defaultDeckMode ?? .strategy
+        if let sl = appModel?.googleSlidesReport(for: current) {
+            let style = selectedSlidesStyleOverride ?? sl.googleSlidesStyle ?? activeStyle
+            let deckMode = selectedSlidesDeckModeOverride ?? sl.googleSlidesMode ?? defaultDeckMode
+            return (style, deckMode)
+        }
+        return (selectedSlidesStyleOverride ?? activeStyle, selectedSlidesDeckModeOverride ?? defaultDeckMode)
+    }
+
+    @inline(never)
+    private func resolveCompletedWhitePaper(for current: ActionItem) -> WhitePaperReport? {
+        guard let wp = appModel?.whitePaperReport(for: current) else { return nil }
+        return (wp.status == .completed || current.hasCompletedWhitePaper) ? wp : nil
+    }
+
     private func triggerGoogleSlidesBuild(force: Bool) {
         guard !isStartingGoogleSlides else { return }
         googleSlidesError = nil
         exportError = nil
         isStartingGoogleSlides = true
         let targetItem = liveItem
-        let targetWP = isWhitePaperCompleted ? whitePaper : nil
-        let style = chosenSlidesStyle
-        let deckMode = chosenSlidesDeckMode
+        let targetWP = resolveCompletedWhitePaper(for: targetItem)
+        let options = resolveSlidesLaunchOptions(for: targetItem)
+        let targetCount: Int? = {
+            if let override = selectedSlideCountOverride {
+                return override > 0 ? override : nil
+            }
+            return targetItem.requestedSlideCount
+        }()
         Task {
             defer { isStartingGoogleSlides = false }
             do {
@@ -2409,9 +3189,9 @@ struct ResearchReportSheet: View {
                 try await appModel.startGoogleSlidesDeck(
                     for: targetItem,
                     report: targetWP,
-                    style: style,
-                    deckMode: deckMode,
-                    targetSlideCount: chosenSlideCount,
+                    style: options.style,
+                    deckMode: options.deckMode,
+                    targetSlideCount: targetCount,
                     audience: targetItem.deliverableAudience,
                     instructions: targetItem.deliverableInstructions,
                     force: force
@@ -2425,24 +3205,77 @@ struct ResearchReportSheet: View {
 
     // MARK: - Google Sheets Studio Card (Multi-Tab Data & Formulas)
 
-    private func googleSheetsStudioCard(wp: WhitePaperReport?) -> some View {
-        let sheetsGreen = MeekerTheme.sheetsGreen
-        let isRunning = isStartingGoogleSheet || wp?.isGeneratingGoogleSheet == true || liveItem.isGeneratingGoogleSheet
-        let hasCompleted = !isRunning && (wp?.hasCompletedGoogleSheet == true || liveItem.hasCompletedGoogleSheet)
-        let tabCount = wp?.googleSheetTabCount ?? liveItem.googleSheetTabCount ?? 2
-        let rowCount = wp?.googleSheetRowCount ?? 0
-        let currentStatus = wp?.googleSheetStatus ?? liveItem.googleSheetStatus ?? .queued
-        let sheetURLString = wp?.googleSheetUrl ?? liveItem.googleSheetUrl
-        let stages: [(String, WhitePaperSheetStatus)] = [
-            ("Data", .researching),
-            ("Schema & Formulas", .structuring),
-            ("Sheets", .building),
-        ]
+    private struct SheetsCardState {
+        let isRunning: Bool
+        let hasCompleted: Bool
+        let subtitleText: String
+        let currentStatus: WhitePaperSheetStatus
+        let pct: Int
+        let stageText: String
+        let sheetURL: URL?
+        let folderURL: URL?
+        let errorText: String?
+    }
+
+    @inline(never)
+    private func resolveSheetsCardState(wp: WhitePaperReport?) -> SheetsCardState {
+        let current = liveItem
+        let isRunning: Bool
+        let hasCompleted: Bool
+        let tabCount: Int
+        let rowCount: Int
+        let currentStatus: WhitePaperSheetStatus
+        let sheetURL: URL?
+        let folderURL: URL?
+        let pct: Int
+        let stageText: String
+        let errorText: String?
+
+        if let wp {
+            isRunning = isStartingGoogleSheet || wp.isGeneratingGoogleSheet || current.isGeneratingGoogleSheet
+            hasCompleted = !isRunning && (wp.hasCompletedGoogleSheet || current.hasCompletedGoogleSheet)
+            tabCount = wp.googleSheetTabCount ?? current.googleSheetTabCount ?? 2
+            rowCount = wp.googleSheetRowCount ?? 0
+            currentStatus = wp.googleSheetStatus ?? current.googleSheetStatus ?? .queued
+            sheetURL = (wp.googleSheetUrl ?? current.googleSheetUrl).flatMap(URL.init(string:))
+            folderURL = wp.googleSheetFolderUrl.flatMap(URL.init(string:))
+            pct = max(6, min(99, wp.googleSheetProgress ?? current.googleSheetProgress ?? 12))
+            stageText = wp.googleSheetStage ?? Self.fallbackSheetStage(for: currentStatus)
+            errorText = googleSheetError ?? wp.googleSheetError
+        } else {
+            isRunning = isStartingGoogleSheet || current.isGeneratingGoogleSheet
+            hasCompleted = !isRunning && current.hasCompletedGoogleSheet
+            tabCount = current.googleSheetTabCount ?? 2
+            rowCount = 0
+            currentStatus = current.googleSheetStatus ?? .queued
+            sheetURL = current.googleSheetUrl.flatMap(URL.init(string:))
+            folderURL = nil
+            pct = max(6, min(99, current.googleSheetProgress ?? 12))
+            stageText = Self.fallbackSheetStage(for: currentStatus)
+            errorText = googleSheetError
+        }
 
         let rowSuffix = rowCount > 0 ? " · \(rowCount) rows" : ""
         let subtitleText = hasCompleted
             ? "\(tabCount) tab\(tabCount == 1 ? "" : "s")\(rowSuffix) · live formulas & verified sources"
             : "Structured multi-tab workbook with frozen headers, zebra rows, live =SUM/=AVERAGE formulas & verified source links."
+
+        return SheetsCardState(
+            isRunning: isRunning,
+            hasCompleted: hasCompleted,
+            subtitleText: subtitleText,
+            currentStatus: currentStatus,
+            pct: pct,
+            stageText: stageText,
+            sheetURL: sheetURL,
+            folderURL: folderURL,
+            errorText: errorText
+        )
+    }
+
+    private func googleSheetsStudioCard(wp: WhitePaperReport?) -> some View {
+        let sheetsGreen = MeekerTheme.sheetsGreen
+        let state = resolveSheetsCardState(wp: wp)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
@@ -2453,7 +3286,7 @@ struct ResearchReportSheet: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(hasCompleted ? "Saved to Google Sheets" : "Google Sheets Studio")
+                        Text(state.hasCompleted ? "Saved to Google Sheets" : "Google Sheets Studio")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.primary)
                         Text("Formulas")
@@ -2464,7 +3297,7 @@ struct ResearchReportSheet: View {
                             .foregroundStyle(sheetsGreen)
                     }
 
-                    Text(subtitleText)
+                    Text(state.subtitleText)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2472,7 +3305,7 @@ struct ResearchReportSheet: View {
 
                 Spacer(minLength: 4)
 
-                if hasCompleted && !isRunning {
+                if state.hasCompleted && !state.isRunning {
                     Button {
                         triggerGoogleSheetBuild(force: true)
                     } label: {
@@ -2485,100 +3318,31 @@ struct ResearchReportSheet: View {
                 }
             }
 
-            if isRunning {
-                let pct = max(6, min(99, wp?.googleSheetProgress ?? liveItem.googleSheetProgress ?? 12))
-                let stageText = wp?.googleSheetStage ?? Self.fallbackSheetStage(for: currentStatus)
-                VStack(alignment: .leading, spacing: 7) {
-                    ProgressView(value: Double(pct), total: 100)
-                        .tint(sheetsGreen)
-
-                    HStack {
-                        Text(stageText)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        Spacer()
-                        Text("\(pct)%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(sheetsGreen)
-                    }
-
-                    HStack(spacing: 6) {
-                        ForEach(stages, id: \.0) { label, st in
-                            let active = currentStatus == st
-                            Text(label)
-                                .font(.system(size: 9.5, weight: active ? .bold : .medium))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(active ? sheetsGreen : Color.primary.opacity(0.06), in: Capsule())
-                                .foregroundStyle(active ? .white : .secondary)
-                        }
-                    }
-
-                    Text("Building in the cloud (~15–30s). Safe to leave — we'll notify you when your workbook is saved in Meeker Sheets.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            if state.isRunning {
+                _IsolatedSection {
+                    sheetsGeneratingBody(
+                        pct: state.pct,
+                        stageText: state.stageText,
+                        currentStatus: state.currentStatus,
+                        accent: sheetsGreen
+                    )
                 }
-            } else if let sheetURLString, let sheetURL = URL(string: sheetURLString), hasCompleted {
-                HStack(spacing: 8) {
-                    Link(destination: sheetURL) {
-                        Label("Open in Google Sheets", systemImage: "arrow.up.right.square.fill")
-                            .font(.caption.weight(.bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(sheetsGreen, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(.white)
-                    }
-
-                    if let wp {
-                        Button {
-                            activeRefineTarget = .sheet(wp)
-                        } label: {
-                            Label("Refine", systemImage: "sparkles")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(sheetsGreen.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                .foregroundStyle(sheetsGreen)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Refine Google Sheet")
-                    }
-
-                    if let folderString = wp?.googleSheetFolderUrl, let folderURL = URL(string: folderString) {
-                        Link(destination: folderURL) {
-                            Image(systemName: "folder.fill")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 9)
-                                .background(sheetsGreen.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                .foregroundStyle(sheetsGreen)
-                        }
-                        .accessibilityLabel("Open Meeker Sheets folder in Drive")
-                    }
+            } else if let sheetURL = state.sheetURL, state.hasCompleted {
+                _IsolatedSection {
+                    sheetsCompletedBody(
+                        wp: wp,
+                        sheetURL: sheetURL,
+                        folderURL: state.folderURL,
+                        accent: sheetsGreen
+                    )
                 }
             } else {
-                Button {
-                    triggerGoogleSheetBuild(force: false)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "tablecells.badge.ellipsis")
-                        Text("Create Google Sheet")
-                    }
-                    .font(.caption.weight(.bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9.5)
-                    .background(sheetsGreen, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-                .disabled(isRunning)
-
-                if let err = googleSheetError ?? wp?.googleSheetError, !err.isEmpty {
-                    Text(err)
-                        .font(.caption2)
-                        .foregroundStyle(MeekerTheme.coral)
-                        .fixedSize(horizontal: false, vertical: true)
+                _IsolatedSection {
+                    sheetsIdleBody(
+                        isRunning: state.isRunning,
+                        errorText: state.errorText,
+                        accent: sheetsGreen
+                    )
                 }
             }
         }
@@ -2587,8 +3351,131 @@ struct ResearchReportSheet: View {
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(sheetsGreen.opacity(hasCompleted || isRunning ? 0.34 : 0.16), lineWidth: 1)
+                .stroke(sheetsGreen.opacity(state.hasCompleted || state.isRunning ? 0.34 : 0.16), lineWidth: 1)
         )
+    }
+
+    @inline(never)
+    private func sheetsGeneratingBody(
+        pct: Int,
+        stageText: String,
+        currentStatus: WhitePaperSheetStatus,
+        accent: Color
+    ) -> some View {
+        let stages: [(String, WhitePaperSheetStatus)] = [
+            ("Data", .researching),
+            ("Schema & Formulas", .structuring),
+            ("Sheets", .building),
+        ]
+        return VStack(alignment: .leading, spacing: 7) {
+            ProgressView(value: Double(pct), total: 100)
+                .tint(accent)
+
+            HStack {
+                Text(stageText)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                Spacer()
+                Text("\(pct)%")
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundStyle(accent)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(stages, id: \.0) { label, st in
+                    let active = currentStatus == st
+                    Text(label)
+                        .font(.system(size: 9.5, weight: active ? .bold : .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(active ? accent : Color.primary.opacity(0.06), in: Capsule())
+                        .foregroundStyle(active ? .white : .secondary)
+                }
+            }
+
+            Text("Building in the cloud (~15–30s). Safe to leave — we'll notify you when your workbook is saved in Meeker Sheets.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @inline(never)
+    private func sheetsCompletedBody(
+        wp: WhitePaperReport?,
+        sheetURL: URL,
+        folderURL: URL?,
+        accent: Color
+    ) -> some View {
+        HStack(spacing: 8) {
+            Link(destination: sheetURL) {
+                Label("Open in Google Sheets", systemImage: "arrow.up.right.square.fill")
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .foregroundStyle(.white)
+            }
+
+            if let wp {
+                Button {
+                    activeRefineTarget = .sheet(wp)
+                } label: {
+                    Label("Refine", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .foregroundStyle(accent)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Refine Google Sheet")
+            }
+
+            if let folderURL {
+                Link(destination: folderURL) {
+                    Image(systemName: "folder.fill")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 9)
+                        .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .foregroundStyle(accent)
+                }
+                .accessibilityLabel("Open Meeker Sheets folder in Drive")
+            }
+        }
+    }
+
+    @inline(never)
+    private func sheetsIdleBody(
+        isRunning: Bool,
+        errorText: String?,
+        accent: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                triggerGoogleSheetBuild(force: false)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "tablecells.badge.ellipsis")
+                    Text("Create Google Sheet")
+                }
+                .font(.caption.weight(.bold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9.5)
+                .background(accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            .disabled(isRunning)
+
+            if let err = errorText, !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(MeekerTheme.coral)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     private func triggerGoogleSheetBuild(force: Bool) {
@@ -2597,7 +3484,7 @@ struct ResearchReportSheet: View {
         exportError = nil
         isStartingGoogleSheet = true
         let targetItem = liveItem
-        let targetWP = isWhitePaperCompleted ? whitePaper : nil
+        let targetWP = resolveCompletedWhitePaper(for: targetItem)
         let style = activeStyle
         Task {
             defer { isStartingGoogleSheet = false }
@@ -2618,30 +3505,87 @@ struct ResearchReportSheet: View {
 
     // MARK: - Infographic Studio Card (Portrait 3:4 & Landscape 16:9)
 
-    private func infographicStudioCard(wp: WhitePaperReport?) -> some View {
-        let accent = Self.infographicAccent
-        let isRunning = isStartingInfographic || wp?.isGeneratingInfographic == true || liveItem.isGeneratingInfographic
-        let hasCompleted = !isRunning && (wp?.hasCompletedInfographic == true || liveItem.hasCompletedInfographic)
-        let currentStatus = wp?.infographicStatus ?? liveItem.infographicStatus ?? .queued
-        let renderedOrientation = wp?.infographicOrientation ?? liveItem.infographicOrientation ?? chosenInfographicOrientation
-        let activeOrientation = isRunning ? renderedOrientation : chosenInfographicOrientation
-        let orientationChanged = hasCompleted && chosenInfographicOrientation != renderedOrientation
-        let driveURLString = wp?.infographicDriveUrl ?? liveItem.infographicDriveUrl
-        let stages: [(String, WhitePaperInfographicStatus)] = [
-            ("Data", .researching),
-            ("Layout", .planning),
-            ("Render", .rendering),
-        ]
+    private struct InfographicCardState {
+        let isRunning: Bool
+        let hasCompleted: Bool
+        let subtitleText: String
+        let currentStatus: WhitePaperInfographicStatus
+        let renderedOrientation: InfographicOrientation
+        let chosenOrientation: InfographicOrientation
+        let activeOrientation: InfographicOrientation
+        let orientationChanged: Bool
+        let driveURLString: String?
+        let pct: Int
+        let stageText: String
+        let errorText: String?
+    }
 
+    @inline(never)
+    private func resolveInfographicCardState(wp: WhitePaperReport?) -> InfographicCardState {
+        let current = liveItem
+        let chosenOrientation = resolveInfographicOrientation(for: current)
+        let isRunning: Bool
+        let hasCompleted: Bool
+        let currentStatus: WhitePaperInfographicStatus
+        let renderedOrientation: InfographicOrientation
+        let driveURLString: String?
+        let pct: Int
+        let stageText: String
+        let captionText: String?
+        let errorText: String?
+
+        if let wp {
+            isRunning = isStartingInfographic || wp.isGeneratingInfographic || current.isGeneratingInfographic
+            hasCompleted = !isRunning && (wp.hasCompletedInfographic || current.hasCompletedInfographic)
+            currentStatus = wp.infographicStatus ?? current.infographicStatus ?? .queued
+            renderedOrientation = wp.infographicOrientation ?? current.infographicOrientation ?? chosenOrientation
+            driveURLString = wp.infographicDriveUrl ?? current.infographicDriveUrl
+            pct = max(6, min(99, wp.infographicProgress ?? current.infographicProgress ?? 10))
+            stageText = wp.infographicStage ?? Self.fallbackInfographicStage(for: currentStatus)
+            let rawCap = wp.infographicCaption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            captionText = rawCap.isEmpty ? nil : rawCap
+            errorText = infographicError ?? wp.infographicError
+        } else {
+            isRunning = isStartingInfographic || current.isGeneratingInfographic
+            hasCompleted = !isRunning && current.hasCompletedInfographic
+            currentStatus = current.infographicStatus ?? .queued
+            renderedOrientation = current.infographicOrientation ?? chosenOrientation
+            driveURLString = current.infographicDriveUrl
+            pct = max(6, min(99, current.infographicProgress ?? 10))
+            stageText = Self.fallbackInfographicStage(for: currentStatus)
+            captionText = nil
+            errorText = infographicError
+        }
+
+        let activeOrientation = isRunning ? renderedOrientation : chosenOrientation
+        let orientationChanged = hasCompleted && chosenOrientation != renderedOrientation
         let subtitleText: String = {
             if hasCompleted {
-                if let caption = wp?.infographicCaption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
-                    return caption
-                }
+                if let captionText { return captionText }
                 return "\(renderedOrientation.displayName) publication graphic · tap to zoom or refine"
             }
             return "Publication-grade Nano Banana infographic in Portrait (3:4) or Landscape (16:9) with verified key metrics."
         }()
+
+        return InfographicCardState(
+            isRunning: isRunning,
+            hasCompleted: hasCompleted,
+            subtitleText: subtitleText,
+            currentStatus: currentStatus,
+            renderedOrientation: renderedOrientation,
+            chosenOrientation: chosenOrientation,
+            activeOrientation: activeOrientation,
+            orientationChanged: orientationChanged,
+            driveURLString: driveURLString,
+            pct: pct,
+            stageText: stageText,
+            errorText: errorText
+        )
+    }
+
+    private func infographicStudioCard(wp: WhitePaperReport?) -> some View {
+        let accent = Self.infographicAccent
+        let state = resolveInfographicCardState(wp: wp)
 
         let orientationBinding = Binding<InfographicOrientation>(
             get: { chosenInfographicOrientation },
@@ -2660,7 +3604,7 @@ struct ResearchReportSheet: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(hasCompleted ? "Infographic Ready" : "Infographic Studio")
+                        Text(state.hasCompleted ? "Infographic Ready" : "Infographic Studio")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.primary)
                         Text("Nano Banana")
@@ -2671,7 +3615,7 @@ struct ResearchReportSheet: View {
                             .foregroundStyle(accent)
                     }
 
-                    Text(subtitleText)
+                    Text(state.subtitleText)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -2680,7 +3624,7 @@ struct ResearchReportSheet: View {
 
                 Spacer(minLength: 4)
 
-                if hasCompleted && !isRunning {
+                if state.hasCompleted && !state.isRunning {
                     Button {
                         triggerInfographicBuild(force: true)
                     } label: {
@@ -2693,7 +3637,7 @@ struct ResearchReportSheet: View {
                 }
             }
 
-            if !isRunning {
+            if !state.isRunning {
                 Picker("Infographic Orientation", selection: orientationBinding) {
                     ForEach(InfographicOrientation.allCases) { orientation in
                         Text(orientation.displayName).tag(orientation)
@@ -2703,115 +3647,35 @@ struct ResearchReportSheet: View {
                 .accessibilityLabel("Choose infographic orientation")
             }
 
-            if isRunning {
-                let pct = max(6, min(99, wp?.infographicProgress ?? liveItem.infographicProgress ?? 10))
-                let stageText = wp?.infographicStage ?? Self.fallbackInfographicStage(for: currentStatus)
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 6) {
-                        PillBadge(activeOrientation.displayName, systemImage: activeOrientation.iconName, color: accent)
-                        Spacer()
-                        Text("\(pct)%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(accent)
-                    }
-
-                    ProgressView(value: Double(pct), total: 100)
-                        .tint(accent)
-
-                    Text(stageText)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-
-                    HStack(spacing: 6) {
-                        ForEach(stages, id: \.0) { label, st in
-                            let active = currentStatus == st
-                            Text(label)
-                                .font(.system(size: 9.5, weight: active ? .bold : .medium))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(active ? accent : Color.primary.opacity(0.06), in: Capsule())
-                                .foregroundStyle(active ? .white : .secondary)
-                        }
-                    }
-
-                    Text("Rendering in the cloud (~20–45s). Safe to leave — we'll notify you when your infographic is ready.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            if state.isRunning {
+                _IsolatedSection {
+                    infographicGeneratingBody(
+                        pct: state.pct,
+                        stageText: state.stageText,
+                        activeOrientation: state.activeOrientation,
+                        currentStatus: state.currentStatus,
+                        accent: accent
+                    )
                 }
-            } else if hasCompleted {
-                VStack(alignment: .leading, spacing: 10) {
-                    if let wp {
-                        InfographicInlinePreview(
-                            report: wp,
-                            orientation: renderedOrientation,
-                            accent: accent,
-                            cachedData: appModel?.infographicImageCache[wp.id],
-                            loadData: { forceRefresh in
-                                guard let appModel else { throw ResearchPDFExporter.ExportError.renderFailed }
-                                return try await appModel.loadInfographicImageData(
-                                    reportId: wp.id,
-                                    forceRefresh: forceRefresh
-                                )
-                            },
-                            onOpenLightbox: { data in
-                                MeekerHaptics.lightTap()
-                                activeInfographicLightbox = InfographicLightboxContext(
-                                    report: wp,
-                                    orientation: renderedOrientation,
-                                    initialImageData: data,
-                                    driveUrl: driveURLString
-                                )
-                            }
-                        )
-                    }
-
-                    if orientationChanged {
-                        Button {
-                            triggerInfographicBuild(force: true)
-                        } label: {
-                            Label(
-                                "Switch to \(chosenInfographicOrientation.displayName)",
-                                systemImage: chosenInfographicOrientation.iconName
-                            )
-                            .font(.caption.weight(.bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(accent)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    infographicActionRow(
+            } else if state.hasCompleted {
+                _IsolatedSection {
+                    infographicCompletedBody(
                         wp: wp,
-                        renderedOrientation: renderedOrientation,
-                        driveURLString: driveURLString,
+                        renderedOrientation: state.renderedOrientation,
+                        chosenOrientation: state.chosenOrientation,
+                        orientationChanged: state.orientationChanged,
+                        driveURLString: state.driveURLString,
                         accent: accent
                     )
                 }
             } else {
-                Button {
-                    triggerInfographicBuild(force: false)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: chosenInfographicOrientation.iconName)
-                        Text("Create \(chosenInfographicOrientation.shortName) Infographic")
-                    }
-                    .font(.caption.weight(.bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9.5)
-                    .background(accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-                .disabled(isRunning)
-
-                if let err = infographicError ?? wp?.infographicError, !err.isEmpty {
-                    Text(err)
-                        .font(.caption2)
-                        .foregroundStyle(MeekerTheme.coral)
-                        .fixedSize(horizontal: false, vertical: true)
+                _IsolatedSection {
+                    infographicIdleBody(
+                        isRunning: state.isRunning,
+                        chosenOrientation: state.chosenOrientation,
+                        errorText: state.errorText,
+                        accent: accent
+                    )
                 }
             }
         }
@@ -2820,8 +3684,150 @@ struct ResearchReportSheet: View {
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(accent.opacity(hasCompleted || isRunning ? 0.34 : 0.18), lineWidth: 1)
+                .stroke(accent.opacity(state.hasCompleted || state.isRunning ? 0.34 : 0.18), lineWidth: 1)
         )
+    }
+
+    @inline(never)
+    private func infographicGeneratingBody(
+        pct: Int,
+        stageText: String,
+        activeOrientation: InfographicOrientation,
+        currentStatus: WhitePaperInfographicStatus,
+        accent: Color
+    ) -> some View {
+        let stages: [(String, WhitePaperInfographicStatus)] = [
+            ("Data", .researching),
+            ("Layout", .planning),
+            ("Render", .rendering),
+        ]
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                PillBadge(activeOrientation.displayName, systemImage: activeOrientation.iconName, color: accent)
+                Spacer()
+                Text("\(pct)%")
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundStyle(accent)
+            }
+
+            ProgressView(value: Double(pct), total: 100)
+                .tint(accent)
+
+            Text(stageText)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+
+            HStack(spacing: 6) {
+                ForEach(stages, id: \.0) { label, st in
+                    let active = currentStatus == st
+                    Text(label)
+                        .font(.system(size: 9.5, weight: active ? .bold : .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(active ? accent : Color.primary.opacity(0.06), in: Capsule())
+                        .foregroundStyle(active ? .white : .secondary)
+                }
+            }
+
+            Text("Rendering in the cloud (~20–45s). Safe to leave — we'll notify you when your infographic is ready.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @inline(never)
+    private func infographicCompletedBody(
+        wp: WhitePaperReport?,
+        renderedOrientation: InfographicOrientation,
+        chosenOrientation: InfographicOrientation,
+        orientationChanged: Bool,
+        driveURLString: String?,
+        accent: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let wp {
+                InfographicInlinePreview(
+                    report: wp,
+                    orientation: renderedOrientation,
+                    accent: accent,
+                    cachedData: appModel?.infographicImageCache[wp.id],
+                    loadData: { forceRefresh in
+                        guard let appModel else { throw ResearchPDFExporter.ExportError.renderFailed }
+                        return try await appModel.loadInfographicImageData(
+                            reportId: wp.id,
+                            forceRefresh: forceRefresh
+                        )
+                    },
+                    onOpenLightbox: { data in
+                        MeekerHaptics.lightTap()
+                        activeInfographicLightbox = InfographicLightboxContext(
+                            report: wp,
+                            orientation: renderedOrientation,
+                            initialImageData: data,
+                            driveUrl: driveURLString
+                        )
+                    }
+                )
+            }
+
+            if orientationChanged {
+                Button {
+                    triggerInfographicBuild(force: true)
+                } label: {
+                    Label(
+                        "Switch to \(chosenOrientation.displayName)",
+                        systemImage: chosenOrientation.iconName
+                    )
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .foregroundStyle(accent)
+                }
+                .buttonStyle(.plain)
+            }
+
+            infographicActionRow(
+                wp: wp,
+                renderedOrientation: renderedOrientation,
+                driveURLString: driveURLString,
+                accent: accent
+            )
+        }
+    }
+
+    @inline(never)
+    private func infographicIdleBody(
+        isRunning: Bool,
+        chosenOrientation: InfographicOrientation,
+        errorText: String?,
+        accent: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                triggerInfographicBuild(force: false)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: chosenOrientation.iconName)
+                    Text("Create \(chosenOrientation.shortName) Infographic")
+                }
+                .font(.caption.weight(.bold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9.5)
+                .background(accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            .disabled(isRunning)
+
+            if let err = errorText, !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(MeekerTheme.coral)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     @ViewBuilder
@@ -2906,8 +3912,8 @@ struct ResearchReportSheet: View {
         exportError = nil
         isStartingInfographic = true
         let targetItem = liveItem
-        let targetWP = isWhitePaperCompleted ? whitePaper : nil
-        let orientation = chosenInfographicOrientation
+        let targetWP = resolveCompletedWhitePaper(for: targetItem)
+        let orientation = resolveInfographicOrientation(for: targetItem)
         let style = activeStyle
         Task {
             defer { isStartingInfographic = false }
@@ -3091,20 +4097,36 @@ struct ResearchReportSheet: View {
 
     // MARK: - Full White Paper Audio Studio Card (Audiobook & 2-Host Podcast)
 
-    private func fullAudioStudioCard(_ wp: WhitePaperReport) -> some View {
-        let player = AudioBriefPlayer.shared
-        let audioId = "full-audio-\(wp.id)"
-        let isThisActive = player.isActive(id: audioId)
-        let isThisPlaying = player.isCurrentlyPlaying(id: audioId)
-        let renderedFormat = wp.fullAudioFormat ?? liveItem.fullAudioFormat ?? .audiobook
+    private struct FullAudioCardState {
+        let audioId: String
+        let renderedFormat: AudioProductionFormat
+        let selectedAudioFormat: AudioProductionFormat
+        let selectedPodcastStyle: PodcastStyle
+        let isGenerating: Bool
+        let hasCompleted: Bool
+        let prefVoice: String
+        let cohostVoice: String
+        let isPodcastSwitch: Bool
+        let subtitleText: String
+        let pct: Int
+        let activeGenFormat: AudioProductionFormat
+        let stageText: String
+        let inlineAudioErr: String?
+    }
+
+    @inline(never)
+    private func resolveFullAudioCardState(wp: WhitePaperReport) -> FullAudioCardState {
+        let current = liveItem
+        let renderedFormat = wp.fullAudioFormat ?? current.fullAudioFormat ?? .audiobook
         let selectedAudioFormat = selectedAudioFormatOverride ?? renderedFormat
         let selectedPodcastStyle = selectedPodcastStyleOverride ?? wp.fullAudioPodcastStyle ?? .conversational
-        let isGenerating = wp.isGeneratingFullAudio || liveItem.isGeneratingFullAudio || isStartingFullAudio
-        let hasCompleted = !isGenerating && (wp.hasCompletedFullAudio || liveItem.hasCompletedFullAudio)
+        let isGenerating = wp.isGeneratingFullAudio || current.isGeneratingFullAudio || isStartingFullAudio
+        let hasCompleted = !isGenerating && (wp.hasCompletedFullAudio || current.hasCompletedFullAudio)
         let prefVoice = appModel?.preferences.voiceName ?? "Aoede"
         let hostVoice = wp.fullAudioVoiceName ?? prefVoice
         let cohostVoice = wp.fullAudioCohostVoiceName ?? "Cohost"
-        let estMins = max(3, Int((Double(max(wp.wordCount, wordCount)) / 160.0).rounded()))
+        let fallbackWords = MarkdownExporter.wordCount(resolveFullMarkdownBody(current: current, wp: wp))
+        let estMins = max(3, Int((Double(max(wp.wordCount, fallbackWords)) / 160.0).rounded()))
         let isPodcastSwitch = hasCompleted && (
             selectedAudioFormat != renderedFormat
             || (selectedAudioFormat == .podcast && wp.fullAudioPodcastStyle != nil && selectedPodcastStyle != wp.fullAudioPodcastStyle)
@@ -3125,17 +4147,36 @@ struct ResearchReportSheet: View {
             return "Narrate the entire paper (~\(estMins) min) with \(prefVoice) & save offline"
         }()
 
-        let formatBinding = Binding<AudioProductionFormat>(
-            get: { selectedAudioFormat },
-            set: { newValue in
-                MeekerHaptics.lightTap()
-                selectedAudioFormatOverride = newValue
-            }
+        let pct = max(4, min(99, wp.fullAudioProgress ?? current.fullAudioProgress ?? 6))
+        let activeGenFormat = wp.fullAudioFormat ?? selectedAudioFormat
+        let defaultStage = activeGenFormat == .podcast
+            ? "Producing 2-host podcast conversation..."
+            : "Narrating white paper chapters..."
+
+        return FullAudioCardState(
+            audioId: "full-audio-\(wp.id)",
+            renderedFormat: renderedFormat,
+            selectedAudioFormat: selectedAudioFormat,
+            selectedPodcastStyle: selectedPodcastStyle,
+            isGenerating: isGenerating,
+            hasCompleted: hasCompleted,
+            prefVoice: prefVoice,
+            cohostVoice: cohostVoice,
+            isPodcastSwitch: isPodcastSwitch,
+            subtitleText: subtitleText,
+            pct: pct,
+            activeGenFormat: activeGenFormat,
+            stageText: wp.fullAudioStage ?? defaultStage,
+            inlineAudioErr: fullAudioError ?? wp.fullAudioError
         )
+    }
+
+    private func fullAudioStudioCard(_ wp: WhitePaperReport) -> some View {
+        let state = resolveFullAudioCardState(wp: wp)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
-                Image(systemName: (hasCompleted ? renderedFormat : selectedAudioFormat) == .podcast ? "person.2.wave.2.fill" : "headphones.circle.fill")
+                Image(systemName: (state.hasCompleted ? state.renderedFormat : state.selectedAudioFormat) == .podcast ? "person.2.wave.2.fill" : "headphones.circle.fill")
                     .font(.title3)
                     .foregroundStyle(MeekerTheme.amber)
                     .padding(.top, 1)
@@ -3145,8 +4186,8 @@ struct ResearchReportSheet: View {
                         Text("Full White Paper Audio")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.primary)
-                        if hasCompleted {
-                            Text(renderedFormat.displayName)
+                        if state.hasCompleted {
+                            Text(state.renderedFormat.displayName)
                                 .font(.system(size: 9, weight: .bold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -3155,7 +4196,7 @@ struct ResearchReportSheet: View {
                         }
                     }
 
-                    Text(subtitleText)
+                    Text(state.subtitleText)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -3164,12 +4205,12 @@ struct ResearchReportSheet: View {
 
                 Spacer(minLength: 4)
 
-                if hasCompleted && !isGenerating {
+                if state.hasCompleted && !state.isGenerating {
                     Button {
                         triggerFullAudioGeneration(
                             wp,
-                            format: selectedAudioFormat,
-                            podcastStyle: selectedAudioFormat == .podcast ? selectedPodcastStyle : nil,
+                            format: state.selectedAudioFormat,
+                            podcastStyle: state.selectedAudioFormat == .podcast ? state.selectedPodcastStyle : nil,
                             force: true
                         )
                     } label: {
@@ -3183,235 +4224,45 @@ struct ResearchReportSheet: View {
                 }
             }
 
-            if !isGenerating {
-                Picker("Audio Format", selection: formatBinding) {
-                    ForEach(AudioProductionFormat.allCases) { fmt in
-                        Text(fmt.displayName).tag(fmt)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityLabel("Choose audio production format")
-
-                if selectedAudioFormat == .podcast {
-                    HStack(spacing: 8) {
-                        Menu {
-                            ForEach(PodcastStyle.allCases) { style in
-                                Button {
-                                    MeekerHaptics.lightTap()
-                                    selectedPodcastStyleOverride = style
-                                } label: {
-                                    if style == selectedPodcastStyle {
-                                        Label(style.displayName, systemImage: "checkmark")
-                                    } else {
-                                        Text(style.displayName)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "mic.2.fill")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                Text("Style: \(selectedPodcastStyle.displayName)")
-                                    .font(.caption2.weight(.semibold))
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 8.5, weight: .bold))
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(MeekerTheme.amber.opacity(0.13), in: Capsule())
-                            .foregroundStyle(MeekerTheme.amber)
-                        }
-                        .accessibilityLabel("Choose 2-Host Podcast style")
-
-                        Spacer(minLength: 4)
-
-                        Label("\(prefVoice) & \(cohostVoice)", systemImage: "person.2.wave.2.fill")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+            if !state.isGenerating {
+                _IsolatedSection {
+                    fullAudioFormatControls(
+                        selectedAudioFormat: state.selectedAudioFormat,
+                        selectedPodcastStyle: state.selectedPodcastStyle,
+                        prefVoice: state.prefVoice,
+                        cohostVoice: state.cohostVoice
+                    )
                 }
             }
 
-            if isGenerating {
-                let pct = max(4, min(99, wp.fullAudioProgress ?? liveItem.fullAudioProgress ?? 6))
-                let activeGenFormat = wp.fullAudioFormat ?? selectedAudioFormat
-                let defaultStage = activeGenFormat == .podcast
-                    ? "Producing 2-host podcast conversation..."
-                    : "Narrating white paper chapters..."
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        PillBadge(activeGenFormat.displayName, systemImage: activeGenFormat.iconName, color: MeekerTheme.amber)
-                        Spacer()
-                        Text("\(pct)%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(MeekerTheme.amber)
-                    }
-                    ProgressView(value: Double(pct), total: 100)
-                        .tint(MeekerTheme.amber)
-                    Text(wp.fullAudioStage ?? defaultStage)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+            if state.isGenerating {
+                _IsolatedSection {
+                    fullAudioGeneratingBody(
+                        pct: state.pct,
+                        activeGenFormat: state.activeGenFormat,
+                        stageText: state.stageText
+                    )
                 }
-            } else if hasCompleted {
-                if isThisActive && player.duration > 0 {
-                    VStack(spacing: 4) {
-                        Slider(
-                            value: Binding(
-                                get: { player.currentTime },
-                                set: { player.seek(to: $0) }
-                            ),
-                            in: 0...max(1, player.duration)
-                        )
-                        .tint(MeekerTheme.amber)
-
-                        HStack {
-                            Text(formatAudioTime(player.currentTime))
-                            Spacer()
-                            Text(formatAudioTime(player.duration))
-                        }
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    Button {
-                        MeekerHaptics.lightTap()
-                        let modelRef = appModel
-                        player.togglePlayFile(id: audioId) {
-                            guard let modelRef else { throw ResearchPDFExporter.ExportError.renderFailed }
-                            return try await modelRef.downloadFullWhitePaperAudioFile(report: wp)
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isThisActive && player.isLoading {
-                                ProgressView().controlSize(.mini).tint(.white)
-                            } else {
-                                Image(systemName: isThisPlaying ? "pause.fill" : "play.fill")
-                            }
-                            Text(isThisPlaying ? "Pause" : (isThisActive && player.isPaused ? "Resume" : (renderedFormat == .podcast ? "Listen" : "Play Full")))
-                        }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 9)
-                        .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-
-                    if isThisActive {
-                        Button {
-                            player.skip(by: -15)
-                        } label: {
-                            Image(systemName: "gobackward.15")
-                                .font(.caption.weight(.bold))
-                                .padding(8)
-                                .background(Color.primary.opacity(0.06), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Rewind 15 seconds")
-
-                        Button {
-                            player.skip(by: 15)
-                        } label: {
-                            Image(systemName: "goforward.15")
-                                .font(.caption.weight(.bold))
-                                .padding(8)
-                                .background(Color.primary.opacity(0.06), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Forward 15 seconds")
-
-                        Button {
-                            player.cyclePlaybackRate()
-                        } label: {
-                            Text(formatRate(player.playbackRate))
-                                .font(.caption2.monospacedDigit().weight(.bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                                .background(Color.primary.opacity(0.06), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Playback speed")
-                    }
-
-                    Spacer()
-
-                    Button {
-                        downloadAndShareFullAudio(wp)
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isDownloadingAudio {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Image(systemName: "square.and.arrow.up")
-                            }
-                            Text(isDownloadingAudio ? "Saving..." : "Download")
-                        }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .foregroundStyle(.primary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isDownloadingAudio)
-                    .accessibilityLabel("Download or share full white paper audio file")
-                }
-
-                if isPodcastSwitch {
-                    Button {
-                        triggerFullAudioGeneration(
-                            wp,
-                            format: selectedAudioFormat,
-                            podcastStyle: selectedAudioFormat == .podcast ? selectedPodcastStyle : nil,
-                            force: true
-                        )
-                    } label: {
-                        Label(
-                            selectedAudioFormat == .podcast
-                                ? "Render 2-Host Podcast (\(selectedPodcastStyle.displayName))"
-                                : "Render Full Audiobook",
-                            systemImage: selectedAudioFormat.iconName
-                        )
-                        .font(.caption.weight(.bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(MeekerTheme.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .foregroundStyle(MeekerTheme.amber)
-                    }
-                    .buttonStyle(.plain)
+            } else if state.hasCompleted {
+                _IsolatedSection {
+                    fullAudioCompletedBody(
+                        wp: wp,
+                        audioId: state.audioId,
+                        renderedFormat: state.renderedFormat,
+                        selectedAudioFormat: state.selectedAudioFormat,
+                        selectedPodcastStyle: state.selectedPodcastStyle,
+                        isPodcastSwitch: state.isPodcastSwitch
+                    )
                 }
             } else {
-                let inlineAudioErr = fullAudioError ?? wp.fullAudioError
-                if let err = inlineAudioErr, !err.isEmpty {
-                    Label(err, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(MeekerTheme.coral)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Button {
-                    triggerFullAudioGeneration(
-                        wp,
-                        format: selectedAudioFormat,
-                        podcastStyle: selectedAudioFormat == .podcast ? selectedPodcastStyle : nil,
-                        force: false
+                _IsolatedSection {
+                    fullAudioIdleBody(
+                        wp: wp,
+                        selectedAudioFormat: state.selectedAudioFormat,
+                        selectedPodcastStyle: state.selectedPodcastStyle,
+                        inlineAudioErr: state.inlineAudioErr
                     )
-                } label: {
-                    Label(
-                        selectedAudioFormat == .podcast ? "Render 2-Host Podcast" : "Render Full Audiobook",
-                        systemImage: selectedAudioFormat.iconName
-                    )
-                    .font(.caption.weight(.bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9.5)
-                    .background(MeekerTheme.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .foregroundStyle(MeekerTheme.amber)
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(12)
@@ -3421,6 +4272,277 @@ struct ResearchReportSheet: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(MeekerTheme.amber.opacity(0.24), lineWidth: 1)
         )
+    }
+
+    @inline(never)
+    private func fullAudioFormatControls(
+        selectedAudioFormat: AudioProductionFormat,
+        selectedPodcastStyle: PodcastStyle,
+        prefVoice: String,
+        cohostVoice: String
+    ) -> some View {
+        let formatBinding = Binding<AudioProductionFormat>(
+            get: { selectedAudioFormat },
+            set: { newValue in
+                MeekerHaptics.lightTap()
+                selectedAudioFormatOverride = newValue
+            }
+        )
+        return VStack(alignment: .leading, spacing: 10) {
+            Picker("Audio Format", selection: formatBinding) {
+                ForEach(AudioProductionFormat.allCases) { fmt in
+                    Text(fmt.displayName).tag(fmt)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("Choose audio production format")
+
+            if selectedAudioFormat == .podcast {
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(PodcastStyle.allCases) { style in
+                            Button {
+                                MeekerHaptics.lightTap()
+                                selectedPodcastStyleOverride = style
+                            } label: {
+                                if style == selectedPodcastStyle {
+                                    Label(style.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(style.displayName)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "mic.2.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("Style: \(selectedPodcastStyle.displayName)")
+                                .font(.caption2.weight(.semibold))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(MeekerTheme.amber.opacity(0.13), in: Capsule())
+                        .foregroundStyle(MeekerTheme.amber)
+                    }
+                    .accessibilityLabel("Choose 2-Host Podcast style")
+
+                    Spacer(minLength: 4)
+
+                    Label("\(prefVoice) & \(cohostVoice)", systemImage: "person.2.wave.2.fill")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    @inline(never)
+    private func fullAudioGeneratingBody(
+        pct: Int,
+        activeGenFormat: AudioProductionFormat,
+        stageText: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                PillBadge(activeGenFormat.displayName, systemImage: activeGenFormat.iconName, color: MeekerTheme.amber)
+                Spacer()
+                Text("\(pct)%")
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundStyle(MeekerTheme.amber)
+            }
+            ProgressView(value: Double(pct), total: 100)
+                .tint(MeekerTheme.amber)
+            Text(stageText)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+    }
+
+    @inline(never)
+    private func fullAudioCompletedBody(
+        wp: WhitePaperReport,
+        audioId: String,
+        renderedFormat: AudioProductionFormat,
+        selectedAudioFormat: AudioProductionFormat,
+        selectedPodcastStyle: PodcastStyle,
+        isPodcastSwitch: Bool
+    ) -> some View {
+        let player = AudioBriefPlayer.shared
+        let isThisActive = player.isActive(id: audioId)
+        let isThisPlaying = player.isCurrentlyPlaying(id: audioId)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if isThisActive && player.duration > 0 {
+                VStack(spacing: 4) {
+                    Slider(
+                        value: Binding(
+                            get: { player.currentTime },
+                            set: { player.seek(to: $0) }
+                        ),
+                        in: 0...max(1, player.duration)
+                    )
+                    .tint(MeekerTheme.amber)
+
+                    HStack {
+                        Text(formatAudioTime(player.currentTime))
+                        Spacer()
+                        Text(formatAudioTime(player.duration))
+                    }
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    MeekerHaptics.lightTap()
+                    let modelRef = appModel
+                    player.togglePlayFile(id: audioId) {
+                        guard let modelRef else { throw ResearchPDFExporter.ExportError.renderFailed }
+                        return try await modelRef.downloadFullWhitePaperAudioFile(report: wp)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isThisActive && player.isLoading {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Image(systemName: isThisPlaying ? "pause.fill" : "play.fill")
+                        }
+                        Text(isThisPlaying ? "Pause" : (isThisActive && player.isPaused ? "Resume" : (renderedFormat == .podcast ? "Listen" : "Play Full")))
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+
+                if isThisActive {
+                    Button {
+                        player.skip(by: -15)
+                    } label: {
+                        Image(systemName: "gobackward.15")
+                            .font(.caption.weight(.bold))
+                            .padding(8)
+                            .background(Color.primary.opacity(0.06), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Rewind 15 seconds")
+
+                    Button {
+                        player.skip(by: 15)
+                    } label: {
+                        Image(systemName: "goforward.15")
+                            .font(.caption.weight(.bold))
+                            .padding(8)
+                            .background(Color.primary.opacity(0.06), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Forward 15 seconds")
+
+                    Button {
+                        player.cyclePlaybackRate()
+                    } label: {
+                        Text(formatRate(player.playbackRate))
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Playback speed")
+                }
+
+                Spacer()
+
+                Button {
+                    downloadAndShareFullAudio(wp)
+                } label: {
+                    HStack(spacing: 5) {
+                        if isDownloadingAudio {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                        Text(isDownloadingAudio ? "Saving..." : "Download")
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+                .disabled(isDownloadingAudio)
+                .accessibilityLabel("Download or share full white paper audio file")
+            }
+
+            if isPodcastSwitch {
+                Button {
+                    triggerFullAudioGeneration(
+                        wp,
+                        format: selectedAudioFormat,
+                        podcastStyle: selectedAudioFormat == .podcast ? selectedPodcastStyle : nil,
+                        force: true
+                    )
+                } label: {
+                    Label(
+                        selectedAudioFormat == .podcast
+                            ? "Render 2-Host Podcast (\(selectedPodcastStyle.displayName))"
+                            : "Render Full Audiobook",
+                        systemImage: selectedAudioFormat.iconName
+                    )
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(MeekerTheme.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .foregroundStyle(MeekerTheme.amber)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @inline(never)
+    private func fullAudioIdleBody(
+        wp: WhitePaperReport,
+        selectedAudioFormat: AudioProductionFormat,
+        selectedPodcastStyle: PodcastStyle,
+        inlineAudioErr: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let err = inlineAudioErr, !err.isEmpty {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(MeekerTheme.coral)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button {
+                triggerFullAudioGeneration(
+                    wp,
+                    format: selectedAudioFormat,
+                    podcastStyle: selectedAudioFormat == .podcast ? selectedPodcastStyle : nil,
+                    force: false
+                )
+            } label: {
+                Label(
+                    selectedAudioFormat == .podcast ? "Render 2-Host Podcast" : "Render Full Audiobook",
+                    systemImage: selectedAudioFormat.iconName
+                )
+                .font(.caption.weight(.bold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9.5)
+                .background(MeekerTheme.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .foregroundStyle(MeekerTheme.amber)
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     private func triggerFullAudioGeneration(
@@ -3472,21 +4594,29 @@ struct ResearchReportSheet: View {
 
     private func executeStudioRefinement(target: StudioRefineTarget, instructions: String) async throws {
         guard let appModel else { return }
+        let current = liveItem
         switch target {
         case .slides(let report):
             googleSlidesError = nil
+            let options = resolveSlidesLaunchOptions(for: current)
+            let targetCount: Int? = {
+                if let override = selectedSlideCountOverride {
+                    return override > 0 ? override : nil
+                }
+                return current.requestedSlideCount
+            }()
             try await appModel.refineGoogleSlidesDeck(
-                for: liveItem,
+                for: current,
                 report: report,
                 instructions: instructions,
-                style: chosenSlidesStyle,
-                deckMode: chosenSlidesDeckMode,
-                targetSlideCount: chosenSlideCount
+                style: options.style,
+                deckMode: options.deckMode,
+                targetSlideCount: targetCount
             )
         case .sheet(let report):
             googleSheetError = nil
             try await appModel.refineGoogleSheet(
-                for: liveItem,
+                for: current,
                 report: report,
                 instructions: instructions,
                 style: activeStyle
@@ -3501,11 +4631,11 @@ struct ResearchReportSheet: View {
                 if lower.contains("portrait") || lower.contains("3:4") || lower.contains("vertical") {
                     return .portrait
                 }
-                return chosenInfographicOrientation
+                return resolveInfographicOrientation(for: current)
             }()
             selectedInfographicOrientationOverride = targetOrientation
             try await appModel.refineInfographic(
-                for: liveItem,
+                for: current,
                 report: report,
                 instructions: instructions,
                 orientation: targetOrientation,
@@ -3514,7 +4644,7 @@ struct ResearchReportSheet: View {
         case .whitePaper(let report):
             exportError = nil
             try await appModel.refineWhitePaper(
-                for: liveItem,
+                for: current,
                 report: report,
                 instructions: instructions,
                 style: activeStyle

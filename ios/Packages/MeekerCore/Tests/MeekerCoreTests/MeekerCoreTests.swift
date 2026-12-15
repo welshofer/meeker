@@ -3204,4 +3204,214 @@ struct MeekerCoreTests {
         #expect(V230StubProtocol.bodiesByPath["/api/research/reports/wp_v230/audio"]?.contains("\"podcast\"") == true)
         #expect(V230StubProtocol.bodiesByPath["/api/research/reports/wp_v230/audio"]?.contains("\"debate\"") == true)
     }
+
+    @Test("v2.3.1 MeekerAPIClient Google Sheet routes send freshDataQuery with empty fallback markdown and actionItemId")
+    func apiClientV231GoogleSheetInPlacePayloads() async throws {
+        final class SheetV231StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var visitedPaths: [String] = []
+            nonisolated(unsafe) static var bodies: [String] = []
+
+            static func reset() {
+                lock.lock()
+                defer { lock.unlock() }
+                visitedPaths = []
+                bodies = []
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let path = request.url?.path ?? ""
+                var bodyStr = ""
+                if let body = request.httpBody {
+                    bodyStr = String(data: body, encoding: .utf8) ?? ""
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    bodyStr = String(data: data, encoding: .utf8) ?? ""
+                }
+
+                Self.lock.lock()
+                Self.visitedPaths.append(path)
+                Self.bodies.append(bodyStr)
+                Self.lock.unlock()
+
+                let payload: Data
+                if path == "/api/research/google-sheet" {
+                    payload = Data(#"{"ok":true,"item":{"id":"act_retire_01","userId":"u1","sessionId":"s1","kind":"searchQuery","title":"Top 10 US Retirement Locations","notes":"Google Sheet workbook","status":"pending","requestedArtifact":"sheet","googleSheetStatus":"researching","googleSheetProgress":6,"uncertain":false,"explicitCommand":true,"createdAt":"2026-12-15T00:00:00Z","updatedAt":"2026-12-15T00:00:00Z"},"report":{"id":"sheet_act_retire_01","userId":"u1","actionItemId":"act_retire_01","query":"Top 10 US Retirement Locations","title":"Top 10 US Retirement Locations","abstract":"","markdown":"","sources":[],"assets":[],"style":"consulting","engine":"research-brief-sheets","status":"completed","stageLabel":"Complete","progressPercent":100,"wordCount":0,"estimatedReadMinutes":1,"googleSheetStatus":"researching","googleSheetProgress":6,"createdAt":"2026-12-15T00:00:00Z","updatedAt":"2026-12-15T00:00:00Z"}}"#.utf8)
+                } else {
+                    payload = Data(#"{"ok":true,"report":{"id":"sheet_act_retire_01","userId":"u1","actionItemId":"act_retire_01","query":"Top 10 US Retirement Locations","title":"Top 10 US Retirement Locations","abstract":"","markdown":"","sources":[],"assets":[],"style":"consulting","engine":"research-brief-sheets","status":"completed","stageLabel":"Complete","progressPercent":100,"wordCount":0,"estimatedReadMinutes":1,"googleSheetStatus":"researching","googleSheetProgress":6,"createdAt":"2026-12-15T00:00:00Z","updatedAt":"2026-12-15T00:00:00Z"}}"#.utf8)
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: payload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        SheetV231StubProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SheetV231StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", googleAccessToken: "ya29.fake", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+
+        // 1. startWhitePaperGoogleSheet with freshDataQuery encodes both freshDataQuery AND empty-markdown fallbackReport
+        let emptyFallback = WhitePaperReport(
+            id: "sheet_act_retire_01",
+            actionItemId: "act_retire_01",
+            query: "Top 10 US Retirement Locations",
+            title: "Top 10 US Retirement Locations",
+            abstract: "",
+            markdown: "",
+            sources: [],
+            style: .consulting,
+            status: .completed
+        )
+        let started = try await client.startWhitePaperGoogleSheet(
+            reportId: "sheet_act_retire_01",
+            style: .consulting,
+            freshDataQuery: "Top 10 US Retirement Locations",
+            force: false,
+            fallbackReport: emptyFallback
+        )
+        #expect(started.id == "sheet_act_retire_01")
+        #expect(started.googleSheetStatus == .researching)
+
+        let body1 = try #require(SheetV231StubProtocol.bodies.first)
+        let json1 = try #require(try JSONSerialization.jsonObject(with: Data(body1.utf8)) as? [String: Any])
+        #expect(json1["freshDataQuery"] as? String == "Top 10 US Retirement Locations")
+        let fb1 = try #require(json1["fallbackReport"] as? [String: Any])
+        #expect(fb1["actionItemId"] as? String == "act_retire_01")
+        #expect(fb1["markdown"] as? String == "")
+
+        // 2. Without freshDataQuery, an empty-markdown fallbackReport is still omitted cleanly
+        _ = try await client.startWhitePaperGoogleSheet(
+            reportId: "sheet_act_retire_01",
+            style: .consulting,
+            freshDataQuery: nil,
+            force: false,
+            fallbackReport: emptyFallback
+        )
+        let body2 = SheetV231StubProtocol.bodies[1]
+        let json2 = try #require(try JSONSerialization.jsonObject(with: Data(body2.utf8)) as? [String: Any])
+        #expect(json2["freshDataQuery"] == nil)
+        #expect(json2["fallbackReport"] == nil)
+
+        // 3. startStandaloneGoogleSheet forwards actionItemId so backend updates existing item in place
+        let standalone = try await client.startStandaloneGoogleSheet(
+            query: "Top 10 US Retirement Locations",
+            style: .consulting,
+            actionItemId: "act_retire_01"
+        )
+        #expect(standalone.item.id == "act_retire_01")
+        let body3 = SheetV231StubProtocol.bodies[2]
+        let json3 = try #require(try JSONSerialization.jsonObject(with: Data(body3.utf8)) as? [String: Any])
+        #expect(json3["actionItemId"] as? String == "act_retire_01")
+        #expect(json3["query"] as? String == "Top 10 US Retirement Locations")
+        #expect(SheetV231StubProtocol.visitedPaths == [
+            "/api/research/reports/sheet_act_retire_01/google-sheet",
+            "/api/research/reports/sheet_act_retire_01/google-sheet",
+            "/api/research/google-sheet",
+        ])
+    }
+
+    @Test("v2.3.1 Pending items with active cloud studio jobs are cleanly separated from items awaiting Review approval")
+    func activeBackgroundJobsExcludedFromReviewApprovalFilter() {
+        let awaitingApprovalTask = ActionItem(
+            id: "act_review_task",
+            kind: .task,
+            title: "Email CPA about Q4 deductions",
+            status: .pending
+        )
+        let awaitingApprovalSheet = ActionItem(
+            id: "act_review_sheet",
+            kind: .searchQuery,
+            title: "Top 10 US Retirement Locations Comparative Data Table",
+            status: .pending,
+            requestedArtifact: .sheet
+        )
+        let runningSheet = ActionItem(
+            id: "act_running_sheet",
+            kind: .searchQuery,
+            title: "Top 10 US Retirement Locations Comparative Data Table",
+            status: .pending,
+            googleSheetStatus: .researching,
+            googleSheetProgress: 18,
+            requestedArtifact: .sheet
+        )
+        let runningSlides = ActionItem(
+            id: "act_running_slides",
+            kind: .searchQuery,
+            title: "Retirement Strategy Deck",
+            status: .pending,
+            googleSlidesStatus: .illustrating,
+            googleSlidesProgress: 42,
+            requestedArtifact: .slides
+        )
+        let runningInfographic = ActionItem(
+            id: "act_running_info",
+            kind: .searchQuery,
+            title: "Retirement Comparison Visual",
+            status: .pending,
+            infographicStatus: .rendering,
+            infographicProgress: 65,
+            requestedArtifact: .infographic
+        )
+        let runningWhitePaper = ActionItem(
+            id: "act_running_wp",
+            kind: .searchQuery,
+            title: "Retirement White Paper",
+            status: .pending,
+            whitePaperId: "wp_act_running_wp",
+            whitePaperStatus: .writing,
+            whitePaperProgress: 50,
+            requestedArtifact: .whitepaper
+        )
+        let failedSheet = ActionItem(
+            id: "act_failed_sheet",
+            kind: .searchQuery,
+            title: "Failed Sheet Retry",
+            status: .pending,
+            googleSheetStatus: .failed,
+            requestedArtifact: .sheet
+        )
+
+        let all = [
+            awaitingApprovalTask,
+            awaitingApprovalSheet,
+            runningSheet,
+            runningSlides,
+            runningInfographic,
+            runningWhitePaper,
+            failedSheet,
+        ]
+        let reviewQueue = all.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }
+        let activeBackground = all.filter { $0.status == .pending && $0.isAnyBackgroundJobActive }
+
+        #expect(reviewQueue.map(\.id) == ["act_review_task", "act_review_sheet", "act_failed_sheet"])
+        #expect(activeBackground.map(\.id) == [
+            "act_running_sheet",
+            "act_running_slides",
+            "act_running_info",
+            "act_running_wp",
+        ])
+        #expect(!awaitingApprovalTask.isAnyBackgroundJobActive)
+        #expect(!awaitingApprovalSheet.isAnyBackgroundJobActive)
+        #expect(runningSheet.isAnyBackgroundJobActive)
+        #expect(runningSlides.isAnyBackgroundJobActive)
+        #expect(runningInfographic.isAnyBackgroundJobActive)
+        #expect(runningWhitePaper.isAnyBackgroundJobActive)
+    }
 }

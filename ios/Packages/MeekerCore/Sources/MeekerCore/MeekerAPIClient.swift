@@ -444,8 +444,10 @@ public struct MeekerAPIClient: Sendable {
         let wordCount: Int
         let estimatedReadMinutes: Int
 
-        init?(from report: WhitePaperReport?) {
-            guard let wp = report, !wp.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        init?(from report: WhitePaperReport?, allowEmptyMarkdown: Bool = false) {
+            guard let wp = report else { return nil }
+            let hasMarkdown = !wp.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard hasMarkdown || allowEmptyMarkdown else {
                 return nil
             }
             self.actionItemId = wp.actionItemId
@@ -514,22 +516,30 @@ public struct MeekerAPIClient: Sendable {
     public func startWhitePaperGoogleSheet(
         reportId: String,
         style: ReportStyle? = nil,
+        freshDataQuery: String? = nil,
         force: Bool = false,
         fallbackReport: WhitePaperReport? = nil
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let style: String?
+            let freshDataQuery: String?
             let accessToken: String?
             let force: Bool
             let fallbackReport: FallbackWhitePaperPayload?
         }
         struct Res: Decodable { let report: WhitePaperReport }
+        let trimmedFreshQuery = freshDataQuery?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanFreshQuery = (trimmedFreshQuery?.isEmpty == false) ? trimmedFreshQuery : nil
         let body = try JSONEncoder().encode(
             Req(
                 style: style?.rawValue,
+                freshDataQuery: cleanFreshQuery,
                 accessToken: settings.googleAccessToken,
                 force: force,
-                fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)
+                fallbackReport: FallbackWhitePaperPayload(
+                    from: fallbackReport,
+                    allowEmptyMarkdown: cleanFreshQuery != nil
+                )
             )
         )
         let req = try makeRequest(
@@ -544,19 +554,28 @@ public struct MeekerAPIClient: Sendable {
     /// Starts a standalone grounded data-research + multi-tab Google Sheet job ("find me this data & make a sheet").
     public func startStandaloneGoogleSheet(
         query: String,
-        style: ReportStyle? = nil
+        style: ReportStyle? = nil,
+        actionItemId: String? = nil
     ) async throws -> (item: ActionItem, report: WhitePaperReport) {
         struct Req: Encodable {
             let query: String
             let style: String?
+            let actionItemId: String?
             let accessToken: String?
         }
         struct Res: Decodable {
             let item: ActionItem
             let report: WhitePaperReport
         }
+        let trimmedActionItemId = actionItemId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanActionItemId = (trimmedActionItemId?.isEmpty == false) ? trimmedActionItemId : nil
         let body = try JSONEncoder().encode(
-            Req(query: query, style: style?.rawValue, accessToken: settings.googleAccessToken)
+            Req(
+                query: query,
+                style: style?.rawValue,
+                actionItemId: cleanActionItemId,
+                accessToken: settings.googleAccessToken
+            )
         )
         let req = try makeRequest(
             path: "/api/research/google-sheet",

@@ -378,8 +378,12 @@ function assembleWidgetSnapshot(
   const todayYmd = localYmdForTimeZone(now, prefs.timeZone);
 
   const active = items.filter(i => i.status !== "dismissed" && i.status !== "undone");
+  const isInProgressJob = (i: ActionItemRecord): boolean => {
+    const inProg = (s?: string) => Boolean(s && s !== "completed" && s !== "failed");
+    return inProg(i.whitePaperStatus) || inProg(i.googleSlidesStatus) || inProg(i.googleSheetStatus) || inProg(i.infographicStatus) || inProg(i.fullAudioStatus);
+  };
   const pendingApprovals = active
-    .filter(i => i.status === "pending")
+    .filter(i => i.status === "pending" && !isInProgressJob(i))
     .sort((a, b) => Number(b.explicitCommand) - Number(a.explicitCommand) || b.updatedAt.localeCompare(a.updatedAt));
 
   const openTasks = active
