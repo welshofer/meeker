@@ -1,8 +1,12 @@
 // Production Video Studio Engine — transforms any White Paper, Research Brief, or standalone
-// query into a publication-grade narrated MP4 video in two production modes:
+// query into a publication-grade narrated MP4 video in three production modes:
 //   - "explainer": NotebookLM-style 6-scene visual storyboard with locked safe margins,
 //     deterministic vector data charts (chart-svg.ts), artwork-only Ken Burns inside rounded
 //     cutout windows (Nano Banana Pro), and Two-Host or Narrator Gemini 3.8 Flash TTS audio.
+//   - "parallax": 2.5D Multi-Plane Depth mode reusing the Explainer storyboard, narration,
+//     captions, chapters, and vector charts, upgrading the Cover to a full-bleed Z-sandwiched
+//     cinema title card (z-scene -> title -> z-mid -> z-near) and up to 4 visual scenes to
+//     independent 1.0x / 2.2x / 3.8x parallax planes strictly behind the locked slide overlay.
 //   - "cinematic": 5-segment hybrid documentary/keynote production pairing 3 Vertex AI Veo 3.1 Fast
 //     living-motion scenes (animated from Nano Banana Pro keyframes with seamless boomerang timing
 //     and translucent lower-thirds) with 2 razor-sharp themed Scorecard & Frontier SVG data plates.
@@ -82,7 +86,9 @@ import {
   getCurrentDateContext,
   resolveGroundingSources,
   slugifyTitle,
+  type GoogleImageGenOptions,
 } from "./whitepaper";
+import { cleanRgbaPngBuffer, encodeOpaqueJpegBuffer } from "./parallax-studio";
 import {
   extractPcmFromWav,
   hydrateFallbackWhitePaperReport,
@@ -245,6 +251,17 @@ export function briefVideoReportIdForItem(actionItemId: string): string {
 
 export function normalizeVideoProductionMode(raw?: string | null): VideoProductionMode {
   const clean = String(raw || "").trim().toLowerCase();
+  if (
+    clean === "parallax"
+    || clean === "2.5d"
+    || clean === "25d"
+    || clean === "depth"
+    || clean === "multiplane"
+    || clean === "multi-plane"
+    || clean === "layered"
+  ) {
+    return "parallax";
+  }
   if (
     clean === "cinematic"
     || clean === "veo"
@@ -1822,6 +1839,102 @@ export function renderCinematicLowerThirdSvg(opts: {
 }
 
 /**
+ * Transparent monumental cinema title overlay for 2.5D Parallax Cover scenes (`sceneIndex === 0`).
+ * Contains ZERO full-canvas opaque background rect so `z-scene` shines cleanly behind the title
+ * while `z-mid` and `z-near` depth planes float directly IN FRONT of the typography!
+ */
+export function renderParallaxCoverOverlaySvg(opts: {
+  kicker?: string;
+  title: string;
+  subtitle?: string;
+  aspectRatio: VideoAspectRatio;
+  palette: VideoPalette;
+  brandLabel?: string;
+  inkTone?: "light" | "dark";
+}): string {
+  const { kicker, title, subtitle, aspectRatio, palette, brandLabel, inkTone = "light" } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const isPortrait = aspectRatio === "portrait";
+  const centerX = width / 2;
+
+  const isLightInk = inkTone === "light";
+  const titleFill = isLightInk ? "#FFFFFF" : palette.inkHex;
+  const subFill = isLightInk ? "#E2E8F0" : palette.mutedInkHex;
+  const shadowColor = isLightInk ? "#04070E" : palette.canvasBgHex;
+  const shadowOpacity = isLightInk ? "0.78" : "0.90";
+
+  const kickerLabel = cleanSlideText(kicker || brandLabel || "VISUAL BRIEFING", 34).toUpperCase();
+  const pillW = Math.min(isPortrait ? 520 : 560, Math.max(190, kickerLabel.length * 12.6 + 52));
+  const pillH = 40;
+  const pillX = centerX - pillW / 2;
+  const pillY = isPortrait ? 204 : 132;
+
+  const cleanTitle = cleanSlideText(title || "Executive Research Brief", 68);
+  const titleMaxW = isPortrait ? width - SAFE_MARGIN_X * 2 : width - 280;
+  const rawLines = wrapSvgText(cleanTitle, titleMaxW, isPortrait ? 68 : 82, 3, 0.56);
+  const titleFontSize = isPortrait
+    ? (rawLines.length >= 3 ? 58 : 68)
+    : (rawLines.length >= 3 ? 68 : 82);
+  const titleLines = wrapSvgText(cleanTitle, titleMaxW, titleFontSize, 3, 0.56);
+  const titleLineH = Math.round(titleFontSize * 1.14);
+  const titleStartY = pillY + pillH + (isPortrait ? 86 : 94);
+
+  const ruleY = titleStartY + (titleLines.length - 1) * titleLineH + (isPortrait ? 34 : 36);
+  const ruleW = isPortrait ? 104 : 124;
+
+  const cleanSub = subtitle ? cleanSlideText(subtitle, 118) : "";
+  const subFontSize = isPortrait ? 26 : 28;
+  const subMaxW = isPortrait ? width - SAFE_MARGIN_X * 2 - 20 : 1260;
+  const subLines = cleanSub ? wrapSvgText(cleanSub, subMaxW, subFontSize, isPortrait ? 3 : 2, 0.52) : [];
+  const subStartY = ruleY + (isPortrait ? 50 : 48);
+
+  const elements: string[] = [
+    `<defs>`,
+    `  <filter id="parallaxCoverShadow" x="-15%" y="-15%" width="130%" height="140%">`,
+    `    <feDropShadow dx="0" dy="6" stdDeviation="12" flood-color="${shadowColor}" flood-opacity="${shadowOpacity}"/>`,
+    `  </filter>`,
+    `</defs>`,
+    // Compact kicker badge pill strictly inside the open upper pocket (no full-bleed background rect!)
+    `<rect x="${pillX.toFixed(1)}" y="${pillY}" width="${pillW.toFixed(1)}" height="${pillH}" rx="20" fill="${palette.accentHex}" fill-opacity="0.94" filter="url(#parallaxCoverShadow)"/>`,
+    `<text x="${centerX.toFixed(1)}" y="${pillY + 26}" text-anchor="middle" font-family="${escXml(palette.monoFontCss)}" font-size="16" font-weight="700" letter-spacing="1.8" fill="${palette.accentInkHex}">${escXml(kickerLabel)}</text>`,
+    // Monumental display title sandwiched between z-scene and z-mid/z-near
+    `<g filter="url(#parallaxCoverShadow)">`,
+    svgTextBlock({
+      x: centerX,
+      y: titleStartY,
+      lines: titleLines,
+      lineHeight: titleLineH,
+      fontFamily: palette.displayFontCss,
+      fontSize: titleFontSize,
+      fontWeight: 800,
+      fill: titleFill,
+      anchor: "middle",
+    }),
+    `<rect x="${(centerX - ruleW / 2).toFixed(1)}" y="${ruleY}" width="${ruleW}" height="5" rx="2.5" fill="${palette.accentHex}"/>`,
+    subLines.length > 0
+      ? svgTextBlock({
+          x: centerX,
+          y: subStartY,
+          lines: subLines,
+          lineHeight: Math.round(subFontSize * 1.34),
+          fontFamily: palette.bodyFontCss,
+          fontSize: subFontSize,
+          fontWeight: 500,
+          fill: subFill,
+          anchor: "middle",
+        })
+      : "",
+    `</g>`,
+  ].filter(Boolean);
+
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">`,
+    ...elements,
+    `</svg>`,
+  ].join("\n");
+}
+
+/**
  * Clean frosted-glass burned-in caption pill SVG (ONLY used when `burnCaptions === true`).
  * Positioned strictly inside the locked 150px bottom safe zone so captions NEVER touch slide content!
  */
@@ -2783,6 +2896,185 @@ async function generateVideoArtworkImage(
   throw lastErr instanceof Error ? lastErr : new Error("Failed to generate portrait 9:16 keyframe artwork");
 }
 
+export interface ParallaxScenePlanesResult {
+  sceneData: Buffer;
+  sceneMimeType: string;
+  midData?: Buffer;
+  nearData?: Buffer;
+  width: number;
+  height: number;
+  planeCount: number;
+}
+
+async function callParallaxPlaneImageModel(
+  ai: GoogleGenAI,
+  prompt: string,
+  ratio: "16:9" | "9:16",
+  options: GoogleImageGenOptions,
+): Promise<{ data: Buffer; mimeType: string; model: string }> {
+  try {
+    return await generateImageWithGoogleModel(
+      ai,
+      prompt,
+      WHITEPAPER_IMAGE_MODEL,
+      ratio as "16:9" | "4:3" | "3:4" | "1:1",
+      "2K",
+      options,
+    );
+  } catch (err) {
+    if (ratio === "9:16") {
+      return await generateImageWithGoogleModel(
+        ai,
+        prompt,
+        WHITEPAPER_IMAGE_MODEL,
+        "3:4",
+        "2K",
+        options,
+      );
+    }
+    throw err;
+  }
+}
+
+/**
+ * Generates up to 3 synchronized 2.5D parallax depth planes (`z-scene`, `z-mid`, `z-near`) for a
+ * video scene using Nano Banana 3 native OPAQUE + reference-conditioned TRANSPARENT RGBA layers:
+ * - Step A: Generate `z-scene` opaque backdrop plate leaving calm negative space & open corners.
+ * - Step B: In parallel, generate `z-mid` and `z-near` with `referenceImages: [z-scene]` and
+ *   `{ background: "TRANSPARENT", outputMimeType: "image/png" }` on `WHITEPAPER_IMAGE_MODEL` at `2K`.
+ * - Step C: Clean each transparent plane via `cleanRgbaPngBuffer(..., { width, height, alphaFloor: 20 })`
+ *   and validate `transparentPct >= 25 && solidPct >= 2`; omit failed planes gracefully without throwing.
+ */
+export async function generateParallaxScenePlanes(opts: {
+  ai: GoogleGenAI;
+  visualPrompt: string;
+  artDirection: string;
+  aspectRatio: VideoAspectRatio | "16:9" | "9:16";
+  palette?: VideoPalette;
+  isCover?: boolean;
+  sceneLabel?: string;
+}): Promise<ParallaxScenePlanesResult> {
+  const { ai, visualPrompt, artDirection, aspectRatio, palette, isCover = false, sceneLabel = "scene" } = opts;
+  const isPortrait = aspectRatio === "portrait" || aspectRatio === "9:16";
+  const width = isPortrait ? 1080 : 1920;
+  const height = isPortrait ? 1920 : 1080;
+  const ratio: "16:9" | "9:16" = isPortrait ? "9:16" : "16:9";
+  const cleanSubject = stripInternalMentions(String(visualPrompt || "").replace(/\s+/g, " ").trim())
+    || "Clean architectural editorial visual representing modern research and technology.";
+  const paletteCue = palette
+    ? isCover
+      ? `Rich deep atmospheric twilight mood (${palette.darkBgHex}) across the upper-center pocket accented with luminous ${palette.accentHex} and ${palette.secondaryHex} highlights so monumental white title typography reads effortlessly.`
+      : palette.isDark
+        ? `Rich dark ground harmonizing with ${palette.canvasBgHex} and ${palette.surfaceBgHex}, illuminated by ${palette.accentHex} and ${palette.secondaryHex}.`
+        : `Balanced editorial tonal palette harmonizing with ${palette.canvasBgHex}, accented with ${palette.accentHex} and ${palette.secondaryHex}.`
+    : "";
+
+  const scenePrompt = [
+    `${isPortrait ? "Vertical 9:16" : "Widescreen 16:9"} layered 2.5D background environment plate (${ratio}): ${cleanSubject}`,
+    artDirection ? `Art direction: ${artDirection}` : "",
+    paletteCue,
+    isCover
+      ? "COMPOSITION FOR 2.5D COVER Z-SANDWICH: Leave a calm, uncluttered open atmospheric sky/backdrop pocket across the upper-center 50% of the frame for a monumental display title, and leave open breathing room along the lower-right and outer corners for separate midground and foreground depth layers."
+      : "COMPOSITION FOR 2.5D PARALLAX WINDOW: Leave calm negative space and open corners along the lower-right and far outer edges so separate transparent midground and foreground planes can glide cleanly in front with realistic depth separation.",
+    "CRITICAL STRICT RULE: ZERO text, ZERO words, ZERO letters, ZERO numbers, ZERO watermarks, ZERO logos, ZERO borders or frames.",
+  ].filter(Boolean).join(" ");
+
+  // Step A: Generate z-scene opaque plate on WHITEPAPER_IMAGE_MODEL at 2K
+  const sceneGen = await callParallaxPlaneImageModel(ai, scenePrompt, ratio, {
+    background: "OPAQUE",
+    outputMimeType: "image/png",
+  });
+  const sceneRefPng = sceneGen.data;
+  const sceneRefMime = sceneGen.mimeType || "image/png";
+
+  const midPrompt = [
+    `Using the attached ${ratio} scene plate as exact reference for lighting, color palette, lens perspective, and artistic medium, render ONLY an isolated midground focal prop, architectural form, or sculptural structure belonging to this world.`,
+    isCover
+      ? "PLACEMENT: Grounded element entering naturally from the lower-right and lower-center edge, rising gracefully into the middle third so it can overlap the lower baseline of a cover title, while leaving the upper 55% and left side completely empty and transparent."
+      : "PLACEMENT: Grounded midground focal prop/structure entering cleanly from the lower-right or lower edge toward the lower-middle zone so it stays framed cleanly during parallax drift, leaving >=55% of the frame completely empty and transparent.",
+    "STRICT TRANSPARENCY RULE: Background MUST be 100% pure alpha transparent everywhere outside the subject. Crisp clean edges, zero rectangular frames, zero drop-shadow boxes, zero background wall/sky, zero text.",
+  ].join(" ");
+
+  const nearPrompt = [
+    `Using the attached ${ratio} scene plate as exact reference for lighting, color temperature, and artistic medium, render ONLY subtle close-to-camera near-lens foreground framing elements with soft shallow depth-of-field bokeh.`,
+    isCover
+      ? "PLACEMENT: Anchor strictly along the far outer left edge and extreme lower corners, leaving >=75% of the center and upper title pocket completely empty and transparent."
+      : "PLACEMENT: Anchor strictly along the far outer left/right edge and extreme lower corners with subtle shallow-DOF bokeh, leaving >=75% of the center completely empty and transparent.",
+    "STRICT TRANSPARENCY RULE: Background MUST be 100% pure alpha transparent everywhere outside these outer edge framing elements. Never block the center. Zero borders, zero text.",
+  ].join(" ");
+
+  // Step B: In parallel, generate z-mid and z-near reference-conditioned transparent planes
+  // + encode z-scene to crisp JPEG for fast FFmpeg decoding
+  const [midOutcome, nearOutcome, encodedScene] = await Promise.all([
+    callParallaxPlaneImageModel(ai, midPrompt, ratio, {
+      background: "TRANSPARENT",
+      outputMimeType: "image/png",
+      referenceImages: [{ data: sceneRefPng, mimeType: sceneRefMime }],
+    }).catch(err => {
+      console.warn(
+        `[video-studio] Parallax z-mid generation skipped on ${sceneLabel}:`,
+        String(err?.message || err).slice(0, 140),
+      );
+      return null;
+    }),
+    callParallaxPlaneImageModel(ai, nearPrompt, ratio, {
+      background: "TRANSPARENT",
+      outputMimeType: "image/png",
+      referenceImages: [{ data: sceneRefPng, mimeType: sceneRefMime }],
+    }).catch(err => {
+      console.warn(
+        `[video-studio] Parallax z-near generation skipped on ${sceneLabel}:`,
+        String(err?.message || err).slice(0, 140),
+      );
+      return null;
+    }),
+    encodeOpaqueJpegBuffer(sceneRefPng, { width, height, quality: 3 }).catch(() => null),
+  ]);
+
+  // Step C: Clean transparent RGBA planes & validate transparentPct >= 25 && solidPct >= 2
+  const cleanPlane = async (
+    raw: { data: Buffer; mimeType: string } | null,
+    planeName: "z-mid" | "z-near",
+  ): Promise<Buffer | undefined> => {
+    if (!raw?.data || raw.data.length < 256) return undefined;
+    try {
+      const cleaned = await cleanRgbaPngBuffer(raw.data, { width, height, alphaFloor: 20 });
+      if (cleaned.transparentPct >= 25 && cleaned.solidPct >= 2) {
+        return cleaned.data;
+      }
+      console.warn(
+        `[video-studio] Parallax ${planeName} rejected on ${sceneLabel} (transparent=${cleaned.transparentPct}%, solid=${cleaned.solidPct}%); omitting plane cleanly.`,
+      );
+      return undefined;
+    } catch (cleanErr: any) {
+      console.warn(
+        `[video-studio] Parallax ${planeName} alpha clean failed on ${sceneLabel}:`,
+        String(cleanErr?.message || cleanErr).slice(0, 140),
+      );
+      return undefined;
+    }
+  };
+
+  const [midData, nearData] = await Promise.all([
+    cleanPlane(midOutcome, "z-mid"),
+    cleanPlane(nearOutcome, "z-near"),
+  ]);
+
+  const sceneData = encodedScene && encodedScene.length > 500 ? encodedScene : sceneRefPng;
+  const sceneMimeType = encodedScene && encodedScene.length > 500 ? "image/jpeg" : sceneRefMime;
+  const planeCount = 1 + (midData ? 1 : 0) + (nearData ? 1 : 0);
+
+  return {
+    sceneData,
+    sceneMimeType,
+    ...(midData ? { midData } : {}),
+    ...(nearData ? { nearData } : {}),
+    width,
+    height,
+    planeCount,
+  };
+}
+
 function createVeoVertexClient(): GoogleGenAI {
   const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
   const location = process.env.VEO_LOCATION || "us-central1";
@@ -3101,6 +3393,342 @@ async function renderExplainerArtworkClip(opts: {
       outPath,
     ],
     { timeout: 120_000 },
+  );
+}
+
+export interface ParallaxCoverFilterOptions {
+  aspectRatio: VideoAspectRatio;
+  durationSec: number;
+  hasMid: boolean;
+  hasNear: boolean;
+  sceneIndex?: number;
+  fps?: number;
+  timescale?: number;
+}
+
+export interface ExplainerParallaxFilterOptions {
+  aspectRatio: VideoAspectRatio;
+  durationSec: number;
+  hasMid: boolean;
+  hasNear: boolean;
+  sceneIndex?: number;
+  fps?: number;
+  timescale?: number;
+}
+
+function roundEvenUp(n: number): number {
+  return Math.max(2, Math.ceil(n / 2) * 2);
+}
+
+function buildParallaxDriftExpr(driftPx: number, dir: 1 | -1, durStr: string): string {
+  const d = Math.max(2, Math.round(driftPx));
+  // Clamped linear t/duration drift guarantees constant cinema glide across xfade dissolves
+  // and keeps the overscanned plane strictly covering the viewport with zero edge exposure.
+  return dir === 1
+    ? `'-4-${d}*min(1\\,t/${durStr})'`
+    : `'-${d + 4}+${d}*min(1\\,t/${durStr})'`;
+}
+
+/**
+ * Pure FFmpeg filter_complex builder for full-bleed 2.5D Z-sandwiched Cover scenes:
+ *   [0:v] base canvas -> [1:v] z-scene (1.0x) -> [2:v] transparent title overlay (locked)
+ *   -> optional z-mid (2.2x, format=rgba) -> optional z-near (3.8x, format=rgba) -> [vout].
+ * Uses pure `scale` + `overlay=x='...':y='...'` (ZERO zoompan alpha glitches!).
+ */
+export function buildParallaxCoverFilterComplex(opts: ParallaxCoverFilterOptions): string {
+  const {
+    aspectRatio,
+    durationSec,
+    hasMid,
+    hasNear,
+    sceneIndex = 0,
+    fps = VIDEO_FPS,
+    timescale = VIDEO_TIMESCALE,
+  } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const durStr = Math.max(1.0, durationSec).toFixed(3);
+  const dir: 1 | -1 = sceneIndex % 2 === 0 ? 1 : -1;
+
+  const baseDriftX = Math.max(20, Math.round(width * 0.022));
+  const baseDriftY = Math.max(8, Math.round(height * 0.009));
+
+  const sceneDriftX = baseDriftX; // 1.0x
+  const sceneDriftY = baseDriftY;
+  const midDriftX = Math.round(baseDriftX * 2.2); // 2.2x
+  const midDriftY = Math.round(baseDriftY * 2.2);
+  const nearDriftX = Math.round(baseDriftX * 3.8); // 3.8x
+  const nearDriftY = Math.round(baseDriftY * 3.8);
+
+  const sceneW = roundEvenUp(width + sceneDriftX + 8);
+  const sceneH = roundEvenUp(height + sceneDriftY + 8);
+  const midW = roundEvenUp(width + midDriftX + 8);
+  const midH = roundEvenUp(height + midDriftY + 8);
+  const nearW = roundEvenUp(width + nearDriftX + 8);
+  const nearH = roundEvenUp(height + nearDriftY + 8);
+
+  const filters: string[] = [
+    `[0:v]format=rgba[canvas]`,
+    `[1:v]scale=${sceneW}:${sceneH}:force_original_aspect_ratio=increase,crop=${sceneW}:${sceneH},format=rgba[zscene]`,
+    `[canvas][zscene]overlay=x=${buildParallaxDriftExpr(sceneDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(sceneDriftY, 1, durStr)}:shortest=1[s0]`,
+    `[2:v]fps=${fps},format=rgba,fade=t=in:st=0.20:d=0.45:alpha=1[title]`,
+    `[s0][title]overlay=x=0:y=0:shortest=1[s1]`,
+  ];
+
+  let prevLabel = "s1";
+  let nextInputIdx = 3;
+
+  if (hasMid) {
+    const midIdx = nextInputIdx++;
+    filters.push(
+      `[${midIdx}:v]scale=${midW}:${midH}:force_original_aspect_ratio=increase,crop=${midW}:${midH},format=rgba[zmid]`,
+      `[${prevLabel}][zmid]overlay=x=${buildParallaxDriftExpr(midDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(midDriftY, 1, durStr)}:shortest=1[s2]`,
+    );
+    prevLabel = "s2";
+  }
+
+  if (hasNear) {
+    const nearIdx = nextInputIdx++;
+    filters.push(
+      `[${nearIdx}:v]scale=${nearW}:${nearH}:force_original_aspect_ratio=increase,crop=${nearW}:${nearH},format=rgba[znear]`,
+      `[${prevLabel}][znear]overlay=x=${buildParallaxDriftExpr(nearDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(nearDriftY, 1, durStr)}:shortest=1[s3]`,
+    );
+    prevLabel = "s3";
+  }
+
+  filters.push(`[${prevLabel}]fps=${fps},format=yuv420p,settb=1/${timescale}[vout]`);
+  return filters.join(";");
+}
+
+/**
+ * Renders a full-bleed Z-sandwiched 2.5D Cover clip (`z-scene` -> transparent title overlay -> `z-mid` -> `z-near`).
+ */
+export async function renderParallaxCoverClip(opts: {
+  scenePath: string;
+  midPath?: string;
+  nearPath?: string;
+  titleOverlayPngPath: string;
+  outPath: string;
+  durationSec: number;
+  aspectRatio: VideoAspectRatio;
+  canvasBgHex?: string;
+  sceneIndex?: number;
+}): Promise<void> {
+  const {
+    scenePath,
+    midPath,
+    nearPath,
+    titleOverlayPngPath,
+    outPath,
+    durationSec,
+    aspectRatio,
+    canvasBgHex = "#0A0E17",
+    sceneIndex = 0,
+  } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const durStr = Math.max(1.0, durationSec).toFixed(3);
+  const bgColor = `0x${canvasBgHex.replace(/^#/, "")}`;
+
+  const filterComplex = buildParallaxCoverFilterComplex({
+    aspectRatio,
+    durationSec,
+    hasMid: Boolean(midPath),
+    hasNear: Boolean(nearPath),
+    sceneIndex,
+  });
+
+  const inputArgs: string[] = [
+    "-f", "lavfi", "-i", `color=c=${bgColor}:s=${width}x${height}:r=${VIDEO_FPS}:d=${durStr}`,
+    "-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", scenePath,
+    "-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", titleOverlayPngPath,
+  ];
+  if (midPath) {
+    inputArgs.push("-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", midPath);
+  }
+  if (nearPath) {
+    inputArgs.push("-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", nearPath);
+  }
+
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-threads", "2",
+      ...inputArgs,
+      "-filter_complex", filterComplex,
+      "-map", "[vout]",
+      "-t", durStr,
+      "-r", String(VIDEO_FPS),
+      "-video_track_timescale", String(VIDEO_TIMESCALE),
+      "-c:v", "libx264",
+      "-preset", "fast",
+      "-crf", "18",
+      "-pix_fmt", "yuv420p",
+      "-an",
+      outPath,
+    ],
+    { timeout: 150_000 },
+  );
+}
+
+/**
+ * Pure FFmpeg filter_complex builder for Explainer artwork-window scenes with multi-plane 2.5D depth:
+ * - Composites `z-scene` (1.0x), optional `z-mid` (2.2x, format=rgba), and optional `z-near` (3.8x, format=rgba)
+ *   strictly clipped inside the rounded artwork window dimensions (`art.w x art.h`).
+ * - Places the multi-plane window at `(art.x, art.y)` strictly BEHIND `[2:v]` (the locked Explainer slide
+ *   overlay PNG with transparent rounded cutout) so slide margins & typography stay 100% locked!
+ */
+export function buildExplainerParallaxFilterComplex(opts: ExplainerParallaxFilterOptions): string {
+  const {
+    aspectRatio,
+    durationSec,
+    hasMid,
+    hasNear,
+    sceneIndex = 0,
+    fps = VIDEO_FPS,
+    timescale = VIDEO_TIMESCALE,
+  } = opts;
+  const art = getExplainerArtworkRect(aspectRatio);
+  const durStr = Math.max(1.0, durationSec).toFixed(3);
+  const dir: 1 | -1 = sceneIndex % 2 === 0 ? 1 : -1;
+
+  const baseDriftX = Math.max(18, Math.round(art.w * 0.03));
+  const baseDriftY = Math.max(6, Math.round(art.h * 0.012));
+
+  const sceneDriftX = baseDriftX; // 1.0x
+  const sceneDriftY = baseDriftY;
+  const midDriftX = Math.round(baseDriftX * 2.2); // 2.2x
+  const midDriftY = Math.round(baseDriftY * 2.2);
+  const nearDriftX = Math.round(baseDriftX * 3.8); // 3.8x
+  const nearDriftY = Math.round(baseDriftY * 3.8);
+
+  const sceneW = roundEvenUp(art.w + sceneDriftX + 8);
+  const sceneH = roundEvenUp(art.h + sceneDriftY + 8);
+  const midW = roundEvenUp(art.w + midDriftX + 8);
+  const midH = roundEvenUp(art.h + midDriftY + 8);
+  const nearW = roundEvenUp(art.w + nearDriftX + 8);
+  const nearH = roundEvenUp(art.h + nearDriftY + 8);
+
+  const filters: string[] = [
+    `[0:v]format=rgba,split=2[bg][bgwin]`,
+    `[bgwin]crop=${art.w}:${art.h}:${art.x}:${art.y}[wbase]`,
+    `[1:v]scale=${sceneW}:${sceneH}:force_original_aspect_ratio=increase,crop=${sceneW}:${sceneH}:(iw-${sceneW})/2:(ih-${sceneH})*0.58,format=rgba[zscene]`,
+    `[wbase][zscene]overlay=x=${buildParallaxDriftExpr(sceneDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(sceneDriftY, 1, durStr)}:shortest=1[w0]`,
+  ];
+
+  let prevWinLabel = "w0";
+  let nextInputIdx = 3;
+
+  if (hasMid) {
+    const midIdx = nextInputIdx++;
+    filters.push(
+      `[${midIdx}:v]scale=${midW}:${midH}:force_original_aspect_ratio=increase,crop=${midW}:${midH}:(iw-${midW})/2:(ih-${midH})*0.58,format=rgba[zmid]`,
+      `[${prevWinLabel}][zmid]overlay=x=${buildParallaxDriftExpr(midDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(midDriftY, 1, durStr)}:shortest=1[w1]`,
+    );
+    prevWinLabel = "w1";
+  }
+
+  if (hasNear) {
+    const nearIdx = nextInputIdx++;
+    filters.push(
+      `[${nearIdx}:v]scale=${nearW}:${nearH}:force_original_aspect_ratio=increase,crop=${nearW}:${nearH}:(iw-${nearW})/2:(ih-${nearH})*0.58,format=rgba[znear]`,
+      `[${prevWinLabel}][znear]overlay=x=${buildParallaxDriftExpr(nearDriftX, dir, durStr)}:y=${buildParallaxDriftExpr(nearDriftY, 1, durStr)}:shortest=1[w2]`,
+    );
+    prevWinLabel = "w2";
+  }
+
+  filters.push(
+    `[bg][${prevWinLabel}]overlay=x=${art.x}:y=${art.y}:shortest=1[stage]`,
+    `[2:v]format=rgba[slide]`,
+    `[stage][slide]overlay=0:0:shortest=1,fps=${fps},format=yuv420p,settb=1/${timescale}[vout]`,
+  );
+
+  return filters.join(";");
+}
+
+/**
+ * Renders an Explainer visual scene with multi-plane 2.5D depth strictly behind the locked slide overlay.
+ * Gracefully falls back to `renderExplainerArtworkClip` when both `midPath` and `nearPath` are absent!
+ */
+export async function renderExplainerParallaxClip(opts: {
+  scenePath: string;
+  midPath?: string;
+  nearPath?: string;
+  overlayPngPath: string;
+  outPath: string;
+  durationSec: number;
+  aspectRatio: VideoAspectRatio;
+  canvasBgHex: string;
+  sceneIndex: number;
+}): Promise<void> {
+  const {
+    scenePath,
+    midPath,
+    nearPath,
+    overlayPngPath,
+    outPath,
+    durationSec,
+    aspectRatio,
+    canvasBgHex,
+    sceneIndex,
+  } = opts;
+
+  // Seamless fallback if neither foreground depth plane is present
+  if (!midPath && !nearPath) {
+    await renderExplainerArtworkClip({
+      artworkPath: scenePath,
+      overlayPngPath,
+      outPath,
+      durationSec,
+      aspectRatio,
+      canvasBgHex,
+      sceneIndex,
+    });
+    return;
+  }
+
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const durStr = Math.max(1.0, durationSec).toFixed(3);
+  const bgColor = `0x${canvasBgHex.replace(/^#/, "")}`;
+
+  const filterComplex = buildExplainerParallaxFilterComplex({
+    aspectRatio,
+    durationSec,
+    hasMid: Boolean(midPath),
+    hasNear: Boolean(nearPath),
+    sceneIndex,
+  });
+
+  const inputArgs: string[] = [
+    "-f", "lavfi", "-i", `color=c=${bgColor}:s=${width}x${height}:r=${VIDEO_FPS}:d=${durStr}`,
+    "-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", scenePath,
+    "-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", overlayPngPath,
+  ];
+  if (midPath) {
+    inputArgs.push("-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", midPath);
+  }
+  if (nearPath) {
+    inputArgs.push("-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", nearPath);
+  }
+
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-threads", "2",
+      ...inputArgs,
+      "-filter_complex", filterComplex,
+      "-map", "[vout]",
+      "-t", durStr,
+      "-r", String(VIDEO_FPS),
+      "-video_track_timescale", String(VIDEO_TIMESCALE),
+      "-c:v", "libx264",
+      "-preset", "fast",
+      "-crf", "18",
+      "-pix_fmt", "yuv420p",
+      "-an",
+      outPath,
+    ],
+    { timeout: 150_000 },
   );
 }
 
@@ -3663,7 +4291,7 @@ function formatVideoStageLabels(
   aspectRatio: VideoAspectRatio,
 ): { modeLabel: string; aspectLabel: string } {
   return {
-    modeLabel: mode === "cinematic" ? "Cinematic Veo" : "Explainer",
+    modeLabel: mode === "cinematic" ? "Cinematic Veo" : mode === "parallax" ? "2.5D Parallax" : "Explainer",
     aspectLabel: aspectRatio === "portrait" ? "9:16 portrait" : "16:9 widescreen",
   };
 }
@@ -3859,7 +4487,8 @@ async function runVideoPipeline(opts: {
     const segmentWavs: Buffer[] = [];
     const globalCues: SubtitleCue[] = [];
 
-    const explainerStoryboard = mode === "explainer"
+    const usesExplainerStoryboard = mode === "explainer" || mode === "parallax";
+    const explainerStoryboard = usesExplainerStoryboard
       ? await scriptExplainerStoryboard(ai, {
           report: current,
           aspectRatio,
@@ -3869,7 +4498,7 @@ async function runVideoPipeline(opts: {
           instructions,
         })
       : null;
-    const cinematicStoryboard = mode !== "explainer"
+    const cinematicStoryboard = mode === "cinematic"
       ? await scriptCinematicStoryboard(ai, {
           report: current,
           aspectRatio,
@@ -3902,33 +4531,146 @@ async function runVideoPipeline(opts: {
 
       if (explainerStoryboard) {
         const storyboard = explainerStoryboard;
+        const isParallaxMode = mode === "parallax";
 
-        // Stage 2: Parallel Nano Banana Pro artwork generation (aspect matched to window!)
-        if (!(await checkpoint(
-          "illustrating",
-          `Illustrating ${storyboard.scenes.filter(s => s.hasArtworkWindow).length} custom ${theme.shortName} scenes...`,
-          38,
-          current.videoAssetId ? {} : { videoTitle },
-        ))) {
-          return null;
+        interface SceneParallaxPlanePaths {
+          scenePath: string;
+          midPath?: string;
+          nearPath?: string;
+          isCover: boolean;
         }
 
-        const artworkAspect: "4:3" | "16:9" = aspectRatio === "portrait" ? "16:9" : "4:3";
-        const artworkFiles = await Promise.all(
-          storyboard.scenes.map(async scene => {
-            if (!scene.hasArtworkWindow || !scene.imagePrompt) return null;
-            try {
-              const img = await generateVideoArtworkImage(ai, scene.imagePrompt, artworkAspect);
-              const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
-              const filePath = path.join(tmpDir, `${scene.id}_art.${ext}`);
-              await fs.writeFile(filePath, img.data);
-              return filePath;
-            } catch (artErr: any) {
-              console.warn(`[video-studio] Artwork generation failed on ${scene.id}, falling back to locked text plate:`, String(artErr?.message || artErr).slice(0, 150));
-              return null;
+        const artworkFiles: Array<string | null> = new Array(storyboard.scenes.length).fill(null);
+        const parallaxPlanes: Array<SceneParallaxPlanePaths | null> = new Array(storyboard.scenes.length).fill(null);
+
+        if (isParallaxMode) {
+          // Stage 2 (Parallax Mode): Multi-plane 2.5D depth generation for Cover + up to 4 artwork scenes
+          const parallaxSceneIndices: number[] = [];
+          const fallbackArtworkIndices: number[] = [];
+          let nonCoverParallaxCount = 0;
+
+          storyboard.scenes.forEach((scene, idx) => {
+            if (idx === 0) {
+              parallaxSceneIndices.push(idx);
+            } else if (scene.hasArtworkWindow && scene.imagePrompt) {
+              if (nonCoverParallaxCount < 4) {
+                parallaxSceneIndices.push(idx);
+                nonCoverParallaxCount++;
+              } else {
+                fallbackArtworkIndices.push(idx);
+              }
             }
-          }),
-        );
+          });
+
+          if (!(await checkpoint(
+            "illustrating",
+            `Building ${parallaxSceneIndices.length} multi-plane 2.5D ${theme.shortName} depth scenes...`,
+            36,
+            current.videoAssetId ? {} : { videoTitle },
+          ))) {
+            return null;
+          }
+
+          // Bounded parallel batches of 2 scenes (up to 6 images/batch) with heartbeat touches
+          for (let start = 0; start < parallaxSceneIndices.length; start += 2) {
+            if (isSuperseded()) return null;
+            const batchIndices = parallaxSceneIndices.slice(start, start + 2);
+            await Promise.all(
+              batchIndices.map(async idx => {
+                const scene = storyboard.scenes[idx];
+                const isCover = idx === 0;
+                const promptSeed = scene.imagePrompt
+                  || `Editorial hero artwork depicting ${scene.headline} for ${storyboard.title}`;
+                try {
+                  const planes = await generateParallaxScenePlanes({
+                    ai,
+                    visualPrompt: promptSeed,
+                    artDirection: palette.artDirection,
+                    aspectRatio,
+                    palette,
+                    isCover,
+                    sceneLabel: scene.id,
+                  });
+                  const sceneExt = planes.sceneMimeType.includes("jpeg") || planes.sceneMimeType.includes("jpg") ? "jpg" : "png";
+                  const scenePath = path.join(tmpDir, `${scene.id}_z_scene.${sceneExt}`);
+                  await fs.writeFile(scenePath, planes.sceneData);
+
+                  let midPath: string | undefined;
+                  if (planes.midData) {
+                    midPath = path.join(tmpDir, `${scene.id}_z_mid.png`);
+                    await fs.writeFile(midPath, planes.midData);
+                  }
+                  let nearPath: string | undefined;
+                  if (planes.nearData) {
+                    nearPath = path.join(tmpDir, `${scene.id}_z_near.png`);
+                    await fs.writeFile(nearPath, planes.nearData);
+                  }
+                  parallaxPlanes[idx] = { scenePath, midPath, nearPath, isCover };
+                  artworkFiles[idx] = scenePath;
+                } catch (planeErr: any) {
+                  console.warn(
+                    `[video-studio] Parallax plane generation failed on ${scene.id}, falling back cleanly:`,
+                    String(planeErr?.message || planeErr).slice(0, 150),
+                  );
+                }
+              }),
+            );
+            reg.touch();
+          }
+
+          // Any extra visual scene beyond the 4-scene parallax cap gets single-plane artwork cleanly
+          if (fallbackArtworkIndices.length > 0) {
+            const artworkAspect: "4:3" | "16:9" = aspectRatio === "portrait" ? "16:9" : "4:3";
+            await Promise.all(
+              fallbackArtworkIndices.map(async idx => {
+                const scene = storyboard.scenes[idx];
+                if (!scene.imagePrompt) return;
+                try {
+                  const img = await generateVideoArtworkImage(ai, scene.imagePrompt, artworkAspect);
+                  const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
+                  const filePath = path.join(tmpDir, `${scene.id}_art.${ext}`);
+                  await fs.writeFile(filePath, img.data);
+                  artworkFiles[idx] = filePath;
+                } catch (artErr: any) {
+                  console.warn(
+                    `[video-studio] Fallback artwork generation failed on ${scene.id}:`,
+                    String(artErr?.message || artErr).slice(0, 140),
+                  );
+                }
+              }),
+            );
+          }
+        } else {
+          // Stage 2 (Explainer Mode): Parallel Nano Banana Pro artwork generation (aspect matched to window!)
+          if (!(await checkpoint(
+            "illustrating",
+            `Illustrating ${storyboard.scenes.filter(s => s.hasArtworkWindow).length} custom ${theme.shortName} scenes...`,
+            38,
+            current.videoAssetId ? {} : { videoTitle },
+          ))) {
+            return null;
+          }
+
+          const artworkAspect: "4:3" | "16:9" = aspectRatio === "portrait" ? "16:9" : "4:3";
+          const generatedFiles = await Promise.all(
+            storyboard.scenes.map(async scene => {
+              if (!scene.hasArtworkWindow || !scene.imagePrompt) return null;
+              try {
+                const img = await generateVideoArtworkImage(ai, scene.imagePrompt, artworkAspect);
+                const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
+                const filePath = path.join(tmpDir, `${scene.id}_art.${ext}`);
+                await fs.writeFile(filePath, img.data);
+                return filePath;
+              } catch (artErr: any) {
+                console.warn(`[video-studio] Artwork generation failed on ${scene.id}, falling back to locked text plate:`, String(artErr?.message || artErr).slice(0, 150));
+                return null;
+              }
+            }),
+          );
+          generatedFiles.forEach((f, idx) => {
+            artworkFiles[idx] = f;
+          });
+        }
         if (isSuperseded()) return null;
 
         // Stage 3: Gemini 3.8 Flash TTS Narration Synthesis (Two-Host or Narrator)
@@ -3974,10 +4716,12 @@ async function runVideoPipeline(opts: {
           audioTimelineCursor += seg.durationSec;
         });
 
-        // Stage 4: Rasterize locked-margin SVG plates + render artwork-only Ken Burns scene clips
+        // Stage 4: Rasterize locked-margin SVG plates + render multi-plane 2.5D or Ken Burns clips
         if (!(await checkpoint(
           "rendering",
-          `Rendering ${sceneCount} locked-margin ${aspectLabel} video scenes...`,
+          isParallaxMode
+            ? `Compositing ${sceneCount} multi-plane 2.5D ${aspectLabel} video scenes...`
+            : `Rendering ${sceneCount} locked-margin ${aspectLabel} video scenes...`,
           74,
         ))) {
           return null;
@@ -3987,7 +4731,41 @@ async function runVideoPipeline(opts: {
           if (isSuperseded()) return null;
           reg.touch();
           const scene = storyboard.scenes[i];
+          const planes = parallaxPlanes[i];
           const artPath = artworkFiles[i];
+          const isLast = i === storyboard.scenes.length - 1;
+          // Extend non-final clips by exact xfade overlap so audio & video NEVER drift!
+          const clipDur = audioSegments[i].durationSec + (isLast ? 0.55 : XFADE_DURATION_SEC);
+          const clipOut = path.join(tmpDir, `scene_${i}.mp4`);
+
+          if (isParallaxMode && i === 0 && planes?.scenePath) {
+            // Full-bleed Z-sandwiched 2.5D Cover title card (z-scene -> transparent title -> z-mid -> z-near)
+            const coverSvg = renderParallaxCoverOverlaySvg({
+              kicker: scene.kicker,
+              title: scene.headline || storyboard.title,
+              subtitle: scene.subtitle || storyboard.subtitle,
+              aspectRatio,
+              palette,
+              brandLabel: palette.brandName || palette.themeName,
+              inkTone: "light",
+            });
+            const coverOverlayPngPath = path.join(tmpDir, `${scene.id}_cover_title.png`);
+            await rasterizeExactSvgToPng(coverSvg, width, height, coverOverlayPngPath);
+            await renderParallaxCoverClip({
+              scenePath: planes.scenePath,
+              midPath: planes.midPath,
+              nearPath: planes.nearPath,
+              titleOverlayPngPath: coverOverlayPngPath,
+              outPath: clipOut,
+              durationSec: clipDur,
+              aspectRatio,
+              canvasBgHex: palette.darkBgHex,
+              sceneIndex: i,
+            });
+            clipPaths.push(clipOut);
+            continue;
+          }
+
           const effectiveScene: VideoExplainerScene = artPath
             ? scene
             : { ...scene, hasArtworkWindow: false };
@@ -4004,12 +4782,21 @@ async function runVideoPipeline(opts: {
           const overlayPngPath = path.join(tmpDir, `${scene.id}_slide.png`);
           await rasterizeExactSvgToPng(svg, width, height, overlayPngPath);
 
-          const isLast = i === storyboard.scenes.length - 1;
-          // Extend non-final clips by exact xfade overlap so audio & video NEVER drift!
-          const clipDur = audioSegments[i].durationSec + (isLast ? 0.55 : XFADE_DURATION_SEC);
-          const clipOut = path.join(tmpDir, `scene_${i}.mp4`);
-
-          if (artPath && effectiveScene.hasArtworkWindow) {
+          if (isParallaxMode && planes?.scenePath && effectiveScene.hasArtworkWindow) {
+            // Multi-plane 2.5D parallax strictly behind locked Explainer slide overlay PNG
+            // (seamlessly falls back to renderExplainerArtworkClip if both midPath & nearPath are absent)
+            await renderExplainerParallaxClip({
+              scenePath: planes.scenePath,
+              midPath: planes.midPath,
+              nearPath: planes.nearPath,
+              overlayPngPath,
+              outPath: clipOut,
+              durationSec: clipDur,
+              aspectRatio,
+              canvasBgHex: palette.canvasBgHex,
+              sceneIndex: i,
+            });
+          } else if (artPath && effectiveScene.hasArtworkWindow) {
             await renderExplainerArtworkClip({
               artworkPath: artPath,
               overlayPngPath,
@@ -4959,7 +5746,11 @@ export async function refineWhitePaperVideo(opts: {
   const priorMode = sourceVariant?.mode || report.videoMode;
   const priorAspect = sourceVariant?.aspectRatio || report.videoAspectRatio;
   if (priorTitle || priorMode) {
-    const priorModeDesc = priorMode === "cinematic" ? "Cinematic Veo 3.1" : "Explainer";
+    const priorModeDesc = priorMode === "cinematic"
+      ? "Cinematic Veo 3.1"
+      : priorMode === "parallax"
+        ? "2.5D Parallax"
+        : "Explainer";
     const priorAspectDesc = priorAspect === "portrait" ? "9:16 portrait" : "16:9 landscape";
     priorContextParts.push(
       `PRIOR VIDEO VERSION: "${(priorTitle || report.title).slice(0, 120)}" (${priorModeDesc}, ${priorAspectDesc}${sourceVariant?.durationSeconds ? `, ${sourceVariant.durationSeconds}s` : ""}).`,
@@ -5130,6 +5921,12 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   // 1. Normalization helpers (mode, aspectRatio, narrationFormat, report ID)
   assert.equal(normalizeVideoProductionMode(undefined), "explainer");
   assert.equal(normalizeVideoProductionMode("explainer"), "explainer");
+  assert.equal(normalizeVideoProductionMode("parallax"), "parallax");
+  assert.equal(normalizeVideoProductionMode("2.5d"), "parallax");
+  assert.equal(normalizeVideoProductionMode("25d"), "parallax");
+  assert.equal(normalizeVideoProductionMode("depth"), "parallax");
+  assert.equal(normalizeVideoProductionMode("multiplane"), "parallax");
+  assert.equal(normalizeVideoProductionMode("layered"), "parallax");
   assert.equal(normalizeVideoProductionMode("cinematic"), "cinematic");
   assert.equal(normalizeVideoProductionMode("VEO"), "cinematic");
   assert.equal(normalizeVideoProductionMode("documentary"), "cinematic");
@@ -5141,9 +5938,11 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(normalizeVideoAspectRatio("vertical"), "portrait");
 
   assert.equal(normalizeVideoNarrationFormat(undefined, "explainer"), "two_host");
+  assert.equal(normalizeVideoNarrationFormat(undefined, "parallax"), "two_host");
   assert.equal(normalizeVideoNarrationFormat(undefined, "cinematic"), "narrator");
   assert.equal(normalizeVideoNarrationFormat("two_host", "cinematic"), "two_host");
   assert.equal(normalizeVideoNarrationFormat("narrator", "explainer"), "narrator");
+  assert.equal(normalizeVideoNarrationFormat("narrator", "parallax"), "narrator");
   assert.equal(normalizeVideoNarrationFormat("podcast"), "two_host");
   assert.equal(normalizeVideoNarrationFormat("solo"), "narrator");
 
@@ -5364,6 +6163,72 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   });
   assert.ok(capSvg.startsWith("<svg ") && capSvg.includes("HOST") && capSvg.endsWith("</svg>"));
 
+  // 4b. 2.5D Multi-Plane Parallax Cover SVG + Cover & Explainer Window FFmpeg Filter Builders
+  for (const ar of ["landscape", "portrait"] as const) {
+    const { width, height } = getVideoCanvasSize(ar);
+    const coverSvg = renderParallaxCoverOverlaySvg({
+      kicker: "EXECUTIVE BRIEF",
+      title: "Global Grid Storage Hits an Inflection Point",
+      subtitle: "Utility battery deployments surged 68% in 2025 as turnkey LFP costs hit record lows.",
+      aspectRatio: ar,
+      palette: darkPal,
+    });
+    assert.ok(coverSvg.startsWith(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"`));
+    assert.ok(coverSvg.endsWith("</svg>"));
+    assert.ok(!coverSvg.includes(`<rect x="0" y="0" width="${width}" height="${height}"`), `${ar} parallax cover SVG must have NO full-canvas opaque background rect`);
+    assert.ok(coverSvg.includes("parallaxCoverShadow") && coverSvg.includes("EXECUTIVE BRIEF"));
+
+    const coverFilter = buildParallaxCoverFilterComplex({
+      aspectRatio: ar,
+      durationSec: 10.45,
+      hasMid: true,
+      hasNear: true,
+      sceneIndex: 0,
+    });
+    assert.ok(!coverFilter.includes("zoompan"), "Parallax cover filter must NEVER use zoompan");
+    assert.ok(coverFilter.includes("[zscene]") && coverFilter.includes("[title]") && coverFilter.includes("[zmid]") && coverFilter.includes("[znear]"));
+    assert.ok(coverFilter.includes("format=rgba[zmid]") && coverFilter.includes("format=rgba[znear]"));
+    assert.ok(coverFilter.includes(`fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE}[vout]`));
+    // Verify strict Z-sandwich ordering: zscene -> title -> zmid -> znear
+    const idxSceneOv = coverFilter.indexOf("[canvas][zscene]overlay=");
+    const idxTitleOv = coverFilter.indexOf("[s0][title]overlay=");
+    const idxMidOv = coverFilter.indexOf("[s1][zmid]overlay=");
+    const idxNearOv = coverFilter.indexOf("[s2][znear]overlay=");
+    assert.ok(idxSceneOv >= 0 && idxTitleOv > idxSceneOv && idxMidOv > idxTitleOv && idxNearOv > idxMidOv, "Cover Z-sandwich order must be z-scene -> title -> z-mid -> z-near");
+    // Verify distinct parallax drift speeds (1.0x < 2.2x < 3.8x)
+    const driftMatches = [...coverFilter.matchAll(/overlay=x='-4-(\d+)\*min\(1\\,t\/10\.450\)'/g)].map(m => Number(m[1]));
+    assert.equal(driftMatches.length, 3, `Expected 3 distinct parallax drift layers on cover (${ar})`);
+    assert.ok(driftMatches[0] < driftMatches[1] && driftMatches[1] < driftMatches[2], `Cover drift rates must increase monotonically: ${driftMatches.join(" < ")}`);
+
+    // Partial planes (near only, no mid) must remap input index [3:v] cleanly
+    const coverNearOnly = buildParallaxCoverFilterComplex({
+      aspectRatio: ar,
+      durationSec: 8.5,
+      hasMid: false,
+      hasNear: true,
+      sceneIndex: 0,
+    });
+    assert.ok(!coverNearOnly.includes("[zmid]") && coverNearOnly.includes("[3:v]") && coverNearOnly.includes("[s1][znear]overlay="));
+
+    const winFilter = buildExplainerParallaxFilterComplex({
+      aspectRatio: ar,
+      durationSec: 12.0,
+      hasMid: true,
+      hasNear: true,
+      sceneIndex: 2,
+    });
+    assert.ok(!winFilter.includes("zoompan"), "Explainer parallax filter must NEVER use zoompan");
+    assert.ok(winFilter.includes("[wbase][zscene]overlay=") && winFilter.includes("[w0][zmid]overlay=") && winFilter.includes("[w1][znear]overlay="));
+    assert.ok(winFilter.includes("format=rgba[zmid]") && winFilter.includes("format=rgba[znear]"));
+    const art = getExplainerArtworkRect(ar);
+    const idxWinPlace = winFilter.indexOf(`[bg][w2]overlay=x=${art.x}:y=${art.y}:shortest=1[stage]`);
+    const idxSlideTop = winFilter.indexOf("[stage][slide]overlay=0:0:shortest=1");
+    assert.ok(idxWinPlace > 0 && idxSlideTop > idxWinPlace, "Explainer parallax planes must sit strictly behind locked slide overlay PNG");
+    const winDrifts = [...winFilter.matchAll(/overlay=x='-4-(\d+)\*min\(1\\,t\/12\.000\)'/g)].map(m => Number(m[1]));
+    assert.equal(winDrifts.length, 3, `Expected 3 distinct parallax drift layers in window (${ar})`);
+    assert.ok(winDrifts[0] < winDrifts[1] && winDrifts[1] < winDrifts[2], `Window drift rates must increase monotonically: ${winDrifts.join(" < ")}`);
+  }
+
   // 5. appendVideoVariant 6-variant rolling cap + blob eviction + deleteVideoVariant active fallback & full clear
   void (async () => {
     const { InMemoryStore } = await import("./firebase");
@@ -5571,7 +6436,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     );
 
     console.log(
-      `video-studio self-check ✓ (normalization, clause-aware captions, SRT & WebVTT, 6-clip xfade chapters, light/dark 16:9 & 9:16 scene/chart/plate SVGs, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant & refineWhitePaperVideo guards verified)`,
+      `video-studio self-check ✓ (normalization + parallax aliases, clause-aware captions, SRT & WebVTT, 6-clip xfade chapters, light/dark 16:9 & 9:16 scene/chart/plate/parallax-cover SVGs, 2.5D cover & window FFmpeg filter graphs, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant & refineWhitePaperVideo guards verified)`,
     );
   })().catch(err => {
     console.error("[video-studio] self-check FAILED:", err);

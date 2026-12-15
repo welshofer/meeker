@@ -41,6 +41,10 @@ import {
   startStandaloneVideo,
   startWhitePaperVideo,
 } from "./video-studio";
+import {
+  briefParallaxStoryReportIdForItem,
+  generateParallaxStoryForReport,
+} from "./parallax-studio";
 import { emitUserSyncEvent } from "./sync-events";
 import { extractUniqueGroundingSources, refineWhitePaperJob, resolveGroundingSources, startWhitePaperJob } from "./whitepaper";
 import {
@@ -61,7 +65,7 @@ import {
   splitTiers,
   type ResearchDepth,
 } from "../utils/server-utils";
-import type { ActionItemRecord, ActionPriority, LiveThinkingLevel, ReportStyle, SessionRecord, UserPreferences } from "../types";
+import type { ActionItemRecord, ActionPriority, LiveThinkingLevel, ReportStyle, SessionRecord, UserPreferences, VideoProductionMode, WhitePaperReport } from "../types";
 
 export const CURATED_MEEKER_VOICES = [
   "Aoede",
@@ -625,7 +629,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "create_video_overview",
     description:
-      "Create a 1080p MP4 Video Overview from an existing White Paper / Research Brief OR from scratch using live Google Search research — either fast NotebookLM-style Explainer mode (illustrated slides, SVG data charts, 2-Host or Narrator Gemini TTS) OR Cinematic Hybrid mode (Vertex AI Veo 3.1 living motion clips + themed data plates), in 16:9 Landscape or 9:16 Portrait across 20 visual themes, with embedded toggleable soft closed captions (optional burn-in captions) and optional backup to 'Meeker Videos' in Google Drive.",
+      "Create a 1080p MP4 Video Overview from an existing White Paper / Research Brief OR from scratch using live Google Search research — in Explainer mode (fast NotebookLM-style illustrated slides & SVG data charts), Parallax mode (3-plane 2.5D depth video with Vertex Nano Banana 3 native RGBA layers), OR Cinematic Hybrid mode (Vertex AI Veo 3.1 living motion clips + themed data plates), in 16:9 Landscape or 9:16 Portrait across 20 visual themes, with embedded toggleable soft closed captions (optional burn-in captions) and optional backup to 'Meeker Videos' in Google Drive.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
@@ -636,7 +640,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         mode: {
           type: Type.STRING,
-          description: "Optional production mode: 'explainer' (fast NotebookLM-style illustrated video, default) or 'cinematic' (hybrid Vertex AI Veo 3.1 living motion clips + data plates).",
+          description: "Optional production mode: 'explainer' (fast NotebookLM-style illustrated video, default), 'parallax' (3-plane 2.5D depth video with native RGBA layers), or 'cinematic' (hybrid Vertex AI Veo 3.1 living motion clips + data plates).",
         },
         aspect_ratio: {
           type: Type.STRING,
@@ -685,7 +689,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         mode: {
           type: Type.STRING,
-          description: "Optional mode switch: 'explainer' or 'cinematic'.",
+          description: "Optional mode switch: 'explainer', 'parallax', or 'cinematic'.",
         },
         aspect_ratio: {
           type: Type.STRING,
@@ -709,6 +713,34 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
       },
       required: ["instructions"],
+    },
+  },
+  {
+    name: "create_parallax_story",
+    description:
+      "Launch an interactive 2.5D multi-plane Parallax Story from an existing research report or a brand-new topic (using Vertex Nano Banana 3 native RGBA layers, viewable in-app with gyroscope tilt or shareable via web link). Runs in the background so the user can end the call or leave the app immediately.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: {
+          type: Type.STRING,
+          description: "Topic for a new 2.5D Parallax Story OR title/keyword matching an existing research report (or 'latest'). Optional if reportId is provided.",
+        },
+        reportId: {
+          type: Type.STRING,
+          description: "Optional exact research report ID to turn into an interactive 2.5D Parallax Story.",
+        },
+        visualTheme: {
+          type: Type.STRING,
+          description:
+            "Optional curated visual theme ID or name (20 options), e.g. 'editorial_magazine', 'swiss_modernism', 'eclipse_dark', 'vintage_blueprint', 'cypress_gouache', 'risograph_print', 'vesper_luxe', 'cyber_galactic'.",
+        },
+        style: {
+          type: Type.STRING,
+          description: "Optional base editorial style: editorial, consulting, academic, technical, or minimalist.",
+        },
+      },
     },
   },
 ];
@@ -1167,7 +1199,8 @@ export function buildLiveSystemInstruction(opts: {
     "- GOOGLE SLIDES STUDIO: Whenever the user asks to create a Google Slides deck or presentation — either from an existing research paper OR from scratch on a brand-new topic (including custom slide counts like 25 slides, target audience, tone, and speaker notes) — call `create_google_slides_deck` immediately with `topic_query`, `slide_count`, `audience`, and `instructions`. Confirm receipt aloud and reassure them it is saved in Today → Research and safe to leave the conversation.",
     "- GOOGLE SHEETS STUDIO: Whenever the user asks you to find data and create a Google Sheet / spreadsheet / comparison table (or turn an existing research report into a spreadsheet), call `create_google_sheet` immediately. As soon as it returns `status: \"queued\"`, confirm receipt aloud in 1–2 crisp sentences, tell them it is already saved in Today → Research and will file into 'Meeker Sheets' in Google Drive, and reassure them they can leave the conversation or close the app.",
     "- INFOGRAPHIC STUDIO (PORTRAIT 3:4 OR LANDSCAPE 16:9): Whenever the user asks for an infographic or visual one-page poster (portrait/vertical or landscape/widescreen), call `create_infographic` immediately with `topic_query`, `orientation`, and any `instructions`. To revise or flip an existing infographic between Portrait and Landscape, call `refine_infographic`. Confirm aloud that it's queued in Today → Research and safe to leave the conversation.",
-    "- VIDEO STUDIO (EXPLAINER OR CINEMATIC VEO 3.1 HYBRID): Whenever the user asks to turn a research paper into a video, make a video overview, explainer video, or cinematic Veo video (16:9 landscape or 9:16 portrait, 2-host dialogue or single narrator, clean video with toggleable CC by default or burned-in captions), call `create_video_overview` immediately with `topic_query`, `mode`, `aspect_ratio`, `narration_format`, `visual_theme`, `burn_captions`, and any `instructions`. Confirm receipt aloud and reassure them it is rendering in the background in Today → Research and safe to leave the app.",
+    "- VIDEO STUDIO (EXPLAINER, 2.5D PARALLAX, OR CINEMATIC VEO 3.1 HYBRID): Whenever the user asks to turn a research paper into a video, make a video overview, explainer video, 3-plane 2.5D parallax depth video, or cinematic Veo video (16:9 landscape or 9:16 portrait, 2-host dialogue or single narrator, clean video with toggleable CC by default or burned-in captions), call `create_video_overview` immediately with `topic_query`, `mode` ('explainer', 'parallax', or 'cinematic'), `aspect_ratio`, `narration_format`, `visual_theme`, `burn_captions`, and any `instructions`. Confirm receipt aloud and reassure them it is rendering in the background in Today → Research and safe to leave the app.",
+    "- 2.5D PARALLAX STORY STUDIO (INTERACTIVE MULTI-PLANE STORY): Whenever the user asks for an interactive 2.5D parallax story, depth-layered visual story, or gyroscope story from an existing report or new topic, call `create_parallax_story` immediately with `topic` (or `reportId`), optional `visualTheme`, and optional `style`. Confirm receipt aloud in 1–2 crisp sentences and reassure them it is rendering in the background in Today → Research so they can end the call or leave the app immediately.",
     "- ITERATIVE REFINEMENT (SLIDES / SHEETS / WHITE PAPERS / INFOGRAPHICS): Whenever the user asks to tweak, improve, expand, add a slide/column/section, or change the tone of an EXISTING Google Slides deck, Google Sheet, White Paper, or Infographic (e.g. 'make slide 12 more visual', 'add a 2027 forecast column to my EV sheet', 'add a nuclear fusion section to my paper', 'switch my infographic to landscape'), call `refine_google_slides`, `refine_google_sheet`, `refine_white_paper`, or `refine_infographic` immediately! Confirm aloud that Meeker is updating it in place and it's safe to close the app.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
@@ -1257,6 +1290,7 @@ interface LiveToolContext {
   startVideoJob?: typeof startWhitePaperVideo;
   startStandaloneVideoJob?: typeof startStandaloneVideo;
   refineVideoJob?: typeof refineWhitePaperVideo;
+  generateParallaxStory?: typeof generateParallaxStoryForReport;
   runGroundedResearch?: (
     query: string,
     depth: ResearchDepth,
@@ -2580,9 +2614,12 @@ export async function executeLiveToolCall(
     if (!rawTopic) {
       return { error: "Missing topic_query for video overview." };
     }
-    const mode = normalizeVideoProductionMode(
-      typeof args.mode === "string" && args.mode.trim() ? args.mode : ctx.prefs.defaultVideoMode,
-    );
+    const rawModeArg = typeof args.mode === "string" && args.mode.trim()
+      ? args.mode.trim()
+      : ctx.prefs.defaultVideoMode;
+    const mode: VideoProductionMode = /^(?:parallax|2\.5d|depth|3[- ]?plane)$/i.test(String(rawModeArg || ""))
+      ? "parallax"
+      : normalizeVideoProductionMode(rawModeArg);
     const aspectRatio = normalizeVideoAspectRatio(
       typeof args.aspect_ratio === "string" && args.aspect_ratio.trim()
         ? args.aspect_ratio
@@ -2629,7 +2666,11 @@ export async function executeLiveToolCall(
       ? (wantLatest ? activeResearch[0] : activeResearch.find(i => i.title.toLowerCase().includes(needle)))
       : undefined;
 
-    const modeLabel = mode === "cinematic" ? "Cinematic Veo 3.1" : "Explainer";
+    const modeLabel = mode === "cinematic"
+      ? "Cinematic Veo 3.1"
+      : mode === "parallax"
+        ? "2.5D Parallax"
+        : "Explainer";
     const ratioLabel = aspectRatio === "portrait" ? "9:16 portrait" : "16:9 landscape";
 
     if (matchedReport || matchedItem) {
@@ -2790,6 +2831,260 @@ export async function executeLiveToolCall(
       title: matched.videoTitle || matched.title,
       safeToLeave: true,
       message: `Got it — Meeker is refining your "${matched.videoTitle || matched.title}" video right now. Feel free to leave the conversation or close the app.`,
+    };
+  }
+
+  if (name === "create_parallax_story") {
+    const rawReportId = String(args.reportId || args.report_id || "").trim();
+    const rawTopic = String(args.topic || args.topic_query || args.query || "").trim();
+    const rawTheme = String(args.visualTheme || args.visual_theme || "").trim();
+    const requestedVisualTheme = normalizeVisualThemeId(
+      rawTheme || ctx.prefs.defaultInfographicThemeId,
+    );
+    const requestedStyle: ReportStyle = normalizeReportStyle(
+      typeof args.style === "string" && args.style.trim() ? args.style.trim() : ctx.prefs.reportStyle,
+    );
+    const resolvedTheme = resolveVisualTheme(requestedVisualTheme, requestedStyle);
+    const runner = ctx.generateParallaxStory || generateParallaxStoryForReport;
+
+    let matchedReport: WhitePaperReport | null = null;
+    let matchedItem: ActionItemRecord | undefined;
+
+    if (rawReportId) {
+      matchedReport = await ctx.store.getWhitePaperReport(ctx.userId, rawReportId).catch(() => null);
+    }
+
+    const wantLatest = !rawReportId && (
+      !rawTopic
+      || /^(latest|recent|last|newest|most recent)(\s+(paper|white\s*paper|report|research|brief|story))?$/i.test(rawTopic)
+    );
+    if (!matchedReport) {
+      const needle = rawTopic.toLowerCase();
+      const [reports, searchItems] = await Promise.all([
+        ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []),
+        ctx.store.listActionItems(ctx.userId, { kind: "searchQuery" }).catch(() => []),
+      ]);
+      const completedReports = reports
+        .filter(r => r.status === "completed" && (r.markdown || "").trim().length > 40)
+        .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      matchedReport = (
+        wantLatest
+          ? completedReports[0]
+          : completedReports.find(r => `${r.title} ${r.query}`.toLowerCase().includes(needle))
+      ) ?? null;
+
+      if (!matchedReport) {
+        const activeResearch = searchItems
+          .filter(i => i.status !== "dismissed" && i.status !== "undone" && Boolean((i.detailedAnswer || i.condensedAnswer || "").trim()))
+          .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+        matchedItem = wantLatest
+          ? activeResearch[0]
+          : activeResearch.find(i => i.title.toLowerCase().includes(needle));
+      }
+    }
+
+    if (matchedReport) {
+      const res = await runner({
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId: matchedReport.id,
+        style: requestedStyle,
+        visualThemeId: resolvedTheme.id,
+      });
+      return {
+        ok: true,
+        status: res.status === "completed" ? "completed" : "queued",
+        mode: "existing_report_parallax_story",
+        reportId: matchedReport.id,
+        variantId: res.variantId,
+        cached: Boolean(res.cached),
+        visualTheme: resolvedTheme.id,
+        title: matchedReport.title,
+        safeToLeave: true,
+        message: res.cached
+          ? `Your ${resolvedTheme.name} 2.5D Parallax Story for "${matchedReport.title}" is already ready in Today → Research.`
+          : `Queued your ${resolvedTheme.name} 2.5D Parallax Story for "${matchedReport.title}". It's painting native RGBA depth layers in the background and will appear in Today → Research shortly — safe to end the call or leave the app anytime.`,
+      };
+    }
+
+    if (matchedItem) {
+      const targetReportId = matchedItem.whitePaperId || briefParallaxStoryReportIdForItem(matchedItem.id);
+      const existingBrief = await ctx.store.getWhitePaperReport(ctx.userId, targetReportId).catch(() => null);
+      if (!existingBrief) {
+        const bodyParts = [
+          `# ${matchedItem.title}`,
+          matchedItem.condensedAnswer ? `## Executive Summary\n${matchedItem.condensedAnswer}` : "",
+          matchedItem.detailedAnswer || "",
+        ].filter(Boolean);
+        const markdown = bodyParts.join("\n\n").padEnd(48, " ");
+        const words = Math.max(1, markdown.trim().split(/\s+/).filter(Boolean).length);
+        await ctx.store.upsertWhitePaperReport({
+          id: targetReportId,
+          userId: ctx.userId,
+          actionItemId: matchedItem.id,
+          query: matchedItem.title,
+          title: matchedItem.title,
+          abstract: matchedItem.condensedAnswer || matchedItem.title,
+          markdown,
+          sources: matchedItem.sources || [],
+          assets: [],
+          style: requestedStyle,
+          engine: "parallax-story-brief",
+          status: "completed",
+          stageLabel: "Complete",
+          progressPercent: 100,
+          wordCount: words,
+          estimatedReadMinutes: Math.max(1, Math.round(words / 220)),
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      const res = await runner({
+        store: ctx.store,
+        userId: ctx.userId,
+        reportId: targetReportId,
+        style: requestedStyle,
+        visualThemeId: resolvedTheme.id,
+      });
+      return {
+        ok: true,
+        status: res.status === "completed" ? "completed" : "queued",
+        mode: "brief_parallax_story",
+        reportId: targetReportId,
+        variantId: res.variantId,
+        cached: Boolean(res.cached),
+        visualTheme: resolvedTheme.id,
+        title: matchedItem.title,
+        safeToLeave: true,
+        message: `Queued your ${resolvedTheme.name} 2.5D Parallax Story for "${matchedItem.title}". It's rendering native RGBA depth layers in the background and will appear in Today → Research — safe to leave anytime.`,
+      };
+    }
+
+    if (!rawTopic || wantLatest) {
+      return {
+        ok: false,
+        status: "not_found",
+        error: "Tell me which topic or research report you'd like to turn into a 2.5D Parallax Story and I'll build it right away.",
+      };
+    }
+
+    // Standalone new topic: create durable Research item immediately and run grounded search + 2.5D Story detached!
+    const actionId = `act_live_ps_${crypto.randomUUID().slice(0, 8)}`;
+    const reportId = briefParallaxStoryReportIdForItem(actionId);
+    const initialAction: ActionItemRecord = {
+      id: actionId,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "searchQuery",
+      title: rawTopic,
+      notes: `Interactive 2.5D Parallax Story (${resolvedTheme.shortName})`,
+      status: "pending",
+      requestedArtifact: "parallax_story",
+      parallaxStoryStatus: "queued",
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await ctx.store.upsertActionItem(initialAction);
+    ctx.touchedActionIds.add(initialAction.id);
+    ctx.emitToClient({ type: "action_upsert", item: initialAction });
+    emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: initialAction });
+
+    const executeSearch =
+      ctx.runGroundedResearch ||
+      (async (q: string, d: ResearchDepth) => {
+        const prompt = buildResearchPrompt(q, d);
+        const response = await askAgent(groundedSearcher, prompt, { userId: ctx.userId });
+        const rawSources = extractUniqueGroundingSources(response.grounding);
+        const sources = await resolveGroundingSources(rawSources, 12);
+        const { condensed, inDepth } = splitTiers(response.text || "");
+        return { condensed, inDepth, sources };
+      });
+
+    void (async () => {
+      try {
+        const { condensed, inDepth, sources } = await executeSearch(rawTopic, "deep");
+        const latest = await ctx.store.getActionItem(ctx.userId, actionId).catch(() => null);
+        if (latest && (latest.status === "dismissed" || latest.status === "undone")) {
+          return;
+        }
+        const markdown = [
+          `# ${rawTopic}`,
+          condensed ? `## Executive Summary\n${condensed}` : "",
+          inDepth || "",
+        ].filter(Boolean).join("\n\n").padEnd(48, " ");
+        const words = Math.max(1, markdown.trim().split(/\s+/).filter(Boolean).length);
+        const completedAt = new Date().toISOString();
+        await ctx.store.upsertWhitePaperReport({
+          id: reportId,
+          userId: ctx.userId,
+          actionItemId: actionId,
+          query: rawTopic,
+          title: rawTopic,
+          abstract: condensed || rawTopic,
+          markdown,
+          sources,
+          assets: [],
+          style: requestedStyle,
+          engine: "parallax-story-grounded",
+          status: "completed",
+          stageLabel: "Complete",
+          progressPercent: 100,
+          wordCount: words,
+          estimatedReadMinutes: Math.max(1, Math.round(words / 220)),
+          parallaxStoryStatus: "queued",
+          parallaxStoryProgress: 5,
+          parallaxStoryStage: `Queued ${resolvedTheme.shortName} 2.5D parallax story...`,
+          parallaxStoryStyle: requestedStyle,
+          parallaxStoryThemeId: resolvedTheme.id,
+          createdAt: now,
+          updatedAt: completedAt,
+        });
+        const updatedAction = await ctx.store.updateActionItem(ctx.userId, actionId, {
+          status: "completed",
+          whitePaperId: reportId,
+          condensedAnswer: condensed,
+          detailedAnswer: inDepth,
+          sources,
+          parallaxStoryStatus: "queued",
+        });
+        if (updatedAction) {
+          ctx.emitToClient({ type: "action_upsert", item: updatedAction });
+          emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: updatedAction });
+        }
+        await runner({
+          store: ctx.store,
+          userId: ctx.userId,
+          reportId,
+          style: requestedStyle,
+          visualThemeId: resolvedTheme.id,
+        });
+      } catch (err: any) {
+        const msg = String(err?.message || "2.5D parallax story setup failed").slice(0, 240);
+        console.warn(`[live-companion] Standalone create_parallax_story failed for ${reportId}:`, msg);
+        const failedItem = await ctx.store.updateActionItem(ctx.userId, actionId, {
+          status: "failed",
+          parallaxStoryStatus: "failed",
+          error: msg,
+        }).catch(() => null);
+        if (failedItem) {
+          ctx.emitToClient({ type: "action_upsert", item: failedItem });
+          emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: failedItem });
+        }
+      }
+    })();
+
+    return {
+      ok: true,
+      status: "queued",
+      mode: "standalone_parallax_story",
+      id: actionId,
+      reportId,
+      visualTheme: resolvedTheme.id,
+      title: rawTopic,
+      safeToLeave: true,
+      message: `Queued your ${resolvedTheme.name} 2.5D Parallax Story on "${rawTopic}". Meeker is researching and painting the native RGBA depth layers in the background right now — you can keep chatting, end the call, or leave the app, and it will appear in Today → Research.`,
     };
   }
 
@@ -2980,7 +3275,9 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
         const t = wp.title.trim();
         if (t && !seenResearchTitles.has(t.toLowerCase())) {
           seenResearchTitles.add(t.toLowerCase());
-          recentResearchTitles.push(`${t} [White Paper${wp.googleSlidesUrl ? ", has Slides" : ""}]`);
+          recentResearchTitles.push(
+            `${t} [White Paper${wp.googleSlidesUrl ? ", has Slides" : ""}${wp.parallaxStoryStatus === "completed" ? ", has 2.5D Story" : ""}]`,
+          );
         }
       }
       for (const item of active.filter(i => i.kind === "searchQuery" && Boolean(i.detailedAnswer || i.condensedAnswer))) {
@@ -3486,10 +3783,17 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 22);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 23);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
+    const parallaxDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_parallax_story");
+    assert.ok(parallaxDecl, "create_parallax_story must be declared as the 23rd Live Companion tool");
+    const videoDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_video_overview");
+    assert.ok(
+      String(videoDecl?.parameters?.properties?.mode?.description || "").toLowerCase().includes("parallax"),
+      "create_video_overview mode description must include parallax",
+    );
 
     // Verify conflict detection + next-free-slot suggestion + task creation against InMemoryStore.
     const store = new InMemoryStore();
@@ -4113,6 +4417,61 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     );
     assert.equal(videoRefined.status, "queued");
     assert.equal(videoRefined.mode, "refine_video");
+
+    // Verify create_video_overview accepts mode: "parallax" for 3-plane 2.5D depth video
+    const parallaxVideo = await executeLiveToolCall(
+      "create_video_overview",
+      { topic_query: "AI Agent Platforms", mode: "parallax", visual_theme: "eclipse_dark" },
+      {
+        ...ctx,
+        startVideoJob: async opts => {
+          assert.equal(opts.mode, "parallax");
+          return (await store.getWhitePaperReport("u_live", opts.reportId))!;
+        },
+      },
+    );
+    assert.equal(parallaxVideo.status, "queued");
+    assert.equal(parallaxVideo.videoMode, "parallax");
+
+    // Verify 23rd tool create_parallax_story (existing reportId + standalone topic)
+    const storyCalls: Array<{ reportId: string; visualThemeId?: string; style?: string }> = [];
+    const mockGenerateStory: typeof generateParallaxStoryForReport = async opts => {
+      storyCalls.push({ reportId: opts.reportId, visualThemeId: opts.visualThemeId, style: opts.style });
+      const rep = (await store.getWhitePaperReport(opts.userId, opts.reportId))!;
+      return { report: rep, status: "queued" };
+    };
+    const existingStoryRes = await executeLiveToolCall(
+      "create_parallax_story",
+      { reportId: "wp_ai_agents", visualTheme: "Swiss Modernism", style: "minimalist" },
+      { ...ctx, generateParallaxStory: mockGenerateStory },
+    );
+    assert.equal(existingStoryRes.ok, true);
+    assert.equal(existingStoryRes.status, "queued");
+    assert.equal(existingStoryRes.reportId, "wp_ai_agents");
+    assert.equal(storyCalls[0].visualThemeId, "swiss_modernism");
+    assert.equal(storyCalls[0].style, "minimalist");
+
+    const standaloneStoryRes = await executeLiveToolCall(
+      "create_parallax_story",
+      { topic: "Compact Fusion Reactor Materials 2026", visualTheme: "vintage blueprint" },
+      {
+        ...ctx,
+        generateParallaxStory: mockGenerateStory,
+        runGroundedResearch: async () => ({
+          condensed: "High-temperature superconducting magnets double compact tokamak field strength.",
+          inDepth: "## Engineering Breakthrough\nREBCO tape enables 20-Tesla compact fusion cores.",
+          sources: [{ title: "MIT PSFC", uri: "https://example.com/fusion" }],
+        }),
+      },
+    );
+    assert.equal(standaloneStoryRes.ok, true);
+    assert.equal(standaloneStoryRes.status, "queued");
+    assert.equal(standaloneStoryRes.mode, "standalone_parallax_story");
+    assert.equal(standaloneStoryRes.visualTheme, "vintage_blueprint");
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(storyCalls.length, 2);
+    assert.equal(storyCalls[1].reportId, standaloneStoryRes.reportId);
+    assert.equal(storyCalls[1].visualThemeId, "vintage_blueprint");
 
     console.log("live-companion.ts: all checks passed!");
   })();

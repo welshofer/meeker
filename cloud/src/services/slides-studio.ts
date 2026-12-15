@@ -65,6 +65,7 @@ import {
   WHITEPAPER_IMAGE_MODEL,
 } from "./whitepaper";
 import { hydrateFallbackWhitePaperReport, rasterizeSvgToPng, type FallbackWhitePaperSeed } from "./whitepaper-extras";
+import { cleanRgbaPngBuffer, inspectPngAlpha } from "./parallax-studio";
 import {
   gdriveEnsureFolder,
   gdriveMoveFileToFolder,
@@ -736,6 +737,8 @@ export interface MaterializedSlideImage {
   generatedByNanoBanana: boolean;
   /** True for canvas-matched vector charts / seamless graphics that sit directly on the slide canvas without a boxed card border. */
   borderless?: boolean;
+  /** True when the visual is a verified native RGBA transparent cutout floating directly over the slide canvas. */
+  transparentCutout?: boolean;
 }
 
 export interface SlideTextTrackEntry {
@@ -1177,10 +1180,91 @@ export function fitBoxToAspect(
   };
 }
 
-async function optimizeSlideImageBlob(
+const TRANSPARENT_CUTOUT_ELIGIBLE_LAYOUTS = new Set<string>([
+  "split_visual_right",
+  "split_visual_left",
+  "full_visual_showcase",
+  "executive_summary",
+  "three_pillars",
+  "recommendations_roadmap",
+  "closing_takeaways",
+  "big_stat_spotlight",
+  "two_column_contrast",
+  "two_by_two_matrix",
+  "process_chevron_flow",
+  // Defensive semantic aliases
+  "split_visual",
+  "split_metric",
+  "featured_insight",
+  "framework",
+  "timeline",
+  "hero_split",
+  "two_column",
+]);
+
+const FULL_BLEED_OPAQUE_LAYOUT_RE = /^(cover|section_divider|divider|full_bleed|photo_bleed|full_bleed_photo|photo_hero|quote_insight|comparison_table)$/i;
+const FULL_BLEED_PHOTO_PROMPT_RE = /\b(full[- ]bleed|panoramic|landscape|skyline|aerial photo|photograph of a room)\b/i;
+
+/**
+ * Decides whether a generated slide visual should use Nano Banana 3 native RGBA transparent cutout mode.
+ * Returns true for editorial focal visuals on split/content/feature layouts (not full-bleed cover/divider
+ * photos, not dense diagram-model schematics, not vector charts, and not scenic/panoramic photo prompts).
+ */
+export function shouldUseTransparentSlideCutout(opts: {
+  layout: string;
+  preferredModel: string;
+  hasChartSpec?: boolean;
+  prompt?: string;
+}): boolean {
+  if (opts.preferredModel !== WHITEPAPER_IMAGE_MODEL) return false;
+  if (opts.hasChartSpec) return false;
+  const cleanLayout = String(opts.layout || "").trim().toLowerCase();
+  if (!cleanLayout || FULL_BLEED_OPAQUE_LAYOUT_RE.test(cleanLayout)) return false;
+  if (!TRANSPARENT_CUTOUT_ELIGIBLE_LAYOUTS.has(cleanLayout)) return false;
+  if (opts.prompt && FULL_BLEED_PHOTO_PROMPT_RE.test(opts.prompt)) return false;
+  return true;
+}
+
+function getCutoutTargetDims(aspectRatio: "16:9" | "4:3" | "3:4" | "1:1"): { width: number; height: number } {
+  switch (aspectRatio) {
+    case "16:9":
+      return { width: 1600, height: 900 };
+    case "3:4":
+      return { width: 1080, height: 1440 };
+    case "1:1":
+      return { width: 1200, height: 1200 };
+    case "4:3":
+    default:
+      return { width: 1440, height: 1080 };
+  }
+}
+
+function hasPngSignature(buf: Buffer): boolean {
+  return (
+    buf.length >= 8
+    && buf[0] === 0x89
+    && buf[1] === 0x50
+    && buf[2] === 0x4e
+    && buf[3] === 0x47
+    && buf[4] === 0x0d
+    && buf[5] === 0x0a
+    && buf[6] === 0x1a
+    && buf[7] === 0x0a
+  );
+}
+
+function hasPngAlphaColorType(buf: Buffer): boolean {
+  if (!hasPngSignature(buf) || buf.length < 26) return false;
+  if (buf.toString("ascii", 12, 16) !== "IHDR") return false;
+  const colorType = buf[25];
+  return colorType === 6 || colorType === 4;
+}
+
+export async function optimizeSlideImageBlob(
   blob: WhitePaperAssetBlob,
   svgWidthPx = 2400,
   coverTarget?: { widthPx: number; heightPx: number },
+  opts?: { preserveAlpha?: boolean },
 ): Promise<{ data: Buffer; mimeType: string; fileName: string } | null> {
   // 1. Rasterize vector SVG charts at ultra-crisp 2400px retina resolution for projection slides
   if (blob.mimeType.toLowerCase().includes("svg") || blob.fileName.toLowerCase().endsWith(".svg")) {
@@ -1193,7 +1277,64 @@ async function optimizeSlideImageBlob(
     };
   }
 
-  // 2. Keep already compact PNG/JPEG untouched when no full-bleed aspect cover-crop is requested
+  const isPng = blob.mimeType.toLowerCase().includes("png") || hasPngSignature(blob.data);
+  const pngFileName = /\.png$/i.test(blob.fileName)
+    ? blob.fileName
+    : blob.fileName.replace(/\.[^.]+$/, ".png");
+
+  // 2. Determine whether alpha transparency must be strictly preserved (NEVER flatten to JPEG!)
+  let mustPreserveAlpha = Boolean(opts?.preserveAlpha) && isPng;
+  if (!mustPreserveAlpha && !coverTarget && isPng && blob.data.length > 1_400_000 && hasPngAlphaColorType(blob.data)) {
+    const alphaInfo = await inspectPngAlpha(blob.data).catch(() => null);
+    if (alphaInfo && alphaInfo.hasAlphaChannel && alphaInfo.transparentPct >= 5) {
+      mustPreserveAlpha = true;
+    }
+  }
+
+  if (mustPreserveAlpha) {
+    // Already cleanly sized transparent PNG cutout (<= 2.5 MB, no cover crop): keep untouched!
+    if (!coverTarget && blob.data.length <= 2_500_000) {
+      return {
+        data: blob.data,
+        mimeType: "image/png",
+        fileName: pngFileName,
+      };
+    }
+    // Oversized transparent PNG: resize cleanly as lossless RGBA PNG (never JPEG!)
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-slide-png-"));
+    try {
+      const inPath = path.join(tmpDir, "in.png");
+      const outPath = path.join(tmpDir, "out.png");
+      await fs.writeFile(inPath, blob.data);
+      const vf = coverTarget
+        ? `scale=${coverTarget.widthPx}:${coverTarget.heightPx}:force_original_aspect_ratio=increase,crop=${coverTarget.widthPx}:${coverTarget.heightPx}`
+        : "scale='min(1600,iw)':-2:flags=lanczos";
+      await execFileAsync(
+        "ffmpeg",
+        ["-y", "-v", "error", "-i", inPath, "-vf", vf, "-frames:v", "1", "-c:v", "png", "-pix_fmt", "rgba", "-pred", "mixed", outPath],
+        { timeout: 25_000 },
+      );
+      const resizedPng = await fs.readFile(outPath);
+      if (resizedPng.length > 128 && hasPngSignature(resizedPng)) {
+        return {
+          data: resizedPng,
+          mimeType: "image/png",
+          fileName: pngFileName,
+        };
+      }
+    } catch {
+      // Fall back to original transparent PNG untouched — never convert to JPEG!
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+    return {
+      data: blob.data,
+      mimeType: "image/png",
+      fileName: pngFileName,
+    };
+  }
+
+  // 3. Keep already compact PNG/JPEG untouched when no full-bleed aspect cover-crop is requested
   if (
     !coverTarget
     && blob.data.length <= 1_400_000
@@ -1206,7 +1347,7 @@ async function optimizeSlideImageBlob(
     };
   }
 
-  // 3. Optimize (and center cover-crop for full-bleed cover/divider panels so there is ZERO letterboxing)
+  // 4. Optimize (and center cover-crop for full-bleed cover/divider panels so there is ZERO letterboxing)
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-slide-img-"));
   try {
     const ext = blob.mimeType.includes("jpeg") || blob.mimeType.includes("jpg") ? "jpg"
@@ -2718,6 +2859,7 @@ async function materializeSlideImages(opts: {
         let finalFileName = `${slide.id}-visual.jpg`;
         let generatedByNanoBanana = false;
         let borderless = false;
+        let transparentCutout = false;
         let caption = directive.caption;
         let sourceNote = directive.sourceNote;
 
@@ -2787,12 +2929,6 @@ async function materializeSlideImages(opts: {
               : slide.layout === "full_visual_showcase"
                 ? "16:9"
                 : "4:3");
-          // Put canvas background rule FIRST so it overrides any conflicting paper cues in prompts!
-          const bgMatchHint = isDarkCanvas
-            ? `CRITICAL BACKGROUND REQUIREMENT: Seamless dark-mode editorial artwork on a DEEP SOLID DARK ${targetBgHex} background edge-to-edge — NEVER use a white, cream, beige, or light paper background, and NO borders or frames. Luminous ${theme.accentHex} accents emerging from deep dark atmospheric space.`
-            : preferredModel === WHITEPAPER_DIAGRAM_MODEL
-              ? `Clean publication-grade conceptual diagram on a flat solid ${targetBgHex} background filling 85% of the frame boldly (no tiny floating icon, no outer card frame); crisp minimal labels (1-3 words max per node), high contrast.`
-              : `Bold seamless editorial illustration filling 80–85% of the frame on a clean solid ${targetBgHex} background with refined ${theme.accentHex} accents; NO outer box or border, ZERO text, ZERO letters, ZERO numbers, ZERO watermarks.`;
 
           const basePrompt = directive.prompt
             || `Presentation visual illustrating "${slide.title}" in the context of "${storyboard.deckTitle}".`;
@@ -2803,38 +2939,106 @@ async function materializeSlideImages(opts: {
             : isDarkCanvas
               ? ""
               : artDir;
-          const visualPrompt = [
-            bgMatchHint,
-            basePrompt,
-            `UNIFIED VISUAL ART BIBLE: ${storyboard.visualArtBible}`,
-            themeArtCue,
-          ].filter(Boolean).join(" ");
+
+          const useTransparentCutout = shouldUseTransparentSlideCutout({
+            layout: slide.layout,
+            preferredModel,
+            hasChartSpec: Boolean(directive.chartSpec),
+            prompt: basePrompt,
+          });
 
           let gen: { data: Buffer; mimeType: string };
-          try {
-            gen = await generateImageWithGoogleModel(ai, visualPrompt, preferredModel, aspectRatio);
-          } catch (primaryErr: any) {
-            if (preferredModel !== WHITEPAPER_IMAGE_MODEL) {
-              console.warn(`[slides-studio] Diagram model failed on ${slide.id}, retrying with ${WHITEPAPER_IMAGE_MODEL}:`, primaryErr?.message || primaryErr);
-              gen = await generateImageWithGoogleModel(ai, visualPrompt, WHITEPAPER_IMAGE_MODEL, aspectRatio);
-            } else {
-              throw primaryErr;
+          let preserveAlpha = false;
+
+          if (useTransparentCutout) {
+            const cutoutPrompt = [
+              `ISOLATED FOCAL VISUAL ON COMPLETELY TRANSPARENT BACKGROUND: Create a clean, high-craft editorial object, sculptural metaphor, or crisp conceptual illustration floating freely with zero rectangular frame, zero card border, zero background wall/paper, and zero cast floor shadow on the background. Crisp silhouette edges so it floats natively over a ${isDarkCanvas ? "dark" : "light"} slide canvas with ${theme.accentHex} accents. ZERO text, ZERO letters, ZERO numbers, ZERO watermarks.`,
+              basePrompt,
+              `UNIFIED VISUAL ART BIBLE: ${storyboard.visualArtBible}`,
+              themeArtCue,
+            ].filter(Boolean).join(" ");
+
+            gen = await generateImageWithGoogleModel(
+              ai,
+              cutoutPrompt,
+              WHITEPAPER_IMAGE_MODEL,
+              aspectRatio,
+              "2K",
+              { background: "TRANSPARENT", outputMimeType: "image/png" },
+            );
+
+            try {
+              const targetDims = getCutoutTargetDims(aspectRatio);
+              const cleaned = await cleanRgbaPngBuffer(gen.data, {
+                width: targetDims.width,
+                height: targetDims.height,
+                alphaFloor: 24,
+              });
+              if (cleaned.transparentPct >= 20 && cleaned.solidPct >= 4) {
+                gen = { data: cleaned.data, mimeType: "image/png" };
+                preserveAlpha = true;
+              } else {
+                console.warn(
+                  `[slides-studio] Transparent cutout alpha below threshold on ${slide.id} (transparent=${cleaned.transparentPct}%, solid=${cleaned.solidPct}%); falling back cleanly to opaque visual.`,
+                );
+              }
+            } catch (cleanErr: any) {
+              console.warn(
+                `[slides-studio] Transparent cutout RGBA cleaning skipped on ${slide.id}; using opaque visual:`,
+                String(cleanErr?.message || cleanErr).slice(0, 140),
+              );
+            }
+          } else {
+            // Put canvas background rule FIRST so it overrides any conflicting paper cues in prompts!
+            const bgMatchHint = isDarkCanvas
+              ? `CRITICAL BACKGROUND REQUIREMENT: Seamless dark-mode editorial artwork on a DEEP SOLID DARK ${targetBgHex} background edge-to-edge — NEVER use a white, cream, beige, or light paper background, and NO borders or frames. Luminous ${theme.accentHex} accents emerging from deep dark atmospheric space.`
+              : preferredModel === WHITEPAPER_DIAGRAM_MODEL
+                ? `Clean publication-grade conceptual diagram on a flat solid ${targetBgHex} background filling 85% of the frame boldly (no tiny floating icon, no outer card frame); crisp minimal labels (1-3 words max per node), high contrast.`
+                : `Bold seamless editorial illustration filling 80–85% of the frame on a clean solid ${targetBgHex} background with refined ${theme.accentHex} accents; NO outer box or border, ZERO text, ZERO letters, ZERO numbers, ZERO watermarks.`;
+            const visualPrompt = [
+              bgMatchHint,
+              basePrompt,
+              `UNIFIED VISUAL ART BIBLE: ${storyboard.visualArtBible}`,
+              themeArtCue,
+            ].filter(Boolean).join(" ");
+
+            try {
+              gen = await generateImageWithGoogleModel(ai, visualPrompt, preferredModel, aspectRatio);
+            } catch (primaryErr: any) {
+              if (preferredModel !== WHITEPAPER_IMAGE_MODEL) {
+                console.warn(`[slides-studio] Diagram model failed on ${slide.id}, retrying with ${WHITEPAPER_IMAGE_MODEL}:`, primaryErr?.message || primaryErr);
+                gen = await generateImageWithGoogleModel(ai, visualPrompt, WHITEPAPER_IMAGE_MODEL, aspectRatio);
+              } else {
+                throw primaryErr;
+              }
             }
           }
-          const ext = gen.mimeType.includes("jpeg") || gen.mimeType.includes("jpg") ? "jpg"
-            : gen.mimeType.includes("webp") ? "webp" : "png";
-          const optimized = await optimizeSlideImageBlob({
-            assetId: `slide-vis-${idx + 1}`,
-            fileName: `slide-${idx + 1}-${slugifyTitle(slide.title).slice(0, 28)}.${ext}`,
-            mimeType: gen.mimeType,
-            data: gen.data,
-          }, 2400, coverTarget);
+
+          const ext = preserveAlpha
+            ? "png"
+            : gen.mimeType.includes("jpeg") || gen.mimeType.includes("jpg")
+              ? "jpg"
+              : gen.mimeType.includes("webp")
+                ? "webp"
+                : "png";
+          const optimized = await optimizeSlideImageBlob(
+            {
+              assetId: `slide-vis-${idx + 1}`,
+              fileName: `slide-${idx + 1}-${slugifyTitle(slide.title).slice(0, 28)}.${ext}`,
+              mimeType: preserveAlpha ? "image/png" : gen.mimeType,
+              data: gen.data,
+            },
+            2400,
+            preserveAlpha ? undefined : coverTarget,
+            { preserveAlpha },
+          );
           if (optimized) {
             finalData = optimized.data;
             finalMime = optimized.mimeType;
             finalFileName = optimized.fileName;
             generatedByNanoBanana = true;
-            borderless = !isDarkFeatureLayout;
+            transparentCutout = preserveAlpha;
+            borderless = preserveAlpha ? true : !isDarkFeatureLayout;
             // Never leak internal tool/model names ("Visual: Nano Banana Studio") into slide captions
             if (sourceNote && /nano\s*banana/i.test(sourceNote)) {
               sourceNote = undefined;
@@ -2874,6 +3078,7 @@ async function materializeSlideImages(opts: {
             sourceNote,
             generatedByNanoBanana,
             borderless,
+            ...(transparentCutout ? { transparentCutout: true } : {}),
           });
         }
       } catch (err: any) {
@@ -3493,7 +3698,7 @@ export function buildSlidesApiRequests(opts: {
       return;
     }
 
-    const useBorderless = Boolean(img.borderless) && !opts?.darkFrame;
+    const useBorderless = Boolean(img.transparentCutout) || (Boolean(img.borderless) && !opts?.darkFrame);
     const pad = useBorderless ? 2 : (opts?.pad ?? 8);
 
     if (!useBorderless) {
@@ -7322,7 +7527,134 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(cappedVariants.length, 12);
   assert.equal(cappedVariants[cappedVariants.length - 1].slidesId, "pres_cap_14");
 
-  console.log(
-    `slides-studio self-check ✓ (${storyboard.slides.length} layouts, ${built.structureRequests.length} Slides API ops, ${built.imageRequests.length} visuals, ${qaOps.length} QA patch ops, ${VISUAL_THEMES.length} curated themes, multi-variant tracking, 25-slide educational deck, grounding & Wave 1 narrative engine verified)`,
+  // Verify Pillar 3: Native Transparent-Cutout Slide Visual eligibility + PNG alpha preservation
+  assert.equal(
+    shouldUseTransparentSlideCutout({
+      layout: "split_visual_right",
+      preferredModel: WHITEPAPER_IMAGE_MODEL,
+      prompt: "Sculptural translucent glass prism symbolizing multi-agent orchestration",
+    }),
+    true,
   );
+  assert.equal(
+    shouldUseTransparentSlideCutout({
+      layout: "split_visual_left",
+      preferredModel: WHITEPAPER_IMAGE_MODEL,
+      prompt: "Minimalist metallic turbine blades representing throughput efficiency",
+    }),
+    true,
+  );
+  assert.equal(
+    shouldUseTransparentSlideCutout({
+      layout: "split_visual",
+      preferredModel: WHITEPAPER_IMAGE_MODEL,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldUseTransparentSlideCutout({
+      layout: "executive_summary",
+      preferredModel: WHITEPAPER_IMAGE_MODEL,
+    }),
+    true,
+  );
+  // Must stay opaque for full-bleed cover/divider/photo layouts, diagram models, vector charts, and scenic photos
+  assert.equal(
+    shouldUseTransparentSlideCutout({ layout: "cover", preferredModel: WHITEPAPER_IMAGE_MODEL }),
+    false,
+  );
+  assert.equal(
+    shouldUseTransparentSlideCutout({ layout: "section_divider", preferredModel: WHITEPAPER_IMAGE_MODEL }),
+    false,
+  );
+  assert.equal(
+    shouldUseTransparentSlideCutout({ layout: "full_bleed", preferredModel: WHITEPAPER_IMAGE_MODEL }),
+    false,
+  );
+  assert.equal(
+    shouldUseTransparentSlideCutout({ layout: "photo_bleed", preferredModel: WHITEPAPER_IMAGE_MODEL }),
+    false,
+  );
+  assert.equal(
+    shouldUseTransparentSlideCutout({ layout: "split_visual_right", preferredModel: WHITEPAPER_DIAGRAM_MODEL }),
+    false,
+  );
+  assert.equal(
+    shouldUseTransparentSlideCutout({
+      layout: "split_visual_right",
+      preferredModel: WHITEPAPER_IMAGE_MODEL,
+      hasChartSpec: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldUseTransparentSlideCutout({
+      layout: "split_visual_right",
+      preferredModel: WHITEPAPER_IMAGE_MODEL,
+      prompt: "A sweeping panoramic skyline of Tokyo at twilight",
+    }),
+    false,
+  );
+  assert.equal(
+    shouldUseTransparentSlideCutout({
+      layout: "split_visual_left",
+      preferredModel: WHITEPAPER_IMAGE_MODEL,
+      prompt: "Wide aerial photo of solar farms across a desert landscape",
+    }),
+    false,
+  );
+
+  // Verify optimizeSlideImageBlob preserves image/png MIME type and PNG signature (89 50 4e 47) when preserveAlpha=true
+  void (async () => {
+    const sampleRgbaPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const preservedCompact = await optimizeSlideImageBlob(
+      {
+        assetId: "cutout-test-compact",
+        fileName: "slide-cutout.png",
+        mimeType: "image/png",
+        data: sampleRgbaPng,
+      },
+      2400,
+      undefined,
+      { preserveAlpha: true },
+    );
+    assert.ok(preservedCompact, "optimizeSlideImageBlob must return a result for transparent PNG");
+    assert.equal(preservedCompact.mimeType, "image/png", "preserveAlpha must preserve image/png MIME type");
+    assert.ok(preservedCompact.fileName.endsWith(".png"));
+    assert.deepEqual(
+      Array.from(preservedCompact.data.subarray(0, 4)),
+      [0x89, 0x50, 0x4e, 0x47],
+      "preserveAlpha output must retain PNG signature 89 50 4e 47",
+    );
+
+    // Even if coverTarget forces FFmpeg re-encode, preserveAlpha=true MUST STILL keep PNG RGBA (never JPEG!)
+    const preservedScaled = await optimizeSlideImageBlob(
+      {
+        assetId: "cutout-test-scaled",
+        fileName: "slide-cutout-scaled.png",
+        mimeType: "image/png",
+        data: sampleRgbaPng,
+      },
+      2400,
+      { widthPx: 160, heightPx: 120 },
+      { preserveAlpha: true },
+    );
+    assert.ok(preservedScaled);
+    assert.equal(preservedScaled.mimeType, "image/png", "preserveAlpha re-encode must NEVER flatten to JPEG");
+    assert.deepEqual(
+      Array.from(preservedScaled.data.subarray(0, 4)),
+      [0x89, 0x50, 0x4e, 0x47],
+      "preserveAlpha re-encoded output must retain PNG signature 89 50 4e 47",
+    );
+
+    console.log(
+      `slides-studio self-check ✓ (${storyboard.slides.length} layouts, ${built.structureRequests.length} Slides API ops, ${built.imageRequests.length} visuals, ${qaOps.length} QA patch ops, ${VISUAL_THEMES.length} curated themes, multi-variant tracking, transparent cutout routing & PNG alpha preservation, 25-slide educational deck, grounding & Wave 1 narrative engine verified)`,
+    );
+  })().catch(err => {
+    console.error("[slides-studio] self-check FAILED:", err);
+    process.exit(1);
+  });
 }

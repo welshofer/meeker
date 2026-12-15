@@ -318,6 +318,8 @@ function mergePlanIntoActionItems(
       } else if (q.requestedArtifact === "infographic") {
         const orient = q.requestedInfographicOrientation === "landscape" ? "Landscape 16:9" : "Portrait 3:4";
         briefParts.push(`${orient} Infographic`);
+      } else if (q.requestedArtifact === "parallax_story") {
+        briefParts.push("Interactive 2.5D Parallax Story");
       } else if (q.requestedArtifact === "whitepaper" || q.whitePaper) {
         briefParts.push("Full illustrated White Paper");
       }
@@ -398,7 +400,7 @@ function assembleWidgetSnapshot(
   const active = items.filter(i => i.status !== "dismissed" && i.status !== "undone");
   const isInProgressJob = (i: ActionItemRecord): boolean => {
     const inProg = (s?: string) => Boolean(s && s !== "completed" && s !== "failed");
-    return inProg(i.whitePaperStatus) || inProg(i.googleSlidesStatus) || inProg(i.googleSheetStatus) || inProg(i.infographicStatus) || inProg(i.videoStatus) || inProg(i.fullAudioStatus);
+    return inProg(i.whitePaperStatus) || inProg(i.googleSlidesStatus) || inProg(i.googleSheetStatus) || inProg(i.infographicStatus) || inProg(i.videoStatus) || inProg(i.parallaxStoryStatus) || inProg(i.fullAudioStatus);
   };
   const pendingApprovals = active
     .filter(i => i.status === "pending" && !isInProgressJob(i))
@@ -515,6 +517,19 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "videoDriveUrl",
   "videoThemeId",
   "videoVariants",
+  "parallaxStoryStatus",
+  "parallaxStoryProgress",
+  "parallaxStoryStage",
+  "parallaxStoryStyle",
+  "parallaxStoryThemeId",
+  "parallaxStoryTitle",
+  "parallaxStorySceneCount",
+  "parallaxStoryLayerCount",
+  "parallaxStoryThumbnailAssetId",
+  "parallaxStoryActiveVariantId",
+  "parallaxStoryError",
+  "parallaxStoryVariants",
+  "exportedParallaxStoryAt",
   "userSources",
   "fullAudioStatus",
   "fullAudioProgress",
@@ -1036,6 +1051,25 @@ function hasActiveOrCompletedInfographic(report?: WhitePaperReport): boolean {
   return report.infographicStatus === "completed" && Boolean(report.infographicAssetId);
 }
 
+function briefParallaxStoryReportId(actionItemId: string): string {
+  return `wp_pstory_${safeSeg(actionItemId, "item")}`.slice(0, 64);
+}
+
+function hasActiveOrCompletedParallaxStory(report?: WhitePaperReport): boolean {
+  if (!report) return false;
+  if (
+    report.parallaxStoryStatus === "queued"
+    || report.parallaxStoryStatus === "planning"
+    || report.parallaxStoryStatus === "rendering"
+  ) {
+    return true;
+  }
+  return (
+    report.parallaxStoryStatus === "completed"
+    && Boolean(report.parallaxStoryActiveVariantId || (report.parallaxStoryVariants && report.parallaxStoryVariants.length > 0))
+  );
+}
+
 /**
  * Enriches active `searchQuery` action items with rendered artifact metadata (Google Slides,
  * Google Sheets, Infographics, Google Docs, Full Paper Audio/Podcast) from their associated `WhitePaperReport` records so clients
@@ -1053,6 +1087,7 @@ export function hydrateResearchArtifacts(
   const briefSheetByActionId = new Map<string, WhitePaperReport>();
   const briefInfoByActionId = new Map<string, WhitePaperReport>();
   const briefVideoByActionId = new Map<string, WhitePaperReport>();
+  const briefParallaxByActionId = new Map<string, WhitePaperReport>();
 
   for (const r of reports) {
     byId.set(r.id, r);
@@ -1077,6 +1112,11 @@ export function hydrateResearchArtifacts(
       if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
         briefVideoByActionId.set(r.actionItemId, r);
       }
+    } else if (r.id.startsWith("wp_pstory_")) {
+      const prev = briefParallaxByActionId.get(r.actionItemId);
+      if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
+        briefParallaxByActionId.set(r.actionItemId, r);
+      }
     } else {
       const prev = primaryByActionId.get(r.actionItemId);
       if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
@@ -1099,8 +1139,10 @@ export function hydrateResearchArtifacts(
       ?? briefInfoByActionId.get(item.id);
     const briefVideo = byId.get(briefVideoReportIdForItem(item.id))
       ?? briefVideoByActionId.get(item.id);
+    const briefParallax = byId.get(briefParallaxStoryReportId(item.id))
+      ?? briefParallaxByActionId.get(item.id);
 
-    if (!primary && !briefSlides && !briefSheet && !briefInfo && !briefVideo) return item;
+    if (!primary && !briefSlides && !briefSheet && !briefInfo && !briefVideo && !briefParallax) return item;
 
     const patch: Partial<ActionItemRecord> = {};
 
@@ -1158,6 +1200,17 @@ export function hydrateResearchArtifacts(
       if (videoSrc.videoDriveUrl) patch.videoDriveUrl = videoSrc.videoDriveUrl;
       const vidCount = videoSrc.videoVariants?.length || (videoSrc.videoAssetId ? 1 : 0);
       if (vidCount > 0) patch.videoVariantCount = vidCount;
+    }
+
+    const parallaxSrc = hasActiveOrCompletedParallaxStory(primary)
+      ? primary
+      : hasActiveOrCompletedParallaxStory(briefParallax)
+        ? briefParallax
+        : undefined;
+    if (parallaxSrc) {
+      patch.parallaxStoryStatus = parallaxSrc.parallaxStoryStatus;
+      const psCount = parallaxSrc.parallaxStoryVariants?.length || (parallaxSrc.parallaxStoryActiveVariantId ? 1 : 0);
+      if (psCount > 0) patch.parallaxStoryCount = psCount;
     }
 
     if (hasActiveOrCompletedAudio(primary) && primary) {
@@ -2414,6 +2467,29 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       fullAudioDurationSeconds: 425,
       fullAudioFormat: "podcast",
       fullAudioAssetId: "audio-full",
+      parallaxStoryStatus: "completed",
+      parallaxStoryProgress: 100,
+      parallaxStoryStage: "Editorial 2.5D story ready (4 scenes · 11 depth planes)",
+      parallaxStoryStyle: "consulting",
+      parallaxStoryThemeId: "editorial_magazine",
+      parallaxStoryTitle: "Solid-State Batteries in 2.5D",
+      parallaxStorySceneCount: 4,
+      parallaxStoryLayerCount: 11,
+      parallaxStoryThumbnailAssetId: "pstory-ps_1-s0-scene",
+      parallaxStoryActiveVariantId: "ps_1",
+      parallaxStoryVariants: [{
+        id: "ps_1",
+        title: "Solid-State Batteries in 2.5D",
+        style: "consulting",
+        visualThemeId: "editorial_magazine",
+        visualThemeName: "Editorial Magazine",
+        sceneCount: 4,
+        layerCount: 11,
+        scenes: [],
+        thumbnailAssetId: "pstory-ps_1-s0-scene",
+        createdAt: "2026-12-15T12:00:00.000Z",
+      }],
+      exportedParallaxStoryAt: "2026-12-15T12:01:00.000Z",
     };
     await store.upsertWhitePaperReport(richReport);
     const summaries = await store.listWhitePaperReportArtifactSummaries("u_proj", 10);
@@ -2444,6 +2520,16 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(proj.fullAudioDurationSeconds, 425);
     assert.equal(proj.fullAudioFormat, "podcast");
     assert.equal(proj.fullAudioAssetId, "audio-full");
+    assert.equal(proj.parallaxStoryStatus, "completed");
+    assert.equal(proj.parallaxStoryProgress, 100);
+    assert.equal(proj.parallaxStoryThemeId, "editorial_magazine");
+    assert.equal(proj.parallaxStoryTitle, "Solid-State Batteries in 2.5D");
+    assert.equal(proj.parallaxStorySceneCount, 4);
+    assert.equal(proj.parallaxStoryLayerCount, 11);
+    assert.equal(proj.parallaxStoryThumbnailAssetId, "pstory-ps_1-s0-scene");
+    assert.equal(proj.parallaxStoryActiveVariantId, "ps_1");
+    assert.equal(proj.parallaxStoryVariants?.length, 1);
+    assert.equal(proj.exportedParallaxStoryAt, "2026-12-15T12:01:00.000Z");
 
     // Projected summaries hydrate ActionItemRecord cleanly across every artifact modality
     const [hydratedFromSummary] = hydrateResearchArtifacts(
@@ -2480,6 +2566,8 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(hydratedFromSummary.fullAudioStatus, "completed");
     assert.equal(hydratedFromSummary.fullAudioDurationSeconds, 425);
     assert.equal(hydratedFromSummary.fullAudioFormat, "podcast");
+    assert.equal(hydratedFromSummary.parallaxStoryStatus, "completed");
+    assert.equal(hydratedFromSummary.parallaxStoryCount, 1);
 
     // Anonymous -> Google account migration copies white papers + binary assets + sessions/actions without losing ownership
     const merged = await store.mergeAccountData("u1", "u_google");

@@ -1217,6 +1217,111 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: Res.self).report
     }
 
+    private func performDataGet(_ req: URLRequest, defaultErrorMessage: String) async throws -> Data {
+        let attemptsAllowed = 1 + maxGetRetries
+        var lastError: Error = MeekerAPIError.offline
+        for attempt in 0..<attemptsAllowed {
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    throw MeekerAPIError.offline
+                }
+                if http.statusCode == 429 {
+                    let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
+                    let headerRetry = Self.headerValue("Retry-After", in: http).flatMap(Int.init)
+                    let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
+                    let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
+                    throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+                }
+                if !(200..<300).contains(http.statusCode) {
+                    let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
+                        ?? defaultErrorMessage
+                    let apiErr = MeekerAPIError.httpError(http.statusCode, msg)
+                    if Self.retryableStatusCodes.contains(http.statusCode) && attempt + 1 < attemptsAllowed {
+                        lastError = apiErr
+                        let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
+                        if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                        continue
+                    }
+                    throw apiErr
+                }
+                guard !data.isEmpty else {
+                    throw MeekerAPIError.httpError(http.statusCode, defaultErrorMessage)
+                }
+                return data
+            } catch let urlErr as URLError {
+                if shouldRetry(urlError: urlErr) && attempt + 1 < attemptsAllowed {
+                    lastError = urlErr
+                    let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
+                    if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                    continue
+                }
+                throw urlErr
+            }
+        }
+        throw lastError
+    }
+
+    // MARK: - 2.5D Parallax Story Studio (v2.7.0)
+
+    /// Starts (or retrieves a cached) 2.5D Parallax Story generation job for a White Paper / Research Brief.
+    public func generateParallaxStory(
+        reportId: String,
+        style: String? = nil,
+        visualThemeId: String? = nil,
+        forceRegenerate: Bool = false,
+        sceneCount: Int? = nil
+    ) async throws -> ParallaxStoryGenerateResponse {
+        struct Req: Encodable {
+            let style: String?
+            let visualThemeId: String?
+            let forceRegenerate: Bool
+            let sceneCount: Int?
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                style: cleanOptionalString(style),
+                visualThemeId: cleanOptionalString(visualThemeId),
+                forceRegenerate: forceRegenerate,
+                sceneCount: sceneCount
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/story",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: ParallaxStoryGenerateResponse.self)
+    }
+
+    /// Downloads the interactive 2.5D Parallax Story HTML document (configured for local `layers/` relative URLs when `localAssets` is `true`).
+    public func downloadParallaxStoryHTML(
+        reportId: String,
+        variantId: String? = nil,
+        localAssets: Bool = true
+    ) async throws -> Data {
+        var queryItems: [String] = ["localAssets=\(localAssets ? "1" : "0")"]
+        if let cleanVariant = cleanOptionalString(variantId) {
+            queryItems.append("variantId=\(encodeQueryValue(cleanVariant))")
+        }
+        let path = "/api/research/reports/\(encodePathSegment(reportId))/story/html?\(queryItems.joined(separator: "&"))"
+        var req = try makeRequest(path: path, timeout: 60)
+        req.setValue("text/html, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download parallax story HTML")
+    }
+
+    /// Downloads an individual 2.5D Parallax Story plane asset (`scene`, `mid`, or `near` native-alpha PNG/WebP).
+    public func downloadParallaxStoryLayer(
+        reportId: String,
+        assetId: String
+    ) async throws -> Data {
+        let path = "/api/research/reports/\(encodePathSegment(reportId))/story/layer/\(encodePathSegment(assetId))"
+        var req = try makeRequest(path: path, timeout: 60)
+        req.setValue("image/*, application/octet-stream, application/json", forHTTPHeaderField: "Accept")
+        return try await performDataGet(req, defaultErrorMessage: "Could not download parallax story layer")
+    }
+
     // MARK: - Bring Your Own Sources (BYOS)
 
     /// Ingests an external source (URL, YouTube video, PDF, image, pasted text, or Markdown)
@@ -1845,6 +1950,7 @@ public struct MeekerAPIClient: Sendable {
         includeSlidesLink: Bool = true,
         includeAudio: Bool = true,
         includeVideo: Bool? = nil,
+        includeParallaxStory: Bool? = true,
         regenerate: Bool = false
     ) async throws -> ReportShareLinkInfo {
         struct Req: Encodable {
@@ -1852,6 +1958,7 @@ public struct MeekerAPIClient: Sendable {
             let includeSlidesLink: Bool
             let includeAudio: Bool
             let includeVideo: Bool?
+            let includeParallaxStory: Bool?
             let regenerate: Bool
         }
         struct Res: Decodable { let shareLink: ReportShareLinkInfo }
@@ -1861,6 +1968,7 @@ public struct MeekerAPIClient: Sendable {
                 includeSlidesLink: includeSlidesLink,
                 includeAudio: includeAudio,
                 includeVideo: includeVideo,
+                includeParallaxStory: includeParallaxStory,
                 regenerate: regenerate
             )
         )

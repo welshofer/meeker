@@ -7,7 +7,7 @@
 //    - Deterministic Vector SVG (`chart-svg.ts`) for 100% mathematically accurate data charts
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { GoogleGenAI } from "@google/genai";
+import { Background, GoogleGenAI, type ImageConfig } from "@google/genai";
 import type {
   ActionItemRecord,
   EditorialVoice,
@@ -1658,43 +1658,120 @@ function hasValidChartData(spec?: PublicationChartSpec): boolean {
   return Array.isArray(spec.points) && spec.points.filter(p => Number.isFinite(Number(p?.value))).length >= 2;
 }
 
+export interface GoogleImageGenOptions {
+  background?: "AUTO" | "TRANSPARENT" | "OPAQUE";
+  outputMimeType?: "image/png" | "image/jpeg";
+  referenceImages?: Array<{ data: Buffer; mimeType: string }>;
+}
+
+function isUnsupportedImageConfigError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || "");
+  const status = Number((err as any)?.status || (err as any)?.code || 0);
+  const looksLike400 =
+    status === 400
+    || /\b400\b|INVALID_ARGUMENT|BAD_REQUEST|not supported|unsupported|unknown name|cannot find field/i.test(msg);
+  if (!looksLike400) return false;
+  return /background|output_?mime_?type|image_?config|transparency/i.test(msg);
+}
+
 export async function generateImageWithGoogleModel(
   ai: GoogleGenAI,
   prompt: string,
   preferredModel: string,
   aspectRatio: "16:9" | "4:3" | "3:4" | "1:1" = "16:9",
   imageSize: "1K" | "2K" | "4K" = "2K",
+  options?: GoogleImageGenOptions,
 ): Promise<{ data: Buffer; mimeType: string; model: string }> {
-  const candidates = [preferredModel, WHITEPAPER_IMAGE_FALLBACK_MODEL].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
+  const wantsBackground = Boolean(options?.background);
+  const baseCandidates = wantsBackground
+    ? [WHITEPAPER_IMAGE_MODEL, preferredModel, WHITEPAPER_IMAGE_FALLBACK_MODEL]
+    : [preferredModel, WHITEPAPER_IMAGE_FALLBACK_MODEL];
+  const candidates = baseCandidates.filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
   const sizesToTry: Array<"1K" | "2K" | "4K"> = imageSize === "4K" ? ["4K", "2K"] : [imageSize];
+  const contents = options?.referenceImages?.length
+    ? [
+        ...options.referenceImages.map(ref => ({
+          inlineData: {
+            mimeType: ref.mimeType || "image/png",
+            data: ref.data.toString("base64"),
+          },
+        })),
+        { text: prompt },
+      ]
+    : prompt;
+
   let lastErr: any;
   for (const model of candidates) {
+    const isNanoBanana3 = /nano-banana-3/i.test(model);
     for (const size of sizesToTry) {
-      try {
-        const res = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            responseModalities: ["IMAGE"],
-            imageConfig: {
-              aspectRatio,
-              imageSize: size,
-            },
-          },
-        });
-        const parts = res.candidates?.[0]?.content?.parts || [];
-        const img = parts.find((p: any) => p.inlineData?.data && p.inlineData?.mimeType?.startsWith("image/"));
-        if (img?.inlineData?.data) {
-          return {
-            data: Buffer.from(img.inlineData.data, "base64"),
-            mimeType: img.inlineData.mimeType || "image/png",
-            model,
-          };
+      const buildImageConfig = (includeBg: boolean, includeMime: boolean): ImageConfig => {
+        const cfg: ImageConfig = {
+          aspectRatio,
+          imageSize: size,
+        };
+        if (includeBg && options?.background) {
+          cfg.background = options.background as Background;
+          if (includeMime) {
+            cfg.outputMimeType = options.outputMimeType || "image/png";
+          }
+        } else if (includeMime && options?.outputMimeType) {
+          cfg.outputMimeType = options.outputMimeType;
         }
-        lastErr = new Error(`Model ${model} (${size}) returned no image data`);
-      } catch (err: any) {
-        lastErr = err;
-        console.warn(`[whitepaper] Image model ${model} (${size}) failed:`, String(err?.message || err).slice(0, 160));
+        return cfg;
+      };
+
+      // Keep background + outputMimeType intact on gemini-nano-banana-3; strip them on non-nano-banana-3
+      // fallback models when options.background is set so fallbacks never 400 on unsupported fields.
+      const allowBgOnModel = !wantsBackground || isNanoBanana3;
+      const allowMimeOnModel = isNanoBanana3 || !wantsBackground;
+      const attempts: Array<{ label: string; imageConfig: ImageConfig }> = [
+        { label: "primary", imageConfig: buildImageConfig(allowBgOnModel, allowMimeOnModel) },
+      ];
+
+      for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx++) {
+        const attempt = attempts[attemptIdx];
+        try {
+          const res = await ai.models.generateContent({
+            model,
+            contents,
+            config: {
+              responseModalities: ["IMAGE"],
+              imageConfig: attempt.imageConfig,
+            },
+          });
+          const parts = res.candidates?.[0]?.content?.parts || [];
+          const img = parts.find((p: any) => p.inlineData?.data && p.inlineData?.mimeType?.startsWith("image/"));
+          if (img?.inlineData?.data) {
+            return {
+              data: Buffer.from(img.inlineData.data, "base64"),
+              mimeType: img.inlineData.mimeType || "image/png",
+              model,
+            };
+          }
+          lastErr = new Error(`Model ${model} (${size}) returned no image data`);
+        } catch (err: any) {
+          lastErr = err;
+          console.warn(
+            `[whitepaper] Image model ${model} (${size}${attempt.label !== "primary" ? `, ${attempt.label}` : ""}) failed:`,
+            String(err?.message || err).slice(0, 160),
+          );
+
+          if (attempt.label === "primary" && isUnsupportedImageConfigError(err)) {
+            const msg = String(err?.message || err || "");
+            if (
+              isNanoBanana3
+              && /output_?mime_?type/i.test(msg)
+              && attempt.imageConfig.outputMimeType
+              && attempt.imageConfig.background
+            ) {
+              // Retry nano-banana-3 preserving native background while omitting outputMimeType
+              attempts.push({ label: "without-outputMimeType", imageConfig: buildImageConfig(true, false) });
+            } else if (attempt.imageConfig.background || attempt.imageConfig.outputMimeType) {
+              // Explicit 400 on background/imageConfig -> retry without them
+              attempts.push({ label: "stripped-imageConfig", imageConfig: buildImageConfig(false, false) });
+            }
+          }
+        }
       }
     }
   }
@@ -2820,5 +2897,98 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const degradedScore = computeWhitePaperQualityScore(unknownCiteReport, 4, 55);
   assert.ok(degradedScore < 45, `Expected degraded quality score < 45, got ${degradedScore}`);
 
-  console.log("whitepaper self-check ✓");
+  // 9. generateImageWithGoogleModel — native Background.TRANSPARENT + referenceImages + fallback stripping
+  (async () => {
+    const calls: any[] = [];
+    const fakeAi = {
+      models: {
+        async generateContent(req: any) {
+          calls.push(req);
+          if (req.model === WHITEPAPER_IMAGE_MODEL && calls.length === 1) {
+            return {
+              candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: Buffer.from("png1").toString("base64") } }] } }],
+            };
+          }
+          if (req.model === WHITEPAPER_IMAGE_MODEL) {
+            throw Object.assign(new Error("503 service unavailable"), { status: 503 });
+          }
+          return {
+            candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/jpeg", data: Buffer.from("jpg2").toString("base64") } }] } }],
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const r1 = await generateImageWithGoogleModel(
+      fakeAi,
+      "Isolated botanical branch",
+      WHITEPAPER_IMAGE_MODEL,
+      "16:9",
+      "2K",
+      {
+        background: "TRANSPARENT",
+        outputMimeType: "image/png",
+        referenceImages: [{ data: Buffer.from("refimg"), mimeType: "image/png" }],
+      },
+    );
+    assert.equal(r1.model, WHITEPAPER_IMAGE_MODEL);
+    assert.equal(r1.mimeType, "image/png");
+    assert.equal(calls[0].config.imageConfig.background, Background.TRANSPARENT);
+    assert.equal(calls[0].config.imageConfig.outputMimeType, "image/png");
+    assert.ok(Array.isArray(calls[0].contents));
+    assert.equal(calls[0].contents[0].inlineData.mimeType, "image/png");
+    assert.equal(calls[0].contents[0].inlineData.data, Buffer.from("refimg").toString("base64"));
+    assert.equal(calls[0].contents[1].text, "Isolated botanical branch");
+
+    // Second call: nano-banana-3 throws 400 on outputMimeType -> retries nano-banana-3 keeping background intact
+    const callsMime: any[] = [];
+    const fakeAiMime400 = {
+      models: {
+        async generateContent(req: any) {
+          callsMime.push(req);
+          if (req.config?.imageConfig?.outputMimeType) {
+            throw Object.assign(new Error("400 INVALID_ARGUMENT: outputMimeType is not supported"), { status: 400 });
+          }
+          return {
+            candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: Buffer.from("png_nb3").toString("base64") } }] } }],
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+    const rMime = await generateImageWithGoogleModel(
+      fakeAiMime400,
+      "Transparent leaf",
+      WHITEPAPER_IMAGE_MODEL,
+      "16:9",
+      "2K",
+      { background: "TRANSPARENT", outputMimeType: "image/png" },
+    );
+    assert.equal(rMime.model, WHITEPAPER_IMAGE_MODEL);
+    assert.equal(callsMime.length, 2);
+    assert.equal(callsMime[0].config.imageConfig.background, Background.TRANSPARENT);
+    assert.equal(callsMime[0].config.imageConfig.outputMimeType, "image/png");
+    assert.equal(callsMime[1].config.imageConfig.background, Background.TRANSPARENT);
+    assert.equal(callsMime[1].config.imageConfig.outputMimeType, undefined);
+
+    // Third call fails on nano-banana-3 (503) and falls back to WHITEPAPER_IMAGE_FALLBACK_MODEL with background stripped
+    const r2 = await generateImageWithGoogleModel(
+      fakeAi,
+      "Fallback test",
+      WHITEPAPER_IMAGE_MODEL,
+      "16:9",
+      "2K",
+      { background: "TRANSPARENT" },
+    );
+    assert.equal(r2.model, WHITEPAPER_IMAGE_FALLBACK_MODEL);
+    assert.equal(calls[1].model, WHITEPAPER_IMAGE_MODEL);
+    assert.equal(calls[1].config.imageConfig.background, Background.TRANSPARENT);
+    assert.equal(calls[2].model, WHITEPAPER_IMAGE_FALLBACK_MODEL);
+    assert.equal(calls[2].config.imageConfig.background, undefined);
+    assert.equal(calls[2].config.imageConfig.outputMimeType, undefined);
+
+    console.log("whitepaper self-check ✓");
+  })().catch(err => {
+    console.error("[whitepaper] self-check FAILED:", err);
+    process.exit(1);
+  });
 }

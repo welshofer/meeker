@@ -13,12 +13,14 @@ import { GoogleGenAI } from "@google/genai";
 import type {
   ActionItemRecord,
   GroundingSource,
+  RequestedArtifactKind,
   UserSourceAttachment,
   UserSourceKind,
   WhitePaperMetric,
   WhitePaperReport,
 } from "../types";
 import type { DataStore } from "./firebase";
+import { generateParallaxStoryForReport } from "./parallax-studio";
 import { emitUserSyncEvent, subscribeToUserSyncEvents, type UserSyncEvent } from "./sync-events";
 import { withRetry } from "../utils/resilience";
 import { cleanJsonString, safeSeg } from "../utils/server-utils";
@@ -50,6 +52,8 @@ export class SourceIngestionError extends Error {
   }
 }
 
+export type SourceAutoLaunchArtifact = RequestedArtifactKind | "audio";
+
 export interface IngestSourceInput {
   kind?: UserSourceKind;
   url?: string;
@@ -59,6 +63,8 @@ export interface IngestSourceInput {
   text?: string;
   title?: string;
   instructions?: string;
+  autoLaunchArtifact?: SourceAutoLaunchArtifact;
+  visualThemeId?: string;
 }
 
 function createGenAIClient(): GoogleGenAI {
@@ -1666,11 +1672,18 @@ export async function ingestUserSourceToNewResearch(opts: {
   store: DataStore;
   userId: string;
   input: IngestSourceInput;
+  autoLaunchArtifact?: SourceAutoLaunchArtifact;
+  visualThemeId?: string;
+  googleAccessToken?: string;
+  publicBaseUrl?: string;
   extractOverride?: (input: IngestSourceInput) => Promise<UserSourceAttachment>;
+  launchParallaxStoryOverride?: typeof generateParallaxStoryForReport;
 }): Promise<{ item: ActionItemRecord; report: WhitePaperReport; source: UserSourceAttachment }> {
   const { store, userId, input, extractOverride } = opts;
   const rawSource = extractOverride ? await extractOverride(input) : await extractUserSource(input);
   const source = normalizeSourceAttachment(rawSource);
+  const autoLaunchArtifact = opts.autoLaunchArtifact ?? input.autoLaunchArtifact;
+  const visualThemeId = (opts.visualThemeId ?? input.visualThemeId)?.trim() || undefined;
 
   const prefs = await store.getPreferences(userId).catch(() => null);
   const now = new Date().toISOString();
@@ -1737,6 +1750,9 @@ export async function ingestUserSourceToNewResearch(opts: {
     whitePaperFigureCount: 0,
     whitePaperWordCount: wordCount,
     userSourceCount: 1,
+    ...(autoLaunchArtifact && autoLaunchArtifact !== "audio" && autoLaunchArtifact !== "research"
+      ? { requestedArtifact: autoLaunchArtifact }
+      : {}),
     ...(input.instructions?.trim()
       ? { deliverableInstructions: cleanSingleLine(input.instructions, 600) }
       : {}),
@@ -1750,6 +1766,99 @@ export async function ingestUserSourceToNewResearch(opts: {
 
   emitUserSyncEvent(userId, { type: "report_update", report });
   emitUserSyncEvent(userId, { type: "action_upsert", item });
+
+  // Optional non-blocking Studio auto-launch right after BYOS ingestion
+  if (autoLaunchArtifact && autoLaunchArtifact !== "research") {
+    const cleanToken = opts.googleAccessToken && opts.googleAccessToken !== "sandbox"
+      ? opts.googleAccessToken
+      : undefined;
+    void (async () => {
+      try {
+        if (autoLaunchArtifact === "parallax_story") {
+          const launchParallax = opts.launchParallaxStoryOverride || generateParallaxStoryForReport;
+          await launchParallax({
+            store,
+            userId,
+            reportId: report.id,
+            style: report.style,
+            visualThemeId,
+          });
+        } else if (autoLaunchArtifact === "video") {
+          const { startWhitePaperVideo } = await import("./video-studio");
+          await startWhitePaperVideo({
+            store,
+            userId,
+            reportId: report.id,
+            mode: prefs?.defaultVideoMode,
+            aspectRatio: prefs?.defaultVideoAspectRatio,
+            burnCaptions: prefs?.defaultVideoBurnCaptions,
+            style: report.style,
+            visualTheme: visualThemeId || prefs?.defaultVideoThemeId,
+            voiceName: prefs?.voiceName,
+            googleAccessToken: cleanToken,
+            brandKit: prefs?.brandKit,
+            instructions: input.instructions,
+          });
+        } else if (autoLaunchArtifact === "infographic") {
+          const { startWhitePaperInfographic } = await import("./infographic-studio");
+          await startWhitePaperInfographic({
+            store,
+            userId,
+            reportId: report.id,
+            orientation: prefs?.defaultInfographicOrientation,
+            style: report.style,
+            visualTheme: visualThemeId || prefs?.defaultInfographicThemeId,
+            googleAccessToken: cleanToken,
+            brandKit: prefs?.brandKit,
+            instructions: input.instructions,
+          });
+        } else if (autoLaunchArtifact === "slides" && cleanToken) {
+          const { startGoogleSlidesJob } = await import("./slides-studio");
+          await startGoogleSlidesJob({
+            store,
+            userId,
+            reportId: report.id,
+            googleAccessToken: cleanToken,
+            publicBaseUrl: opts.publicBaseUrl || process.env.PUBLIC_BASE_URL || "http://127.0.0.1:8080",
+            style: report.style,
+            visualTheme: visualThemeId || prefs?.defaultSlidesThemeId,
+            instructions: input.instructions,
+          });
+        } else if (autoLaunchArtifact === "sheet" && cleanToken) {
+          const { startGoogleSheetJob } = await import("./sheets-studio");
+          await startGoogleSheetJob({
+            store,
+            userId,
+            reportId: report.id,
+            googleAccessToken: cleanToken,
+            style: report.style,
+          });
+        } else if (autoLaunchArtifact === "whitepaper") {
+          const { startWhitePaperJob } = await import("./whitepaper");
+          await startWhitePaperJob({
+            store,
+            userId,
+            item,
+            style: report.style,
+            editorialVoice: prefs?.editorialVoice,
+          });
+        } else if (autoLaunchArtifact === "audio") {
+          const { startFullWhitePaperAudioJob } = await import("./whitepaper-extras");
+          await startFullWhitePaperAudioJob({
+            store,
+            userId,
+            reportId: report.id,
+            voiceName: prefs?.voiceName,
+          });
+        }
+      } catch (err: any) {
+        console.warn(
+          `[source-ingestion] Auto-launch "${autoLaunchArtifact}" failed for ${report.id}:`,
+          err?.message || err,
+        );
+      }
+    })();
+  }
 
   return { item, report, source };
 }
@@ -2159,6 +2268,43 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           }),
         /Maximum of 10 attached sources/,
       );
+
+      // Verify non-blocking BYOS autoLaunchArtifact: "parallax_story"
+      const parallaxLaunchCalls: Array<{ reportId: string; style?: string; visualThemeId?: string }> = [];
+      const autoParallax = await ingestUserSourceToNewResearch({
+        store,
+        userId,
+        input: {
+          kind: "text",
+          text: "Grid-scale thermal storage cuts industrial heat emissions by 62%.",
+          title: "Thermal Storage Brief",
+          autoLaunchArtifact: "parallax_story",
+          visualThemeId: "eclipse_dark",
+        },
+        extractOverride: async () => ({
+          id: "src_pstory_1",
+          kind: "text",
+          title: "Thermal Storage Brief",
+          summary: "Grid-scale thermal storage cuts industrial heat emissions by 62%.",
+          extractedExcerpt: "Grid-scale thermal storage cuts industrial heat emissions by 62% across pilot plants.",
+          wordCount: 12,
+          addedAt: "2026-12-15T00:12:00.000Z",
+        }),
+        launchParallaxStoryOverride: async launchOpts => {
+          parallaxLaunchCalls.push({
+            reportId: launchOpts.reportId,
+            style: launchOpts.style,
+            visualThemeId: launchOpts.visualThemeId,
+          });
+          return { report: created.report, status: "queued" };
+        },
+      });
+      await new Promise(resolve => setTimeout(resolve, 15));
+      assert.equal(autoParallax.item.requestedArtifact, "parallax_story");
+      assert.equal(parallaxLaunchCalls.length, 1);
+      assert.equal(parallaxLaunchCalls[0].reportId, autoParallax.report.id);
+      assert.equal(parallaxLaunchCalls[0].style, autoParallax.report.style);
+      assert.equal(parallaxLaunchCalls[0].visualThemeId, "eclipse_dark");
     } finally {
       unsub();
     }

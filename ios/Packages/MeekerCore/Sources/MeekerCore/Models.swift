@@ -817,6 +817,7 @@ public enum WhitePaperInfographicStatus: String, Codable, Hashable, Sendable {
 
 public enum VideoProductionMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case explainer
+    case parallax = "parallax"
     case cinematic
 
     public var id: String { rawValue }
@@ -824,6 +825,7 @@ public enum VideoProductionMode: String, Codable, CaseIterable, Hashable, Sendab
     public var displayName: String {
         switch self {
         case .explainer: return "Explainer"
+        case .parallax: return "2.5D Parallax"
         case .cinematic: return "Cinematic (Veo)"
         }
     }
@@ -831,6 +833,7 @@ public enum VideoProductionMode: String, Codable, CaseIterable, Hashable, Sendab
     public var shortName: String {
         switch self {
         case .explainer: return "Explainer"
+        case .parallax: return "Parallax"
         case .cinematic: return "Cinematic"
         }
     }
@@ -838,6 +841,7 @@ public enum VideoProductionMode: String, Codable, CaseIterable, Hashable, Sendab
     public var tagline: String {
         switch self {
         case .explainer: return "Fast NotebookLM-style slides, charts & artwork"
+        case .parallax: return "3-plane Vertex Nano Banana 3 depth & native alpha"
         case .cinematic: return "Vertex AI Veo 3.1 motion clips + crisp data plates"
         }
     }
@@ -845,8 +849,265 @@ public enum VideoProductionMode: String, Codable, CaseIterable, Hashable, Sendab
     public var iconName: String {
         switch self {
         case .explainer: return "play.rectangle.on.rectangle"
+        case .parallax: return "square.3.layers.3d"
         case .cinematic: return "sparkles.tv"
         }
+    }
+}
+
+public enum WhitePaperParallaxStoryStatus: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case queued
+    case planning
+    case rendering
+    case completed
+    case failed
+
+    public var id: String { rawValue }
+
+    public var isActive: Bool {
+        self == .queued || self == .planning || self == .rendering
+    }
+
+    public var isInProgress: Bool {
+        isActive
+    }
+}
+
+public struct ParallaxStoryStat: Codable, Hashable, Sendable {
+    public let value: String
+    public let label: String
+
+    public init(value: String, label: String) {
+        self.value = value
+        self.label = label
+    }
+}
+
+public struct ParallaxStorySceneMeta: Codable, Identifiable, Sendable, Hashable {
+    public let id: String
+    public let index: Int
+    public let kicker: String
+    public let title: String
+    public let subtitle: String?
+    public let body: String
+    public let copyPosition: String
+    public let inkTone: String
+    public let accentHex: String
+    public let stats: [ParallaxStoryStat]?
+    public let sceneAssetId: String
+    public let midAssetId: String?
+    public let nearAssetId: String?
+    public let planeCount: Int
+
+    public init(
+        id: String,
+        index: Int,
+        kicker: String,
+        title: String,
+        subtitle: String? = nil,
+        body: String,
+        copyPosition: String,
+        inkTone: String,
+        accentHex: String,
+        stats: [ParallaxStoryStat]? = nil,
+        sceneAssetId: String,
+        midAssetId: String? = nil,
+        nearAssetId: String? = nil,
+        planeCount: Int = 1
+    ) {
+        self.id = id
+        self.index = index
+        self.kicker = kicker
+        self.title = title
+        self.subtitle = subtitle
+        self.body = body
+        self.copyPosition = copyPosition
+        self.inkTone = inkTone
+        self.accentHex = accentHex
+        self.stats = stats
+        self.sceneAssetId = sceneAssetId
+        self.midAssetId = midAssetId
+        self.nearAssetId = nearAssetId
+        self.planeCount = planeCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, index, kicker, title, subtitle, body, copyPosition, inkTone, accentHex, stats
+        case sceneAssetId, midAssetId, nearAssetId, planeCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedIndex: Int
+        if let idxInt = try? c.decodeIfPresent(Int.self, forKey: .index) {
+            decodedIndex = idxInt
+        } else if let idxDouble = try? c.decodeIfPresent(Double.self, forKey: .index) {
+            decodedIndex = Int(idxDouble.rounded())
+        } else {
+            decodedIndex = 0
+        }
+        self.index = decodedIndex
+
+        let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawId, !rawId.isEmpty {
+            self.id = rawId
+        } else {
+            self.id = "scene_\(decodedIndex)"
+        }
+        self.kicker = (try? c.decodeIfPresent(String.self, forKey: .kicker)) ?? ""
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "Scene \(decodedIndex + 1)"
+        self.subtitle = try? c.decodeIfPresent(String.self, forKey: .subtitle)
+        self.body = (try? c.decodeIfPresent(String.self, forKey: .body)) ?? ""
+        self.copyPosition = (try? c.decodeIfPresent(String.self, forKey: .copyPosition)) ?? "left"
+        self.inkTone = (try? c.decodeIfPresent(String.self, forKey: .inkTone)) ?? "light"
+        self.accentHex = (try? c.decodeIfPresent(String.self, forKey: .accentHex)) ?? "#B45309"
+        self.stats = try? c.decodeIfPresent([ParallaxStoryStat].self, forKey: .stats)
+        self.sceneAssetId = (try? c.decodeIfPresent(String.self, forKey: .sceneAssetId)) ?? ""
+        self.midAssetId = try? c.decodeIfPresent(String.self, forKey: .midAssetId)
+        self.nearAssetId = try? c.decodeIfPresent(String.self, forKey: .nearAssetId)
+        if let planesInt = try? c.decodeIfPresent(Int.self, forKey: .planeCount) {
+            self.planeCount = max(1, planesInt)
+        } else if let planesDouble = try? c.decodeIfPresent(Double.self, forKey: .planeCount) {
+            self.planeCount = max(1, Int(planesDouble.rounded()))
+        } else {
+            var count = 1
+            if let mid = self.midAssetId, !mid.isEmpty { count += 1 }
+            if let near = self.nearAssetId, !near.isEmpty { count += 1 }
+            self.planeCount = count
+        }
+    }
+
+    public var layerAssetIds: [String] {
+        var ids: [String] = []
+        if !sceneAssetId.isEmpty { ids.append(sceneAssetId) }
+        if let midAssetId, !midAssetId.isEmpty { ids.append(midAssetId) }
+        if let nearAssetId, !nearAssetId.isEmpty { ids.append(nearAssetId) }
+        return ids
+    }
+}
+
+public struct ParallaxStoryVariant: Codable, Identifiable, Sendable, Hashable {
+    public let id: String
+    public let title: String
+    public let subtitle: String?
+    public let style: String
+    public let visualThemeId: String
+    public let visualThemeName: String
+    public let sceneCount: Int
+    public let layerCount: Int
+    public let scenes: [ParallaxStorySceneMeta]
+    public let thumbnailAssetId: String?
+    public let createdAt: String
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        style: String,
+        visualThemeId: String,
+        visualThemeName: String,
+        sceneCount: Int,
+        layerCount: Int,
+        scenes: [ParallaxStorySceneMeta] = [],
+        thumbnailAssetId: String? = nil,
+        createdAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.sceneCount = sceneCount
+        self.layerCount = layerCount
+        self.scenes = scenes
+        self.thumbnailAssetId = thumbnailAssetId
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, subtitle, style, visualThemeId, visualThemeName
+        case sceneCount, layerCount, scenes, thumbnailAssetId, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawId, !rawId.isEmpty {
+            self.id = rawId
+        } else {
+            self.id = "story_\(UUID().uuidString.prefix(10).lowercased())"
+        }
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawTitle, !rawTitle.isEmpty {
+            self.title = rawTitle
+        } else {
+            self.title = "Interactive Story"
+        }
+        self.subtitle = try? c.decodeIfPresent(String.self, forKey: .subtitle)
+        let rawStyle = (try? c.decodeIfPresent(String.self, forKey: .style))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedStyleStr = (rawStyle?.isEmpty == false) ? rawStyle! : ReportStyle.editorial.rawValue
+        self.style = resolvedStyleStr
+
+        let fallbackReportStyle = ReportStyle(rawValue: resolvedStyleStr) ?? .editorial
+        let rawThemeId = (try? c.decodeIfPresent(String.self, forKey: .visualThemeId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTheme = VisualThemePreset.resolve(rawThemeId, fallbackStyle: fallbackReportStyle)
+        self.visualThemeId = (rawThemeId?.isEmpty == false) ? rawThemeId! : resolvedTheme.id
+        let rawThemeName = (try? c.decodeIfPresent(String.self, forKey: .visualThemeName))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.visualThemeName = (rawThemeName?.isEmpty == false) ? rawThemeName! : resolvedTheme.name
+
+        let decodedScenes = (try? c.decodeIfPresent([ParallaxStorySceneMeta].self, forKey: .scenes)) ?? []
+        self.scenes = decodedScenes
+
+        if let scInt = try? c.decodeIfPresent(Int.self, forKey: .sceneCount) {
+            self.sceneCount = max(0, scInt)
+        } else if let scDouble = try? c.decodeIfPresent(Double.self, forKey: .sceneCount) {
+            self.sceneCount = max(0, Int(scDouble.rounded()))
+        } else {
+            self.sceneCount = decodedScenes.count
+        }
+
+        if let lcInt = try? c.decodeIfPresent(Int.self, forKey: .layerCount) {
+            self.layerCount = max(0, lcInt)
+        } else if let lcDouble = try? c.decodeIfPresent(Double.self, forKey: .layerCount) {
+            self.layerCount = max(0, Int(lcDouble.rounded()))
+        } else {
+            self.layerCount = decodedScenes.reduce(0) { $0 + $1.planeCount }
+        }
+
+        self.thumbnailAssetId = try? c.decodeIfPresent(String.self, forKey: .thumbnailAssetId)
+        let rawCreated = (try? c.decodeIfPresent(String.self, forKey: .createdAt))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawCreated, !rawCreated.isEmpty {
+            self.createdAt = rawCreated
+        } else {
+            self.createdAt = DateFormatting.isoString()
+        }
+    }
+}
+
+public struct ParallaxStoryGenerateResponse: Codable, Sendable {
+    public let report: WhitePaperReport
+    public let status: String
+    public let variantId: String?
+    public let cached: Bool?
+
+    public init(
+        report: WhitePaperReport,
+        status: String,
+        variantId: String? = nil,
+        cached: Bool? = nil
+    ) {
+        self.report = report
+        self.status = status
+        self.variantId = variantId
+        self.cached = cached
     }
 }
 
@@ -1851,6 +2112,19 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var videoError: String?
     public var videoVariants: [VideoVariant]?
     public var exportedVideoAt: String?
+    public var parallaxStoryStatus: String?
+    public var parallaxStoryProgress: Int?
+    public var parallaxStoryStage: String?
+    public var parallaxStoryStyle: String?
+    public var parallaxStoryThemeId: String?
+    public var parallaxStoryTitle: String?
+    public var parallaxStorySceneCount: Int?
+    public var parallaxStoryLayerCount: Int?
+    public var parallaxStoryThumbnailAssetId: String?
+    public var parallaxStoryActiveVariantId: String?
+    public var parallaxStoryError: String?
+    public var parallaxStoryVariants: [ParallaxStoryVariant]?
+    public var exportedParallaxStoryAt: String?
     public var shareToken: String?
     public var shareUrl: String?
     public var shareExpiresAt: String?
@@ -1963,6 +2237,19 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         videoError: String? = nil,
         videoVariants: [VideoVariant]? = nil,
         exportedVideoAt: String? = nil,
+        parallaxStoryStatus: String? = nil,
+        parallaxStoryProgress: Int? = nil,
+        parallaxStoryStage: String? = nil,
+        parallaxStoryStyle: String? = nil,
+        parallaxStoryThemeId: String? = nil,
+        parallaxStoryTitle: String? = nil,
+        parallaxStorySceneCount: Int? = nil,
+        parallaxStoryLayerCount: Int? = nil,
+        parallaxStoryThumbnailAssetId: String? = nil,
+        parallaxStoryActiveVariantId: String? = nil,
+        parallaxStoryError: String? = nil,
+        parallaxStoryVariants: [ParallaxStoryVariant]? = nil,
+        exportedParallaxStoryAt: String? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
@@ -2074,6 +2361,19 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.videoError = videoError
         self.videoVariants = videoVariants
         self.exportedVideoAt = exportedVideoAt
+        self.parallaxStoryStatus = parallaxStoryStatus
+        self.parallaxStoryProgress = parallaxStoryProgress
+        self.parallaxStoryStage = parallaxStoryStage
+        self.parallaxStoryStyle = parallaxStoryStyle
+        self.parallaxStoryThemeId = parallaxStoryThemeId
+        self.parallaxStoryTitle = parallaxStoryTitle
+        self.parallaxStorySceneCount = parallaxStorySceneCount
+        self.parallaxStoryLayerCount = parallaxStoryLayerCount
+        self.parallaxStoryThumbnailAssetId = parallaxStoryThumbnailAssetId
+        self.parallaxStoryActiveVariantId = parallaxStoryActiveVariantId
+        self.parallaxStoryError = parallaxStoryError
+        self.parallaxStoryVariants = parallaxStoryVariants
+        self.exportedParallaxStoryAt = exportedParallaxStoryAt
         self.shareToken = shareToken
         self.shareUrl = shareUrl
         self.shareExpiresAt = shareExpiresAt
@@ -2152,6 +2452,33 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
 
     public var isGeneratingVideo: Bool {
         videoStatus?.isInProgress == true
+    }
+
+    public var activeParallaxStoryVariant: ParallaxStoryVariant? {
+        let variants = parallaxStoryVariants ?? []
+        guard !variants.isEmpty else { return nil }
+        if let activeId = parallaxStoryActiveVariantId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeId.isEmpty,
+           let matched = variants.first(where: { $0.id == activeId }) {
+            return matched
+        }
+        return variants.last
+    }
+
+    public var hasParallaxStory: Bool {
+        let variants = parallaxStoryVariants ?? []
+        if !variants.isEmpty {
+            return true
+        }
+        return parallaxStoryStatus == WhitePaperParallaxStoryStatus.completed.rawValue
+    }
+
+    public var isParallaxStoryRunning: Bool {
+        guard let raw = parallaxStoryStatus,
+              let parsed = WhitePaperParallaxStoryStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
     }
 
     public var resolvedVideoVariants: [VideoVariant] {
@@ -2562,6 +2889,8 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var videoDurationSeconds: Int?
     public var videoDriveUrl: String?
     public var videoVariantCount: Int?
+    public var parallaxStoryStatus: String?
+    public var parallaxStoryCount: Int?
     public var userSourceCount: Int?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
@@ -2636,6 +2965,8 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         videoDurationSeconds: Int? = nil,
         videoDriveUrl: String? = nil,
         videoVariantCount: Int? = nil,
+        parallaxStoryStatus: String? = nil,
+        parallaxStoryCount: Int? = nil,
         userSourceCount: Int? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
@@ -2709,6 +3040,8 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.videoDurationSeconds = videoDurationSeconds
         self.videoDriveUrl = videoDriveUrl
         self.videoVariantCount = videoVariantCount
+        self.parallaxStoryStatus = parallaxStoryStatus
+        self.parallaxStoryCount = parallaxStoryCount
         self.userSourceCount = userSourceCount
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
@@ -2762,6 +3095,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             || isGeneratingGoogleSheet
             || isGeneratingInfographic
             || isGeneratingVideo
+            || isGeneratingParallaxStory
             || isGeneratingFullAudio
     }
 
@@ -2779,6 +3113,21 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
 
     public var isGeneratingVideo: Bool {
         videoStatus?.isInProgress == true
+    }
+
+    public var hasCompletedParallaxStory: Bool {
+        if parallaxStoryStatus == WhitePaperParallaxStoryStatus.completed.rawValue {
+            return true
+        }
+        return (parallaxStoryCount ?? 0) > 0
+    }
+
+    public var isGeneratingParallaxStory: Bool {
+        guard let raw = parallaxStoryStatus,
+              let parsed = WhitePaperParallaxStoryStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
     }
 
     public var formattedVideoDuration: String? {
@@ -2835,6 +3184,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             || hasCompletedGoogleSheet || isGeneratingGoogleSheet
             || hasCompletedInfographic || isGeneratingInfographic
             || hasCompletedVideo || isGeneratingVideo
+            || hasCompletedParallaxStory || isGeneratingParallaxStory
             || hasCompletedGoogleDoc
             || hasCompletedFullAudio || isGeneratingFullAudio
     }
@@ -2912,6 +3262,15 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         if videoVarCount > 0 {
             self.videoVariantCount = videoVarCount
         }
+        if let storyStatus = report.parallaxStoryStatus {
+            self.parallaxStoryStatus = storyStatus
+        }
+        let storyVariants = report.parallaxStoryVariants ?? []
+        if !storyVariants.isEmpty {
+            self.parallaxStoryCount = storyVariants.count
+        } else if report.hasParallaxStory && (self.parallaxStoryCount ?? 0) == 0 {
+            self.parallaxStoryCount = 1
+        }
         if let srcCount = report.userSources?.count, srcCount > 0 {
             self.userSourceCount = srcCount
         }
@@ -2967,6 +3326,8 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         videoDurationSeconds = nil
         videoDriveUrl = nil
         videoVariantCount = nil
+        parallaxStoryStatus = nil
+        parallaxStoryCount = nil
         userSourceCount = nil
         fullAudioStatus = nil
         fullAudioProgress = nil
@@ -3014,6 +3375,9 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var videoDriveUrl: String?
     public var videoReportId: String?
     public var videoVariantCount: Int?
+    public var parallaxStoryStatus: String?
+    public var parallaxStoryCount: Int?
+    public var parallaxStoryReportId: String?
     public var googleDocUrl: String?
     public var googleDocVariantCount: Int?
     public var fullAudioStatus: WhitePaperAudioStatus?
@@ -3045,6 +3409,9 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         videoDriveUrl: String? = nil,
         videoReportId: String? = nil,
         videoVariantCount: Int? = nil,
+        parallaxStoryStatus: String? = nil,
+        parallaxStoryCount: Int? = nil,
+        parallaxStoryReportId: String? = nil,
         googleDocUrl: String? = nil,
         googleDocVariantCount: Int? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
@@ -3075,6 +3442,9 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.videoDriveUrl = videoDriveUrl
         self.videoReportId = videoReportId
         self.videoVariantCount = videoVariantCount
+        self.parallaxStoryStatus = parallaxStoryStatus
+        self.parallaxStoryCount = parallaxStoryCount
+        self.parallaxStoryReportId = parallaxStoryReportId
         self.googleDocUrl = googleDocUrl
         self.googleDocVariantCount = googleDocVariantCount
         self.fullAudioStatus = fullAudioStatus
@@ -3146,6 +3516,21 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         fullAudioStatus == .completed
     }
 
+    public var hasCompletedParallaxStory: Bool {
+        if parallaxStoryStatus == WhitePaperParallaxStoryStatus.completed.rawValue {
+            return true
+        }
+        return (parallaxStoryCount ?? 0) > 0
+    }
+
+    public var isGeneratingParallaxStory: Bool {
+        guard let raw = parallaxStoryStatus,
+              let parsed = WhitePaperParallaxStoryStatus(rawValue: raw) else {
+            return false
+        }
+        return parsed.isActive
+    }
+
     public var isGeneratingAudio: Bool {
         fullAudioStatus?.isInProgress == true
     }
@@ -3162,6 +3547,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             || hasCompletedSheet || isGeneratingSheet
             || hasCompletedInfographic || isGeneratingInfographic
             || hasCompletedVideo || isGeneratingVideo
+            || hasCompletedParallaxStory || isGeneratingParallaxStory
             || hasCompletedDoc
             || hasCompletedAudio || isGeneratingAudio
     }
@@ -3172,6 +3558,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         if hasCompletedSheet || isGeneratingSheet { count += 1 }
         if hasCompletedInfographic || isGeneratingInfographic { count += 1 }
         if hasCompletedVideo || isGeneratingVideo { count += 1 }
+        if hasCompletedParallaxStory || isGeneratingParallaxStory { count += 1 }
         if hasCompletedDoc { count += 1 }
         if hasCompletedAudio || isGeneratingAudio { count += 1 }
         return count
@@ -3185,6 +3572,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         if hasCompletedSheet || isGeneratingSheet { tokens.append("sheet sheets spreadsheet table") }
         if hasCompletedInfographic || isGeneratingInfographic { tokens.append("infographic poster visual chart") }
         if hasCompletedVideo || isGeneratingVideo { tokens.append("video overview explainer cinematic mp4") }
+        if hasCompletedParallaxStory || isGeneratingParallaxStory { tokens.append("parallax story 2.5d") }
         if hasCompletedDoc { tokens.append("docs doc google") }
         if hasCompletedAudio || isGeneratingAudio { tokens.append("audio audiobook podcast") }
         let haystack = tokens.joined(separator: " ")
@@ -3400,6 +3788,25 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             audioReportId = nil
         }
 
+        let storyStatus: String?
+        let storyCount: Int?
+        let storyReportId: String?
+        if let primary = primaryReport,
+           primary.isParallaxStoryRunning || primary.hasParallaxStory {
+            storyStatus = primary.parallaxStoryStatus ?? (primary.hasParallaxStory ? WhitePaperParallaxStoryStatus.completed.rawValue : nil)
+            let variantCount = primary.parallaxStoryVariants?.count ?? 0
+            storyCount = variantCount > 0 ? variantCount : (item.parallaxStoryCount ?? (primary.hasParallaxStory ? 1 : nil))
+            storyReportId = primary.id
+        } else if item.isGeneratingParallaxStory || item.hasCompletedParallaxStory {
+            storyStatus = item.parallaxStoryStatus
+            storyCount = item.parallaxStoryCount
+            storyReportId = primaryReport?.id ?? item.whitePaperId
+        } else {
+            storyStatus = nil
+            storyCount = nil
+            storyReportId = nil
+        }
+
         return ResearchArtifactSummary(
             googleSlidesUrl: slidesUrl,
             googleSlidesStatus: slidesStatus,
@@ -3423,6 +3830,9 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             videoDriveUrl: vidDriveUrl,
             videoReportId: vidReportId,
             videoVariantCount: vidVarCount,
+            parallaxStoryStatus: storyStatus,
+            parallaxStoryCount: storyCount,
+            parallaxStoryReportId: storyReportId,
             googleDocUrl: docUrl,
             googleDocVariantCount: docVarCount,
             fullAudioStatus: audioStatus,
@@ -3649,6 +4059,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
     public var includeSlidesLink: Bool
     public var includeAudio: Bool
     public var includeVideo: Bool?
+    public var includeParallaxStory: Bool?
     public var shareUrl: String?
 
     public init(
@@ -3661,6 +4072,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         includeSlidesLink: Bool = true,
         includeAudio: Bool = true,
         includeVideo: Bool? = nil,
+        includeParallaxStory: Bool? = nil,
         shareUrl: String? = nil
     ) {
         self.token = token
@@ -3672,6 +4084,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         self.includeSlidesLink = includeSlidesLink
         self.includeAudio = includeAudio
         self.includeVideo = includeVideo
+        self.includeParallaxStory = includeParallaxStory
         self.shareUrl = shareUrl
     }
 }

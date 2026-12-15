@@ -23,6 +23,7 @@ struct ActionItemCard: View {
 
     private static let infographicIndigo = Color(red: 0.42, green: 0.30, blue: 0.84)
     private static let videoRose = Color(red: 0.78, green: 0.22, blue: 0.44)
+    private static let parallaxStoryIndigo = Color(red: 0.44, green: 0.30, blue: 0.86)
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
@@ -367,12 +368,65 @@ struct ActionItemCard: View {
                 )
             }
             .buttonStyle(.plain)
+        } else {
+            let storyState = parallaxStoryDisplayState()
+            if summary.isGeneratingParallaxStory || item.isGeneratingParallaxStory || storyState.isRunning {
+                parallaxStoryProgressBanner(progress: storyState.progress, stage: storyState.stage)
+            }
         }
+    }
+
+    @inline(never)
+    private func parallaxStoryDisplayState() -> (isRunning: Bool, isCompleted: Bool, progress: Int?, stage: String?) {
+        guard let report = appModel?.parallaxStoryReport(for: item) else {
+            return (false, false, nil, nil)
+        }
+        return (
+            isRunning: report.isParallaxStoryRunning,
+            isCompleted: report.hasParallaxStory,
+            progress: report.parallaxStoryProgress,
+            stage: report.parallaxStoryStage
+        )
+    }
+
+    @ViewBuilder
+    private func parallaxStoryProgressBanner(progress: Int?, stage: String?) -> some View {
+        Button {
+            openResearchSheet()
+        } label: {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Self.parallaxStoryIndigo)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(stage ?? "Rendering 2.5D Parallax Story...")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text("Building in 2.5D Story Studio — tap to view live progress.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if let pct = progress {
+                    Text("\(pct)%")
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundStyle(Self.parallaxStoryIndigo)
+                }
+            }
+            .padding(11)
+            .background(Self.parallaxStoryIndigo.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Self.parallaxStoryIndigo.opacity(0.28), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
     private var statusPill: some View {
-        if isActionInFlight && !item.isWhitePaperGenerating && !item.isGeneratingGoogleSlides && !item.isGeneratingGoogleSheet && !item.isGeneratingInfographic && !item.isGeneratingVideo {
+        if isActionInFlight && !item.isWhitePaperGenerating && !item.isGeneratingGoogleSlides && !item.isGeneratingGoogleSheet && !item.isGeneratingInfographic && !item.isGeneratingVideo && !item.isGeneratingParallaxStory {
             HStack(spacing: 4) {
                 ProgressView()
                     .controlSize(.mini)
@@ -589,8 +643,11 @@ struct ActionItemCard: View {
     @ViewBuilder
     private var renderedArtifactsRow: some View {
         let summary = artifactSummary
+        let storyState = parallaxStoryDisplayState()
+        let isStoryRunning = item.isGeneratingParallaxStory || summary.isGeneratingParallaxStory || storyState.isRunning
+        let isStoryCompleted = !isStoryRunning && (item.hasCompletedParallaxStory || summary.hasCompletedParallaxStory || storyState.isCompleted)
         let userSourceCount = item.userSourceCount ?? 0
-        if summary.hasAnyArtifacts || userSourceCount > 0 {
+        if summary.hasAnyArtifacts || userSourceCount > 0 || isStoryRunning || isStoryCompleted {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     if userSourceCount > 0 {
@@ -811,6 +868,12 @@ struct ActionItemCard: View {
                         .accessibilityLabel("Open Video Overview for \(item.title)")
                     }
 
+                    parallaxStoryArtifactPill(
+                        isRunning: isStoryRunning,
+                        isCompleted: isStoryCompleted,
+                        progress: storyState.progress
+                    )
+
                     if summary.hasCompletedDoc,
                        let urlStr = summary.googleDocUrl,
                        let docURL = URL(string: urlStr) {
@@ -868,6 +931,56 @@ struct ActionItemCard: View {
                 }
                 .padding(.vertical, 1)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func parallaxStoryArtifactPill(
+        isRunning: Bool,
+        isCompleted: Bool,
+        progress: Int?
+    ) -> some View {
+        if isRunning {
+            Button {
+                openResearchSheet()
+            } label: {
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(Self.parallaxStoryIndigo)
+                    Text(progress.map { "Story \($0)%" } ?? "Story…")
+                }
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Self.parallaxStoryIndigo.opacity(0.14), in: Capsule())
+                .foregroundStyle(Self.parallaxStoryIndigo)
+                .overlay(
+                    Capsule().stroke(Self.parallaxStoryIndigo.opacity(0.28), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("2.5D Parallax Story rendering for \(item.title). Tap to view progress.")
+        } else if isCompleted {
+            Button {
+                openResearchSheet()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.3.layers.3d.top.filled")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("2.5D Story")
+                }
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Self.parallaxStoryIndigo.opacity(0.15), in: Capsule())
+                .foregroundStyle(Self.parallaxStoryIndigo)
+                .overlay(
+                    Capsule().stroke(Self.parallaxStoryIndigo.opacity(0.28), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open 2.5D Parallax Story for \(item.title)")
         }
     }
 
@@ -999,7 +1112,8 @@ struct ActionItemCard: View {
                 && !item.isGeneratingGoogleSlides
                 && !item.isGeneratingGoogleSheet
                 && !item.isGeneratingInfographic
-                && !item.isGeneratingVideo {
+                && !item.isGeneratingVideo
+                && !item.isGeneratingParallaxStory {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
@@ -1017,7 +1131,8 @@ struct ActionItemCard: View {
                 && !item.isGeneratingGoogleSlides
                 && !item.isGeneratingGoogleSheet
                 && !item.isGeneratingInfographic
-                && !item.isGeneratingVideo {
+                && !item.isGeneratingVideo
+                && !item.isGeneratingParallaxStory {
                 Button(action: onApprove) {
                     Label(primaryApproveLabel, systemImage: primaryApproveIcon)
                     .font(.caption.weight(.semibold))

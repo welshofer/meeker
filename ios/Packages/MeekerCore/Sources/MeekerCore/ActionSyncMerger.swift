@@ -485,6 +485,9 @@ public enum ActionSyncMerger {
             if item.hasCompletedVideo || item.isGeneratingVideo {
                 artifactKeywords.append("video overview explainer cinematic mp4")
             }
+            if item.hasCompletedParallaxStory || item.isGeneratingParallaxStory {
+                artifactKeywords.append("parallax story 2.5d")
+            }
             if item.hasCompletedGoogleDoc {
                 artifactKeywords.append("docs doc google")
             }
@@ -631,6 +634,8 @@ public enum ActionSyncMerger {
         if target.videoDurationSeconds == nil { target.videoDurationSeconds = fallback.videoDurationSeconds }
         if target.videoDriveUrl == nil { target.videoDriveUrl = fallback.videoDriveUrl }
         if target.videoVariantCount == nil { target.videoVariantCount = fallback.videoVariantCount }
+        if target.parallaxStoryStatus == nil { target.parallaxStoryStatus = fallback.parallaxStoryStatus }
+        if target.parallaxStoryCount == nil { target.parallaxStoryCount = fallback.parallaxStoryCount }
         if target.userSourceCount == nil { target.userSourceCount = fallback.userSourceCount }
         if target.fullAudioStatus == nil { target.fullAudioStatus = fallback.fullAudioStatus }
         if target.fullAudioProgress == nil { target.fullAudioProgress = fallback.fullAudioProgress }

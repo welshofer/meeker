@@ -124,6 +124,13 @@ import {
   startWhitePaperVideo,
 } from "./services/video-studio";
 import {
+  briefParallaxStoryReportIdForItem,
+  generateParallaxStoryForReport,
+  getAllowedStoryLayerAssetIds,
+  getParallaxStoryVariant,
+  renderParallaxStoryHTML,
+} from "./services/parallax-studio";
+import {
   SourceIngestionError,
   attachUserSourceToReport,
   deleteUserSourceFromReport,
@@ -382,7 +389,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.6.0",
+  version: "2.7.0",
   instanceId: SYNC_INSTANCE_ID,
   store: store.backend,
   assetStorageBackend: (process.env.RESEARCH_STORAGE_BUCKET || "").trim() ? "gcs" : "firestore_chunked",
@@ -408,7 +415,7 @@ app.get("/api/visual-themes", (_req, res) => {
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.6.0",
+    version: "2.7.0",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -660,6 +667,118 @@ app.get("/r/:token/video/captions.vtt", async (req, res) => {
     res.status(200).send(blob.data);
   } catch (err: any) {
     console.warn("[share-reader] Video captions failed:", err?.message || err);
+    res.status(500).end();
+  }
+});
+
+app.get("/r/:token/story", async (req, res) => {
+  const ipKey = `share:${String(req.headers["x-forwarded-for"] || req.ip || "anon").split(",")[0].trim()}`;
+  const rl = shareReaderLimiter.consume(ipKey);
+  if (!rl.allowed) {
+    res.setHeader("Retry-After", String(rl.retryAfterSeconds));
+    res.status(429).send("Too many requests — please try again shortly.");
+    return;
+  }
+
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).send("Shared 2.5D story not found or link expired.");
+    return;
+  }
+
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeParallaxStory === false) {
+      res.status(404).send("This shared 2.5D story link has expired or been revoked.");
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).send("Shared 2.5D story is no longer available.");
+      return;
+    }
+    const variant = getParallaxStoryVariant(report);
+    if (!variant) {
+      res.status(404).send("2.5D Parallax Story is not available for this report.");
+      return;
+    }
+
+    const nonce = crypto.randomBytes(16).toString("base64");
+    const html = renderParallaxStoryHTML({
+      report,
+      variant,
+      layerUrlForAsset: (assetId) =>
+        `/r/${encodeURIComponent(token)}/story/layer/${encodeURIComponent(assetId)}`,
+      cspNonce: nonce,
+      backUrl: `/r/${encodeURIComponent(token)}`,
+    });
+
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Content-Security-Policy",
+      `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+    );
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.status(200).send(html);
+  } catch (err: any) {
+    console.warn("[share-reader] 2.5D story render failed:", err?.message || err);
+    res.status(500).send("Could not render shared 2.5D story.");
+  }
+});
+
+app.get("/r/:token/story/layer/:assetId", async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).end();
+    return;
+  }
+
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeParallaxStory === false) {
+      res.status(404).end();
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.status !== "completed") {
+      res.status(404).end();
+      return;
+    }
+    const variant = getParallaxStoryVariant(report);
+    if (!variant) {
+      res.status(404).end();
+      return;
+    }
+
+    const rawAssetId = String(req.params.assetId || "").trim();
+    const assetId = safeSeg(rawAssetId, "");
+    if (!assetId || assetId !== rawAssetId || !getAllowedStoryLayerAssetIds(variant).has(assetId)) {
+      res.status(404).end();
+      return;
+    }
+
+    const descriptor = await store.openWhitePaperAssetStream(shareLink.userId, shareLink.reportId, assetId);
+    if (!descriptor || !descriptor.byteSize) {
+      res.status(404).end();
+      return;
+    }
+
+    const isJpeg = assetId.endsWith("-scene");
+    await streamAssetDescriptor(req, res, descriptor, {
+      defaultMimeType: isJpeg ? "image/jpeg" : "image/png",
+      cacheControl: "public, max-age=3600",
+      disposition: "inline",
+      extraHeaders: {
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  } catch (err: any) {
+    console.warn("[share-reader] 2.5D story layer stream failed:", err?.message || err);
     res.status(500).end();
   }
 });
@@ -1291,6 +1410,7 @@ const CreateShareLinkSchema = z.object({
   includeSlidesLink: z.boolean().optional(),
   includeAudio: z.boolean().optional(),
   includeVideo: z.boolean().optional(),
+  includeParallaxStory: z.boolean().optional(),
   regenerate: z.boolean().optional(),
 });
 
@@ -1310,6 +1430,7 @@ api.post("/research/reports/:reportId/share", aiRateLimit, async (req, res) => {
       includeSlidesLink: data.includeSlidesLink,
       includeAudio: data.includeAudio,
       includeVideo: data.includeVideo,
+      includeParallaxStory: data.includeParallaxStory,
       regenerate: data.regenerate,
     });
     res.status(200).json({ ok: true, shareLink: link });
@@ -1953,7 +2074,7 @@ api.get("/research/reports/:reportId/infographic/image", async (req, res) => {
 // ---- Video Studio (Explainer & Cinematic Veo 3.1 Hybrid MP4) ---------------
 
 const VideoJobSchema = z.object({
-  mode: z.enum(["explainer", "cinematic"]).optional(),
+  mode: z.enum(["explainer", "parallax", "cinematic"]).optional(),
   aspectRatio: z.enum(["landscape", "portrait"]).optional(),
   narrationFormat: z.enum(["two_host", "narrator"]).optional(),
   burnCaptions: z.boolean().optional(),
@@ -1968,7 +2089,7 @@ const VideoJobSchema = z.object({
 
 const StandaloneVideoSchema = z.object({
   query: z.string().min(2).max(MAX_QUERY_CHARS),
-  mode: z.enum(["explainer", "cinematic"]).optional(),
+  mode: z.enum(["explainer", "parallax", "cinematic"]).optional(),
   aspectRatio: z.enum(["landscape", "portrait"]).optional(),
   narrationFormat: z.enum(["two_host", "narrator"]).optional(),
   burnCaptions: z.boolean().optional(),
@@ -2023,10 +2144,17 @@ api.post("/research/video", aiRateLimit, async (req, res) => {
   const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
   try {
     const prefs = await store.getPreferences(userId).catch(() => null);
-    const mode = normalizeVideoProductionMode(data.mode ?? prefs?.defaultVideoMode);
+    const rawStandaloneMode = data.mode ?? prefs?.defaultVideoMode;
+    const mode = rawStandaloneMode === "parallax"
+      ? "parallax"
+      : normalizeVideoProductionMode(rawStandaloneMode);
     const aspectRatio = normalizeVideoAspectRatio(data.aspectRatio ?? prefs?.defaultVideoAspectRatio);
     const narrationFormat = normalizeVideoNarrationFormat(data.narrationFormat, mode);
-    const modeLabel = mode === "cinematic" ? "Cinematic Video (Veo 3.1)" : "Explainer Video";
+    const modeLabel = mode === "cinematic"
+      ? "Cinematic Video (Veo 3.1)"
+      : mode === "parallax"
+        ? "2.5D Parallax Video"
+        : "Explainer Video";
     const now = new Date().toISOString();
     const actionItemId = data.actionItemId
       ? safeSeg(data.actionItemId, `vid_${crypto.randomUUID().slice(0, 12)}`)
@@ -2173,7 +2301,7 @@ api.get("/research/reports/:reportId/video/thumbnail", async (req, res) => {
 
 const RefineVideoSchema = z.object({
   instructions: z.string().min(3).max(1500),
-  mode: z.enum(["explainer", "cinematic"]).optional(),
+  mode: z.enum(["explainer", "parallax", "cinematic"]).optional(),
   aspectRatio: z.enum(["landscape", "portrait"]).optional(),
   narrationFormat: z.enum(["two_host", "narrator"]).optional(),
   burnCaptions: z.boolean().optional(),
@@ -2218,6 +2346,166 @@ api.post("/research/reports/:reportId/video/refine", aiRateLimit, async (req, re
   }
 });
 
+// ---- 2.5D Parallax & Native Alpha Studio -----------------------------------
+
+const ParallaxStoryJobSchema = z.object({
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  visualThemeId: z.string().max(64).optional(),
+  visualTheme: z.string().max(64).optional(),
+  forceRegenerate: z.boolean().optional(),
+  force: z.boolean().optional(),
+  sceneCount: z.number().int().min(3).max(5).optional(),
+  fallbackReport: FallbackWhitePaperSchema.optional(),
+});
+
+api.post("/research/reports/:reportId/story", aiRateLimit, async (req, res) => {
+  const data = parseOr400(ParallaxStoryJobSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const existing = await store.getWhitePaperReport(userId, reportId);
+    if (!existing && data.fallbackReport) {
+      const now = new Date().toISOString();
+      const fb = data.fallbackReport;
+      const words = fb.wordCount || Math.max(1, fb.markdown.trim().split(/\s+/).filter(Boolean).length);
+      await store.upsertWhitePaperReport({
+        id: reportId,
+        userId,
+        actionItemId: fb.actionItemId || "",
+        query: fb.query || fb.title,
+        title: fb.title,
+        subtitle: fb.subtitle,
+        abstract: fb.abstract || fb.title,
+        keyMetrics: fb.keyMetrics,
+        markdown: fb.markdown,
+        sources: fb.sources || [],
+        assets: [],
+        style: fb.style || data.style || "editorial",
+        engine: "parallax-story-fallback",
+        status: "completed",
+        stageLabel: "Complete",
+        progressPercent: 100,
+        wordCount: words,
+        estimatedReadMinutes: fb.estimatedReadMinutes || Math.max(1, Math.round(words / 220)),
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    const result = await generateParallaxStoryForReport({
+      store,
+      userId,
+      reportId,
+      style: data.style,
+      visualThemeId: data.visualThemeId || data.visualTheme,
+      forceRegenerate: data.forceRegenerate ?? data.force,
+      sceneCount: data.sceneCount,
+    });
+    const httpStatus = result.cached || result.status === "completed" ? 200 : 202;
+    res.status(httpStatus).json({
+      ok: true,
+      report: result.report,
+      status: result.status,
+      variantId: result.variantId,
+      cached: Boolean(result.cached),
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start 2.5D Parallax Story Studio");
+    console.warn(`[parallax-studio] Failed for ${reportId} (user=${userId}):`, msg);
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.get("/research/reports/:reportId/story/html", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
+    ? req.query.variantId.trim()
+    : undefined;
+  const localAssets = req.query.localAssets === "1" || req.query.localAssets === "true";
+
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "White paper report not found" });
+    return;
+  }
+  const variant = getParallaxStoryVariant(report, variantId);
+  if (!variant) {
+    res.status(404).json({ error: "2.5D Parallax Story has not been generated for this report" });
+    return;
+  }
+
+  const nonce = crypto.randomBytes(16).toString("base64");
+  const layerUrlForAsset = (assetId: string, isOpaqueScene: boolean): string => {
+    if (localAssets) {
+      const safeAssetId = safeSeg(assetId, "layer");
+      return `layers/${safeAssetId}.${isOpaqueScene ? "jpg" : "png"}`;
+    }
+    return `/api/research/reports/${encodeURIComponent(reportId)}/story/layer/${encodeURIComponent(assetId)}`;
+  };
+
+  const html = renderParallaxStoryHTML({
+    report,
+    variant,
+    layerUrlForAsset,
+    cspNonce: nonce,
+    embeddedIOS: localAssets,
+  });
+
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader(
+    "Content-Security-Policy",
+    `default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+  );
+  res.status(200).send(html);
+});
+
+api.get("/research/reports/:reportId/story/layer/:assetId", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const rawAssetId = String(req.params.assetId || "").trim();
+  const assetId = safeSeg(rawAssetId, "");
+  if (!assetId || assetId !== rawAssetId) {
+    res.status(404).json({ error: "Story layer asset not found" });
+    return;
+  }
+
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "White paper report not found" });
+    return;
+  }
+
+  const allowedAssets = new Set<string>();
+  for (const variant of report.parallaxStoryVariants || []) {
+    for (const allowedId of getAllowedStoryLayerAssetIds(variant)) {
+      allowedAssets.add(allowedId);
+    }
+  }
+  if (!allowedAssets.has(assetId)) {
+    res.status(404).json({ error: "Story layer asset not found" });
+    return;
+  }
+
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, assetId);
+  if (!descriptor || !descriptor.byteSize) {
+    res.status(404).json({ error: "Story layer asset has not been generated yet" });
+    return;
+  }
+
+  const isJpeg = assetId.endsWith("-scene");
+  await streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: isJpeg ? "image/jpeg" : "image/png",
+    cacheControl: "private, max-age=604800, immutable",
+    disposition: "inline",
+    extraHeaders: { "X-Content-Type-Options": "nosniff" },
+  });
+});
+
 // ---- Bring Your Own Sources (BYOS: URL, YouTube, PDF, Image, Text) ---------
 
 const IngestSourceSchema = z.object({
@@ -2229,17 +2517,24 @@ const IngestSourceSchema = z.object({
   text: z.string().max(120_000).optional(),
   title: z.string().max(300).optional(),
   instructions: z.string().max(1_500).optional(),
+  autoLaunchArtifact: z.enum(["research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story", "audio"]).optional(),
+  visualThemeId: z.string().max(64).optional(),
 });
 
 api.post("/sources/ingest", aiRateLimit, async (req, res) => {
   const data = parseOr400(IngestSourceSchema, req.body || {}, res);
   if (!data) return;
-  const { userId } = getAuthContext(req);
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const publicBaseUrl = resolvePublicBaseUrl(req.headers, { protocol: req.protocol });
   try {
     const result = await ingestUserSourceToNewResearch({
       store,
       userId,
       input: data,
+      autoLaunchArtifact: data.autoLaunchArtifact,
+      visualThemeId: data.visualThemeId,
+      googleAccessToken,
+      publicBaseUrl,
     });
     res.status(201).json({ ok: true, ...result });
   } catch (error: any) {
@@ -3002,6 +3297,74 @@ async function executeActionItemRecord(
         return await store.getActionItem(item.userId, item.id);
       }
 
+      if (effectiveArtifact === "parallax_story" && (!item.parallaxStoryStatus || item.parallaxStoryStatus === "failed" || isRetry)) {
+        const prefs = await store.getPreferences(item.userId).catch(() => null);
+        const reportId = item.whitePaperId || briefParallaxStoryReportIdForItem(item.id);
+        let targetReport = await store.getWhitePaperReport(item.userId, reportId).catch(() => null);
+        if (!targetReport) {
+          let condensed = item.condensedAnswer || "";
+          let detailed = item.detailedAnswer || "";
+          let sources = item.sources || [];
+          if ((detailed || condensed).trim().length < 80) {
+            const response = await askAgent(
+              groundedSearcher,
+              buildResearchPrompt(item.title, researchDepth),
+              { userId: item.userId },
+            );
+            const check = await isDeletedOrUndone();
+            if (check.aborted) return check.latest;
+            const rawSources = extractUniqueGroundingSources(response.grounding);
+            sources = await resolveGroundingSources(rawSources, 12);
+            const split = splitTiers(response.text || "");
+            condensed = split.condensed;
+            detailed = split.inDepth;
+          }
+          const markdown = [
+            `# ${item.title}`,
+            condensed ? `## Executive Summary\n${condensed}` : "",
+            detailed,
+          ].filter(Boolean).join("\n\n").padEnd(48, " ");
+          const words = Math.max(1, markdown.trim().split(/\s+/).filter(Boolean).length);
+          const nowIso = new Date().toISOString();
+          targetReport = await store.upsertWhitePaperReport({
+            id: reportId,
+            userId: item.userId,
+            actionItemId: item.id,
+            query: item.title,
+            title: item.title,
+            abstract: condensed || item.title,
+            markdown,
+            sources,
+            assets: [],
+            style: prefs?.reportStyle || "editorial",
+            engine: "parallax-story-grounded",
+            status: "completed",
+            stageLabel: "Complete",
+            progressPercent: 100,
+            wordCount: words,
+            estimatedReadMinutes: Math.max(1, Math.round(words / 220)),
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          await store.updateActionItem(item.userId, item.id, {
+            status: "completed",
+            whitePaperId: reportId,
+            condensedAnswer: condensed || undefined,
+            detailedAnswer: detailed || undefined,
+            sources,
+            error: undefined,
+          });
+        }
+        await generateParallaxStoryForReport({
+          store,
+          userId: item.userId,
+          reportId: targetReport.id,
+          style: prefs?.reportStyle,
+          forceRegenerate: isRetry || item.parallaxStoryStatus === "failed",
+        });
+        return await store.getActionItem(item.userId, item.id);
+      }
+
       if (effectiveArtifact === "whitepaper" && (!item.whitePaperId || isRetry)) {
         const prefs = await store.getPreferences(item.userId).catch(() => null);
         const started = await startWhitePaperJob({
@@ -3283,6 +3646,8 @@ api.patch("/actions/:id", async (req, res) => {
               videoDurationSeconds: undefined,
               videoDriveUrl: undefined,
               videoVariantCount: undefined,
+              parallaxStoryStatus: undefined,
+              parallaxStoryCount: undefined,
               fullAudioStatus: undefined,
               fullAudioProgress: undefined,
               fullAudioDurationSeconds: undefined,
@@ -3302,6 +3667,7 @@ api.patch("/actions/:id", async (req, res) => {
       await store.deleteWhitePaperReport(userId, briefSheetReportIdForItem(existing.id)).catch(() => {});
       await store.deleteWhitePaperReport(userId, briefInfographicReportIdForItem(existing.id)).catch(() => {});
       await store.deleteWhitePaperReport(userId, briefVideoReportIdForItem(existing.id)).catch(() => {});
+      await store.deleteWhitePaperReport(userId, briefParallaxStoryReportIdForItem(existing.id)).catch(() => {});
     }
   }
 
@@ -3432,6 +3798,7 @@ api.delete("/actions/:id", async (req, res) => {
       await store.deleteWhitePaperReport(userId, briefSheetReportIdForItem(existing.id)).catch(() => {});
       await store.deleteWhitePaperReport(userId, briefInfographicReportIdForItem(existing.id)).catch(() => {});
       await store.deleteWhitePaperReport(userId, briefVideoReportIdForItem(existing.id)).catch(() => {});
+      await store.deleteWhitePaperReport(userId, briefParallaxStoryReportIdForItem(existing.id)).catch(() => {});
     }
   }
   await store.deleteActionItem(userId, req.params.id);
@@ -3518,6 +3885,7 @@ function isActionBackgroundJobActive(item: ActionItemRecord): boolean {
     (item.googleSheetStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.googleSheetStatus)) ||
     (item.infographicStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.infographicStatus)) ||
     (item.videoStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.videoStatus)) ||
+    (item.parallaxStoryStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.parallaxStoryStatus)) ||
     (item.fullAudioStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.fullAudioStatus))
   );
 }
@@ -3676,7 +4044,7 @@ const PreferencesPatchSchema = z.object({
   defaultSlidesThemeId: z.string().max(64).nullable().optional(),
   defaultDocThemeId: z.string().max(64).nullable().optional(),
   defaultVideoThemeId: z.string().max(64).nullable().optional(),
-  defaultVideoMode: z.enum(["explainer", "cinematic"]).optional(),
+  defaultVideoMode: z.enum(["explainer", "parallax", "cinematic"]).optional(),
   defaultVideoAspectRatio: z.enum(["landscape", "portrait"]).optional(),
   defaultVideoBurnCaptions: z.boolean().optional(),
   timeZone: z.string().optional(),

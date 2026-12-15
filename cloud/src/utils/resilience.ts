@@ -9,6 +9,7 @@ import type {
   WhitePaperAudioStatus,
   WhitePaperInfographicStatus,
   WhitePaperJobStatus,
+  WhitePaperParallaxStoryStatus,
   WhitePaperReport,
   WhitePaperSheetStatus,
   WhitePaperSlidesStatus,
@@ -458,7 +459,7 @@ export const STUDIO_RENDER_SEMAPHORE = new AsyncSemaphore(
 
 // ---- 3. Studio Job Registry, SIGTERM Shutdown & Stale-Job Reaper -----------
 
-export type StudioJobKind = "whitepaper" | "slides" | "sheet" | "infographic" | "video" | "audio";
+export type StudioJobKind = "whitepaper" | "slides" | "sheet" | "infographic" | "video" | "audio" | "parallax_story";
 
 export interface RegisteredStudioJob {
   kind: StudioJobKind;
@@ -482,6 +483,7 @@ const ALL_STUDIO_JOB_KINDS: readonly StudioJobKind[] = [
   "infographic",
   "video",
   "audio",
+  "parallax_story",
 ];
 
 const activeStudioJobs = new Map<string, RegisteredStudioJob>();
@@ -545,6 +547,7 @@ export function activeStudioJobSummary(): {
     infographic: 0,
     video: 0,
     audio: 0,
+    parallax_story: 0,
   };
   for (const job of activeStudioJobs.values()) {
     byKind[job.kind]++;
@@ -594,6 +597,10 @@ function isActiveAudioStatus(s?: WhitePaperAudioStatus): boolean {
   return s === "queued" || s === "synthesizing" || s === "encoding";
 }
 
+function isActiveParallaxStoryStatus(s?: WhitePaperParallaxStoryStatus): boolean {
+  return s === "queued" || s === "planning" || s === "rendering";
+}
+
 function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): boolean {
   switch (kind) {
     case "whitepaper":
@@ -608,6 +615,8 @@ function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): bool
       return isActiveVideoStatus(report.videoStatus);
     case "audio":
       return isActiveAudioStatus(report.fullAudioStatus);
+    case "parallax_story":
+      return isActiveParallaxStoryStatus(report.parallaxStoryStatus);
   }
 }
 
@@ -625,6 +634,8 @@ function isReportKindCompleted(report: WhitePaperReport, kind: StudioJobKind): b
       return report.videoStatus === "completed";
     case "audio":
       return report.fullAudioStatus === "completed";
+    case "parallax_story":
+      return report.parallaxStoryStatus === "completed";
   }
 }
 
@@ -642,6 +653,8 @@ function isItemKindActive(item: ActionItemRecord, kind: StudioJobKind): boolean 
       return isActiveVideoStatus(item.videoStatus);
     case "audio":
       return isActiveAudioStatus(item.fullAudioStatus);
+    case "parallax_story":
+      return isActiveParallaxStoryStatus(item.parallaxStoryStatus);
   }
 }
 
@@ -701,6 +714,14 @@ function applyFailureToReport(
         fullAudioError: errorMessage,
         updatedAt: nowIso,
       };
+    case "parallax_story":
+      return {
+        ...report,
+        parallaxStoryStatus: "failed",
+        parallaxStoryStage: stageLabel,
+        parallaxStoryError: errorMessage,
+        updatedAt: nowIso,
+      };
   }
 }
 
@@ -722,6 +743,8 @@ function buildActionItemFailurePatch(kind: StudioJobKind, errorMessage: string):
       return { videoStatus: "failed" };
     case "audio":
       return { fullAudioStatus: "failed" };
+    case "parallax_story":
+      return { parallaxStoryStatus: "failed" };
   }
 }
 
@@ -756,6 +779,10 @@ function candidateReportIdsForItemKind(item: ActionItemRecord, kind: StudioJobKi
       ids.push(`wp_${seg}`.slice(0, 64));
       break;
     case "audio":
+      ids.push(`wp_${seg}`.slice(0, 64));
+      break;
+    case "parallax_story":
+      ids.push(`wp_pstory_${seg}`.slice(0, 64));
       ids.push(`wp_${seg}`.slice(0, 64));
       break;
   }
@@ -1265,8 +1292,8 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       ...overrides,
     });
 
-    reportMap.set("wp_shut_1", makeReport("wp_shut_1", { actionItemId: "act_shut_1", status: "writing", googleSlidesStatus: "building" }));
-    itemMap.set("act_shut_1", makeItem("act_shut_1", { whitePaperId: "wp_shut_1", whitePaperStatus: "writing", googleSlidesStatus: "building" }));
+    reportMap.set("wp_shut_1", makeReport("wp_shut_1", { actionItemId: "act_shut_1", status: "writing", googleSlidesStatus: "building", parallaxStoryStatus: "rendering" }));
+    itemMap.set("act_shut_1", makeItem("act_shut_1", { whitePaperId: "wp_shut_1", whitePaperStatus: "writing", googleSlidesStatus: "building", parallaxStoryStatus: "rendering" }));
 
     const mockStore = {
       getWhitePaperReport: async (_uid: string, rid: string) => reportMap.get(rid) ?? null,
@@ -1298,24 +1325,37 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       reportId: "wp_shut_1",
       actionItemId: "act_shut_1",
     });
+    const regParallax = registerStudioJob({
+      kind: "parallax_story",
+      userId: "u_res",
+      reportId: "wp_shut_1",
+      actionItemId: "act_shut_1",
+    });
     regWp.touch();
     assert.equal(isStudioJobActiveLocally("whitepaper", "u_res", "wp_shut_1"), true);
-    assert.equal(activeStudioJobSummary().total, 2);
+    assert.equal(isStudioJobActiveLocally("parallax_story", "u_res", "wp_shut_1"), true);
+    assert.equal(activeStudioJobSummary().total, 3);
     assert.equal(activeStudioJobSummary().byKind.slides, 1);
+    assert.equal(activeStudioJobSummary().byKind.parallax_story, 1);
 
     const interrupted = await interruptActiveStudioJobsOnShutdown(mockStore, 2_000);
     unsubSync();
     regWp.finish();
     regSlides.finish();
+    regParallax.finish();
 
-    assert.equal(interrupted, 2);
+    assert.equal(interrupted, 3);
     assert.equal(activeStudioJobSummary().total, 0);
     assert.equal(reportMap.get("wp_shut_1")?.status, "failed");
     assert.equal(reportMap.get("wp_shut_1")?.error, SHUTDOWN_INTERRUPT_MESSAGE);
     assert.equal(reportMap.get("wp_shut_1")?.googleSlidesStatus, "failed");
     assert.equal(reportMap.get("wp_shut_1")?.googleSlidesError, SHUTDOWN_INTERRUPT_MESSAGE);
+    assert.equal(reportMap.get("wp_shut_1")?.parallaxStoryStatus, "failed");
+    assert.equal(reportMap.get("wp_shut_1")?.parallaxStoryStage, "Interrupted");
+    assert.equal(reportMap.get("wp_shut_1")?.parallaxStoryError, SHUTDOWN_INTERRUPT_MESSAGE);
     assert.equal(itemMap.get("act_shut_1")?.whitePaperStatus, "failed");
     assert.equal(itemMap.get("act_shut_1")?.googleSlidesStatus, "failed");
+    assert.equal(itemMap.get("act_shut_1")?.parallaxStoryStatus, "failed");
     assert.ok(syncedEvents.some(e => e.type === "report_update"));
     assert.ok(syncedEvents.some(e => e.type === "action_upsert"));
 
@@ -1427,6 +1467,23 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(healedSingle.fullAudioStatus, "failed");
     assert.equal(healedSingle.fullAudioError, STALE_JOB_REAP_MESSAGE);
 
+    // Verify single-report reaper heals orphaned >12m parallax_story job cleanly
+    const staleParallaxReport = makeReport("wp_single_pstory", {
+      actionItemId: "act_single_pstory",
+      parallaxStoryStatus: "planning",
+      updatedAt: stale15mIso,
+    });
+    itemMap.set("act_single_pstory", makeItem("act_single_pstory", { parallaxStoryStatus: "planning", updatedAt: stale15mIso }));
+    const healedParallax = await reapStaleStudioReport({
+      store: mockStore,
+      userId: "u_res",
+      report: staleParallaxReport,
+      nowMs,
+    });
+    assert.equal(healedParallax.parallaxStoryStatus, "failed");
+    assert.equal(healedParallax.parallaxStoryStage, "Interrupted");
+    assert.equal(healedParallax.parallaxStoryError, STALE_JOB_REAP_MESSAGE);
+
     // Local active report MUST NOT be reaped by single-report reaper
     const untouchedLocalReport = await reapStaleStudioReport({
       store: mockStore,
@@ -1442,6 +1499,8 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(reportMap.get("wp_cine_stale")?.videoStatus, "failed");
     assert.equal(reportMap.get("wp_single_audio")?.fullAudioStatus, "failed");
     assert.equal(itemMap.get("act_single_audio")?.fullAudioStatus, "failed");
+    assert.equal(reportMap.get("wp_single_pstory")?.parallaxStoryStatus, "failed");
+    assert.equal(itemMap.get("act_single_pstory")?.parallaxStoryStatus, "failed");
 
     activeLocalReg.finish();
     assert.equal(activeStudioJobSummary().total, 0);

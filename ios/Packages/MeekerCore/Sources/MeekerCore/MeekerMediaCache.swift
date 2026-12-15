@@ -1,0 +1,328 @@
+import Foundation
+
+public enum ParallaxStoryCacheError: Error, LocalizedError, Equatable, Sendable {
+    case emptyHTML
+    case invalidLayerFileName(String)
+    case emptyLayerData(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyHTML:
+            return "Parallax story HTML payload is empty."
+        case .invalidLayerFileName(let name):
+            return "Invalid parallax story layer filename: \(name)"
+        case .emptyLayerData(let name):
+            return "Parallax story layer payload is empty: \(name)"
+        }
+    }
+}
+
+/// Persistent bounded-LRU local disk cache for 2.5D Parallax Story bundles (`index.html` + `layers/*`).
+///
+/// Designed so `WKWebView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)` renders offline
+/// at 120 Hz with zero authentication or CORS friction.
+///
+/// Foundation-only and thread-safe (`Sendable`) so it runs identically across iOS, macOS, and unit tests
+/// without conflicting with the iOS app target's UIKit-backed `MeekerMediaCache`.
+public final class ParallaxStoryCache: @unchecked Sendable {
+    public static let shared = ParallaxStoryCache()
+    public static let defaultMaxDiskBytes: Int64 = 150 * 1024 * 1024
+
+    private static let targetHeadroomRatio: Double = 0.80
+
+    public let rootDirectory: URL
+    public let maxDiskBytes: Int64
+
+    private let lock = NSLock()
+
+    public init(
+        rootDirectory: URL? = nil,
+        maxDiskBytes: Int64 = ParallaxStoryCache.defaultMaxDiskBytes
+    ) {
+        if let rootDirectory {
+            self.rootDirectory = rootDirectory
+        } else {
+            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            self.rootDirectory = base.appendingPathComponent("MeekerMediaCache", isDirectory: true)
+        }
+        self.maxDiskBytes = max(0, maxDiskBytes)
+    }
+
+    public var storiesRootDirectory: URL {
+        rootDirectory.appendingPathComponent("stories", isDirectory: true)
+    }
+
+    /// Returns the sanitized bundle directory `stories/<safeReportId>_<safeVariantId>/` under `rootDirectory`.
+    public func parallaxStoryDirectory(reportId: String, variantId: String) -> URL {
+        let safeReport = Self.sanitizeDirectorySegment(reportId, fallback: "report")
+        let safeVariant = Self.sanitizeDirectorySegment(variantId, fallback: "variant")
+        return storiesRootDirectory.appendingPathComponent("\(safeReport)_\(safeVariant)", isDirectory: true)
+    }
+
+    /// Returns the `layers/` subdirectory for a cached 2.5D Parallax Story bundle.
+    public func parallaxStoryLayersDirectory(reportId: String, variantId: String) -> URL {
+        parallaxStoryDirectory(reportId: reportId, variantId: variantId)
+            .appendingPathComponent("layers", isDirectory: true)
+    }
+
+    /// Returns the local `index.html` URL ONLY if `index.html` AND every file in `expectedLayerFiles`
+    /// exist inside `layers/` and are non-empty. Touches access timestamps on a hit to keep the bundle hot.
+    public func cachedParallaxStoryIndexURL(
+        reportId: String,
+        variantId: String,
+        expectedLayerFiles: [String]
+    ) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let bundleDir = parallaxStoryDirectory(reportId: reportId, variantId: variantId)
+        let indexURL = bundleDir.appendingPathComponent("index.html", isDirectory: false)
+        guard Self.isNonEmptyRegularFile(at: indexURL) else {
+            return nil
+        }
+
+        let layersDir = bundleDir.appendingPathComponent("layers", isDirectory: true)
+        for expected in expectedLayerFiles {
+            guard let safeName = Self.sanitizeLayerFileName(expected) else {
+                return nil
+            }
+            let layerURL = layersDir.appendingPathComponent(safeName, isDirectory: false)
+            guard Self.isNonEmptyRegularFile(at: layerURL) else {
+                return nil
+            }
+        }
+
+        let now = Date()
+        Self.touchAccessDate(at: indexURL, date: now)
+        Self.touchAccessDate(at: bundleDir, date: now)
+        return indexURL
+    }
+
+    /// Atomically writes `layers/<fileName>` and `index.html`, touches access timestamps, enforces
+    /// the bounded-LRU disk budget, and returns the local `index.html` URL.
+    @discardableResult
+    public func writeParallaxStoryBundle(
+        reportId: String,
+        variantId: String,
+        htmlData: Data,
+        layers: [(fileName: String, data: Data)]
+    ) throws -> URL {
+        guard !htmlData.isEmpty else {
+            throw ParallaxStoryCacheError.emptyHTML
+        }
+
+        var validatedLayers: [(safeName: String, data: Data)] = []
+        validatedLayers.reserveCapacity(layers.count)
+        for entry in layers {
+            guard let safeName = Self.sanitizeLayerFileName(entry.fileName) else {
+                throw ParallaxStoryCacheError.invalidLayerFileName(entry.fileName)
+            }
+            guard !entry.data.isEmpty else {
+                throw ParallaxStoryCacheError.emptyLayerData(entry.fileName)
+            }
+            validatedLayers.append((safeName: safeName, data: entry.data))
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        let fm = FileManager.default
+        let bundleDir = parallaxStoryDirectory(reportId: reportId, variantId: variantId)
+        let layersDir = bundleDir.appendingPathComponent("layers", isDirectory: true)
+        try fm.createDirectory(at: layersDir, withIntermediateDirectories: true)
+
+        for layer in validatedLayers {
+            let targetURL = layersDir.appendingPathComponent(layer.safeName, isDirectory: false)
+            try layer.data.write(to: targetURL, options: [.atomic])
+        }
+
+        let indexURL = bundleDir.appendingPathComponent("index.html", isDirectory: false)
+        try htmlData.write(to: indexURL, options: [.atomic])
+
+        let now = Date()
+        Self.touchAccessDate(at: indexURL, date: now)
+        Self.touchAccessDate(at: bundleDir, date: now)
+
+        evictStoriesIfNeededLocked(preserving: bundleDir)
+        return indexURL
+    }
+
+    /// Deletes a specific cached story bundle directory if present.
+    public func removeParallaxStory(reportId: String, variantId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let bundleDir = parallaxStoryDirectory(reportId: reportId, variantId: variantId)
+        try? FileManager.default.removeItem(at: bundleDir)
+    }
+
+    /// Manually runs the bounded-LRU story eviction pass against `maxDiskBytes`.
+    public func pruneStoriesIfNeeded() {
+        lock.lock()
+        defer { lock.unlock() }
+        evictStoriesIfNeededLocked(preserving: nil)
+    }
+
+    private func evictStoriesIfNeededLocked(preserving protectedDir: URL?) {
+        guard maxDiskBytes > 0 else { return }
+
+        let fm = FileManager.default
+        let storiesRoot = storiesRootDirectory
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: storiesRoot.path, isDirectory: &isDir), isDir.boolValue else {
+            return
+        }
+
+        guard let entries = try? fm.contentsOfDirectory(
+            at: storiesRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .contentAccessDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        struct StoryBundleEntry {
+            let directory: URL
+            let totalBytes: Int64
+            let lastUsedDate: Date
+        }
+
+        let protectedPath = protectedDir?.standardizedFileURL.path
+        var bundles: [StoryBundleEntry] = []
+        var totalBytes: Int64 = 0
+
+        for entryURL in entries {
+            guard let values = try? entryURL.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .contentAccessDateKey]),
+                  values.isDirectory == true else {
+                continue
+            }
+            let stats = Self.measureBundleDirectory(entryURL, directoryValues: values)
+            bundles.append(StoryBundleEntry(
+                directory: entryURL,
+                totalBytes: stats.totalBytes,
+                lastUsedDate: stats.lastUsedDate
+            ))
+            totalBytes += stats.totalBytes
+        }
+
+        guard totalBytes > maxDiskBytes else { return }
+
+        let targetBytes = Int64(Double(maxDiskBytes) * Self.targetHeadroomRatio)
+        bundles.sort { lhs, rhs in
+            if lhs.lastUsedDate != rhs.lastUsedDate {
+                return lhs.lastUsedDate < rhs.lastUsedDate
+            }
+            return lhs.directory.lastPathComponent < rhs.directory.lastPathComponent
+        }
+
+        for bundle in bundles {
+            guard totalBytes > targetBytes else { break }
+            if let protectedPath, bundle.directory.standardizedFileURL.path == protectedPath {
+                continue
+            }
+            do {
+                try fm.removeItem(at: bundle.directory)
+                totalBytes = max(0, totalBytes - bundle.totalBytes)
+            } catch {
+                // Best-effort eviction; continue to next oldest bundle.
+            }
+        }
+    }
+
+    private static func measureBundleDirectory(
+        _ directory: URL,
+        directoryValues: URLResourceValues
+    ) -> (totalBytes: Int64, lastUsedDate: Date) {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .fileSizeKey,
+            .totalFileAllocatedSizeKey,
+            .contentAccessDateKey,
+            .contentModificationDateKey,
+        ]
+
+        var totalBytes: Int64 = 0
+        var latestDate = maxDate(directoryValues.contentAccessDate, directoryValues.contentModificationDate) ?? .distantPast
+
+        if let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) {
+            while let item = enumerator.nextObject() as? URL {
+                guard let vals = try? item.resourceValues(forKeys: keys),
+                      vals.isRegularFile == true else {
+                    continue
+                }
+                let size = max(0, Int64(vals.fileSize ?? vals.totalFileAllocatedSize ?? 0))
+                totalBytes += size
+                if let fileDate = maxDate(vals.contentAccessDate, vals.contentModificationDate),
+                   fileDate > latestDate {
+                    latestDate = fileDate
+                }
+            }
+        }
+        return (totalBytes, latestDate)
+    }
+
+    private static func maxDate(_ lhs: Date?, _ rhs: Date?) -> Date? {
+        switch (lhs, rhs) {
+        case let (a?, b?): return max(a, b)
+        case let (a?, nil): return a
+        case let (nil, b?): return b
+        case (nil, nil): return nil
+        }
+    }
+
+    private static func isNonEmptyRegularFile(at url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize,
+              size > 0 else {
+            return false
+        }
+        return true
+    }
+
+    private static func touchAccessDate(at url: URL, date: Date) {
+        try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+    }
+
+    private static func sanitizeDirectorySegment(_ raw: String, fallback: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replaced = trimmed.replacingOccurrences(
+            of: #"[^A-Za-z0-9_-]"#,
+            with: "-",
+            options: .regularExpression
+        )
+        let collapsed = replaced
+            .replacingOccurrences(of: #"-{2,}"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
+        let clamped = String(collapsed.prefix(80))
+        return clamped.isEmpty ? fallback : clamped
+    }
+
+    private static func sanitizeLayerFileName(_ raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("layers/") {
+            trimmed = String(trimmed.dropFirst("layers/".count))
+        }
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(".."),
+              !trimmed.hasPrefix(".") else {
+            return nil
+        }
+        let safe = trimmed.replacingOccurrences(
+            of: #"[^A-Za-z0-9._-]"#,
+            with: "_",
+            options: .regularExpression
+        )
+        guard !safe.isEmpty, safe != ".", safe != "..", !safe.hasPrefix(".") else {
+            return nil
+        }
+        return safe
+    }
+}

@@ -79,6 +79,7 @@ struct VideoPlayerPresentation: Identifiable, Hashable, Sendable {
     let subtitle: String
     let driveUrl: String?
     let chapters: [VideoChapter]
+    let mode: VideoProductionMode?
 
     init(
         id: String = UUID().uuidString,
@@ -86,7 +87,8 @@ struct VideoPlayerPresentation: Identifiable, Hashable, Sendable {
         title: String,
         subtitle: String,
         driveUrl: String? = nil,
-        chapters: [VideoChapter] = []
+        chapters: [VideoChapter] = [],
+        mode: VideoProductionMode? = nil
     ) {
         self.id = id
         self.url = url
@@ -94,6 +96,64 @@ struct VideoPlayerPresentation: Identifiable, Hashable, Sendable {
         self.subtitle = subtitle
         self.driveUrl = driveUrl
         self.chapters = chapters
+        self.mode = mode
+    }
+}
+
+private extension VideoProductionMode {
+    var studioBadgeLabel: String {
+        switch self {
+        case .explainer: return "Explainer"
+        case .parallax: return "2.5D Parallax"
+        case .cinematic: return "Veo 3.1"
+        }
+    }
+
+    var headerBadgeLabel: String {
+        switch self {
+        case .explainer: return "Explainer"
+        case .parallax: return "2.5D Parallax"
+        case .cinematic: return "Cinematic · Veo 3.1"
+        }
+    }
+
+    var filmstripBadgeLabel: String {
+        switch self {
+        case .explainer: return "Exp"
+        case .parallax: return "2.5D"
+        case .cinematic: return "Veo"
+        }
+    }
+
+    var helperDescription: String {
+        switch self {
+        case .explainer:
+            return "Fast NotebookLM-style narrated slides, charts & artwork"
+        case .parallax:
+            return "3-plane Vertex Nano Banana 3 depth inside locked slides + Z-sandwiched cover"
+        case .cinematic:
+            return "Hybrid Veo 3.1 motion clips (~3-5 min)"
+        }
+    }
+
+    var progressWaitNote: String {
+        switch self {
+        case .explainer:
+            return "Safe to leave — Meeker will notify you when ready."
+        case .parallax:
+            return "Safe to leave — Meeker will notify you when ready (~2–3 min for 3-plane 2.5D depth layers)."
+        case .cinematic:
+            return "Safe to leave — Meeker will notify you when ready (~3–5 min for Veo 3.1 clips)."
+        }
+    }
+
+    func badgeColor(defaultAccent: Color) -> Color {
+        switch self {
+        case .parallax:
+            return VideoStudioCardView.parallaxAccent
+        case .explainer, .cinematic:
+            return defaultAccent
+        }
     }
 }
 
@@ -248,6 +308,7 @@ private struct VideoThemeTriSwatch: View {
 
 struct VideoStudioCardView: View {
     nonisolated static let videoAccent = Color(red: 0.82, green: 0.22, blue: 0.36)
+    nonisolated static let parallaxAccent = Color(red: 0.44, green: 0.30, blue: 0.86)
 
     let state: VideoStudioCardState
     let onSelectMode: (VideoProductionMode) -> Void
@@ -518,7 +579,7 @@ struct VideoStudioCardView: View {
 
     private func subtitleForVariant(_ variant: VideoVariant) -> String {
         var parts: [String] = [variant.visualTheme.shortName]
-        parts.append(variant.mode == .cinematic ? "Veo 3.1" : "Explainer")
+        parts.append(variant.mode.studioBadgeLabel)
         parts.append(variant.aspectRatio.shortName)
         if let duration = variant.formattedDuration {
             parts.append(duration)
@@ -549,7 +610,8 @@ struct VideoStudioCardView: View {
                     title: variant.title.isEmpty ? state.title : variant.title,
                     subtitle: subtitleForVariant(variant),
                     driveUrl: variant.driveUrl ?? state.driveUrl,
-                    chapters: resolvedChapters
+                    chapters: resolvedChapters,
+                    mode: variant.mode
                 )
                 onWatchVideo(presentation)
             } catch {
@@ -631,7 +693,11 @@ private struct VideoStudioHeaderView: View {
     }
 
     private var modeBadgeLabel: String {
-        activeModeForBadge == .cinematic ? "Cinematic · Veo 3.1" : "Explainer"
+        activeModeForBadge.headerBadgeLabel
+    }
+
+    private var modeBadgeAccent: Color {
+        activeModeForBadge.badgeColor(defaultAccent: accent)
     }
 
     private var subtitleText: String {
@@ -644,7 +710,7 @@ private struct VideoStudioHeaderView: View {
             }
             return "Narrated MP4 ready · watch fullscreen, save to Photos, or share"
         }
-        return "Narrated 16:9 or 9:16 explainer or hybrid Veo 3.1 cinematic video in 20 visual themes."
+        return "Narrated 16:9 or 9:16 explainer, 2.5D Parallax depth, or hybrid Veo 3.1 video in 20 visual themes."
     }
 
     var body: some View {
@@ -680,8 +746,8 @@ private struct VideoStudioHeaderView: View {
                             .lineLimit(1)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(accent.opacity(0.15), in: Capsule())
-                            .foregroundStyle(accent)
+                            .background(modeBadgeAccent.opacity(0.15), in: Capsule())
+                            .foregroundStyle(modeBadgeAccent)
 
                         if state.hasCompletedVideo, let dur = state.formattedDuration {
                             Text(dur)
@@ -744,9 +810,9 @@ private struct VideoStudioProgressBanner: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 PillBadge(
-                    mode == .cinematic ? "Veo 3.1" : "Explainer",
+                    mode.studioBadgeLabel,
                     systemImage: mode.iconName,
-                    color: accent
+                    color: mode.badgeColor(defaultAccent: accent)
                 )
                 PillBadge(
                     aspectRatio.shortName,
@@ -788,14 +854,10 @@ private struct VideoStudioProgressBanner: View {
                 }
             }
 
-            Text(
-                mode == .cinematic
-                    ? "Safe to leave — Meeker will notify you when ready (~3–5 min for Veo 3.1 clips)."
-                    : "Safe to leave — Meeker will notify you when ready."
-            )
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            Text(mode.progressWaitNote)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(10)
         .background(accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -876,7 +938,7 @@ private struct VideoPosterPreviewCard: View {
         .buttonStyle(.plain)
         .disabled(isLoadingVideo)
         .accessibilityLabel(
-            "Watch \(variant.title), \(variant.mode == .cinematic ? "Cinematic Veo" : "Explainer") \(variant.aspectRatio.shortName) video"
+            "Watch \(variant.title), \(variant.mode.displayName) \(variant.aspectRatio.shortName) video"
         )
         .task(id: taskKey) {
             localThumbData = appModel?.cachedVideoThumbnailData(
@@ -973,15 +1035,32 @@ private struct VideoPosterPreviewCard: View {
             .padding(.vertical, 4.5)
             .background(.ultraThinMaterial, in: Capsule())
 
-            HStack(spacing: 3) {
-                Image(systemName: variant.mode.iconName)
-                    .font(.system(size: 8.5, weight: .bold))
-                Text(variant.mode == .cinematic ? "Veo 3.1" : "Explainer")
-                    .font(.system(size: 10, weight: .bold))
+            if variant.mode == .parallax {
+                HStack(spacing: 3.5) {
+                    Image(systemName: variant.mode.iconName)
+                        .font(.system(size: 8.5, weight: .bold))
+                    Text(variant.mode.studioBadgeLabel)
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .background(VideoStudioCardView.parallaxAccent.opacity(0.90), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color.white.opacity(0.28), lineWidth: 0.8)
+                )
+                .foregroundStyle(.white)
+            } else {
+                HStack(spacing: 3) {
+                    Image(systemName: variant.mode.iconName)
+                        .font(.system(size: 8.5, weight: .bold))
+                    Text(variant.mode.studioBadgeLabel)
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 4.5)
+                .background(.ultraThinMaterial, in: Capsule())
             }
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 4.5)
-            .background(.ultraThinMaterial, in: Capsule())
         }
         .foregroundStyle(.primary)
         .padding(8)
@@ -1393,12 +1472,7 @@ private struct VideoVariantThumb: View {
                 .frame(width: thumbSize.width, height: thumbSize.height)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(alignment: .topLeading) {
-                    Text(variant.mode == .cinematic ? "Veo" : "Exp")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.black.opacity(0.68), in: Capsule())
-                        .foregroundStyle(.white)
+                    VideoVariantModeThumbBadge(mode: variant.mode)
                         .padding(4)
                 }
                 .overlay(alignment: .topTrailing) {
@@ -1469,7 +1543,68 @@ private struct VideoVariantThumb: View {
     }
 }
 
+private struct VideoVariantModeThumbBadge: View {
+    let mode: VideoProductionMode
+
+    var body: some View {
+        if mode == .parallax {
+            HStack(spacing: 2.5) {
+                Image(systemName: mode.iconName)
+                    .font(.system(size: 7.5, weight: .bold))
+                Text(mode.filmstripBadgeLabel)
+                    .font(.system(size: 8.5, weight: .bold))
+            }
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 2)
+            .background(VideoStudioCardView.parallaxAccent.opacity(0.92), in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(Color.white.opacity(0.30), lineWidth: 0.7)
+            )
+            .foregroundStyle(.white)
+        } else {
+            Text(mode.filmstripBadgeLabel)
+                .font(.system(size: 8.5, weight: .bold))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.black.opacity(0.68), in: Capsule())
+                .foregroundStyle(.white)
+        }
+    }
+}
+
 // MARK: - 7. Video Studio Config Controls & Primary CTA
+
+private struct VideoProductionModeSelector: View {
+    let modeBinding: Binding<VideoProductionMode>
+    let mode: VideoProductionMode
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Picker("Video Production Mode", selection: modeBinding) {
+                Text("Explainer").tag(VideoProductionMode.explainer)
+                Text("2.5D Parallax").tag(VideoProductionMode.parallax)
+                Text("Cinematic").tag(VideoProductionMode.cinematic)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("Choose video production mode")
+
+            HStack(alignment: .top, spacing: 5) {
+                if mode != .explainer {
+                    Image(systemName: mode.iconName)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(mode.badgeColor(defaultAccent: accent))
+                        .padding(.top, 1.5)
+                }
+                Text(mode.helperDescription)
+                    .font(.system(size: 10.5, weight: mode == .explainer ? .regular : .medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
 
 private struct VideoStudioConfigBar: View {
     let mode: VideoProductionMode
@@ -1509,6 +1644,10 @@ private struct VideoStudioConfigBar: View {
         )
     }
 
+    private var ctaAccent: Color {
+        mode.badgeColor(defaultAccent: accent)
+    }
+
     private var ctaTitle: String {
         if isStarting {
             return "Starting Video Studio..."
@@ -1538,29 +1677,11 @@ private struct VideoStudioConfigBar: View {
             }
 
             // 1. Production Mode Segmented Picker
-            VStack(alignment: .leading, spacing: 4) {
-                Picker("Video Production Mode", selection: modeBinding) {
-                    Text("Explainer").tag(VideoProductionMode.explainer)
-                    Text("Cinematic · Veo 3.1").tag(VideoProductionMode.cinematic)
-                }
-                .pickerStyle(.segmented)
-                .accessibilityLabel("Choose video production mode")
-
-                if mode == .cinematic {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles.tv")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(accent)
-                        Text("Hybrid Veo 3.1 motion clips (~3-5 min)")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Text("Fast NotebookLM-style narrated slides, charts & artwork")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                }
-            }
+            VideoProductionModeSelector(
+                modeBinding: modeBinding,
+                mode: mode,
+                accent: accent
+            )
 
             // 2. Aspect Ratio Pills
             VideoAspectRatioPills(
@@ -1610,7 +1731,7 @@ private struct VideoStudioConfigBar: View {
                             .tint(.white)
                     } else {
                         VideoThemePaletteDot(theme: theme, size: 12)
-                        Image(systemName: mode == .cinematic ? "sparkles.tv" : "film.stack.fill")
+                        Image(systemName: mode == .explainer ? "film.stack.fill" : mode.iconName)
                             .font(.caption.weight(.bold))
                     }
                     Text(ctaTitle)
@@ -1625,7 +1746,7 @@ private struct VideoStudioConfigBar: View {
                 .font(.caption.weight(.bold))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
-                .background(accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .background(ctaAccent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .foregroundStyle(.white)
             }
             .buttonStyle(.plain)
@@ -1799,6 +1920,7 @@ struct MeekerVideoPlayerSheet: View {
                 VideoPlayerTopBar(
                     title: presentation.title,
                     subtitle: presentation.subtitle,
+                    mode: presentation.mode,
                     isSavingToPhotos: isSavingToPhotos,
                     savedToPhotos: savedToPhotos,
                     onSaveToPhotos: saveToPhotos,
@@ -2040,19 +2162,37 @@ private struct VideoPlayerChapterStrip: View {
 private struct VideoPlayerTopBar: View {
     let title: String
     let subtitle: String
+    let mode: VideoProductionMode?
     let isSavingToPhotos: Bool
     let savedToPhotos: Bool
     let onSaveToPhotos: () -> Void
     let onShare: () -> Void
     let onDone: () -> Void
 
+    private var resolvedMode: VideoProductionMode? {
+        if let mode { return mode }
+        if subtitle.localizedCaseInsensitiveContains("parallax") {
+            return .parallax
+        }
+        if subtitle.localizedCaseInsensitiveContains("veo") {
+            return .cinematic
+        }
+        return nil
+    }
+
     var body: some View {
         HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    if let resolvedMode {
+                        VideoPlayerModeBadge(mode: resolvedMode)
+                    }
+                }
                 if !subtitle.isEmpty {
                     Text(subtitle)
                         .font(.caption2)
@@ -2116,6 +2256,37 @@ private struct VideoPlayerTopBar: View {
     }
 }
 
+private struct VideoPlayerModeBadge: View {
+    let mode: VideoProductionMode
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: mode.iconName)
+                .font(.system(size: 8.5, weight: .bold))
+            Text(mode.studioBadgeLabel)
+                .font(.system(size: 9.5, weight: .bold))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 6.5)
+        .padding(.vertical, 2.5)
+        .background(
+            mode == .parallax
+                ? VideoStudioCardView.parallaxAccent.opacity(0.92)
+                : Color.white.opacity(0.16),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .stroke(
+                    mode == .parallax ? Color.white.opacity(0.32) : Color.white.opacity(0.16),
+                    lineWidth: 0.7
+                )
+        )
+        .foregroundStyle(.white)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
 // MARK: - 9. In-Place Video Refine Sheet (Standalone, Lightweight Stack Frame)
 
 struct VideoRefinementRequest: Sendable {
@@ -2129,15 +2300,26 @@ struct VideoRefinementRequest: Sendable {
 private enum RefineVideoModeChoice: String, CaseIterable, Identifiable {
     case keep
     case explainer
+    case parallax
     case cinematic
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .keep: return "Keep"
+        case .keep: return "Keep Current"
         case .explainer: return "Explainer"
+        case .parallax: return "2.5D Parallax"
         case .cinematic: return "Cinematic"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .keep: return "checkmark.circle"
+        case .explainer: return VideoProductionMode.explainer.iconName
+        case .parallax: return VideoProductionMode.parallax.iconName
+        case .cinematic: return VideoProductionMode.cinematic.iconName
         }
     }
 
@@ -2145,6 +2327,7 @@ private enum RefineVideoModeChoice: String, CaseIterable, Identifiable {
         switch self {
         case .keep: return nil
         case .explainer: return .explainer
+        case .parallax: return .parallax
         case .cinematic: return .cinematic
         }
     }
@@ -2192,6 +2375,7 @@ struct RefineVideoSheet: View {
 
     private static let presetChips: [String] = [
         "Tighten pacing & punchier hook",
+        "Switch to 2.5D Parallax depth",
         "Switch to Cinematic Veo 3.1",
         "Switch to single narrator",
         "Burn in captions",
@@ -2288,6 +2472,9 @@ struct RefineVideoSheet: View {
         } else if !trimmed.localizedCaseInsensitiveContains(chip) {
             instructions = "\(trimmed); \(chip.lowercased())"
         }
+        if chip.localizedCaseInsensitiveContains("Parallax") && modeChoice == .keep {
+            modeChoice = .parallax
+        }
         if chip.localizedCaseInsensitiveContains("Cinematic") && modeChoice == .keep {
             modeChoice = .cinematic
         }
@@ -2347,9 +2534,9 @@ private struct RefineVideoTargetBadgeCard: View {
 
             HStack(spacing: 6) {
                 PillBadge(
-                    mode == .cinematic ? "Veo 3.1" : "Explainer",
+                    mode.studioBadgeLabel,
                     systemImage: mode.iconName,
-                    color: accent
+                    color: mode.badgeColor(defaultAccent: accent)
                 )
                 PillBadge(
                     aspectRatio.shortName,
@@ -2449,16 +2636,14 @@ private struct RefineVideoOverridesCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text("Production Mode")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Picker("Production Mode", selection: $modeChoice) {
-                    ForEach(RefineVideoModeChoice.allCases) { option in
-                        Text(option.label).tag(option)
-                    }
-                }
-                .pickerStyle(.segmented)
+                RefineVideoModeSelectorGrid(
+                    modeChoice: $modeChoice,
+                    accent: accent
+                )
             }
 
             VStack(alignment: .leading, spacing: 5) {
@@ -2492,5 +2677,69 @@ private struct RefineVideoOverridesCard: View {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 1)
         )
+    }
+}
+
+private struct RefineVideoModeSelectorGrid: View {
+    @Binding var modeChoice: RefineVideoModeChoice
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                modeChip(.keep)
+                modeChip(.explainer)
+            }
+            HStack(spacing: 7) {
+                modeChip(.parallax)
+                modeChip(.cinematic)
+            }
+
+            if let overrideMode = modeChoice.modeOverride {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: overrideMode.iconName)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(overrideMode.badgeColor(defaultAccent: accent))
+                        .padding(.top, 1.5)
+                    Text(overrideMode.helperDescription)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func modeChip(_ option: RefineVideoModeChoice) -> some View {
+        let isSelected = modeChoice == option
+        let tint: Color = option == .parallax ? VideoStudioCardView.parallaxAccent : accent
+        return Button {
+            MeekerHaptics.lightTap()
+            modeChoice = option
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: option.iconName)
+                    .font(.system(size: 10, weight: .bold))
+                Text(option.label)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.84)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 8)
+            .background(
+                isSelected ? tint.opacity(0.16) : Color.primary.opacity(0.045),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(isSelected ? tint.opacity(0.58) : Color.primary.opacity(0.08), lineWidth: 1)
+            )
+            .foregroundStyle(isSelected ? tint : .secondary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(option.label)\(isSelected ? ", selected" : "")")
     }
 }

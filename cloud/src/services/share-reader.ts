@@ -19,6 +19,7 @@ import type {
 import type { DataStore } from "./firebase";
 import { renderWhitePaperStandaloneHTML, normalizeReportStyle } from "./report-html";
 import { sanitizeBrandKit } from "./brand-kit";
+import { getParallaxStoryVariant } from "./parallax-studio";
 
 const DEFAULT_SHARE_TTL_DAYS = 14;
 const MAX_SHARE_TTL_DAYS = 90;
@@ -95,6 +96,7 @@ export async function createOrRefreshShareLink(opts: {
   includeSlidesLink?: boolean;
   includeAudio?: boolean;
   includeVideo?: boolean;
+  includeParallaxStory?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
   const { store, userId, reportId, publicBaseUrl } = opts;
@@ -131,6 +133,7 @@ export async function createOrRefreshShareLink(opts: {
     includeSlidesLink: opts.includeSlidesLink !== false,
     includeAudio: opts.includeAudio !== false,
     includeVideo: opts.includeVideo !== false,
+    includeParallaxStory: opts.includeParallaxStory ?? true,
     shareUrl,
   });
 
@@ -223,10 +226,39 @@ export function renderShareableReaderHTML(opts: {
       </details>`
     : "";
 
+  const activeParallaxStory = shareLink.includeParallaxStory !== false
+    ? getParallaxStoryVariant(report)
+    : undefined;
+
   const mediaBarParts: string[] = [];
+  if (activeParallaxStory) {
+    const storyHref = `/r/${encodeURIComponent(shareLink.token)}/story`;
+    const sceneCount = activeParallaxStory.sceneCount || activeParallaxStory.scenes?.length || 0;
+    const planeCount = activeParallaxStory.layerCount
+      || (activeParallaxStory.scenes || []).reduce((sum, sc) => sum + (sc.planeCount || 1), 0);
+    const storyMeta = [
+      sceneCount > 0 ? `${sceneCount} scene${sceneCount === 1 ? "" : "s"}` : "",
+      planeCount > 0 ? `${planeCount} depth plane${planeCount === 1 ? "" : "s"}` : "",
+      activeParallaxStory.visualThemeName || "",
+    ].filter(Boolean).join(" · ");
+    const storyTitle = activeParallaxStory.title || report.parallaxStoryTitle || report.title;
+    mediaBarParts.push(`
+      <div class="share-media-card share-story-row">
+        <div>
+          <div class="share-pill share-pill-story">INTERACTIVE 2.5D PARALLAX STORY</div>
+          <div class="share-story-title">${escapeHtml(storyTitle)}</div>
+          <div class="share-story-sub">${escapeHtml(storyMeta || "Multi-plane native RGBA depth feature")}</div>
+        </div>
+        <a class="share-cta share-cta-story" href="${escapeHtml(storyHref)}">Open 2.5D Story →</a>
+      </div>`);
+  }
   if (hasVideo) {
     const videoMode = report.videoMode || activeVideoVariant?.mode || "explainer";
-    const videoModeLabel = videoMode === "cinematic" ? "Cinematic · Veo 3.1" : "Explainer";
+    const videoModeLabel = videoMode === "cinematic"
+      ? "Cinematic · Veo 3.1"
+      : videoMode === "parallax"
+        ? "2.5D Parallax"
+        : "Explainer";
     const videoAspect = report.videoAspectRatio || activeVideoVariant?.aspectRatio || "landscape";
     const videoAspectLabel = videoAspect === "portrait" ? "9:16" : "16:9";
     const videoDurationSec = report.videoDurationSeconds ?? activeVideoVariant?.durationSeconds;
@@ -372,6 +404,25 @@ export function renderShareableReaderHTML(opts: {
       color: #4338CA;
       text-transform: uppercase;
     }
+    .share-pill-story {
+      background: rgba(2, 132, 199, 0.14);
+      color: #0369A1;
+      margin-bottom: 4px;
+    }
+    .share-story-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: linear-gradient(135deg, #F8FAFC 0%, #EFF6FF 100%);
+      border-color: #BFDBFE;
+    }
+    .share-story-title { font-weight: 700; font-size: 10.5pt; color: #0F172A; }
+    .share-story-sub { font-size: 8.8pt; color: #475569; margin-top: 2px; }
+    .share-cta-story {
+      background: #0284C7;
+    }
     .share-video-card {
       padding: 14px 16px;
     }
@@ -504,6 +555,17 @@ export function renderShareableReaderHTML(opts: {
         background: rgba(129, 140, 248, 0.18) !important;
         color: #A5B4FC !important;
       }
+      .share-story-row {
+        background: linear-gradient(135deg, #171A21 0%, #132238 100%) !important;
+        border-color: #1E3A5F !important;
+      }
+      .share-pill-story {
+        background: rgba(56, 189, 248, 0.18) !important;
+        color: #7DD3FC !important;
+      }
+      .share-story-title { color: #F1F5F9 !important; }
+      .share-story-sub { color: #94A3B8 !important; }
+      .share-cta-story { background: #0284C7 !important; }
       .share-video-title { color: #F1F5F9 !important; }
       .share-video-badge {
         background: rgba(148, 163, 184, 0.16) !important;
@@ -574,6 +636,40 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       { index: 1, title: "Pilot Yield Breakthrough", kicker: "DATA", startSeconds: 16, endSeconds: 42 },
       { index: 2, title: "Supply Chain <script>alert(2)</script>", kicker: "OUTLOOK", startSeconds: 42, endSeconds: 74 },
     ],
+    parallaxStoryStatus: "completed",
+    parallaxStoryTitle: "Solid-State Batteries in 2.5D <script>alert(3)</script>",
+    parallaxStorySceneCount: 4,
+    parallaxStoryLayerCount: 11,
+    parallaxStoryActiveVariantId: "ps_demo_1",
+    parallaxStoryVariants: [
+      {
+        id: "ps_demo_1",
+        title: "Solid-State Batteries in 2.5D <script>alert(3)</script>",
+        style: "editorial",
+        visualThemeId: "editorial_magazine",
+        visualThemeName: "Editorial Magazine",
+        sceneCount: 4,
+        layerCount: 11,
+        scenes: [
+          {
+            id: "scene_0",
+            index: 0,
+            kicker: "COVER",
+            title: "Solid-State Inflection",
+            body: "Pilot lines cross 450 Wh/kg.",
+            copyPosition: "cover-sandwiched",
+            inkTone: "light",
+            accentHex: "#B45309",
+            sceneAssetId: "pstory-ps_demo_1-s0-scene",
+            midAssetId: "pstory-ps_demo_1-s0-mid",
+            nearAssetId: "pstory-ps_demo_1-s0-near",
+            planeCount: 3,
+          },
+        ],
+        thumbnailAssetId: "pstory-ps_demo_1-s0-scene",
+        createdAt: "2026-12-15T00:00:00Z",
+      },
+    ],
     createdAt: "2026-12-13T00:00:00Z",
     updatedAt: "2026-12-13T00:00:00Z",
   };
@@ -588,10 +684,15 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     includeSlidesLink: true,
     includeAudio: true,
     includeVideo: true,
+    includeParallaxStory: true,
   };
   const html = renderShareableReaderHTML({ report: sampleReport, blobs: [], shareLink: link });
   assert.ok(!html.includes("<script"), "Zero <script tags permitted in shareable reader HTML");
   assert.ok(!html.includes("secret-owner-uid-999"), "Owner UID must never leak into shared HTML");
+  assert.ok(html.includes("INTERACTIVE 2.5D PARALLAX STORY"), "2.5D Parallax Story card header should render");
+  assert.ok(html.includes(`href="/r/${encodeURIComponent(link.token)}/story"`), "2.5D Parallax Story link should be wired");
+  assert.ok(html.includes("Open 2.5D Story →"), "2.5D Parallax Story CTA label should render");
+  assert.ok(html.includes("4 scenes") && html.includes("11 depth planes") && html.includes("Editorial Magazine"), "2.5D Story metadata should render");
   assert.ok(html.includes("<video controls"), "Native HTML5 video player should render");
   assert.ok(html.includes(`/r/${link.token}/video`), "Video stream URL should be wired");
   assert.ok(html.includes(`/r/${link.token}/video/thumb`), "Video poster thumbnail URL should be wired");
@@ -617,5 +718,13 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(!htmlNoVideo.includes("<video controls"), "Video card must omit when includeVideo is false");
   assert.ok(!htmlNoVideo.includes("<script"), "Zero <script tags when includeVideo is false");
 
-  console.log("share-reader self-check ✓ (zero-JS CSP, video player, WebVTT track, chapters, audiobook, slides, TOC verified)");
+  const htmlNoStory = renderShareableReaderHTML({
+    report: sampleReport,
+    blobs: [],
+    shareLink: { ...link, includeParallaxStory: false },
+  });
+  assert.ok(!htmlNoStory.includes(`/r/${encodeURIComponent(link.token)}/story`), "2.5D Story card must omit when includeParallaxStory is false");
+  assert.ok(!htmlNoStory.includes("<script"), "Zero <script tags when includeParallaxStory is false");
+
+  console.log("share-reader self-check ✓ (zero-JS CSP, 2.5D story link, video player, WebVTT track, chapters, audiobook, slides, TOC verified)");
 }

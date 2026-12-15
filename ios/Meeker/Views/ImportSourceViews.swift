@@ -27,6 +27,7 @@ private enum ImportSourceMode: String, CaseIterable, Identifiable {
 private enum PostImportStudioAction: String, CaseIterable, Identifiable {
     case importOnly
     case video
+    case parallaxStory = "parallax_story"
     case infographic
     case whitePaper
     case slides
@@ -38,6 +39,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         switch self {
         case .importOnly: return "Import Only"
         case .video: return "Video"
+        case .parallaxStory: return "2.5D Story"
         case .infographic: return "4K Infographic"
         case .whitePaper: return "White Paper"
         case .slides: return "Slides"
@@ -49,6 +51,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         switch self {
         case .importOnly: return "tray.and.arrow.down.fill"
         case .video: return "film.stack.fill"
+        case .parallaxStory: return "square.3.layers.3d.top.filled"
         case .infographic: return "rectangle.3.group.fill"
         case .whitePaper: return "doc.richtext.fill"
         case .slides: return "rectangle.stack.fill"
@@ -60,6 +63,7 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         switch self {
         case .importOnly: return MeekerTheme.amber
         case .video: return VideoStudioCardView.videoAccent
+        case .parallaxStory: return ParallaxStoryStudioCard.parallaxAccent
         case .infographic: return Color(red: 0.48, green: 0.32, blue: 0.82)
         case .whitePaper: return MeekerTheme.amber
         case .slides: return MeekerTheme.slidesGold
@@ -725,6 +729,13 @@ struct ImportSourceSheet: View {
                     return
                 case .video:
                     _ = try await model.startVideo(for: item)
+                case .parallaxStory:
+                    await model.generateParallaxStory(
+                        for: report.id,
+                        style: report.style.rawValue,
+                        visualThemeId: model.preferences.defaultInfographicThemeId ?? model.preferences.defaultVideoThemeId,
+                        forceRegenerate: false
+                    )
                 case .infographic:
                     try await model.startInfographic(for: item, report: report)
                 case .whitePaper:
@@ -1421,7 +1432,7 @@ struct AttachedSourcesStripView: View {
                     Text("Imported Sources (\(sources.count))")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.primary)
-                    Text("Grounded across Slides, Sheets, Infographics & Video")
+                    Text("Grounded across Slides, Sheets, Infographics, Video & 2.5D Story")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

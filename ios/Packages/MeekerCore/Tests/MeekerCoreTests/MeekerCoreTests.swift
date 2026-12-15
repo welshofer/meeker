@@ -3889,11 +3889,16 @@ struct MeekerCoreTests {
         #expect(decodedKind == .video)
 
         // VideoProductionMode
-        #expect(VideoProductionMode.allCases == [.explainer, .cinematic])
+        #expect(VideoProductionMode.allCases == [.explainer, .parallax, .cinematic])
         #expect(VideoProductionMode.explainer.displayName == "Explainer")
         #expect(VideoProductionMode.explainer.shortName == "Explainer")
         #expect(VideoProductionMode.explainer.tagline == "Fast NotebookLM-style slides, charts & artwork")
         #expect(VideoProductionMode.explainer.iconName == "play.rectangle.on.rectangle")
+        #expect(VideoProductionMode.parallax.rawValue == "parallax")
+        #expect(VideoProductionMode.parallax.displayName == "2.5D Parallax")
+        #expect(VideoProductionMode.parallax.shortName == "Parallax")
+        #expect(VideoProductionMode.parallax.tagline == "3-plane Vertex Nano Banana 3 depth & native alpha")
+        #expect(VideoProductionMode.parallax.iconName == "square.3.layers.3d")
         #expect(VideoProductionMode.cinematic.displayName == "Cinematic (Veo)")
         #expect(VideoProductionMode.cinematic.shortName == "Cinematic")
         #expect(VideoProductionMode.cinematic.tagline == "Vertex AI Veo 3.1 motion clips + crisp data plates")
@@ -5014,5 +5019,595 @@ struct MeekerCoreTests {
             "bytes=8388608-16777215",
             "bytes=16777216-\(totalSize - 1)",
         ])
+    }
+
+    @Test("v2.7.0 VideoProductionMode.parallax round-trips JSON cleanly alongside UserPreferences")
+    func v270VideoProductionModeParallaxRoundTrip() throws {
+        #expect(VideoProductionMode.allCases == [.explainer, .parallax, .cinematic])
+        #expect(VideoProductionMode.parallax.id == "parallax")
+        #expect(VideoProductionMode.parallax.displayName == "2.5D Parallax")
+
+        let encodedMode = try JSONEncoder().encode(VideoProductionMode.parallax)
+        #expect(String(data: encodedMode, encoding: .utf8) == #""parallax""#)
+        let decodedMode = try JSONDecoder().decode(VideoProductionMode.self, from: encodedMode)
+        #expect(decodedMode == .parallax)
+
+        let prefs = UserPreferences(defaultVideoMode: .parallax)
+        let encodedPrefs = try JSONEncoder().encode(prefs)
+        let decodedPrefs = try JSONDecoder().decode(UserPreferences.self, from: encodedPrefs)
+        #expect(decodedPrefs.defaultVideoMode == .parallax)
+    }
+
+    @Test("v2.7.0 Parallax Story models decode cleanly and WhitePaperReport computed helpers behave safely")
+    func v270ParallaxStoryModelsAndReportHelpers() throws {
+        // WhitePaperParallaxStoryStatus.isActive
+        #expect(WhitePaperParallaxStoryStatus.queued.isActive == true)
+        #expect(WhitePaperParallaxStoryStatus.planning.isActive == true)
+        #expect(WhitePaperParallaxStoryStatus.rendering.isActive == true)
+        #expect(WhitePaperParallaxStoryStatus.completed.isActive == false)
+        #expect(WhitePaperParallaxStoryStatus.failed.isActive == false)
+
+        let reportJSON = Data(
+            ##"""
+            {
+              "id": "wp_story_270",
+              "userId": "u1",
+              "actionItemId": "act_story_270",
+              "query": "Deep-Sea Photonic Cables",
+              "title": "Deep-Sea Photonic Cables",
+              "abstract": "Subsea optical interconnects.",
+              "markdown": "# Subsea Photonic Cables\nAnalysis.",
+              "sources": [],
+              "assets": [],
+              "style": "editorial",
+              "engine": "vertex-adk",
+              "status": "completed",
+              "stageLabel": "Complete",
+              "progressPercent": 100,
+              "wordCount": 1400,
+              "estimatedReadMinutes": 6,
+              "parallaxStoryStatus": "completed",
+              "parallaxStoryProgress": 100,
+              "parallaxStoryStage": "Story ready",
+              "parallaxStoryStyle": "editorial",
+              "parallaxStoryThemeId": "editorial_magazine",
+              "parallaxStoryTitle": "The Optical Abyss",
+              "parallaxStorySceneCount": 2,
+              "parallaxStoryLayerCount": 5,
+              "parallaxStoryThumbnailAssetId": "story_v1_scene_0_bg",
+              "parallaxStoryActiveVariantId": "ps_v1",
+              "parallaxStoryVariants": [
+                {
+                  "id": "ps_v1",
+                  "title": "The Optical Abyss",
+                  "subtitle": "How light crosses ocean basins",
+                  "style": "editorial",
+                  "visualThemeId": "editorial_magazine",
+                  "visualThemeName": "Editorial Magazine",
+                  "sceneCount": 2,
+                  "layerCount": 5,
+                  "thumbnailAssetId": "story_v1_scene_0_bg",
+                  "createdAt": "2026-12-15T08:00:00Z",
+                  "scenes": [
+                    {
+                      "id": "scene_0",
+                      "index": 0,
+                      "kicker": "ACT I",
+                      "title": "Beneath the Continental Shelf",
+                      "subtitle": "Four kilometers down",
+                      "body": "Repeater chains amplify light every 80 km.",
+                      "copyPosition": "left",
+                      "inkTone": "light",
+                      "accentHex": "#B45309",
+                      "stats": [
+                        { "value": "500 Tbps", "label": "Peak fiber pair" },
+                        { "value": "80 km", "label": "Repeater spacing" }
+                      ],
+                      "sceneAssetId": "story_v1_scene_0_bg",
+                      "midAssetId": "story_v1_scene_0_mid",
+                      "nearAssetId": "story_v1_scene_0_near",
+                      "planeCount": 3
+                    },
+                    {
+                      "id": "scene_1",
+                      "index": 1,
+                      "kicker": "ACT II",
+                      "title": "Landing Station Handover",
+                      "body": "Dense wavelength multiplexing meets metro rings.",
+                      "copyPosition": "right",
+                      "inkTone": "dark",
+                      "accentHex": "#0F766E",
+                      "sceneAssetId": "story_v1_scene_1_bg",
+                      "midAssetId": "story_v1_scene_1_mid",
+                      "planeCount": 2
+                    }
+                  ]
+                },
+                {
+                  "id": "ps_v2",
+                  "title": "The Optical Abyss (Dark HUD)",
+                  "style": "technical",
+                  "visualThemeId": "cyber_galactic",
+                  "visualThemeName": "Cyber-Galactic",
+                  "sceneCount": 1,
+                  "layerCount": 3,
+                  "createdAt": "2026-12-15T08:10:00Z",
+                  "scenes": [
+                    {
+                      "id": "scene_0",
+                      "index": 0,
+                      "kicker": "SIGNAL",
+                      "title": "Photonics Core",
+                      "body": "Coherent DSP tracks phase noise.",
+                      "copyPosition": "center",
+                      "inkTone": "light",
+                      "accentHex": "#00E5FF",
+                      "sceneAssetId": "story_v2_scene_0_bg",
+                      "midAssetId": "story_v2_scene_0_mid",
+                      "nearAssetId": "story_v2_scene_0_near",
+                      "planeCount": 3
+                    }
+                  ]
+                }
+              ],
+              "exportedParallaxStoryAt": "2026-12-15T08:10:00Z",
+              "createdAt": "2026-12-15T07:50:00Z",
+              "updatedAt": "2026-12-15T08:10:00Z"
+            }
+            """##.utf8
+        )
+
+        var report = try JSONDecoder().decode(WhitePaperReport.self, from: reportJSON)
+        #expect(report.parallaxStoryStatus == "completed")
+        #expect(report.parallaxStoryProgress == 100)
+        #expect(report.parallaxStoryStage == "Story ready")
+        #expect(report.parallaxStoryStyle == "editorial")
+        #expect(report.parallaxStoryThemeId == "editorial_magazine")
+        #expect(report.parallaxStoryTitle == "The Optical Abyss")
+        #expect(report.parallaxStorySceneCount == 2)
+        #expect(report.parallaxStoryLayerCount == 5)
+        #expect(report.parallaxStoryThumbnailAssetId == "story_v1_scene_0_bg")
+        #expect(report.parallaxStoryActiveVariantId == "ps_v1")
+        #expect(report.exportedParallaxStoryAt == "2026-12-15T08:10:00Z")
+        #expect(report.parallaxStoryVariants?.count == 2)
+
+        #expect(report.hasParallaxStory == true)
+        #expect(report.isParallaxStoryRunning == false)
+        let active = try #require(report.activeParallaxStoryVariant)
+        #expect(active.id == "ps_v1")
+        #expect(active.scenes.count == 2)
+        #expect(active.scenes[0].planeCount == 3)
+        #expect(active.scenes[0].stats?.count == 2)
+        #expect(active.scenes[0].stats?[0] == ParallaxStoryStat(value: "500 Tbps", label: "Peak fiber pair"))
+        #expect(active.scenes[0].layerAssetIds == ["story_v1_scene_0_bg", "story_v1_scene_0_mid", "story_v1_scene_0_near"])
+        #expect(active.scenes[1].nearAssetId == nil)
+        #expect(active.scenes[1].planeCount == 2)
+
+        // When parallaxStoryActiveVariantId is nil or missing, falls back to the latest variant
+        report.parallaxStoryActiveVariantId = nil
+        #expect(report.activeParallaxStoryVariant?.id == "ps_v2")
+        report.parallaxStoryActiveVariantId = "nonexistent_id"
+        #expect(report.activeParallaxStoryVariant?.id == "ps_v2")
+
+        // Running state detection across queued/planning/rendering vs failed/nil
+        var runningReport = WhitePaperReport(
+            id: "wp_running",
+            actionItemId: "act_running",
+            query: "Test",
+            title: "Test",
+            status: .completed,
+            parallaxStoryStatus: "rendering",
+            parallaxStoryProgress: 42
+        )
+        #expect(runningReport.hasParallaxStory == false)
+        #expect(runningReport.isParallaxStoryRunning == true)
+        #expect(runningReport.activeParallaxStoryVariant == nil)
+
+        runningReport.parallaxStoryStatus = "planning"
+        #expect(runningReport.isParallaxStoryRunning == true)
+        runningReport.parallaxStoryStatus = "queued"
+        #expect(runningReport.isParallaxStoryRunning == true)
+        runningReport.parallaxStoryStatus = "failed"
+        runningReport.parallaxStoryError = "Layer synthesis timeout"
+        #expect(runningReport.isParallaxStoryRunning == false)
+        #expect(runningReport.hasParallaxStory == false)
+
+        // ReportShareLinkInfo decodes includeParallaxStory (present and omitted)
+        let shareWithStory = try JSONDecoder().decode(
+            ReportShareLinkInfo.self,
+            from: Data(#"{"token":"tok_ps","reportId":"wp_story_270","createdAt":"2026-12-15T08:00:00Z","expiresAt":"2026-12-29T08:00:00Z","revoked":false,"viewCount":1,"includeSlidesLink":true,"includeAudio":true,"includeVideo":true,"includeParallaxStory":true,"shareUrl":"https://meeker.example.run.app/r/tok_ps"}"#.utf8)
+        )
+        #expect(shareWithStory.includeParallaxStory == true)
+
+        let shareLegacy = try JSONDecoder().decode(
+            ReportShareLinkInfo.self,
+            from: Data(#"{"token":"tok_old","reportId":"wp_1","createdAt":"2026-12-15T08:00:00Z","expiresAt":"2026-12-29T08:00:00Z","revoked":false,"viewCount":0,"includeSlidesLink":true,"includeAudio":false}"#.utf8)
+        )
+        #expect(shareLegacy.includeParallaxStory == nil)
+    }
+
+    @Test("v2.7.0 ActionItem decodes parallax story fields and ActionSyncMerger preserves & searches them")
+    func v270ActionItemParallaxSyncAndSearch() throws {
+        let itemJSON = Data(#"{"id":"act_ps_1","userId":"u1","sessionId":"s1","kind":"searchQuery","title":"Subsea Photonic Cables","notes":"Research","status":"completed","whitePaperId":"wp_ps_1","whitePaperStatus":"completed","parallaxStoryStatus":"completed","parallaxStoryCount":2,"uncertain":false,"explicitCommand":true,"createdAt":"2026-12-15T08:00:00Z","updatedAt":"2026-12-15T08:05:00Z"}"#.utf8)
+        var localItem = try JSONDecoder().decode(ActionItem.self, from: itemJSON)
+        #expect(localItem.parallaxStoryStatus == "completed")
+        #expect(localItem.parallaxStoryCount == 2)
+        #expect(localItem.hasCompletedParallaxStory == true)
+        #expect(localItem.isGeneratingParallaxStory == false)
+        #expect(localItem.hasAnyRenderedArtifacts == true)
+
+        // Remote newer item omitting parallax fields must preserve local parallaxStoryStatus & parallaxStoryCount
+        let remoteNewer = ActionItem(
+            id: "act_ps_1",
+            kind: .searchQuery,
+            title: "Subsea Photonic Cables (Refined)",
+            status: .completed,
+            whitePaperId: "wp_ps_1",
+            whitePaperStatus: .completed,
+            parallaxStoryStatus: nil,
+            parallaxStoryCount: nil,
+            updatedAt: "2026-12-15T08:15:00Z"
+        )
+        let mergedRemoteNewer = ActionSyncMerger.mergeActions(local: [localItem], remote: [remoteNewer])
+        #expect(mergedRemoteNewer.count == 1)
+        #expect(mergedRemoteNewer[0].title == "Subsea Photonic Cables (Refined)")
+        #expect(mergedRemoteNewer[0].parallaxStoryStatus == "completed")
+        #expect(mergedRemoteNewer[0].parallaxStoryCount == 2)
+
+        // Local newer item omitting parallax fields adopts remote parallax metadata
+        let localNewerNoStory = ActionItem(
+            id: "act_ps_2",
+            kind: .searchQuery,
+            title: "Battery Grid Storage",
+            status: .completed,
+            updatedAt: "2026-12-15T08:20:00Z"
+        )
+        let remoteOlderWithStory = ActionItem(
+            id: "act_ps_2",
+            kind: .searchQuery,
+            title: "Battery Grid Storage",
+            status: .completed,
+            parallaxStoryStatus: "rendering",
+            parallaxStoryCount: 1,
+            updatedAt: "2026-12-15T08:10:00Z"
+        )
+        let mergedLocalNewer = ActionSyncMerger.mergeActions(local: [localNewerNoStory], remote: [remoteOlderWithStory])
+        #expect(mergedLocalNewer.count == 1)
+        #expect(mergedLocalNewer[0].parallaxStoryStatus == "rendering")
+        #expect(mergedLocalNewer[0].parallaxStoryCount == 1)
+        #expect(mergedLocalNewer[0].isGeneratingParallaxStory == true)
+        #expect(mergedLocalNewer[0].isAnyBackgroundJobActive == true)
+
+        // Search filter matches "parallax", "story", and "2.5d" only for items with stories
+        let plainItem = ActionItem(
+            id: "act_plain_ps",
+            kind: .searchQuery,
+            title: "Coffee Roasters",
+            status: .completed,
+            updatedAt: "2026-12-15T08:00:00Z"
+        )
+        let failedNoCount = ActionItem(
+            id: "act_failed_ps",
+            kind: .searchQuery,
+            title: "Broken Draft",
+            status: .completed,
+            parallaxStoryStatus: "failed",
+            parallaxStoryCount: nil,
+            updatedAt: "2026-12-15T08:01:00Z"
+        )
+        let pool = [mergedRemoteNewer[0], plainItem, failedNoCount]
+        for kw in ["parallax", "story", "2.5d"] {
+            let hits = ActionSyncMerger.filterActions(pool, query: kw)
+            #expect(hits.map(\.id) == ["act_ps_1"])
+        }
+
+        // applyArtifactMetadata + ResearchArtifactSummary + clearResearchArtifacts
+        let variant = ParallaxStoryVariant(
+            id: "ps_apply_1",
+            title: "Optical Abyss",
+            style: "editorial",
+            visualThemeId: "editorial_magazine",
+            visualThemeName: "Editorial Magazine",
+            sceneCount: 1,
+            layerCount: 3
+        )
+        let report = WhitePaperReport(
+            id: "wp_apply_ps",
+            actionItemId: "act_plain_ps",
+            query: "Coffee",
+            title: "Coffee",
+            status: .completed,
+            parallaxStoryStatus: "completed",
+            parallaxStoryVariants: [variant]
+        )
+        var mirrored = plainItem
+        mirrored.applyArtifactMetadata(from: report)
+        #expect(mirrored.parallaxStoryStatus == "completed")
+        #expect(mirrored.parallaxStoryCount == 1)
+
+        let summary = ResearchArtifactSummary.resolve(item: mirrored, primaryReport: report)
+        #expect(summary.hasCompletedParallaxStory == true)
+        #expect(summary.parallaxStoryCount == 1)
+        #expect(summary.parallaxStoryReportId == "wp_apply_ps")
+        #expect(summary.artifactBadgeCount == 1)
+        #expect(summary.matchesSearchQuery("2.5d parallax story") == true)
+
+        localItem.clearResearchArtifacts()
+        #expect(localItem.parallaxStoryStatus == nil)
+        #expect(localItem.parallaxStoryCount == nil)
+    }
+
+    @Test("v2.7.0 ParallaxStoryCache writes bundles atomically, validates layers, sanitizes paths, and enforces LRU budget")
+    func v270ParallaxStoryCacheWriteHitMissAndEviction() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeker-parallax-cache-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let cache = ParallaxStoryCache(rootDirectory: tmpRoot, maxDiskBytes: 2_000)
+
+        // Path sanitization defends against traversal and special characters
+        let safeDir = cache.parallaxStoryDirectory(reportId: "../wp/123", variantId: "var..1/a")
+        #expect(safeDir.path.hasPrefix(cache.storiesRootDirectory.path))
+        #expect(!safeDir.lastPathComponent.contains(".."))
+        #expect(!safeDir.lastPathComponent.contains("/"))
+
+        // Cache miss before writing
+        #expect(cache.cachedParallaxStoryIndexURL(reportId: "wp_1", variantId: "v1", expectedLayerFiles: ["s0_bg.webp"]) == nil)
+
+        // Write bundle #1 (HTML + 2 layer files)
+        let html1 = Data("<!doctype html><html><body><img src=\"layers/s0_bg.webp\"></body></html>".utf8)
+        let bg1 = Data(repeating: 0xAB, count: 400)
+        let mid1 = Data(repeating: 0xCD, count: 400)
+        let indexURL1 = try cache.writeParallaxStoryBundle(
+            reportId: "wp_1",
+            variantId: "v1",
+            htmlData: html1,
+            layers: [
+                (fileName: "s0_bg.webp", data: bg1),
+                (fileName: "s0_mid.png", data: mid1),
+            ]
+        )
+        #expect(indexURL1.lastPathComponent == "index.html")
+        #expect(try Data(contentsOf: indexURL1) == html1)
+
+        // Cache hit when all expected layers exist & are non-empty
+        let hit1 = cache.cachedParallaxStoryIndexURL(
+            reportId: "wp_1",
+            variantId: "v1",
+            expectedLayerFiles: ["s0_bg.webp", "s0_mid.png"]
+        )
+        #expect(hit1?.standardizedFileURL == indexURL1.standardizedFileURL)
+
+        // Cache miss when an expected layer is missing
+        let missingLayer = cache.cachedParallaxStoryIndexURL(
+            reportId: "wp_1",
+            variantId: "v1",
+            expectedLayerFiles: ["s0_bg.webp", "s0_near.png"]
+        )
+        #expect(missingLayer == nil)
+
+        // Cache miss when an expected layer is 0-byte
+        let zeroFileURL = cache.parallaxStoryLayersDirectory(reportId: "wp_1", variantId: "v1")
+            .appendingPathComponent("s0_zero.png")
+        try Data().write(to: zeroFileURL)
+        #expect(cache.cachedParallaxStoryIndexURL(
+            reportId: "wp_1",
+            variantId: "v1",
+            expectedLayerFiles: ["s0_bg.webp", "s0_zero.png"]
+        ) == nil)
+        try? FileManager.default.removeItem(at: zeroFileURL)
+
+        // Validation errors on invalid writes
+        #expect(throws: ParallaxStoryCacheError.emptyHTML) {
+            try cache.writeParallaxStoryBundle(reportId: "wp_bad", variantId: "v1", htmlData: Data(), layers: [])
+        }
+        #expect(throws: ParallaxStoryCacheError.invalidLayerFileName("../escape.png")) {
+            try cache.writeParallaxStoryBundle(
+                reportId: "wp_bad",
+                variantId: "v1",
+                htmlData: html1,
+                layers: [(fileName: "../escape.png", data: bg1)]
+            )
+        }
+        #expect(throws: ParallaxStoryCacheError.emptyLayerData("empty.png")) {
+            try cache.writeParallaxStoryBundle(
+                reportId: "wp_bad",
+                variantId: "v1",
+                htmlData: html1,
+                layers: [(fileName: "empty.png", data: Data())]
+            )
+        }
+
+        // Backdate bundle #1 so it is clearly the LRU entry, then write bundle #2 and bundle #3 exceeding 2,000 byte budget
+        let oldDate = Date(timeIntervalSinceNow: -3_600)
+        let bundleDir1 = cache.parallaxStoryDirectory(reportId: "wp_1", variantId: "v1")
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: indexURL1.path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: bundleDir1.path)
+        for name in ["s0_bg.webp", "s0_mid.png"] {
+            let p = cache.parallaxStoryLayersDirectory(reportId: "wp_1", variantId: "v1").appendingPathComponent(name).path
+            try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: p)
+        }
+
+        let indexURL2 = try cache.writeParallaxStoryBundle(
+            reportId: "wp_2",
+            variantId: "v2",
+            htmlData: html1,
+            layers: [(fileName: "s0_bg.webp", data: Data(repeating: 0xEF, count: 900))]
+        )
+        let indexURL3 = try cache.writeParallaxStoryBundle(
+            reportId: "wp_3",
+            variantId: "v3",
+            htmlData: html1,
+            layers: [(fileName: "s0_bg.webp", data: Data(repeating: 0x99, count: 900))]
+        )
+
+        // Oldest bundle #1 must be evicted while newest bundle #3 remains cached
+        #expect(cache.cachedParallaxStoryIndexURL(reportId: "wp_1", variantId: "v1", expectedLayerFiles: ["s0_bg.webp"]) == nil)
+        #expect(cache.cachedParallaxStoryIndexURL(reportId: "wp_3", variantId: "v3", expectedLayerFiles: ["s0_bg.webp"])?.standardizedFileURL == indexURL3.standardizedFileURL)
+        _ = indexURL2
+    }
+
+    @Test("v2.7.0 MeekerAPIClient supports generateParallaxStory, downloadParallaxStoryHTML, downloadParallaxStoryLayer, and share link includeParallaxStory")
+    func apiClientV270ParallaxStoryRoutes() async throws {
+        final class V270StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var records: [(method: String, pathAndQuery: String, body: String, accept: String?)] = []
+            nonisolated(unsafe) static var failNextLayerWith503 = false
+
+            static func reset() {
+                lock.lock()
+                defer { lock.unlock() }
+                records = []
+                failNextLayerWith503 = false
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let method = request.httpMethod ?? "GET"
+                let url = request.url ?? URL(string: "https://meeker.example.run.app")!
+                let pathAndQuery = url.absoluteString.replacingOccurrences(of: "https://meeker.example.run.app", with: "")
+                let accept = request.value(forHTTPHeaderField: "Accept")
+                var bodyStr = ""
+                if let body = request.httpBody {
+                    bodyStr = String(data: body, encoding: .utf8) ?? ""
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    bodyStr = String(data: data, encoding: .utf8) ?? ""
+                }
+
+                Self.lock.lock()
+                Self.records.append((method, pathAndQuery, bodyStr, accept))
+                let shouldFail503 = Self.failNextLayerWith503 && url.path.contains("/story/layer/")
+                if shouldFail503 {
+                    Self.failNextLayerWith503 = false
+                }
+                Self.lock.unlock()
+
+                if shouldFail503 {
+                    let errPayload = Data(#"{"error":"Transient backend reload"}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: errPayload)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if url.path.hasSuffix("/story/html") {
+                    let html = Data("<!doctype html><html><head><title>2.5D Story</title></head><body><section data-scene=\"0\"></section></body></html>".utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html; charset=utf-8"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: html)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if url.path.contains("/story/layer/") {
+                    let pngStub = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01])
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: pngStub)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if url.path.hasSuffix("/share") && method == "POST" {
+                    let payload = Data(#"{"ok":true,"shareLink":{"token":"tok_ps_270","reportId":"wp/270","createdAt":"2026-12-15T08:00:00Z","expiresAt":"2026-12-29T08:00:00Z","revoked":false,"viewCount":0,"includeSlidesLink":true,"includeAudio":true,"includeVideo":true,"includeParallaxStory":false,"shareUrl":"https://meeker.example.run.app/r/tok_ps_270"}}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: payload)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                let genPayload = Data(##"{"status":"queued","variantId":"ps_270_1","cached":false,"report":{"id":"wp/270","userId":"u1","actionItemId":"act_270","query":"Photonic Interconnects","title":"Photonic Interconnects","abstract":"Summary","markdown":"# Body","sources":[],"assets":[],"style":"editorial","engine":"vertex-adk","status":"completed","stageLabel":"Complete","progressPercent":100,"wordCount":900,"estimatedReadMinutes":4,"parallaxStoryStatus":"queued","parallaxStoryProgress":5,"parallaxStoryActiveVariantId":"ps_270_1","createdAt":"2026-12-15T08:00:00Z","updatedAt":"2026-12-15T08:00:00Z"}}"##.utf8)
+                let resp = HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: genPayload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        V270StubProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [V270StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", sandboxMode: false),
+            session: URLSession(configuration: cfg),
+            maxGetRetries: 2,
+            baseRetryDelayNanos: 0
+        )
+
+        func parseJSON(_ raw: String) throws -> [String: Any] {
+            let parsed = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+            return try #require(parsed)
+        }
+
+        // 1. generateParallaxStory
+        let generated = try await client.generateParallaxStory(
+            reportId: "wp/270",
+            style: "editorial",
+            visualThemeId: "editorial_magazine",
+            forceRegenerate: true,
+            sceneCount: 5
+        )
+        #expect(generated.status == "queued")
+        #expect(generated.variantId == "ps_270_1")
+        #expect(generated.cached == false)
+        #expect(generated.report.id == "wp/270")
+        #expect(generated.report.isParallaxStoryRunning == true)
+        #expect(V270StubProtocol.records[0].method == "POST")
+        #expect(V270StubProtocol.records[0].pathAndQuery == "/api/research/reports/wp%2F270/story")
+        let genBody = try parseJSON(V270StubProtocol.records[0].body)
+        #expect(genBody["style"] as? String == "editorial")
+        #expect(genBody["visualThemeId"] as? String == "editorial_magazine")
+        #expect(genBody["forceRegenerate"] as? Bool == true)
+        #expect(genBody["sceneCount"] as? Int == 5)
+
+        // 2. downloadParallaxStoryHTML (default localAssets=true without variantId, and with variantId)
+        let htmlDefault = try await client.downloadParallaxStoryHTML(reportId: "wp/270")
+        #expect(String(data: htmlDefault, encoding: .utf8)?.contains("2.5D Story") == true)
+        #expect(V270StubProtocol.records[1].method == "GET")
+        #expect(V270StubProtocol.records[1].pathAndQuery == "/api/research/reports/wp%2F270/story/html?localAssets=1")
+        #expect(V270StubProtocol.records[1].accept?.contains("text/html") == true)
+
+        let htmlVariant = try await client.downloadParallaxStoryHTML(
+            reportId: "wp/270",
+            variantId: "ps/v 1&2",
+            localAssets: true
+        )
+        #expect(!htmlVariant.isEmpty)
+        #expect(V270StubProtocol.records[2].pathAndQuery == "/api/research/reports/wp%2F270/story/html?localAssets=1&variantId=ps%2Fv%201%262")
+
+        let htmlRemote = try await client.downloadParallaxStoryHTML(reportId: "wp/270", localAssets: false)
+        #expect(!htmlRemote.isEmpty)
+        #expect(V270StubProtocol.records[3].pathAndQuery == "/api/research/reports/wp%2F270/story/html?localAssets=0")
+
+        // 3. downloadParallaxStoryLayer (including retry on transient 503)
+        V270StubProtocol.failNextLayerWith503 = true
+        let layerData = try await client.downloadParallaxStoryLayer(reportId: "wp/270", assetId: "scene/0 near.png")
+        #expect(layerData.count == 10)
+        #expect(V270StubProtocol.records[4].method == "GET")
+        #expect(V270StubProtocol.records[4].pathAndQuery == "/api/research/reports/wp%2F270/story/layer/scene%2F0%20near.png")
+        #expect(V270StubProtocol.records[5].pathAndQuery == "/api/research/reports/wp%2F270/story/layer/scene%2F0%20near.png")
+
+        // 4. createReportShareLink with includeParallaxStory
+        let share = try await client.createReportShareLink(
+            reportId: "wp/270",
+            includeParallaxStory: false
+        )
+        #expect(share.includeParallaxStory == false)
+        let shareBody = try parseJSON(V270StubProtocol.records[6].body)
+        #expect(shareBody["includeParallaxStory"] as? Bool == false)
     }
 }

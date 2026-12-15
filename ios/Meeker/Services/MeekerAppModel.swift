@@ -94,6 +94,7 @@ final class MeekerAppModel {
     private var googleSheetPollTasks: [String: Task<Void, Never>] = [:]
     private var infographicPollTasks: [String: Task<Void, Never>] = [:]
     private var videoPollTasks: [String: Task<Void, Never>] = [:]
+    private var parallaxStoryPollTasks: [String: Task<Void, Never>] = [:]
     private var liveSyncStreamTask: Task<Void, Never>?
     private var liveSyncStreamGeneration: Int = 0
     private var lastActionsETag: String?
@@ -101,6 +102,11 @@ final class MeekerAppModel {
     private static let maxVideoThumbnailMemoryEntries = 24
     private var infographicImageCacheOrder: [String] = []
     private var videoThumbnailCacheOrder: [String] = []
+    private let parallaxStoryThumbnailCache = BoundedDataCache(
+        totalCostLimit: 24 * 1024 * 1024,
+        countLimit: 32,
+        name: "com.meeker.parallaxstory.thumbnails"
+    )
     private var didScheduleLaunchMediaPrune = false
     @ObservationIgnored nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     private var managedBackgroundTasks: [String: UIBackgroundTaskIdentifier] = [:]
@@ -185,6 +191,7 @@ final class MeekerAppModel {
         infographicImageCacheOrder.removeAll()
         videoThumbnailCache.removeAll()
         videoThumbnailCacheOrder.removeAll()
+        parallaxStoryThumbnailCache.removeAll()
         whitePaperAssetPayloads.removeAll()
     }
 
@@ -526,6 +533,15 @@ final class MeekerAppModel {
                     startPollingVideo(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
+            if merged.isGeneratingParallaxStory {
+                let targetId = resolveParallaxStoryReportId(for: merged)
+                    ?? merged.whitePaperId
+                    ?? Self.briefVideoReportId(for: merged.id)
+                if parallaxStoryPollTasks[targetId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: merged.id)
+                    startPollingParallaxStory(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
+                }
+            }
 
         case .actionDelete(let itemId):
             lastActionsETag = nil
@@ -547,6 +563,7 @@ final class MeekerAppModel {
             let wasCompletedVideo = previousReport?.hasCompletedVideo == true
             let previousVideoAssetId = previousReport?.videoAssetId
             let previousVideoVariantCount = previousReport?.resolvedVideoVariants.count ?? 0
+            let previousParallaxMeta = parallaxStorySnapshotMeta(for: report.id)
             let isBriefSlides = report.id.hasPrefix("slides_")
             let isBriefSheet = report.id.hasPrefix("sheet_")
             let isBriefInfographic = report.id.hasPrefix("wp_info_") || report.id.hasPrefix("info_")
@@ -628,6 +645,23 @@ final class MeekerAppModel {
                         )
                     }
                     showToast("Video ready!")
+                }
+                let parallaxJustCompleted = !report.isParallaxStoryRunning
+                    && report.parallaxStoryStatus == WhitePaperParallaxStoryStatus.completed.rawValue
+                    && (
+                        !previousParallaxMeta.wasCompleted
+                            || (report.parallaxStoryActiveVariantId != nil
+                                && report.parallaxStoryActiveVariantId != previousParallaxMeta.activeVariantId)
+                            || (report.parallaxStoryVariants?.count ?? 0) > previousParallaxMeta.variantCount
+                    )
+                if parallaxJustCompleted {
+                    parallaxStoryPollTasks[report.id]?.cancel()
+                    parallaxStoryPollTasks.removeValue(forKey: report.id)
+                    MeekerHaptics.actionApproved()
+                    showToast("2.5D Parallax Story ready!")
+                } else if report.parallaxStoryStatus == WhitePaperParallaxStoryStatus.failed.rawValue {
+                    parallaxStoryPollTasks[report.id]?.cancel()
+                    parallaxStoryPollTasks.removeValue(forKey: report.id)
                 }
             } else {
                 whitePaperReports[report.id] = report
@@ -2380,12 +2414,16 @@ final class MeekerAppModel {
             videoPollTasks[wpId]?.cancel()
             videoPollTasks.removeValue(forKey: wpId)
             invalidateAllCachedVideos(for: wpId)
+            parallaxStoryPollTasks[wpId]?.cancel()
+            parallaxStoryPollTasks.removeValue(forKey: wpId)
             whitePaperReports.removeValue(forKey: wpId)
             wpCache.removeReport(reportId: wpId)
         }
         let briefSlidesId = Self.briefSlidesReportId(for: item.id)
         googleSlidesPollTasks[briefSlidesId]?.cancel()
         googleSlidesPollTasks.removeValue(forKey: briefSlidesId)
+        parallaxStoryPollTasks[briefSlidesId]?.cancel()
+        parallaxStoryPollTasks.removeValue(forKey: briefSlidesId)
         whitePaperReports.removeValue(forKey: briefSlidesId)
         wpCache.removeReport(reportId: briefSlidesId)
         let briefSheetId = Self.briefSheetReportId(for: item.id)
@@ -2396,12 +2434,16 @@ final class MeekerAppModel {
         let briefInfoId = Self.briefInfographicReportId(for: item.id)
         infographicPollTasks[briefInfoId]?.cancel()
         infographicPollTasks.removeValue(forKey: briefInfoId)
+        parallaxStoryPollTasks[briefInfoId]?.cancel()
+        parallaxStoryPollTasks.removeValue(forKey: briefInfoId)
         invalidateAllCachedInfographicImages(for: briefInfoId)
         whitePaperReports.removeValue(forKey: briefInfoId)
         wpCache.removeReport(reportId: briefInfoId)
         let briefVideoId = Self.briefVideoReportId(for: item.id)
         videoPollTasks[briefVideoId]?.cancel()
         videoPollTasks.removeValue(forKey: briefVideoId)
+        parallaxStoryPollTasks[briefVideoId]?.cancel()
+        parallaxStoryPollTasks.removeValue(forKey: briefVideoId)
         invalidateAllCachedVideos(for: briefVideoId)
         whitePaperReports.removeValue(forKey: briefVideoId)
         wpCache.removeReport(reportId: briefVideoId)
@@ -2797,6 +2839,7 @@ final class MeekerAppModel {
         var foundSheet = false
         var foundInfographic = false
         var foundVideo = false
+        var foundParallaxStory = false
         var foundDocUrl = false
         var foundDocVariantCount = false
         var foundAudio = false
@@ -2920,6 +2963,16 @@ final class MeekerAppModel {
                 let resolvedCount = report.resolvedVideoVariants.count
                 acc.summary.videoVariantCount = resolvedCount > 0 ? resolvedCount : item.videoVariantCount
             }
+            if !acc.foundParallaxStory, report.isParallaxStoryRunning || report.hasParallaxStory {
+                acc.foundParallaxStory = true
+                acc.summary.parallaxStoryStatus = report.parallaxStoryStatus
+                    ?? (report.hasParallaxStory ? WhitePaperParallaxStoryStatus.completed.rawValue : nil)
+                let variantCount = report.parallaxStoryVariants?.count ?? 0
+                acc.summary.parallaxStoryCount = variantCount > 0
+                    ? variantCount
+                    : (item.parallaxStoryCount ?? (report.hasParallaxStory ? 1 : nil))
+                acc.summary.parallaxStoryReportId = report.id
+            }
             if !acc.foundAudio, report.isGeneratingFullAudio || report.hasCompletedFullAudio {
                 acc.foundAudio = true
                 acc.summary.fullAudioStatus = report.fullAudioStatus
@@ -2941,6 +2994,16 @@ final class MeekerAppModel {
                 acc.summary.videoReportId = report.id
                 let resolvedCount = report.resolvedVideoVariants.count
                 acc.summary.videoVariantCount = resolvedCount > 0 ? resolvedCount : item.videoVariantCount
+            }
+            if !acc.foundParallaxStory, report.isParallaxStoryRunning || report.hasParallaxStory {
+                acc.foundParallaxStory = true
+                acc.summary.parallaxStoryStatus = report.parallaxStoryStatus
+                    ?? (report.hasParallaxStory ? WhitePaperParallaxStoryStatus.completed.rawValue : nil)
+                let variantCount = report.parallaxStoryVariants?.count ?? 0
+                acc.summary.parallaxStoryCount = variantCount > 0
+                    ? variantCount
+                    : (item.parallaxStoryCount ?? (report.hasParallaxStory ? 1 : nil))
+                acc.summary.parallaxStoryReportId = report.id
             }
 
         case .briefInfographic:
@@ -2965,6 +3028,16 @@ final class MeekerAppModel {
                 acc.summary.videoReportId = report.id
                 let resolvedCount = report.resolvedVideoVariants.count
                 acc.summary.videoVariantCount = resolvedCount > 0 ? resolvedCount : item.videoVariantCount
+            }
+            if !acc.foundParallaxStory, report.isParallaxStoryRunning || report.hasParallaxStory {
+                acc.foundParallaxStory = true
+                acc.summary.parallaxStoryStatus = report.parallaxStoryStatus
+                    ?? (report.hasParallaxStory ? WhitePaperParallaxStoryStatus.completed.rawValue : nil)
+                let variantCount = report.parallaxStoryVariants?.count ?? 0
+                acc.summary.parallaxStoryCount = variantCount > 0
+                    ? variantCount
+                    : (item.parallaxStoryCount ?? (report.hasParallaxStory ? 1 : nil))
+                acc.summary.parallaxStoryReportId = report.id
             }
 
         case .briefSheet:
@@ -3019,6 +3092,16 @@ final class MeekerAppModel {
                 acc.summary.videoReportId = report.id
                 let resolvedCount = report.resolvedVideoVariants.count
                 acc.summary.videoVariantCount = resolvedCount > 0 ? resolvedCount : item.videoVariantCount
+            }
+            if !acc.foundParallaxStory, report.isParallaxStoryRunning || report.hasParallaxStory {
+                acc.foundParallaxStory = true
+                acc.summary.parallaxStoryStatus = report.parallaxStoryStatus
+                    ?? (report.hasParallaxStory ? WhitePaperParallaxStoryStatus.completed.rawValue : nil)
+                let variantCount = report.parallaxStoryVariants?.count ?? 0
+                acc.summary.parallaxStoryCount = variantCount > 0
+                    ? variantCount
+                    : (item.parallaxStoryCount ?? (report.hasParallaxStory ? 1 : nil))
+                acc.summary.parallaxStoryReportId = report.id
             }
         }
     }
@@ -3077,6 +3160,11 @@ final class MeekerAppModel {
             acc.summary.videoReportId = acc.primaryReportId ?? acc.briefVideoReportId ?? item.whitePaperId
             acc.summary.videoVariantCount = item.videoVariantCount
         }
+        if !acc.foundParallaxStory, item.isGeneratingParallaxStory || item.hasCompletedParallaxStory {
+            acc.summary.parallaxStoryStatus = item.parallaxStoryStatus
+            acc.summary.parallaxStoryCount = item.parallaxStoryCount
+            acc.summary.parallaxStoryReportId = acc.primaryReportId ?? acc.briefVideoReportId ?? item.whitePaperId
+        }
         if !acc.foundAudio, item.isGeneratingFullAudio || item.hasCompletedFullAudio {
             acc.summary.fullAudioStatus = item.fullAudioStatus
             acc.summary.fullAudioProgress = item.fullAudioProgress
@@ -3104,6 +3192,9 @@ final class MeekerAppModel {
                     directory: fullAudioDir,
                     maxBytes: MeekerMediaCache.maxAudioDiskBytes
                 )
+                Task.detached(priority: .utility) {
+                    ParallaxStoryCache.shared.pruneStoriesIfNeeded()
+                }
             }
         }
         var idsToWarm: [String] = []
@@ -3291,6 +3382,9 @@ final class MeekerAppModel {
                 }
                 if report.isGeneratingVideo && videoPollTasks[report.id] == nil {
                     startPollingVideo(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isParallaxStoryRunning && parallaxStoryPollTasks[report.id] == nil {
+                    startPollingParallaxStory(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
                 if !isStandaloneBrief && report.isGeneratingFullAudio && fullAudioPollTasks[report.id] == nil {
                     startPollingFullAudio(reportId: report.id, itemId: itemId)
@@ -3504,6 +3598,9 @@ final class MeekerAppModel {
                     _ = try? await self?.loadVideoThumbnailData(reportId: briefVideoId, assetId: targetThumbId)
                 }
             }
+            if cachedVideo.isParallaxStoryRunning {
+                startPollingParallaxStory(reportId: briefVideoId, itemId: item.id, isStandaloneBrief: true)
+            }
         }
 
         let shouldFetchBriefSlides = item.isGeneratingGoogleSlides || item.hasCompletedGoogleSlides || item.requestedArtifact == .slides
@@ -3616,6 +3713,9 @@ final class MeekerAppModel {
                     Task { [weak self] in
                         _ = try? await self?.loadVideoThumbnailData(reportId: remote.id, assetId: targetThumbId)
                     }
+                }
+                if remote.isParallaxStoryRunning {
+                    startPollingParallaxStory(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
                 }
             }
             // If standalone Slides/Sheets/Infographics/Videos exist alongside a White Paper, fetch them too when active.
@@ -5894,6 +5994,442 @@ final class MeekerAppModel {
         }
     }
 
+    // MARK: - 2.5D Parallax Story Studio (v2.7.0)
+
+    @inline(never)
+    private func parallaxStorySnapshotMeta(
+        for reportId: String
+    ) -> (wasCompleted: Bool, activeVariantId: String?, variantCount: Int) {
+        guard let existing = whitePaperReports[reportId] else {
+            return (false, nil, 0)
+        }
+        return (
+            wasCompleted: existing.hasParallaxStory,
+            activeVariantId: existing.parallaxStoryActiveVariantId,
+            variantCount: existing.parallaxStoryVariants?.count ?? 0
+        )
+    }
+
+    @inline(never)
+    private func reportHasParallaxStoryActivity(id: String) -> Bool {
+        guard let candidate = memoryReportLookup(id: id) else { return false }
+        return candidate.hasParallaxStory
+            || candidate.isParallaxStoryRunning
+            || candidate.parallaxStoryStatus == WhitePaperParallaxStoryStatus.failed.rawValue
+    }
+
+    @inline(never)
+    private func reportIsParallaxStoryRunning(id: String) -> Bool {
+        guard let candidate = memoryReportLookup(id: id) else { return false }
+        return candidate.isParallaxStoryRunning
+    }
+
+    @inline(never)
+    private func hasRunningReportJob(id: String) -> Bool {
+        guard let report = whitePaperReports[id] else { return false }
+        return report.status.isInProgress
+            || report.isGeneratingGoogleSlides
+            || report.isGeneratingGoogleSheet
+            || report.isGeneratingInfographic
+            || report.isGeneratingVideo
+            || report.isParallaxStoryRunning
+            || report.isGeneratingFullAudio
+    }
+
+    /// True if any background research, white paper, or Studio job (including 2.5D Parallax Story) is active.
+    /// Uses single-report `@inline(never)` leaf helpers to avoid arm64 stack bloat.
+    var hasAnyActiveResearchJob: Bool {
+        if actionItems.contains(where: { $0.status != .dismissed && $0.status != .undone && $0.isAnyBackgroundJobActive }) {
+            return true
+        }
+        for reportId in whitePaperReports.keys {
+            if hasRunningReportJob(id: reportId) {
+                return true
+            }
+        }
+        return !liveResearchPollTasks.isEmpty
+            || !whitePaperPollTasks.isEmpty
+            || !fullAudioPollTasks.isEmpty
+            || !googleSlidesPollTasks.isEmpty
+            || !googleSheetPollTasks.isEmpty
+            || !infographicPollTasks.isEmpty
+            || !videoPollTasks.isEmpty
+            || !parallaxStoryPollTasks.isEmpty
+    }
+
+    @inline(never)
+    private func resolveParallaxStoryReportId(for item: ActionItem) -> String? {
+        let sanitizedItemId = item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        let primaryId = item.whitePaperId ?? "wp_\(sanitizedItemId)"
+        let briefVidId = Self.briefVideoReportId(for: item.id)
+        let briefInfoId = Self.briefInfographicReportId(for: item.id)
+        let briefSlidesId = Self.briefSlidesReportId(for: item.id)
+
+        if reportHasParallaxStoryActivity(id: primaryId) { return primaryId }
+        if reportHasParallaxStoryActivity(id: briefVidId) { return briefVidId }
+        if reportHasParallaxStoryActivity(id: briefInfoId) { return briefInfoId }
+        if reportHasParallaxStoryActivity(id: briefSlidesId) { return briefSlidesId }
+        if reportIsCompleted(id: primaryId) { return primaryId }
+        if reportExistsInMemory(id: primaryId) { return primaryId }
+        if reportExistsInMemory(id: briefVidId) { return briefVidId }
+        if reportExistsInMemory(id: briefInfoId) { return briefInfoId }
+        if reportExistsInMemory(id: briefSlidesId) { return briefSlidesId }
+        return nil
+    }
+
+    /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
+    /// Resolves the target report ID via single-report `@inline(never)` Bool leaf helpers so at most
+    /// one `WhitePaperReport?` ever lives on the stack frame.
+    @inline(never)
+    func parallaxStoryReport(for item: ActionItem) -> WhitePaperReport? {
+        guard let reportId = resolveParallaxStoryReportId(for: item) else { return nil }
+        return memoryReportLookup(id: reportId)
+    }
+
+    @inline(never)
+    private func resolveActionItemId(for report: WhitePaperReport) -> String? {
+        if !report.actionItemId.isEmpty,
+           actionItems.contains(where: { $0.id == report.actionItemId }) {
+            return report.actionItemId
+        }
+        return actionItems.first { item in
+            item.whitePaperId == report.id
+                || Self.briefVideoReportId(for: item.id) == report.id
+                || Self.briefInfographicReportId(for: item.id) == report.id
+                || Self.briefSlidesReportId(for: item.id) == report.id
+                || Self.briefSheetReportId(for: item.id) == report.id
+        }?.id
+    }
+
+    @inline(never)
+    private func applyParallaxStoryReport(_ report: WhitePaperReport, itemId: String?, isStandaloneBrief: Bool) {
+        whitePaperReports[report.id] = report
+        wpCache.saveReport(report)
+        let targetItemId = itemId ?? resolveActionItemId(for: report)
+        guard let targetItemId,
+              var linked = actionItems.first(where: { $0.id == targetItemId }),
+              linked.status != .dismissed, linked.status != .undone else {
+            return
+        }
+        linked.applyArtifactMetadata(from: report, isStandaloneBrief: isStandaloneBrief)
+        linked.updatedAt = report.updatedAt
+        replaceItem(linked)
+        persistAndReloadWidgets()
+    }
+
+    private struct ParallaxStoryOptimisticBackup {
+        let status: String?
+        let progress: Int?
+        let stage: String?
+        let themeId: String?
+        let error: String?
+    }
+
+    @inline(never)
+    private func applyOptimisticParallaxStoryState(
+        reportId: String,
+        visualThemeId: String?
+    ) -> (backup: ParallaxStoryOptimisticBackup?, matchedItemId: String?) {
+        let matchedItemId: String?
+        if let existing = whitePaperReports[reportId] {
+            matchedItemId = resolveActionItemId(for: existing)
+            let backup = ParallaxStoryOptimisticBackup(
+                status: existing.parallaxStoryStatus,
+                progress: existing.parallaxStoryProgress,
+                stage: existing.parallaxStoryStage,
+                themeId: existing.parallaxStoryThemeId,
+                error: existing.parallaxStoryError
+            )
+            var optimistic = existing
+            optimistic.parallaxStoryStatus = WhitePaperParallaxStoryStatus.queued.rawValue
+            optimistic.parallaxStoryProgress = 5
+            let themeName = visualThemeId.flatMap { VisualThemePreset.find($0)?.shortName }
+            optimistic.parallaxStoryStage = themeName.map {
+                "Queueing \($0) 2.5D parallax story..."
+            } ?? "Queueing 2.5D parallax story..."
+            if let themeId = visualThemeId?.trimmingCharacters(in: .whitespacesAndNewlines), !themeId.isEmpty {
+                optimistic.parallaxStoryThemeId = themeId
+            }
+            optimistic.parallaxStoryError = nil
+            whitePaperReports[reportId] = optimistic
+            return (backup, matchedItemId)
+        }
+        let fallbackItemId = actionItems.first(where: {
+            $0.whitePaperId == reportId
+                || Self.briefVideoReportId(for: $0.id) == reportId
+                || Self.briefInfographicReportId(for: $0.id) == reportId
+                || Self.briefSlidesReportId(for: $0.id) == reportId
+        })?.id
+        return (nil, fallbackItemId)
+    }
+
+    @inline(never)
+    private func restoreOptimisticParallaxStoryState(
+        reportId: String,
+        backup: ParallaxStoryOptimisticBackup
+    ) {
+        guard var current = whitePaperReports[reportId] else { return }
+        current.parallaxStoryStatus = backup.status
+        current.parallaxStoryProgress = backup.progress
+        current.parallaxStoryStage = backup.stage
+        current.parallaxStoryThemeId = backup.themeId
+        current.parallaxStoryError = backup.error
+        whitePaperReports[reportId] = current
+    }
+
+    @inline(never)
+    private func finalizeParallaxStoryGenerateResponse(
+        _ response: ParallaxStoryGenerateResponse,
+        matchedItemId: String?,
+        isStandaloneBrief: Bool
+    ) {
+        let resolvedItemId = matchedItemId ?? resolveActionItemId(for: response.report)
+        let resolvedStandalone = resolvedItemId.map {
+            Self.isStandaloneArtifactReportId(response.report.id, itemId: $0)
+        } ?? isStandaloneBrief
+
+        applyParallaxStoryReport(response.report, itemId: resolvedItemId, isStandaloneBrief: resolvedStandalone)
+
+        let parsedResponseStatus = WhitePaperParallaxStoryStatus(rawValue: response.status)
+        if response.report.isParallaxStoryRunning || parsedResponseStatus?.isActive == true {
+            MeekerHaptics.lightTap()
+            showToast("Building 2.5D Parallax Story — rendering depth planes...")
+            startPollingParallaxStory(
+                reportId: response.report.id,
+                itemId: resolvedItemId,
+                isStandaloneBrief: resolvedStandalone
+            )
+        } else if response.cached == true || response.report.hasParallaxStory {
+            MeekerHaptics.actionApproved()
+            showToast("2.5D Parallax Story ready!")
+        } else if response.report.parallaxStoryStatus == WhitePaperParallaxStoryStatus.failed.rawValue {
+            MeekerHaptics.warning()
+            showToast("2.5D Story failed: \(response.report.parallaxStoryError ?? "Unknown error")")
+        }
+    }
+
+    /// Queues (or switches to a cached variant of) a 2.5D Parallax Story for the given report,
+    /// mirrors updated metadata onto the linked `ActionItem`, and activates background polling.
+    func generateParallaxStory(
+        for reportId: String,
+        style: String? = nil,
+        visualThemeId: String? = nil,
+        forceRegenerate: Bool = false
+    ) async {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let optimisticSetup = applyOptimisticParallaxStoryState(reportId: reportId, visualThemeId: visualThemeId)
+        let matchedItemId = optimisticSetup.matchedItemId
+        let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+        let previousItemStatus: String?
+        if let matchedItemId, let idx = actionItems.firstIndex(where: { $0.id == matchedItemId }) {
+            previousItemStatus = actionItems[idx].parallaxStoryStatus
+            if optimisticSetup.backup != nil {
+                var optItem = actionItems[idx]
+                optItem.parallaxStoryStatus = WhitePaperParallaxStoryStatus.queued.rawValue
+                replaceItem(optItem)
+            }
+        } else {
+            previousItemStatus = nil
+        }
+
+        do {
+            let response = try await performAuthedCloudCall {
+                try await self.api.generateParallaxStory(
+                    reportId: reportId,
+                    style: style,
+                    visualThemeId: visualThemeId,
+                    forceRegenerate: forceRegenerate
+                )
+            }
+            finalizeParallaxStoryGenerateResponse(
+                response,
+                matchedItemId: matchedItemId,
+                isStandaloneBrief: isStandaloneBrief
+            )
+        } catch {
+            if let backup = optimisticSetup.backup {
+                restoreOptimisticParallaxStoryState(reportId: reportId, backup: backup)
+                if let matchedItemId, var reverted = actionItems.first(where: { $0.id == matchedItemId }) {
+                    reverted.parallaxStoryStatus = previousItemStatus
+                    replaceItem(reverted)
+                }
+            }
+            MeekerHaptics.warning()
+            showToast("Could not start 2.5D Story: \(error.localizedDescription)")
+        }
+    }
+
+    private func startPollingParallaxStory(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
+        parallaxStoryPollTasks[reportId]?.cancel()
+        let bgKey = "meeker-pstory-\(reportId)"
+        beginManagedBackgroundTask(key: bgKey)
+        parallaxStoryPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.parallaxStoryPollTasks.removeValue(forKey: reportId)
+                self.endManagedBackgroundTask(key: bgKey)
+            }
+            let deadline = Date().addingTimeInterval(600)
+            while Date() < deadline {
+                if Task.isCancelled { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(3)))
+                if Task.isCancelled { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyParallaxStoryReport(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+
+                    if remote.parallaxStoryStatus == WhitePaperParallaxStoryStatus.completed.rawValue
+                        && !remote.isParallaxStoryRunning {
+                        MeekerHaptics.actionApproved()
+                        self.showToast("2.5D Parallax Story ready!")
+                        return
+                    }
+                    if remote.parallaxStoryStatus == WhitePaperParallaxStoryStatus.failed.rawValue {
+                        MeekerHaptics.warning()
+                        if let itemId {
+                            MeekerNotificationManager.shared.notifyJobFailed(
+                                title: "2.5D Story Failed",
+                                detail: "\(remote.title): \(remote.parallaxStoryError ?? "Could not generate 2.5D parallax story.")",
+                                itemId: itemId,
+                                enabled: self.preferences.enableCompletionNotifications
+                            )
+                        }
+                        self.showToast("2.5D Story failed: \(remote.parallaxStoryError ?? "Unknown error")")
+                        return
+                    }
+                    if !remote.isParallaxStoryRunning && remote.hasParallaxStory {
+                        return
+                    }
+                } catch {
+                    // Keep polling through transient network hiccups
+                }
+            }
+        }
+    }
+
+    /// Loads and caches a 2.5D Parallax Story layer thumbnail as a `UIImage`.
+    func loadParallaxStoryThumbnail(reportId: String, assetId: String) async -> UIImage? {
+        let trimmedAssetId = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAssetId.isEmpty else { return nil }
+        let cacheKey = "\(reportId)::\(trimmedAssetId)"
+        if let cached = parallaxStoryThumbnailCache.data(forKey: cacheKey),
+           let image = UIImage(data: cached) {
+            return image
+        }
+        await ensureFirebaseAuthSession()
+        do {
+            let data = try await performAuthedCloudCall {
+                try await self.api.downloadParallaxStoryLayer(reportId: reportId, assetId: trimmedAssetId)
+            }
+            guard !data.isEmpty, let image = UIImage(data: data) else { return nil }
+            parallaxStoryThumbnailCache.setData(data, forKey: cacheKey)
+            return image
+        } catch {
+            return nil
+        }
+    }
+
+    /// Prepares (or reuses from `ParallaxStoryCache.shared`) an offline-capable local bundle
+    /// (`index.html` + `layers/*`) for 120 Hz `WKWebView.loadFileURL` playback.
+    func prepareLocalParallaxStoryBundle(
+        reportId: String,
+        variant: ParallaxStoryVariant
+    ) async throws -> (indexURL: URL, bundleDir: URL) {
+        struct LayerDescriptor: Sendable {
+            let assetId: String
+            let fileName: String
+        }
+        struct DownloadedLayer: Sendable {
+            let fileName: String
+            let data: Data
+        }
+
+        var layerSpecs: [LayerDescriptor] = []
+        var seenFileNames = Set<String>()
+        for scene in variant.scenes {
+            let sceneId = scene.sceneAssetId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sceneId.isEmpty {
+                let fileName = "\(sceneId).jpg"
+                if seenFileNames.insert(fileName).inserted {
+                    layerSpecs.append(LayerDescriptor(assetId: sceneId, fileName: fileName))
+                }
+            }
+            if let mid = scene.midAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !mid.isEmpty {
+                let fileName = "\(mid).png"
+                if seenFileNames.insert(fileName).inserted {
+                    layerSpecs.append(LayerDescriptor(assetId: mid, fileName: fileName))
+                }
+            }
+            if let near = scene.nearAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !near.isEmpty {
+                let fileName = "\(near).png"
+                if seenFileNames.insert(fileName).inserted {
+                    layerSpecs.append(LayerDescriptor(assetId: near, fileName: fileName))
+                }
+            }
+        }
+
+        let expectedFileNames = layerSpecs.map(\.fileName)
+        let bundleDir = ParallaxStoryCache.shared.parallaxStoryDirectory(reportId: reportId, variantId: variant.id)
+        if let cachedIndexURL = ParallaxStoryCache.shared.cachedParallaxStoryIndexURL(
+            reportId: reportId,
+            variantId: variant.id,
+            expectedLayerFiles: expectedFileNames
+        ) {
+            return (indexURL: cachedIndexURL, bundleDir: bundleDir)
+        }
+
+        await ensureFirebaseAuthSession()
+        let htmlData = try await performAuthedCloudCall {
+            try await self.api.downloadParallaxStoryHTML(
+                reportId: reportId,
+                variantId: variant.id,
+                localAssets: true
+            )
+        }
+
+        let downloadedLayers: [DownloadedLayer] = try await performAuthedCloudCall {
+            let apiClient = self.api
+            return try await withThrowingTaskGroup(of: DownloadedLayer.self) { group in
+                for spec in layerSpecs {
+                    group.addTask {
+                        let data = try await apiClient.downloadParallaxStoryLayer(
+                            reportId: reportId,
+                            assetId: spec.assetId
+                        )
+                        return DownloadedLayer(fileName: spec.fileName, data: data)
+                    }
+                }
+                var collected: [DownloadedLayer] = []
+                collected.reserveCapacity(layerSpecs.count)
+                for try await entry in group {
+                    collected.append(entry)
+                }
+                return collected
+            }
+        }
+
+        let variantId = variant.id
+        let indexURL = try await Task.detached(priority: .userInitiated) {
+            try ParallaxStoryCache.shared.writeParallaxStoryBundle(
+                reportId: reportId,
+                variantId: variantId,
+                htmlData: htmlData,
+                layers: downloadedLayers.map { (fileName: $0.fileName, data: $0.data) }
+            )
+        }.value
+
+        return (indexURL: indexURL, bundleDir: bundleDir)
+    }
+
     /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
     /// Keeps at most one `WhitePaperReport?` on the stack at a time to stay well below arm64 stack limits.
     @inline(never)
@@ -7488,6 +8024,9 @@ final class MeekerAppModel {
         videoThumbnailCacheOrder.removeAll()
         videoPollTasks.values.forEach { $0.cancel() }
         videoPollTasks.removeAll()
+        parallaxStoryThumbnailCache.removeAll()
+        parallaxStoryPollTasks.values.forEach { $0.cancel() }
+        parallaxStoryPollTasks.removeAll()
         try? FileManager.default.removeItem(at: videoMediaDirectoryURL())
         try? FileManager.default.removeItem(at: videoThumbnailDirectoryURL())
         dailyBriefing = nil
@@ -7823,7 +8362,8 @@ final class MeekerAppModel {
                 || item.isWhitePaperGenerating
                 || item.isGeneratingGoogleSlides
                 || item.isGeneratingInfographic
-                || item.isGeneratingVideo {
+                || item.isGeneratingVideo
+                || item.isGeneratingParallaxStory {
                 queuedBackgroundTitles.append(item.title)
             }
         }
@@ -7882,6 +8422,27 @@ final class MeekerAppModel {
                 if videoPollTasks[targetId] == nil {
                     startPollingVideo(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
+            }
+            if item.isGeneratingParallaxStory {
+                let targetId = resolveParallaxStoryReportId(for: item)
+                    ?? item.whitePaperId
+                    ?? Self.briefVideoReportId(for: item.id)
+                if parallaxStoryPollTasks[targetId] == nil {
+                    let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: item.id)
+                    startPollingParallaxStory(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
+                }
+            }
+        }
+        for reportId in whitePaperReports.keys where parallaxStoryPollTasks[reportId] == nil {
+            if reportIsParallaxStoryRunning(id: reportId) {
+                let matchedItemId = actionItems.first(where: {
+                    $0.whitePaperId == reportId
+                        || Self.briefVideoReportId(for: $0.id) == reportId
+                        || Self.briefInfographicReportId(for: $0.id) == reportId
+                        || Self.briefSlidesReportId(for: $0.id) == reportId
+                })?.id
+                let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+                startPollingParallaxStory(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
         }
     }
@@ -7955,13 +8516,19 @@ final class MeekerAppModel {
                 videoPollTasks[wpId]?.cancel()
                 videoPollTasks.removeValue(forKey: wpId)
                 invalidateAllCachedVideos(for: wpId)
+                parallaxStoryPollTasks[wpId]?.cancel()
+                parallaxStoryPollTasks.removeValue(forKey: wpId)
             }
             let briefInfoId = Self.briefInfographicReportId(for: item.id)
             infographicPollTasks[briefInfoId]?.cancel()
             infographicPollTasks.removeValue(forKey: briefInfoId)
+            parallaxStoryPollTasks[briefInfoId]?.cancel()
+            parallaxStoryPollTasks.removeValue(forKey: briefInfoId)
             let briefVideoId = Self.briefVideoReportId(for: item.id)
             videoPollTasks[briefVideoId]?.cancel()
             videoPollTasks.removeValue(forKey: briefVideoId)
+            parallaxStoryPollTasks[briefVideoId]?.cancel()
+            parallaxStoryPollTasks.removeValue(forKey: briefVideoId)
             invalidateAllCachedVideos(for: briefVideoId)
             if activeFocusSession?.itemId == item.id {
                 activeFocusSession = nil
@@ -8018,6 +8585,13 @@ final class MeekerAppModel {
             let isStandalone = !merged.hasCompletedWhitePaper
             let targetId = isStandalone ? Self.briefVideoReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefVideoReportId(for: merged.id))
             startPollingVideo(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
+        }
+        if merged.isGeneratingParallaxStory {
+            let targetId = resolveParallaxStoryReportId(for: merged)
+                ?? merged.whitePaperId
+                ?? Self.briefVideoReportId(for: merged.id)
+            let isStandalone = Self.isStandaloneArtifactReportId(targetId, itemId: merged.id)
+            startPollingParallaxStory(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
         }
         if merged.kind == .calendarEvent && merged.status == .scheduled && preferences.syncAppleCalendar {
             let snapshot = merged
@@ -8464,6 +9038,7 @@ final class MeekerAppModel {
         for report: WhitePaperReport,
         ttlDays: Int = 14,
         includeVideo: Bool = true,
+        includeParallaxStory: Bool = true,
         regenerate: Bool = false
     ) async throws -> ReportShareLinkInfo {
         let link = try await performAuthedCloudCall {
@@ -8473,6 +9048,7 @@ final class MeekerAppModel {
                 includeSlidesLink: true,
                 includeAudio: true,
                 includeVideo: includeVideo,
+                includeParallaxStory: includeParallaxStory,
                 regenerate: regenerate
             )
         }

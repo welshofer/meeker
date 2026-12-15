@@ -5,9 +5,9 @@ export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
 export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist";
 export type EditorialVoice = "briefer" | "operator" | "analyst" | "scholar" | "narrator";
 export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
-export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic" | "video";
+export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic" | "video" | "parallax_story";
 export type InfographicOrientation = "portrait" | "landscape";
-export type VideoProductionMode = "explainer" | "cinematic";
+export type VideoProductionMode = "explainer" | "parallax" | "cinematic";
 export type VideoAspectRatio = "landscape" | "portrait";
 export type VideoNarrationFormat = "two_host" | "narrator";
 export type VisualThemeCategory = "executive" | "editorial" | "technical" | "illustrated" | "dark";
@@ -49,6 +49,7 @@ export interface ReportShareLink {
   includeSlidesLink: boolean;
   includeAudio: boolean;
   includeVideo?: boolean;
+  includeParallaxStory?: boolean;
   shareUrl?: string;
 }
 
@@ -171,6 +172,44 @@ export type WhitePaperVideoStatus =
   | "rendering"
   | "completed"
   | "failed";
+
+export type WhitePaperParallaxStoryStatus =
+  | "queued"
+  | "planning"
+  | "rendering"
+  | "completed"
+  | "failed";
+
+export interface ParallaxStorySceneMeta {
+  id: string;
+  index: number;
+  kicker: string;
+  title: string;
+  subtitle?: string;
+  body: string;
+  copyPosition: "cover-sandwiched" | "left" | "right" | "top-center";
+  inkTone: "light" | "dark";
+  accentHex: string;
+  stats?: Array<{ value: string; label: string }>;
+  sceneAssetId: string;
+  midAssetId?: string;
+  nearAssetId?: string;
+  planeCount: number;
+}
+
+export interface ParallaxStoryVariant {
+  id: string;
+  title: string;
+  subtitle?: string;
+  style: ReportStyle;
+  visualThemeId: string;
+  visualThemeName: string;
+  sceneCount: number;
+  layerCount: number;
+  scenes: ParallaxStorySceneMeta[];
+  thumbnailAssetId?: string;
+  createdAt: string;
+}
 
 export interface EphemeralSlideMediaToken {
   token: string;
@@ -356,6 +395,19 @@ export interface WhitePaperReport {
   videoError?: string;
   videoVariants?: VideoVariant[];
   exportedVideoAt?: string;
+  parallaxStoryStatus?: WhitePaperParallaxStoryStatus;
+  parallaxStoryProgress?: number;
+  parallaxStoryStage?: string;
+  parallaxStoryStyle?: ReportStyle;
+  parallaxStoryThemeId?: string;
+  parallaxStoryTitle?: string;
+  parallaxStorySceneCount?: number;
+  parallaxStoryLayerCount?: number;
+  parallaxStoryThumbnailAssetId?: string;
+  parallaxStoryActiveVariantId?: string;
+  parallaxStoryError?: string;
+  parallaxStoryVariants?: ParallaxStoryVariant[];
+  exportedParallaxStoryAt?: string;
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
@@ -536,6 +588,8 @@ export interface ActionItemRecord {
   videoDurationSeconds?: number;
   videoDriveUrl?: string;
   videoVariantCount?: number;
+  parallaxStoryStatus?: WhitePaperParallaxStoryStatus;
+  parallaxStoryCount?: number;
   userSourceCount?: number;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;

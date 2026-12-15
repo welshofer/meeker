@@ -272,6 +272,11 @@ struct ResearchReportSheet: View {
     @State private var selectedVideoThemeId: String?
     @State private var activeVideoVariantId: String?
     @State private var videoPlayerPresentation: VideoPlayerPresentation?
+    @State private var selectedParallaxThemeId: String = ""
+    @State private var showParallaxThemePicker = false
+    @State private var presentingParallaxStory: ParallaxStoryVariant? = nil
+    @State private var presentingParallaxReportId: String? = nil
+    @State private var parallaxPlayerShareURL: URL? = nil
     @State private var showAttachSourceSheet = false
     @State private var showRefineVideoSheet = false
     @State private var activeThemePickerTarget: StudioThemePickerTarget?
@@ -389,11 +394,18 @@ struct ResearchReportSheet: View {
     }
 
     @inline(never)
+    private func hasParallaxStoryReport(for current: ActionItem) -> Bool {
+        if case .some = appModel?.parallaxStoryReport(for: current) { return true }
+        return false
+    }
+
+    @inline(never)
     private func hasAnyStudioReport(for current: ActionItem) -> Bool {
         if hasSlidesReport(for: current) { return true }
         if hasSheetReport(for: current) { return true }
         if hasInfographicReport(for: current) { return true }
         if hasVideoReport(for: current) { return true }
+        if hasParallaxStoryReport(for: current) { return true }
         return false
     }
 
@@ -406,6 +418,7 @@ struct ResearchReportSheet: View {
         if current.isGeneratingGoogleSheet || current.hasCompletedGoogleSheet { return true }
         if current.isGeneratingInfographic || current.hasCompletedInfographic { return true }
         if current.isGeneratingVideo || current.hasCompletedVideo { return true }
+        if current.isGeneratingParallaxStory || current.hasCompletedParallaxStory { return true }
         if hasAnyStudioReport(for: current) { return true }
         if wpRunning { return false }
         if words >= 40 { return true }
@@ -424,6 +437,7 @@ struct ResearchReportSheet: View {
         if current.isGeneratingGoogleSheet || current.hasCompletedGoogleSheet { return true }
         if current.isGeneratingInfographic || current.hasCompletedInfographic { return true }
         if current.isGeneratingVideo || current.hasCompletedVideo { return true }
+        if current.isGeneratingParallaxStory || current.hasCompletedParallaxStory { return true }
         if hasAnyStudioReport(for: current) { return true }
         let wpRunning: Bool
         let bodyMd: String
@@ -453,8 +467,9 @@ struct ResearchReportSheet: View {
         let sheetPhase = current.isGeneratingGoogleSheet ? "run" : (current.hasCompletedGoogleSheet ? "done" : "none")
         let infoPhase = current.isGeneratingInfographic ? "run" : (current.hasCompletedInfographic ? "done" : "none")
         let videoPhase = current.isGeneratingVideo ? "run" : (current.hasCompletedVideo ? "done" : "none")
+        let storyPhase = current.isGeneratingParallaxStory ? "run" : (current.hasCompletedParallaxStory ? "done" : "none")
         let audioPhase = current.isGeneratingFullAudio ? "run" : (current.hasCompletedFullAudio ? "done" : "none")
-        return "\(current.id)|\(current.whitePaperId ?? "")|\(wpPhase)|\(slidesPhase)|\(sheetPhase)|\(infoPhase)|\(videoPhase)|\(audioPhase)"
+        return "\(current.id)|\(current.whitePaperId ?? "")|\(wpPhase)|\(slidesPhase)|\(sheetPhase)|\(infoPhase)|\(videoPhase)|\(storyPhase)|\(audioPhase)"
     }
 
     @inline(never)
@@ -500,6 +515,13 @@ struct ResearchReportSheet: View {
         hasher.combine(wp.videoVariants?.count ?? 0)
         hasher.combine(wp.videoVariants?.last?.id)
         hasher.combine(wp.videoChapters?.count ?? 0)
+        hasher.combine(wp.parallaxStoryStatus)
+        hasher.combine(wp.parallaxStoryProgress)
+        hasher.combine(wp.parallaxStoryStage)
+        hasher.combine(wp.parallaxStoryThemeId)
+        hasher.combine(wp.parallaxStoryActiveVariantId)
+        hasher.combine(wp.parallaxStoryVariants?.count ?? 0)
+        hasher.combine(wp.parallaxStoryVariants?.last?.id)
         hasher.combine(wp.userSources?.count ?? 0)
         hasher.combine(wp.userSources?.last?.id)
         hasher.combine(wp.fullAudioStatus?.rawValue)
@@ -574,6 +596,21 @@ struct ResearchReportSheet: View {
             ?? appModel?.videoThumbnailCache[vid.id]?.count
     }
 
+    @inline(never)
+    private func combineParallaxStoryObservation(for current: ActionItem, into hasher: inout Hasher) {
+        guard let storyReport = appModel?.parallaxStoryReport(for: current) else { return }
+        hasher.combine(storyReport.id)
+        hasher.combine(storyReport.updatedAt)
+        hasher.combine(storyReport.parallaxStoryStatus)
+        hasher.combine(storyReport.parallaxStoryProgress)
+        hasher.combine(storyReport.parallaxStoryStage)
+        hasher.combine(storyReport.parallaxStoryThemeId)
+        hasher.combine(storyReport.parallaxStoryActiveVariantId)
+        hasher.combine(storyReport.parallaxStoryError)
+        hasher.combine(storyReport.parallaxStoryVariants?.count ?? 0)
+        hasher.combine(storyReport.parallaxStoryVariants?.last?.id)
+    }
+
     /// Touches every reactive live-progress field directly inside `body` so SwiftUI's `@Observable`
     /// tracking always invalidates `ResearchReportSheet` on every progress tick even across
     /// `DuoSplitContainer`'s `@escaping` `GeometryReader` view builders.
@@ -606,6 +643,8 @@ struct ResearchReportSheet: View {
         hasher.combine(current.videoDurationSeconds)
         hasher.combine(current.videoDriveUrl)
         hasher.combine(current.videoVariantCount)
+        hasher.combine(current.parallaxStoryStatus)
+        hasher.combine(current.parallaxStoryCount)
         hasher.combine(current.userSourceCount)
         hasher.combine(current.fullAudioStatus?.rawValue)
         hasher.combine(current.fullAudioProgress)
@@ -616,6 +655,7 @@ struct ResearchReportSheet: View {
         combineSheetObservation(for: current, into: &hasher)
         let infCacheBytes = combineInfographicObservation(for: current, into: &hasher)
         let vidCacheBytes = combineVideoObservation(for: current, into: &hasher)
+        combineParallaxStoryObservation(for: current, into: &hasher)
         hasher.combine(appModel?.infographicImageCache.count ?? 0)
         hasher.combine(infCacheBytes ?? wpCacheBytes ?? -1)
         hasher.combine(appModel?.videoThumbnailCache.count ?? 0)
@@ -1054,6 +1094,7 @@ struct ResearchReportSheet: View {
                 || summary.isGeneratingSheet
                 || summary.isGeneratingInfographic
                 || summary.isGeneratingVideo
+                || summary.isGeneratingParallaxStory
         }
 
         return PaneFlags(
@@ -1191,6 +1232,12 @@ struct ResearchReportSheet: View {
             .fullScreenCover(item: $videoPlayerPresentation) { presentation in
                 MeekerVideoPlayerSheet(presentation: presentation)
             }
+            .fullScreenCover(item: $presentingParallaxStory) { variant in
+                parallaxStoryPlayerCover(variant: variant)
+            }
+            .sheet(isPresented: $showParallaxThemePicker) {
+                parallaxThemePickerSheet
+            }
             .sheet(isPresented: $showAttachSourceSheet) {
                 attachSourceSheetContent
             }
@@ -1246,6 +1293,9 @@ struct ResearchReportSheet: View {
             }
             .onAppear {
                 MeekerNotificationManager.shared.activeVisibleResearchItemId = item.id
+                if selectedParallaxThemeId.isEmpty {
+                    selectedParallaxThemeId = initialParallaxThemeId()
+                }
             }
             .onDisappear {
                 if MeekerNotificationManager.shared.activeVisibleResearchItemId == item.id {
@@ -1284,6 +1334,7 @@ struct ResearchReportSheet: View {
                     _IsolatedSection { googleSheetsStudioCard(wp: resolvedSheetReport(includePrimary: true)) }
                     _IsolatedSection { infographicStudioCard(wp: resolvedInfographicReport(includePrimary: true)) }
                     _IsolatedSection { videoStudioSection }
+                    _IsolatedSection { parallaxStoryStudioSection }
                     _IsolatedSection {
                         if let wp = whitePaper {
                             googleDocsCard(wp)
@@ -1304,6 +1355,7 @@ struct ResearchReportSheet: View {
                     _IsolatedSection { googleSheetsStudioCard(wp: sheetReport) }
                     _IsolatedSection { infographicStudioCard(wp: liveInfographicReport) }
                     _IsolatedSection { videoStudioSection }
+                    _IsolatedSection { parallaxStoryStudioSection }
                 }
 
                 if let exportError {
@@ -1430,6 +1482,7 @@ struct ResearchReportSheet: View {
                     _IsolatedSection { googleSheetsStudioCard(wp: resolvedSheetReport(includePrimary: true)) }
                     _IsolatedSection { infographicStudioCard(wp: resolvedInfographicReport(includePrimary: true)) }
                     _IsolatedSection { videoStudioSection }
+                    _IsolatedSection { parallaxStoryStudioSection }
                     _IsolatedSection {
                         if let wp = whitePaper {
                             googleDocsCard(wp)
@@ -1450,6 +1503,7 @@ struct ResearchReportSheet: View {
                     _IsolatedSection { googleSheetsStudioCard(wp: sheetReport) }
                     _IsolatedSection { infographicStudioCard(wp: liveInfographicReport) }
                     _IsolatedSection { videoStudioSection }
+                    _IsolatedSection { parallaxStoryStudioSection }
                 }
 
                 if flags.showCompactJumpStrip {
@@ -2702,6 +2756,24 @@ struct ResearchReportSheet: View {
     }
 
     @inline(never)
+    private func resolveParallaxStoryPlaceholder(for current: ActionItem) -> GeneratingPlaceholderModel {
+        if let story = appModel?.parallaxStoryReport(for: current) {
+            return GeneratingPlaceholderModel(
+                accent: ParallaxStoryStudioCard.parallaxAccent,
+                title: "Building 2.5D Parallax Story",
+                pct: story.parallaxStoryProgress,
+                stage: story.parallaxStoryStage ?? "Rendering multi-plane depth scenes..."
+            )
+        }
+        return GeneratingPlaceholderModel(
+            accent: ParallaxStoryStudioCard.parallaxAccent,
+            title: "Building 2.5D Parallax Story",
+            pct: nil,
+            stage: "Rendering multi-plane depth scenes..."
+        )
+    }
+
+    @inline(never)
     private func resolveGeneratingPlaceholderModel() -> GeneratingPlaceholderModel {
         let current = liveItem
         if let wpModel = resolveWhitePaperPlaceholder(for: current) {
@@ -2719,6 +2791,9 @@ struct ResearchReportSheet: View {
         }
         if summary.isGeneratingVideo {
             return resolveVideoPlaceholder(for: current)
+        }
+        if summary.isGeneratingParallaxStory {
+            return resolveParallaxStoryPlaceholder(for: current)
         }
         return GeneratingPlaceholderModel(
             accent: MeekerTheme.amber,
@@ -4546,6 +4621,191 @@ struct ResearchReportSheet: View {
             sourceVariantId: sourceVariantId,
             createNewVariant: request.createNewVariant
         )
+    }
+
+    // MARK: - 2.5D Parallax Story Studio (v2.7.0)
+
+    @inline(never)
+    private func resolvedParallaxThemeId(for report: WhitePaperReport) -> String {
+        if !selectedParallaxThemeId.isEmpty, let preset = VisualThemePreset.find(selectedParallaxThemeId) {
+            return preset.id
+        }
+        if let reportTheme = report.parallaxStoryThemeId, let preset = VisualThemePreset.find(reportTheme) {
+            return preset.id
+        }
+        if let prefTheme = appModel?.preferences.defaultInfographicThemeId,
+           let preset = VisualThemePreset.find(prefTheme) {
+            return preset.id
+        }
+        if let prefVideoTheme = appModel?.preferences.defaultVideoThemeId,
+           let preset = VisualThemePreset.find(prefVideoTheme) {
+            return preset.id
+        }
+        return VisualThemePreset.defaultTheme(for: report.style).id
+    }
+
+    @inline(never)
+    private func initialParallaxThemeId() -> String {
+        if let report = appModel?.parallaxStoryReport(for: liveItem) {
+            return resolvedParallaxThemeId(for: report)
+        }
+        if let prefTheme = appModel?.preferences.defaultInfographicThemeId,
+           let preset = VisualThemePreset.find(prefTheme) {
+            return preset.id
+        }
+        if let prefVideoTheme = appModel?.preferences.defaultVideoThemeId,
+           let preset = VisualThemePreset.find(prefVideoTheme) {
+            return preset.id
+        }
+        return VisualThemePreset.defaultTheme(for: activeStyle).id
+    }
+
+    @inline(never)
+    @ViewBuilder
+    private var parallaxStoryStudioSection: some View {
+        let current = liveItem
+        if let model = appModel, let report = model.parallaxStoryReport(for: current) {
+            let reportId = report.id
+            let reportStyleRaw = report.style.rawValue
+            let themeId = resolvedParallaxThemeId(for: report)
+            ParallaxStoryStudioCard(
+                report: report,
+                selectedThemeId: themeId,
+                onOpenThemePicker: { showParallaxThemePicker = true },
+                onGenerate: { chosenThemeId, force in
+                    selectedParallaxThemeId = chosenThemeId
+                    Task {
+                        await model.generateParallaxStory(
+                            for: reportId,
+                            style: reportStyleRaw,
+                            visualThemeId: chosenThemeId,
+                            forceRegenerate: force
+                        )
+                    }
+                },
+                onOpenStory: { variant in
+                    presentingParallaxReportId = reportId
+                    presentingParallaxStory = variant
+                },
+                onShareStory: {
+                    shareParallaxStory(reportId: reportId, insidePlayer: false)
+                },
+                loadThumbnail: { assetId in
+                    await model.loadParallaxStoryThumbnail(reportId: reportId, assetId: assetId)
+                }
+            )
+        }
+    }
+
+    @inline(never)
+    private var parallaxThemePickerSheet: some View {
+        let currentThemeId = selectedParallaxThemeId.isEmpty
+            ? initialParallaxThemeId()
+            : selectedParallaxThemeId
+        return VisualThemePickerSheet(
+            title: "2.5D Story Visual Theme",
+            subtitle: "Sets the editorial palette, atmospheric depth, and typography across every parallax scene.",
+            selectedThemeId: currentThemeId
+        ) { chosen in
+            selectedParallaxThemeId = chosen.id
+        }
+    }
+
+    @inline(never)
+    private func resolvePresentingParallaxReportId(model: MeekerAppModel) -> String? {
+        if let id = presentingParallaxReportId, !id.isEmpty {
+            return id
+        }
+        return model.parallaxStoryReport(for: liveItem)?.id
+    }
+
+    @inline(never)
+    @ViewBuilder
+    private func parallaxStoryPlayerCover(variant: ParallaxStoryVariant) -> some View {
+        if let model = appModel,
+           let reportId = resolvePresentingParallaxReportId(model: model) {
+            ParallaxStoryPlayerSheet(
+                reportId: reportId,
+                variant: variant,
+                prepareBundle: {
+                    try await model.prepareLocalParallaxStoryBundle(reportId: reportId, variant: variant)
+                },
+                onShare: {
+                    shareParallaxStory(reportId: reportId, insidePlayer: true)
+                }
+            )
+            .sheet(item: Binding(
+                get: { parallaxPlayerShareURL.map { IdentifiableURL(url: $0) } },
+                set: { if $0 == nil { parallaxPlayerShareURL = nil } }
+            )) { wrapped in
+                PDFActivityShareSheet(url: wrapped.url)
+                    .presentationDetents([.medium, .large])
+            }
+        }
+    }
+
+    private static func storyShareURL(from baseShareUrl: String) -> URL? {
+        let trimmed = baseShareUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        let storyString = normalized.hasSuffix("/story") ? normalized : "\(normalized)/story"
+        return URL(string: storyString)
+    }
+
+    @inline(never)
+    private func lookupReportForStoryShare(reportId: String, model: MeekerAppModel) -> WhitePaperReport? {
+        if let direct = model.whitePaperReports[reportId] { return direct }
+        return model.parallaxStoryReport(for: liveItem)
+    }
+
+    @inline(never)
+    private func shareParallaxStory(reportId: String, insidePlayer: Bool) {
+        guard let appModel,
+              let report = lookupReportForStoryShare(reportId: reportId, model: appModel) else {
+            return
+        }
+        if let existing = report.shareUrl, let storyURL = Self.storyShareURL(from: existing) {
+            UIPasteboard.general.string = storyURL.absoluteString
+            MeekerHaptics.actionApproved()
+            appModel.showToast("2.5D Story link copied to clipboard!")
+            if insidePlayer {
+                parallaxPlayerShareURL = storyURL
+            } else {
+                shareFileURL = storyURL
+            }
+            return
+        }
+        guard !isCreatingShareLink else { return }
+        shareLinkError = nil
+        isCreatingShareLink = true
+        Task {
+            defer { isCreatingShareLink = false }
+            do {
+                let link = try await appModel.createShareLink(
+                    for: report,
+                    ttlDays: 14,
+                    includeVideo: true,
+                    includeParallaxStory: true
+                )
+                if let baseUrl = link.shareUrl, let storyURL = Self.storyShareURL(from: baseUrl) {
+                    UIPasteboard.general.string = storyURL.absoluteString
+                    MeekerHaptics.actionApproved()
+                    appModel.showToast("2.5D Story link copied to clipboard!")
+                    if insidePlayer {
+                        parallaxPlayerShareURL = storyURL
+                    } else {
+                        shareFileURL = storyURL
+                    }
+                } else {
+                    MeekerHaptics.actionApproved()
+                    appModel.showToast("Shareable link created!")
+                }
+            } catch {
+                MeekerHaptics.warning()
+                shareLinkError = error.localizedDescription
+                appModel.showToast("Could not create share link: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Attached User Sources Strip (BYOS v2.6.0)
