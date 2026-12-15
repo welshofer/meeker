@@ -173,6 +173,26 @@ export type WhitePaperVideoStatus =
   | "completed"
   | "failed";
 
+export type ProjectOriginKind = "web_research" | "user_sources" | "hybrid";
+export type WhitePaperLengthPreset = "brief" | "comprehensive";
+export type WhitePaperVariantStatus = "queued" | "writing" | "completed" | "failed";
+
+export interface WhitePaperVariant {
+  id: string;
+  title: string;
+  subtitle?: string;
+  abstract: string;
+  style: ReportStyle;
+  editorialVoice?: EditorialVoice;
+  visualThemeId: string;
+  visualThemeName: string;
+  lengthPreset?: WhitePaperLengthPreset;
+  wordCount: number;
+  estimatedReadMinutes: number;
+  markdownAssetId?: string;
+  createdAt: string;
+}
+
 export type WhitePaperParallaxStoryStatus =
   | "queued"
   | "planning"
@@ -318,6 +338,16 @@ export interface WhitePaperReport {
   assets: WhitePaperAsset[];
   style: ReportStyle;
   editorialVoice?: EditorialVoice;
+  originKind?: ProjectOriginKind;
+  whitePaperVariants?: WhitePaperVariant[];
+  whitePaperActiveVariantId?: string;
+  whitePaperVariantStatus?: WhitePaperVariantStatus;
+  whitePaperVariantProgress?: number;
+  whitePaperVariantStage?: string;
+  whitePaperVariantError?: string;
+  enrichStatus?: "queued" | "running" | "completed" | "failed";
+  enrichStage?: string;
+  enrichError?: string;
   citationCoverage?: number;
   qualityScore?: number;
   engine: string;

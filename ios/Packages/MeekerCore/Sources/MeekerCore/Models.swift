@@ -1111,6 +1111,348 @@ public struct ParallaxStoryGenerateResponse: Codable, Sendable {
     }
 }
 
+// MARK: - Unified Project Knowledge & Peer-Artifact Studio Hub (v2.8.0)
+
+public enum ProjectOriginKind: String, Codable, Sendable, Hashable, CaseIterable, Identifiable {
+    case webResearch = "web_research"
+    case userSources = "user_sources"
+    case hybrid = "hybrid"
+
+    public var id: String { rawValue }
+
+    public var displayBadge: String {
+        switch self {
+        case .webResearch: return "WEB RESEARCH"
+        case .userSources: return "USER SOURCES ONLY"
+        case .hybrid: return "RESEARCH + SOURCES"
+        }
+    }
+}
+
+public enum WhitePaperLengthPreset: String, Codable, Sendable, Hashable, CaseIterable, Identifiable {
+    case brief = "brief"
+    case comprehensive = "comprehensive"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .brief: return "Executive Brief"
+        case .comprehensive: return "Comprehensive"
+        }
+    }
+
+    public var detailLabel: String {
+        switch self {
+        case .brief: return "~1.5K words"
+        case .comprehensive: return "~3.5K–4.5K words"
+        }
+    }
+}
+
+public struct WhitePaperVariant: Codable, Identifiable, Sendable, Hashable {
+    public let id: String
+    public let title: String
+    public let subtitle: String?
+    public let abstract: String
+    public let style: String
+    public let editorialVoice: String?
+    public let visualThemeId: String
+    public let visualThemeName: String
+    public let lengthPreset: String?
+    public let wordCount: Int
+    public let estimatedReadMinutes: Int
+    public let markdownAssetId: String?
+    public let createdAt: String
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        abstract: String = "",
+        style: String = ReportStyle.editorial.rawValue,
+        editorialVoice: String? = nil,
+        visualThemeId: String = "editorial_magazine",
+        visualThemeName: String = "Editorial Magazine",
+        lengthPreset: String? = nil,
+        wordCount: Int = 0,
+        estimatedReadMinutes: Int = 1,
+        markdownAssetId: String? = nil,
+        createdAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.abstract = abstract
+        self.style = style
+        self.editorialVoice = editorialVoice
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.lengthPreset = lengthPreset
+        self.wordCount = wordCount
+        self.estimatedReadMinutes = estimatedReadMinutes
+        self.markdownAssetId = markdownAssetId
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, subtitle, abstract, style, editorialVoice
+        case visualThemeId, visualThemeName, lengthPreset
+        case wordCount, estimatedReadMinutes, markdownAssetId, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+
+        let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawId, !rawId.isEmpty {
+            self.id = rawId
+        } else {
+            self.id = "wpv_\(UUID().uuidString.prefix(10).lowercased())"
+        }
+
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawTitle, !rawTitle.isEmpty {
+            self.title = rawTitle
+        } else {
+            self.title = "White Paper"
+        }
+
+        self.subtitle = try? c.decodeIfPresent(String.self, forKey: .subtitle)
+        self.abstract = (try? c.decodeIfPresent(String.self, forKey: .abstract)) ?? ""
+
+        let rawStyle = (try? c.decodeIfPresent(String.self, forKey: .style))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedStyleStr: String
+        if let rawStyle, !rawStyle.isEmpty {
+            resolvedStyleStr = rawStyle
+        } else {
+            resolvedStyleStr = ReportStyle.editorial.rawValue
+        }
+        self.style = resolvedStyleStr
+
+        self.editorialVoice = try? c.decodeIfPresent(String.self, forKey: .editorialVoice)
+
+        let fallbackReportStyle = ReportStyle(rawValue: resolvedStyleStr) ?? .editorial
+        let rawThemeId = (try? c.decodeIfPresent(String.self, forKey: .visualThemeId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTheme = VisualThemePreset.resolve(rawThemeId, fallbackStyle: fallbackReportStyle)
+        if let rawThemeId, !rawThemeId.isEmpty {
+            self.visualThemeId = rawThemeId
+        } else {
+            self.visualThemeId = resolvedTheme.id
+        }
+
+        let rawThemeName = (try? c.decodeIfPresent(String.self, forKey: .visualThemeName))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawThemeName, !rawThemeName.isEmpty {
+            self.visualThemeName = rawThemeName
+        } else {
+            self.visualThemeName = resolvedTheme.name
+        }
+
+        self.lengthPreset = try? c.decodeIfPresent(String.self, forKey: .lengthPreset)
+
+        let decodedWords: Int
+        if let wInt = try? c.decodeIfPresent(Int.self, forKey: .wordCount) {
+            decodedWords = max(0, wInt)
+        } else if let wDouble = try? c.decodeIfPresent(Double.self, forKey: .wordCount) {
+            decodedWords = max(0, Int(wDouble.rounded()))
+        } else {
+            decodedWords = 0
+        }
+        self.wordCount = decodedWords
+
+        if let mInt = try? c.decodeIfPresent(Int.self, forKey: .estimatedReadMinutes) {
+            self.estimatedReadMinutes = max(0, mInt)
+        } else if let mDouble = try? c.decodeIfPresent(Double.self, forKey: .estimatedReadMinutes) {
+            self.estimatedReadMinutes = max(0, Int(mDouble.rounded()))
+        } else {
+            self.estimatedReadMinutes = decodedWords > 0 ? max(1, Int((Double(decodedWords) / 220.0).rounded())) : 1
+        }
+
+        self.markdownAssetId = try? c.decodeIfPresent(String.self, forKey: .markdownAssetId)
+
+        let rawCreated = (try? c.decodeIfPresent(String.self, forKey: .createdAt))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawCreated, !rawCreated.isEmpty {
+            self.createdAt = rawCreated
+        } else {
+            self.createdAt = DateFormatting.isoString()
+        }
+    }
+
+    public var visualTheme: VisualThemePreset {
+        let fallbackStyle = ReportStyle(rawValue: style) ?? .editorial
+        return VisualThemePreset.resolve(visualThemeId, fallbackStyle: fallbackStyle)
+    }
+}
+
+public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable, Identifiable {
+    case whitePaper = "whitepaper"
+    case video = "video"
+    case parallaxStory = "parallax_story"
+    case audio = "audio"
+    case infographic = "infographic"
+    case slides = "slides"
+    case googleDoc = "google_doc"
+    case googleSheet = "google_sheet"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .whitePaper: return "White Paper"
+        case .video: return "Video"
+        case .parallaxStory: return "2.5D Story"
+        case .audio: return "Audio"
+        case .infographic: return "4K Poster"
+        case .slides: return "Slides"
+        case .googleDoc: return "Google Doc"
+        case .googleSheet: return "Google Sheet"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .whitePaper: return "Paper"
+        case .video: return "Video"
+        case .parallaxStory: return "2.5D Story"
+        case .audio: return "Audio"
+        case .infographic: return "4K"
+        case .slides: return "Slides"
+        case .googleDoc: return "Doc"
+        case .googleSheet: return "Sheet"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .whitePaper: return "doc.richtext.fill"
+        case .video: return "play.rectangle.fill"
+        case .parallaxStory: return "square.3.layers.3d.top.filled"
+        case .audio: return "headphones"
+        case .infographic: return "photo.artframe"
+        case .slides: return "rectangle.stack.fill"
+        case .googleDoc: return "doc.text.fill"
+        case .googleSheet: return "tablecells.fill"
+        }
+    }
+
+    public var summaryDescription: String {
+        switch self {
+        case .whitePaper: return "Long-form illustrated report with citations & themes"
+        case .video: return "Narrated explainer, 2.5D parallax, or Veo cinematic MP4"
+        case .parallaxStory: return "Interactive multi-plane 2.5D scroll story"
+        case .audio: return "Studio audiobook or 2-host podcast narration"
+        case .infographic: return "4K publication-grade visual poster & chart board"
+        case .slides: return "Executive Google Slides deck with speaker notes"
+        case .googleDoc: return "Formatted Google Doc with embedded figures in Drive"
+        case .googleSheet: return "Structured multi-tab Google Sheet with live formulas"
+        }
+    }
+}
+
+public struct UnifiedArtifactDescriptor: Codable, Identifiable, Sendable, Hashable {
+    public let id: String
+    public let reportId: String
+    public let actionItemId: String
+    public let projectTitle: String
+    public let kind: PeerArtifactKind
+    public let variantId: String
+    public let title: String
+    public let subtitle: String
+    public let badge: String
+    public let visualThemeId: String?
+    public let thumbnailAssetId: String?
+    public let externalURL: String?
+    public let createdAt: String
+
+    public init(
+        id: String,
+        reportId: String,
+        actionItemId: String,
+        projectTitle: String,
+        kind: PeerArtifactKind,
+        variantId: String,
+        title: String,
+        subtitle: String = "",
+        badge: String = "",
+        visualThemeId: String? = nil,
+        thumbnailAssetId: String? = nil,
+        externalURL: String? = nil,
+        createdAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.reportId = reportId
+        self.actionItemId = actionItemId
+        self.projectTitle = projectTitle
+        self.kind = kind
+        self.variantId = variantId
+        self.title = title
+        self.subtitle = subtitle
+        self.badge = badge
+        self.visualThemeId = visualThemeId
+        self.thumbnailAssetId = thumbnailAssetId
+        self.externalURL = externalURL
+        self.createdAt = createdAt
+    }
+
+    public static func makeId(reportId: String, kind: PeerArtifactKind, variantId: String) -> String {
+        "\(reportId)::\(kind.rawValue)::\(variantId)"
+    }
+}
+
+public struct WhitePaperVariantGenerateResponse: Codable, Sendable {
+    public let report: WhitePaperReport
+    public let status: String
+    public let variantId: String?
+    public let cached: Bool?
+
+    public init(
+        report: WhitePaperReport,
+        status: String,
+        variantId: String? = nil,
+        cached: Bool? = nil
+    ) {
+        self.report = report
+        self.status = status
+        self.variantId = variantId
+        self.cached = cached
+    }
+}
+
+public struct WhitePaperVariantContentResponse: Codable, Sendable {
+    public let variant: WhitePaperVariant
+    public let markdown: String
+    public let html: String?
+
+    public init(
+        variant: WhitePaperVariant,
+        markdown: String,
+        html: String? = nil
+    ) {
+        self.variant = variant
+        self.markdown = markdown
+        self.html = html
+    }
+}
+
+public struct EnrichProjectResponse: Codable, Sendable {
+    public let report: WhitePaperReport
+    public let status: String
+
+    public init(
+        report: WhitePaperReport,
+        status: String
+    ) {
+        self.report = report
+        self.status = status
+    }
+}
+
 public enum VideoAspectRatio: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case landscape
     case portrait
@@ -2141,6 +2483,16 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var fullAudioPodcastStyle: PodcastStyle?
     public var fullAudioCohostVoiceName: String?
     public var fullAudioError: String?
+    public var originKind: String?
+    public var whitePaperVariants: [WhitePaperVariant]?
+    public var whitePaperActiveVariantId: String?
+    public var whitePaperVariantStatus: String?
+    public var whitePaperVariantProgress: Int?
+    public var whitePaperVariantStage: String?
+    public var whitePaperVariantError: String?
+    public var enrichStatus: String?
+    public var enrichStage: String?
+    public var enrichError: String?
     public var error: String?
     public var createdAt: String
     public var updatedAt: String
@@ -2266,6 +2618,16 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         fullAudioPodcastStyle: PodcastStyle? = nil,
         fullAudioCohostVoiceName: String? = nil,
         fullAudioError: String? = nil,
+        originKind: String? = nil,
+        whitePaperVariants: [WhitePaperVariant]? = nil,
+        whitePaperActiveVariantId: String? = nil,
+        whitePaperVariantStatus: String? = nil,
+        whitePaperVariantProgress: Int? = nil,
+        whitePaperVariantStage: String? = nil,
+        whitePaperVariantError: String? = nil,
+        enrichStatus: String? = nil,
+        enrichStage: String? = nil,
+        enrichError: String? = nil,
         error: String? = nil,
         createdAt: String = ISO8601DateFormatter().string(from: Date()),
         updatedAt: String = ISO8601DateFormatter().string(from: Date())
@@ -2390,6 +2752,16 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.fullAudioPodcastStyle = fullAudioPodcastStyle
         self.fullAudioCohostVoiceName = fullAudioCohostVoiceName
         self.fullAudioError = fullAudioError
+        self.originKind = originKind
+        self.whitePaperVariants = whitePaperVariants
+        self.whitePaperActiveVariantId = whitePaperActiveVariantId
+        self.whitePaperVariantStatus = whitePaperVariantStatus
+        self.whitePaperVariantProgress = whitePaperVariantProgress
+        self.whitePaperVariantStage = whitePaperVariantStage
+        self.whitePaperVariantError = whitePaperVariantError
+        self.enrichStatus = enrichStatus
+        self.enrichStage = enrichStage
+        self.enrichError = enrichError
         self.error = error
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -2620,6 +2992,445 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         let mins = secs / 60
         let rem = secs % 60
         return String(format: "%d:%02d", mins, rem)
+    }
+
+    // MARK: - Unified Project Knowledge & Peer-Artifact Studio Helpers (v2.8.0)
+
+    public var effectiveOriginKind: ProjectOriginKind {
+        if let raw = originKind?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = ProjectOriginKind(rawValue: raw) {
+            return parsed
+        }
+        let uCount = userSources?.count ?? 0
+        let wCount = sources.count
+        if uCount > 0 && wCount == 0 {
+            return .userSources
+        }
+        if uCount > 0 && wCount > 0 {
+            return .hybrid
+        }
+        return .webResearch
+    }
+
+    public var isWhitePaperVariantRunning: Bool {
+        guard let status = whitePaperVariantStatus else { return false }
+        return status == "queued" || status == "writing"
+    }
+
+    public var isEnrichingResearch: Bool {
+        guard let status = enrichStatus else { return false }
+        return status == "queued" || status == "running"
+    }
+
+    public var effectiveWhitePaperVariants: [WhitePaperVariant] {
+        let list = whitePaperVariants ?? []
+        if !list.isEmpty {
+            return list
+        }
+        if status == .completed
+            && wordCount >= 120
+            && engine != "byos-source-ingest"
+            && effectiveOriginKind != .userSources {
+            return [
+                WhitePaperVariant(
+                    id: "wpv_primary",
+                    title: title,
+                    subtitle: subtitle,
+                    abstract: abstract,
+                    style: style.rawValue,
+                    editorialVoice: editorialVoice?.rawValue,
+                    visualThemeId: style.rawValue,
+                    visualThemeName: style.displayName,
+                    lengthPreset: wordCount < 2000 ? "brief" : "comprehensive",
+                    wordCount: wordCount,
+                    estimatedReadMinutes: estimatedReadMinutes,
+                    markdownAssetId: nil,
+                    createdAt: createdAt
+                )
+            ]
+        }
+        return []
+    }
+
+    public var activeWhitePaperVariant: WhitePaperVariant? {
+        let variants = effectiveWhitePaperVariants
+        guard !variants.isEmpty else { return nil }
+        if let activeId = whitePaperActiveVariantId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeId.isEmpty,
+           let matched = variants.first(where: { $0.id == activeId }) {
+            return matched
+        }
+        return variants.last
+    }
+
+    private static func peerKindSortOrder(_ kind: PeerArtifactKind) -> Int {
+        switch kind {
+        case .whitePaper: return 0
+        case .video: return 1
+        case .parallaxStory: return 2
+        case .audio: return 3
+        case .infographic: return 4
+        case .slides: return 5
+        case .googleDoc: return 6
+        case .googleSheet: return 7
+        }
+    }
+
+    public func unifiedArtifacts() -> [UnifiedArtifactDescriptor] {
+        var items: [UnifiedArtifactDescriptor] = []
+
+        // 1. White Paper variants (including synthesized legacy primary when applicable)
+        let wpVariants = effectiveWhitePaperVariants
+        for v in wpVariants {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? title : trimmedTitle
+            let badge: String
+            if let presetRaw = v.lengthPreset?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let preset = WhitePaperLengthPreset(rawValue: presetRaw) {
+                badge = preset.displayName
+            } else if v.wordCount > 0 {
+                badge = "\(max(1, v.estimatedReadMinutes)) min"
+            } else {
+                badge = PeerArtifactKind.whitePaper.shortLabel
+            }
+            var subtitleParts: [String] = []
+            let themeName = v.visualThemeName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !themeName.isEmpty {
+                subtitleParts.append(themeName)
+            }
+            if v.wordCount > 0 {
+                subtitleParts.append("\(max(1, v.estimatedReadMinutes)) min read")
+            }
+            let subtitleText = subtitleParts.isEmpty
+                ? PeerArtifactKind.whitePaper.displayName
+                : subtitleParts.joined(separator: " · ")
+
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .whitePaper, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .whitePaper,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: subtitleText,
+                    badge: badge,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: coverAsset?.id,
+                    externalURL: nil,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 2. Video variants (or legacy videoAssetId when completed)
+        let rawVideos = videoVariants ?? []
+        let videosToEmit: [VideoVariant]
+        if !rawVideos.isEmpty {
+            videosToEmit = rawVideos
+        } else if videoStatus == .completed,
+                  let rawVideoAssetId = videoAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawVideoAssetId.isEmpty {
+            videosToEmit = resolvedVideoVariants
+        } else {
+            videosToEmit = []
+        }
+        for v in videosToEmit {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? title : trimmedTitle
+            var subtitleParts: [String] = [v.mode.shortName, v.aspectRatio.shortName]
+            if let dur = v.formattedDuration {
+                subtitleParts.append(dur)
+            }
+            let thumb: String?
+            if let t = v.thumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                thumb = t
+            } else if let fallbackT = videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !fallbackT.isEmpty {
+                thumb = fallbackT
+            } else {
+                thumb = nil
+            }
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .video, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .video,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: subtitleParts.joined(separator: " · "),
+                    badge: v.formattedDuration ?? v.mode.shortName,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: thumb,
+                    externalURL: v.driveUrl,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 3. 2.5D Parallax Story variants
+        let stories = parallaxStoryVariants ?? []
+        for v in stories {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? title : trimmedTitle
+            let sceneLabel = v.sceneCount == 1 ? "1 scene" : "\(v.sceneCount) scenes"
+            let badge = v.sceneCount > 0 ? sceneLabel : PeerArtifactKind.parallaxStory.shortLabel
+            var subtitleParts: [String] = []
+            let themeName = v.visualThemeName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !themeName.isEmpty {
+                subtitleParts.append(themeName)
+            }
+            if v.sceneCount > 0 {
+                subtitleParts.append(sceneLabel)
+            }
+            let thumb: String?
+            if let t = v.thumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                thumb = t
+            } else if let firstScene = v.scenes.first?.sceneAssetId.trimmingCharacters(in: .whitespacesAndNewlines), !firstScene.isEmpty {
+                thumb = firstScene
+            } else {
+                thumb = nil
+            }
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .parallaxStory, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .parallaxStory,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: subtitleParts.isEmpty
+                        ? PeerArtifactKind.parallaxStory.displayName
+                        : subtitleParts.joined(separator: " · "),
+                    badge: badge,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: thumb,
+                    externalURL: nil,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 4. Full Audio (Audiobook / 2-Host Podcast)
+        if fullAudioStatus == .completed,
+           let audioAssetId = fullAudioAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !audioAssetId.isEmpty {
+            let format = fullAudioFormat ?? .audiobook
+            var subtitleParts: [String] = [format.displayName]
+            if let voice = fullAudioVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines), !voice.isEmpty {
+                subtitleParts.append(voice)
+            }
+            if let dur = formattedFullAudioDuration {
+                subtitleParts.append(dur)
+            }
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .audio, variantId: audioAssetId),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .audio,
+                    variantId: audioAssetId,
+                    title: title,
+                    subtitle: subtitleParts.joined(separator: " · "),
+                    badge: formattedFullAudioDuration ?? format.shortName,
+                    visualThemeId: nil,
+                    thumbnailAssetId: nil,
+                    externalURL: nil,
+                    createdAt: updatedAt
+                )
+            )
+        }
+
+        // 5. 4K Infographic Poster variants (or legacy infographicAssetId when completed)
+        let rawInfographics = infographicVariants ?? []
+        let infographicsToEmit: [InfographicVariant]
+        if !rawInfographics.isEmpty {
+            infographicsToEmit = rawInfographics
+        } else if infographicStatus == .completed,
+                  let rawInfoAssetId = infographicAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawInfoAssetId.isEmpty {
+            infographicsToEmit = resolvedInfographicVariants
+        } else {
+            infographicsToEmit = []
+        }
+        for v in infographicsToEmit {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? title : trimmedTitle
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .infographic, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .infographic,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: "\(v.visualThemeName) · \(v.orientation.displayName)",
+                    badge: v.orientation.shortName,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: v.assetId,
+                    externalURL: v.driveUrl,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 6. Google Slides variants (or legacy googleSlidesUrl when completed)
+        let rawSlides = slidesVariants ?? []
+        let slidesToEmit: [SlidesVariant]
+        if !rawSlides.isEmpty {
+            slidesToEmit = rawSlides
+        } else if googleSlidesStatus == .completed,
+                  let rawSlidesUrl = googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawSlidesUrl.isEmpty {
+            slidesToEmit = resolvedSlidesVariants
+        } else {
+            slidesToEmit = []
+        }
+        for v in slidesToEmit {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? title : trimmedTitle
+            let badge: String
+            let subtitleText: String
+            if let count = v.slideCount, count > 0 {
+                let countLabel = count == 1 ? "1 slide" : "\(count) slides"
+                badge = countLabel
+                subtitleText = "\(v.visualThemeName) · \(countLabel)"
+            } else {
+                badge = v.deckMode.shortName
+                subtitleText = "\(v.visualThemeName) · \(v.deckMode.shortName)"
+            }
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .slides, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .slides,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: subtitleText,
+                    badge: badge,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: nil,
+                    externalURL: v.slidesUrl,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 7. Google Doc variants (or legacy googleDocUrl)
+        let docsToEmit = resolvedGoogleDocVariants
+        for v in docsToEmit {
+            let trimmedTitle = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? title : trimmedTitle
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .googleDoc, variantId: v.id),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .googleDoc,
+                    variantId: v.id,
+                    title: resolvedTitle,
+                    subtitle: "\(v.visualThemeName) · Google Docs",
+                    badge: PeerArtifactKind.googleDoc.shortLabel,
+                    visualThemeId: v.visualThemeId,
+                    thumbnailAssetId: nil,
+                    externalURL: v.docUrl,
+                    createdAt: v.createdAt
+                )
+            )
+        }
+
+        // 8. Google Sheet (when completed)
+        if googleSheetStatus == .completed,
+           let rawSheetUrl = googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawSheetUrl.isEmpty {
+            let sheetVariantId: String
+            if let sid = googleSheetId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                sheetVariantId = sid
+            } else {
+                sheetVariantId = "sheet-main"
+            }
+            let sheetTitle: String
+            if let st = googleSheetTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !st.isEmpty {
+                sheetTitle = st
+            } else {
+                sheetTitle = title
+            }
+            var subtitleParts: [String] = []
+            var badge = PeerArtifactKind.googleSheet.shortLabel
+            if let tabs = googleSheetTabCount, tabs > 0 {
+                let tabLabel = tabs == 1 ? "1 tab" : "\(tabs) tabs"
+                subtitleParts.append(tabLabel)
+                badge = tabLabel
+            }
+            if let rows = googleSheetRowCount, rows > 0 {
+                subtitleParts.append("\(rows) rows")
+            }
+            let subtitleText = subtitleParts.isEmpty
+                ? "Google Sheets"
+                : subtitleParts.joined(separator: " · ")
+
+            items.append(
+                UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: id, kind: .googleSheet, variantId: sheetVariantId),
+                    reportId: id,
+                    actionItemId: actionItemId,
+                    projectTitle: title,
+                    kind: .googleSheet,
+                    variantId: sheetVariantId,
+                    title: sheetTitle,
+                    subtitle: subtitleText,
+                    badge: badge,
+                    visualThemeId: nil,
+                    thumbnailAssetId: nil,
+                    externalURL: rawSheetUrl,
+                    createdAt: exportedToSheetAt ?? updatedAt
+                )
+            )
+        }
+
+        let keyed = items.map { descriptor in
+            (
+                descriptor: descriptor,
+                parsedDate: DateFormatting.parseISO(descriptor.createdAt),
+                kindOrder: Self.peerKindSortOrder(descriptor.kind)
+            )
+        }
+        let sorted = keyed.sorted { lhs, rhs in
+            switch (lhs.parsedDate, rhs.parsedDate) {
+            case let (lDate?, rDate?) where lDate != rDate:
+                return lDate > rDate
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            default:
+                if lhs.descriptor.createdAt != rhs.descriptor.createdAt {
+                    return lhs.descriptor.createdAt > rhs.descriptor.createdAt
+                }
+                if lhs.kindOrder != rhs.kindOrder {
+                    return lhs.kindOrder < rhs.kindOrder
+                }
+                return lhs.descriptor.id < rhs.descriptor.id
+            }
+        }
+
+        var seen = Set<String>()
+        var unique: [UnifiedArtifactDescriptor] = []
+        unique.reserveCapacity(sorted.count)
+        for entry in sorted {
+            if seen.insert(entry.descriptor.id).inserted {
+                unique.append(entry.descriptor)
+            }
+        }
+        return unique
     }
 }
 

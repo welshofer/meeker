@@ -13,6 +13,7 @@ import type {
   WhitePaperReport,
   WhitePaperSheetStatus,
   WhitePaperSlidesStatus,
+  WhitePaperVariantStatus,
   WhitePaperVideoStatus,
 } from "../types";
 import type { DataStore } from "../services/firebase";
@@ -459,7 +460,15 @@ export const STUDIO_RENDER_SEMAPHORE = new AsyncSemaphore(
 
 // ---- 3. Studio Job Registry, SIGTERM Shutdown & Stale-Job Reaper -----------
 
-export type StudioJobKind = "whitepaper" | "slides" | "sheet" | "infographic" | "video" | "audio" | "parallax_story";
+export type StudioJobKind =
+  | "whitepaper"
+  | "whitepaper_variant"
+  | "slides"
+  | "sheet"
+  | "infographic"
+  | "video"
+  | "audio"
+  | "parallax_story";
 
 export interface RegisteredStudioJob {
   kind: StudioJobKind;
@@ -478,6 +487,7 @@ export const DEFAULT_CINEMATIC_STALE_JOB_MS = 20 * 60_000;
 
 const ALL_STUDIO_JOB_KINDS: readonly StudioJobKind[] = [
   "whitepaper",
+  "whitepaper_variant",
   "slides",
   "sheet",
   "infographic",
@@ -542,6 +552,7 @@ export function activeStudioJobSummary(): {
 } {
   const byKind: Record<StudioJobKind, number> = {
     whitepaper: 0,
+    whitepaper_variant: 0,
     slides: 0,
     sheet: 0,
     infographic: 0,
@@ -568,6 +579,10 @@ function isActiveWhitePaperStatus(s?: WhitePaperJobStatus): boolean {
     || s === "illustrating"
     || s === "packaging"
   );
+}
+
+function isActiveWhitePaperVariantStatus(s?: WhitePaperVariantStatus): boolean {
+  return s === "queued" || s === "writing";
 }
 
 function isActiveSlidesStatus(s?: WhitePaperSlidesStatus): boolean {
@@ -605,6 +620,8 @@ function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): bool
   switch (kind) {
     case "whitepaper":
       return isActiveWhitePaperStatus(report.status);
+    case "whitepaper_variant":
+      return isActiveWhitePaperVariantStatus(report.whitePaperVariantStatus);
     case "slides":
       return isActiveSlidesStatus(report.googleSlidesStatus);
     case "sheet":
@@ -624,6 +641,8 @@ function isReportKindCompleted(report: WhitePaperReport, kind: StudioJobKind): b
   switch (kind) {
     case "whitepaper":
       return report.status === "completed";
+    case "whitepaper_variant":
+      return report.whitePaperVariantStatus === "completed";
     case "slides":
       return report.googleSlidesStatus === "completed";
     case "sheet":
@@ -643,6 +662,8 @@ function isItemKindActive(item: ActionItemRecord, kind: StudioJobKind): boolean 
   switch (kind) {
     case "whitepaper":
       return isActiveWhitePaperStatus(item.whitePaperStatus);
+    case "whitepaper_variant":
+      return false;
     case "slides":
       return isActiveSlidesStatus(item.googleSlidesStatus);
     case "sheet":
@@ -672,6 +693,14 @@ function applyFailureToReport(
         status: "failed",
         stageLabel,
         error: errorMessage,
+        updatedAt: nowIso,
+      };
+    case "whitepaper_variant":
+      return {
+        ...report,
+        whitePaperVariantStatus: "failed",
+        whitePaperVariantStage: stageLabel,
+        whitePaperVariantError: errorMessage,
         updatedAt: nowIso,
       };
     case "slides":
@@ -733,6 +762,8 @@ function buildActionItemFailurePatch(kind: StudioJobKind, errorMessage: string):
         whitePaperStage: "Interrupted",
         error: errorMessage,
       };
+    case "whitepaper_variant":
+      return {};
     case "slides":
       return { googleSlidesStatus: "failed" };
     case "sheet":
@@ -759,6 +790,10 @@ function candidateReportIdsForItemKind(item: ActionItemRecord, kind: StudioJobKi
   switch (kind) {
     case "whitepaper":
       ids.push(`wp_${seg}`.slice(0, 64));
+      break;
+    case "whitepaper_variant":
+      ids.push(`wp_${seg}`.slice(0, 64));
+      ids.push(`wp_src_${seg}`.slice(0, 64));
       break;
     case "slides": {
       const safeUnderscore = String(item.id || "item").replace(/[^A-Za-z0-9_-]/g, "_");
@@ -861,13 +896,16 @@ export async function interruptActiveStudioJobsOnShutdown(
 
             const linkedActionItemId = job.actionItemId || nextReport?.actionItemId;
             if (linkedActionItemId) {
-              const itemKey = `${group.userId}\0${linkedActionItemId}`;
-              let agg = actionItemPatches.get(itemKey);
-              if (!agg) {
-                agg = { userId: group.userId, actionItemId: linkedActionItemId, patch: {} };
-                actionItemPatches.set(itemKey, agg);
+              const failurePatch = buildActionItemFailurePatch(job.kind, SHUTDOWN_INTERRUPT_MESSAGE);
+              if (Object.keys(failurePatch).length > 0) {
+                const itemKey = `${group.userId}\0${linkedActionItemId}`;
+                let agg = actionItemPatches.get(itemKey);
+                if (!agg) {
+                  agg = { userId: group.userId, actionItemId: linkedActionItemId, patch: {} };
+                  actionItemPatches.set(itemKey, agg);
+                }
+                Object.assign(agg.patch, failurePatch);
               }
-              Object.assign(agg.patch, buildActionItemFailurePatch(job.kind, SHUTDOWN_INTERRUPT_MESSAGE));
             }
           }
 
@@ -952,7 +990,9 @@ export async function reapStaleStudioReport(opts: {
     for (const kind of healedKinds) {
       Object.assign(itemPatch, buildActionItemFailurePatch(kind, STALE_JOB_REAP_MESSAGE));
     }
-    void store.updateActionItem(userId, healed.actionItemId, itemPatch).catch(() => {});
+    if (Object.keys(itemPatch).length > 0) {
+      void store.updateActionItem(userId, healed.actionItemId, itemPatch).catch(() => {});
+    }
   }
 
   return healed;
@@ -1292,7 +1332,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       ...overrides,
     });
 
-    reportMap.set("wp_shut_1", makeReport("wp_shut_1", { actionItemId: "act_shut_1", status: "writing", googleSlidesStatus: "building", parallaxStoryStatus: "rendering" }));
+    reportMap.set("wp_shut_1", makeReport("wp_shut_1", { actionItemId: "act_shut_1", status: "writing", whitePaperVariantStatus: "writing", googleSlidesStatus: "building", parallaxStoryStatus: "rendering" }));
     itemMap.set("act_shut_1", makeItem("act_shut_1", { whitePaperId: "wp_shut_1", whitePaperStatus: "writing", googleSlidesStatus: "building", parallaxStoryStatus: "rendering" }));
 
     const mockStore = {
@@ -1319,6 +1359,12 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       reportId: "wp_shut_1",
       actionItemId: "act_shut_1",
     });
+    const regWpVariant = registerStudioJob({
+      kind: "whitepaper_variant",
+      userId: "u_res",
+      reportId: "wp_shut_1",
+      actionItemId: "act_shut_1",
+    });
     const regSlides = registerStudioJob({
       kind: "slides",
       userId: "u_res",
@@ -1333,21 +1379,27 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     });
     regWp.touch();
     assert.equal(isStudioJobActiveLocally("whitepaper", "u_res", "wp_shut_1"), true);
+    assert.equal(isStudioJobActiveLocally("whitepaper_variant", "u_res", "wp_shut_1"), true);
     assert.equal(isStudioJobActiveLocally("parallax_story", "u_res", "wp_shut_1"), true);
-    assert.equal(activeStudioJobSummary().total, 3);
+    assert.equal(activeStudioJobSummary().total, 4);
+    assert.equal(activeStudioJobSummary().byKind.whitepaper_variant, 1);
     assert.equal(activeStudioJobSummary().byKind.slides, 1);
     assert.equal(activeStudioJobSummary().byKind.parallax_story, 1);
 
     const interrupted = await interruptActiveStudioJobsOnShutdown(mockStore, 2_000);
     unsubSync();
     regWp.finish();
+    regWpVariant.finish();
     regSlides.finish();
     regParallax.finish();
 
-    assert.equal(interrupted, 3);
+    assert.equal(interrupted, 4);
     assert.equal(activeStudioJobSummary().total, 0);
     assert.equal(reportMap.get("wp_shut_1")?.status, "failed");
     assert.equal(reportMap.get("wp_shut_1")?.error, SHUTDOWN_INTERRUPT_MESSAGE);
+    assert.equal(reportMap.get("wp_shut_1")?.whitePaperVariantStatus, "failed");
+    assert.equal(reportMap.get("wp_shut_1")?.whitePaperVariantStage, "Interrupted");
+    assert.equal(reportMap.get("wp_shut_1")?.whitePaperVariantError, SHUTDOWN_INTERRUPT_MESSAGE);
     assert.equal(reportMap.get("wp_shut_1")?.googleSlidesStatus, "failed");
     assert.equal(reportMap.get("wp_shut_1")?.googleSlidesError, SHUTDOWN_INTERRUPT_MESSAGE);
     assert.equal(reportMap.get("wp_shut_1")?.parallaxStoryStatus, "failed");
@@ -1483,6 +1535,22 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(healedParallax.parallaxStoryStatus, "failed");
     assert.equal(healedParallax.parallaxStoryStage, "Interrupted");
     assert.equal(healedParallax.parallaxStoryError, STALE_JOB_REAP_MESSAGE);
+
+    // Verify single-report reaper heals orphaned >12m whitepaper_variant job cleanly
+    const staleWpVariantReport = makeReport("wp_single_wpv", {
+      actionItemId: "act_single_wpv",
+      whitePaperVariantStatus: "writing",
+      updatedAt: stale15mIso,
+    });
+    const healedWpVariant = await reapStaleStudioReport({
+      store: mockStore,
+      userId: "u_res",
+      report: staleWpVariantReport,
+      nowMs,
+    });
+    assert.equal(healedWpVariant.whitePaperVariantStatus, "failed");
+    assert.equal(healedWpVariant.whitePaperVariantStage, "Interrupted");
+    assert.equal(healedWpVariant.whitePaperVariantError, STALE_JOB_REAP_MESSAGE);
 
     // Local active report MUST NOT be reaped by single-report reaper
     const untouchedLocalReport = await reapStaleStudioReport({

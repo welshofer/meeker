@@ -5610,4 +5610,736 @@ struct MeekerCoreTests {
         let shareBody = try parseJSON(V270StubProtocol.records[6].body)
         #expect(shareBody["includeParallaxStory"] as? Bool == false)
     }
+
+    @Test("v2.8.0 ProjectOriginKind, WhitePaperLengthPreset, PeerArtifactKind, and WhitePaperVariant decode & synthesize safely")
+    func v280EnumsWhitePaperVariantAndEffectiveVariants() throws {
+        // ProjectOriginKind
+        #expect(ProjectOriginKind.allCases == [.webResearch, .userSources, .hybrid])
+        #expect(ProjectOriginKind.webResearch.rawValue == "web_research")
+        #expect(ProjectOriginKind.userSources.rawValue == "user_sources")
+        #expect(ProjectOriginKind.hybrid.rawValue == "hybrid")
+        #expect(ProjectOriginKind.webResearch.displayBadge == "WEB RESEARCH")
+        #expect(ProjectOriginKind.userSources.displayBadge == "USER SOURCES ONLY")
+        #expect(ProjectOriginKind.hybrid.displayBadge == "RESEARCH + SOURCES")
+
+        // WhitePaperLengthPreset
+        #expect(WhitePaperLengthPreset.allCases == [.brief, .comprehensive])
+        #expect(WhitePaperLengthPreset.brief.displayName == "Executive Brief")
+        #expect(WhitePaperLengthPreset.brief.detailLabel == "~1.5K words")
+        #expect(WhitePaperLengthPreset.comprehensive.displayName == "Comprehensive")
+        #expect(WhitePaperLengthPreset.comprehensive.detailLabel == "~3.5K–4.5K words")
+
+        // PeerArtifactKind (all 8 equal peer studio artifact types)
+        #expect(PeerArtifactKind.allCases == [
+            .whitePaper, .video, .parallaxStory, .audio, .infographic, .slides, .googleDoc, .googleSheet,
+        ])
+        #expect(PeerArtifactKind.whitePaper.displayName == "White Paper")
+        #expect(PeerArtifactKind.video.displayName == "Video")
+        #expect(PeerArtifactKind.parallaxStory.displayName == "2.5D Story")
+        #expect(PeerArtifactKind.audio.displayName == "Audio")
+        #expect(PeerArtifactKind.infographic.displayName == "4K Poster")
+        #expect(PeerArtifactKind.slides.displayName == "Slides")
+        #expect(PeerArtifactKind.googleDoc.displayName == "Google Doc")
+        #expect(PeerArtifactKind.googleSheet.displayName == "Google Sheet")
+        #expect(PeerArtifactKind.allCases.allSatisfy { !$0.shortLabel.isEmpty && !$0.iconName.isEmpty && !$0.summaryDescription.isEmpty })
+
+        // WhitePaperVariant full encode/decode round-trip
+        let fullVariant = WhitePaperVariant(
+            id: "wpv_exec_1",
+            title: "Grid Battery Economics",
+            subtitle: "2026 Storage Cost Curve",
+            abstract: "LFP pack pricing crosses $65/kWh.",
+            style: "consulting",
+            editorialVoice: "analyst",
+            visualThemeId: "executive_summary",
+            visualThemeName: "Executive Summary",
+            lengthPreset: "comprehensive",
+            wordCount: 3850,
+            estimatedReadMinutes: 17,
+            markdownAssetId: "md_wpv_exec_1",
+            createdAt: "2026-12-15T12:00:00Z"
+        )
+        let encodedVariant = try JSONEncoder().encode(fullVariant)
+        let decodedVariant = try JSONDecoder().decode(WhitePaperVariant.self, from: encodedVariant)
+        #expect(decodedVariant == fullVariant)
+
+        // Resilient decode of partial/minimal payload never throws
+        let partialVariant = try JSONDecoder().decode(
+            WhitePaperVariant.self,
+            from: Data(#"{"id":"wpv_partial","title":"Sparse Draft","wordCount":660.4}"#.utf8)
+        )
+        #expect(partialVariant.id == "wpv_partial")
+        #expect(partialVariant.title == "Sparse Draft")
+        #expect(partialVariant.subtitle == nil)
+        #expect(partialVariant.abstract == "")
+        #expect(partialVariant.style == "editorial")
+        #expect(partialVariant.visualThemeId == "editorial_magazine")
+        #expect(partialVariant.visualThemeName == "Editorial Magazine")
+        #expect(partialVariant.wordCount == 660)
+        #expect(partialVariant.estimatedReadMinutes == 3)
+        #expect(!partialVariant.createdAt.isEmpty)
+
+        let emptyObjectVariant = try JSONDecoder().decode(WhitePaperVariant.self, from: Data("{}".utf8))
+        #expect(emptyObjectVariant.id.hasPrefix("wpv_"))
+        #expect(emptyObjectVariant.title == "White Paper")
+        #expect(emptyObjectVariant.estimatedReadMinutes == 1)
+
+        // effectiveWhitePaperVariants synthesizes wpv_primary for completed web research reports
+        let completedBriefResearch = WhitePaperReport(
+            id: "wp_legacy_brief",
+            actionItemId: "act_legacy_brief",
+            query: "Sodium-Ion Batteries",
+            title: "Sodium-Ion Batteries",
+            subtitle: "Supply Chain Outlook",
+            abstract: "Zero-lithium grid cells scale up.",
+            markdown: "# Sodium-Ion\nContent...",
+            sources: [GroundingSource(uri: "https://example.com/na", title: "Na-Ion Report")],
+            style: .consulting,
+            editorialVoice: .briefer,
+            engine: "vertex-adk-multi-agent",
+            status: .completed,
+            wordCount: 1450,
+            estimatedReadMinutes: 7,
+            createdAt: "2026-12-15T09:00:00Z",
+            updatedAt: "2026-12-15T09:05:00Z"
+        )
+        let synthBrief = completedBriefResearch.effectiveWhitePaperVariants
+        #expect(synthBrief.count == 1)
+        #expect(synthBrief[0].id == "wpv_primary")
+        #expect(synthBrief[0].style == "consulting")
+        #expect(synthBrief[0].editorialVoice == "briefer")
+        #expect(synthBrief[0].visualThemeId == "consulting")
+        #expect(synthBrief[0].visualThemeName == "Strategy Consulting")
+        #expect(synthBrief[0].lengthPreset == "brief")
+        #expect(synthBrief[0].wordCount == 1450)
+        #expect(synthBrief[0].estimatedReadMinutes == 7)
+        #expect(synthBrief[0].markdownAssetId == nil)
+        #expect(synthBrief[0].createdAt == "2026-12-15T09:00:00Z")
+
+        let completedLongResearch = WhitePaperReport(
+            id: "wp_legacy_long",
+            actionItemId: "act_legacy_long",
+            query: "Photonics",
+            title: "Photonics",
+            status: .completed,
+            wordCount: 3600,
+            estimatedReadMinutes: 16
+        )
+        #expect(completedLongResearch.effectiveWhitePaperVariants.first?.lengthPreset == "comprehensive")
+
+        // Short (<120 words) or incomplete reports do NOT synthesize a primary white paper
+        let shortReport = WhitePaperReport(
+            id: "wp_short",
+            actionItemId: "act_short",
+            query: "Quick Fact",
+            title: "Quick Fact",
+            status: .completed,
+            wordCount: 85
+        )
+        #expect(shortReport.effectiveWhitePaperVariants.isEmpty)
+
+        let runningReport = WhitePaperReport(
+            id: "wp_writing",
+            actionItemId: "act_writing",
+            query: "In Progress",
+            title: "In Progress",
+            status: .writing,
+            wordCount: 1500
+        )
+        #expect(runningReport.effectiveWhitePaperVariants.isEmpty)
+
+        // BYOS-only report (engine == "byos-source-ingest") returns EMPTY until a variant is explicitly authored
+        var byosReport = WhitePaperReport(
+            id: "wp_byos_only",
+            actionItemId: "act_byos_only",
+            query: "Uploaded Q4 Deck",
+            title: "Uploaded Q4 Deck",
+            userSources: [UserSourceAttachment(id: "src_q4", kind: .pdf, title: "Q4.pdf")],
+            engine: "byos-source-ingest",
+            status: .completed,
+            wordCount: 2400,
+            estimatedReadMinutes: 11,
+            originKind: "user_sources"
+        )
+        #expect(byosReport.effectiveWhitePaperVariants.isEmpty)
+        #expect(byosReport.activeWhitePaperVariant == nil)
+
+        // Even with another engine, originKind == "user_sources" stays empty until authored
+        let userSourcesOriginReport = WhitePaperReport(
+            id: "wp_origin_user",
+            actionItemId: "act_origin_user",
+            query: "Private Notes",
+            title: "Private Notes",
+            engine: "custom-ingest",
+            status: .completed,
+            wordCount: 1800,
+            originKind: "user_sources"
+        )
+        #expect(userSourcesOriginReport.effectiveWhitePaperVariants.isEmpty)
+
+        // Once authored on BYOS project, effectiveWhitePaperVariants returns the authored variants
+        byosReport.whitePaperVariants = [fullVariant]
+        byosReport.whitePaperActiveVariantId = fullVariant.id
+        #expect(byosReport.effectiveWhitePaperVariants == [fullVariant])
+        #expect(byosReport.activeWhitePaperVariant == fullVariant)
+
+        // Running status helpers
+        byosReport.whitePaperVariantStatus = "queued"
+        #expect(byosReport.isWhitePaperVariantRunning == true)
+        byosReport.whitePaperVariantStatus = "writing"
+        #expect(byosReport.isWhitePaperVariantRunning == true)
+        byosReport.whitePaperVariantStatus = "completed"
+        #expect(byosReport.isWhitePaperVariantRunning == false)
+        byosReport.whitePaperVariantStatus = "failed"
+        #expect(byosReport.isWhitePaperVariantRunning == false)
+
+        byosReport.enrichStatus = "queued"
+        #expect(byosReport.isEnrichingResearch == true)
+        byosReport.enrichStatus = "running"
+        #expect(byosReport.isEnrichingResearch == true)
+        byosReport.enrichStatus = "completed"
+        #expect(byosReport.isEnrichingResearch == false)
+        byosReport.enrichStatus = "failed"
+        #expect(byosReport.isEnrichingResearch == false)
+    }
+
+    @Test("v2.8.0 effectiveOriginKind handles explicit values, invalid fallback, and legacy source inference")
+    func v280EffectiveOriginKindCases() throws {
+        let userSrc = UserSourceAttachment(id: "src_1", kind: .pdf, title: "Filing.pdf")
+        let webSrc = GroundingSource(uri: "https://example.com/article", title: "Web Article")
+
+        // Explicit originKind values take precedence
+        let explicitWeb = WhitePaperReport(
+            id: "r1",
+            actionItemId: "a1",
+            query: "Q",
+            title: "T",
+            userSources: [userSrc],
+            originKind: "web_research"
+        )
+        #expect(explicitWeb.effectiveOriginKind == .webResearch)
+
+        let explicitUser = WhitePaperReport(
+            id: "r2",
+            actionItemId: "a2",
+            query: "Q",
+            title: "T",
+            sources: [webSrc],
+            originKind: "user_sources"
+        )
+        #expect(explicitUser.effectiveOriginKind == .userSources)
+
+        let explicitHybrid = WhitePaperReport(
+            id: "r3",
+            actionItemId: "a3",
+            query: "Q",
+            title: "T",
+            originKind: "hybrid"
+        )
+        #expect(explicitHybrid.effectiveOriginKind == .hybrid)
+
+        // Inferred legacy cases (nil or unrecognized originKind)
+        let inferredUserSources = WhitePaperReport(
+            id: "r4",
+            actionItemId: "a4",
+            query: "Q",
+            title: "T",
+            sources: [],
+            userSources: [userSrc],
+            originKind: nil
+        )
+        #expect(inferredUserSources.effectiveOriginKind == .userSources)
+
+        let inferredHybrid = WhitePaperReport(
+            id: "r5",
+            actionItemId: "a5",
+            query: "Q",
+            title: "T",
+            sources: [webSrc],
+            userSources: [userSrc],
+            originKind: "unknown_future_value"
+        )
+        #expect(inferredHybrid.effectiveOriginKind == .hybrid)
+
+        let inferredWebWithSources = WhitePaperReport(
+            id: "r6",
+            actionItemId: "a6",
+            query: "Q",
+            title: "T",
+            sources: [webSrc],
+            userSources: nil,
+            originKind: nil
+        )
+        #expect(inferredWebWithSources.effectiveOriginKind == .webResearch)
+
+        let inferredWebEmpty = WhitePaperReport(
+            id: "r7",
+            actionItemId: "a7",
+            query: "Q",
+            title: "T",
+            sources: [],
+            userSources: [],
+            originKind: nil
+        )
+        #expect(inferredWebEmpty.effectiveOriginKind == .webResearch)
+
+        // Full v2.8.0 WhitePaperReport JSON round-trip with new fields
+        let reportJSON = Data(
+            ##"""
+            {
+              "id": "wp_v280_json",
+              "userId": "u1",
+              "actionItemId": "act_280",
+              "query": "Solid State Electrolytes",
+              "title": "Solid State Electrolytes",
+              "abstract": "Sulfide vs oxide cells.",
+              "markdown": "# Content",
+              "sources": [{"uri": "https://example.com/ss", "title": "Nature Energy"}],
+              "userSources": [{"id": "src_ss", "kind": "pdf", "title": "Lab Notes.pdf", "summary": "Internal lab test", "extractedExcerpt": "Data", "wordCount": 500, "addedAt": "2026-12-15T10:00:00Z"}],
+              "assets": [],
+              "style": "technical",
+              "engine": "byos-source-ingest",
+              "status": "completed",
+              "stageLabel": "Ready",
+              "progressPercent": 100,
+              "wordCount": 900,
+              "estimatedReadMinutes": 4,
+              "originKind": "hybrid",
+              "whitePaperVariants": [
+                {
+                  "id": "wpv_1",
+                  "title": "Solid State Technical Memo",
+                  "abstract": "Compact overview",
+                  "style": "technical",
+                  "visualThemeId": "data_dashboard",
+                  "visualThemeName": "Data Dashboard",
+                  "lengthPreset": "brief",
+                  "wordCount": 1400,
+                  "estimatedReadMinutes": 6,
+                  "markdownAssetId": "md_1",
+                  "createdAt": "2026-12-15T11:00:00Z"
+                }
+              ],
+              "whitePaperActiveVariantId": "wpv_1",
+              "whitePaperVariantStatus": "completed",
+              "whitePaperVariantProgress": 100,
+              "whitePaperVariantStage": "Done",
+              "enrichStatus": "completed",
+              "enrichStage": "Enriched with 8 sources",
+              "createdAt": "2026-12-15T10:00:00Z",
+              "updatedAt": "2026-12-15T11:00:00Z"
+            }
+            """##.utf8
+        )
+        let decoded = try JSONDecoder().decode(WhitePaperReport.self, from: reportJSON)
+        #expect(decoded.effectiveOriginKind == .hybrid)
+        #expect(decoded.whitePaperVariants?.count == 1)
+        #expect(decoded.whitePaperActiveVariantId == "wpv_1")
+        #expect(decoded.whitePaperVariantStatus == "completed")
+        #expect(decoded.whitePaperVariantProgress == 100)
+        #expect(decoded.whitePaperVariantStage == "Done")
+        #expect(decoded.whitePaperVariantError == nil)
+        #expect(decoded.enrichStatus == "completed")
+        #expect(decoded.enrichStage == "Enriched with 8 sources")
+        #expect(decoded.enrichError == nil)
+    }
+
+    @Test("v2.8.0 WhitePaperReport.unifiedArtifacts aggregates all 8 PeerArtifactKind types newest-first and handles legacy fallbacks")
+    func v280UnifiedArtifactsAllEightKindsAndLegacyFallbacks() {
+        let cover = WhitePaperAsset(
+            id: "asset_cover_1",
+            kind: .cover,
+            title: "Cover",
+            caption: "Hero",
+            fileName: "cover.png",
+            mimeType: "image/png"
+        )
+        let wp1 = WhitePaperVariant(
+            id: "wpv_1",
+            title: "Executive Brief Edition",
+            abstract: "Concise edition",
+            style: "consulting",
+            visualThemeId: "executive_summary",
+            visualThemeName: "Executive Summary",
+            lengthPreset: "brief",
+            wordCount: 1500,
+            estimatedReadMinutes: 7,
+            markdownAssetId: "md_1",
+            createdAt: "2026-12-15T08:00:00Z"
+        )
+        let wp2 = WhitePaperVariant(
+            id: "wpv_2",
+            title: "Deep Dive Edition",
+            abstract: "Full edition",
+            style: "editorial",
+            visualThemeId: "editorial_magazine",
+            visualThemeName: "Editorial Magazine",
+            lengthPreset: "comprehensive",
+            wordCount: 4100,
+            estimatedReadMinutes: 19,
+            markdownAssetId: "md_2",
+            createdAt: "2026-12-15T15:00:00Z"
+        )
+        let video = VideoVariant(
+            id: "vid_v1",
+            assetId: "vid_asset_1",
+            thumbnailAssetId: "vid_thumb_1",
+            mode: .cinematic,
+            aspectRatio: .landscape,
+            narrationFormat: .twoHost,
+            style: .editorial,
+            visualThemeId: "eclipse_dark",
+            visualThemeName: "Eclipse Dark",
+            title: "Veo Market Explainer",
+            durationSeconds: 135,
+            driveUrl: "https://drive.google.com/file/d/vid1",
+            createdAt: "2026-12-15T14:00:00Z"
+        )
+        let story = ParallaxStoryVariant(
+            id: "ps_v1",
+            title: "Interactive Depth Tour",
+            style: "editorial",
+            visualThemeId: "cypress_gouache",
+            visualThemeName: "Cypress Gouache",
+            sceneCount: 4,
+            layerCount: 12,
+            thumbnailAssetId: "ps_thumb_1",
+            createdAt: "2026-12-15T13:00:00Z"
+        )
+        let infographic = InfographicVariant(
+            id: "inf_v1",
+            assetId: "inf_asset_1",
+            orientation: .portrait,
+            style: .technical,
+            visualThemeId: "vintage_blueprint",
+            visualThemeName: "Vintage Blueprint",
+            title: "Architecture 4K Poster",
+            driveUrl: "https://drive.google.com/file/d/inf1",
+            createdAt: "2026-12-15T11:00:00Z"
+        )
+        let slides = SlidesVariant(
+            id: "sl_v1",
+            slidesId: "gslides_1",
+            slidesUrl: "https://docs.google.com/presentation/d/gslides_1",
+            title: "Board Strategy Deck",
+            style: .consulting,
+            visualThemeId: "aurora_indigo",
+            visualThemeName: "Aurora Indigo",
+            deckMode: .strategy,
+            slideCount: 12,
+            createdAt: "2026-12-15T10:00:00Z"
+        )
+        let gdoc = GoogleDocVariant(
+            id: "doc_v1",
+            docId: "gdoc_1",
+            docUrl: "https://docs.google.com/document/d/gdoc_1",
+            title: "Partner Memo Doc",
+            style: .editorial,
+            visualThemeId: "editorial_magazine",
+            visualThemeName: "Editorial Magazine",
+            createdAt: "2026-12-15T09:00:00Z"
+        )
+
+        // Audio uses report.updatedAt = 12:00:00Z; Sheet uses exportedToSheetAt = 12:00:00.500Z (fractional newer!)
+        let richReport = WhitePaperReport(
+            id: "wp_all8",
+            actionItemId: "act_all8",
+            query: "Quantum Networking",
+            title: "Quantum Networking 2026",
+            assets: [cover],
+            status: .completed,
+            googleDocVariants: [gdoc],
+            googleSlidesStatus: .completed,
+            slidesVariants: [slides],
+            googleSheetId: "gsheet_1",
+            googleSheetUrl: "https://docs.google.com/spreadsheets/d/gsheet_1",
+            googleSheetTitle: "Quantum Benchmark Model",
+            googleSheetTabCount: 4,
+            googleSheetRowCount: 180,
+            googleSheetStatus: .completed,
+            exportedToSheetAt: "2026-12-15T12:00:00.500Z",
+            infographicStatus: .completed,
+            infographicVariants: [infographic],
+            videoStatus: .completed,
+            videoVariants: [video],
+            parallaxStoryStatus: "completed",
+            parallaxStoryVariants: [story],
+            fullAudioStatus: .completed,
+            fullAudioAssetId: "aud_1",
+            fullAudioDurationSeconds: 425,
+            fullAudioVoiceName: "Aoede",
+            fullAudioFormat: .podcast,
+            whitePaperVariants: [wp1, wp2],
+            createdAt: "2026-12-15T07:00:00Z",
+            updatedAt: "2026-12-15T12:00:00Z"
+        )
+
+        let artifacts = richReport.unifiedArtifacts()
+        #expect(artifacts.count == 9) // 2 whitepapers + 7 other peer kinds
+        #expect(Set(artifacts.map(\.kind)) == Set(PeerArtifactKind.allCases))
+
+        // Verify strict newest-first order including fractional second ordering (12:00:00.500Z > 12:00:00Z)
+        #expect(artifacts.map(\.variantId) == [
+            "wpv_2",      // 15:00:00Z
+            "vid_v1",     // 14:00:00Z
+            "ps_v1",      // 13:00:00Z
+            "gsheet_1",   // 12:00:00.500Z
+            "aud_1",      // 12:00:00Z
+            "inf_v1",     // 11:00:00Z
+            "sl_v1",      // 10:00:00Z
+            "doc_v1",     // 09:00:00Z
+            "wpv_1",      // 08:00:00Z
+        ])
+
+        // Check deterministic IDs and key fields
+        #expect(artifacts[0].id == "wp_all8::whitepaper::wpv_2")
+        #expect(artifacts[0].projectTitle == "Quantum Networking 2026")
+        #expect(artifacts[0].actionItemId == "act_all8")
+        #expect(artifacts[0].thumbnailAssetId == "asset_cover_1")
+        #expect(artifacts[0].badge == "Comprehensive")
+
+        #expect(artifacts[1].id == "wp_all8::video::vid_v1")
+        #expect(artifacts[1].thumbnailAssetId == "vid_thumb_1")
+        #expect(artifacts[1].externalURL == "https://drive.google.com/file/d/vid1")
+        #expect(artifacts[1].badge == "2:15")
+
+        #expect(artifacts[2].id == "wp_all8::parallax_story::ps_v1")
+        #expect(artifacts[2].thumbnailAssetId == "ps_thumb_1")
+        #expect(artifacts[2].badge == "4 scenes")
+
+        #expect(artifacts[3].id == "wp_all8::google_sheet::gsheet_1")
+        #expect(artifacts[3].externalURL == "https://docs.google.com/spreadsheets/d/gsheet_1")
+        #expect(artifacts[3].badge == "4 tabs")
+
+        #expect(artifacts[4].id == "wp_all8::audio::aud_1")
+        #expect(artifacts[4].badge == "7:05")
+        #expect(artifacts[4].subtitle.contains("2-Host Podcast"))
+
+        #expect(artifacts[5].id == "wp_all8::infographic::inf_v1")
+        #expect(artifacts[5].thumbnailAssetId == "inf_asset_1")
+        #expect(artifacts[5].badge == "Portrait")
+
+        #expect(artifacts[6].id == "wp_all8::slides::sl_v1")
+        #expect(artifacts[6].externalURL == "https://docs.google.com/presentation/d/gslides_1")
+        #expect(artifacts[6].badge == "12 slides")
+
+        #expect(artifacts[7].id == "wp_all8::google_doc::doc_v1")
+        #expect(artifacts[7].externalURL == "https://docs.google.com/document/d/gdoc_1")
+        #expect(artifacts[7].badge == "Doc")
+
+        // Legacy fallback without variant arrays still aggregates completed legacy artifacts and ignores in-progress/failed ones
+        let legacyReport = WhitePaperReport(
+            id: "wp_legacy_all",
+            actionItemId: "act_legacy_all",
+            query: "Legacy Study",
+            title: "Legacy Study",
+            status: .completed,
+            wordCount: 1800,
+            estimatedReadMinutes: 8,
+            googleDocId: "gdoc_leg",
+            googleDocUrl: "https://docs.google.com/document/d/gdoc_leg",
+            exportedToDriveAt: "2026-12-15T10:00:00Z",
+            googleSlidesId: "gsl_leg",
+            googleSlidesUrl: "https://docs.google.com/presentation/d/gsl_leg",
+            googleSlidesCount: 9,
+            googleSlidesStatus: .completed,
+            exportedToSlidesAt: "2026-12-15T11:00:00Z",
+            googleSheetUrl: "https://docs.google.com/spreadsheets/d/failed_sheet",
+            googleSheetStatus: .failed,
+            infographicStatus: .completed,
+            infographicOrientation: .landscape,
+            infographicAssetId: "inf_leg",
+            exportedInfographicAt: "2026-12-15T12:00:00Z",
+            videoStatus: .completed,
+            videoAssetId: "vid_leg",
+            videoThumbnailAssetId: "vid_leg_thumb",
+            exportedVideoAt: "2026-12-15T13:00:00Z",
+            fullAudioStatus: .synthesizing,
+            fullAudioAssetId: "aud_incomplete",
+            createdAt: "2026-12-15T09:00:00Z",
+            updatedAt: "2026-12-15T13:00:00Z"
+        )
+        let legacyArtifacts = legacyReport.unifiedArtifacts()
+        #expect(legacyArtifacts.map(\.kind) == [.video, .infographic, .slides, .googleDoc, .whitePaper])
+        #expect(legacyArtifacts.last?.variantId == "wpv_primary")
+
+        // Pure BYOS project with no authored artifacts yet yields empty unifiedArtifacts
+        let emptyByos = WhitePaperReport(
+            id: "wp_byos_empty",
+            actionItemId: "act_byos_empty",
+            query: "Raw PDF",
+            title: "Raw PDF",
+            userSources: [UserSourceAttachment(id: "s1", kind: .pdf, title: "Raw.pdf")],
+            engine: "byos-source-ingest",
+            status: .completed,
+            wordCount: 950,
+            originKind: "user_sources"
+        )
+        #expect(emptyByos.unifiedArtifacts().isEmpty)
+    }
+
+    @Test("v2.8.0 MeekerAPIClient supports generateWhitePaperVariant, fetchWhitePaperVariantContent, and enrichProjectWithWebResearch")
+    func apiClientV280WhitePaperVariantsAndEnrichRoutes() async throws {
+        final class V280StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var records: [(method: String, pathAndQuery: String, body: String)] = []
+            nonisolated(unsafe) static var failNextVariantFetchWith503 = false
+
+            static func reset() {
+                lock.lock()
+                defer { lock.unlock() }
+                records = []
+                failNextVariantFetchWith503 = false
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let method = request.httpMethod ?? "GET"
+                let url = request.url ?? URL(string: "https://meeker.example.run.app")!
+                let pathAndQuery = url.absoluteString.replacingOccurrences(of: "https://meeker.example.run.app", with: "")
+                var bodyStr = ""
+                if let body = request.httpBody {
+                    bodyStr = String(data: body, encoding: .utf8) ?? ""
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    bodyStr = String(data: data, encoding: .utf8) ?? ""
+                }
+
+                Self.lock.lock()
+                Self.records.append((method, pathAndQuery, bodyStr))
+                let shouldFail503 = Self.failNextVariantFetchWith503 && method == "GET" && url.path.contains("/whitepaper-variant/")
+                if shouldFail503 {
+                    Self.failNextVariantFetchWith503 = false
+                }
+                Self.lock.unlock()
+
+                if shouldFail503 {
+                    let errPayload = Data(#"{"error":"Transient backend reload"}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: errPayload)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if method == "POST" && url.path.hasSuffix("/whitepaper-variant") {
+                    let payload = Data(##"{"status":"queued","variantId":"wpv_280_1","cached":false,"report":{"id":"wp/280","userId":"u1","actionItemId":"act_280","query":"Grid Batteries","title":"Grid Batteries","abstract":"Summary","markdown":"","sources":[],"assets":[],"style":"consulting","engine":"byos-source-ingest","status":"completed","stageLabel":"Ready","progressPercent":100,"wordCount":400,"estimatedReadMinutes":2,"originKind":"user_sources","whitePaperVariantStatus":"queued","whitePaperVariantProgress":10,"whitePaperVariantStage":"Outlining report","whitePaperActiveVariantId":"wpv_280_1","createdAt":"2026-12-15T10:00:00Z","updatedAt":"2026-12-15T10:01:00Z"}}"##.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: payload)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if method == "GET" && url.path.contains("/whitepaper-variant/") {
+                    let payload = Data(##"{"variant":{"id":"wpv/1","title":"Unit Economics Edition","subtitle":"Q4 Analysis","abstract":"Detailed margin model.","style":"consulting","editorialVoice":"analyst","visualThemeId":"executive_summary","visualThemeName":"Executive Summary","lengthPreset":"comprehensive","wordCount":3900,"estimatedReadMinutes":18,"markdownAssetId":"md_wpv_1","createdAt":"2026-12-15T10:05:00Z"},"markdown":"# Unit Economics Edition\n\nDetailed findings.","html":"<article><h1>Unit Economics Edition</h1></article>"}"##.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: payload)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if method == "POST" && url.path.hasSuffix("/enrich-research") {
+                    let payload = Data(##"{"status":"running","report":{"id":"wp/280","userId":"u1","actionItemId":"act_280","query":"Grid Batteries","title":"Grid Batteries","abstract":"Summary","markdown":"","sources":[],"assets":[],"style":"consulting","engine":"byos-source-ingest","status":"completed","stageLabel":"Ready","progressPercent":100,"wordCount":400,"estimatedReadMinutes":2,"originKind":"hybrid","enrichStatus":"running","enrichStage":"Searching latest benchmarks","createdAt":"2026-12-15T10:00:00Z","updatedAt":"2026-12-15T10:02:00Z"}}"##.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: payload)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                let notFound = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: notFound, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(#"{"error":"Not found"}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        V280StubProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [V280StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", sandboxMode: false),
+            session: URLSession(configuration: cfg),
+            maxGetRetries: 2,
+            baseRetryDelayNanos: 0
+        )
+
+        func parseJSON(_ raw: String) throws -> [String: Any] {
+            let parsed = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+            return try #require(parsed)
+        }
+
+        // 1. generateWhitePaperVariant
+        let generated = try await client.generateWhitePaperVariant(
+            reportId: "wp/280",
+            style: "consulting",
+            editorialVoice: "analyst",
+            visualThemeId: "executive_summary",
+            lengthPreset: "comprehensive",
+            instructions: "  Focus on unit economics  ",
+            forceRegenerate: true
+        )
+        #expect(generated.status == "queued")
+        #expect(generated.variantId == "wpv_280_1")
+        #expect(generated.cached == false)
+        #expect(generated.report.id == "wp/280")
+        #expect(generated.report.isWhitePaperVariantRunning == true)
+        #expect(V280StubProtocol.records[0].method == "POST")
+        #expect(V280StubProtocol.records[0].pathAndQuery == "/api/research/reports/wp%2F280/whitepaper-variant")
+        let genBody = try parseJSON(V280StubProtocol.records[0].body)
+        #expect(genBody["style"] as? String == "consulting")
+        #expect(genBody["editorialVoice"] as? String == "analyst")
+        #expect(genBody["visualThemeId"] as? String == "executive_summary")
+        #expect(genBody["lengthPreset"] as? String == "comprehensive")
+        #expect(genBody["instructions"] as? String == "Focus on unit economics")
+        #expect(genBody["forceRegenerate"] as? Bool == true)
+
+        // 2. fetchWhitePaperVariantContent (verifying path encoding and transient 503 GET retry)
+        V280StubProtocol.failNextVariantFetchWith503 = true
+        let content = try await client.fetchWhitePaperVariantContent(
+            reportId: "wp/280",
+            variantId: "wpv/1"
+        )
+        #expect(content.variant.id == "wpv/1")
+        #expect(content.variant.wordCount == 3900)
+        #expect(content.markdown.contains("# Unit Economics Edition"))
+        #expect(content.html?.contains("<article>") == true)
+        #expect(V280StubProtocol.records[1].method == "GET")
+        #expect(V280StubProtocol.records[1].pathAndQuery == "/api/research/reports/wp%2F280/whitepaper-variant/wpv%2F1")
+        #expect(V280StubProtocol.records[2].pathAndQuery == "/api/research/reports/wp%2F280/whitepaper-variant/wpv%2F1")
+
+        // 3. enrichProjectWithWebResearch (with instructions and with nil/whitespace instructions)
+        let enriched = try await client.enrichProjectWithWebResearch(
+            reportId: "wp/280",
+            instructions: "Cross-check 2026 benchmarks"
+        )
+        #expect(enriched.status == "running")
+        #expect(enriched.report.isEnrichingResearch == true)
+        #expect(enriched.report.effectiveOriginKind == .hybrid)
+        #expect(V280StubProtocol.records[3].method == "POST")
+        #expect(V280StubProtocol.records[3].pathAndQuery == "/api/research/reports/wp%2F280/enrich-research")
+        let enrichBody = try parseJSON(V280StubProtocol.records[3].body)
+        #expect(enrichBody["instructions"] as? String == "Cross-check 2026 benchmarks")
+
+        let enrichedDefault = try await client.enrichProjectWithWebResearch(
+            reportId: "wp/280",
+            instructions: "   "
+        )
+        #expect(enrichedDefault.status == "running")
+        let enrichDefaultBody = try parseJSON(V280StubProtocol.records[4].body)
+        #expect(enrichDefaultBody["instructions"] == nil)
+    }
 }

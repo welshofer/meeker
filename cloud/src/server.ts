@@ -89,11 +89,15 @@ import {
   WHITEPAPER_DIAGRAM_MODEL,
   WHITEPAPER_IMAGE_MODEL,
   buildWhitePaperZipBundle,
+  enrichProjectWithWebResearch,
   extractUniqueGroundingSources,
+  generateWhitePaperVariantForReport,
+  getWhitePaperVariantContent,
   refineWhitePaperJob,
   regenerateSingleWhitePaperAsset,
   resolveGroundingSources,
   startWhitePaperJob,
+  synthesizeLegacyWhitePaperVariants,
   whitePaperIdForItem,
 } from "./services/whitepaper";
 import { normalizeReportStyle, renderWhitePaperStandaloneHTML } from "./services/report-html";
@@ -177,7 +181,7 @@ import {
   clearAdkEvents,
   subscribeToAdkEvents,
 } from "./services/adk-events";
-import type { ActionItemRecord, DailyBriefing, PlanPayload } from "./types";
+import type { ActionItemRecord, DailyBriefing, PlanPayload, WhitePaperReport } from "./types";
 
 setLogLevel(LogLevel.WARN);
 
@@ -389,7 +393,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.7.0",
+  version: "2.8.0",
   instanceId: SYNC_INSTANCE_ID,
   store: store.backend,
   assetStorageBackend: (process.env.RESEARCH_STORAGE_BUCKET || "").trim() ? "gcs" : "firestore_chunked",
@@ -415,7 +419,7 @@ app.get("/api/visual-themes", (_req, res) => {
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.7.0",
+    version: "2.8.0",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -1319,10 +1323,21 @@ api.post("/research/:itemId/whitepaper", aiRateLimit, async (req, res) => {
   }
 });
 
+function withSynthesizedWhitePaperVariants(report: WhitePaperReport): WhitePaperReport {
+  if (report.whitePaperVariants && report.whitePaperVariants.length > 0) return report;
+  const synthesized = synthesizeLegacyWhitePaperVariants(report);
+  if (synthesized.length === 0) return report;
+  return {
+    ...report,
+    whitePaperVariants: synthesized,
+    whitePaperActiveVariantId: report.whitePaperActiveVariantId || synthesized[0].id,
+  };
+}
+
 api.get("/research/reports", async (req, res) => {
   const { userId } = getAuthContext(req);
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
-  const reports = await store.listWhitePaperReports(userId, limit);
+  const reports = (await store.listWhitePaperReports(userId, limit)).map(withSynthesizedWhitePaperVariants);
   res.json({ reports });
 });
 
@@ -1338,7 +1353,7 @@ api.get("/research/reports/:reportId", async (req, res) => {
     return;
   }
   const healed = await reapStaleStudioReport({ store, userId, report });
-  res.json({ report: healed });
+  res.json({ report: withSynthesizedWhitePaperVariants(healed) });
 });
 
 api.get("/research/reports/:reportId/assets/:assetId", async (req, res) => {
@@ -2648,6 +2663,112 @@ api.post("/research/reports/:reportId/refine", aiRateLimit, async (req, res) => 
     res.status(202).json({ ok: true, report });
   } catch (error: any) {
     const msg = String(error?.message || "Could not refine white paper");
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+// ---- Multi-Variant White Paper Studio & Web Research Enrichment (v2.8.0) ---
+
+const WhitePaperVariantSchema = z.object({
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  editorialVoice: z.enum(["briefer", "operator", "analyst", "scholar", "narrator"]).optional(),
+  visualThemeId: z.string().max(64).optional(),
+  visualTheme: z.string().max(64).optional(),
+  lengthPreset: z.enum(["brief", "comprehensive"]).optional(),
+  instructions: z.string().max(1500).optional(),
+  forceRegenerate: z.boolean().optional(),
+  force: z.boolean().optional(),
+});
+
+api.post("/research/reports/:reportId/whitepaper-variant", aiRateLimit, async (req, res) => {
+  const data = parseOr400(WhitePaperVariantSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const result = await generateWhitePaperVariantForReport({
+      store,
+      userId,
+      reportId,
+      style: data.style,
+      editorialVoice: data.editorialVoice,
+      visualThemeId: data.visualThemeId || data.visualTheme,
+      lengthPreset: data.lengthPreset,
+      instructions: data.instructions,
+      forceRegenerate: data.forceRegenerate ?? data.force,
+    });
+    const httpStatus = result.cached || result.status === "completed" ? 200 : 202;
+    res.status(httpStatus).json({
+      ok: true,
+      report: result.report,
+      status: result.status,
+      variantId: result.variantId,
+      cached: Boolean(result.cached),
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not generate White Paper variant");
+    console.warn(`[whitepaper-variant] Failed for ${reportId} (user=${userId}):`, msg);
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.get("/research/reports/:reportId/whitepaper-variant/:variantId", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = safeSeg(req.params.variantId, "");
+  if (!variantId) {
+    res.status(400).json({ error: "Invalid variantId" });
+    return;
+  }
+  try {
+    const content = await getWhitePaperVariantContent({
+      store,
+      userId,
+      reportId,
+      variantId,
+    });
+    if (!content) {
+      res.status(404).json({ error: "White paper variant not found" });
+      return;
+    }
+    res.status(200).json({
+      ok: true,
+      variant: content.variant,
+      markdown: content.markdown,
+      html: content.html,
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not load White Paper variant");
+    res.status(500).json({ error: msg });
+  }
+});
+
+const EnrichResearchSchema = z.object({
+  instructions: z.string().max(1500).optional(),
+});
+
+api.post("/research/reports/:reportId/enrich-research", aiRateLimit, async (req, res) => {
+  const data = parseOr400(EnrichResearchSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const result = await enrichProjectWithWebResearch({
+      store,
+      userId,
+      reportId,
+      instructions: data.instructions,
+    });
+    res.status(202).json({
+      ok: true,
+      report: result.report,
+      status: result.status,
+    });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not enrich project with web research");
+    console.warn(`[enrich-research] Failed for ${reportId} (user=${userId}):`, msg);
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }

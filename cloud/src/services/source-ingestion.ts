@@ -13,6 +13,7 @@ import { GoogleGenAI } from "@google/genai";
 import type {
   ActionItemRecord,
   GroundingSource,
+  ProjectOriginKind,
   RequestedArtifactKind,
   UserSourceAttachment,
   UserSourceKind,
@@ -21,6 +22,7 @@ import type {
 } from "../types";
 import type { DataStore } from "./firebase";
 import { generateParallaxStoryForReport } from "./parallax-studio";
+import type { generateWhitePaperVariantForReport } from "./whitepaper";
 import { emitUserSyncEvent, subscribeToUserSyncEvents, type UserSyncEvent } from "./sync-events";
 import { withRetry } from "../utils/resilience";
 import { cleanJsonString, safeSeg } from "../utils/server-utils";
@@ -1678,6 +1680,7 @@ export async function ingestUserSourceToNewResearch(opts: {
   publicBaseUrl?: string;
   extractOverride?: (input: IngestSourceInput) => Promise<UserSourceAttachment>;
   launchParallaxStoryOverride?: typeof generateParallaxStoryForReport;
+  launchWhitePaperVariantOverride?: typeof generateWhitePaperVariantForReport;
 }): Promise<{ item: ActionItemRecord; report: WhitePaperReport; source: UserSourceAttachment }> {
   const { store, userId, input, extractOverride } = opts;
   const rawSource = extractOverride ? await extractOverride(input) : await extractUserSource(input);
@@ -1719,6 +1722,7 @@ export async function ingestUserSourceToNewResearch(opts: {
     assets: [],
     style: prefs?.reportStyle || "editorial",
     ...(prefs?.editorialVoice ? { editorialVoice: prefs.editorialVoice } : {}),
+    originKind: "user_sources",
     engine: "source-ingestion",
     status: "completed",
     stageLabel: "Complete",
@@ -1834,13 +1838,16 @@ export async function ingestUserSourceToNewResearch(opts: {
             style: report.style,
           });
         } else if (autoLaunchArtifact === "whitepaper") {
-          const { startWhitePaperJob } = await import("./whitepaper");
-          await startWhitePaperJob({
+          const launchWhitePaper = opts.launchWhitePaperVariantOverride
+            || (await import("./whitepaper")).generateWhitePaperVariantForReport;
+          await launchWhitePaper({
             store,
             userId,
-            item,
+            reportId: report.id,
             style: report.style,
             editorialVoice: prefs?.editorialVoice,
+            visualThemeId,
+            instructions: input.instructions,
           });
         } else if (autoLaunchArtifact === "audio") {
           const { startFullWhitePaperAudioJob } = await import("./whitepaper-extras");
@@ -1894,10 +1901,19 @@ export async function attachUserSourceToReport(opts: {
   const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
   const nextUserSources = [...currentSources, source];
   const nextGroundingSources = mergeGroundingSources(existing.sources || [], source);
+  const existingIsUserSourcesOnly =
+    existing.originKind === "user_sources"
+    || (!existing.originKind && (existing.engine === "source-ingestion" || existing.engine === "byos-source-ingest"));
+  const nextOriginKind: ProjectOriginKind = existingIsUserSourcesOnly
+    ? "user_sources"
+    : (existing.originKind === "web_research" || existing.originKind === "hybrid" || (existing.sources?.length ?? 0) > 0)
+      ? "hybrid"
+      : "user_sources";
   const now = new Date().toISOString();
 
   const updatedReport = await store.upsertWhitePaperReport({
     ...existing,
+    originKind: nextOriginKind,
     markdown: nextMarkdown,
     sources: nextGroundingSources,
     userSources: nextUserSources,
@@ -2175,6 +2191,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.equal(created.item.userSourceCount, 1);
       assert.equal(created.item.condensedAnswer, created.source.summary);
       assert.equal(created.report.engine, "source-ingestion");
+      assert.equal(created.report.originKind, "user_sources");
       assert.equal(created.report.status, "completed");
       assert.equal(created.report.userSources?.length, 1);
       assert.equal(created.report.sources.length, 1);
@@ -2207,6 +2224,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
       assert.equal(attached.report.userSources?.length, 2);
       assert.equal(attached.report.sources.length, 2);
+      assert.equal(attached.report.originKind, "user_sources");
       assert.ok(attached.report.markdown.includes("## Attached Source: Battery Teardown Keynote"));
       assert.ok(attached.report.wordCount > created.report.wordCount);
 
@@ -2305,6 +2323,85 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.equal(parallaxLaunchCalls[0].reportId, autoParallax.report.id);
       assert.equal(parallaxLaunchCalls[0].style, autoParallax.report.style);
       assert.equal(parallaxLaunchCalls[0].visualThemeId, "eclipse_dark");
+
+      // Verify attaching a user source to an existing web-research project transitions originKind -> "hybrid"
+      const webReport = await store.upsertWhitePaperReport({
+        id: "wp_web_existing",
+        userId,
+        actionItemId: "act_web_existing",
+        query: "Grid storage economics",
+        title: "Grid Storage Economics",
+        abstract: "Utility storage costs declined sharply.",
+        markdown: "## 1. Overview\n\nGrid storage reached parity in 2026 [1].",
+        sources: [{ uri: "https://example.com/grid-2026", title: "Grid Report" }],
+        assets: [],
+        style: "consulting",
+        engine: "vertex-adk-multi-agent",
+        status: "completed",
+        stageLabel: "Complete",
+        progressPercent: 100,
+        wordCount: 250,
+        estimatedReadMinutes: 2,
+        createdAt: "2026-12-15T00:00:00.000Z",
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      });
+      const attachedToWeb = await attachUserSourceToReport({
+        store,
+        userId,
+        reportId: webReport.id,
+        input: { kind: "text", text: "Internal plant telemetry shows 94% round-trip efficiency." },
+        extractOverride: async () => ({
+          id: "src_internal_1",
+          kind: "text",
+          title: "Plant Telemetry Memo",
+          summary: "Internal plant telemetry shows 94% round-trip efficiency.",
+          extractedExcerpt: "Internal plant telemetry shows 94% round-trip efficiency.",
+          wordCount: 9,
+          addedAt: "2026-12-15T00:15:00.000Z",
+        }),
+      });
+      assert.equal(attachedToWeb.report.originKind, "hybrid");
+
+      // Verify non-blocking BYOS autoLaunchArtifact: "whitepaper" invokes generateWhitePaperVariantForReport
+      const wpLaunchCalls: Array<{ reportId: string; style?: string; visualThemeId?: string; instructions?: string }> = [];
+      const autoWp = await ingestUserSourceToNewResearch({
+        store,
+        userId,
+        input: {
+          kind: "text",
+          text: "Private Q4 operating review notes for executive white paper.",
+          title: "Q4 Operating Review",
+          instructions: "Highlight margin drivers",
+          autoLaunchArtifact: "whitepaper",
+          visualThemeId: "executive_summary",
+        },
+        extractOverride: async () => ({
+          id: "src_wp_auto_1",
+          kind: "text",
+          title: "Q4 Operating Review",
+          summary: "Private Q4 operating review notes highlighting margin expansion.",
+          extractedExcerpt: "Private Q4 operating review notes for executive white paper.",
+          wordCount: 10,
+          addedAt: "2026-12-15T00:20:00.000Z",
+        }),
+        launchWhitePaperVariantOverride: async launchOpts => {
+          wpLaunchCalls.push({
+            reportId: launchOpts.reportId,
+            style: launchOpts.style,
+            visualThemeId: launchOpts.visualThemeId,
+            instructions: launchOpts.instructions,
+          });
+          return { report: created.report, status: "queued" };
+        },
+      });
+      await new Promise(resolve => setTimeout(resolve, 15));
+      assert.equal(autoWp.report.originKind, "user_sources");
+      assert.equal(autoWp.item.requestedArtifact, "whitepaper");
+      assert.equal(wpLaunchCalls.length, 1);
+      assert.equal(wpLaunchCalls[0].reportId, autoWp.report.id);
+      assert.equal(wpLaunchCalls[0].style, autoWp.report.style);
+      assert.equal(wpLaunchCalls[0].visualThemeId, "executive_summary");
+      assert.equal(wpLaunchCalls[0].instructions, "Highlight margin drivers");
     } finally {
       unsub();
     }

@@ -6,31 +6,37 @@
 //    - Nano Banana Pro (`gemini-3-pro-image`) for reasoning-driven architecture/process diagrams
 //    - Deterministic Vector SVG (`chart-svg.ts`) for 100% mathematically accurate data charts
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { Background, GoogleGenAI, type ImageConfig } from "@google/genai";
 import type {
   ActionItemRecord,
   EditorialVoice,
   GroundingSource,
+  ProjectOriginKind,
   ReportStyle,
   WhitePaperAsset,
   WhitePaperAssetBlob,
   WhitePaperAssetKind,
   WhitePaperJobStatus,
+  WhitePaperLengthPreset,
   WhitePaperMetric,
   WhitePaperReport,
+  WhitePaperVariant,
+  WhitePaperVariantStatus,
 } from "../types";
 import { briefSlidesReportIdForItem, type DataStore } from "./firebase";
 import { cleanJsonString, safeSeg } from "../utils/server-utils";
 import { renderPublicationChartSVG, type PublicationChartSpec } from "./chart-svg";
 import { buildWhitePaperExportMarkdown, normalizeReportStyle, renderWhitePaperStandaloneHTML } from "./report-html";
+import { getVisualThemeById, normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
 import { buildZipArchive } from "./zip-builder";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import { emitDecisionTelemetry, gradeResearchSourcesWithDecisions, isDecisionsApiEnabled } from "./decisions";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { emitUserSyncEvent } from "./sync-events";
 import { synthesizeSpeechWav } from "./tts";
-import { registerStudioJob } from "../utils/resilience";
+import { registerStudioJob, STUDIO_RENDER_SEMAPHORE, withRetry } from "../utils/resilience";
 
 export const WHITEPAPER_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 export const WHITEPAPER_AUTHOR_MODEL = process.env.GEMINI_WHITEPAPER_AUTHOR_MODEL || "gemini-3.1-pro-preview";
@@ -1924,6 +1930,7 @@ export async function startWhitePaperJob(opts: {
     assets: [],
     style,
     editorialVoice,
+    originKind: "web_research",
     engine: "pending",
     status: "queued",
     stageLabel: "Queued white paper studio...",
@@ -2186,6 +2193,34 @@ async function runWhitePaperPipeline(opts: {
 
     if (await isAborted()) return;
 
+    const completedAt = new Date().toISOString();
+    const primaryTheme = resolveVisualTheme(undefined, style);
+    const primaryAssetId = "wp-md-wpv_primary";
+    await store.saveWhitePaperAssetBlob(userId, current.id, {
+      assetId: primaryAssetId,
+      fileName: `${primaryAssetId}.md`,
+      mimeType: "text/markdown; charset=utf-8",
+      data: Buffer.from(finalMarkdown, "utf8"),
+    }).catch(() => {});
+
+    const primaryVariant: WhitePaperVariant = {
+      id: "wpv_primary",
+      title: draft.title,
+      ...(draft.subtitle ? { subtitle: draft.subtitle } : {}),
+      abstract: draft.abstract,
+      style,
+      editorialVoice,
+      visualThemeId: primaryTheme.id,
+      visualThemeName: primaryTheme.name,
+      lengthPreset: "comprehensive",
+      wordCount,
+      estimatedReadMinutes,
+      markdownAssetId: primaryAssetId,
+      createdAt: completedAt,
+    };
+    const existingOtherVariants = (current.whitePaperVariants || []).filter(v => v.id !== "wpv_primary");
+    const nextOriginKind: ProjectOriginKind = (current.userSources?.length ?? 0) > 0 ? "hybrid" : "web_research";
+
     current = {
       ...current,
       title: draft.title,
@@ -2196,6 +2231,13 @@ async function runWhitePaperPipeline(opts: {
       sources,
       assets,
       editorialVoice,
+      originKind: nextOriginKind,
+      whitePaperVariants: [primaryVariant, ...existingOtherVariants].slice(-MAX_WHITEPAPER_VARIANTS),
+      whitePaperActiveVariantId: primaryVariant.id,
+      whitePaperVariantStatus: "completed",
+      whitePaperVariantProgress: 100,
+      whitePaperVariantStage: "White paper ready",
+      whitePaperVariantError: undefined,
       citationCoverage: review.citationCoverage,
       qualityScore: review.qualityScore,
       engine,
@@ -2205,7 +2247,7 @@ async function runWhitePaperPipeline(opts: {
       wordCount,
       estimatedReadMinutes,
       error: undefined,
-      updatedAt: new Date().toISOString(),
+      updatedAt: completedAt,
     };
     await store.upsertWhitePaperReport(current);
 
@@ -2600,8 +2642,42 @@ export async function refineWhitePaperJob(opts: {
             }))
         : existing.keyMetrics;
       const wc = Math.max(1, nextMarkdown.split(/\s+/).filter(Boolean).length);
+      const refinedReadMinutes = Math.max(1, Math.ceil(wc / 220));
       const refinedContract = checkWhitePaperContract(nextMarkdown, mergedSources.length);
       const refinedQuality = computeWhitePaperQualityScore(refinedContract, 0);
+
+      // Keep active White Paper variant metadata & markdown blob in sync with the refined manuscript
+      const latestForVariantSync = (await store.getWhitePaperReport(userId, current.id)) || current;
+      const activeVariantId = latestForVariantSync.whitePaperActiveVariantId || "wpv_primary";
+      let syncedVariants = latestForVariantSync.whitePaperVariants;
+      if (Array.isArray(syncedVariants) && syncedVariants.length > 0) {
+        const idx = syncedVariants.findIndex(v => v.id === activeVariantId);
+        if (idx >= 0) {
+          const target = syncedVariants[idx];
+          const assetId = target.markdownAssetId || `wp-md-${target.id}`;
+          await store.saveWhitePaperAssetBlob(userId, current.id, {
+            assetId,
+            fileName: `${assetId}.md`,
+            mimeType: "text/markdown; charset=utf-8",
+            data: Buffer.from(nextMarkdown, "utf8"),
+          }).catch(() => {});
+          syncedVariants = syncedVariants.map((v, i) =>
+            i === idx
+              ? {
+                  ...v,
+                  title: nextTitle,
+                  ...(nextSubtitle ? { subtitle: nextSubtitle } : {}),
+                  abstract: nextAbstract,
+                  style: chosenStyle,
+                  editorialVoice: chosenVoice,
+                  wordCount: wc,
+                  estimatedReadMinutes: refinedReadMinutes,
+                  markdownAssetId: assetId,
+                }
+              : v,
+          );
+        }
+      }
 
       await checkpoint("completed", "White paper refined", 100, {
         title: nextTitle,
@@ -2612,10 +2688,11 @@ export async function refineWhitePaperJob(opts: {
         sources: mergedSources,
         assets: nextAssets,
         editorialVoice: chosenVoice,
+        ...(syncedVariants ? { whitePaperVariants: syncedVariants } : {}),
         citationCoverage: refinedContract.citationCoverage,
         qualityScore: refinedQuality,
         wordCount: wc,
-        estimatedReadMinutes: Math.max(1, Math.ceil(wc / 220)),
+        estimatedReadMinutes: refinedReadMinutes,
         // Clear stale audio flags so user can re-render updated narration if desired
         fullAudioStatus: undefined,
         fullAudioStage: undefined,
@@ -2688,6 +2765,1056 @@ export async function buildWhitePaperZipBundle(opts: {
     fileName: `${slug}-whitepaper.zip`,
     buffer: buildZipArchive(entries),
   };
+}
+
+// ---- Multi-Variant White Paper Peer Artifact & Web Research Enrichment -----
+
+const MAX_WHITEPAPER_VARIANTS = 6;
+
+const activeVariantJobs = new Map<string, { promise: Promise<void>; signature: string; runId: string }>();
+const activeEnrichJobs = new Map<string, Promise<void>>();
+
+/**
+ * Synthesizes a virtual primary WhitePaperVariant (`wpv_primary`) for legacy completed
+ * web-research reports that predate multi-variant support, while excluding pure BYOS
+ * user-source stubs until a styled White Paper variant has actually been authored.
+ */
+export function synthesizeLegacyWhitePaperVariants(report: WhitePaperReport): WhitePaperVariant[] {
+  if (Array.isArray(report.whitePaperVariants) && report.whitePaperVariants.length > 0) {
+    return report.whitePaperVariants;
+  }
+  const isPureByosStub =
+    report.originKind === "user_sources"
+    || report.engine === "source-ingestion"
+    || report.engine === "byos-source-ingest";
+  if (
+    !isPureByosStub
+    && report.status === "completed"
+    && (report.wordCount || 0) >= 120
+    && (report.markdown || "").trim().length > 200
+  ) {
+    const style = normalizeReportStyle(report.style);
+    const theme = resolveVisualTheme(undefined, style);
+    return [
+      {
+        id: "wpv_primary",
+        title: report.title,
+        ...(report.subtitle ? { subtitle: report.subtitle } : {}),
+        abstract: report.abstract || "",
+        style,
+        ...(report.editorialVoice ? { editorialVoice: report.editorialVoice } : {}),
+        visualThemeId: theme.id,
+        visualThemeName: theme.name,
+        wordCount: report.wordCount,
+        estimatedReadMinutes: report.estimatedReadMinutes || Math.max(1, Math.ceil(report.wordCount / 220)),
+        createdAt: report.createdAt,
+      },
+    ];
+  }
+  return [];
+}
+
+async function snapshotLegacyPrimaryVariantIfNeeded(
+  store: DataStore,
+  userId: string,
+  report: WhitePaperReport,
+): Promise<WhitePaperVariant[]> {
+  const base = synthesizeLegacyWhitePaperVariants(report);
+  if (base.length === 0) return [];
+  const next: WhitePaperVariant[] = [];
+  for (const variant of base) {
+    if (variant.id === "wpv_primary" && !variant.markdownAssetId && (report.markdown || "").trim().length > 0) {
+      const primaryAssetId = "wp-md-wpv_primary";
+      await store.saveWhitePaperAssetBlob(userId, report.id, {
+        assetId: primaryAssetId,
+        fileName: `${primaryAssetId}.md`,
+        mimeType: "text/markdown; charset=utf-8",
+        data: Buffer.from(report.markdown, "utf8"),
+      });
+      next.push({ ...variant, markdownAssetId: primaryAssetId });
+    } else {
+      next.push(variant);
+    }
+  }
+  return next;
+}
+
+function appendWhitePaperVariant(
+  existingVariants: WhitePaperVariant[],
+  newVariant: WhitePaperVariant,
+  maxVariants = MAX_WHITEPAPER_VARIANTS,
+): { nextVariants: WhitePaperVariant[]; droppedVariants: WhitePaperVariant[] } {
+  const deduped = existingVariants.filter(v => v.id !== newVariant.id);
+  const combined = [...deduped, newVariant];
+  if (combined.length <= maxVariants) {
+    return { nextVariants: combined, droppedVariants: [] };
+  }
+  const dropCount = combined.length - maxVariants;
+  return {
+    nextVariants: combined.slice(dropCount),
+    droppedVariants: combined.slice(0, dropCount),
+  };
+}
+
+function normalizeLengthPreset(raw?: string | null): WhitePaperLengthPreset {
+  return raw === "brief" ? "brief" : "comprehensive";
+}
+
+function styleAuthoringGuidance(style: ReportStyle): string {
+  switch (style) {
+    case "consulting":
+      return "McKinsey/BCG Strategy Consulting Dossier: Pyramid Principle answer-first structure, MECE numbered sections, quantified financial/operational impact tables, explicit strategic trade-offs, and a concrete phased execution roadmap.";
+    case "academic":
+      return "Nature/IEEE Academic Paper: rigorous scholarly register, clear methodology and evidence synthesis, explicit scope conditions and uncertainty bounds, comparative evidence tables, and critical limitations / open research questions.";
+    case "technical":
+      return "Principal Systems Engineering White Paper: concrete architectural mechanics, quantitative performance/latency/cost benchmarks, failure modes and operational trade-offs, and an actionable implementation blueprint.";
+    case "minimalist":
+      return "Swiss Modernist Executive Monograph: high-density signal-only clarity, crisp short paragraphs, scannable comparative tables, and zero throat-clearing or filler.";
+    case "editorial":
+    default:
+      return "Flagship Editorial Magazine Feature (The Economist / Financial Times Weekend): compelling analytical narrative arc, authoritative thesis-driven prose, provocative pull-quote blockquotes, sharp comparative tables, and unmistakable strategic stakes.";
+  }
+}
+
+function buildProjectKnowledgeContext(report: WhitePaperReport): {
+  userSourcesBlock: string;
+  sourceCatalogBlock: string;
+  existingReportBlock: string;
+  existingAssetsBlock: string;
+  isUserSourcesOnly: boolean;
+} {
+  const isUserSourcesOnly =
+    report.originKind === "user_sources"
+    || (!report.originKind && (report.engine === "source-ingestion" || report.engine === "byos-source-ingest"));
+
+  const userSources = Array.isArray(report.userSources) ? report.userSources : [];
+  const perSourceBudget = userSources.length > 0
+    ? Math.max(2_500, Math.floor(38_000 / userSources.length))
+    : 0;
+
+  const userSourcesBlock = userSources.length > 0
+    ? userSources
+        .map((src, idx) => {
+          const originTag = src.url || src.fileName || src.kind;
+          const lines = [
+            `### User Source ${idx + 1}: ${src.title} (${src.kind} · ${originTag})`,
+            `Summary: ${src.summary}`,
+          ];
+          if (src.keyPoints && src.keyPoints.length > 0) {
+            lines.push(`Key Points:\n${src.keyPoints.map(p => `- ${p}`).join("\n")}`);
+          }
+          if (src.extractedExcerpt) {
+            lines.push(`Extracted Content:\n${src.extractedExcerpt.slice(0, perSourceBudget)}`);
+          }
+          return lines.join("\n");
+        })
+        .join("\n\n")
+    : "";
+
+  const sources = Array.isArray(report.sources) ? report.sources : [];
+  const sourceCatalogBlock = sources.length > 0
+    ? sources.map((s, idx) => `[${idx + 1}] ${s.title} — ${s.uri}`).join("\n")
+    : "";
+
+  const metricsLines = (report.keyMetrics || [])
+    .map(m => `- ${m.label}: ${m.value}${m.note ? ` (${m.note})` : ""}`)
+    .join("\n");
+
+  const existingParts: string[] = [];
+  if (report.title) existingParts.push(`Project Title: ${report.title}`);
+  if (report.subtitle) existingParts.push(`Project Subtitle: ${report.subtitle}`);
+  if (report.abstract) existingParts.push(`Existing Abstract:\n${report.abstract}`);
+  if (metricsLines) existingParts.push(`Key Metrics:\n${metricsLines}`);
+  if (report.markdown && report.markdown.trim()) {
+    existingParts.push(`Existing Project Knowledge / Manuscript:\n${report.markdown.slice(0, 26_000)}`);
+  }
+
+  const figureAssets = (report.assets || []).filter(a => a.kind !== "cover");
+  const existingAssetsBlock = figureAssets.length > 0
+    ? figureAssets
+        .map(a => `- ![Figure ${a.figureNumber ?? ""}: ${a.title}](assets/${a.fileName}) — ${a.caption}`)
+        .join("\n")
+    : "";
+
+  return {
+    userSourcesBlock,
+    sourceCatalogBlock,
+    existingReportBlock: existingParts.join("\n\n"),
+    existingAssetsBlock,
+    isUserSourcesOnly,
+  };
+}
+
+function stripUnknownAssetLinks(markdown: string, assets: WhitePaperAsset[]): string {
+  const validFiles = new Set((assets || []).map(a => a.fileName));
+  return markdown.replace(/!\[[^\]]*\]\(assets\/([^)\s]+)\)/g, (match, fileName: string) =>
+    validFiles.has(fileName) ? match : "",
+  );
+}
+
+function findMatchingWhitePaperVariant(
+  variants: WhitePaperVariant[],
+  style: ReportStyle,
+  visualThemeId: string,
+  editorialVoice: EditorialVoice,
+  lengthPreset: WhitePaperLengthPreset,
+): WhitePaperVariant | undefined {
+  const targetTheme = normalizeVisualThemeId(visualThemeId) || visualThemeId;
+  for (let i = variants.length - 1; i >= 0; i--) {
+    const v = variants[i];
+    const vTheme = normalizeVisualThemeId(v.visualThemeId) || v.visualThemeId;
+    const vVoice = normalizeEditorialVoice(v.editorialVoice);
+    const vLen = normalizeLengthPreset(v.lengthPreset);
+    if (v.style === style && vTheme === targetTheme && vVoice === editorialVoice && vLen === lengthPreset) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Generates a styled White Paper peer-artifact variant grounded strictly in the project's
+ * knowledge (`userSources`, `sources`, existing `abstract`/`markdown`/`keyMetrics`).
+ * Respects `originKind === "user_sources"` by executing ZERO web searches.
+ * Supports up to 6 rolling variants per project, snapshotting any legacy `"wpv_primary"`
+ * markdown into `wp-md-wpv_primary` before overwriting `report.markdown`.
+ */
+export async function generateWhitePaperVariantForReport(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  style?: ReportStyle;
+  editorialVoice?: EditorialVoice;
+  visualThemeId?: string;
+  lengthPreset?: WhitePaperLengthPreset;
+  instructions?: string;
+  forceRegenerate?: boolean;
+}): Promise<{ report: WhitePaperReport; status: string; variantId?: string; cached?: boolean }> {
+  const { store, userId, reportId, forceRegenerate } = opts;
+
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    throw new Error("White paper report not found");
+  }
+  const hasKnowledge =
+    report.status === "completed"
+    || (report.markdown || "").trim().length >= 40
+    || (report.userSources?.length ?? 0) > 0;
+  if (!hasKnowledge) {
+    throw new Error("Wait until the research report finishes generating before creating a White Paper variant.");
+  }
+
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const explicitTheme = getVisualThemeById(opts.visualThemeId);
+  const style = normalizeReportStyle(opts.style || explicitTheme?.baseStyle || report.style || prefs?.reportStyle);
+  const theme = resolveVisualTheme(opts.visualThemeId, style);
+  const editorialVoice = normalizeEditorialVoice(opts.editorialVoice || report.editorialVoice || prefs?.editorialVoice);
+  const lengthPreset = normalizeLengthPreset(opts.lengthPreset);
+  const cleanInstructions = (opts.instructions || "").trim().slice(0, 1500);
+
+  // 1. Reuse matching cached variant when !forceRegenerate and no custom instructions were passed
+  if (!forceRegenerate && !cleanInstructions) {
+    const existingVariants = synthesizeLegacyWhitePaperVariants(report);
+    const matched = findMatchingWhitePaperVariant(existingVariants, style, theme.id, editorialVoice, lengthPreset);
+    if (matched) {
+      let cachedMarkdown = "";
+      if (matched.markdownAssetId) {
+        const blob = await store.getWhitePaperAssetBlob(userId, reportId, matched.markdownAssetId).catch(() => null);
+        if (blob?.data?.length) cachedMarkdown = blob.data.toString("utf8");
+      }
+      if (!cachedMarkdown.trim() && (matched.id === report.whitePaperActiveVariantId || matched.id === "wpv_primary")) {
+        cachedMarkdown = report.markdown || "";
+      }
+      if (cachedMarkdown.trim().length > 100) {
+        if (
+          report.whitePaperActiveVariantId === matched.id
+          && report.whitePaperVariantStatus === "completed"
+          && Array.isArray(report.whitePaperVariants)
+          && report.whitePaperVariants.length > 0
+        ) {
+          return { report, status: "completed", variantId: matched.id, cached: true };
+        }
+        const snapshotted = await snapshotLegacyPrimaryVariantIfNeeded(store, userId, report);
+        const switched = await store.upsertWhitePaperReport({
+          ...report,
+          title: matched.title || report.title,
+          subtitle: matched.subtitle ?? report.subtitle,
+          abstract: matched.abstract || report.abstract,
+          markdown: cachedMarkdown,
+          style: matched.style,
+          editorialVoice: matched.editorialVoice || editorialVoice,
+          wordCount: matched.wordCount || countWords(cachedMarkdown),
+          estimatedReadMinutes: matched.estimatedReadMinutes || Math.max(1, Math.ceil(countWords(cachedMarkdown) / 220)),
+          whitePaperVariants: snapshotted.length > 0 ? snapshotted : existingVariants,
+          whitePaperActiveVariantId: matched.id,
+          whitePaperVariantStatus: "completed",
+          whitePaperVariantProgress: 100,
+          whitePaperVariantStage: `${theme.shortName} white paper ready`,
+          whitePaperVariantError: undefined,
+          updatedAt: new Date().toISOString(),
+        });
+        emitUserSyncEvent(userId, { type: "report_update", report: switched });
+        return { report: switched, status: "completed", variantId: matched.id, cached: true };
+      }
+    }
+  }
+
+  // 2. Deduplicate in-flight jobs per (userId, reportId)
+  const jobKey = `${userId}::${reportId}::whitepaper_variant`;
+  const signature = `${style}|${theme.id}|${editorialVoice}|${lengthPreset}|${cleanInstructions.toLowerCase()}`;
+  const active = activeVariantJobs.get(jobKey);
+  if (!forceRegenerate && active && active.signature === signature) {
+    return { report, status: report.whitePaperVariantStatus || "queued" };
+  }
+
+  // 3. Snapshot legacy wpv_primary BEFORE overwriting anything so prior White Paper text is never lost
+  const preservedVariants = await snapshotLegacyPrimaryVariantIfNeeded(store, userId, report);
+
+  // 4. Persist immediate queued status and return non-blocking response
+  const lengthLabel = lengthPreset === "brief" ? "Executive Brief" : "Comprehensive Edition";
+  const now = new Date().toISOString();
+  const queued = await store.upsertWhitePaperReport({
+    ...report,
+    ...(preservedVariants.length > 0 ? { whitePaperVariants: preservedVariants } : {}),
+    whitePaperVariantStatus: "queued",
+    whitePaperVariantProgress: 8,
+    whitePaperVariantStage: `Queued ${theme.shortName} ${lengthLabel}...`,
+    whitePaperVariantError: undefined,
+    updatedAt: now,
+  });
+  emitUserSyncEvent(userId, { type: "report_update", report: queued });
+
+  const runId = crypto.randomBytes(6).toString("hex");
+  const promise = (async () => {
+    let current = { ...queued };
+    const variantId = `wpv_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+    const reg = registerStudioJob({
+      kind: "whitepaper_variant",
+      userId,
+      reportId: current.id,
+      actionItemId: current.actionItemId || undefined,
+      label: `${theme.shortName} white paper (${lengthPreset})`,
+    });
+
+    const isSuperseded = () => {
+      const cur = activeVariantJobs.get(jobKey);
+      return Boolean(cur && cur.runId !== runId);
+    };
+
+    const checkpoint = async (
+      status: WhitePaperVariantStatus,
+      stage: string,
+      progress: number,
+      extra: Partial<WhitePaperReport> = {},
+    ): Promise<boolean> => {
+      if (isSuperseded()) return false;
+      reg.touch();
+      const latest = await store.getWhitePaperReport(userId, current.id);
+      if (!latest) return false;
+      current = {
+        ...latest,
+        ...extra,
+        whitePaperVariantStatus: status,
+        whitePaperVariantStage: stage,
+        whitePaperVariantProgress: progress,
+        updatedAt: new Date().toISOString(),
+      };
+      await store.upsertWhitePaperReport(current);
+      emitUserSyncEvent(userId, { type: "report_update", report: current });
+      return true;
+    };
+
+    try {
+      const semStats = STUDIO_RENDER_SEMAPHORE.stats();
+      if (semStats.active >= semStats.maxConcurrent) {
+        if (!(await checkpoint("queued", "Waiting for Studio authoring slot...", 12))) return;
+      }
+
+      const authored = await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+        if (isSuperseded()) return null;
+        reg.touch();
+        const voiceProfile = EDITORIAL_VOICES[editorialVoice];
+        const dateCtx = getCurrentDateContext();
+        const latestSourceReport = (await store.getWhitePaperReport(userId, current.id)) || current;
+        const knowledge = buildProjectKnowledgeContext(latestSourceReport);
+
+        if (!(await checkpoint(
+          "writing",
+          `Authoring ${theme.shortName} ${lengthLabel} (${voiceProfile.name})...`,
+          28,
+        ))) {
+          return null;
+        }
+
+        const wordTarget = lengthPreset === "brief"
+          ? "1,200–1,800 words across 3–4 focused numbered ## sections, at least 1 structured GFM comparison/data table, and 1–2 editorial blockquote callouts"
+          : "3,000–4,500 words across 5–6 deep numbered ## sections with ### subsections, at least 2 structured GFM comparison/data tables, and 2–3 editorial blockquote callouts";
+
+        const groundingContract = knowledge.isUserSourcesOnly
+          ? [
+              "STRICT PRIVACY & GROUNDING CONTRACT (USER-SOURCES-ONLY PROJECT):",
+              "- Ground EVERY claim, metric, finding, quote, and recommendation STRICTLY in the User Sources and Project Knowledge provided below.",
+              "- Do NOT rely on external web knowledge or invent statistics, benchmarks, or citations not present in the provided sources.",
+              "- When referencing a User Source without a numbered URL entry, attribute it inline by document/source title (e.g., \"According to *Source Title*...\").",
+              knowledge.sourceCatalogBlock
+                ? `- For URLs listed in the Numbered Source Catalog below, you may also cite inline using [1]..[${latestSourceReport.sources.length}]. Never invent indices outside 1..${latestSourceReport.sources.length}.`
+                : "- Do NOT invent numeric [N] citations because no numbered web catalog is attached.",
+            ].join("\n")
+          : [
+              "GROUNDING & CITATION CONTRACT:",
+              `- Synthesize faithfully from the Project Knowledge, User Sources, and Verified Source Catalog (indices 1..${Math.max(1, latestSourceReport.sources.length)}).`,
+              latestSourceReport.sources.length > 0
+                ? `- Cite verified facts inline with [1]..[${latestSourceReport.sources.length}] matching ONLY the Verified Source Catalog below. Never invent indices outside 1..${latestSourceReport.sources.length}.`
+                : "- Attribute facts clearly to the provided project sources.",
+              knowledge.userSourcesBlock
+                ? "- Integrate insights and evidence from the attached User Sources alongside web research findings."
+                : "",
+            ].filter(Boolean).join("\n");
+
+        const prompt = [
+          `You are a Principal Research Fellow and Executive Editor authoring a publication-grade White Paper edition (${dateCtx.fullDate}).`,
+          "",
+          `PUBLICATION STYLE (${style.toUpperCase()} · Visual Theme: ${theme.name}):`,
+          styleAuthoringGuidance(style),
+          "",
+          `COMMISSIONED EDITORIAL VOICE (${voiceProfile.name} / "${voiceProfile.id}") — FOLLOW STRICTLY:`,
+          `- Style Guidance: ${voiceProfile.styleGuidance}`,
+          `- Tone Guidance: ${voiceProfile.toneGuidance}`,
+          `- Analytical Lens: ${voiceProfile.analyticalLens}`,
+          "",
+          `LENGTH & STRUCTURAL TARGET (${lengthPreset.toUpperCase()}):`,
+          `Write ${wordTarget}.`,
+          "",
+          cleanInstructions ? `CUSTOM USER INSTRUCTIONS (EXECUTE FAITHFULLY):\n"${cleanInstructions}"\n` : "",
+          groundingContract,
+          "",
+          knowledge.sourceCatalogBlock ? `VERIFIED SOURCE CATALOG:\n${knowledge.sourceCatalogBlock}\n` : "",
+          knowledge.userSourcesBlock ? `ATTACHED USER SOURCES:\n${knowledge.userSourcesBlock}\n` : "",
+          knowledge.existingReportBlock ? `PROJECT KNOWLEDGE BASE:\n${knowledge.existingReportBlock}\n` : "",
+          knowledge.existingAssetsBlock
+            ? `OPTIONAL EXISTING VISUAL EXHIBITS (reference ONLY exact paths below if directly relevant; do not invent new image links):\n${knowledge.existingAssetsBlock}\n`
+            : "",
+          "OUTPUT REQUIREMENTS:",
+          "- Format `markdown` in clean GitHub-Flavored Markdown WITHOUT repeating the top # Title, Abstract, or a References section.",
+          "- Every section must be substantive (zero empty sections, zero TODO/TBD/TKTK/FIXME/[insert ...] placeholders).",
+          "- End with a concrete, numbered Strategic Playbook / Recommendations section.",
+          "- Return ONLY valid JSON matching this exact schema:",
+          `{
+  "title": "Compelling publication title tailored to this edition",
+  "subtitle": "Crisp analytical subtitle (10-20 words)",
+  "abstract": "100-155 word executive abstract summarizing core thesis, strongest grounded evidence, and strategic takeaway",
+  "keyMetrics": [
+    { "label": "Short KPI label (2-4 words)", "value": "Punchy grounded figure", "note": "Brief context (4-8 words)" }
+  ],
+  "markdown": "Complete GitHub-Flavored Markdown manuscript body"
+}`,
+        ].filter(Boolean).join("\n");
+
+        const ai = createGenAIClient();
+        let parsed: any = null;
+        let lastErr: unknown;
+
+        for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
+          try {
+            const res = await withRetry(
+              () =>
+                ai.models.generateContent({
+                  model,
+                  contents: prompt,
+                  config: {
+                    responseMimeType: "application/json",
+                    temperature: 0.3,
+                    maxOutputTokens: 16_384,
+                  },
+                }),
+              {
+                maxAttempts: 2,
+                baseDelayMs: model === WHITEPAPER_AUTHOR_MODEL ? 1_200 : 800,
+                label: `wp-variant-${model}`,
+              },
+            );
+            const candidate = JSON.parse(cleanJsonString(res.text || "{}"));
+            if (typeof candidate?.markdown === "string" && candidate.markdown.trim().length >= 160) {
+              parsed = candidate;
+              break;
+            }
+            lastErr = new Error(`Model ${model} returned insufficient white paper markdown`);
+          } catch (err: any) {
+            lastErr = err;
+            console.warn(`[whitepaper] Variant author ${model} failed:`, String(err?.message || err).slice(0, 160));
+          }
+        }
+
+        if (!parsed || typeof parsed.markdown !== "string" || parsed.markdown.trim().length < 160) {
+          throw lastErr instanceof Error ? lastErr : new Error("Could not generate styled White Paper variant.");
+        }
+
+        if (!(await checkpoint("writing", "Formatting & packaging white paper edition...", 84))) {
+          return null;
+        }
+
+        return { parsed, latestSourceReport };
+      });
+
+      if (!authored || isSuperseded()) return;
+
+      const { parsed, latestSourceReport } = authored;
+      const rawMarkdown = stripUnknownAssetLinks(String(parsed.markdown || "").trim(), latestSourceReport.assets || [])
+        .replace(/\{\{\s*FIGURE\s*:[^}]+\}\}/gi, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      const nextTitle = String(parsed.title || latestSourceReport.title).trim().slice(0, 200) || latestSourceReport.title;
+      const nextSubtitle = parsed.subtitle
+        ? String(parsed.subtitle).trim().slice(0, 240)
+        : latestSourceReport.subtitle;
+      const nextAbstract = String(parsed.abstract || latestSourceReport.abstract || "").trim().slice(0, 1200)
+        || latestSourceReport.abstract;
+      const parsedMetrics: WhitePaperMetric[] = Array.isArray(parsed.keyMetrics)
+        ? parsed.keyMetrics
+            .slice(0, 6)
+            .filter((m: any) => m?.label && m?.value)
+            .map((m: any) => ({
+              label: String(m.label).trim().slice(0, 64),
+              value: String(m.value).trim().slice(0, 48),
+              note: m.note ? String(m.note).trim().slice(0, 120) : undefined,
+            }))
+        : [];
+      const nextKeyMetrics = parsedMetrics.length > 0 ? parsedMetrics : latestSourceReport.keyMetrics;
+      const wordCount = Math.max(1, countWords(rawMarkdown));
+      const estimatedReadMinutes = Math.max(1, Math.ceil(wordCount / 220));
+      const completedAt = new Date().toISOString();
+      const markdownAssetId = `wp-md-${variantId}`;
+
+      // Save new variant markdown blob first so it is durable before report points to it
+      await store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: markdownAssetId,
+        fileName: `${markdownAssetId}.md`,
+        mimeType: "text/markdown; charset=utf-8",
+        data: Buffer.from(rawMarkdown, "utf8"),
+      });
+
+      // Re-read latest report right before final write and ensure legacy primary is snapshotted
+      const latestBeforeComplete = (await store.getWhitePaperReport(userId, current.id)) || current;
+      const baseVariants = await snapshotLegacyPrimaryVariantIfNeeded(store, userId, latestBeforeComplete);
+
+      const newVariant: WhitePaperVariant = {
+        id: variantId,
+        title: nextTitle,
+        ...(nextSubtitle ? { subtitle: nextSubtitle } : {}),
+        abstract: nextAbstract,
+        style,
+        editorialVoice,
+        visualThemeId: theme.id,
+        visualThemeName: theme.name,
+        lengthPreset,
+        wordCount,
+        estimatedReadMinutes,
+        markdownAssetId,
+        createdAt: completedAt,
+      };
+
+      const { nextVariants, droppedVariants } = appendWhitePaperVariant(baseVariants, newVariant, MAX_WHITEPAPER_VARIANTS);
+      if (droppedVariants.length > 0 && typeof store.deleteWhitePaperAssetBlob === "function") {
+        await Promise.all(
+          droppedVariants
+            .filter(v => Boolean(v.markdownAssetId))
+            .map(v => store.deleteWhitePaperAssetBlob(userId, current.id, v.markdownAssetId!).catch(() => {})),
+        );
+      }
+
+      const readyStage = `${theme.shortName} white paper ready (${wordCount.toLocaleString()} words)`;
+      const savedOk = await checkpoint("completed", readyStage, 100, {
+        title: nextTitle,
+        subtitle: nextSubtitle,
+        abstract: nextAbstract,
+        keyMetrics: nextKeyMetrics,
+        markdown: rawMarkdown,
+        style,
+        editorialVoice,
+        wordCount,
+        estimatedReadMinutes,
+        whitePaperVariants: nextVariants,
+        whitePaperActiveVariantId: variantId,
+        whitePaperVariantError: undefined,
+      });
+      if (!savedOk) return;
+
+      if (current.actionItemId && typeof store.updateActionItem === "function") {
+        const mirroredItem = await store.updateActionItem(userId, current.actionItemId, {
+          condensedAnswer: nextAbstract || undefined,
+          detailedAnswer: rawMarkdown,
+          whitePaperWordCount: wordCount,
+        }).catch(() => null);
+        if (mirroredItem) emitUserSyncEvent(userId, { type: "action_upsert", item: mirroredItem });
+      }
+
+      console.log(
+        `[whitepaper] Variant completed for ${current.id}: variant=${variantId}, style=${style}, theme=${theme.id}, preset=${lengthPreset}, words=${wordCount}`,
+      );
+
+      emitAdkEvent(
+        createEvent({
+          author: "whitepaper_studio",
+          invocationId: `wp-variant-${current.id}`,
+          content: {
+            role: "model",
+            parts: [{ text: `Authored ${theme.name} White Paper variant "${nextTitle}" (${wordCount} words)` }],
+          },
+          actions: createEventActions({
+            stateDelta: {
+              reportId: current.id,
+              variantId,
+              style,
+              editorialVoice,
+              visualThemeId: theme.id,
+              lengthPreset,
+              wordCount,
+              variantCount: nextVariants.length,
+            },
+          }),
+        }),
+        userId,
+      );
+
+      void notifyUserJobCompletePush(store, userId, {
+        title: "White Paper Ready",
+        subtitle: nextTitle.slice(0, 100),
+        body: `${theme.name} · ${wordCount.toLocaleString()} words. Tap to read or export.`,
+        deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
+        threadId: "meeker-whitepapers",
+      }).catch(() => {});
+    } catch (err: any) {
+      const msg = String(err?.message || "White paper variant generation failed").slice(0, 280);
+      console.warn(`[whitepaper] Variant generation failed for ${current.id}:`, msg);
+      await checkpoint("failed", "White paper generation failed", 0, {
+        whitePaperVariantError: msg,
+      });
+    } finally {
+      reg.finish();
+    }
+  })().finally(() => {
+    const cur = activeVariantJobs.get(jobKey);
+    if (cur && cur.runId === runId) {
+      activeVariantJobs.delete(jobKey);
+    }
+  });
+
+  activeVariantJobs.set(jobKey, { promise, signature, runId });
+  return { report: queued, status: "queued" };
+}
+
+/**
+ * Loads a specific White Paper variant's Markdown (from blob storage or legacy fallback)
+ * and renders styled standalone publication HTML using the variant's style & visualThemeId.
+ */
+export async function getWhitePaperVariantContent(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId: string;
+}): Promise<{ variant: WhitePaperVariant; markdown: string; html: string } | null> {
+  const { store, userId, reportId, variantId } = opts;
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) return null;
+
+  const variants = synthesizeLegacyWhitePaperVariants(report);
+  const variant = variants.find(v => v.id === variantId);
+  if (!variant) return null;
+
+  let markdown = "";
+  if (variant.markdownAssetId) {
+    const blob = await store.getWhitePaperAssetBlob(userId, reportId, variant.markdownAssetId).catch(() => null);
+    if (blob?.data?.length) {
+      markdown = blob.data.toString("utf8");
+    }
+  }
+  if (!markdown.trim() && (variant.id === report.whitePaperActiveVariantId || variant.id === "wpv_primary")) {
+    markdown = report.markdown || "";
+  }
+  if (!markdown.trim()) return null;
+
+  const [blobsRaw, prefs] = await Promise.all([
+    Promise.all((report.assets || []).map(a => store.getWhitePaperAssetBlob(userId, reportId, a.id).catch(() => null))),
+    store.getPreferences(userId).catch(() => null),
+  ]);
+  const blobs = blobsRaw.filter((b): b is NonNullable<typeof b> => Boolean(b));
+
+  const resolvedStyle = normalizeReportStyle(variant.style || report.style);
+  const resolvedWordCount = variant.wordCount || countWords(markdown);
+  const variantReport: WhitePaperReport = {
+    ...report,
+    title: variant.title || report.title,
+    subtitle: variant.subtitle ?? report.subtitle,
+    abstract: variant.abstract || report.abstract,
+    markdown,
+    style: resolvedStyle,
+    editorialVoice: variant.editorialVoice || report.editorialVoice,
+    wordCount: resolvedWordCount,
+    estimatedReadMinutes: variant.estimatedReadMinutes || Math.max(1, Math.ceil(resolvedWordCount / 220)),
+    updatedAt: variant.createdAt || report.updatedAt,
+  };
+
+  const html = renderWhitePaperStandaloneHTML(
+    variantReport,
+    blobs,
+    resolvedStyle,
+    prefs?.brandKit,
+    variant.visualThemeId,
+  );
+
+  return { variant, markdown, html };
+}
+
+function upsertWebEnrichmentSection(existingMarkdown: string, enrichmentSection: string): string {
+  const cleaned = (existingMarkdown || "").replace(/\r\n?/g, "\n");
+  const lines = cleaned.split("\n");
+  const startIdx = lines.findIndex(line => /^##\s+Web Research Enrichment\b/i.test(line.trim()));
+  if (startIdx === -1) {
+    const base = cleaned.trimEnd();
+    return base ? `${base}\n\n${enrichmentSection.trim()}` : enrichmentSection.trim();
+  }
+  let endIdx = lines.length;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    if (/^##\s+/.test(lines[i].trim())) {
+      endIdx = i;
+      break;
+    }
+  }
+  const before = lines.slice(0, startIdx).join("\n").trimEnd();
+  const after = lines.slice(endIdx).join("\n").trimStart();
+  return [before, enrichmentSection.trim(), after].filter(Boolean).join("\n\n").trim();
+}
+
+function mergeKeyMetricsPreservingUser(
+  existing: WhitePaperMetric[] | undefined,
+  discovered: WhitePaperMetric[],
+): WhitePaperMetric[] | undefined {
+  const out: WhitePaperMetric[] = [];
+  const seen = new Set<string>();
+  const add = (m: WhitePaperMetric) => {
+    const key = m.label.trim().toLowerCase();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push(m);
+  };
+  for (const m of existing || []) add(m);
+  for (const m of discovered) add(m);
+  return out.length > 0 ? out.slice(0, 6) : existing;
+}
+
+/**
+ * Enriches an existing BYOS/user-sources (or completed) project with live Google-Search-grounded
+ * web research. Deduplicates & appends newly discovered sources without shifting existing citation
+ * indices, merges key metrics and grounded synthesis notes without deleting any `userSources` or
+ * Studio artifacts, and updates `originKind` to `"hybrid"` (when `userSources` exist) or `"web_research"`.
+ */
+export async function enrichProjectWithWebResearch(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  instructions?: string;
+}): Promise<{ report: WhitePaperReport; status: string }> {
+  const { store, userId, reportId } = opts;
+  const cleanInstructions = (opts.instructions || "").trim().slice(0, 1500);
+
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    throw new Error("White paper report not found");
+  }
+  const hasSeed =
+    report.status === "completed"
+    || (report.markdown || "").trim().length >= 40
+    || (report.userSources?.length ?? 0) > 0;
+  if (!hasSeed) {
+    throw new Error("Wait until the project finishes loading before enriching with web research.");
+  }
+
+  const jobKey = `${userId}::${reportId}::enrich`;
+  if (activeEnrichJobs.has(jobKey)) {
+    return { report, status: report.enrichStatus || "running" };
+  }
+
+  const running = await store.upsertWhitePaperReport({
+    ...report,
+    enrichStatus: "running",
+    enrichStage: "Searching live web sources to enrich project knowledge...",
+    enrichError: undefined,
+    updatedAt: new Date().toISOString(),
+  });
+  emitUserSyncEvent(userId, { type: "report_update", report: running });
+
+  const run = (async () => {
+    const updateEnrichStage = async (stage: string): Promise<void> => {
+      const latest = await store.getWhitePaperReport(userId, reportId).catch(() => null);
+      if (!latest) return;
+      const next = await store.upsertWhitePaperReport({
+        ...latest,
+        enrichStatus: "running",
+        enrichStage: stage,
+        enrichError: undefined,
+        updatedAt: new Date().toISOString(),
+      });
+      emitUserSyncEvent(userId, { type: "report_update", report: next });
+    };
+
+    try {
+      const ai = createGenAIClient();
+      const dateCtx = getCurrentDateContext();
+      const userSourceBrief = (report.userSources || [])
+        .map((s, idx) => `${idx + 1}. ${s.title} (${s.kind}): ${s.summary}${(s.keyPoints?.length ?? 0) > 0 ? ` | Key points: ${s.keyPoints!.slice(0, 3).join("; ")}` : ""}`)
+        .join("\n");
+
+      const scopeBlock = [
+        `PROJECT TITLE: ${report.title}`,
+        report.subtitle ? `PROJECT SUBTITLE: ${report.subtitle}` : "",
+        report.abstract ? `PROJECT ABSTRACT: ${report.abstract}` : "",
+        userSourceBrief ? `USER SOURCES ALREADY IN PROJECT:\n${userSourceBrief}` : "",
+        cleanInstructions ? `SPECIFIC ENRICHMENT FOCUS: ${cleanInstructions}` : "",
+      ].filter(Boolean).join("\n\n");
+
+      const searchAngles = [
+        {
+          angle: "Latest primary data, benchmarks & authoritative releases",
+          prompt: `TODAY IS ${dateCtx.fullDate}. Using live Google Search, gather the latest ${dateCtx.currentYear} primary statistics, benchmarks, official documentation, and verified developments directly expanding on this project:\n\n${scopeBlock}\n\nProduce a dense 300-450 word factual memo with concrete figures, exact dates, and named authoritative sources.`,
+        },
+        {
+          angle: "Independent market context, comparisons & real-world case studies",
+          prompt: `TODAY IS ${dateCtx.fullDate}. Using live Google Search, gather independent comparative data, leading organizations, production case studies, and unit-economics context complementing this project:\n\n${scopeBlock}\n\nProduce a dense 300-450 word factual memo with specific named examples and hard numbers.`,
+        },
+        {
+          angle: "Counter-evidence, risks, methodology caveats & forward outlook",
+          prompt: `TODAY IS ${dateCtx.fullDate}. Using live Google Search, investigate limitations, counterarguments, methodology critiques, regulatory/operational risks, and ${dateCtx.currentYear}-${dateCtx.currentYear + 2} outlook relevant to this project:\n\n${scopeBlock}\n\nProduce a dense 250-400 word evidence-backed memo.`,
+        },
+      ];
+
+      const memos = await Promise.all(
+        searchAngles.map(async spec => {
+          try {
+            const res = await withRetry(
+              () =>
+                ai.models.generateContent({
+                  model: WHITEPAPER_FAST_MODEL,
+                  contents: spec.prompt,
+                  config: {
+                    tools: [{ googleSearch: {} }],
+                    temperature: 0.2,
+                  },
+                }),
+              { maxAttempts: 2, baseDelayMs: 900, label: `enrich-search` },
+            );
+            return {
+              angle: spec.angle,
+              findings: (res.text || "").trim(),
+              sources: extractGroundingFromResponse(res),
+            };
+          } catch (err: any) {
+            console.warn(`[whitepaper] Enrichment track "${spec.angle}" skipped:`, String(err?.message || err).slice(0, 140));
+            return { angle: spec.angle, findings: "", sources: [] as GroundingSource[] };
+          }
+        }),
+      );
+
+      await updateEnrichStage("Verifying & deduplicating newly discovered web sources...");
+
+      const rawNewSources = dedupeSources(memos.map(m => m.sources));
+      const resolvedNewSources = await resolveGroundingSources(rawNewSources, 16);
+
+      const latestBeforeSynth = await store.getWhitePaperReport(userId, reportId);
+      if (!latestBeforeSynth) return;
+
+      // Preserve existing sources in-place so existing inline [1]..[K] citations never shift
+      const existingSources = Array.isArray(latestBeforeSynth.sources) ? [...latestBeforeSynth.sources] : [];
+      const seenCanonical = new Set(existingSources.map(s => s.uri.replace(/\/+$/, "").toLowerCase()));
+      const addedSources: GroundingSource[] = [];
+      for (const s of resolvedNewSources) {
+        const canonical = s.uri.replace(/\/+$/, "").toLowerCase();
+        if (seenCanonical.has(canonical)) continue;
+        seenCanonical.add(canonical);
+        addedSources.push(s);
+      }
+      const mergedSources = [...existingSources, ...addedSources];
+
+      await updateEnrichStage(`Synthesizing ${addedSources.length} new web sources into project knowledge...`);
+
+      const catalogLines = mergedSources.map((s, idx) => `[${idx + 1}] ${s.title} — ${s.uri}`).join("\n");
+      const memoBody = memos
+        .filter(m => m.findings)
+        .map(m => `### ${m.angle}\n${m.findings}`)
+        .join("\n\n");
+
+      let synthesisMarkdown = "";
+      let discoveredMetrics: WhitePaperMetric[] = [];
+
+      if (memoBody.trim()) {
+        try {
+          const synthPrompt = [
+            `You are a Senior Research Analyst integrating verified ${dateCtx.monthYear} live web research into an existing Meeker knowledge project.`,
+            "",
+            scopeBlock,
+            "",
+            `MERGED VERIFIED SOURCE CATALOG (cite inline using ONLY valid indices 1..${Math.max(1, mergedSources.length)}):`,
+            catalogLines || "(No external catalog URLs)",
+            "",
+            `LIVE WEB RESEARCH FINDINGS:\n${memoBody.slice(0, 14_000)}`,
+            "",
+            "Return ONLY valid JSON:",
+            `{
+  "synthesisBody": "Concise 300-550 word GitHub-Flavored Markdown synthesis (NO top ## heading; use ### subsections, **bold lead-in** bullets, and one compact comparison/metric table if helpful) citing sources inline with [N].",
+  "keyMetrics": [
+    { "label": "Short metric label", "value": "Concrete figure", "note": "Brief context with year" }
+  ]
+}`,
+          ].join("\n");
+
+          const synthRes = await withRetry(
+            () =>
+              ai.models.generateContent({
+                model: WHITEPAPER_FAST_MODEL,
+                contents: synthPrompt,
+                config: { responseMimeType: "application/json", temperature: 0.25, maxOutputTokens: 4_096 },
+              }),
+            { maxAttempts: 2, baseDelayMs: 800, label: "enrich-synth" },
+          );
+          const parsed = JSON.parse(cleanJsonString(synthRes.text || "{}"));
+          if (typeof parsed?.synthesisBody === "string" && parsed.synthesisBody.trim().length >= 40) {
+            synthesisMarkdown = parsed.synthesisBody.trim();
+          }
+          if (Array.isArray(parsed?.keyMetrics)) {
+            discoveredMetrics = parsed.keyMetrics
+              .slice(0, 4)
+              .filter((m: any) => m?.label && m?.value)
+              .map((m: any) => ({
+                label: String(m.label).trim().slice(0, 64),
+                value: String(m.value).trim().slice(0, 48),
+                note: m.note ? String(m.note).trim().slice(0, 120) : undefined,
+              }));
+          }
+        } catch (synthErr: any) {
+          console.warn("[whitepaper] Enrichment synthesis fallback:", String(synthErr?.message || synthErr).slice(0, 140));
+          synthesisMarkdown = memos
+            .filter(m => m.findings)
+            .map(m => `### ${m.angle}\n\n${m.findings.slice(0, 1_200)}`)
+            .join("\n\n");
+        }
+      }
+
+      // Re-read latest right before committing so zero concurrent userSources or Studio artifacts are ever clobbered
+      const latest = await store.getWhitePaperReport(userId, reportId);
+      if (!latest) return;
+
+      // Preserve any legacy primary White Paper before appending enrichment notes to report.markdown
+      const snapshottedVariants = await snapshotLegacyPrimaryVariantIfNeeded(store, userId, latest);
+
+      // Re-merge sources against the freshest `latest.sources` in case another source was attached concurrently
+      const freshExistingSources = Array.isArray(latest.sources) ? [...latest.sources] : [];
+      const freshSeen = new Set(freshExistingSources.map(s => s.uri.replace(/\/+$/, "").toLowerCase()));
+      const finalAddedSources: GroundingSource[] = [];
+      for (const s of addedSources) {
+        const canonical = s.uri.replace(/\/+$/, "").toLowerCase();
+        if (freshSeen.has(canonical)) continue;
+        freshSeen.add(canonical);
+        finalAddedSources.push(s);
+      }
+      const finalMergedSources = [...freshExistingSources, ...finalAddedSources];
+
+      const enrichmentSection = synthesisMarkdown
+        ? [
+            `## Web Research Enrichment (${dateCtx.monthYear})`,
+            "",
+            `> **Live Grounding Added:** ${finalAddedSources.length} verified web source${finalAddedSources.length === 1 ? "" : "s"} merged with project knowledge on ${dateCtx.fullDate}.`,
+            "",
+            synthesisMarkdown,
+          ].join("\n")
+        : "";
+
+      const nextMarkdown = enrichmentSection
+        ? upsertWebEnrichmentSection(latest.markdown || "", enrichmentSection)
+        : latest.markdown;
+      const nextWordCount = Math.max(1, countWords(nextMarkdown));
+      const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
+      const nextOriginKind: ProjectOriginKind = (latest.userSources?.length ?? 0) > 0 ? "hybrid" : "web_research";
+      const nextMetrics = mergeKeyMetricsPreservingUser(latest.keyMetrics, discoveredMetrics);
+      const completedStage = finalAddedSources.length > 0
+        ? `Enriched with ${finalAddedSources.length} verified web source${finalAddedSources.length === 1 ? "" : "s"}`
+        : "Web research enrichment verified (project already current)";
+
+      const saved = await store.upsertWhitePaperReport({
+        ...latest,
+        ...(snapshottedVariants.length > 0 ? { whitePaperVariants: snapshottedVariants } : {}),
+        sources: finalMergedSources,
+        keyMetrics: nextMetrics,
+        markdown: nextMarkdown,
+        wordCount: nextWordCount,
+        estimatedReadMinutes: nextReadMinutes,
+        originKind: nextOriginKind,
+        enrichStatus: "completed",
+        enrichStage: completedStage,
+        enrichError: undefined,
+        updatedAt: new Date().toISOString(),
+      });
+      emitUserSyncEvent(userId, { type: "report_update", report: saved });
+
+      if (saved.actionItemId && typeof store.updateActionItem === "function") {
+        const mirroredItem = await store.updateActionItem(userId, saved.actionItemId, {
+          sources: finalMergedSources,
+          detailedAnswer: nextMarkdown,
+          whitePaperWordCount: nextWordCount,
+        }).catch(() => null);
+        if (mirroredItem) emitUserSyncEvent(userId, { type: "action_upsert", item: mirroredItem });
+      }
+
+      console.log(
+        `[whitepaper] Enriched ${saved.id}: +${finalAddedSources.length} sources (total=${finalMergedSources.length}), originKind=${nextOriginKind}`,
+      );
+
+      emitAdkEvent(
+        createEvent({
+          author: "whitepaper_studio",
+          invocationId: `wp-enrich-${saved.id}`,
+          content: {
+            role: "model",
+            parts: [{ text: `Enriched "${saved.title}" with ${finalAddedSources.length} verified web sources` }],
+          },
+          actions: createEventActions({
+            stateDelta: {
+              reportId: saved.id,
+              addedSourcesCount: finalAddedSources.length,
+              totalSourcesCount: finalMergedSources.length,
+              originKind: nextOriginKind,
+            },
+          }),
+        }),
+        userId,
+      );
+
+      void notifyUserJobCompletePush(store, userId, {
+        title: "Web Research Added",
+        subtitle: saved.title.slice(0, 100),
+        body: completedStage,
+        deepLink: `meeker://research?id=${encodeURIComponent(saved.actionItemId || saved.id)}`,
+        threadId: "meeker-whitepapers",
+      }).catch(() => {});
+    } catch (err: any) {
+      const msg = String(err?.message || "Web research enrichment failed").slice(0, 280);
+      console.warn(`[whitepaper] Enrichment failed for ${reportId}:`, msg);
+      const latest = await store.getWhitePaperReport(userId, reportId).catch(() => null);
+      if (latest) {
+        const failed = await store.upsertWhitePaperReport({
+          ...latest,
+          enrichStatus: "failed",
+          enrichStage: "Web enrichment failed",
+          enrichError: msg,
+          updatedAt: new Date().toISOString(),
+        });
+        emitUserSyncEvent(userId, { type: "report_update", report: failed });
+      }
+    }
+  })().finally(() => {
+    activeEnrichJobs.delete(jobKey);
+  });
+
+  activeEnrichJobs.set(jobKey, run);
+  return { report: running, status: "running" };
 }
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -2985,6 +4112,161 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(calls[2].model, WHITEPAPER_IMAGE_FALLBACK_MODEL);
     assert.equal(calls[2].config.imageConfig.background, undefined);
     assert.equal(calls[2].config.imageConfig.outputMimeType, undefined);
+
+    // 10. synthesizeLegacyWhitePaperVariants + getWhitePaperVariantContent + rolling variant cap
+    const longMarkdown = "## 1. Executive Context\n\n" + "Verified 2026 findings across enterprise infrastructure show dramatic efficiency improvements across production deployments. ".repeat(14);
+    const legacyWebReport: WhitePaperReport = {
+      id: "wp_legacy_web",
+      userId: "u_wpv",
+      actionItemId: "act_legacy_web",
+      query: "Enterprise AI efficiency",
+      title: "Enterprise AI Efficiency 2026",
+      subtitle: "Benchmarks and infrastructure economics",
+      abstract: "Inference costs fell 58% across production clusters.",
+      markdown: longMarkdown,
+      sources: [{ uri: "https://example.com/bench", title: "Benchmark Study" }],
+      assets: [],
+      style: "consulting",
+      editorialVoice: "briefer",
+      engine: "vertex-adk-multi-agent",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 240,
+      estimatedReadMinutes: 2,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    const synthLegacy = synthesizeLegacyWhitePaperVariants(legacyWebReport);
+    assert.equal(synthLegacy.length, 1);
+    assert.equal(synthLegacy[0].id, "wpv_primary");
+    assert.equal(synthLegacy[0].style, "consulting");
+    assert.equal(synthLegacy[0].editorialVoice, "briefer");
+    assert.equal(synthLegacy[0].visualThemeId, "executive_summary");
+    assert.equal(synthLegacy[0].visualThemeName, "Executive Summary");
+    assert.equal(synthLegacy[0].wordCount, 240);
+
+    // Pure BYOS stubs MUST NOT synthesize a fake styled White Paper variant before authoring
+    const byosStubReport: WhitePaperReport = {
+      ...legacyWebReport,
+      id: "wp_src_stub",
+      originKind: "user_sources",
+      engine: "source-ingestion",
+    };
+    assert.deepEqual(synthesizeLegacyWhitePaperVariants(byosStubReport), []);
+
+    const byosAlternateStub: WhitePaperReport = {
+      ...legacyWebReport,
+      id: "wp_src_stub2",
+      originKind: "user_sources",
+      engine: "byos-source-ingest",
+    };
+    assert.deepEqual(synthesizeLegacyWhitePaperVariants(byosAlternateStub), []);
+
+    const legacyByosNoOrigin: WhitePaperReport = {
+      ...legacyWebReport,
+      id: "wp_src_legacy_no_origin",
+      originKind: undefined,
+      engine: "source-ingestion",
+    };
+    assert.deepEqual(synthesizeLegacyWhitePaperVariants(legacyByosNoOrigin), []);
+
+    // Once a BYOS project has an authored variant in whitePaperVariants, return it directly
+    const byosWithAuthoredVariant: WhitePaperReport = {
+      ...byosStubReport,
+      whitePaperVariants: [
+        {
+          id: "wpv_custom1",
+          title: "Private Brief Edition",
+          abstract: "Grounded solely in user PDFs.",
+          style: "technical",
+          editorialVoice: "operator",
+          visualThemeId: "eclipse_dark",
+          visualThemeName: "Eclipse Dark",
+          lengthPreset: "brief",
+          wordCount: 1400,
+          estimatedReadMinutes: 7,
+          markdownAssetId: "wp-md-wpv_custom1",
+          createdAt: "2026-12-15T12:00:00.000Z",
+        },
+      ],
+      whitePaperActiveVariantId: "wpv_custom1",
+    };
+    assert.equal(synthesizeLegacyWhitePaperVariants(byosWithAuthoredVariant).length, 1);
+    assert.equal(synthesizeLegacyWhitePaperVariants(byosWithAuthoredVariant)[0].id, "wpv_custom1");
+
+    // Verify getWhitePaperVariantContent + snapshotLegacyPrimaryVariantIfNeeded against InMemoryStore
+    const { InMemoryStore } = await import("./firebase");
+    const wpStore = new InMemoryStore();
+    await wpStore.upsertWhitePaperReport(legacyWebReport);
+    const legacyContent = await getWhitePaperVariantContent({
+      store: wpStore,
+      userId: "u_wpv",
+      reportId: legacyWebReport.id,
+      variantId: "wpv_primary",
+    });
+    assert.ok(legacyContent);
+    assert.equal(legacyContent.variant.id, "wpv_primary");
+    assert.equal(legacyContent.markdown, longMarkdown);
+    assert.ok(legacyContent.html.includes("Enterprise AI Efficiency 2026"));
+
+    const snapshotted = await snapshotLegacyPrimaryVariantIfNeeded(wpStore, "u_wpv", legacyWebReport);
+    assert.equal(snapshotted.length, 1);
+    assert.equal(snapshotted[0].markdownAssetId, "wp-md-wpv_primary");
+    const savedPrimaryBlob = await wpStore.getWhitePaperAssetBlob("u_wpv", legacyWebReport.id, "wp-md-wpv_primary");
+    assert.equal(savedPrimaryBlob?.data.toString("utf8"), longMarkdown);
+
+    await wpStore.upsertWhitePaperReport(byosWithAuthoredVariant);
+    await wpStore.saveWhitePaperAssetBlob("u_wpv", byosWithAuthoredVariant.id, {
+      assetId: "wp-md-wpv_custom1",
+      fileName: "wp-md-wpv_custom1.md",
+      mimeType: "text/markdown; charset=utf-8",
+      data: Buffer.from("## 1. Private Findings\n\nStrictly grounded in attached PDFs.", "utf8"),
+    });
+    const customContent = await getWhitePaperVariantContent({
+      store: wpStore,
+      userId: "u_wpv",
+      reportId: byosWithAuthoredVariant.id,
+      variantId: "wpv_custom1",
+    });
+    assert.ok(customContent);
+    assert.equal(customContent.variant.visualThemeId, "eclipse_dark");
+    assert.ok(customContent.markdown.includes("Strictly grounded in attached PDFs."));
+    assert.ok(customContent.html.includes("--wp-canvas-bg: #090A0D"));
+    assert.equal(
+      await getWhitePaperVariantContent({
+        store: wpStore,
+        userId: "u_wpv",
+        reportId: byosWithAuthoredVariant.id,
+        variantId: "wpv_missing",
+      }),
+      null,
+    );
+
+    // Rolling cap of 6 variants evicts oldest
+    const sixVariants: WhitePaperVariant[] = Array.from({ length: 6 }, (_, idx) => ({
+      id: `wpv_${idx + 1}`,
+      title: `Variant ${idx + 1}`,
+      abstract: "Abstract",
+      style: "editorial",
+      visualThemeId: "editorial_magazine",
+      visualThemeName: "Editorial Magazine",
+      wordCount: 1500,
+      estimatedReadMinutes: 7,
+      markdownAssetId: `wp-md-wpv_${idx + 1}`,
+      createdAt: `2026-12-1${idx}T00:00:00.000Z`,
+    }));
+    const capped = appendWhitePaperVariant(sixVariants, {
+      ...sixVariants[0],
+      id: "wpv_7",
+      title: "Variant 7",
+      markdownAssetId: "wp-md-wpv_7",
+    });
+    assert.equal(capped.nextVariants.length, 6);
+    assert.equal(capped.nextVariants[0].id, "wpv_2");
+    assert.equal(capped.nextVariants[5].id, "wpv_7");
+    assert.equal(capped.droppedVariants.length, 1);
+    assert.equal(capped.droppedVariants[0].id, "wpv_1");
 
     console.log("whitepaper self-check ✓");
   })().catch(err => {

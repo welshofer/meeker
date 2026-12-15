@@ -4,6 +4,11 @@ import QuickLook
 import SwiftUI
 
 struct ActionItemCard: View {
+    private struct LocalWorkspaceLaunch: Identifiable {
+        let id = UUID()
+        let launch: ProjectWorkspaceInitialLaunch
+    }
+
     let item: ActionItem
     let onApprove: () -> Void
     let onToggleComplete: () -> Void
@@ -20,15 +25,14 @@ struct ActionItemCard: View {
     var onConvertKind: (() -> Void)? = nil
     var onStartFocus: (() -> Void)? = nil
     var onInspectResearch: ((ActionItem) -> Void)? = nil
+    var onOpenWorkspace: ((ProjectWorkspaceInitialLaunch) -> Void)? = nil
 
     private static let infographicIndigo = Color(red: 0.42, green: 0.30, blue: 0.84)
     private static let videoRose = Color(red: 0.78, green: 0.22, blue: 0.44)
     private static let parallaxStoryIndigo = Color(red: 0.44, green: 0.30, blue: 0.86)
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.openURL) private var openURL
     @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
-    @State private var showResearchReport = false
+    @State private var localWorkspaceLaunch: LocalWorkspaceLaunch?
     @State private var quickLookPDFURL: URL?
     @State private var isExportingQuickPDF = false
     @State private var shareICSURL: URL?
@@ -37,12 +41,17 @@ struct ActionItemCard: View {
         appModel?.inFlightActionIds.contains(item.id) == true
     }
 
-    private func openResearchSheet() {
+    private func openWorkspace(_ launch: ProjectWorkspaceInitialLaunch) {
         MeekerHaptics.lightTap()
-        if let onInspectResearch {
+        if case .openArtifact(let artifact) = launch {
+            appModel?.recordArtifactOpened(artifact)
+        }
+        if let onOpenWorkspace {
+            onOpenWorkspace(launch)
+        } else if case .defaultTab = launch, let onInspectResearch {
             onInspectResearch(item)
         } else {
-            showResearchReport = true
+            localWorkspaceLaunch = LocalWorkspaceLaunch(launch: launch)
         }
     }
 
@@ -69,71 +78,43 @@ struct ActionItemCard: View {
         }
     }
 
+    private var hasAnsweredContent: Bool {
+        guard item.kind == .searchQuery else { return false }
+        let hasCondensed = !(item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasDetailed = !(item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasCondensed || hasDetailed || item.hasCompletedWhitePaper || (item.userSourceCount ?? 0) > 0
+    }
+
+    private var activeJobBanner: ResearchJobBannerInfo? {
+        guard item.kind == .searchQuery else { return nil }
+        if let appModel {
+            return appModel.activeResearchJobBanner(for: item)
+        }
+        if item.isBackgroundResearching {
+            return ResearchJobBannerInfo(
+                kind: .webResearch,
+                stage: item.whitePaperStage ?? "Researching with Google Search...",
+                subtitle: "Running in the cloud — tap to view live progress.",
+                progress: nil
+            )
+        }
+        if item.isWhitePaperGenerating {
+            return ResearchJobBannerInfo(
+                kind: .whitePaper,
+                stage: item.whitePaperStage ?? "Authoring White Paper...",
+                subtitle: "Running in the cloud — tap to view live progress.",
+                progress: item.whitePaperProgress
+            )
+        }
+        return nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                leadingControl
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        let isStruckTask = item.kind == .task && item.status == .completed
-                        Text(item.title)
-                            .font(.subheadline.weight(.semibold))
-                            .strikethrough(isStruckTask, color: .secondary)
-                            .foregroundStyle(isStruckTask ? .secondary : .primary)
-                            .lineLimit(3)
-                        Spacer(minLength: 4)
-                        statusPill
-                    }
-
-                    if let schedule = item.formattedScheduleLabel {
-                        Label(schedule, systemImage: item.kind == .calendarEvent ? "clock" : "calendar")
-                            .font(.caption)
-                            .foregroundStyle(accentColor)
-                    }
-
-                    if !item.notes.isEmpty {
-                        Text(item.notes)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
-                    }
-
-                    if let warning = item.conflictWarning, !warning.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Label(warning, systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(MeekerTheme.coral)
-                            if item.kind == .calendarEvent, let onResolveConflict {
-                                Button(action: onResolveConflict) {
-                                    Label("Move to Next Free Slot", systemImage: "calendar.badge.clock")
-                                        .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(MeekerTheme.coral.opacity(0.14), in: Capsule())
-                                        .foregroundStyle(MeekerTheme.coral)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Move \(item.title) to next free calendar slot")
-                            }
-                        }
-                        .padding(.top, 2)
-                    }
-
-                    metadataRow
-                }
-            }
-
             if item.kind == .searchQuery {
-                liveStudioProgressBanner
-            }
-
-            if item.kind == .searchQuery, let condensed = item.condensedAnswer, !condensed.isEmpty {
-                searchAnswerBlock(condensed: condensed)
-            }
-
-            if item.kind == .searchQuery {
-                renderedArtifactsRow
+                researchCardContent
+            } else {
+                standardCardContent
             }
 
             if let error = item.error, !error.isEmpty {
@@ -153,7 +134,22 @@ struct ActionItemCard: View {
         .contextMenu {
             if item.kind == .task {
                 Button(action: onToggleComplete) {
-                    Label(item.status == .completed ? "Mark Incomplete" : "Complete Task", systemImage: item.status == .completed ? "circle" : "checkmark.circle")
+                    Label(
+                        item.status == .completed ? "Mark Incomplete" : "Complete Task",
+                        systemImage: item.status == .completed ? "circle" : "checkmark.circle"
+                    )
+                }
+            }
+            if item.kind == .searchQuery {
+                Button {
+                    openWorkspace(.defaultTab)
+                } label: {
+                    Label("Open Project Workspace", systemImage: "rectangle.grid.1x2")
+                }
+                Button {
+                    openWorkspace(.createArtifact(.whitePaper))
+                } label: {
+                    Label("Create Deliverable", systemImage: "plus.circle")
                 }
             }
             Button(action: onEdit) {
@@ -164,9 +160,13 @@ struct ActionItemCard: View {
                 Label("Delete", systemImage: "trash")
             }
         }
-        .sheet(isPresented: $showResearchReport) {
-            ResearchReportSheet(item: item, onRerunResearch: onRerunResearch)
-                .environment(appModel)
+        .sheet(item: $localWorkspaceLaunch) { req in
+            ResearchReportSheet(
+                item: item,
+                initialLaunch: req.launch,
+                onRerunResearch: onRerunResearch
+            )
+            .environment(appModel)
         }
         .sheet(item: Binding(
             get: { shareICSURL.map { IdentifiableURL(url: $0) } },
@@ -175,6 +175,197 @@ struct ActionItemCard: View {
             PDFActivityShareSheet(url: identifiable.url)
         }
         .quickLookPreview($quickLookPDFURL)
+    }
+
+    // MARK: - Research Project Card Layout
+
+    @ViewBuilder
+    private var researchCardContent: some View {
+        let origin = appModel?.projectOriginBadge(for: item)
+        let jobBanner = activeJobBanner
+        let artifacts = appModel?.unifiedArtifacts(for: item) ?? []
+        let showQuickLaunchStrip = !artifacts.isEmpty || hasAnsweredContent || item.status == .completed
+
+        Button {
+            openWorkspace(.defaultTab)
+        } label: {
+            VStack(alignment: .leading, spacing: 9) {
+                ResearchOriginKickerRow(
+                    originLabel: origin?.label ?? "WEB RESEARCH",
+                    isUserSourcesOnly: origin?.isUserSourcesOnly ?? false,
+                    showsOpenChevron: true,
+                    trailingBadge: researchHeaderStatusBadge
+                )
+
+                HStack(alignment: .top, spacing: 10) {
+                    leadingControl
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(3)
+
+                        if !item.notes.isEmpty {
+                            Text(item.notes)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(2)
+                        }
+
+                        metadataRow
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                if let condensed = item.condensedAnswer, !condensed.isEmpty {
+                    researchBriefPreviewBlock(condensed: condensed)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Open project workspace for \(item.title)")
+
+        if let jobBanner {
+            ResearchLiveProgressBannerView(banner: jobBanner) {
+                let targetTab: ProjectWorkspaceInitialLaunch = (jobBanner.kind == .webResearch || jobBanner.kind == .enrichResearch)
+                    ? .tab(.brief)
+                    : .tab(.studio)
+                openWorkspace(targetTab)
+            }
+        }
+
+        if showQuickLaunchStrip {
+            DeliverableQuickLaunchStrip(
+                projectTitle: item.title,
+                artifacts: artifacts,
+                onTapArtifact: { artifact in
+                    openWorkspace(.openArtifact(artifact))
+                },
+                onTapMore: {
+                    openWorkspace(.tab(.studio))
+                },
+                onTapCreate: {
+                    openWorkspace(.createArtifact(.whitePaper))
+                }
+            )
+        }
+    }
+
+    private var researchHeaderStatusBadge: (text: String, icon: String?, color: Color, isLoading: Bool)? {
+        if isActionInFlight && !item.isAnyBackgroundJobActive {
+            return ("Starting", nil, MeekerTheme.cobalt, true)
+        }
+        if item.isBackgroundResearching {
+            return ("Researching", nil, MeekerTheme.cobalt, true)
+        }
+        if item.isWhitePaperGenerating {
+            return ("Writing \(item.whitePaperProgress ?? 0)%", nil, MeekerTheme.cobalt, true)
+        }
+        switch item.status {
+        case .pending:
+            return (item.explicitCommand ? "Requested" : "Review", nil, MeekerTheme.amber, false)
+        case .failed:
+            return ("Failed", "exclamationmark.circle", MeekerTheme.coral, false)
+        case .undone:
+            return ("Undone", nil, .secondary, false)
+        case .dismissed:
+            return ("Dismissed", nil, .secondary, false)
+        default:
+            return nil
+        }
+    }
+
+    @ViewBuilder
+    private func researchBriefPreviewBlock(condensed: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Markdown(condensed)
+                .markdownTheme(.meekerCompact)
+                .lineLimit(5)
+
+            let webCount = item.sources?.count ?? 0
+            let userCount = item.userSourceCount ?? 0
+            if webCount > 0 || userCount > 0 {
+                HStack(spacing: 8) {
+                    if webCount > 0 {
+                        Label("\(webCount) web \(webCount == 1 ? "source" : "sources")", systemImage: "globe")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    if userCount > 0 {
+                        Label("\(userCount) user \(userCount == 1 ? "source" : "sources")", systemImage: "doc.text")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: - Task & Calendar Event Card Layout
+
+    @ViewBuilder
+    private var standardCardContent: some View {
+        HStack(alignment: .top, spacing: 10) {
+            leadingControl
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    let isStruckTask = item.kind == .task && item.status == .completed
+                    Text(item.title)
+                        .font(.subheadline.weight(.semibold))
+                        .strikethrough(isStruckTask, color: .secondary)
+                        .foregroundStyle(isStruckTask ? .secondary : .primary)
+                        .lineLimit(3)
+                    Spacer(minLength: 4)
+                    statusPill
+                }
+
+                if let schedule = item.formattedScheduleLabel {
+                    Label(schedule, systemImage: item.kind == .calendarEvent ? "clock" : "calendar")
+                        .font(.caption)
+                        .foregroundStyle(accentColor)
+                }
+
+                if !item.notes.isEmpty {
+                    Text(item.notes)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
+
+                if let warning = item.conflictWarning, !warning.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(warning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(MeekerTheme.coral)
+                        if item.kind == .calendarEvent, let onResolveConflict {
+                            Button(action: onResolveConflict) {
+                                Label("Move to Next Free Slot", systemImage: "calendar.badge.clock")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(MeekerTheme.coral.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(MeekerTheme.coral)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Move \(item.title) to next free calendar slot")
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+
+                metadataRow
+            }
+        }
     }
 
     @ViewBuilder
@@ -198,264 +389,13 @@ struct ActionItemCard: View {
     }
 
     @ViewBuilder
-    private var liveStudioProgressBanner: some View {
-        let summary = artifactSummary
-        if item.isBackgroundResearching || item.isWhitePaperGenerating {
-            Button {
-                MeekerHaptics.lightTap()
-                showResearchReport = true
-            } label: {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(MeekerTheme.cobalt)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.whitePaperStage ?? (item.isWhitePaperGenerating ? "Writing white paper..." : "Researching with Google Search..."))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        Text("Running in the cloud — tap to view live progress.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 4)
-                    if let pct = item.whitePaperProgress, item.isWhitePaperGenerating {
-                        Text("\(pct)%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(MeekerTheme.cobalt)
-                    }
-                }
-                .padding(11)
-                .background(MeekerTheme.cobalt.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(MeekerTheme.cobalt.opacity(0.22), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-        } else if summary.isGeneratingSlides {
-            let slidesStage = appModel?.googleSlidesReport(for: item)?.googleSlidesStage ?? "Designing Google Slides deck..."
-            Button {
-                MeekerHaptics.lightTap()
-                showResearchReport = true
-            } label: {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(MeekerTheme.slidesGold)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(slidesStage)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        Text("Building in Google Slides Studio — tap to view live progress.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 4)
-                    if let pct = summary.googleSlidesProgress {
-                        Text("\(pct)%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(MeekerTheme.slidesGold)
-                    }
-                }
-                .padding(11)
-                .background(MeekerTheme.slidesGold.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(MeekerTheme.slidesGold.opacity(0.28), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-        } else if summary.isGeneratingSheet {
-            let sheetStage = appModel?.googleSheetReport(for: item)?.googleSheetStage ?? "Building Google Sheet workbook..."
-            Button {
-                MeekerHaptics.lightTap()
-                showResearchReport = true
-            } label: {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(MeekerTheme.sheetsGreen)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(sheetStage)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        Text("Building in Google Sheets Studio — tap to view live progress.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 4)
-                    if let pct = summary.googleSheetProgress {
-                        Text("\(pct)%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(MeekerTheme.sheetsGreen)
-                    }
-                }
-                .padding(11)
-                .background(MeekerTheme.sheetsGreen.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(MeekerTheme.sheetsGreen.opacity(0.28), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-        } else if summary.isGeneratingInfographic {
-            let infoStage = appModel?.infographicReport(for: item)?.infographicStage ?? "Designing visual infographic..."
-            Button {
-                openResearchSheet()
-            } label: {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(Self.infographicIndigo)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(infoStage)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        Text("Rendering in Infographic Studio — tap to view live progress.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 4)
-                    if let pct = summary.infographicProgress {
-                        Text("\(pct)%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(Self.infographicIndigo)
-                    }
-                }
-                .padding(11)
-                .background(Self.infographicIndigo.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Self.infographicIndigo.opacity(0.28), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-        } else if summary.isGeneratingVideo || item.isGeneratingVideo {
-            let videoStage = appModel?.videoReport(for: item)?.videoStage ?? "Rendering Video Overview..."
-            let progressPct = summary.videoProgress ?? item.videoProgress
-            Button {
-                openResearchSheet()
-            } label: {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(Self.videoRose)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(videoStage)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        Text("Producing in Video Studio — tap to view live progress.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 4)
-                    if let pct = progressPct {
-                        Text("\(pct)%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(Self.videoRose)
-                    }
-                }
-                .padding(11)
-                .background(Self.videoRose.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Self.videoRose.opacity(0.28), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-        } else {
-            let storyState = parallaxStoryDisplayState()
-            if summary.isGeneratingParallaxStory || item.isGeneratingParallaxStory || storyState.isRunning {
-                parallaxStoryProgressBanner(progress: storyState.progress, stage: storyState.stage)
-            }
-        }
-    }
-
-    @inline(never)
-    private func parallaxStoryDisplayState() -> (isRunning: Bool, isCompleted: Bool, progress: Int?, stage: String?) {
-        guard let report = appModel?.parallaxStoryReport(for: item) else {
-            return (false, false, nil, nil)
-        }
-        return (
-            isRunning: report.isParallaxStoryRunning,
-            isCompleted: report.hasParallaxStory,
-            progress: report.parallaxStoryProgress,
-            stage: report.parallaxStoryStage
-        )
-    }
-
-    @ViewBuilder
-    private func parallaxStoryProgressBanner(progress: Int?, stage: String?) -> some View {
-        Button {
-            openResearchSheet()
-        } label: {
-            HStack(spacing: 10) {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(Self.parallaxStoryIndigo)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(stage ?? "Rendering 2.5D Parallax Story...")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                    Text("Building in 2.5D Story Studio — tap to view live progress.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 4)
-                if let pct = progress {
-                    Text("\(pct)%")
-                        .font(.caption2.monospacedDigit().weight(.bold))
-                        .foregroundStyle(Self.parallaxStoryIndigo)
-                }
-            }
-            .padding(11)
-            .background(Self.parallaxStoryIndigo.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Self.parallaxStoryIndigo.opacity(0.28), lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
     private var statusPill: some View {
-        if isActionInFlight && !item.isWhitePaperGenerating && !item.isGeneratingGoogleSlides && !item.isGeneratingGoogleSheet && !item.isGeneratingInfographic && !item.isGeneratingVideo && !item.isGeneratingParallaxStory {
+        if isActionInFlight && !item.isAnyBackgroundJobActive {
             HStack(spacing: 4) {
                 ProgressView()
                     .controlSize(.mini)
                     .tint(MeekerTheme.cobalt)
-                Text(item.kind == .searchQuery ? "Starting" : "Saving")
-            }
-            .font(.caption2.weight(.bold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(MeekerTheme.cobalt.opacity(0.14), in: Capsule())
-            .foregroundStyle(MeekerTheme.cobalt)
-        } else if item.isBackgroundResearching {
-            HStack(spacing: 4) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(MeekerTheme.cobalt)
-                Text("Researching")
-            }
-            .font(.caption2.weight(.bold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(MeekerTheme.cobalt.opacity(0.14), in: Capsule())
-            .foregroundStyle(MeekerTheme.cobalt)
-        } else if item.isWhitePaperGenerating {
-            HStack(spacing: 4) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(MeekerTheme.cobalt)
-                Text("Writing \(item.whitePaperProgress ?? 0)%")
+                Text("Saving")
             }
             .font(.caption2.weight(.bold))
             .padding(.horizontal, 8)
@@ -471,16 +411,7 @@ struct ActionItemCard: View {
             case .created:
                 PillBadge("Synced", systemImage: "checkmark", color: MeekerTheme.sage)
             case .completed:
-                if item.kind == .searchQuery {
-                    if item.hasCompletedWhitePaper {
-                        let figs = item.whitePaperFigureCount ?? 0
-                        PillBadge(figs > 0 ? "White Paper · \(figs) figs" : "White Paper", systemImage: "doc.richtext.fill", color: MeekerTheme.amber)
-                    } else {
-                        PillBadge("Answered", systemImage: "checkmark.seal.fill", color: MeekerTheme.amber)
-                    }
-                } else {
-                    PillBadge("Done", systemImage: "checkmark.circle.fill", color: MeekerTheme.sage)
-                }
+                PillBadge("Done", systemImage: "checkmark.circle.fill", color: MeekerTheme.sage)
             case .failed:
                 PillBadge("Failed", systemImage: "exclamationmark.circle", color: MeekerTheme.coral)
             case .undone:
@@ -558,498 +489,6 @@ struct ActionItemCard: View {
         .padding(.top, 2)
     }
 
-    @ViewBuilder
-    private func searchAnswerBlock(condensed: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Markdown(condensed)
-                .markdownTheme(.meekerCompact)
-                .textSelection(.enabled)
-
-            HStack(spacing: 8) {
-                Button {
-                    MeekerHaptics.lightTap()
-                    showResearchReport = true
-                } label: {
-                    Label(
-                        item.hasCompletedWhitePaper ? "White Paper" : "Full Report",
-                        systemImage: item.hasCompletedWhitePaper ? "book.pages.fill" : "doc.richtext.fill"
-                    )
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(MeekerTheme.amber.opacity(0.16), in: Capsule())
-                        .foregroundStyle(MeekerTheme.amber)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open full formatted research report for \(item.title)")
-
-                Button {
-                    guard !isExportingQuickPDF else { return }
-                    isExportingQuickPDF = true
-                    let style = appModel?.preferences.reportStyle ?? .editorial
-                    Task {
-                        defer { isExportingQuickPDF = false }
-                        let wp = await appModel?.ensureWhitePaperHydratedForExport(for: item)
-                        appModel?.prefetchResearchAudio(for: item, whitePaper: wp)
-                        if let wp {
-                            let assets = appModel?.cachedAssetMap(for: wp) ?? [:]
-                            if let url = try? await ResearchPDFExporter.exportWhitePaperPDF(report: wp, assetsByFileName: assets, style: style) {
-                                MeekerHaptics.actionApproved()
-                                quickLookPDFURL = url
-                            }
-                        } else if let url = try? ResearchPDFExporter.exportPDF(for: item, style: style) {
-                            MeekerHaptics.actionApproved()
-                            quickLookPDFURL = url
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        if isExportingQuickPDF {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.down.doc")
-                        }
-                        Text(isExportingQuickPDF ? "Exporting…" : "PDF")
-                    }
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color.primary.opacity(0.07), in: Capsule())
-                        .foregroundStyle(.primary)
-                }
-                .disabled(isExportingQuickPDF)
-                .buttonStyle(.plain)
-                .accessibilityLabel("Export \(item.title) as PDF")
-
-                Spacer()
-
-                if let sources = item.sources, !sources.isEmpty {
-                    Text("\(sources.count) src")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .padding(12)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private var artifactSummary: ResearchArtifactSummary {
-        guard item.kind == .searchQuery else { return ResearchArtifactSummary() }
-        return appModel?.renderedArtifactSummary(for: item)
-            ?? ResearchArtifactSummary.resolve(item: item, briefVideoReport: appModel?.videoReport(for: item))
-    }
-
-    @ViewBuilder
-    private var renderedArtifactsRow: some View {
-        let summary = artifactSummary
-        let storyState = parallaxStoryDisplayState()
-        let isStoryRunning = item.isGeneratingParallaxStory || summary.isGeneratingParallaxStory || storyState.isRunning
-        let isStoryCompleted = !isStoryRunning && (item.hasCompletedParallaxStory || summary.hasCompletedParallaxStory || storyState.isCompleted)
-        let userSourceCount = item.userSourceCount ?? 0
-        if summary.hasAnyArtifacts || userSourceCount > 0 || isStoryRunning || isStoryCompleted {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    if userSourceCount > 0 {
-                        let sourceLabel = userSourceCount == 1 ? "1 Source" : "\(userSourceCount) Sources"
-                        Button {
-                            openResearchSheet()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "doc.text.magnifyingglass")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text(sourceLabel)
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Color.primary.opacity(0.07), in: Capsule())
-                            .foregroundStyle(.secondary)
-                            .overlay(
-                                Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(sourceLabel) attached to \(item.title). Tap to inspect sources.")
-                    }
-
-                    if summary.isGeneratingSlides {
-                        Button {
-                            MeekerHaptics.lightTap()
-                            showResearchReport = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(MeekerTheme.slidesGold)
-                                Text(summary.googleSlidesProgress.map { "Slides \($0)%" } ?? "Slides…")
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(MeekerTheme.slidesGold.opacity(0.14), in: Capsule())
-                            .foregroundStyle(MeekerTheme.slidesGold)
-                            .overlay(
-                                Capsule().stroke(MeekerTheme.slidesGold.opacity(0.28), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Google Slides generating for \(item.title). Tap to view progress.")
-                    } else if summary.hasCompletedSlides,
-                              let urlStr = summary.googleSlidesUrl,
-                              let slidesURL = URL(string: urlStr) {
-                        Button {
-                            MeekerHaptics.lightTap()
-                            openURL(slidesURL)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "play.rectangle.on.rectangle.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text(summary.googleSlidesCount.map { "Slides · \($0)" } ?? "Slides")
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .opacity(0.75)
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(MeekerTheme.slidesGold.opacity(0.15), in: Capsule())
-                            .foregroundStyle(MeekerTheme.slidesGold)
-                            .overlay(
-                                Capsule().stroke(MeekerTheme.slidesGold.opacity(0.28), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(
-                            summary.googleSlidesCount.map { "Open \($0)-slide Google Slides deck for \(item.title)" }
-                                ?? "Open Google Slides deck for \(item.title)"
-                        )
-                    }
-
-                    if summary.isGeneratingSheet {
-                        Button {
-                            MeekerHaptics.lightTap()
-                            showResearchReport = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(MeekerTheme.sheetsGreen)
-                                Text(summary.googleSheetProgress.map { "Sheet \($0)%" } ?? "Sheet…")
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(MeekerTheme.sheetsGreen.opacity(0.14), in: Capsule())
-                            .foregroundStyle(MeekerTheme.sheetsGreen)
-                            .overlay(
-                                Capsule().stroke(MeekerTheme.sheetsGreen.opacity(0.28), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Google Sheet generating for \(item.title). Tap to view progress.")
-                    } else if summary.hasCompletedSheet,
-                              let urlStr = summary.googleSheetUrl,
-                              let sheetURL = URL(string: urlStr) {
-                        Button {
-                            MeekerHaptics.lightTap()
-                            openURL(sheetURL)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "tablecells.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text(summary.googleSheetTabCount.map { "Sheets · \($0)" } ?? "Sheets")
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .opacity(0.75)
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(MeekerTheme.sheetsGreen.opacity(0.15), in: Capsule())
-                            .foregroundStyle(MeekerTheme.sheetsGreen)
-                            .overlay(
-                                Capsule().stroke(MeekerTheme.sheetsGreen.opacity(0.28), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(
-                            summary.googleSheetTabCount.map { "Open \($0)-tab Google Sheet for \(item.title)" }
-                                ?? "Open Google Sheet for \(item.title)"
-                        )
-                    }
-
-                    if summary.isGeneratingInfographic {
-                        Button {
-                            openResearchSheet()
-                        } label: {
-                            HStack(spacing: 4) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(Self.infographicIndigo)
-                                Text(summary.infographicProgress.map { "Infographic \($0)%" } ?? "Infographic…")
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Self.infographicIndigo.opacity(0.14), in: Capsule())
-                            .foregroundStyle(Self.infographicIndigo)
-                            .overlay(
-                                Capsule().stroke(Self.infographicIndigo.opacity(0.28), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Infographic rendering for \(item.title). Tap to view progress.")
-                    } else if summary.hasCompletedInfographic {
-                        let resolvedOrient = summary.infographicOrientation ?? item.requestedInfographicOrientation ?? .portrait
-                        let ratioLabel = resolvedOrient == .landscape ? "16:9" : "3:4"
-                        Button {
-                            openResearchSheet()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: resolvedOrient.iconName)
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("Infographic · \(ratioLabel)")
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Self.infographicIndigo.opacity(0.15), in: Capsule())
-                            .foregroundStyle(Self.infographicIndigo)
-                            .overlay(
-                                Capsule().stroke(Self.infographicIndigo.opacity(0.28), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Open \(ratioLabel) infographic for \(item.title)")
-                    }
-
-                    if summary.isGeneratingVideo {
-                        Button {
-                            openResearchSheet()
-                        } label: {
-                            HStack(spacing: 4) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(Self.videoRose)
-                                Text(summary.videoProgress.map { "Video \($0)%" } ?? "Video…")
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Self.videoRose.opacity(0.14), in: Capsule())
-                            .foregroundStyle(Self.videoRose)
-                            .overlay(
-                                Capsule().stroke(Self.videoRose.opacity(0.28), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Video Overview rendering for \(item.title). Tap to view progress.")
-                    } else if summary.hasCompletedVideo {
-                        let durationPart = summary.formattedVideoDuration.map { " · \($0)" } ?? ""
-                        Button {
-                            openResearchSheet()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "film.stack")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("Video\(durationPart)")
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Self.videoRose.opacity(0.15), in: Capsule())
-                            .foregroundStyle(Self.videoRose)
-                            .overlay(
-                                Capsule().stroke(Self.videoRose.opacity(0.28), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Open Video Overview for \(item.title)")
-                    }
-
-                    parallaxStoryArtifactPill(
-                        isRunning: isStoryRunning,
-                        isCompleted: isStoryCompleted,
-                        progress: storyState.progress
-                    )
-
-                    if summary.hasCompletedDoc,
-                       let urlStr = summary.googleDocUrl,
-                       let docURL = URL(string: urlStr) {
-                        Button {
-                            MeekerHaptics.lightTap()
-                            openURL(docURL)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "doc.text.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("Docs")
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .opacity(0.75)
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(MeekerTheme.cobalt.opacity(0.14), in: Capsule())
-                            .foregroundStyle(MeekerTheme.cobalt)
-                            .overlay(
-                                Capsule().stroke(MeekerTheme.cobalt.opacity(0.26), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Open Google Doc for \(item.title)")
-                    }
-
-                    if summary.isGeneratingAudio {
-                        let isPodcast = summary.fullAudioFormat == .podcast
-                        let audioWord = isPodcast ? "Podcast" : "Audio"
-                        Button {
-                            openResearchSheet()
-                        } label: {
-                            HStack(spacing: 4) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(MeekerTheme.sage)
-                                Text(summary.fullAudioProgress.map { "\(audioWord) \($0)%" } ?? "\(audioWord)…")
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(MeekerTheme.sage.opacity(0.14), in: Capsule())
-                            .foregroundStyle(MeekerTheme.sage)
-                            .overlay(
-                                Capsule().stroke(MeekerTheme.sage.opacity(0.26), lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(isPodcast ? "2-Host Podcast" : "Full audio") rendering for \(item.title). Tap to view progress.")
-                    } else if summary.hasCompletedAudio {
-                        audioArtifactPill(summary: summary)
-                    }
-                }
-                .padding(.vertical, 1)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func parallaxStoryArtifactPill(
-        isRunning: Bool,
-        isCompleted: Bool,
-        progress: Int?
-    ) -> some View {
-        if isRunning {
-            Button {
-                openResearchSheet()
-            } label: {
-                HStack(spacing: 4) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(Self.parallaxStoryIndigo)
-                    Text(progress.map { "Story \($0)%" } ?? "Story…")
-                }
-                .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Self.parallaxStoryIndigo.opacity(0.14), in: Capsule())
-                .foregroundStyle(Self.parallaxStoryIndigo)
-                .overlay(
-                    Capsule().stroke(Self.parallaxStoryIndigo.opacity(0.28), lineWidth: 0.75)
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("2.5D Parallax Story rendering for \(item.title). Tap to view progress.")
-        } else if isCompleted {
-            Button {
-                openResearchSheet()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "square.3.layers.3d.top.filled")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text("2.5D Story")
-                }
-                .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Self.parallaxStoryIndigo.opacity(0.15), in: Capsule())
-                .foregroundStyle(Self.parallaxStoryIndigo)
-                .overlay(
-                    Capsule().stroke(Self.parallaxStoryIndigo.opacity(0.28), lineWidth: 0.75)
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Open 2.5D Parallax Story for \(item.title)")
-        }
-    }
-
-    @ViewBuilder
-    private func audioArtifactPill(summary: ResearchArtifactSummary) -> some View {
-        let player = AudioBriefPlayer.shared
-        let safeItemId = item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
-        let reportId = summary.fullAudioReportId ?? item.whitePaperId ?? "wp_\(safeItemId)"
-        let audioId = "full-audio-\(reportId)"
-        let isThisActive = player.isActive(id: audioId)
-        let isThisPlaying = player.isCurrentlyPlaying(id: audioId)
-        let isThisLoading = isThisActive && player.isLoading
-        let isThisPaused = isThisActive && player.isPaused
-
-        let isPodcast = summary.fullAudioFormat == .podcast
-        let idleLabel = isPodcast ? "Podcast" : "Audio"
-        let idleIcon = isPodcast ? "person.2.wave.2.fill" : "headphones"
-
-        let labelText: String = {
-            if isThisLoading { return "\(idleLabel)…" }
-            if isThisPlaying {
-                return summary.formattedAudioDuration.map { "Playing · \($0)" } ?? "Playing"
-            }
-            if isThisPaused { return "Resume" }
-            return summary.formattedAudioDuration.map { "\(idleLabel) · \($0)" } ?? idleLabel
-        }()
-
-        Button {
-            MeekerHaptics.lightTap()
-            if let appModel {
-                appModel.togglePlayFullAudio(for: item)
-            } else {
-                openResearchSheet()
-            }
-        } label: {
-            HStack(spacing: 4) {
-                if isThisLoading {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(MeekerTheme.sage)
-                } else {
-                    Image(systemName: isThisPlaying ? "pause.fill" : (isThisPaused ? "play.fill" : idleIcon))
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                Text(labelText)
-            }
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(
-                isThisPlaying ? MeekerTheme.sage : MeekerTheme.sage.opacity(0.14),
-                in: Capsule()
-            )
-            .foregroundStyle(isThisPlaying ? .white : MeekerTheme.sage)
-            .overlay(
-                Capsule().stroke(
-                    MeekerTheme.sage.opacity(isThisPlaying ? 0 : 0.26),
-                    lineWidth: 0.75
-                )
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(
-            isThisPlaying
-                ? "Pause \(isPodcast ? "podcast" : "full audio") for \(item.title)"
-                : (isThisPaused ? "Resume \(isPodcast ? "podcast" : "full audio") for \(item.title)" : "Play \(isPodcast ? "podcast" : "full audio") for \(item.title)")
-        )
-    }
-
     private var primaryApproveLabel: String {
         switch item.kind {
         case .calendarEvent: return "Schedule"
@@ -1106,14 +545,7 @@ struct ActionItemCard: View {
     @ViewBuilder
     private var actionButtonsRow: some View {
         HStack(spacing: 8) {
-            if isActionInFlight
-                && !item.isBackgroundResearching
-                && !item.isWhitePaperGenerating
-                && !item.isGeneratingGoogleSlides
-                && !item.isGeneratingGoogleSheet
-                && !item.isGeneratingInfographic
-                && !item.isGeneratingVideo
-                && !item.isGeneratingParallaxStory {
+            if isActionInFlight && !item.isAnyBackgroundJobActive {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
@@ -1126,20 +558,14 @@ struct ActionItemCard: View {
                 .background(primaryApproveTint.opacity(0.85), in: Capsule())
                 .foregroundStyle(.white)
             } else if (item.status == .pending || item.status == .undone || item.status == .failed)
-                && !item.isBackgroundResearching
-                && !item.isWhitePaperGenerating
-                && !item.isGeneratingGoogleSlides
-                && !item.isGeneratingGoogleSheet
-                && !item.isGeneratingInfographic
-                && !item.isGeneratingVideo
-                && !item.isGeneratingParallaxStory {
+                && !item.isAnyBackgroundJobActive {
                 Button(action: onApprove) {
                     Label(primaryApproveLabel, systemImage: primaryApproveIcon)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(primaryApproveTint, in: Capsule())
-                    .foregroundStyle(.white)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(primaryApproveTint, in: Capsule())
+                        .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
             } else if item.status == .scheduled || item.status == .created {
@@ -1152,6 +578,43 @@ struct ActionItemCard: View {
                         .foregroundStyle(.primary)
                 }
                 .buttonStyle(.plain)
+            }
+
+            if item.kind == .searchQuery && hasAnsweredContent {
+                Button {
+                    guard !isExportingQuickPDF else { return }
+                    isExportingQuickPDF = true
+                    Task {
+                        defer { isExportingQuickPDF = false }
+                        let url: URL?
+                        if let appModel {
+                            url = await appModel.exportQuickPDFForActionItem(item)
+                        } else {
+                            url = try? ResearchPDFExporter.exportPDF(for: item, style: .editorial)
+                        }
+                        if let url {
+                            MeekerHaptics.actionApproved()
+                            quickLookPDFURL = url
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isExportingQuickPDF {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.down.doc")
+                        }
+                        Text(isExportingQuickPDF ? "Exporting…" : "PDF")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                    .foregroundStyle(.secondary)
+                }
+                .disabled(isExportingQuickPDF)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Export \(item.title) as PDF")
             }
 
             Button(action: onEdit) {
@@ -1180,6 +643,20 @@ struct ActionItemCard: View {
             Spacer()
 
             Menu {
+                if item.kind == .searchQuery {
+                    Button {
+                        openWorkspace(.defaultTab)
+                    } label: {
+                        Label("Open Project Workspace", systemImage: "rectangle.grid.1x2")
+                    }
+                    Button {
+                        openWorkspace(.createArtifact(.whitePaper))
+                    } label: {
+                        Label("Create Deliverable", systemImage: "plus.circle")
+                    }
+                    Divider()
+                }
+
                 if item.kind == .task {
                     Button(action: onPin) {
                         Label(
@@ -1258,5 +735,264 @@ struct ActionItemCard: View {
             .accessibilityLabel("More actions for \(item.title)")
         }
         .padding(.top, 2)
+    }
+}
+
+// MARK: - Compact Decomposed Research Subviews (Keep arm64 Release Stack Tiny)
+
+private struct ResearchOriginKickerRow: View {
+    let originLabel: String
+    let isUserSourcesOnly: Bool
+    let showsOpenChevron: Bool
+    let trailingBadge: (text: String, icon: String?, color: Color, isLoading: Bool)?
+
+    private var kickerColor: Color {
+        if isUserSourcesOnly {
+            return MeekerTheme.cobalt
+        }
+        if originLabel.hasPrefix("RESEARCH +") {
+            return MeekerTheme.sage
+        }
+        return MeekerTheme.amber
+    }
+
+    private var kickerIcon: String {
+        if isUserSourcesOnly {
+            return "doc.text.magnifyingglass"
+        }
+        if originLabel.hasPrefix("RESEARCH +") {
+            return "sparkles"
+        }
+        return "globe"
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Image(systemName: kickerIcon)
+                    .font(.system(size: 9, weight: .bold))
+                Text(originLabel)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .tracking(0.75)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(kickerColor.opacity(0.12), in: Capsule())
+            .foregroundStyle(kickerColor)
+
+            Spacer(minLength: 4)
+
+            if let badge = trailingBadge {
+                HStack(spacing: 4) {
+                    if badge.isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(badge.color)
+                    } else if let icon = badge.icon {
+                        Image(systemName: icon)
+                            .font(.system(size: 9.5, weight: .bold))
+                    }
+                    Text(badge.text)
+                }
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(badge.color.opacity(0.14), in: Capsule())
+                .foregroundStyle(badge.color)
+            }
+
+            if showsOpenChevron {
+                HStack(spacing: 2) {
+                    Text("Open")
+                        .font(.caption2.weight(.semibold))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                }
+                .foregroundStyle(MeekerTheme.amber)
+            }
+        }
+    }
+}
+
+private struct ResearchLiveProgressBannerView: View {
+    let banner: ResearchJobBannerInfo
+    let onTap: () -> Void
+
+    private var tint: Color {
+        switch banner.kind {
+        case .webResearch, .whitePaper, .enrichResearch:
+            return MeekerTheme.cobalt
+        case .slides:
+            return MeekerTheme.slidesGold
+        case .sheet:
+            return MeekerTheme.sheetsGreen
+        case .infographic:
+            return Color(red: 0.42, green: 0.30, blue: 0.84)
+        case .video:
+            return Color(red: 0.78, green: 0.22, blue: 0.44)
+        case .parallaxStory:
+            return Color(red: 0.44, green: 0.30, blue: 0.86)
+        case .audio:
+            return MeekerTheme.sage
+        }
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(banner.stage)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text(banner.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                if let pct = banner.progress {
+                    Text("\(pct)%")
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundStyle(tint)
+                }
+            }
+            .padding(11)
+            .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(tint.opacity(0.28), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct DeliverableQuickLaunchStrip: View {
+    let projectTitle: String
+    let artifacts: [UnifiedArtifactDescriptor]
+    let onTapArtifact: (UnifiedArtifactDescriptor) -> Void
+    let onTapMore: () -> Void
+    let onTapCreate: () -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                ForEach(Array(artifacts.prefix(6))) { artifact in
+                    DeliverableQuickLaunchPill(artifact: artifact) {
+                        onTapArtifact(artifact)
+                    }
+                }
+
+                if artifacts.count > 6 {
+                    Button(action: onTapMore) {
+                        Text("+\(artifacts.count - 6) more")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("View all \(artifacts.count) deliverables for \(projectTitle)")
+                }
+
+                Button(action: onTapCreate) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("Create")
+                    }
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(MeekerTheme.amber.opacity(0.08), in: Capsule())
+                    .foregroundStyle(MeekerTheme.amber)
+                    .overlay(
+                        Capsule()
+                            .stroke(
+                                MeekerTheme.amber.opacity(0.55),
+                                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Create new deliverable for \(projectTitle)")
+            }
+            .padding(.vertical, 1)
+        }
+    }
+}
+
+private struct DeliverableQuickLaunchPill: View {
+    let artifact: UnifiedArtifactDescriptor
+    let onTap: () -> Void
+
+    private var tint: Color {
+        switch artifact.kind {
+        case .whitePaper: return MeekerTheme.amber
+        case .video: return Color(red: 0.78, green: 0.22, blue: 0.44)
+        case .parallaxStory: return Color(red: 0.44, green: 0.30, blue: 0.86)
+        case .audio: return MeekerTheme.sage
+        case .infographic: return Color(red: 0.42, green: 0.30, blue: 0.84)
+        case .slides: return MeekerTheme.slidesGold
+        case .googleDoc: return MeekerTheme.cobalt
+        case .googleSheet: return MeekerTheme.sheetsGreen
+        }
+    }
+
+    private var conciseBadge: String? {
+        let raw = artifact.badge.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        if raw.caseInsensitiveCompare(artifact.kind.shortLabel) == .orderedSame {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower == "executive brief" { return "Brief" }
+        if lower == "comprehensive" { return "Full" }
+        if lower.hasSuffix(" slides") {
+            return raw.replacingOccurrences(of: " slides", with: " sl", options: .caseInsensitive)
+        }
+        if lower.hasSuffix(" slide") {
+            return raw.replacingOccurrences(of: " slide", with: " sl", options: .caseInsensitive)
+        }
+        if lower.hasSuffix(" scenes") {
+            return raw.replacingOccurrences(of: " scenes", with: " sc", options: .caseInsensitive)
+        }
+        if lower.hasSuffix(" scene") {
+            return raw.replacingOccurrences(of: " scene", with: " sc", options: .caseInsensitive)
+        }
+        return raw
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 4) {
+                Image(systemName: artifact.kind.iconName)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(artifact.kind.shortLabel)
+                    .lineLimit(1)
+                if let badge = conciseBadge {
+                    Text("· \(badge)")
+                        .lineLimit(1)
+                        .opacity(0.85)
+                }
+            }
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(tint.opacity(0.13), in: Capsule())
+            .foregroundStyle(tint)
+            .overlay(
+                Capsule()
+                    .stroke(tint.opacity(0.28), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Open \(artifact.kind.displayName) \(artifact.title)")
     }
 }

@@ -29,6 +29,12 @@ struct TodayInboxView: View {
         var id: String { rawValue }
     }
 
+    private struct WorkspaceSheetRequest: Identifiable {
+        let id = UUID()
+        let item: ActionItem
+        let initialLaunch: ProjectWorkspaceInitialLaunch
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var model: MeekerAppModel
     @State private var bucket: Bucket = .review
@@ -43,7 +49,7 @@ struct TodayInboxView: View {
     @State private var showImportSourceSheet: Bool = false
     @State private var openImportSourceAfterQuickAdd: Bool = false
     @State private var pendingImportedResearchItem: ActionItem?
-    @State private var selectedResearchItem: ActionItem?
+    @State private var workspaceSheetRequest: WorkspaceSheetRequest?
     @State private var isBatchApproving: Bool = false
     @State private var confirmClearCompleted: Bool = false
     @State private var refreshingBriefing: Bool = false
@@ -215,6 +221,8 @@ struct TodayInboxView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         duoBucketHeader
 
+                        recentArtifactsShelfSection
+
                         if bucket == .review && !filteredItems.isEmpty {
                             batchApproveBar
                         }
@@ -244,6 +252,8 @@ struct TodayInboxView: View {
                             focusTimerBanner(focus)
                         }
                         bucketPicker
+
+                        recentArtifactsShelfSection
 
                         if bucket == .review && !filteredItems.isEmpty {
                             batchApproveBar
@@ -365,7 +375,7 @@ struct TodayInboxView: View {
             .sheet(isPresented: $showImportSourceSheet, onDismiss: {
                 if let imported = pendingImportedResearchItem {
                     pendingImportedResearchItem = nil
-                    selectedResearchItem = imported
+                    openWorkspace(for: imported, initialLaunch: .defaultTab)
                 }
             }) {
                 ImportSourceSheet(
@@ -377,9 +387,9 @@ struct TodayInboxView: View {
                     }
                 )
             }
-            .sheet(item: $selectedResearchItem) { item in
-                ResearchReportSheet(item: item) { depth in
-                    await model.rerunResearch(item, depth: depth)
+            .sheet(item: $workspaceSheetRequest) { req in
+                ResearchReportSheet(item: req.item, initialLaunch: req.initialLaunch) { depth in
+                    await model.rerunResearch(req.item, depth: depth)
                 }
                 .environment(model)
             }
@@ -463,6 +473,42 @@ struct TodayInboxView: View {
         }
     }
 
+    private func openWorkspace(for item: ActionItem, initialLaunch: ProjectWorkspaceInitialLaunch) {
+        if case .openArtifact(let artifact) = initialLaunch {
+            model.recordArtifactOpened(artifact)
+        }
+        workspaceSheetRequest = WorkspaceSheetRequest(item: item, initialLaunch: initialLaunch)
+    }
+
+    @ViewBuilder
+    private var recentArtifactsShelfSection: some View {
+        let recentArtifacts = model.recentUnifiedArtifacts(limit: 8)
+        if !recentArtifacts.isEmpty && searchQuery.isEmpty {
+            RecentArtifactsShelfView(
+                artifacts: recentArtifacts,
+                onTapArtifact: { artifact in
+                    model.recordArtifactOpened(artifact)
+                    if let item = model.actionItem(
+                        forReportId: artifact.reportId,
+                        fallbackActionItemId: artifact.actionItemId
+                    ) {
+                        workspaceSheetRequest = WorkspaceSheetRequest(
+                            item: item,
+                            initialLaunch: .openArtifact(artifact)
+                        )
+                    }
+                },
+                loadThumbnail: { reportId, assetId in
+                    await model.loadUnifiedArtifactThumbnail(
+                        reportId: reportId,
+                        assetId: assetId,
+                        inferredFrom: recentArtifacts
+                    )
+                }
+            )
+        }
+    }
+
     @ViewBuilder
     private var bucketContentList: some View {
         let displayedReminders = filteredAppleReminders
@@ -538,7 +584,13 @@ struct TodayInboxView: View {
                                 onSnoozeNextMonday: { model.snoozeTaskToNextMonday(item) },
                                 onDuplicate: { model.duplicateAction(item) },
                                 onConvertKind: { model.convertActionKind(item) },
-                                onStartFocus: { model.startFocusSession(for: item) }
+                                onStartFocus: { model.startFocusSession(for: item) },
+                                onInspectResearch: { target in
+                                    openWorkspace(for: target, initialLaunch: .defaultTab)
+                                },
+                                onOpenWorkspace: { launch in
+                                    openWorkspace(for: item, initialLaunch: launch)
+                                }
                             )
                         }
                     }
@@ -562,7 +614,13 @@ struct TodayInboxView: View {
                         onSnoozeNextMonday: { model.snoozeTaskToNextMonday(item) },
                         onDuplicate: { model.duplicateAction(item) },
                         onConvertKind: { model.convertActionKind(item) },
-                        onStartFocus: { model.startFocusSession(for: item) }
+                        onStartFocus: { model.startFocusSession(for: item) },
+                        onInspectResearch: { target in
+                            openWorkspace(for: target, initialLaunch: .defaultTab)
+                        },
+                        onOpenWorkspace: { launch in
+                            openWorkspace(for: item, initialLaunch: launch)
+                        }
                     )
                 }
 

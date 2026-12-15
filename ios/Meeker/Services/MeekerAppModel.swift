@@ -11,6 +11,39 @@ enum AppTab: Hashable {
     case settings
 }
 
+enum ProjectWorkspaceTab: String, CaseIterable, Identifiable, Sendable {
+    case brief
+    case studio
+    case sources
+    var id: String { rawValue }
+}
+
+enum ProjectWorkspaceInitialLaunch: Sendable, Hashable {
+    case defaultTab
+    case tab(ProjectWorkspaceTab)
+    case createArtifact(PeerArtifactKind)
+    case openArtifact(UnifiedArtifactDescriptor)
+}
+
+enum ResearchJobBannerKind: Sendable, Equatable {
+    case webResearch
+    case whitePaper
+    case enrichResearch
+    case slides
+    case sheet
+    case infographic
+    case video
+    case parallaxStory
+    case audio
+}
+
+struct ResearchJobBannerInfo: Sendable, Equatable {
+    let kind: ResearchJobBannerKind
+    let stage: String
+    let subtitle: String
+    let progress: Int?
+}
+
 /// Central @Observable state coordinator for the Meeker iOS app.
 /// Bridges on-device speech, Cloud Run streaming ADK pipeline, Apple EventKit, Google Workspace,
 /// Vertex AI Memory Bank, and App Group state for instant interactive WidgetKit refreshes.
@@ -63,6 +96,8 @@ final class MeekerAppModel {
     var videoThumbnailCache: [String: Data] = [:]
     /// Action IDs with an approval or studio-generation start request currently in flight (instant UI feedback).
     var inFlightActionIds: Set<String> = []
+    /// Most recently opened peer-artifact IDs (newest first, capped at 16, persisted to UserDefaults).
+    private(set) var recentOpenedArtifactIds: [String] = []
 
     // Native Apple Reminders (EventKit-authoritative live state)
     var appleReminders: [AppleReminderItem] = []
@@ -95,6 +130,10 @@ final class MeekerAppModel {
     private var infographicPollTasks: [String: Task<Void, Never>] = [:]
     private var videoPollTasks: [String: Task<Void, Never>] = [:]
     private var parallaxStoryPollTasks: [String: Task<Void, Never>] = [:]
+    private var whitePaperVariantPollTasks: [String: Task<Void, Never>] = [:]
+    private var enrichResearchPollTasks: [String: Task<Void, Never>] = [:]
+    private static let recentOpenedArtifactIdsKey = "meeker.recentOpenedArtifactIds"
+    private static let maxRecentOpenedArtifacts = 16
     private var liveSyncStreamTask: Task<Void, Never>?
     private var liveSyncStreamGeneration: Int = 0
     private var lastActionsETag: String?
@@ -146,6 +185,18 @@ final class MeekerAppModel {
     }
 
     init() {
+        if let storedRecent = UserDefaults.standard.stringArray(forKey: Self.recentOpenedArtifactIdsKey) {
+            var seen = Set<String>()
+            var cleaned: [String] = []
+            for raw in storedRecent {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                    cleaned.append(trimmed)
+                    if cleaned.count >= Self.maxRecentOpenedArtifacts { break }
+                }
+            }
+            self.recentOpenedArtifactIds = cleaned
+        }
         let seeded = store.seedStarterDataIfNeeded()
         applyState(seeded)
         migrateLocalhostServerURLIfNeeded()
@@ -556,14 +607,7 @@ final class MeekerAppModel {
 
         case .reportUpdate(let report):
             lastActionsETag = nil
-            let previousReport = whitePaperReports[report.id]
-            let wasCompletedInfographic = previousReport?.hasCompletedInfographic == true
-            let previousInfographicAssetId = previousReport?.infographicAssetId
-            let previousInfographicVariantCount = previousReport?.resolvedInfographicVariants.count ?? 0
-            let wasCompletedVideo = previousReport?.hasCompletedVideo == true
-            let previousVideoAssetId = previousReport?.videoAssetId
-            let previousVideoVariantCount = previousReport?.resolvedVideoVariants.count ?? 0
-            let previousParallaxMeta = parallaxStorySnapshotMeta(for: report.id)
+            let prevMeta = reportUpdateSnapshotMeta(for: report.id)
             let isBriefSlides = report.id.hasPrefix("slides_")
             let isBriefSheet = report.id.hasPrefix("sheet_")
             let isBriefInfographic = report.id.hasPrefix("wp_info_") || report.id.hasPrefix("info_")
@@ -593,19 +637,20 @@ final class MeekerAppModel {
                     applyFetchedWhitePaper(report, itemId: itemId)
                 }
                 let infographicJustCompleted = report.hasCompletedInfographic && (
-                    !wasCompletedInfographic
-                        || (report.infographicAssetId != nil && report.infographicAssetId != previousInfographicAssetId)
-                        || report.resolvedInfographicVariants.count > previousInfographicVariantCount
+                    !prevMeta.wasCompletedInfographic
+                        || (report.infographicAssetId != nil && report.infographicAssetId != prevMeta.infographicAssetId)
+                        || report.resolvedInfographicVariants.count > prevMeta.infographicVariantCount
                 )
                 if infographicJustCompleted {
                     infographicPollTasks[report.id]?.cancel()
                     infographicPollTasks.removeValue(forKey: report.id)
-                    let completedReport = report
+                    let completedReportId = report.id
+                    let completedInfoAssetId = report.infographicAssetId
                     Task { [weak self] in
                         guard let self else { return }
                         _ = try? await self.loadInfographicImageData(
-                            reportId: completedReport.id,
-                            assetId: completedReport.infographicAssetId,
+                            reportId: completedReportId,
+                            assetId: completedInfoAssetId,
                             forceRefresh: true
                         )
                     }
@@ -618,19 +663,20 @@ final class MeekerAppModel {
                     showToast("\(orient) infographic ready!")
                 }
                 let videoJustCompleted = report.hasCompletedVideo && (
-                    !wasCompletedVideo
-                        || (report.videoAssetId != nil && report.videoAssetId != previousVideoAssetId)
-                        || report.resolvedVideoVariants.count > previousVideoVariantCount
+                    !prevMeta.wasCompletedVideo
+                        || (report.videoAssetId != nil && report.videoAssetId != prevMeta.videoAssetId)
+                        || report.resolvedVideoVariants.count > prevMeta.videoVariantCount
                 )
                 if videoJustCompleted {
                     videoPollTasks[report.id]?.cancel()
                     videoPollTasks.removeValue(forKey: report.id)
-                    let completedReport = report
+                    let completedReportId = report.id
+                    let completedThumbAssetId = report.videoThumbnailAssetId
                     Task { [weak self] in
                         guard let self else { return }
                         _ = try? await self.loadVideoThumbnailData(
-                            reportId: completedReport.id,
-                            assetId: completedReport.videoThumbnailAssetId,
+                            reportId: completedReportId,
+                            assetId: completedThumbAssetId,
                             forceRefresh: true
                         )
                     }
@@ -649,10 +695,10 @@ final class MeekerAppModel {
                 let parallaxJustCompleted = !report.isParallaxStoryRunning
                     && report.parallaxStoryStatus == WhitePaperParallaxStoryStatus.completed.rawValue
                     && (
-                        !previousParallaxMeta.wasCompleted
+                        !prevMeta.wasCompletedParallax
                             || (report.parallaxStoryActiveVariantId != nil
-                                && report.parallaxStoryActiveVariantId != previousParallaxMeta.activeVariantId)
-                            || (report.parallaxStoryVariants?.count ?? 0) > previousParallaxMeta.variantCount
+                                && report.parallaxStoryActiveVariantId != prevMeta.parallaxActiveVariantId)
+                            || (report.parallaxStoryVariants?.count ?? 0) > prevMeta.parallaxVariantCount
                     )
                 if parallaxJustCompleted {
                     parallaxStoryPollTasks[report.id]?.cancel()
@@ -662,6 +708,36 @@ final class MeekerAppModel {
                 } else if report.parallaxStoryStatus == WhitePaperParallaxStoryStatus.failed.rawValue {
                     parallaxStoryPollTasks[report.id]?.cancel()
                     parallaxStoryPollTasks.removeValue(forKey: report.id)
+                }
+                let wpVariantCount = report.whitePaperVariants?.count ?? 0
+                let wpVariantJustCompleted = !report.isWhitePaperVariantRunning
+                    && report.whitePaperVariantStatus == "completed"
+                    && (
+                        prevMeta.wasWhitePaperVariantRunning
+                            || (report.whitePaperActiveVariantId != nil
+                                && report.whitePaperActiveVariantId != prevMeta.wpActiveVariantId)
+                            || wpVariantCount > prevMeta.wpVariantCount
+                    )
+                if wpVariantJustCompleted {
+                    whitePaperVariantPollTasks[report.id]?.cancel()
+                    whitePaperVariantPollTasks.removeValue(forKey: report.id)
+                    MeekerHaptics.actionApproved()
+                    showToast("White Paper ready!")
+                } else if report.whitePaperVariantStatus == "failed" {
+                    whitePaperVariantPollTasks[report.id]?.cancel()
+                    whitePaperVariantPollTasks.removeValue(forKey: report.id)
+                }
+                let enrichJustCompleted = !report.isEnrichingResearch
+                    && report.enrichStatus == "completed"
+                    && prevMeta.wasEnrichingResearch
+                if enrichJustCompleted {
+                    enrichResearchPollTasks[report.id]?.cancel()
+                    enrichResearchPollTasks.removeValue(forKey: report.id)
+                    MeekerHaptics.actionApproved()
+                    showToast("Web research added to project!")
+                } else if report.enrichStatus == "failed" {
+                    enrichResearchPollTasks[report.id]?.cancel()
+                    enrichResearchPollTasks.removeValue(forKey: report.id)
                 }
             } else {
                 whitePaperReports[report.id] = report
@@ -2399,9 +2475,15 @@ final class MeekerAppModel {
         updated.sources = nil
         liveResearchPollTasks[item.id]?.cancel()
         liveResearchPollTasks.removeValue(forKey: item.id)
+        var dismissedReportIds: [String] = []
         if let wpId = item.whitePaperId {
+            dismissedReportIds.append(wpId)
             whitePaperPollTasks[wpId]?.cancel()
             whitePaperPollTasks.removeValue(forKey: wpId)
+            whitePaperVariantPollTasks[wpId]?.cancel()
+            whitePaperVariantPollTasks.removeValue(forKey: wpId)
+            enrichResearchPollTasks[wpId]?.cancel()
+            enrichResearchPollTasks.removeValue(forKey: wpId)
             fullAudioPollTasks[wpId]?.cancel()
             fullAudioPollTasks.removeValue(forKey: wpId)
             googleSlidesPollTasks[wpId]?.cancel()
@@ -2420,33 +2502,54 @@ final class MeekerAppModel {
             wpCache.removeReport(reportId: wpId)
         }
         let briefSlidesId = Self.briefSlidesReportId(for: item.id)
+        dismissedReportIds.append(briefSlidesId)
         googleSlidesPollTasks[briefSlidesId]?.cancel()
         googleSlidesPollTasks.removeValue(forKey: briefSlidesId)
         parallaxStoryPollTasks[briefSlidesId]?.cancel()
         parallaxStoryPollTasks.removeValue(forKey: briefSlidesId)
+        whitePaperVariantPollTasks[briefSlidesId]?.cancel()
+        whitePaperVariantPollTasks.removeValue(forKey: briefSlidesId)
+        enrichResearchPollTasks[briefSlidesId]?.cancel()
+        enrichResearchPollTasks.removeValue(forKey: briefSlidesId)
         whitePaperReports.removeValue(forKey: briefSlidesId)
         wpCache.removeReport(reportId: briefSlidesId)
         let briefSheetId = Self.briefSheetReportId(for: item.id)
+        dismissedReportIds.append(briefSheetId)
         googleSheetPollTasks[briefSheetId]?.cancel()
         googleSheetPollTasks.removeValue(forKey: briefSheetId)
+        whitePaperVariantPollTasks[briefSheetId]?.cancel()
+        whitePaperVariantPollTasks.removeValue(forKey: briefSheetId)
+        enrichResearchPollTasks[briefSheetId]?.cancel()
+        enrichResearchPollTasks.removeValue(forKey: briefSheetId)
         whitePaperReports.removeValue(forKey: briefSheetId)
         wpCache.removeReport(reportId: briefSheetId)
         let briefInfoId = Self.briefInfographicReportId(for: item.id)
+        dismissedReportIds.append(briefInfoId)
         infographicPollTasks[briefInfoId]?.cancel()
         infographicPollTasks.removeValue(forKey: briefInfoId)
         parallaxStoryPollTasks[briefInfoId]?.cancel()
         parallaxStoryPollTasks.removeValue(forKey: briefInfoId)
+        whitePaperVariantPollTasks[briefInfoId]?.cancel()
+        whitePaperVariantPollTasks.removeValue(forKey: briefInfoId)
+        enrichResearchPollTasks[briefInfoId]?.cancel()
+        enrichResearchPollTasks.removeValue(forKey: briefInfoId)
         invalidateAllCachedInfographicImages(for: briefInfoId)
         whitePaperReports.removeValue(forKey: briefInfoId)
         wpCache.removeReport(reportId: briefInfoId)
         let briefVideoId = Self.briefVideoReportId(for: item.id)
+        dismissedReportIds.append(briefVideoId)
         videoPollTasks[briefVideoId]?.cancel()
         videoPollTasks.removeValue(forKey: briefVideoId)
         parallaxStoryPollTasks[briefVideoId]?.cancel()
         parallaxStoryPollTasks.removeValue(forKey: briefVideoId)
+        whitePaperVariantPollTasks[briefVideoId]?.cancel()
+        whitePaperVariantPollTasks.removeValue(forKey: briefVideoId)
+        enrichResearchPollTasks[briefVideoId]?.cancel()
+        enrichResearchPollTasks.removeValue(forKey: briefVideoId)
         invalidateAllCachedVideos(for: briefVideoId)
         whitePaperReports.removeValue(forKey: briefVideoId)
         wpCache.removeReport(reportId: briefVideoId)
+        pruneRecentOpenedArtifactIds(forReportIds: dismissedReportIds)
         updated.clearResearchArtifacts()
         updated.error = nil
         updated.updatedAt = ISO8601DateFormatter().string(from: Date())
@@ -3385,6 +3488,12 @@ final class MeekerAppModel {
                 }
                 if report.isParallaxStoryRunning && parallaxStoryPollTasks[report.id] == nil {
                     startPollingParallaxStory(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isWhitePaperVariantRunning && whitePaperVariantPollTasks[report.id] == nil {
+                    startPollingWhitePaperVariant(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isEnrichingResearch && enrichResearchPollTasks[report.id] == nil {
+                    startPollingEnrichResearch(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
                 if !isStandaloneBrief && report.isGeneratingFullAudio && fullAudioPollTasks[report.id] == nil {
                     startPollingFullAudio(reportId: report.id, itemId: itemId)
@@ -5997,20 +6106,6 @@ final class MeekerAppModel {
     // MARK: - 2.5D Parallax Story Studio (v2.7.0)
 
     @inline(never)
-    private func parallaxStorySnapshotMeta(
-        for reportId: String
-    ) -> (wasCompleted: Bool, activeVariantId: String?, variantCount: Int) {
-        guard let existing = whitePaperReports[reportId] else {
-            return (false, nil, 0)
-        }
-        return (
-            wasCompleted: existing.hasParallaxStory,
-            activeVariantId: existing.parallaxStoryActiveVariantId,
-            variantCount: existing.parallaxStoryVariants?.count ?? 0
-        )
-    }
-
-    @inline(never)
     private func reportHasParallaxStoryActivity(id: String) -> Bool {
         guard let candidate = memoryReportLookup(id: id) else { return false }
         return candidate.hasParallaxStory
@@ -6028,6 +6123,8 @@ final class MeekerAppModel {
     private func hasRunningReportJob(id: String) -> Bool {
         guard let report = whitePaperReports[id] else { return false }
         return report.status.isInProgress
+            || report.isWhitePaperVariantRunning
+            || report.isEnrichingResearch
             || report.isGeneratingGoogleSlides
             || report.isGeneratingGoogleSheet
             || report.isGeneratingInfographic
@@ -6036,7 +6133,8 @@ final class MeekerAppModel {
             || report.isGeneratingFullAudio
     }
 
-    /// True if any background research, white paper, or Studio job (including 2.5D Parallax Story) is active.
+    /// True if any background research, white paper, or Studio job (including 2.5D Parallax Story,
+    /// White Paper variant authoring, or Web Research enrichment) is active.
     /// Uses single-report `@inline(never)` leaf helpers to avoid arm64 stack bloat.
     var hasAnyActiveResearchJob: Bool {
         if actionItems.contains(where: { $0.status != .dismissed && $0.status != .undone && $0.isAnyBackgroundJobActive }) {
@@ -6049,6 +6147,8 @@ final class MeekerAppModel {
         }
         return !liveResearchPollTasks.isEmpty
             || !whitePaperPollTasks.isEmpty
+            || !whitePaperVariantPollTasks.isEmpty
+            || !enrichResearchPollTasks.isEmpty
             || !fullAudioPollTasks.isEmpty
             || !googleSlidesPollTasks.isEmpty
             || !googleSheetPollTasks.isEmpty
@@ -6428,6 +6528,1133 @@ final class MeekerAppModel {
         }.value
 
         return (indexURL: indexURL, bundleDir: bundleDir)
+    }
+
+    // MARK: - Unified Project Knowledge, White Paper Variants & Peer-Artifact Hub (v2.8.0)
+
+    private struct ReportUpdateSnapshotMeta {
+        let wasCompletedInfographic: Bool
+        let infographicAssetId: String?
+        let infographicVariantCount: Int
+        let wasCompletedVideo: Bool
+        let videoAssetId: String?
+        let videoVariantCount: Int
+        let wasCompletedParallax: Bool
+        let parallaxActiveVariantId: String?
+        let parallaxVariantCount: Int
+        let wasWhitePaperVariantRunning: Bool
+        let wpActiveVariantId: String?
+        let wpVariantCount: Int
+        let wasEnrichingResearch: Bool
+    }
+
+    @inline(never)
+    private func reportUpdateSnapshotMeta(for reportId: String) -> ReportUpdateSnapshotMeta {
+        guard let existing = whitePaperReports[reportId] else {
+            return ReportUpdateSnapshotMeta(
+                wasCompletedInfographic: false,
+                infographicAssetId: nil,
+                infographicVariantCount: 0,
+                wasCompletedVideo: false,
+                videoAssetId: nil,
+                videoVariantCount: 0,
+                wasCompletedParallax: false,
+                parallaxActiveVariantId: nil,
+                parallaxVariantCount: 0,
+                wasWhitePaperVariantRunning: false,
+                wpActiveVariantId: nil,
+                wpVariantCount: 0,
+                wasEnrichingResearch: false
+            )
+        }
+        return ReportUpdateSnapshotMeta(
+            wasCompletedInfographic: existing.hasCompletedInfographic,
+            infographicAssetId: existing.infographicAssetId,
+            infographicVariantCount: existing.resolvedInfographicVariants.count,
+            wasCompletedVideo: existing.hasCompletedVideo,
+            videoAssetId: existing.videoAssetId,
+            videoVariantCount: existing.resolvedVideoVariants.count,
+            wasCompletedParallax: existing.hasParallaxStory,
+            parallaxActiveVariantId: existing.parallaxStoryActiveVariantId,
+            parallaxVariantCount: existing.parallaxStoryVariants?.count ?? 0,
+            wasWhitePaperVariantRunning: existing.isWhitePaperVariantRunning,
+            wpActiveVariantId: existing.whitePaperActiveVariantId,
+            wpVariantCount: existing.whitePaperVariants?.count ?? 0,
+            wasEnrichingResearch: existing.isEnrichingResearch
+        )
+    }
+
+    @inline(never)
+    private func reportIsWhitePaperVariantRunning(id: String) -> Bool {
+        guard let report = whitePaperReports[id] else { return false }
+        return report.isWhitePaperVariantRunning
+    }
+
+    @inline(never)
+    private func reportIsEnrichingResearch(id: String) -> Bool {
+        guard let report = whitePaperReports[id] else { return false }
+        return report.isEnrichingResearch
+    }
+
+    @inline(never)
+    private func applyUnifiedReportUpdate(_ report: WhitePaperReport, itemId: String?, isStandaloneBrief: Bool) {
+        whitePaperReports[report.id] = report
+        wpCache.saveReport(report)
+        let targetItemId = itemId ?? resolveActionItemId(for: report)
+        guard let targetItemId,
+              var linked = actionItems.first(where: { $0.id == targetItemId }),
+              linked.status != .dismissed, linked.status != .undone else {
+            return
+        }
+        linked.applyArtifactMetadata(from: report, isStandaloneBrief: isStandaloneBrief)
+        if !isStandaloneBrief {
+            linked.whitePaperId = report.id
+            linked.whitePaperStatus = report.status
+            linked.whitePaperStage = report.stageLabel
+            linked.whitePaperProgress = report.progressPercent
+            linked.whitePaperFigureCount = report.figureAssets.count
+            linked.whitePaperWordCount = report.wordCount
+            if let userSources = report.userSources {
+                linked.userSourceCount = userSources.isEmpty ? nil : userSources.count
+            }
+            if !report.abstract.isEmpty {
+                linked.condensedAnswer = report.abstract
+            }
+            if !report.markdown.isEmpty {
+                linked.detailedAnswer = report.markdown
+            }
+            if !report.sources.isEmpty {
+                linked.sources = report.sources
+            }
+            if report.status == .completed {
+                linked.status = .completed
+                linked.error = nil
+            }
+        }
+        linked.updatedAt = report.updatedAt
+        replaceItem(linked)
+        persistAndReloadWidgets()
+    }
+
+    private struct WhitePaperVariantOptimisticBackup {
+        let status: String?
+        let progress: Int?
+        let stage: String?
+        let error: String?
+    }
+
+    @inline(never)
+    private func applyOptimisticWhitePaperVariantState(
+        reportId: String,
+        visualThemeId: String?,
+        lengthPreset: String?
+    ) -> (backup: WhitePaperVariantOptimisticBackup?, matchedItemId: String?) {
+        if var optimistic = whitePaperReports[reportId] {
+            let matchedItemId = resolveActionItemId(for: optimistic)
+            let backup = WhitePaperVariantOptimisticBackup(
+                status: optimistic.whitePaperVariantStatus,
+                progress: optimistic.whitePaperVariantProgress,
+                stage: optimistic.whitePaperVariantStage,
+                error: optimistic.whitePaperVariantError
+            )
+            optimistic.whitePaperVariantStatus = "queued"
+            optimistic.whitePaperVariantProgress = 5
+            let themeName = visualThemeId.flatMap { VisualThemePreset.find($0)?.shortName }
+            let lengthLabel = lengthPreset.flatMap { WhitePaperLengthPreset(rawValue: $0)?.displayName }
+            if let themeName, let lengthLabel {
+                optimistic.whitePaperVariantStage = "Queueing \(themeName) \(lengthLabel)..."
+            } else if let themeName {
+                optimistic.whitePaperVariantStage = "Queueing \(themeName) White Paper..."
+            } else {
+                optimistic.whitePaperVariantStage = "Queueing White Paper..."
+            }
+            optimistic.whitePaperVariantError = nil
+            whitePaperReports[reportId] = optimistic
+            return (backup, matchedItemId)
+        }
+        let fallbackItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+        return (nil, fallbackItemId)
+    }
+
+    @inline(never)
+    private func restoreOptimisticWhitePaperVariantState(
+        reportId: String,
+        backup: WhitePaperVariantOptimisticBackup
+    ) {
+        guard var current = whitePaperReports[reportId] else { return }
+        current.whitePaperVariantStatus = backup.status
+        current.whitePaperVariantProgress = backup.progress
+        current.whitePaperVariantStage = backup.stage
+        current.whitePaperVariantError = backup.error
+        whitePaperReports[reportId] = current
+    }
+
+    @inline(never)
+    private func preloadWhitePaperAssetsById(reportId: String) async {
+        guard let report = whitePaperReports[reportId] else { return }
+        await preloadWhitePaperAssets(for: report)
+    }
+
+    @inline(never)
+    private func finalizeWhitePaperVariantResponse(
+        _ response: WhitePaperVariantGenerateResponse,
+        matchedItemId: String?,
+        isStandaloneBrief: Bool
+    ) {
+        let resolvedItemId = matchedItemId ?? resolveActionItemId(for: response.report)
+        let resolvedStandalone = resolvedItemId.map {
+            Self.isStandaloneArtifactReportId(response.report.id, itemId: $0)
+        } ?? isStandaloneBrief
+
+        applyUnifiedReportUpdate(response.report, itemId: resolvedItemId, isStandaloneBrief: resolvedStandalone)
+
+        let statusLower = response.status.lowercased()
+        if response.report.isWhitePaperVariantRunning || statusLower == "queued" || statusLower == "writing" {
+            MeekerHaptics.lightTap()
+            showToast("Authoring White Paper — crafting narrative & visuals...")
+            startPollingWhitePaperVariant(
+                reportId: response.report.id,
+                itemId: resolvedItemId,
+                isStandaloneBrief: resolvedStandalone
+            )
+        } else if response.cached == true || response.report.whitePaperVariantStatus == "completed" || statusLower == "completed" {
+            let reportId = response.report.id
+            Task { [weak self] in
+                await self?.preloadWhitePaperAssetsById(reportId: reportId)
+            }
+            MeekerHaptics.actionApproved()
+            showToast("White Paper ready!")
+        } else if response.report.whitePaperVariantStatus == "failed" {
+            MeekerHaptics.warning()
+            showToast("White Paper failed: \(response.report.whitePaperVariantError ?? "Unknown error")")
+        }
+    }
+
+    /// Authors (or switches to a cached) White Paper variant from a project's unified knowledge base
+    /// and starts adaptive polling while the cloud render runs.
+    func generateWhitePaperVariant(
+        for reportId: String,
+        style: String = ReportStyle.editorial.rawValue,
+        editorialVoice: String? = nil,
+        visualThemeId: String? = nil,
+        lengthPreset: String? = nil,
+        instructions: String? = nil,
+        forceRegenerate: Bool = false
+    ) async {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let optimisticSetup = applyOptimisticWhitePaperVariantState(
+            reportId: reportId,
+            visualThemeId: visualThemeId,
+            lengthPreset: lengthPreset
+        )
+        let matchedItemId = optimisticSetup.matchedItemId
+        let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+
+        do {
+            let response = try await performAuthedCloudCall {
+                try await self.api.generateWhitePaperVariant(
+                    reportId: reportId,
+                    style: style,
+                    editorialVoice: editorialVoice,
+                    visualThemeId: visualThemeId,
+                    lengthPreset: lengthPreset,
+                    instructions: instructions,
+                    forceRegenerate: forceRegenerate
+                )
+            }
+            finalizeWhitePaperVariantResponse(
+                response,
+                matchedItemId: matchedItemId,
+                isStandaloneBrief: isStandaloneBrief
+            )
+        } catch {
+            if let backup = optimisticSetup.backup {
+                restoreOptimisticWhitePaperVariantState(reportId: reportId, backup: backup)
+            }
+            MeekerHaptics.warning()
+            showToast("Could not start White Paper: \(error.localizedDescription)")
+        }
+    }
+
+    private func startPollingWhitePaperVariant(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
+        whitePaperVariantPollTasks[reportId]?.cancel()
+        let bgKey = "meeker-wp-variant-\(reportId)"
+        beginManagedBackgroundTask(key: bgKey)
+        whitePaperVariantPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.whitePaperVariantPollTasks.removeValue(forKey: reportId)
+                self.endManagedBackgroundTask(key: bgKey)
+            }
+            let deadline = Date().addingTimeInterval(600)
+            while Date() < deadline {
+                if Task.isCancelled { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(3)))
+                if Task.isCancelled { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyUnifiedReportUpdate(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+
+                    if remote.whitePaperVariantStatus == "completed" && !remote.isWhitePaperVariantRunning {
+                        let completedId = remote.id
+                        Task { [weak self] in
+                            await self?.preloadWhitePaperAssetsById(reportId: completedId)
+                        }
+                        MeekerHaptics.actionApproved()
+                        self.showToast("White Paper ready!")
+                        return
+                    }
+                    if remote.whitePaperVariantStatus == "failed" {
+                        MeekerHaptics.warning()
+                        if let itemId {
+                            MeekerNotificationManager.shared.notifyJobFailed(
+                                title: "White Paper Failed",
+                                detail: "\(remote.title): \(remote.whitePaperVariantError ?? "Could not author White Paper.")",
+                                itemId: itemId,
+                                enabled: self.preferences.enableCompletionNotifications
+                            )
+                        }
+                        self.showToast("White Paper failed: \(remote.whitePaperVariantError ?? "Unknown error")")
+                        return
+                    }
+                    if !remote.isWhitePaperVariantRunning {
+                        return
+                    }
+                } catch {
+                    // Keep polling through transient network hiccups
+                }
+            }
+        }
+    }
+
+    /// Fetches the full Markdown (and optional HTML) body for a specific White Paper variant.
+    func fetchWhitePaperVariantMarkdown(
+        reportId: String,
+        variantId: String
+    ) async throws -> WhitePaperVariantContentResponse {
+        await ensureFirebaseAuthSession()
+        return try await performAuthedCloudCall {
+            try await self.api.fetchWhitePaperVariantContent(reportId: reportId, variantId: variantId)
+        }
+    }
+
+    private struct EnrichResearchOptimisticBackup {
+        let status: String?
+        let stage: String?
+        let error: String?
+    }
+
+    @inline(never)
+    private func applyOptimisticEnrichState(
+        reportId: String
+    ) -> (backup: EnrichResearchOptimisticBackup?, matchedItemId: String?) {
+        if var optimistic = whitePaperReports[reportId] {
+            let matchedItemId = resolveActionItemId(for: optimistic)
+            let backup = EnrichResearchOptimisticBackup(
+                status: optimistic.enrichStatus,
+                stage: optimistic.enrichStage,
+                error: optimistic.enrichError
+            )
+            optimistic.enrichStatus = "queued"
+            optimistic.enrichStage = "Enriching project with grounded web research..."
+            optimistic.enrichError = nil
+            whitePaperReports[reportId] = optimistic
+            return (backup, matchedItemId)
+        }
+        let fallbackItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+        return (nil, fallbackItemId)
+    }
+
+    @inline(never)
+    private func restoreOptimisticEnrichState(
+        reportId: String,
+        backup: EnrichResearchOptimisticBackup
+    ) {
+        guard var current = whitePaperReports[reportId] else { return }
+        current.enrichStatus = backup.status
+        current.enrichStage = backup.stage
+        current.enrichError = backup.error
+        whitePaperReports[reportId] = current
+    }
+
+    @inline(never)
+    private func finalizeEnrichProjectResponse(
+        _ response: EnrichProjectResponse,
+        matchedItemId: String?,
+        isStandaloneBrief: Bool
+    ) {
+        let resolvedItemId = matchedItemId ?? resolveActionItemId(for: response.report)
+        let resolvedStandalone = resolvedItemId.map {
+            Self.isStandaloneArtifactReportId(response.report.id, itemId: $0)
+        } ?? isStandaloneBrief
+
+        applyUnifiedReportUpdate(response.report, itemId: resolvedItemId, isStandaloneBrief: resolvedStandalone)
+
+        let statusLower = response.status.lowercased()
+        if response.report.isEnrichingResearch || statusLower == "queued" || statusLower == "running" {
+            MeekerHaptics.lightTap()
+            showToast("Enriching project with grounded web research...")
+            startPollingEnrichResearch(
+                reportId: response.report.id,
+                itemId: resolvedItemId,
+                isStandaloneBrief: resolvedStandalone
+            )
+        } else if response.report.enrichStatus == "completed" || statusLower == "completed" {
+            MeekerHaptics.actionApproved()
+            showToast("Web research added to project!")
+        } else if response.report.enrichStatus == "failed" {
+            MeekerHaptics.warning()
+            showToast("Web enrichment failed: \(response.report.enrichError ?? "Unknown error")")
+        }
+    }
+
+    /// Enriches an existing project (such as a User-Sources-Only project) with grounded Google Search research.
+    func enrichProjectWithWebResearch(for reportId: String, instructions: String? = nil) async {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let optimisticSetup = applyOptimisticEnrichState(reportId: reportId)
+        let matchedItemId = optimisticSetup.matchedItemId
+        let isStandaloneBrief = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+
+        do {
+            let response = try await performAuthedCloudCall {
+                try await self.api.enrichProjectWithWebResearch(
+                    reportId: reportId,
+                    instructions: instructions
+                )
+            }
+            finalizeEnrichProjectResponse(
+                response,
+                matchedItemId: matchedItemId,
+                isStandaloneBrief: isStandaloneBrief
+            )
+        } catch {
+            if let backup = optimisticSetup.backup {
+                restoreOptimisticEnrichState(reportId: reportId, backup: backup)
+            }
+            MeekerHaptics.warning()
+            showToast("Could not enrich project: \(error.localizedDescription)")
+        }
+    }
+
+    private func startPollingEnrichResearch(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
+        enrichResearchPollTasks[reportId]?.cancel()
+        let bgKey = "meeker-enrich-\(reportId)"
+        beginManagedBackgroundTask(key: bgKey)
+        enrichResearchPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.enrichResearchPollTasks.removeValue(forKey: reportId)
+                self.endManagedBackgroundTask(key: bgKey)
+            }
+            let deadline = Date().addingTimeInterval(300)
+            while Date() < deadline {
+                if Task.isCancelled { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(3)))
+                if Task.isCancelled { return }
+                if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    self.applyUnifiedReportUpdate(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+
+                    if remote.enrichStatus == "completed" && !remote.isEnrichingResearch {
+                        MeekerHaptics.actionApproved()
+                        self.showToast("Web research added to project!")
+                        return
+                    }
+                    if remote.enrichStatus == "failed" {
+                        MeekerHaptics.warning()
+                        if let itemId {
+                            MeekerNotificationManager.shared.notifyJobFailed(
+                                title: "Web Enrichment Failed",
+                                detail: "\(remote.title): \(remote.enrichError ?? "Could not enrich project with web research.")",
+                                itemId: itemId,
+                                enabled: self.preferences.enableCompletionNotifications
+                            )
+                        }
+                        self.showToast("Web enrichment failed: \(remote.enrichError ?? "Unknown error")")
+                        return
+                    }
+                    if !remote.isEnrichingResearch {
+                        return
+                    }
+                } catch {
+                    // Keep polling through transient network hiccups
+                }
+            }
+        }
+    }
+
+    /// Moves `artifact.id` to the front of `recentOpenedArtifactIds` (deduped, max 16) and persists to `UserDefaults`.
+    func recordArtifactOpened(_ artifact: UnifiedArtifactDescriptor) {
+        let artifactId = artifact.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !artifactId.isEmpty else { return }
+        var updated = recentOpenedArtifactIds.filter { $0 != artifactId }
+        updated.insert(artifactId, at: 0)
+        if updated.count > Self.maxRecentOpenedArtifacts {
+            updated = Array(updated.prefix(Self.maxRecentOpenedArtifacts))
+        }
+        recentOpenedArtifactIds = updated
+        UserDefaults.standard.set(updated, forKey: Self.recentOpenedArtifactIdsKey)
+    }
+
+    private func pruneRecentOpenedArtifactIds(forReportIds reportIds: [String]) {
+        guard !recentOpenedArtifactIds.isEmpty, !reportIds.isEmpty else { return }
+        let prefixes = reportIds.map { "\($0)::" }
+        let filtered = recentOpenedArtifactIds.filter { id in
+            !prefixes.contains { id.hasPrefix($0) }
+        }
+        if filtered.count != recentOpenedArtifactIds.count {
+            recentOpenedArtifactIds = filtered
+            UserDefaults.standard.set(filtered, forKey: Self.recentOpenedArtifactIdsKey)
+        }
+    }
+
+    @inline(never)
+    private func singleReportUnifiedArtifacts(reportId: String) -> [UnifiedArtifactDescriptor] {
+        guard let report = whitePaperReports[reportId] else { return [] }
+        return report.unifiedArtifacts()
+    }
+
+    private func candidateReportIds(for item: ActionItem) -> [String] {
+        let safeId = item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        var rawIds: [String] = []
+        if let wpId = item.whitePaperId?.trimmingCharacters(in: .whitespacesAndNewlines), !wpId.isEmpty {
+            rawIds.append(wpId)
+        }
+        rawIds.append("wp_\(safeId)")
+        rawIds.append(Self.briefVideoReportId(for: item.id))
+        rawIds.append(Self.briefInfographicReportId(for: item.id))
+        rawIds.append(Self.briefSlidesReportId(for: item.id))
+        rawIds.append(Self.briefSheetReportId(for: item.id))
+
+        var seen = Set<String>()
+        var unique: [String] = []
+        unique.reserveCapacity(rawIds.count)
+        for id in rawIds where seen.insert(id).inserted {
+            unique.append(id)
+        }
+        return unique
+    }
+
+    /// Aggregates all rendered peer artifacts for a research project across its primary and standalone brief reports
+    /// using single-report `@inline(never)` leaf reads (zero multi-report stack frames).
+    @inline(never)
+    func unifiedArtifacts(for item: ActionItem) -> [UnifiedArtifactDescriptor] {
+        guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else {
+            return []
+        }
+        let reportIds = candidateReportIds(for: item)
+        var seenIds = Set<String>()
+        var presentKinds = Set<PeerArtifactKind>()
+        var collected: [UnifiedArtifactDescriptor] = []
+
+        for reportId in reportIds {
+            let descriptors = singleReportUnifiedArtifacts(reportId: reportId)
+            for descriptor in descriptors {
+                if seenIds.insert(descriptor.id).inserted {
+                    presentKinds.insert(descriptor.kind)
+                    collected.append(descriptor)
+                }
+            }
+        }
+
+        // Cold-boot fallback from ActionItem metadata only for artifact kinds not yet hydrated in whitePaperReports.
+        let primaryId = reportIds.first ?? "wp_\(item.id)"
+        let primaryReportHydrated = whitePaperReports.index(forKey: primaryId) != nil
+        if !presentKinds.contains(.whitePaper)
+            && !primaryReportHydrated
+            && item.hasCompletedWhitePaper
+            && (item.userSourceCount ?? 0) == 0 {
+            let wordCount = item.whitePaperWordCount ?? 0
+            let readMins = max(1, wordCount / 220)
+            let badge = wordCount > 0 ? "\(readMins) min" : PeerArtifactKind.whitePaper.shortLabel
+            let descriptor = UnifiedArtifactDescriptor(
+                id: UnifiedArtifactDescriptor.makeId(reportId: primaryId, kind: .whitePaper, variantId: "wpv_primary"),
+                reportId: primaryId,
+                actionItemId: item.id,
+                projectTitle: item.title,
+                kind: .whitePaper,
+                variantId: "wpv_primary",
+                title: item.title,
+                subtitle: PeerArtifactKind.whitePaper.displayName,
+                badge: badge,
+                createdAt: item.updatedAt
+            )
+            if seenIds.insert(descriptor.id).inserted {
+                collected.append(descriptor)
+            }
+        }
+        if !presentKinds.contains(.video) && item.hasCompletedVideo {
+            let vidReportId = item.whitePaperId ?? Self.briefVideoReportId(for: item.id)
+            let badge = item.formattedVideoDuration ?? item.videoMode?.shortName ?? PeerArtifactKind.video.shortLabel
+            let descriptor = UnifiedArtifactDescriptor(
+                id: UnifiedArtifactDescriptor.makeId(reportId: vidReportId, kind: .video, variantId: "video-main"),
+                reportId: vidReportId,
+                actionItemId: item.id,
+                projectTitle: item.title,
+                kind: .video,
+                variantId: "video-main",
+                title: item.title,
+                subtitle: item.videoMode?.displayName ?? PeerArtifactKind.video.displayName,
+                badge: badge,
+                externalURL: item.videoDriveUrl,
+                createdAt: item.updatedAt
+            )
+            if seenIds.insert(descriptor.id).inserted {
+                collected.append(descriptor)
+            }
+        }
+        if !presentKinds.contains(.parallaxStory) && item.hasCompletedParallaxStory {
+            let storyReportId = item.whitePaperId ?? Self.briefVideoReportId(for: item.id)
+            let descriptor = UnifiedArtifactDescriptor(
+                id: UnifiedArtifactDescriptor.makeId(reportId: storyReportId, kind: .parallaxStory, variantId: "story-main"),
+                reportId: storyReportId,
+                actionItemId: item.id,
+                projectTitle: item.title,
+                kind: .parallaxStory,
+                variantId: "story-main",
+                title: item.title,
+                subtitle: PeerArtifactKind.parallaxStory.displayName,
+                badge: "2.5D",
+                createdAt: item.updatedAt
+            )
+            if seenIds.insert(descriptor.id).inserted {
+                collected.append(descriptor)
+            }
+        }
+        if !presentKinds.contains(.audio) && item.hasCompletedFullAudio {
+            let format = item.fullAudioFormat ?? .audiobook
+            let badge = item.formattedFullAudioDuration ?? format.shortName
+            let descriptor = UnifiedArtifactDescriptor(
+                id: UnifiedArtifactDescriptor.makeId(reportId: primaryId, kind: .audio, variantId: "audio-main"),
+                reportId: primaryId,
+                actionItemId: item.id,
+                projectTitle: item.title,
+                kind: .audio,
+                variantId: "audio-main",
+                title: item.title,
+                subtitle: format.displayName,
+                badge: badge,
+                createdAt: item.updatedAt
+            )
+            if seenIds.insert(descriptor.id).inserted {
+                collected.append(descriptor)
+            }
+        }
+        if !presentKinds.contains(.infographic) && item.hasCompletedInfographic {
+            let infoReportId = item.whitePaperId ?? Self.briefInfographicReportId(for: item.id)
+            let orient = item.infographicOrientation ?? item.requestedInfographicOrientation ?? .portrait
+            let descriptor = UnifiedArtifactDescriptor(
+                id: UnifiedArtifactDescriptor.makeId(reportId: infoReportId, kind: .infographic, variantId: "info-main"),
+                reportId: infoReportId,
+                actionItemId: item.id,
+                projectTitle: item.title,
+                kind: .infographic,
+                variantId: "info-main",
+                title: item.title,
+                subtitle: orient.displayName,
+                badge: orient.shortName,
+                externalURL: item.infographicDriveUrl,
+                createdAt: item.updatedAt
+            )
+            if seenIds.insert(descriptor.id).inserted {
+                collected.append(descriptor)
+            }
+        }
+        if !presentKinds.contains(.slides) && item.hasCompletedGoogleSlides,
+           let slidesUrl = item.googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !slidesUrl.isEmpty {
+            let slidesReportId = item.whitePaperId ?? Self.briefSlidesReportId(for: item.id)
+            let badge = item.googleSlidesCount.map { "\($0) sl" } ?? PeerArtifactKind.slides.shortLabel
+            let descriptor = UnifiedArtifactDescriptor(
+                id: UnifiedArtifactDescriptor.makeId(reportId: slidesReportId, kind: .slides, variantId: "slides-main"),
+                reportId: slidesReportId,
+                actionItemId: item.id,
+                projectTitle: item.title,
+                kind: .slides,
+                variantId: "slides-main",
+                title: item.title,
+                subtitle: "Google Slides",
+                badge: badge,
+                externalURL: slidesUrl,
+                createdAt: item.updatedAt
+            )
+            if seenIds.insert(descriptor.id).inserted {
+                collected.append(descriptor)
+            }
+        }
+        if !presentKinds.contains(.googleDoc),
+           let docUrl = item.googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !docUrl.isEmpty {
+            let descriptor = UnifiedArtifactDescriptor(
+                id: UnifiedArtifactDescriptor.makeId(reportId: primaryId, kind: .googleDoc, variantId: "doc-main"),
+                reportId: primaryId,
+                actionItemId: item.id,
+                projectTitle: item.title,
+                kind: .googleDoc,
+                variantId: "doc-main",
+                title: item.title,
+                subtitle: "Google Docs",
+                badge: PeerArtifactKind.googleDoc.shortLabel,
+                externalURL: docUrl,
+                createdAt: item.updatedAt
+            )
+            if seenIds.insert(descriptor.id).inserted {
+                collected.append(descriptor)
+            }
+        }
+        if !presentKinds.contains(.googleSheet) && item.hasCompletedGoogleSheet,
+           let sheetUrl = item.googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sheetUrl.isEmpty {
+            let sheetReportId = item.whitePaperId ?? Self.briefSheetReportId(for: item.id)
+            let badge = item.googleSheetTabCount.map { $0 == 1 ? "1 tab" : "\($0) tabs" } ?? PeerArtifactKind.googleSheet.shortLabel
+            let descriptor = UnifiedArtifactDescriptor(
+                id: UnifiedArtifactDescriptor.makeId(reportId: sheetReportId, kind: .googleSheet, variantId: "sheet-main"),
+                reportId: sheetReportId,
+                actionItemId: item.id,
+                projectTitle: item.title,
+                kind: .googleSheet,
+                variantId: "sheet-main",
+                title: item.title,
+                subtitle: "Google Sheets",
+                badge: badge,
+                externalURL: sheetUrl,
+                createdAt: item.updatedAt
+            )
+            if seenIds.insert(descriptor.id).inserted {
+                collected.append(descriptor)
+            }
+        }
+
+        let keyed = collected.map { descriptor in
+            (
+                descriptor: descriptor,
+                parsedDate: DateFormatting.parseISO(descriptor.createdAt)
+            )
+        }
+        let sorted = keyed.sorted { lhs, rhs in
+            switch (lhs.parsedDate, rhs.parsedDate) {
+            case let (lDate?, rDate?) where lDate != rDate:
+                return lDate > rDate
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            default:
+                if lhs.descriptor.createdAt != rhs.descriptor.createdAt {
+                    return lhs.descriptor.createdAt > rhs.descriptor.createdAt
+                }
+                return lhs.descriptor.id < rhs.descriptor.id
+            }
+        }
+        return sorted.map(\.descriptor)
+    }
+
+    /// Gathers rendered peer artifacts across all cached projects using single-report `@inline(never)` reads,
+    /// ranking recently-opened artifacts first followed by newest `createdAt` descending.
+    @inline(never)
+    func recentUnifiedArtifacts(limit: Int = 8) -> [UnifiedArtifactDescriptor] {
+        guard limit > 0 else { return [] }
+        let reportIds = Array(whitePaperReports.keys)
+        var seenIds = Set<String>()
+        var collected: [UnifiedArtifactDescriptor] = []
+
+        for reportId in reportIds {
+            let descriptors = singleReportUnifiedArtifacts(reportId: reportId)
+            for descriptor in descriptors {
+                guard seenIds.insert(descriptor.id).inserted else { continue }
+                guard actionItem(forReportId: descriptor.reportId, fallbackActionItemId: descriptor.actionItemId) != nil else {
+                    continue
+                }
+                collected.append(descriptor)
+            }
+        }
+
+        var recentRank: [String: Int] = [:]
+        for (idx, id) in recentOpenedArtifactIds.enumerated() {
+            recentRank[id] = idx
+        }
+
+        let keyed = collected.map { descriptor in
+            (
+                descriptor: descriptor,
+                rank: recentRank[descriptor.id],
+                parsedDate: DateFormatting.parseISO(descriptor.createdAt)
+            )
+        }
+        let sorted = keyed.sorted { lhs, rhs in
+            switch (lhs.rank, rhs.rank) {
+            case let (lRank?, rRank?):
+                return lRank < rRank
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            case (.none, .none):
+                switch (lhs.parsedDate, rhs.parsedDate) {
+                case let (lDate?, rDate?) where lDate != rDate:
+                    return lDate > rDate
+                case (.some, .none):
+                    return true
+                case (.none, .some):
+                    return false
+                default:
+                    if lhs.descriptor.createdAt != rhs.descriptor.createdAt {
+                        return lhs.descriptor.createdAt > rhs.descriptor.createdAt
+                    }
+                    return lhs.descriptor.id < rhs.descriptor.id
+                }
+            }
+        }
+        return Array(sorted.prefix(limit).map(\.descriptor))
+    }
+
+    /// Resolves the live (non-dismissed, non-undone) `ActionItem` owning a given report ID.
+    func actionItem(forReportId reportId: String, fallbackActionItemId: String) -> ActionItem? {
+        let activeItems = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
+        let trimmedFallback = fallbackActionItemId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedFallback.isEmpty,
+           let direct = activeItems.first(where: { $0.id == trimmedFallback }) {
+            return direct
+        }
+        if let byPrimary = activeItems.first(where: { $0.whitePaperId == reportId }) {
+            return byPrimary
+        }
+        return activeItems.first { item in
+            let safeId = item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+            return "wp_\(safeId)" == reportId
+                || Self.briefVideoReportId(for: item.id) == reportId
+                || Self.briefInfographicReportId(for: item.id) == reportId
+                || Self.briefSlidesReportId(for: item.id) == reportId
+                || Self.briefSheetReportId(for: item.id) == reportId
+        }
+    }
+
+    /// Compact single-report origin badge lookup so SwiftUI cards never hold a `WhitePaperReport` local.
+    @inline(never)
+    func projectOriginBadge(for item: ActionItem) -> (label: String, isUserSourcesOnly: Bool)? {
+        guard item.kind == .searchQuery else { return nil }
+        let safeId = item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        let primaryId = item.whitePaperId ?? "wp_\(safeId)"
+        if let report = whitePaperReports[primaryId] {
+            let origin = report.effectiveOriginKind
+            let userCount = max(report.userSources?.count ?? 0, item.userSourceCount ?? 0)
+            switch origin {
+            case .userSources:
+                return ("USER SOURCES ONLY", true)
+            case .hybrid:
+                if userCount > 0 {
+                    let noun = userCount == 1 ? "SOURCE" : "SOURCES"
+                    return ("RESEARCH + \(userCount) \(noun)", false)
+                }
+                return ("RESEARCH + SOURCES", false)
+            case .webResearch:
+                return ("WEB RESEARCH", false)
+            }
+        }
+        let userCount = item.userSourceCount ?? 0
+        let webCount = item.sources?.count ?? 0
+        if userCount > 0 && webCount == 0 {
+            return ("USER SOURCES ONLY", true)
+        }
+        if userCount > 0 && webCount > 0 {
+            let noun = userCount == 1 ? "SOURCE" : "SOURCES"
+            return ("RESEARCH + \(userCount) \(noun)", false)
+        }
+        return ("WEB RESEARCH", false)
+    }
+
+    @inline(never)
+    private func singleReportRunningJobBanner(reportId: String) -> ResearchJobBannerInfo? {
+        guard let report = whitePaperReports[reportId] else { return nil }
+        if report.isWhitePaperVariantRunning {
+            return ResearchJobBannerInfo(
+                kind: .whitePaper,
+                stage: report.whitePaperVariantStage ?? "Authoring White Paper...",
+                subtitle: "Crafting in White Paper Studio — tap to view live progress.",
+                progress: report.whitePaperVariantProgress
+            )
+        }
+        if report.isEnrichingResearch {
+            return ResearchJobBannerInfo(
+                kind: .enrichResearch,
+                stage: report.enrichStage ?? "Enriching with Google Search...",
+                subtitle: "Adding grounded web sources — tap to view live progress.",
+                progress: nil
+            )
+        }
+        if report.isParallaxStoryRunning {
+            return ResearchJobBannerInfo(
+                kind: .parallaxStory,
+                stage: report.parallaxStoryStage ?? "Rendering 2.5D Story...",
+                subtitle: "Building in 2.5D Story Studio — tap to view live progress.",
+                progress: report.parallaxStoryProgress
+            )
+        }
+        if report.isGeneratingVideo {
+            return ResearchJobBannerInfo(
+                kind: .video,
+                stage: report.videoStage ?? "Rendering Video Overview...",
+                subtitle: "Producing in Video Studio — tap to view live progress.",
+                progress: report.videoProgress
+            )
+        }
+        if report.isGeneratingInfographic {
+            return ResearchJobBannerInfo(
+                kind: .infographic,
+                stage: report.infographicStage ?? "Designing 4K infographic...",
+                subtitle: "Rendering in Infographic Studio — tap to view live progress.",
+                progress: report.infographicProgress
+            )
+        }
+        if report.isGeneratingGoogleSlides {
+            return ResearchJobBannerInfo(
+                kind: .slides,
+                stage: report.googleSlidesStage ?? "Designing Google Slides deck...",
+                subtitle: "Building in Google Slides Studio — tap to view live progress.",
+                progress: report.googleSlidesProgress
+            )
+        }
+        if report.isGeneratingGoogleSheet {
+            return ResearchJobBannerInfo(
+                kind: .sheet,
+                stage: report.googleSheetStage ?? "Building Google Sheet workbook...",
+                subtitle: "Building in Google Sheets Studio — tap to view live progress.",
+                progress: report.googleSheetProgress
+            )
+        }
+        if report.isGeneratingFullAudio {
+            let isPodcast = report.fullAudioFormat == .podcast
+            return ResearchJobBannerInfo(
+                kind: .audio,
+                stage: isPodcast ? "Recording 2-Host Podcast..." : "Narrating Studio Audiobook...",
+                subtitle: "Rendering in Audio Studio — tap to view live progress.",
+                progress: report.fullAudioProgress
+            )
+        }
+        return nil
+    }
+
+    /// Compact single-report active job lookup for SwiftUI cards (zero `WhitePaperReport` locals in Views).
+    @inline(never)
+    func activeResearchJobBanner(for item: ActionItem) -> ResearchJobBannerInfo? {
+        guard item.kind == .searchQuery else { return nil }
+        if item.isBackgroundResearching {
+            return ResearchJobBannerInfo(
+                kind: .webResearch,
+                stage: item.whitePaperStage ?? "Researching with Google Search...",
+                subtitle: "Running in the cloud — tap to view live progress.",
+                progress: nil
+            )
+        }
+        if item.isWhitePaperGenerating {
+            return ResearchJobBannerInfo(
+                kind: .whitePaper,
+                stage: item.whitePaperStage ?? "Authoring White Paper...",
+                subtitle: "Running in the cloud — tap to view live progress.",
+                progress: item.whitePaperProgress
+            )
+        }
+        for reportId in candidateReportIds(for: item) {
+            if let banner = singleReportRunningJobBanner(reportId: reportId) {
+                return banner
+            }
+        }
+        if item.isGeneratingParallaxStory {
+            return ResearchJobBannerInfo(
+                kind: .parallaxStory,
+                stage: "Rendering 2.5D Story...",
+                subtitle: "Building in 2.5D Story Studio — tap to view live progress.",
+                progress: nil
+            )
+        }
+        if item.isGeneratingVideo {
+            return ResearchJobBannerInfo(
+                kind: .video,
+                stage: "Rendering Video Overview...",
+                subtitle: "Producing in Video Studio — tap to view live progress.",
+                progress: item.videoProgress
+            )
+        }
+        if item.isGeneratingInfographic {
+            return ResearchJobBannerInfo(
+                kind: .infographic,
+                stage: "Designing 4K infographic...",
+                subtitle: "Rendering in Infographic Studio — tap to view live progress.",
+                progress: item.infographicProgress
+            )
+        }
+        if item.isGeneratingGoogleSlides {
+            return ResearchJobBannerInfo(
+                kind: .slides,
+                stage: "Designing Google Slides deck...",
+                subtitle: "Building in Google Slides Studio — tap to view live progress.",
+                progress: item.googleSlidesProgress
+            )
+        }
+        if item.isGeneratingGoogleSheet {
+            return ResearchJobBannerInfo(
+                kind: .sheet,
+                stage: "Building Google Sheet workbook...",
+                subtitle: "Building in Google Sheets Studio — tap to view live progress.",
+                progress: item.googleSheetProgress
+            )
+        }
+        if item.isGeneratingFullAudio {
+            let isPodcast = item.fullAudioFormat == .podcast
+            return ResearchJobBannerInfo(
+                kind: .audio,
+                stage: isPodcast ? "Recording 2-Host Podcast..." : "Narrating Studio Audiobook...",
+                subtitle: "Rendering in Audio Studio — tap to view live progress.",
+                progress: item.fullAudioProgress
+            )
+        }
+        return nil
+    }
+
+    @inline(never)
+    private func singleReportAsset(reportId: String, assetId: String) -> WhitePaperAsset? {
+        guard let report = whitePaperReports[reportId] else { return nil }
+        return report.assets.first(where: { $0.id == assetId })
+    }
+
+    @inline(never)
+    func inferArtifactKindForThumbnail(reportId: String, assetId: String) -> PeerArtifactKind {
+        let trimmed = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let report = whitePaperReports[reportId] else {
+            return .video
+        }
+        let stories = report.parallaxStoryVariants ?? []
+        for story in stories {
+            if story.thumbnailAssetId == trimmed {
+                return .parallaxStory
+            }
+            if story.scenes.contains(where: {
+                $0.sceneAssetId == trimmed || $0.midAssetId == trimmed || $0.nearAssetId == trimmed
+            }) {
+                return .parallaxStory
+            }
+        }
+        let infographics = report.infographicVariants ?? []
+        if report.infographicAssetId == trimmed || infographics.contains(where: { $0.assetId == trimmed }) {
+            return .infographic
+        }
+        if report.assets.contains(where: { $0.id == trimmed }) {
+            return .whitePaper
+        }
+        return .video
+    }
+
+    /// Loads a thumbnail `UIImage` for any peer artifact kind, routing cleanly to existing image/layer caches.
+    @inline(never)
+    func loadUnifiedArtifactThumbnail(
+        reportId: String,
+        assetId: String,
+        kind: PeerArtifactKind
+    ) async -> UIImage? {
+        let trimmedAssetId = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch kind {
+        case .parallaxStory:
+            guard !trimmedAssetId.isEmpty else { return nil }
+            return await loadParallaxStoryThumbnail(reportId: reportId, assetId: trimmedAssetId)
+
+        case .video:
+            guard let data = try? await loadVideoThumbnailData(
+                reportId: reportId,
+                assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId
+            ) else {
+                return nil
+            }
+            return UIImage(data: data)
+
+        case .infographic:
+            guard let data = try? await loadInfographicImageData(
+                reportId: reportId,
+                assetId: trimmedAssetId.isEmpty ? nil : trimmedAssetId
+            ) else {
+                return nil
+            }
+            return UIImage(data: data)
+
+        case .whitePaper:
+            guard !trimmedAssetId.isEmpty else { return nil }
+            let cacheKey = "\(reportId)::\(trimmedAssetId)"
+            if let mem = whitePaperAssetPayloads[cacheKey], let image = UIImage(data: mem.data) {
+                return image
+            }
+            let assetMeta = singleReportAsset(reportId: reportId, assetId: trimmedAssetId)
+            if let assetMeta,
+               let disk = wpCache.loadAsset(reportId: reportId, asset: assetMeta),
+               let image = UIImage(data: disk.data) {
+                whitePaperAssetPayloads[cacheKey] = disk
+                return image
+            }
+            await ensureFirebaseAuthSession()
+            do {
+                let fetched = try await performAuthedCloudCall {
+                    try await self.api.fetchWhitePaperAssetData(reportId: reportId, assetId: trimmedAssetId)
+                }
+                guard !fetched.data.isEmpty, let image = UIImage(data: fetched.data) else { return nil }
+                let payload = WhitePaperAssetPayload(mimeType: fetched.contentType, data: fetched.data)
+                whitePaperAssetPayloads[cacheKey] = payload
+                if let assetMeta {
+                    wpCache.saveAsset(reportId: reportId, asset: assetMeta, data: fetched.data, mimeType: fetched.contentType)
+                }
+                return image
+            } catch {
+                return nil
+            }
+
+        case .audio, .slides, .googleDoc, .googleSheet:
+            return nil
+        }
+    }
+
+    /// Convenience helper for shelf callbacks that receive `(reportId, assetId)` without an explicit `PeerArtifactKind`.
+    @inline(never)
+    func loadUnifiedArtifactThumbnail(
+        reportId: String,
+        assetId: String,
+        inferredFrom artifacts: [UnifiedArtifactDescriptor]
+    ) async -> UIImage? {
+        let kind = artifacts.first(where: {
+            $0.reportId == reportId && $0.thumbnailAssetId == assetId
+        })?.kind ?? inferArtifactKindForThumbnail(reportId: reportId, assetId: assetId)
+        return await loadUnifiedArtifactThumbnail(reportId: reportId, assetId: assetId, kind: kind)
+    }
+
+    /// Exports a quick PDF for a Research `ActionItem` without holding `WhitePaperReport` inside SwiftUI card views.
+    @inline(never)
+    func exportQuickPDFForActionItem(_ item: ActionItem) async -> URL? {
+        let style = preferences.reportStyle
+        let wp = await ensureWhitePaperHydratedForExport(for: item)
+        prefetchResearchAudio(for: item, whitePaper: wp)
+        if let wp {
+            let assets = cachedAssetMap(for: wp)
+            return try? await ResearchPDFExporter.exportWhitePaperPDF(
+                report: wp,
+                assetsByFileName: assets,
+                style: style
+            )
+        }
+        return try? ResearchPDFExporter.exportPDF(for: item, style: style)
     }
 
     /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
@@ -8027,6 +9254,12 @@ final class MeekerAppModel {
         parallaxStoryThumbnailCache.removeAll()
         parallaxStoryPollTasks.values.forEach { $0.cancel() }
         parallaxStoryPollTasks.removeAll()
+        whitePaperVariantPollTasks.values.forEach { $0.cancel() }
+        whitePaperVariantPollTasks.removeAll()
+        enrichResearchPollTasks.values.forEach { $0.cancel() }
+        enrichResearchPollTasks.removeAll()
+        recentOpenedArtifactIds = []
+        UserDefaults.standard.removeObject(forKey: Self.recentOpenedArtifactIdsKey)
         try? FileManager.default.removeItem(at: videoMediaDirectoryURL())
         try? FileManager.default.removeItem(at: videoThumbnailDirectoryURL())
         dailyBriefing = nil
@@ -8433,16 +9666,21 @@ final class MeekerAppModel {
                 }
             }
         }
-        for reportId in whitePaperReports.keys where parallaxStoryPollTasks[reportId] == nil {
-            if reportIsParallaxStoryRunning(id: reportId) {
-                let matchedItemId = actionItems.first(where: {
-                    $0.whitePaperId == reportId
-                        || Self.briefVideoReportId(for: $0.id) == reportId
-                        || Self.briefInfographicReportId(for: $0.id) == reportId
-                        || Self.briefSlidesReportId(for: $0.id) == reportId
-                })?.id
+        for reportId in Array(whitePaperReports.keys) {
+            if parallaxStoryPollTasks[reportId] == nil && reportIsParallaxStoryRunning(id: reportId) {
+                let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
                 let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
                 startPollingParallaxStory(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
+            }
+            if whitePaperVariantPollTasks[reportId] == nil && reportIsWhitePaperVariantRunning(id: reportId) {
+                let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+                let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+                startPollingWhitePaperVariant(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
+            }
+            if enrichResearchPollTasks[reportId] == nil && reportIsEnrichingResearch(id: reportId) {
+                let matchedItemId = actionItem(forReportId: reportId, fallbackActionItemId: "")?.id
+                let isStandalone = matchedItemId.map { Self.isStandaloneArtifactReportId(reportId, itemId: $0) } ?? false
+                startPollingEnrichResearch(reportId: reportId, itemId: matchedItemId, isStandaloneBrief: isStandalone)
             }
         }
     }
@@ -8510,7 +9748,9 @@ final class MeekerAppModel {
         if item.status == .dismissed || item.status == .undone {
             liveResearchPollTasks[item.id]?.cancel()
             liveResearchPollTasks.removeValue(forKey: item.id)
+            var dismissedIds: [String] = []
             if let wpId = item.whitePaperId {
+                dismissedIds.append(wpId)
                 infographicPollTasks[wpId]?.cancel()
                 infographicPollTasks.removeValue(forKey: wpId)
                 videoPollTasks[wpId]?.cancel()
@@ -8518,18 +9758,33 @@ final class MeekerAppModel {
                 invalidateAllCachedVideos(for: wpId)
                 parallaxStoryPollTasks[wpId]?.cancel()
                 parallaxStoryPollTasks.removeValue(forKey: wpId)
+                whitePaperVariantPollTasks[wpId]?.cancel()
+                whitePaperVariantPollTasks.removeValue(forKey: wpId)
+                enrichResearchPollTasks[wpId]?.cancel()
+                enrichResearchPollTasks.removeValue(forKey: wpId)
             }
             let briefInfoId = Self.briefInfographicReportId(for: item.id)
+            dismissedIds.append(briefInfoId)
             infographicPollTasks[briefInfoId]?.cancel()
             infographicPollTasks.removeValue(forKey: briefInfoId)
             parallaxStoryPollTasks[briefInfoId]?.cancel()
             parallaxStoryPollTasks.removeValue(forKey: briefInfoId)
+            whitePaperVariantPollTasks[briefInfoId]?.cancel()
+            whitePaperVariantPollTasks.removeValue(forKey: briefInfoId)
+            enrichResearchPollTasks[briefInfoId]?.cancel()
+            enrichResearchPollTasks.removeValue(forKey: briefInfoId)
             let briefVideoId = Self.briefVideoReportId(for: item.id)
+            dismissedIds.append(briefVideoId)
             videoPollTasks[briefVideoId]?.cancel()
             videoPollTasks.removeValue(forKey: briefVideoId)
             parallaxStoryPollTasks[briefVideoId]?.cancel()
             parallaxStoryPollTasks.removeValue(forKey: briefVideoId)
+            whitePaperVariantPollTasks[briefVideoId]?.cancel()
+            whitePaperVariantPollTasks.removeValue(forKey: briefVideoId)
+            enrichResearchPollTasks[briefVideoId]?.cancel()
+            enrichResearchPollTasks.removeValue(forKey: briefVideoId)
             invalidateAllCachedVideos(for: briefVideoId)
+            pruneRecentOpenedArtifactIds(forReportIds: dismissedIds)
             if activeFocusSession?.itemId == item.id {
                 activeFocusSession = nil
             }

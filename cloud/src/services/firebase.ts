@@ -479,6 +479,16 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "createdAt",
   "wordCount",
   "estimatedReadMinutes",
+  "originKind",
+  "whitePaperVariants",
+  "whitePaperActiveVariantId",
+  "whitePaperVariantStatus",
+  "whitePaperVariantProgress",
+  "whitePaperVariantStage",
+  "whitePaperVariantError",
+  "enrichStatus",
+  "enrichStage",
+  "enrichError",
   "googleDocUrl",
   "googleDocThemeId",
   "googleDocVariants",
@@ -2490,6 +2500,28 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         createdAt: "2026-12-15T12:00:00.000Z",
       }],
       exportedParallaxStoryAt: "2026-12-15T12:01:00.000Z",
+      originKind: "hybrid",
+      whitePaperVariants: [{
+        id: "wpv_1",
+        title: "Solid-State Batteries Executive Edition",
+        subtitle: "Boardroom synthesis",
+        abstract: "Commercial solid-state cells hit 450 Wh/kg.",
+        style: "consulting",
+        editorialVoice: "briefer",
+        visualThemeId: "executive_summary",
+        visualThemeName: "Executive Summary",
+        lengthPreset: "brief",
+        wordCount: 1540,
+        estimatedReadMinutes: 7,
+        markdownAssetId: "wp-md-wpv_1",
+        createdAt: "2026-12-15T12:05:00.000Z",
+      }],
+      whitePaperActiveVariantId: "wpv_1",
+      whitePaperVariantStatus: "completed",
+      whitePaperVariantProgress: 100,
+      whitePaperVariantStage: "Executive white paper ready",
+      enrichStatus: "completed",
+      enrichStage: "Enriched with 8 verified web sources",
     };
     await store.upsertWhitePaperReport(richReport);
     const summaries = await store.listWhitePaperReportArtifactSummaries("u_proj", 10);
@@ -2530,6 +2562,14 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(proj.parallaxStoryActiveVariantId, "ps_1");
     assert.equal(proj.parallaxStoryVariants?.length, 1);
     assert.equal(proj.exportedParallaxStoryAt, "2026-12-15T12:01:00.000Z");
+    assert.equal(proj.originKind, "hybrid");
+    assert.equal(proj.whitePaperVariants?.length, 1);
+    assert.equal(proj.whitePaperActiveVariantId, "wpv_1");
+    assert.equal(proj.whitePaperVariantStatus, "completed");
+    assert.equal(proj.whitePaperVariantProgress, 100);
+    assert.equal(proj.whitePaperVariantStage, "Executive white paper ready");
+    assert.equal(proj.enrichStatus, "completed");
+    assert.equal(proj.enrichStage, "Enriched with 8 verified web sources");
 
     // Projected summaries hydrate ActionItemRecord cleanly across every artifact modality
     const [hydratedFromSummary] = hydrateResearchArtifacts(

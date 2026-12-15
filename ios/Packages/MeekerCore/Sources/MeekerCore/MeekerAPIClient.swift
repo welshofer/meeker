@@ -1322,6 +1322,77 @@ public struct MeekerAPIClient: Sendable {
         return try await performDataGet(req, defaultErrorMessage: "Could not download parallax story layer")
     }
 
+    // MARK: - Unified White Paper Variants & Project Enrichment (v2.8.0)
+
+    /// Authors (or retrieves a cached) White Paper variant from a project's unified knowledge base.
+    public func generateWhitePaperVariant(
+        reportId: String,
+        style: String? = nil,
+        editorialVoice: String? = nil,
+        visualThemeId: String? = nil,
+        lengthPreset: String? = nil,
+        instructions: String? = nil,
+        forceRegenerate: Bool = false
+    ) async throws -> WhitePaperVariantGenerateResponse {
+        struct Req: Encodable {
+            let style: String?
+            let editorialVoice: String?
+            let visualThemeId: String?
+            let lengthPreset: String?
+            let instructions: String?
+            let forceRegenerate: Bool
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                style: cleanOptionalString(style),
+                editorialVoice: cleanOptionalString(editorialVoice),
+                visualThemeId: cleanOptionalString(visualThemeId),
+                lengthPreset: cleanOptionalString(lengthPreset),
+                instructions: cleanOptionalString(instructions),
+                forceRegenerate: forceRegenerate
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/whitepaper-variant",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: WhitePaperVariantGenerateResponse.self)
+    }
+
+    /// Fetches the rendered Markdown (and optional HTML) content for a specific White Paper variant.
+    public func fetchWhitePaperVariantContent(
+        reportId: String,
+        variantId: String
+    ) async throws -> WhitePaperVariantContentResponse {
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/whitepaper-variant/\(encodePathSegment(variantId))",
+            timeout: 45
+        )
+        return try await perform(req, as: WhitePaperVariantContentResponse.self)
+    }
+
+    /// Enriches an existing project (e.g. a BYOS user-sources project) with grounded web research.
+    public func enrichProjectWithWebResearch(
+        reportId: String,
+        instructions: String? = nil
+    ) async throws -> EnrichProjectResponse {
+        struct Req: Encodable {
+            let instructions: String?
+        }
+        let body = try JSONEncoder().encode(
+            Req(instructions: cleanOptionalString(instructions))
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/enrich-research",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: EnrichProjectResponse.self)
+    }
+
     // MARK: - Bring Your Own Sources (BYOS)
 
     /// Ingests an external source (URL, YouTube video, PDF, image, pasted text, or Markdown)
