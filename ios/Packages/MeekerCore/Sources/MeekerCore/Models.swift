@@ -221,11 +221,208 @@ public enum WhitePaperSheetStatus: String, Codable, Hashable, Sendable {
     }
 }
 
+public enum EditorialVoice: String, Codable, CaseIterable, Sendable, Identifiable {
+    case briefer
+    case `operator`
+    case analyst
+    case scholar
+    case narrator
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .briefer: return "Executive Briefer"
+        case .operator: return "Plain-Spoken Operator"
+        case .analyst: return "Skeptical Analyst"
+        case .scholar: return "Academic Survey"
+        case .narrator: return "Explanatory Narrator"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .briefer: return "Briefer"
+        case .operator: return "Operator"
+        case .analyst: return "Analyst"
+        case .scholar: return "Academic"
+        case .narrator: return "Narrator"
+        }
+    }
+
+    public var tagline: String {
+        switch self {
+        case .briefer: return "Answer-first boardroom synthesis & clear trade-offs"
+        case .operator: return "Direct, practical prose with zero consultant fluff"
+        case .analyst: return "Evidence-first scrutiny that surfaces weak claims"
+        case .scholar: return "Methodical literature synthesis with balanced sourcing"
+        case .narrator: return "Vivid, clear teaching prose for broader audiences"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .briefer: return "briefcase.fill"
+        case .operator: return "wrench.and.screwdriver.fill"
+        case .analyst: return "magnifyingglass.circle.fill"
+        case .scholar: return "graduationcap.fill"
+        case .narrator: return "book.pages.fill"
+        }
+    }
+}
+
+public enum InfographicOrientation: String, Codable, CaseIterable, Sendable, Identifiable {
+    case portrait
+    case landscape
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .portrait: return "Portrait (3:4)"
+        case .landscape: return "Landscape (16:9)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .portrait: return "Portrait"
+        case .landscape: return "Landscape"
+        }
+    }
+
+    public var aspectRatio: Double {
+        switch self {
+        case .portrait: return 3.0 / 4.0
+        case .landscape: return 16.0 / 9.0
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .portrait: return "rectangle.portrait.fill"
+        case .landscape: return "rectangle.fill"
+        }
+    }
+}
+
+public enum WhitePaperInfographicStatus: String, Codable, Hashable, Sendable {
+    case queued
+    case researching
+    case planning
+    case rendering
+    case completed
+    case failed
+
+    public var isInProgress: Bool {
+        switch self {
+        case .queued, .researching, .planning, .rendering: return true
+        case .completed, .failed: return false
+        }
+    }
+}
+
+public enum AudioProductionFormat: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case audiobook
+    case podcast
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .audiobook: return "Audiobook"
+        case .podcast: return "2-Host Podcast"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .audiobook: return "Audiobook"
+        case .podcast: return "Podcast"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .audiobook: return "waveform.circle.fill"
+        case .podcast: return "person.2.wave.2.fill"
+        }
+    }
+}
+
+public enum PodcastStyle: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case conversational
+    case educational
+    case interview
+    case storytelling
+    case debate
+    case newscast
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .conversational: return "Conversational"
+        case .educational: return "Educational"
+        case .interview: return "Interview"
+        case .storytelling: return "Storytelling"
+        case .debate: return "Debate"
+        case .newscast: return "Newscast"
+        }
+    }
+}
+
+public enum SlideCritiquePreset: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case counterNarrative = "counter_narrative"
+    case throughline
+    case beliefShift = "belief_shift"
+    case coldOpen = "cold_open"
+    case timing
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .counterNarrative: return "Stress-Test Objections"
+        case .throughline: return "Throughline Check"
+        case .beliefShift: return "Belief-Shift Map"
+        case .coldOpen: return "Sharper Cold Open"
+        case .timing: return "Speaking Timing"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .counterNarrative: return "shield.lefthalf.filled"
+        case .throughline: return "point.topleft.down.to.point.bottomright.curvepath.fill"
+        case .beliefShift: return "arrow.triangle.swap"
+        case .coldOpen: return "bolt.horizontal.fill"
+        case .timing: return "stopwatch.fill"
+        }
+    }
+
+    public var refinementPrompt: String {
+        switch self {
+        case .counterNarrative:
+            return "Stress-test this deck from the perspective of a skeptical audience member: sharpen weak claims, surface the biggest objection and rebut it with grounded evidence from the research, and tighten speaker notes to handle tough Q&A."
+        case .throughline:
+            return "Audit the narrative throughline from Slide 1 to the closing slide: eliminate any filler or tangent slides ('narrative deserts'), sharpen every slide headline so reading headlines alone tells the complete story, and improve transitions."
+        case .beliefShift:
+            return "Strengthen the persuasion arc: make the opening status-quo tension unmistakable, clarify the turning point, quantify the stakes, and end with concrete, memorable next steps tailored to the audience."
+        case .coldOpen:
+            return "Upgrade the opening two slides with a sharper cold open — lead with a surprising grounded fact or concrete tension instead of generic agenda framing, and ensure the opening speaker notes hook the room in 20 seconds."
+        case .timing:
+            return "Tighten word counts across every dense slide for crisp 45–60 second delivery per slide, move secondary nuances cleanly into speakerNotes, and add clear pacing cues."
+        }
+    }
+}
+
 public enum RequestedArtifactKind: String, Codable, Hashable, Sendable {
     case research
     case whitepaper
     case slides
     case sheet
+    case infographic
 }
 
 public struct ReminderListDescriptor: Codable, Hashable, Sendable {
@@ -372,6 +569,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var sources: [GroundingSource]
     public var assets: [WhitePaperAsset]
     public var style: ReportStyle
+    public var editorialVoice: EditorialVoice?
+    public var citationCoverage: Double?
+    public var qualityScore: Int?
     public var engine: String
     public var status: WhitePaperJobStatus
     public var stageLabel: String
@@ -395,6 +595,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var googleSlidesProgress: Int?
     public var googleSlidesStage: String?
     public var googleSlidesError: String?
+    public var narrativeArcName: String?
+    public var narrativeArcReasoning: String?
+    public var editorialScoreSummary: String?
     public var exportedToSlidesAt: String?
     public var googleSheetId: String?
     public var googleSheetUrl: String?
@@ -407,6 +610,17 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var googleSheetStage: String?
     public var googleSheetError: String?
     public var exportedToSheetAt: String?
+    public var infographicStatus: WhitePaperInfographicStatus?
+    public var infographicProgress: Int?
+    public var infographicStage: String?
+    public var infographicOrientation: InfographicOrientation?
+    public var infographicStyle: ReportStyle?
+    public var infographicAssetId: String?
+    public var infographicTitle: String?
+    public var infographicCaption: String?
+    public var infographicDriveUrl: String?
+    public var infographicError: String?
+    public var exportedInfographicAt: String?
     public var shareToken: String?
     public var shareUrl: String?
     public var shareExpiresAt: String?
@@ -419,6 +633,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var fullAudioDurationSeconds: Int?
     public var fullAudioByteSize: Int?
     public var fullAudioVoiceName: String?
+    public var fullAudioFormat: AudioProductionFormat?
+    public var fullAudioPodcastStyle: PodcastStyle?
+    public var fullAudioCohostVoiceName: String?
     public var fullAudioError: String?
     public var error: String?
     public var createdAt: String
@@ -437,6 +654,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         sources: [GroundingSource] = [],
         assets: [WhitePaperAsset] = [],
         style: ReportStyle = .editorial,
+        editorialVoice: EditorialVoice? = nil,
+        citationCoverage: Double? = nil,
+        qualityScore: Int? = nil,
         engine: String = "vertex-adk-multi-agent",
         status: WhitePaperJobStatus = .queued,
         stageLabel: String = "Queued...",
@@ -460,6 +680,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         googleSlidesProgress: Int? = nil,
         googleSlidesStage: String? = nil,
         googleSlidesError: String? = nil,
+        narrativeArcName: String? = nil,
+        narrativeArcReasoning: String? = nil,
+        editorialScoreSummary: String? = nil,
         exportedToSlidesAt: String? = nil,
         googleSheetId: String? = nil,
         googleSheetUrl: String? = nil,
@@ -472,6 +695,17 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         googleSheetStage: String? = nil,
         googleSheetError: String? = nil,
         exportedToSheetAt: String? = nil,
+        infographicStatus: WhitePaperInfographicStatus? = nil,
+        infographicProgress: Int? = nil,
+        infographicStage: String? = nil,
+        infographicOrientation: InfographicOrientation? = nil,
+        infographicStyle: ReportStyle? = nil,
+        infographicAssetId: String? = nil,
+        infographicTitle: String? = nil,
+        infographicCaption: String? = nil,
+        infographicDriveUrl: String? = nil,
+        infographicError: String? = nil,
+        exportedInfographicAt: String? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
@@ -484,6 +718,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         fullAudioDurationSeconds: Int? = nil,
         fullAudioByteSize: Int? = nil,
         fullAudioVoiceName: String? = nil,
+        fullAudioFormat: AudioProductionFormat? = nil,
+        fullAudioPodcastStyle: PodcastStyle? = nil,
+        fullAudioCohostVoiceName: String? = nil,
         fullAudioError: String? = nil,
         error: String? = nil,
         createdAt: String = ISO8601DateFormatter().string(from: Date()),
@@ -501,6 +738,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.sources = sources
         self.assets = assets
         self.style = style
+        self.editorialVoice = editorialVoice
+        self.citationCoverage = citationCoverage
+        self.qualityScore = qualityScore
         self.engine = engine
         self.status = status
         self.stageLabel = stageLabel
@@ -524,6 +764,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.googleSlidesProgress = googleSlidesProgress
         self.googleSlidesStage = googleSlidesStage
         self.googleSlidesError = googleSlidesError
+        self.narrativeArcName = narrativeArcName
+        self.narrativeArcReasoning = narrativeArcReasoning
+        self.editorialScoreSummary = editorialScoreSummary
         self.exportedToSlidesAt = exportedToSlidesAt
         self.googleSheetId = googleSheetId
         self.googleSheetUrl = googleSheetUrl
@@ -536,6 +779,17 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.googleSheetStage = googleSheetStage
         self.googleSheetError = googleSheetError
         self.exportedToSheetAt = exportedToSheetAt
+        self.infographicStatus = infographicStatus
+        self.infographicProgress = infographicProgress
+        self.infographicStage = infographicStage
+        self.infographicOrientation = infographicOrientation
+        self.infographicStyle = infographicStyle
+        self.infographicAssetId = infographicAssetId
+        self.infographicTitle = infographicTitle
+        self.infographicCaption = infographicCaption
+        self.infographicDriveUrl = infographicDriveUrl
+        self.infographicError = infographicError
+        self.exportedInfographicAt = exportedInfographicAt
         self.shareToken = shareToken
         self.shareUrl = shareUrl
         self.shareExpiresAt = shareExpiresAt
@@ -548,6 +802,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.fullAudioDurationSeconds = fullAudioDurationSeconds
         self.fullAudioByteSize = fullAudioByteSize
         self.fullAudioVoiceName = fullAudioVoiceName
+        self.fullAudioFormat = fullAudioFormat
+        self.fullAudioPodcastStyle = fullAudioPodcastStyle
+        self.fullAudioCohostVoiceName = fullAudioCohostVoiceName
         self.fullAudioError = fullAudioError
         self.error = error
         self.createdAt = createdAt
@@ -584,6 +841,14 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
 
     public var isGeneratingGoogleSheet: Bool {
         googleSheetStatus?.isInProgress == true
+    }
+
+    public var hasCompletedInfographic: Bool {
+        infographicStatus == .completed && (infographicAssetId?.isEmpty == false)
+    }
+
+    public var isGeneratingInfographic: Bool {
+        infographicStatus?.isInProgress == true
     }
 
     public var formattedFullAudioDuration: String? {
@@ -847,13 +1112,19 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var googleSheetStatus: WhitePaperSheetStatus?
     public var googleSheetProgress: Int?
     public var googleSheetTabCount: Int?
+    public var infographicStatus: WhitePaperInfographicStatus?
+    public var infographicProgress: Int?
+    public var infographicOrientation: InfographicOrientation?
+    public var infographicDriveUrl: String?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
+    public var requestedInfographicOrientation: InfographicOrientation?
     public var deliverableAudience: String?
     public var deliverableInstructions: String?
     public var fullAudioStatus: WhitePaperAudioStatus?
     public var fullAudioProgress: Int?
     public var fullAudioDurationSeconds: Int?
+    public var fullAudioFormat: AudioProductionFormat?
     public var suggestedReminderListId: String?
     public var suggestedReminderListName: String?
     public var conflictWarning: String?
@@ -905,13 +1176,19 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         googleSheetStatus: WhitePaperSheetStatus? = nil,
         googleSheetProgress: Int? = nil,
         googleSheetTabCount: Int? = nil,
+        infographicStatus: WhitePaperInfographicStatus? = nil,
+        infographicProgress: Int? = nil,
+        infographicOrientation: InfographicOrientation? = nil,
+        infographicDriveUrl: String? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
+        requestedInfographicOrientation: InfographicOrientation? = nil,
         deliverableAudience: String? = nil,
         deliverableInstructions: String? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
         fullAudioProgress: Int? = nil,
         fullAudioDurationSeconds: Int? = nil,
+        fullAudioFormat: AudioProductionFormat? = nil,
         suggestedReminderListId: String? = nil,
         suggestedReminderListName: String? = nil,
         conflictWarning: String? = nil,
@@ -962,13 +1239,19 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.googleSheetStatus = googleSheetStatus
         self.googleSheetProgress = googleSheetProgress
         self.googleSheetTabCount = googleSheetTabCount
+        self.infographicStatus = infographicStatus
+        self.infographicProgress = infographicProgress
+        self.infographicOrientation = infographicOrientation
+        self.infographicDriveUrl = infographicDriveUrl
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
+        self.requestedInfographicOrientation = requestedInfographicOrientation
         self.deliverableAudience = deliverableAudience
         self.deliverableInstructions = deliverableInstructions
         self.fullAudioStatus = fullAudioStatus
         self.fullAudioProgress = fullAudioProgress
         self.fullAudioDurationSeconds = fullAudioDurationSeconds
+        self.fullAudioFormat = fullAudioFormat
         self.suggestedReminderListId = suggestedReminderListId
         self.suggestedReminderListName = suggestedReminderListName
         self.conflictWarning = conflictWarning
@@ -1006,7 +1289,20 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var isAnyBackgroundJobActive: Bool {
-        isBackgroundResearching || isWhitePaperGenerating || isGeneratingGoogleSlides || isGeneratingGoogleSheet || isGeneratingFullAudio
+        isBackgroundResearching
+            || isWhitePaperGenerating
+            || isGeneratingGoogleSlides
+            || isGeneratingGoogleSheet
+            || isGeneratingInfographic
+            || isGeneratingFullAudio
+    }
+
+    public var hasCompletedInfographic: Bool {
+        infographicStatus == .completed
+    }
+
+    public var isGeneratingInfographic: Bool {
+        infographicStatus?.isInProgress == true
     }
 
     public var hasCompletedGoogleDoc: Bool {
@@ -1054,6 +1350,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var hasAnyRenderedArtifacts: Bool {
         hasCompletedGoogleSlides || isGeneratingGoogleSlides
             || hasCompletedGoogleSheet || isGeneratingGoogleSheet
+            || hasCompletedInfographic || isGeneratingInfographic
             || hasCompletedGoogleDoc
             || hasCompletedFullAudio || isGeneratingFullAudio
     }
@@ -1095,6 +1392,17 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             }
         }
 
+        if let infoStatus = report.infographicStatus {
+            self.infographicStatus = infoStatus
+            self.infographicProgress = report.infographicProgress
+            if let orient = report.infographicOrientation {
+                self.infographicOrientation = orient
+            }
+            if let driveUrl = report.infographicDriveUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !driveUrl.isEmpty {
+                self.infographicDriveUrl = driveUrl
+            }
+        }
+
         guard !isStandaloneBrief else { return }
 
         if let docUrl = report.googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !docUrl.isEmpty {
@@ -1105,6 +1413,9 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             self.fullAudioProgress = report.fullAudioProgress
             if let secs = report.fullAudioDurationSeconds {
                 self.fullAudioDurationSeconds = secs
+            }
+            if let fmt = report.fullAudioFormat {
+                self.fullAudioFormat = fmt
             }
         }
     }
@@ -1126,9 +1437,14 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         googleSheetStatus = nil
         googleSheetProgress = nil
         googleSheetTabCount = nil
+        infographicStatus = nil
+        infographicProgress = nil
+        infographicOrientation = nil
+        infographicDriveUrl = nil
         fullAudioStatus = nil
         fullAudioProgress = nil
         fullAudioDurationSeconds = nil
+        fullAudioFormat = nil
     }
 
     public var formattedScheduleLabel: String? {
@@ -1157,10 +1473,16 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var googleSheetStatus: WhitePaperSheetStatus?
     public var googleSheetProgress: Int?
     public var googleSheetTabCount: Int?
+    public var infographicStatus: WhitePaperInfographicStatus?
+    public var infographicProgress: Int?
+    public var infographicOrientation: InfographicOrientation?
+    public var infographicDriveUrl: String?
+    public var infographicReportId: String?
     public var googleDocUrl: String?
     public var fullAudioStatus: WhitePaperAudioStatus?
     public var fullAudioProgress: Int?
     public var fullAudioDurationSeconds: Int?
+    public var fullAudioFormat: AudioProductionFormat?
     public var fullAudioReportId: String?
 
     public init(
@@ -1172,10 +1494,16 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         googleSheetStatus: WhitePaperSheetStatus? = nil,
         googleSheetProgress: Int? = nil,
         googleSheetTabCount: Int? = nil,
+        infographicStatus: WhitePaperInfographicStatus? = nil,
+        infographicProgress: Int? = nil,
+        infographicOrientation: InfographicOrientation? = nil,
+        infographicDriveUrl: String? = nil,
+        infographicReportId: String? = nil,
         googleDocUrl: String? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
         fullAudioProgress: Int? = nil,
         fullAudioDurationSeconds: Int? = nil,
+        fullAudioFormat: AudioProductionFormat? = nil,
         fullAudioReportId: String? = nil
     ) {
         self.googleSlidesUrl = googleSlidesUrl
@@ -1186,10 +1514,16 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.googleSheetStatus = googleSheetStatus
         self.googleSheetProgress = googleSheetProgress
         self.googleSheetTabCount = googleSheetTabCount
+        self.infographicStatus = infographicStatus
+        self.infographicProgress = infographicProgress
+        self.infographicOrientation = infographicOrientation
+        self.infographicDriveUrl = infographicDriveUrl
+        self.infographicReportId = infographicReportId
         self.googleDocUrl = googleDocUrl
         self.fullAudioStatus = fullAudioStatus
         self.fullAudioProgress = fullAudioProgress
         self.fullAudioDurationSeconds = fullAudioDurationSeconds
+        self.fullAudioFormat = fullAudioFormat
         self.fullAudioReportId = fullAudioReportId
     }
 
@@ -1215,6 +1549,14 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         googleSheetStatus?.isInProgress == true
     }
 
+    public var hasCompletedInfographic: Bool {
+        infographicStatus == .completed
+    }
+
+    public var isGeneratingInfographic: Bool {
+        infographicStatus?.isInProgress == true
+    }
+
     public var hasCompletedDoc: Bool {
         guard let url = googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         return !url.isEmpty
@@ -1238,6 +1580,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var hasAnyArtifacts: Bool {
         hasCompletedSlides || isGeneratingSlides
             || hasCompletedSheet || isGeneratingSheet
+            || hasCompletedInfographic || isGeneratingInfographic
             || hasCompletedDoc
             || hasCompletedAudio || isGeneratingAudio
     }
@@ -1246,7 +1589,8 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         item: ActionItem,
         primaryReport: WhitePaperReport? = nil,
         briefSlidesReport: WhitePaperReport? = nil,
-        briefSheetReport: WhitePaperReport? = nil
+        briefSheetReport: WhitePaperReport? = nil,
+        briefInfographicReport: WhitePaperReport? = nil
     ) -> ResearchArtifactSummary {
         guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else {
             return ResearchArtifactSummary()
@@ -1308,6 +1652,47 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             sheetTabCount = item.googleSheetTabCount
         }
 
+        let infographicSourceReport: WhitePaperReport? = {
+            if let primary = primaryReport,
+               primary.isGeneratingInfographic || primary.hasCompletedInfographic {
+                return primary
+            }
+            if let briefInfo = briefInfographicReport,
+               briefInfo.isGeneratingInfographic || briefInfo.hasCompletedInfographic {
+                return briefInfo
+            }
+            if let briefSlides = briefSlidesReport,
+               briefSlides.isGeneratingInfographic || briefSlides.hasCompletedInfographic {
+                return briefSlides
+            }
+            return nil
+        }()
+
+        let infoStatus: WhitePaperInfographicStatus?
+        let infoProgress: Int?
+        let infoOrientation: InfographicOrientation?
+        let infoDriveUrl: String?
+        let infoReportId: String?
+        if let src = infographicSourceReport {
+            infoStatus = src.infographicStatus
+            infoProgress = src.infographicProgress
+            infoOrientation = src.infographicOrientation
+            infoDriveUrl = src.infographicDriveUrl
+            infoReportId = src.id
+        } else if item.isGeneratingInfographic || item.hasCompletedInfographic {
+            infoStatus = item.infographicStatus
+            infoProgress = item.infographicProgress
+            infoOrientation = item.infographicOrientation
+            infoDriveUrl = item.infographicDriveUrl
+            infoReportId = primaryReport?.id ?? briefInfographicReport?.id ?? item.whitePaperId
+        } else {
+            infoStatus = nil
+            infoProgress = nil
+            infoOrientation = nil
+            infoDriveUrl = nil
+            infoReportId = nil
+        }
+
         let docUrl = [primaryReport?.googleDocUrl, briefSlidesReport?.googleDocUrl, item.googleDocUrl]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
@@ -1315,22 +1700,26 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         let audioStatus: WhitePaperAudioStatus?
         let audioProgress: Int?
         let audioDuration: Int?
+        let audioFormat: AudioProductionFormat?
         let audioReportId: String?
         if let primary = primaryReport,
            primary.isGeneratingFullAudio || primary.hasCompletedFullAudio {
             audioStatus = primary.fullAudioStatus
             audioProgress = primary.fullAudioProgress
             audioDuration = primary.fullAudioDurationSeconds
+            audioFormat = primary.fullAudioFormat
             audioReportId = primary.id
         } else if item.isGeneratingFullAudio || item.hasCompletedFullAudio {
             audioStatus = item.fullAudioStatus
             audioProgress = item.fullAudioProgress
             audioDuration = item.fullAudioDurationSeconds
+            audioFormat = item.fullAudioFormat
             audioReportId = primaryReport?.id ?? item.whitePaperId
         } else {
             audioStatus = nil
             audioProgress = nil
             audioDuration = nil
+            audioFormat = nil
             audioReportId = nil
         }
 
@@ -1343,10 +1732,16 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             googleSheetStatus: sheetStatus,
             googleSheetProgress: sheetProgress,
             googleSheetTabCount: sheetTabCount,
+            infographicStatus: infoStatus,
+            infographicProgress: infoProgress,
+            infographicOrientation: infoOrientation,
+            infographicDriveUrl: infoDriveUrl,
+            infographicReportId: infoReportId,
             googleDocUrl: docUrl,
             fullAudioStatus: audioStatus,
             fullAudioProgress: audioProgress,
             fullAudioDurationSeconds: audioDuration,
+            fullAudioFormat: audioFormat,
             fullAudioReportId: audioReportId
         )
     }
@@ -1723,6 +2118,8 @@ public struct UserPreferences: Codable, Hashable, Sendable {
     public var voiceName: String
     public var liveThinkingLevel: LiveThinkingLevel
     public var reportStyle: ReportStyle
+    public var editorialVoice: EditorialVoice
+    public var defaultInfographicOrientation: InfographicOrientation
     public var timeZone: String
     public var updatedAt: String
 
@@ -1744,6 +2141,8 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         voiceName: String = "Aoede",
         liveThinkingLevel: LiveThinkingLevel = .low,
         reportStyle: ReportStyle = .editorial,
+        editorialVoice: EditorialVoice = .briefer,
+        defaultInfographicOrientation: InfographicOrientation = .portrait,
         timeZone: String = TimeZone.current.identifier,
         updatedAt: String = ISO8601DateFormatter().string(from: Date())
     ) {
@@ -1764,12 +2163,14 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.voiceName = voiceName
         self.liveThinkingLevel = liveThinkingLevel
         self.reportStyle = reportStyle
+        self.editorialVoice = editorialVoice
+        self.defaultInfographicOrientation = defaultInfographicOrientation
         self.timeZone = timeZone
         self.updatedAt = updatedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, morningBriefingEnabled, morningBriefingHour, morningBriefingMinute, brandKit, voiceName, liveThinkingLevel, reportStyle, timeZone, updatedAt
+        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, morningBriefingEnabled, morningBriefingHour, morningBriefingMinute, brandKit, voiceName, liveThinkingLevel, reportStyle, editorialVoice, defaultInfographicOrientation, timeZone, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1791,6 +2192,8 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.voiceName = try c.decodeIfPresent(String.self, forKey: .voiceName) ?? "Aoede"
         self.liveThinkingLevel = try c.decodeIfPresent(LiveThinkingLevel.self, forKey: .liveThinkingLevel) ?? .low
         self.reportStyle = try c.decodeIfPresent(ReportStyle.self, forKey: .reportStyle) ?? .editorial
+        self.editorialVoice = try c.decodeIfPresent(EditorialVoice.self, forKey: .editorialVoice) ?? .briefer
+        self.defaultInfographicOrientation = try c.decodeIfPresent(InfographicOrientation.self, forKey: .defaultInfographicOrientation) ?? .portrait
         self.timeZone = try c.decodeIfPresent(String.self, forKey: .timeZone) ?? TimeZone.current.identifier
         self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ISO8601DateFormatter().string(from: Date())
     }
@@ -2212,6 +2615,7 @@ public struct PlanResponse: Codable, Sendable {
         public var whitePaper: Bool?
         public var requestedArtifact: RequestedArtifactKind?
         public var requestedSlideCount: Int?
+        public var requestedInfographicOrientation: InfographicOrientation?
         public var audience: String?
         public var instructions: String?
         public var sourceText: String?

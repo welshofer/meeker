@@ -3,8 +3,24 @@
 export type AutonomyMode = "manual" | "consent" | "auto";
 export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
 export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist";
+export type EditorialVoice = "briefer" | "operator" | "analyst" | "scholar" | "narrator";
 export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
-export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet";
+export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic";
+export type InfographicOrientation = "portrait" | "landscape";
+export type AudioProductionFormat = "audiobook" | "podcast";
+export type PodcastStyle =
+  | "educational"
+  | "conversational"
+  | "interview"
+  | "storytelling"
+  | "debate"
+  | "newscast";
+export type SlideCritiquePreset =
+  | "counter_narrative"
+  | "throughline"
+  | "belief_shift"
+  | "cold_open"
+  | "timing";
 
 export interface BrandKit {
   enabled: boolean;
@@ -108,6 +124,14 @@ export type WhitePaperSheetStatus =
   | "completed"
   | "failed";
 
+export type WhitePaperInfographicStatus =
+  | "queued"
+  | "researching"
+  | "planning"
+  | "rendering"
+  | "completed"
+  | "failed";
+
 export interface EphemeralSlideMediaToken {
   token: string;
   userId: string;
@@ -152,6 +176,9 @@ export interface WhitePaperReport {
   sources: GroundingSource[];
   assets: WhitePaperAsset[];
   style: ReportStyle;
+  editorialVoice?: EditorialVoice;
+  citationCoverage?: number;
+  qualityScore?: number;
   engine: string;
   status: WhitePaperJobStatus;
   stageLabel: string;
@@ -175,6 +202,9 @@ export interface WhitePaperReport {
   googleSlidesProgress?: number;
   googleSlidesStage?: string;
   googleSlidesError?: string;
+  narrativeArcName?: string;
+  narrativeArcReasoning?: string;
+  editorialScoreSummary?: string;
   exportedToSlidesAt?: string;
   googleSheetId?: string;
   googleSheetUrl?: string;
@@ -187,6 +217,17 @@ export interface WhitePaperReport {
   googleSheetStage?: string;
   googleSheetError?: string;
   exportedToSheetsAt?: string;
+  infographicStatus?: WhitePaperInfographicStatus;
+  infographicProgress?: number;
+  infographicStage?: string;
+  infographicOrientation?: InfographicOrientation;
+  infographicStyle?: ReportStyle;
+  infographicAssetId?: string;
+  infographicTitle?: string;
+  infographicCaption?: string;
+  infographicDriveUrl?: string;
+  infographicError?: string;
+  exportedInfographicAt?: string;
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
@@ -199,6 +240,9 @@ export interface WhitePaperReport {
   fullAudioDurationSeconds?: number;
   fullAudioByteSize?: number;
   fullAudioVoiceName?: string;
+  fullAudioFormat?: AudioProductionFormat;
+  fullAudioPodcastStyle?: PodcastStyle;
+  fullAudioCohostVoiceName?: string;
   fullAudioError?: string;
   error?: string;
   createdAt: string;
@@ -287,6 +331,7 @@ export interface SearchQueryDraft {
   whitePaper?: boolean;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;
+  requestedInfographicOrientation?: InfographicOrientation;
   audience?: string;
   instructions?: string;
 }
@@ -350,13 +395,19 @@ export interface ActionItemRecord {
   googleSheetStatus?: WhitePaperSheetStatus;
   googleSheetProgress?: number;
   googleSheetTabCount?: number;
+  infographicStatus?: WhitePaperInfographicStatus;
+  infographicProgress?: number;
+  infographicOrientation?: InfographicOrientation;
+  infographicDriveUrl?: string;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;
+  requestedInfographicOrientation?: InfographicOrientation;
   deliverableAudience?: string;
   deliverableInstructions?: string;
   fullAudioStatus?: WhitePaperAudioStatus;
   fullAudioProgress?: number;
   fullAudioDurationSeconds?: number;
+  fullAudioFormat?: AudioProductionFormat;
   suggestedReminderListId?: string;
   suggestedReminderListName?: string;
   conflictWarning?: string;
@@ -401,6 +452,8 @@ export interface UserPreferences {
   voiceName?: string;
   liveThinkingLevel?: LiveThinkingLevel;
   reportStyle?: ReportStyle;
+  editorialVoice?: EditorialVoice;
+  defaultInfographicOrientation?: InfographicOrientation;
   timeZone: string;
   updatedAt: string;
 }

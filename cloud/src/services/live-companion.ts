@@ -24,6 +24,13 @@ import { normalizeReportStyle } from "./report-html";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { refineGoogleSheetJob, startGoogleSheetJob } from "./sheets-studio";
 import { normalizeSlideDeckMode, refineGoogleSlidesJob, startGoogleSlidesJob } from "./slides-studio";
+import {
+  briefInfographicReportIdForItem,
+  normalizeInfographicOrientation,
+  refineWhitePaperInfographic,
+  startStandaloneInfographic,
+  startWhitePaperInfographic,
+} from "./infographic-studio";
 import { emitUserSyncEvent } from "./sync-events";
 import { extractUniqueGroundingSources, refineWhitePaperJob, resolveGroundingSources, startWhitePaperJob } from "./whitepaper";
 import {
@@ -515,6 +522,62 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       required: ["instructions"],
     },
   },
+  {
+    name: "create_infographic",
+    description:
+      "Create a publication-grade visual Infographic (Portrait 3:4 vertical poster/mobile OR Landscape 16:9 widescreen executive 1-pager) from an existing completed White Paper / Research Brief OR from scratch using live Google Search research, rendered in high resolution with Nano Banana Pro and optionally saved to 'Meeker Infographics' in Google Drive. Use whenever the user asks to create an infographic or visual one-page poster.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic_query: {
+          type: Type.STRING,
+          description: "Topic for the infographic (e.g. 'Global renewable energy capacity 2020-2026') OR keyword matching an existing research report (or 'latest').",
+        },
+        orientation: {
+          type: Type.STRING,
+          description: "Optional orientation: 'portrait' (vertical 3:4 poster/mobile, default) or 'landscape' (widescreen 16:9 banner/slide).",
+        },
+        style: {
+          type: Type.STRING,
+          description: "Optional visual theme: editorial, consulting, academic, technical, or minimalist.",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Optional specific visual emphasis, data points, or audience instructions.",
+        },
+      },
+      required: ["topic_query"],
+    },
+  },
+  {
+    name: "refine_infographic",
+    description:
+      "Refine an EXISTING Meeker Infographic in place from spoken feedback (e.g. 'Switch it to landscape 16:9', 'Highlight the cost savings stat more boldly', 'Use the Swiss minimalist style'). Use whenever the user asks to revise or change the orientation of an existing infographic.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic_query: {
+          type: Type.STRING,
+          description: "Title or keyword matching the existing infographic to refine, or 'latest' for the most recent infographic.",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Exact layout, data, style, or visual refinements requested by the user.",
+        },
+        orientation: {
+          type: Type.STRING,
+          description: "Optional orientation switch: 'portrait' (3:4) or 'landscape' (16:9).",
+        },
+        style: {
+          type: Type.STRING,
+          description: "Optional visual theme override: editorial, consulting, academic, technical, or minimalist.",
+        },
+      },
+      required: ["instructions"],
+    },
+  },
 ];
 
 export interface DeviceReminderSummary {
@@ -970,7 +1033,8 @@ export function buildLiveSystemInstruction(opts: {
     "- INSTANT RECEIPT CONFIRMATION: `run_research` queues the assignment in Firestore right away and returns `status: \"queued\"` immediately while running in the background. As soon as `run_research` returns, confirm receipt aloud in 1–2 crisp sentences: name the exact topic, tell them it's already saved in their Research tab running in the background, and reassure them they can keep chatting, end the conversation, or even leave the app and Meeker will update their Research tab and notify them when it's ready.",
     "- GOOGLE SLIDES STUDIO: Whenever the user asks to create a Google Slides deck or presentation — either from an existing research paper OR from scratch on a brand-new topic (including custom slide counts like 25 slides, target audience, tone, and speaker notes) — call `create_google_slides_deck` immediately with `topic_query`, `slide_count`, `audience`, and `instructions`. Confirm receipt aloud and reassure them it is saved in Today → Research and safe to leave the conversation.",
     "- GOOGLE SHEETS STUDIO: Whenever the user asks you to find data and create a Google Sheet / spreadsheet / comparison table (or turn an existing research report into a spreadsheet), call `create_google_sheet` immediately. As soon as it returns `status: \"queued\"`, confirm receipt aloud in 1–2 crisp sentences, tell them it is already saved in Today → Research and will file into 'Meeker Sheets' in Google Drive, and reassure them they can leave the conversation or close the app.",
-    "- ITERATIVE REFINEMENT (SLIDES / SHEETS / WHITE PAPERS): Whenever the user asks to tweak, improve, expand, add a slide/column/section, or change the tone of an EXISTING Google Slides deck, Google Sheet, or White Paper (e.g. 'make slide 12 more visual', 'add a 2027 forecast column to my EV sheet', 'add a nuclear fusion section to my paper'), call `refine_google_slides`, `refine_google_sheet`, or `refine_white_paper` immediately! Confirm aloud that Meeker is updating it in place (same Google Drive link) and it's safe to close the app.",
+    "- INFOGRAPHIC STUDIO (PORTRAIT 3:4 OR LANDSCAPE 16:9): Whenever the user asks for an infographic or visual one-page poster (portrait/vertical or landscape/widescreen), call `create_infographic` immediately with `topic_query`, `orientation`, and any `instructions`. To revise or flip an existing infographic between Portrait and Landscape, call `refine_infographic`. Confirm aloud that it's queued in Today → Research and safe to leave the conversation.",
+    "- ITERATIVE REFINEMENT (SLIDES / SHEETS / WHITE PAPERS / INFOGRAPHICS): Whenever the user asks to tweak, improve, expand, add a slide/column/section, or change the tone of an EXISTING Google Slides deck, Google Sheet, White Paper, or Infographic (e.g. 'make slide 12 more visual', 'add a 2027 forecast column to my EV sheet', 'add a nuclear fusion section to my paper', 'switch my infographic to landscape'), call `refine_google_slides`, `refine_google_sheet`, `refine_white_paper`, or `refine_infographic` immediately! Confirm aloud that Meeker is updating it in place and it's safe to close the app.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
       : "- If the user wants you to read a whiteboard, flyer, or receipt, remind them they can tap the Camera button below.",
@@ -1053,6 +1117,9 @@ interface LiveToolContext {
   refineSheetJob?: typeof refineGoogleSheetJob;
   startWhitePaper?: typeof startWhitePaperJob;
   refineWhitePaper?: typeof refineWhitePaperJob;
+  startInfographicJob?: typeof startWhitePaperInfographic;
+  startStandaloneInfographicJob?: typeof startStandaloneInfographic;
+  refineInfographicJob?: typeof refineWhitePaperInfographic;
   runGroundedResearch?: (
     query: string,
     depth: ResearchDepth,
@@ -2153,6 +2220,187 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "create_infographic") {
+    const rawTopic = String(args.topic_query || args.query || args.topic || "").trim();
+    if (!rawTopic) {
+      return { error: "Missing topic_query for infographic." };
+    }
+    const orientation = normalizeInfographicOrientation(
+      typeof args.orientation === "string" && args.orientation.trim()
+        ? args.orientation
+        : ctx.prefs.defaultInfographicOrientation,
+    );
+    const requestedStyle: ReportStyle = normalizeReportStyle(
+      typeof args.style === "string" && args.style.trim() ? args.style.trim() : ctx.prefs.reportStyle,
+    );
+    const instructions = typeof args.instructions === "string" && args.instructions.trim()
+      ? args.instructions.trim().slice(0, 900)
+      : undefined;
+    const token = ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined;
+
+    const wantLatest = /^(latest|recent|last|newest|most recent)(\s+(paper|white\s*paper|report|research|brief))?$/i.test(rawTopic);
+    const needle = rawTopic.toLowerCase();
+    const [reports, searchItems] = await Promise.all([
+      ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []),
+      ctx.store.listActionItems(ctx.userId, { kind: "searchQuery" }).catch(() => []),
+    ]);
+    const completedReports = reports
+      .filter(r => r.status === "completed" && (r.markdown || "").trim().length > 60)
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    const matchedReport = wantLatest
+      ? completedReports[0]
+      : completedReports.find(r => `${r.title} ${r.query}`.toLowerCase().includes(needle));
+    const activeResearch = searchItems
+      .filter(i => i.status !== "dismissed" && i.status !== "undone" && Boolean((i.detailedAnswer || i.condensedAnswer || "").trim()))
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    const matchedItem = !matchedReport
+      ? (wantLatest ? activeResearch[0] : activeResearch.find(i => i.title.toLowerCase().includes(needle)))
+      : undefined;
+
+    if (matchedReport || matchedItem) {
+      const runner = ctx.startInfographicJob || startWhitePaperInfographic;
+      const queued = matchedReport
+        ? await runner({
+            store: ctx.store,
+            userId: ctx.userId,
+            reportId: matchedReport.id,
+            orientation,
+            style: requestedStyle,
+            googleAccessToken: token,
+            brandKit: ctx.prefs.brandKit,
+            instructions,
+            force: true,
+          })
+        : await runner({
+            store: ctx.store,
+            userId: ctx.userId,
+            reportId: briefInfographicReportIdForItem(matchedItem!.id),
+            orientation,
+            style: requestedStyle,
+            googleAccessToken: token,
+            brandKit: ctx.prefs.brandKit,
+            instructions,
+            force: true,
+            fallbackReport: {
+              actionItemId: matchedItem!.id,
+              query: matchedItem!.title,
+              title: matchedItem!.title,
+              abstract: matchedItem!.condensedAnswer || matchedItem!.title,
+              markdown: [matchedItem!.condensedAnswer, matchedItem!.detailedAnswer].filter(Boolean).join("\n\n"),
+              sources: matchedItem!.sources || [],
+              style: requestedStyle,
+            },
+          });
+      const orientLabel = orientation === "landscape" ? "landscape (16:9)" : "portrait (3:4)";
+      return {
+        status: "queued",
+        mode: "existing_report_infographic",
+        reportId: queued.id,
+        orientation,
+        title: queued.title,
+        safeToLeave: true,
+        message: `Queued your ${orientLabel} infographic for "${queued.title}". It's rendering in the background and will appear in Today → Research shortly — safe to leave anytime.`,
+      };
+    }
+
+    const actionId = `act_live_inf_${crypto.randomUUID().slice(0, 8)}`;
+    const orientLabel = orientation === "landscape" ? "Landscape 16:9" : "Portrait 3:4";
+    const initialAction: ActionItemRecord = {
+      id: actionId,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "searchQuery",
+      title: rawTopic,
+      notes: `${orientLabel} Infographic`,
+      status: "pending",
+      requestedArtifact: "infographic",
+      requestedInfographicOrientation: orientation,
+      deliverableInstructions: instructions,
+      infographicStatus: "researching",
+      infographicProgress: 6,
+      infographicOrientation: orientation,
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await ctx.store.upsertActionItem(initialAction);
+    ctx.touchedActionIds.add(initialAction.id);
+    ctx.emitToClient({ type: "action_upsert", item: initialAction });
+    emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: initialAction });
+
+    const standaloneRunner = ctx.startStandaloneInfographicJob || startStandaloneInfographic;
+    const queued = await standaloneRunner({
+      store: ctx.store,
+      userId: ctx.userId,
+      query: rawTopic,
+      orientation,
+      style: requestedStyle,
+      actionItemId: actionId,
+      googleAccessToken: token,
+      brandKit: ctx.prefs.brandKit,
+      instructions,
+    });
+    return {
+      status: "queued",
+      mode: "standalone_infographic",
+      id: actionId,
+      reportId: queued.id,
+      orientation,
+      title: rawTopic,
+      safeToLeave: true,
+      message: `Infographic assignment received for "${rawTopic}" (${orientLabel}). Meeker is researching verified stats and rendering your infographic in the background right now — you can keep chatting or leave the app, and it will appear in Today → Research.`,
+    };
+  }
+
+  if (name === "refine_infographic") {
+    const instructions = String(args.instructions || "").trim();
+    if (instructions.length < 3) {
+      return { error: "Please share what changes you would like me to make to the infographic." };
+    }
+    const topicQuery = String(args.topic_query || "latest").trim().toLowerCase();
+    const orientation = typeof args.orientation === "string" && args.orientation.trim()
+      ? normalizeInfographicOrientation(args.orientation)
+      : undefined;
+    const style = typeof args.style === "string" && args.style.trim()
+      ? normalizeReportStyle(args.style)
+      : undefined;
+    const token = ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined;
+
+    const reports = await ctx.store.listWhitePaperReports(ctx.userId, 50);
+    const eligible = reports.filter(r => Boolean(r.infographicAssetId || r.infographicStatus === "completed"));
+    if (!eligible.length) {
+      return {
+        status: "not_found",
+        error: "I couldn't find an existing infographic to refine yet. Ask me to create one first!",
+      };
+    }
+    const matched = (topicQuery === "latest" || !topicQuery)
+      ? eligible[0]
+      : eligible.find(r => `${r.title} ${r.query} ${r.infographicTitle || ""}`.toLowerCase().includes(topicQuery)) || eligible[0];
+
+    const runner = ctx.refineInfographicJob || refineWhitePaperInfographic;
+    const queued = await runner({
+      store: ctx.store,
+      userId: ctx.userId,
+      reportId: matched.id,
+      instructions,
+      orientation,
+      style,
+      googleAccessToken: token,
+      brandKit: ctx.prefs.brandKit,
+    });
+    return {
+      status: "queued",
+      mode: "refine_infographic",
+      reportId: queued.id,
+      title: matched.infographicTitle || matched.title,
+      orientation: orientation || matched.infographicOrientation || "portrait",
+      safeToLeave: true,
+      message: `Got it — Meeker is refining your "${matched.infographicTitle || matched.title}" infographic right now. Feel free to leave the conversation or close the app.`,
+    };
+  }
+
   return { error: `Unknown tool: ${name}` };
 }
 
@@ -2846,7 +3094,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 18);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 20);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
@@ -3348,6 +3596,63 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     );
     assert.equal(refinedPaper.status, "queued");
     assert.equal(refinedPaper.mode, "refine_whitepaper");
+
+    // Verify create_infographic (standalone landscape) & refine_infographic Live tools
+    const infoCreated = await executeLiveToolCall(
+      "create_infographic",
+      { topic_query: "Global EV Battery Cost Curve 2015-2026", orientation: "landscape", style: "consulting" },
+      {
+        ...ctx,
+        startStandaloneInfographicJob: async opts => {
+          assert.equal(opts.orientation, "landscape");
+          assert.equal(opts.style, "consulting");
+          const rep: any = {
+            id: briefInfographicReportIdForItem(opts.actionItemId || "act_inf"),
+            userId: opts.userId,
+            actionItemId: opts.actionItemId || "act_inf",
+            query: opts.query,
+            title: opts.query,
+            abstract: "",
+            markdown: "",
+            sources: [],
+            assets: [],
+            style: "consulting",
+            engine: "infographic-studio",
+            status: "completed",
+            stageLabel: "Complete",
+            progressPercent: 100,
+            wordCount: 0,
+            estimatedReadMinutes: 1,
+            infographicStatus: "completed",
+            infographicOrientation: "landscape",
+            infographicAssetId: "infographic-main",
+            infographicTitle: opts.query,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          await store.upsertWhitePaperReport(rep);
+          return rep;
+        },
+      },
+    );
+    assert.equal(infoCreated.status, "queued");
+    assert.equal(infoCreated.mode, "standalone_infographic");
+    assert.equal(infoCreated.orientation, "landscape");
+
+    const infoRefined = await executeLiveToolCall(
+      "refine_infographic",
+      { topic_query: "battery", instructions: "Flip to portrait 3:4 for LinkedIn", orientation: "portrait" },
+      {
+        ...ctx,
+        refineInfographicJob: async opts => {
+          assert.equal(opts.orientation, "portrait");
+          return (await store.getWhitePaperReport("u_live", opts.reportId))!;
+        },
+      },
+    );
+    assert.equal(infoRefined.status, "queued");
+    assert.equal(infoRefined.mode, "refine_infographic");
+    assert.equal(infoRefined.orientation, "portrait");
 
     console.log("live-companion.ts: all checks passed!");
   })();

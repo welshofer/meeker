@@ -128,6 +128,16 @@ public struct MeekerAPIClient: Sendable {
         return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
 
+    /// Returns a usable Google Workspace OAuth access token when present (omits empty or `"sandbox"` placeholders).
+    private var sanitizedGoogleAccessToken: String? {
+        guard let raw = settings.googleAccessToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.count >= 10,
+              raw != "sandbox" else {
+            return nil
+        }
+        return raw
+    }
+
     private func makeRequest(path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 45) throws -> URLRequest {
         let base = settings.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: "\(base)\(path)") else {
@@ -319,13 +329,21 @@ public struct MeekerAPIClient: Sendable {
     public func startWhitePaper(
         itemId: String,
         style: ReportStyle,
-        query: String? = nil
+        query: String? = nil,
+        editorialVoice: EditorialVoice? = nil
     ) async throws -> WhitePaperStartResponse {
         struct Req: Encodable {
             let style: String
             let query: String?
+            let editorialVoice: String?
         }
-        let body = try JSONEncoder().encode(Req(style: style.rawValue, query: query))
+        let body = try JSONEncoder().encode(
+            Req(
+                style: style.rawValue,
+                query: query,
+                editorialVoice: editorialVoice?.rawValue
+            )
+        )
         let req = try makeRequest(
             path: "/api/research/\(encodePathSegment(itemId))/whitepaper",
             method: "POST",
@@ -584,6 +602,187 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: Res.self).report
     }
 
+    /// Runs an on-demand Narrative Critique against a generated Google Slides deck using a targeted preset.
+    public func critiqueWhitePaperSlides(
+        reportId: String,
+        preset: SlideCritiquePreset,
+        fallbackReport: WhitePaperReport? = nil
+    ) async throws -> SlideCritiqueResponse {
+        struct Req: Encodable {
+            let preset: String
+            let fallbackReport: FallbackWhitePaperPayload?
+        }
+        struct CritiqueEnvelope: Decodable {
+            let value: SlideCritiqueResponse
+
+            private enum CodingKeys: String, CodingKey {
+                case critique
+            }
+
+            init(from decoder: Decoder) throws {
+                if let container = try? decoder.container(keyedBy: CodingKeys.self),
+                   container.contains(.critique) {
+                    self.value = try container.decode(SlideCritiqueResponse.self, forKey: .critique)
+                } else {
+                    self.value = try SlideCritiqueResponse(from: decoder)
+                }
+            }
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                preset: preset.rawValue,
+                fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/google-slides/critique",
+            method: "POST",
+            body: body,
+            timeout: 60
+        )
+        return try await perform(req, as: CritiqueEnvelope.self).value
+    }
+
+    // MARK: - Infographic Studio
+
+    /// Starts (or fetches existing) async Infographic Studio job turning a White Paper or Research Brief
+    /// into a publication-grade portrait (3:4) or landscape (16:9) visual infographic.
+    public func startWhitePaperInfographic(
+        reportId: String,
+        orientation: InfographicOrientation = .portrait,
+        style: ReportStyle? = nil,
+        instructions: String? = nil,
+        force: Bool = false,
+        fallbackReport: WhitePaperReport? = nil
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let orientation: String
+            let style: String?
+            let instructions: String?
+            let accessToken: String?
+            let force: Bool
+            let fallbackReport: FallbackWhitePaperPayload?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let trimmedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = try JSONEncoder().encode(
+            Req(
+                orientation: orientation.rawValue,
+                style: style?.rawValue,
+                instructions: (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil,
+                accessToken: sanitizedGoogleAccessToken,
+                force: force,
+                fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/infographic",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
+    /// Starts a standalone grounded research + Infographic Studio job for any topic or research action item.
+    public func startStandaloneInfographic(
+        query: String,
+        orientation: InfographicOrientation = .portrait,
+        style: ReportStyle? = nil,
+        actionItemId: String? = nil,
+        instructions: String? = nil
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let query: String
+            let orientation: String
+            let style: String?
+            let actionItemId: String?
+            let instructions: String?
+            let accessToken: String?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let trimmedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = try JSONEncoder().encode(
+            Req(
+                query: query,
+                orientation: orientation.rawValue,
+                style: style?.rawValue,
+                actionItemId: actionItemId,
+                instructions: (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil,
+                accessToken: sanitizedGoogleAccessToken
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/infographic",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
+    /// Surgically refines an existing Infographic in-place from voice/text instructions.
+    public func refineWhitePaperInfographic(
+        reportId: String,
+        instructions: String,
+        orientation: InfographicOrientation? = nil,
+        style: ReportStyle? = nil
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let instructions: String
+            let orientation: String?
+            let style: String?
+            let accessToken: String?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let body = try JSONEncoder().encode(
+            Req(
+                instructions: instructions,
+                orientation: orientation?.rawValue,
+                style: style?.rawValue,
+                accessToken: sanitizedGoogleAccessToken
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/infographic/refine",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
+    /// Fetches the rendered infographic image binary (PNG/JPEG/WebP) with standard authenticated headers.
+    public func fetchWhitePaperInfographicImage(
+        reportId: String
+    ) async throws -> (data: Data, mimeType: String) {
+        var req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/infographic/image",
+            timeout: 60
+        )
+        req.setValue("image/*, application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
+        if http.statusCode == 429 {
+            let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
+            let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+            let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
+            let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
+            throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+        }
+        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
+            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
+                ?? "Could not load infographic image"
+            throw MeekerAPIError.httpError(http.statusCode, msg)
+        }
+        let rawMime = http.value(forHTTPHeaderField: "Content-Type") ?? "image/png"
+        let mime = rawMime
+            .split(separator: ";")
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "image/png"
+        return (data: data, mimeType: mime.isEmpty ? "image/png" : mime)
+    }
+
     /// Surgically refines an existing Google Sheet in-place from voice/text instructions.
     public func refineWhitePaperGoogleSheet(
         reportId: String,
@@ -692,21 +891,36 @@ public struct MeekerAPIClient: Sendable {
         }
     }
 
-    /// Starts (or fetches existing) full-length studio audiobook narration of an entire white paper.
+    /// Starts (or fetches existing) full-length studio audiobook or two-host podcast narration of a white paper.
     public func startWhitePaperFullAudio(
         reportId: String,
         voiceName: String? = nil,
+        format: AudioProductionFormat = .audiobook,
+        podcastStyle: PodcastStyle? = nil,
+        cohostVoiceName: String? = nil,
         force: Bool = false,
         fallbackReport: WhitePaperReport? = nil
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let voiceName: String?
+            let format: String
+            let podcastStyle: String?
+            let cohostVoiceName: String?
             let force: Bool
             let fallbackReport: FallbackWhitePaperPayload?
         }
         struct Res: Decodable { let report: WhitePaperReport }
+        let trimmedCohost = cohostVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCohost = (trimmedCohost?.isEmpty == false) ? trimmedCohost : nil
         let body = try JSONEncoder().encode(
-            Req(voiceName: voiceName, force: force, fallbackReport: FallbackWhitePaperPayload(from: fallbackReport))
+            Req(
+                voiceName: voiceName,
+                format: format.rawValue,
+                podcastStyle: podcastStyle?.rawValue,
+                cohostVoiceName: cleanCohost,
+                force: force,
+                fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)
+            )
         )
         let req = try makeRequest(
             path: "/api/research/reports/\(encodePathSegment(reportId))/audio",
@@ -1188,4 +1402,72 @@ public struct WhitePaperGoogleDocExportResponse: Codable, Sendable {
     public var googleDocUrl: String
     public var googleDriveFolderUrl: String?
     public var uploadedAssetsCount: Int?
+}
+
+public struct SlideCritiqueFinding: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(slideNumber ?? 0)-\(dimension)-\(issue.prefix(24))" }
+    public var slideNumber: Int?
+    public var severity: String
+    public var dimension: String
+    public var issue: String
+    public var suggestion: String
+
+    public init(
+        slideNumber: Int? = nil,
+        severity: String,
+        dimension: String,
+        issue: String,
+        suggestion: String
+    ) {
+        self.slideNumber = slideNumber
+        self.severity = severity
+        self.dimension = dimension
+        self.issue = issue
+        self.suggestion = suggestion
+    }
+}
+
+public struct SlideCritiqueResponse: Codable, Hashable, Sendable {
+    public var preset: SlideCritiquePreset
+    public var headline: String
+    public var summary: String
+    public var estimatedMinutes: Double?
+    public var narrativeArcName: String?
+    public var findings: [SlideCritiqueFinding]
+    public var suggestedRefinementPrompt: String
+
+    public init(
+        preset: SlideCritiquePreset,
+        headline: String,
+        summary: String,
+        estimatedMinutes: Double? = nil,
+        narrativeArcName: String? = nil,
+        findings: [SlideCritiqueFinding] = [],
+        suggestedRefinementPrompt: String
+    ) {
+        self.preset = preset
+        self.headline = headline
+        self.summary = summary
+        self.estimatedMinutes = estimatedMinutes
+        self.narrativeArcName = narrativeArcName
+        self.findings = findings
+        self.suggestedRefinementPrompt = suggestedRefinementPrompt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case preset, headline, summary, estimatedMinutes, narrativeArcName, findings, suggestedRefinementPrompt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedPreset = try c.decode(SlideCritiquePreset.self, forKey: .preset)
+        self.preset = decodedPreset
+        self.headline = try c.decode(String.self, forKey: .headline)
+        self.summary = try c.decode(String.self, forKey: .summary)
+        self.estimatedMinutes = try c.decodeIfPresent(Double.self, forKey: .estimatedMinutes)
+        self.narrativeArcName = try c.decodeIfPresent(String.self, forKey: .narrativeArcName)
+        self.findings = try c.decodeIfPresent([SlideCritiqueFinding].self, forKey: .findings) ?? []
+        self.suggestedRefinementPrompt = try c.decodeIfPresent(String.self, forKey: .suggestedRefinementPrompt)
+            ?? decodedPreset.refinementPrompt
+    }
 }

@@ -19,6 +19,9 @@ struct ActionItemCard: View {
     var onDuplicate: (() -> Void)? = nil
     var onConvertKind: (() -> Void)? = nil
     var onStartFocus: (() -> Void)? = nil
+    var onInspectResearch: ((ActionItem) -> Void)? = nil
+
+    private static let infographicIndigo = Color(red: 0.42, green: 0.30, blue: 0.84)
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
@@ -30,6 +33,15 @@ struct ActionItemCard: View {
 
     private var isActionInFlight: Bool {
         appModel?.inFlightActionIds.contains(item.id) == true
+    }
+
+    private func openResearchSheet() {
+        MeekerHaptics.lightTap()
+        if let onInspectResearch {
+            onInspectResearch(item)
+        } else {
+            showResearchReport = true
+        }
     }
 
     private var effectiveRequestedArtifact: RequestedArtifactKind? {
@@ -287,12 +299,45 @@ struct ActionItemCard: View {
                 )
             }
             .buttonStyle(.plain)
+        } else if summary.isGeneratingInfographic {
+            let infoStage = appModel?.infographicReport(for: item)?.infographicStage ?? "Designing visual infographic..."
+            Button {
+                openResearchSheet()
+            } label: {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(Self.infographicIndigo)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(infoStage)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text("Rendering in Infographic Studio — tap to view live progress.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if let pct = summary.infographicProgress {
+                        Text("\(pct)%")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(Self.infographicIndigo)
+                    }
+                }
+                .padding(11)
+                .background(Self.infographicIndigo.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Self.infographicIndigo.opacity(0.28), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
         }
     }
 
     @ViewBuilder
     private var statusPill: some View {
-        if isActionInFlight && !item.isWhitePaperGenerating && !item.isGeneratingGoogleSlides && !item.isGeneratingGoogleSheet {
+        if isActionInFlight && !item.isWhitePaperGenerating && !item.isGeneratingGoogleSlides && !item.isGeneratingGoogleSheet && !item.isGeneratingInfographic {
             HStack(spacing: 4) {
                 ProgressView()
                     .controlSize(.mini)
@@ -395,6 +440,13 @@ struct ActionItemCard: View {
                     )
                 } else if effectiveRequestedArtifact == .sheet && !item.hasCompletedGoogleSheet && !item.isGeneratingGoogleSheet {
                     PillBadge("Google Sheet", systemImage: "tablecells.fill", color: MeekerTheme.sheetsGreen)
+                } else if effectiveRequestedArtifact == .infographic && !item.hasCompletedInfographic && !item.isGeneratingInfographic {
+                    let orient = item.requestedInfographicOrientation
+                    PillBadge(
+                        orient.map { "\($0.shortName) Infographic" } ?? "Infographic",
+                        systemImage: orient?.iconName ?? "rectangle.3.group.fill",
+                        color: Self.infographicIndigo
+                    )
                 } else if effectiveRequestedArtifact == .whitepaper && !item.hasCompletedWhitePaper && !item.isWhitePaperGenerating {
                     PillBadge("White Paper", systemImage: "book.pages.fill", color: MeekerTheme.amber)
                 }
@@ -604,6 +656,51 @@ struct ActionItemCard: View {
                         )
                     }
 
+                    if summary.isGeneratingInfographic {
+                        Button {
+                            openResearchSheet()
+                        } label: {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(Self.infographicIndigo)
+                                Text(summary.infographicProgress.map { "Infographic \($0)%" } ?? "Infographic…")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Self.infographicIndigo.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Self.infographicIndigo)
+                            .overlay(
+                                Capsule().stroke(Self.infographicIndigo.opacity(0.28), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Infographic rendering for \(item.title). Tap to view progress.")
+                    } else if summary.hasCompletedInfographic {
+                        let resolvedOrient = summary.infographicOrientation ?? item.requestedInfographicOrientation ?? .portrait
+                        let ratioLabel = resolvedOrient == .landscape ? "16:9" : "3:4"
+                        Button {
+                            openResearchSheet()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: resolvedOrient.iconName)
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("Infographic · \(ratioLabel)")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Self.infographicIndigo.opacity(0.15), in: Capsule())
+                            .foregroundStyle(Self.infographicIndigo)
+                            .overlay(
+                                Capsule().stroke(Self.infographicIndigo.opacity(0.28), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open \(ratioLabel) infographic for \(item.title)")
+                    }
+
                     if summary.hasCompletedDoc,
                        let urlStr = summary.googleDocUrl,
                        let docURL = URL(string: urlStr) {
@@ -633,15 +730,16 @@ struct ActionItemCard: View {
                     }
 
                     if summary.isGeneratingAudio {
+                        let isPodcast = summary.fullAudioFormat == .podcast
+                        let audioWord = isPodcast ? "Podcast" : "Audio"
                         Button {
-                            MeekerHaptics.lightTap()
-                            showResearchReport = true
+                            openResearchSheet()
                         } label: {
                             HStack(spacing: 4) {
                                 ProgressView()
                                     .controlSize(.mini)
                                     .tint(MeekerTheme.sage)
-                                Text(summary.fullAudioProgress.map { "Audio \($0)%" } ?? "Audio…")
+                                Text(summary.fullAudioProgress.map { "\(audioWord) \($0)%" } ?? "\(audioWord)…")
                             }
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 9)
@@ -653,7 +751,7 @@ struct ActionItemCard: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Full audio rendering for \(item.title). Tap to view progress.")
+                        .accessibilityLabel("\(isPodcast ? "2-Host Podcast" : "Full audio") rendering for \(item.title). Tap to view progress.")
                     } else if summary.hasCompletedAudio {
                         audioArtifactPill(summary: summary)
                     }
@@ -674,13 +772,17 @@ struct ActionItemCard: View {
         let isThisLoading = isThisActive && player.isLoading
         let isThisPaused = isThisActive && player.isPaused
 
+        let isPodcast = summary.fullAudioFormat == .podcast
+        let idleLabel = isPodcast ? "Podcast" : "Audio"
+        let idleIcon = isPodcast ? "person.2.wave.2.fill" : "headphones"
+
         let labelText: String = {
-            if isThisLoading { return "Audio…" }
+            if isThisLoading { return "\(idleLabel)…" }
             if isThisPlaying {
                 return summary.formattedAudioDuration.map { "Playing · \($0)" } ?? "Playing"
             }
             if isThisPaused { return "Resume" }
-            return summary.formattedAudioDuration.map { "Audio · \($0)" } ?? "Audio"
+            return summary.formattedAudioDuration.map { "\(idleLabel) · \($0)" } ?? idleLabel
         }()
 
         Button {
@@ -688,7 +790,7 @@ struct ActionItemCard: View {
             if let appModel {
                 appModel.togglePlayFullAudio(for: item)
             } else {
-                showResearchReport = true
+                openResearchSheet()
             }
         } label: {
             HStack(spacing: 4) {
@@ -697,7 +799,7 @@ struct ActionItemCard: View {
                         .controlSize(.mini)
                         .tint(MeekerTheme.sage)
                 } else {
-                    Image(systemName: isThisPlaying ? "pause.fill" : (isThisPaused ? "play.fill" : "headphones"))
+                    Image(systemName: isThisPlaying ? "pause.fill" : (isThisPaused ? "play.fill" : idleIcon))
                         .font(.system(size: 10, weight: .semibold))
                 }
                 Text(labelText)
@@ -720,8 +822,8 @@ struct ActionItemCard: View {
         .buttonStyle(.plain)
         .accessibilityLabel(
             isThisPlaying
-                ? "Pause full audio for \(item.title)"
-                : (isThisPaused ? "Resume full audio for \(item.title)" : "Play full audio for \(item.title)")
+                ? "Pause \(isPodcast ? "podcast" : "full audio") for \(item.title)"
+                : (isThisPaused ? "Resume \(isPodcast ? "podcast" : "full audio") for \(item.title)" : "Play \(isPodcast ? "podcast" : "full audio") for \(item.title)")
         )
     }
 
@@ -737,6 +839,13 @@ struct ActionItemCard: View {
             if effectiveRequestedArtifact == .sheet {
                 return item.status == .failed ? "Retry Google Sheet" : "Build Google Sheet"
             }
+            if effectiveRequestedArtifact == .infographic {
+                if item.status == .failed { return "Retry Infographic" }
+                if let orient = item.requestedInfographicOrientation {
+                    return "Create \(orient.shortName) Infographic"
+                }
+                return "Create Infographic"
+            }
             if effectiveRequestedArtifact == .whitepaper {
                 return item.status == .failed ? "Retry White Paper" : "Write White Paper"
             }
@@ -750,6 +859,7 @@ struct ActionItemCard: View {
         switch effectiveRequestedArtifact {
         case .slides: return "play.rectangle.on.rectangle.fill"
         case .sheet: return "tablecells.fill"
+        case .infographic: return item.requestedInfographicOrientation?.iconName ?? "rectangle.3.group.fill"
         case .whitepaper: return "book.pages.fill"
         default: return "sparkles"
         }
@@ -760,6 +870,7 @@ struct ActionItemCard: View {
         switch effectiveRequestedArtifact {
         case .slides: return MeekerTheme.slidesGold
         case .sheet: return MeekerTheme.sheetsGreen
+        case .infographic: return Self.infographicIndigo
         default: return accentColor
         }
     }
@@ -771,7 +882,8 @@ struct ActionItemCard: View {
                 && !item.isBackgroundResearching
                 && !item.isWhitePaperGenerating
                 && !item.isGeneratingGoogleSlides
-                && !item.isGeneratingGoogleSheet {
+                && !item.isGeneratingGoogleSheet
+                && !item.isGeneratingInfographic {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
@@ -787,7 +899,8 @@ struct ActionItemCard: View {
                 && !item.isBackgroundResearching
                 && !item.isWhitePaperGenerating
                 && !item.isGeneratingGoogleSlides
-                && !item.isGeneratingGoogleSheet {
+                && !item.isGeneratingGoogleSheet
+                && !item.isGeneratingInfographic {
                 Button(action: onApprove) {
                     Label(primaryApproveLabel, systemImage: primaryApproveIcon)
                     .font(.caption.weight(.semibold))

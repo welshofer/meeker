@@ -84,17 +84,19 @@ export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, lab
   }
 }
 
-import type { RequestedArtifactKind } from "../types";
+import type { InfographicOrientation, RequestedArtifactKind } from "../types";
 
 export interface DetectedDeliverableMeta {
   artifact: RequestedArtifactKind;
   slideCount?: number;
+  infographicOrientation?: InfographicOrientation;
   audience?: string;
   instructions?: string;
 }
 
 const SLIDES_INTENT_RX = /\b(google\s+slides?|slide\s+deck|slides?\s+deck|presentation\s+deck|powerpoint|keynote\s+deck|\d{1,2}\s*[- ]?slides?\b|create\s+(?:a|an|me\s+a)?\s*(?:\d{1,2}\s*[- ]?slide\s+)?(?:google\s+)?(?:slide|presentation))/i;
 const SHEET_INTENT_RX = /\b(google\s+sheets?|spreadsheet|make\s+(?:a|me\s+a)?\s*sheet\b|create\s+(?:a|me\s+a)?\s*(?:google\s+)?sheet\b)/i;
+const INFOGRAPHIC_INTENT_RX = /\b(infographic|visual\s+poster|one[- ]?page\s+(?:visual|poster|infographic))\b/i;
 const WHITEPAPER_INTENT_RX = /\b(white\s*paper|formal\s+research\s+paper|full\s+research\s+report|(?:thorough|comprehensive|full|deep|detailed)\s+research\s+(?:document|paper|report)|illustrated\s+(?:research\s+)?report)\b/i;
 
 const FILLER_AUDIENCE_RX = /^(?:hey|hi|hello|um|uh|so|well|like|ok|okay|please|and|the|a|an|to|for|of|that|this|it|going|forward|me|us|you)$/i;
@@ -119,6 +121,7 @@ export function detectDeliverableMetadata(text: string): DetectedDeliverableMeta
 
   let artifact: RequestedArtifactKind | null = null;
   if (SLIDES_INTENT_RX.test(combined)) artifact = "slides";
+  else if (INFOGRAPHIC_INTENT_RX.test(combined)) artifact = "infographic";
   else if (SHEET_INTENT_RX.test(combined)) artifact = "sheet";
   else if (WHITEPAPER_INTENT_RX.test(combined)) artifact = "whitepaper";
   if (!artifact) return null;
@@ -136,6 +139,15 @@ export function detectDeliverableMetadata(text: string): DetectedDeliverableMeta
     }
   }
 
+  let infographicOrientation: InfographicOrientation | undefined;
+  if (artifact === "infographic") {
+    if (/\b(landscape|widescreen|horizontal|16[:x]9|wide\s+format)\b/i.test(combined)) {
+      infographicOrientation = "landscape";
+    } else if (/\b(portrait|vertical|poster|tall|3[:x]4|mobile)\b/i.test(combined)) {
+      infographicOrientation = "portrait";
+    }
+  }
+
   let audience: string | undefined;
   const audMatch =
     combined.match(/\baudience\s+(?:is|are|should\s+be)\s+([^.,;!\n]{2,60})/i)
@@ -147,6 +159,7 @@ export function detectDeliverableMetadata(text: string): DetectedDeliverableMeta
   return {
     artifact,
     slideCount,
+    infographicOrientation,
     audience,
     instructions: combined.slice(0, 900),
   };
@@ -155,7 +168,7 @@ export function detectDeliverableMetadata(text: string): DetectedDeliverableMeta
 function cleanDeliverableTopic(rawTitle: string, transcript: string): string {
   const stripped = rawTitle
     .replace(/^(?:please\s+)?(?:create|build|make|generate|draft|write)\s+(?:a|an|me\s+a|me\s+an)?\s*/i, "")
-    .replace(/^(?:\d{1,2}\s*[- ]?slide\s+)?(?:google\s+)?(?:slides?\s+deck|slide\s+deck|presentation|google\s+sheet|spreadsheet|white\s*paper)\s*(?:on|about|of|for|:|-)?\s*/i, "")
+    .replace(/^(?:\d{1,2}\s*[- ]?slide\s+)?(?:portrait\s+|landscape\s+|vertical\s+|horizontal\s+)?(?:google\s+)?(?:slides?\s+deck|slide\s+deck|presentation|google\s+sheet|spreadsheet|infographic|visual\s+poster|white\s*paper)\s*(?:on|about|of|for|:|-)?\s*/i, "")
     .trim();
   if (stripped.length >= 3) {
     return stripped.charAt(0).toUpperCase() + stripped.slice(1);
@@ -196,6 +209,9 @@ export function reclassifyStudioDeliverables(plan: Record<string, any>, transcri
     if (q.requestedArtifact === "slides" && !q.requestedSlideCount && (detected?.slideCount || transcriptMeta?.slideCount)) {
       q.requestedSlideCount = detected?.slideCount ?? transcriptMeta?.slideCount;
     }
+    if (q.requestedArtifact === "infographic" && !q.requestedInfographicOrientation && (detected?.infographicOrientation || transcriptMeta?.infographicOrientation)) {
+      q.requestedInfographicOrientation = detected?.infographicOrientation ?? transcriptMeta?.infographicOrientation;
+    }
     if (!q.audience) {
       q.audience = transcriptMeta?.audience ?? detected?.audience;
     }
@@ -219,10 +235,11 @@ export function reclassifyStudioDeliverables(plan: Record<string, any>, transcri
       ? {
           artifact: itemDetected.artifact,
           slideCount: itemDetected.slideCount ?? transcriptMeta?.slideCount,
+          infographicOrientation: itemDetected.infographicOrientation ?? transcriptMeta?.infographicOrientation,
           audience: itemDetected.audience ?? transcriptMeta?.audience,
           instructions: itemDetected.instructions,
         }
-      : (/\b(slide|deck|presentation|sheet|spreadsheet|white\s*paper)\b/i.test(itemText) ? transcriptMeta : null);
+      : (/\b(slide|deck|presentation|sheet|spreadsheet|infographic|white\s*paper)\b/i.test(itemText) ? transcriptMeta : null);
     // Only reclassify when the speaker asked the AI to generate a deliverable (not "review Bob's slide deck" or "email the deck")
     const looksLikeHumanChore = /\b(review|edit|send|email|share|print|present|rehearse|practice|submit|upload|feedback\s+on)\b/i.test(t.title || "");
     if (detected && !looksLikeHumanChore) {
@@ -244,6 +261,7 @@ export function reclassifyStudioDeliverables(plan: Record<string, any>, transcri
           explicitCommand: true,
           requestedArtifact: detected.artifact,
           ...(detected.slideCount ? { requestedSlideCount: detected.slideCount } : {}),
+          ...(detected.infographicOrientation ? { requestedInfographicOrientation: detected.infographicOrientation } : {}),
           ...(detected.audience ? { audience: detected.audience } : {}),
           ...(richInstructions ? { instructions: richInstructions } : {}),
           ...(detected.artifact === "whitepaper" ? { whitePaper: true } : {}),
@@ -486,6 +504,26 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     });
     assert.equal(wpDoc.plan.searchQueries[0].requestedArtifact, "whitepaper");
     assert.equal(wpDoc.plan.searchQueries[0].whitePaper, true);
+
+    // Infographic intent detection (landscape & portrait) + rescue from tasks
+    const infoRescued = await drive(planResolver(), {
+      refISO: "2026-12-14T16:10:00",
+      rawText: "Create a landscape infographic on global renewable energy capacity growth from 2020 to 2026",
+      planRaw: JSON.stringify({
+        ideasSummary: "Landscape infographic on renewable energy",
+        calendarEvents: [],
+        tasks: [{ title: "Create landscape infographic on global renewable energy capacity growth", notes: "", explicitCommand: true }],
+        searchQueries: [],
+      }),
+    });
+    assert.equal(infoRescued.plan.tasks.length, 0);
+    assert.equal(infoRescued.plan.searchQueries.length, 1);
+    assert.equal(infoRescued.plan.searchQueries[0].requestedArtifact, "infographic");
+    assert.equal(infoRescued.plan.searchQueries[0].requestedInfographicOrientation, "landscape");
+
+    const portraitMeta = detectDeliverableMetadata("Make a vertical portrait infographic on solid-state battery energy density");
+    assert.equal(portraitMeta?.artifact, "infographic");
+    assert.equal(portraitMeta?.infographicOrientation, "portrait");
 
     // withTimeout resolves fast work and rejects hung promises
     assert.equal(await withTimeout(Promise.resolve(42), 200, "fast"), 42);

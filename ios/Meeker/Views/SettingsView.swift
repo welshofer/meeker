@@ -346,6 +346,29 @@ struct SettingsView: View {
                         set: { style in model.updatePreferences { $0.reportStyle = style } }
                     ))
 
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("Editorial Voice", selection: Binding(
+                            get: { model.preferences.editorialVoice },
+                            set: { voice in model.updatePreferences { $0.editorialVoice = voice } }
+                        )) {
+                            ForEach(EditorialVoice.allCases) { voice in
+                                Label(voice.displayName, systemImage: voice.iconName).tag(voice)
+                            }
+                        }
+                        Text(model.preferences.editorialVoice.tagline)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Picker("Infographic Default", selection: Binding(
+                        get: { model.preferences.defaultInfographicOrientation },
+                        set: { orient in model.updatePreferences { $0.defaultInfographicOrientation = orient } }
+                    )) {
+                        ForEach(InfographicOrientation.allCases) { orient in
+                            Label(orient.displayName, systemImage: orient.iconName).tag(orient)
+                        }
+                    }
+
                     Toggle(isOn: Binding(
                         get: { model.preferences.enableCompletionNotifications },
                         set: { enabled in
@@ -363,7 +386,7 @@ struct SettingsView: View {
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Completion Notifications")
-                            Text("Alert when White Papers, Research Briefs, and Full Audio finish")
+                            Text("Alert when White Papers, Slides, Sheets, Infographics, and Audio finish")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

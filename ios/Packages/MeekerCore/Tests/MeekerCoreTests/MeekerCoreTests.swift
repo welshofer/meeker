@@ -3065,4 +3065,143 @@ struct MeekerCoreTests {
         #expect(summary.hasAnyArtifacts)
         #expect(item.isAnyBackgroundJobActive)
     }
+
+    @Test("v2.3.0 Infographic, 2-Host Podcast, Editorial Voice & Slide Critique models decode and resolve cleanly")
+    func v230StudioModelsAndArtifactSummary() throws {
+        // Backward-compatible UserPreferences decoding (missing new v2.3.0 keys default cleanly)
+        let legacyPrefsJSON = Data(#"{"autonomyMode":"auto","timeZone":"America/Los_Angeles"}"#.utf8)
+        let decodedPrefs = try JSONDecoder().decode(UserPreferences.self, from: legacyPrefsJSON)
+        #expect(decodedPrefs.editorialVoice == .briefer)
+        #expect(decodedPrefs.defaultInfographicOrientation == .portrait)
+
+        // Infographic + Podcast artifact summary resolution + clearResearchArtifacts
+        var item = ActionItem(
+            id: "act_v230",
+            kind: .searchQuery,
+            title: "Global Renewable Capacity 2020-2026",
+            status: .completed,
+            requestedArtifact: .infographic,
+            requestedInfographicOrientation: .landscape
+        )
+        let report = WhitePaperReport(
+            id: "wp_info_act_v230",
+            actionItemId: item.id,
+            query: item.title,
+            title: item.title,
+            editorialVoice: .analyst,
+            citationCoverage: 0.94,
+            qualityScore: 93,
+            narrativeArcName: "Data Storytelling",
+            infographicStatus: .completed,
+            infographicProgress: 100,
+            infographicOrientation: .landscape,
+            infographicAssetId: "infographic-main",
+            infographicDriveUrl: "https://drive.google.com/file/d/abc/view",
+            fullAudioStatus: .completed,
+            fullAudioProgress: 100,
+            fullAudioAssetId: "audio-full",
+            fullAudioDurationSeconds: 265,
+            fullAudioFormat: .podcast,
+            fullAudioPodcastStyle: .debate,
+            fullAudioCohostVoiceName: "Puck"
+        )
+        item.applyArtifactMetadata(from: report, isStandaloneBrief: false)
+        #expect(item.hasCompletedInfographic)
+        #expect(item.infographicOrientation == .landscape)
+        #expect(item.fullAudioFormat == .podcast)
+
+        let summary = ResearchArtifactSummary.resolve(item: item, primaryReport: report)
+        #expect(summary.hasCompletedInfographic)
+        #expect(summary.infographicOrientation == .landscape)
+        #expect(summary.infographicReportId == "wp_info_act_v230")
+        #expect(summary.hasCompletedAudio)
+        #expect(summary.fullAudioFormat == .podcast)
+        #expect(summary.hasAnyArtifacts)
+
+        item.clearResearchArtifacts()
+        #expect(!item.hasCompletedInfographic)
+        #expect(item.infographicOrientation == nil)
+        #expect(item.fullAudioFormat == nil)
+
+        // Slide critique presets & editorial voices enumerate all 5 options cleanly
+        #expect(EditorialVoice.allCases.count == 5)
+        #expect(SlideCritiquePreset.allCases.count == 5)
+        #expect(PodcastStyle.allCases.count == 6)
+        #expect(InfographicOrientation.portrait.aspectRatio < 1.0)
+        #expect(InfographicOrientation.landscape.aspectRatio > 1.5)
+    }
+
+    @Test("MeekerAPIClient v2.3.0 routes hit infographic, critique, and podcast payloads accurately")
+    func apiClientV230StudioEndpoints() async throws {
+        final class V230StubProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var visitedPaths: [String] = []
+            nonisolated(unsafe) static var bodiesByPath: [String: String] = [:]
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let path = request.url?.path ?? ""
+                Self.visitedPaths.append(path)
+                var bodyStr = ""
+                if let body = request.httpBody {
+                    bodyStr = String(data: body, encoding: .utf8) ?? ""
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    bodyStr = String(data: data, encoding: .utf8) ?? ""
+                }
+                Self.bodiesByPath[path] = bodyStr
+                if path.hasSuffix("/infographic/image") {
+                    let pngStub = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: pngStub)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                if path.hasSuffix("/google-slides/critique") {
+                    let json = Data(#"{"ok":true,"critique":{"preset":"throughline","headline":"Tighten Act 2","summary":"Slide 8 repeats Slide 5.","estimatedMinutes":12.5,"narrativeArcName":"Learning Journey","findings":[{"slideNumber":8,"severity":"high","dimension":"story","issue":"Repeats Slide 5 metric","suggestion":"Replace with mitigation case study"}],"suggestedRefinementPrompt":"Replace slide 8 with a mitigation case study"}}"#.utf8)
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: json)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                let reportJson = Data(#"{"ok":true,"report":{"id":"wp_v230","userId":"u1","actionItemId":"a1","query":"Renewables","title":"Renewables 2026","abstract":"Summary","markdown":"Body","sources":[],"assets":[],"style":"editorial","editorialVoice":"analyst","engine":"infographic-studio","status":"completed","stageLabel":"Complete","progressPercent":100,"wordCount":200,"estimatedReadMinutes":1,"infographicStatus":"queued","infographicOrientation":"landscape","fullAudioStatus":"queued","fullAudioFormat":"podcast","fullAudioPodcastStyle":"debate","createdAt":"2026-12-14T20:00:00Z","updatedAt":"2026-12-14T20:00:00Z"}}"#.utf8)
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: reportJson)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        V230StubProtocol.visitedPaths = []
+        V230StubProtocol.bodiesByPath = [:]
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [V230StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+
+        _ = try await client.startWhitePaperInfographic(reportId: "wp_v230", orientation: .landscape, style: .consulting)
+        _ = try await client.refineWhitePaperInfographic(reportId: "wp_v230", instructions: "Switch to portrait", orientation: .portrait)
+        let img = try await client.fetchWhitePaperInfographicImage(reportId: "wp_v230")
+        let critique = try await client.critiqueWhitePaperSlides(reportId: "wp_v230", preset: .throughline)
+        _ = try await client.startWhitePaperFullAudio(reportId: "wp_v230", voiceName: "Aoede", format: .podcast, podcastStyle: .debate, cohostVoiceName: "Puck")
+
+        #expect(img.data.count == 8)
+        #expect(img.mimeType == "image/png")
+        #expect(critique.narrativeArcName == "Learning Journey")
+        #expect(critique.findings.count == 1)
+        #expect(V230StubProtocol.bodiesByPath["/api/research/reports/wp_v230/infographic"]?.contains("\"landscape\"") == true)
+        #expect(V230StubProtocol.bodiesByPath["/api/research/reports/wp_v230/audio"]?.contains("\"podcast\"") == true)
+        #expect(V230StubProtocol.bodiesByPath["/api/research/reports/wp_v230/audio"]?.contains("\"debate\"") == true)
+    }
 }

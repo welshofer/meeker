@@ -55,6 +55,8 @@ final class MeekerAppModel {
     var whitePaperReports: [String: WhitePaperReport] = [:]
     var whitePaperAssetPayloads: [String: WhitePaperAssetPayload] = [:]
     var whitePaperLoadingAssetKeys: Set<String> = []
+    /// Observed cache of rendered Infographic Studio image bytes (PNG/JPEG) keyed by `reportId`.
+    var infographicImageCache: [String: Data] = [:]
     /// Action IDs with an approval or studio-generation start request currently in flight (instant UI feedback).
     var inFlightActionIds: Set<String> = []
 
@@ -85,6 +87,7 @@ final class MeekerAppModel {
     private var fullAudioPollTasks: [String: Task<Void, Never>] = [:]
     private var googleSlidesPollTasks: [String: Task<Void, Never>] = [:]
     private var googleSheetPollTasks: [String: Task<Void, Never>] = [:]
+    private var infographicPollTasks: [String: Task<Void, Never>] = [:]
     private var liveSyncStreamTask: Task<Void, Never>?
     private var managedBackgroundTasks: [String: UIBackgroundTaskIdentifier] = [:]
     private var debounceTask: Task<Void, Never>?
@@ -410,6 +413,13 @@ final class MeekerAppModel {
                     startPollingGoogleSlides(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
+            if merged.isGeneratingInfographic {
+                let isStandalone = !merged.hasCompletedWhitePaper
+                let targetId = isStandalone ? Self.briefInfographicReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefInfographicReportId(for: merged.id))
+                if infographicPollTasks[targetId] == nil {
+                    startPollingInfographic(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
+                }
+            }
 
         case .actionDelete(let itemId):
             if let existing = actionItems.first(where: { $0.id == itemId }) {
@@ -422,8 +432,11 @@ final class MeekerAppModel {
             }
 
         case .reportUpdate(let report):
+            let previousReport = whitePaperReports[report.id]
+            let wasCompletedInfographic = previousReport?.hasCompletedInfographic == true
             let isBriefSlides = report.id.hasPrefix("slides_")
             let isBriefSheet = report.id.hasPrefix("sheet_")
+            let isBriefInfographic = report.id.hasPrefix("wp_info_") || report.id.hasPrefix("info_")
             let matchedId: String? = {
                 if !report.actionItemId.isEmpty, actionItems.contains(where: { $0.id == report.actionItemId }) {
                     return report.actionItemId
@@ -432,15 +445,34 @@ final class MeekerAppModel {
                     item.whitePaperId == report.id
                         || (isBriefSlides && Self.briefSlidesReportId(for: item.id) == report.id)
                         || (isBriefSheet && Self.briefSheetReportId(for: item.id) == report.id)
+                        || (isBriefInfographic && Self.briefInfographicReportId(for: item.id) == report.id)
                 }?.id
             }()
             if let itemId = matchedId, !isDismissedOrUndoneLocally(id: itemId) {
-                if isBriefSheet {
+                if isBriefInfographic {
+                    applyBriefInfographicReport(report, itemId: itemId)
+                } else if isBriefSheet {
                     applyBriefSheetReport(report, itemId: itemId)
                 } else if isBriefSlides {
                     applyBriefSlidesReport(report, itemId: itemId)
                 } else {
                     applyFetchedWhitePaper(report, itemId: itemId)
+                }
+                if !wasCompletedInfographic && report.hasCompletedInfographic {
+                    infographicPollTasks[report.id]?.cancel()
+                    infographicPollTasks.removeValue(forKey: report.id)
+                    let completedReport = report
+                    Task { [weak self] in
+                        guard let self else { return }
+                        _ = try? await self.loadInfographicImageData(reportId: completedReport.id, forceRefresh: true)
+                    }
+                    MeekerHaptics.actionApproved()
+                    MeekerNotificationManager.shared.notifyInfographicReady(
+                        report: report,
+                        enabled: preferences.enableCompletionNotifications
+                    )
+                    let orient = (report.infographicOrientation ?? .portrait).shortName
+                    showToast("\(orient) infographic ready!")
                 }
             } else {
                 whitePaperReports[report.id] = report
@@ -467,6 +499,8 @@ final class MeekerAppModel {
             next.voiceName = remotePrefs.voiceName
             next.liveThinkingLevel = remotePrefs.liveThinkingLevel
             next.reportStyle = remotePrefs.reportStyle
+            next.editorialVoice = remotePrefs.editorialVoice
+            next.defaultInfographicOrientation = remotePrefs.defaultInfographicOrientation
             next.brandKit = remotePrefs.brandKit
             next.morningBriefingEnabled = remotePrefs.morningBriefingEnabled
             next.morningBriefingHour = remotePrefs.morningBriefingHour
@@ -1047,6 +1081,8 @@ final class MeekerAppModel {
         preferences.voiceName = remote.voiceName
         preferences.liveThinkingLevel = remote.liveThinkingLevel
         preferences.reportStyle = remote.reportStyle
+        preferences.editorialVoice = remote.editorialVoice
+        preferences.defaultInfographicOrientation = remote.defaultInfographicOrientation
         preferences.updatedAt = remote.updatedAt
         MeekerHaptics.isEnabled = preferences.enableHaptics
     }
@@ -1723,6 +1759,19 @@ final class MeekerAppModel {
                     }
                     return
                 }
+                if effectiveArtifact == .infographic && (!item.hasCompletedInfographic || item.status == .failed) && !item.isGeneratingInfographic {
+                    do {
+                        try await startInfographic(
+                            for: item,
+                            orientation: item.requestedInfographicOrientation ?? preferences.defaultInfographicOrientation,
+                            instructions: item.deliverableInstructions,
+                            force: item.status == .failed || item.hasCompletedInfographic
+                        )
+                    } catch {
+                        showToast("Infographic: \(error.localizedDescription)")
+                    }
+                    return
+                }
                 if effectiveArtifact == .whitepaper && (!item.hasCompletedWhitePaper || item.status == .failed) && !item.isWhitePaperGenerating {
                     await upgradeToWhitePaper(item)
                     return
@@ -2091,6 +2140,9 @@ final class MeekerAppModel {
             googleSlidesPollTasks.removeValue(forKey: wpId)
             googleSheetPollTasks[wpId]?.cancel()
             googleSheetPollTasks.removeValue(forKey: wpId)
+            infographicPollTasks[wpId]?.cancel()
+            infographicPollTasks.removeValue(forKey: wpId)
+            invalidateCachedInfographicImage(reportId: wpId)
             whitePaperReports.removeValue(forKey: wpId)
             wpCache.removeReport(reportId: wpId)
         }
@@ -2104,6 +2156,12 @@ final class MeekerAppModel {
         googleSheetPollTasks.removeValue(forKey: briefSheetId)
         whitePaperReports.removeValue(forKey: briefSheetId)
         wpCache.removeReport(reportId: briefSheetId)
+        let briefInfoId = Self.briefInfographicReportId(for: item.id)
+        infographicPollTasks[briefInfoId]?.cancel()
+        infographicPollTasks.removeValue(forKey: briefInfoId)
+        invalidateCachedInfographicImage(reportId: briefInfoId)
+        whitePaperReports.removeValue(forKey: briefInfoId)
+        wpCache.removeReport(reportId: briefInfoId)
         updated.clearResearchArtifacts()
         updated.error = nil
         updated.updatedAt = ISO8601DateFormatter().string(from: Date())
@@ -2509,12 +2567,20 @@ final class MeekerAppModel {
         let briefSlides = whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId)
         let briefSheetId = Self.briefSheetReportId(for: item.id)
         let briefSheet = whitePaperReports[briefSheetId] ?? wpCache.memoryReport(reportId: briefSheetId)
+        let briefInfoId = Self.briefInfographicReportId(for: item.id)
+        let briefInfographic = whitePaperReports[briefInfoId] ?? wpCache.memoryReport(reportId: briefInfoId)
         return ResearchArtifactSummary.resolve(
             item: item,
             primaryReport: primary,
             briefSlidesReport: briefSlides,
-            briefSheetReport: briefSheet
+            briefSheetReport: briefSheet,
+            briefInfographicReport: briefInfographic
         )
+    }
+
+    /// Alias for `renderedArtifactSummary(for:)` for studio/sheet consumers.
+    func researchArtifacts(for item: ActionItem) -> ResearchArtifactSummary {
+        renderedArtifactSummary(for: item)
     }
 
     private func warmCachedReportsForResearchItems() {
@@ -2527,6 +2593,10 @@ final class MeekerAppModel {
             let briefSheetId = Self.briefSheetReportId(for: item.id)
             if whitePaperReports[briefSheetId] == nil {
                 idsToWarm.append(briefSheetId)
+            }
+            let briefInfoId = Self.briefInfographicReportId(for: item.id)
+            if whitePaperReports[briefInfoId] == nil {
+                idsToWarm.append(briefInfoId)
             }
             if let wpId = item.whitePaperId, whitePaperReports[wpId] == nil {
                 idsToWarm.append(wpId)
@@ -2547,8 +2617,8 @@ final class MeekerAppModel {
     private func hydrateReportsFromCloud(_ reports: [WhitePaperReport]) {
         guard !reports.isEmpty else { return }
         let ordered = reports.sorted { lhs, rhs in
-            let lhsBrief = lhs.id.hasPrefix("slides_") || lhs.id.hasPrefix("sheet_")
-            let rhsBrief = rhs.id.hasPrefix("slides_") || rhs.id.hasPrefix("sheet_")
+            let lhsBrief = lhs.id.hasPrefix("slides_") || lhs.id.hasPrefix("sheet_") || lhs.id.hasPrefix("wp_info_") || lhs.id.hasPrefix("info_")
+            let rhsBrief = rhs.id.hasPrefix("slides_") || rhs.id.hasPrefix("sheet_") || rhs.id.hasPrefix("wp_info_") || rhs.id.hasPrefix("info_")
             if lhsBrief != rhsBrief { return lhsBrief }
             return lhs.updatedAt < rhs.updatedAt
         }
@@ -2556,13 +2626,15 @@ final class MeekerAppModel {
         for report in ordered {
             let isBriefSlides = report.id.hasPrefix("slides_")
             let isBriefSheet = report.id.hasPrefix("sheet_")
-            let isStandaloneBrief = isBriefSlides || isBriefSheet
+            let isBriefInfographic = report.id.hasPrefix("wp_info_") || report.id.hasPrefix("info_")
+            let isStandaloneBrief = isBriefSlides || isBriefSheet || isBriefInfographic
             let matchedIdx = actionItems.firstIndex { item in
                 guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else { return false }
                 if !report.actionItemId.isEmpty && item.id == report.actionItemId { return true }
                 if let wpId = item.whitePaperId, wpId == report.id { return true }
                 if isBriefSlides && Self.briefSlidesReportId(for: item.id) == report.id { return true }
                 if isBriefSheet && Self.briefSheetReportId(for: item.id) == report.id { return true }
+                if isBriefInfographic && Self.briefInfographicReportId(for: item.id) == report.id { return true }
                 return false
             }
 
@@ -2580,6 +2652,9 @@ final class MeekerAppModel {
                 }
                 if report.isGeneratingGoogleSheet && googleSheetPollTasks[report.id] == nil {
                     startPollingGoogleSheet(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isGeneratingInfographic && infographicPollTasks[report.id] == nil {
+                    startPollingInfographic(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
                 if !isStandaloneBrief && report.isGeneratingFullAudio && fullAudioPollTasks[report.id] == nil {
                     startPollingFullAudio(reportId: report.id, itemId: itemId)
@@ -2646,12 +2721,17 @@ final class MeekerAppModel {
         return map
     }
 
-    func upgradeToWhitePaper(_ item: ActionItem, style: ReportStyle? = nil) async {
+    func upgradeToWhitePaper(
+        _ item: ActionItem,
+        style: ReportStyle? = nil,
+        editorialVoice: EditorialVoice? = nil
+    ) async {
         guard item.kind == .searchQuery, !isDismissedOrUndoneLocally(id: item.id) else { return }
         if preferences.enableCompletionNotifications {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         let chosenStyle = style ?? preferences.reportStyle
+        let chosenVoice = editorialVoice ?? preferences.editorialVoice
         let safeId = item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         let optimisticReportId = item.whitePaperId ?? String("wp_\(safeId)".prefix(64))
         let previousItem = actionItems.first(where: { $0.id == item.id })
@@ -2676,10 +2756,12 @@ final class MeekerAppModel {
             markdown: item.detailedAnswer ?? "",
             sources: item.sources ?? [],
             style: chosenStyle,
+            editorialVoice: chosenVoice,
             status: .queued,
             stageLabel: "Starting White Paper Studio...",
             progressPercent: 4
         )
+        optimisticReport.editorialVoice = chosenVoice
         optimisticReport.status = .queued
         optimisticReport.stageLabel = "Starting White Paper Studio..."
         optimisticReport.progressPercent = 4
@@ -2693,7 +2775,8 @@ final class MeekerAppModel {
                 try await self.api.startWhitePaper(
                     itemId: item.id,
                     style: chosenStyle,
-                    query: item.title
+                    query: item.title,
+                    editorialVoice: chosenVoice
                 )
             }
             guard !isDismissedOrUndoneLocally(id: item.id) else { return }
@@ -2745,8 +2828,9 @@ final class MeekerAppModel {
         guard !isDismissedOrUndoneLocally(id: item.id) else { return }
         let briefSlidesId = Self.briefSlidesReportId(for: item.id)
         let briefSheetId = Self.briefSheetReportId(for: item.id)
+        let briefInfoId = Self.briefInfographicReportId(for: item.id)
 
-        // Hydrate any locally cached standalone Slides / Sheet reports into memory (outside View.body).
+        // Hydrate any locally cached standalone Slides / Sheet / Infographic reports into memory (outside View.body).
         if whitePaperReports[briefSlidesId] == nil, let cachedSlides = wpCache.loadReport(reportId: briefSlidesId) {
             applyBriefSlidesReport(cachedSlides, itemId: item.id)
             if cachedSlides.isGeneratingGoogleSlides {
@@ -2759,12 +2843,23 @@ final class MeekerAppModel {
                 startPollingGoogleSheet(reportId: briefSheetId, itemId: item.id, isStandaloneBrief: true)
             }
         }
+        if whitePaperReports[briefInfoId] == nil, let cachedInfo = wpCache.loadReport(reportId: briefInfoId) {
+            applyBriefInfographicReport(cachedInfo, itemId: item.id)
+            if cachedInfo.isGeneratingInfographic {
+                startPollingInfographic(reportId: briefInfoId, itemId: item.id, isStandaloneBrief: true)
+            } else if cachedInfo.hasCompletedInfographic && infographicImageCache[briefInfoId] == nil {
+                Task { [weak self] in
+                    _ = try? await self?.loadInfographicImageData(reportId: briefInfoId)
+                }
+            }
+        }
 
         let shouldFetchBriefSlides = item.isGeneratingGoogleSlides || item.hasCompletedGoogleSlides || item.requestedArtifact == .slides
         let shouldFetchBriefSheet = item.isGeneratingGoogleSheet || item.hasCompletedGoogleSheet || item.requestedArtifact == .sheet
+        let shouldFetchBriefInfographic = item.isGeneratingInfographic || item.hasCompletedInfographic || item.requestedArtifact == .infographic
 
         guard let reportId = item.whitePaperId else {
-            if shouldFetchBriefSlides || shouldFetchBriefSheet {
+            if shouldFetchBriefSlides || shouldFetchBriefSheet || shouldFetchBriefInfographic {
                 await ensureFirebaseAuthSession()
                 if shouldFetchBriefSlides {
                     if let remoteSlides = try? await performAuthedCloudCall({
@@ -2783,6 +2878,20 @@ final class MeekerAppModel {
                         applyBriefSheetReport(remoteSheet, itemId: item.id)
                         if remoteSheet.isGeneratingGoogleSheet {
                             startPollingGoogleSheet(reportId: briefSheetId, itemId: item.id, isStandaloneBrief: true)
+                        }
+                    }
+                }
+                if shouldFetchBriefInfographic {
+                    if let remoteInfo = try? await performAuthedCloudCall({
+                        try await self.api.fetchWhitePaperReport(reportId: briefInfoId)
+                    }), !isDismissedOrUndoneLocally(id: item.id) {
+                        applyBriefInfographicReport(remoteInfo, itemId: item.id)
+                        if remoteInfo.isGeneratingInfographic {
+                            startPollingInfographic(reportId: briefInfoId, itemId: item.id, isStandaloneBrief: true)
+                        } else if remoteInfo.hasCompletedInfographic && infographicImageCache[remoteInfo.id] == nil {
+                            Task { [weak self] in
+                                _ = try? await self?.loadInfographicImageData(reportId: remoteInfo.id)
+                            }
                         }
                     }
                 }
@@ -2819,8 +2928,15 @@ final class MeekerAppModel {
                 if remote.isGeneratingGoogleSheet {
                     startPollingGoogleSheet(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
                 }
+                if remote.isGeneratingInfographic {
+                    startPollingInfographic(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                } else if remote.hasCompletedInfographic && infographicImageCache[remote.id] == nil {
+                    Task { [weak self] in
+                        _ = try? await self?.loadInfographicImageData(reportId: remote.id)
+                    }
+                }
             }
-            // If standalone Slides/Sheets exist alongside a White Paper, fetch them too when active.
+            // If standalone Slides/Sheets/Infographics exist alongside a White Paper, fetch them too when active.
             if shouldFetchBriefSlides && !remote.isGeneratingGoogleSlides && !remote.hasCompletedGoogleSlides {
                 if let remoteSlides = try? await performAuthedCloudCall({
                     try await self.api.fetchWhitePaperReport(reportId: briefSlidesId)
@@ -2838,6 +2954,20 @@ final class MeekerAppModel {
                     applyBriefSheetReport(remoteSheet, itemId: item.id)
                     if remoteSheet.isGeneratingGoogleSheet {
                         startPollingGoogleSheet(reportId: briefSheetId, itemId: item.id, isStandaloneBrief: true)
+                    }
+                }
+            }
+            if shouldFetchBriefInfographic && !remote.isGeneratingInfographic && !remote.hasCompletedInfographic {
+                if let remoteInfo = try? await performAuthedCloudCall({
+                    try await self.api.fetchWhitePaperReport(reportId: briefInfoId)
+                }), !isDismissedOrUndoneLocally(id: item.id) {
+                    applyBriefInfographicReport(remoteInfo, itemId: item.id)
+                    if remoteInfo.isGeneratingInfographic {
+                        startPollingInfographic(reportId: briefInfoId, itemId: item.id, isStandaloneBrief: true)
+                    } else if remoteInfo.hasCompletedInfographic && infographicImageCache[remoteInfo.id] == nil {
+                        Task { [weak self] in
+                            _ = try? await self?.loadInfographicImageData(reportId: remoteInfo.id)
+                        }
                     }
                 }
             }
@@ -2981,6 +3111,465 @@ final class MeekerAppModel {
     static func briefSheetReportId(for itemId: String) -> String {
         let safe = itemId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         return String("sheet_\(safe)".prefix(64))
+    }
+
+    static func briefInfographicReportId(for itemId: String) -> String {
+        let cleaned = itemId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        let safe = cleaned.isEmpty ? "item" : cleaned
+        return String("wp_info_\(safe)".prefix(64))
+    }
+
+    /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
+    func infographicReport(for item: ActionItem) -> WhitePaperReport? {
+        let briefInfoId = Self.briefInfographicReportId(for: item.id)
+        let briefInfo = whitePaperReports[briefInfoId] ?? wpCache.memoryReport(reportId: briefInfoId)
+        let briefSlidesId = Self.briefSlidesReportId(for: item.id)
+        let briefSlides = whitePaperReports[briefSlidesId] ?? wpCache.memoryReport(reportId: briefSlidesId)
+
+        if let wp = whitePaperReport(for: item) {
+            if wp.hasCompletedInfographic || wp.isGeneratingInfographic || wp.infographicStatus == .failed {
+                return wp
+            }
+            if let briefInfo,
+               briefInfo.hasCompletedInfographic || briefInfo.isGeneratingInfographic || briefInfo.infographicStatus == .failed {
+                return briefInfo
+            }
+            if let briefSlides,
+               briefSlides.hasCompletedInfographic || briefSlides.isGeneratingInfographic || briefSlides.infographicStatus == .failed {
+                return briefSlides
+            }
+            if wp.status == .completed {
+                return wp
+            }
+        }
+        if let briefInfo {
+            return briefInfo
+        }
+        if let briefSlides,
+           briefSlides.hasCompletedInfographic || briefSlides.isGeneratingInfographic || briefSlides.infographicStatus == .failed {
+            return briefSlides
+        }
+        return nil
+    }
+
+    /// Generates a publication-grade Portrait (3:4) or Landscape (16:9) visual infographic from a
+    /// White Paper, Research Brief, or pending deliverable item. Google Sign-In is optional (Drive upload is best-effort).
+    func startInfographic(
+        for item: ActionItem,
+        report: WhitePaperReport? = nil,
+        orientation: InfographicOrientation? = nil,
+        style: ReportStyle? = nil,
+        instructions: String? = nil,
+        force: Bool = false
+    ) async throws {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let resolvedReport = report ?? (whitePaperReport(for: item)?.status == .completed ? whitePaperReport(for: item) : nil)
+        let chosenOrientation = orientation ?? item.requestedInfographicOrientation ?? preferences.defaultInfographicOrientation
+        let chosenStyle = style ?? resolvedReport?.style ?? preferences.reportStyle
+        let trimmedInstructions = (instructions ?? item.deliverableInstructions)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveInstructions = (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil
+
+        let isStandaloneBrief = (resolvedReport == nil || resolvedReport?.status != .completed)
+        let targetReportId = isStandaloneBrief ? Self.briefInfographicReportId(for: item.id) : resolvedReport!.id
+
+        let existingSeedMarkdown = (resolvedReport?.status == .completed ? resolvedReport?.markdown : nil)
+            ?? whitePaperReports[targetReportId]?.markdown
+            ?? item.detailedAnswer
+            ?? ""
+        let hasSubstantiveResearch = existingSeedMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).count >= 180
+
+        let fallbackSeed: WhitePaperReport? = {
+            if let existing = resolvedReport, existing.status == .completed,
+               !existing.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return existing
+            }
+            guard let bodyMd = [
+                whitePaperReports[targetReportId]?.markdown.trimmingCharacters(in: .whitespacesAndNewlines),
+                item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+            ]
+            .compactMap({ $0 })
+            .first(where: { $0.count >= 40 }) else {
+                return nil
+            }
+            let wc = max(1, bodyMd.split(whereSeparator: \.isWhitespace).count)
+            return WhitePaperReport(
+                id: targetReportId,
+                userId: cloudSettings.userId,
+                actionItemId: item.id,
+                query: item.title,
+                title: item.title,
+                abstract: item.condensedAnswer ?? String(bodyMd.prefix(280)),
+                markdown: bodyMd,
+                sources: item.sources ?? [],
+                style: chosenStyle,
+                status: .completed,
+                stageLabel: "Complete",
+                progressPercent: 100,
+                wordCount: wc,
+                estimatedReadMinutes: max(1, Int((Double(wc) / 220.0).rounded(.up)))
+            )
+        }()
+
+        // Immediate optimistic in-progress state on BOTH whitePaperReports and actionItems
+        let previousReport = whitePaperReports[targetReportId]
+        let previousItem = actionItems.first(where: { $0.id == item.id })
+        var optimisticReport = previousReport ?? fallbackSeed ?? WhitePaperReport(
+            id: targetReportId,
+            userId: cloudSettings.userId,
+            actionItemId: item.id,
+            query: item.title,
+            title: item.title,
+            abstract: item.condensedAnswer ?? "",
+            markdown: item.detailedAnswer ?? "",
+            sources: item.sources ?? [],
+            style: chosenStyle,
+            status: .completed,
+            stageLabel: "Complete",
+            progressPercent: 100
+        )
+        optimisticReport.infographicStatus = .queued
+        optimisticReport.infographicProgress = 6
+        optimisticReport.infographicOrientation = chosenOrientation
+        optimisticReport.infographicStyle = chosenStyle
+        optimisticReport.infographicStage = "Planning \(chosenOrientation.displayName) infographic..."
+        optimisticReport.infographicError = nil
+        whitePaperReports[targetReportId] = optimisticReport
+        if var optItem = previousItem {
+            optItem.infographicStatus = .queued
+            optItem.infographicProgress = 6
+            optItem.infographicOrientation = chosenOrientation
+            optItem.error = nil
+            if optItem.status == .failed { optItem.status = .pending }
+            replaceItem(optItem)
+        }
+
+        if force || previousReport?.infographicOrientation != chosenOrientation {
+            invalidateCachedInfographicImage(reportId: targetReportId)
+        }
+
+        do {
+            let updated: WhitePaperReport
+            if hasSubstantiveResearch || !isStandaloneBrief {
+                updated = try await performAuthedCloudCall {
+                    try await self.api.startWhitePaperInfographic(
+                        reportId: targetReportId,
+                        orientation: chosenOrientation,
+                        style: chosenStyle,
+                        instructions: effectiveInstructions,
+                        force: force,
+                        fallbackReport: fallbackSeed
+                    )
+                }
+            } else {
+                updated = try await performAuthedCloudCall {
+                    try await self.api.startStandaloneInfographic(
+                        query: item.title,
+                        orientation: chosenOrientation,
+                        style: chosenStyle,
+                        actionItemId: item.id,
+                        instructions: effectiveInstructions
+                    )
+                }
+            }
+
+            if isStandaloneBrief {
+                applyBriefInfographicReport(updated, itemId: item.id)
+            } else {
+                applyFetchedWhitePaper(updated, itemId: item.id)
+            }
+
+            if updated.isGeneratingInfographic {
+                MeekerHaptics.lightTap()
+                showToast("Designing \(chosenOrientation.displayName) infographic...")
+                startPollingInfographic(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
+            } else if updated.hasCompletedInfographic {
+                _ = try? await loadInfographicImageData(reportId: updated.id, forceRefresh: true)
+                MeekerHaptics.actionApproved()
+                MeekerNotificationManager.shared.notifyInfographicReady(
+                    report: updated,
+                    enabled: preferences.enableCompletionNotifications
+                )
+                showToast("\(chosenOrientation.shortName) infographic ready!")
+            }
+        } catch {
+            if let previousReport {
+                whitePaperReports[targetReportId] = previousReport
+            } else {
+                whitePaperReports.removeValue(forKey: targetReportId)
+            }
+            if let previousItem { replaceItem(previousItem) }
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    /// Launches a standalone grounded research + Infographic Studio job right from Today Quick Add or shortcuts.
+    func startStandaloneInfographic(
+        query: String,
+        orientation: InfographicOrientation? = nil,
+        style: ReportStyle? = nil,
+        instructions: String? = nil
+    ) async throws -> ActionItem {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MeekerAPIError.httpError(400, "Enter a topic or question for the infographic.")
+        }
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let chosenOrientation = orientation ?? preferences.defaultInfographicOrientation
+        let chosenStyle = style ?? preferences.reportStyle
+        let trimmedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveInstructions = (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil
+
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let itemId = "act_info_\(UUID().uuidString.prefix(10).lowercased())"
+        let optimisticItem = ActionItem(
+            id: itemId,
+            userId: cloudSettings.userId,
+            sessionId: activeSessionId,
+            kind: .searchQuery,
+            title: trimmed,
+            notes: "\(chosenOrientation.displayName) Infographic",
+            status: .pending,
+            explicitCommand: true,
+            infographicStatus: .queued,
+            infographicProgress: 6,
+            infographicOrientation: chosenOrientation,
+            requestedArtifact: .infographic,
+            requestedInfographicOrientation: chosenOrientation,
+            deliverableInstructions: effectiveInstructions,
+            createdAt: nowISO,
+            updatedAt: nowISO
+        )
+        let targetReportId = Self.briefInfographicReportId(for: itemId)
+        let optimisticReport = WhitePaperReport(
+            id: targetReportId,
+            userId: cloudSettings.userId,
+            actionItemId: itemId,
+            query: trimmed,
+            title: trimmed,
+            style: chosenStyle,
+            status: .completed,
+            stageLabel: "Complete",
+            progressPercent: 100,
+            infographicStatus: .queued,
+            infographicProgress: 6,
+            infographicStage: "Planning \(chosenOrientation.displayName) infographic...",
+            infographicOrientation: chosenOrientation,
+            infographicStyle: chosenStyle
+        )
+
+        replaceItem(optimisticItem)
+        whitePaperReports[targetReportId] = optimisticReport
+        persistAndReloadWidgets()
+
+        do {
+            // Persist the action item in Firestore first so backend infographic progress mirrors cleanly across devices.
+            _ = try? await performAuthedCloudCall {
+                try await self.api.createAction(optimisticItem)
+            }
+            let report = try await performAuthedCloudCall {
+                try await self.api.startStandaloneInfographic(
+                    query: trimmed,
+                    orientation: chosenOrientation,
+                    style: chosenStyle,
+                    actionItemId: itemId,
+                    instructions: effectiveInstructions
+                )
+            }
+            if report.id != targetReportId {
+                whitePaperReports.removeValue(forKey: targetReportId)
+            }
+            applyBriefInfographicReport(report, itemId: itemId)
+            MeekerHaptics.actionApproved()
+            if report.isGeneratingInfographic {
+                showToast("Researching & designing \(chosenOrientation.displayName) infographic...")
+                startPollingInfographic(reportId: report.id, itemId: itemId, isStandaloneBrief: true)
+            } else if report.hasCompletedInfographic {
+                _ = try? await loadInfographicImageData(reportId: report.id, forceRefresh: true)
+                MeekerNotificationManager.shared.notifyInfographicReady(
+                    report: report,
+                    enabled: preferences.enableCompletionNotifications
+                )
+                showToast("\(chosenOrientation.shortName) infographic ready!")
+            }
+            return actionItems.first(where: { $0.id == itemId }) ?? optimisticItem
+        } catch {
+            actionItems.removeAll { $0.id == itemId }
+            whitePaperReports.removeValue(forKey: targetReportId)
+            persistAndReloadWidgets()
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    /// Surgically refines an existing Infographic from voice or text instructions (optionally switching orientation/style).
+    func refineInfographic(
+        for item: ActionItem,
+        report: WhitePaperReport,
+        instructions: String,
+        orientation: InfographicOrientation? = nil,
+        style: ReportStyle? = nil
+    ) async throws {
+        let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else { return }
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let isStandaloneBrief = report.id == Self.briefInfographicReportId(for: item.id)
+            || report.id.hasPrefix("wp_info_")
+            || report.id.hasPrefix("info_")
+            || report.id.hasPrefix("slides_")
+            || report.id.hasPrefix("sheet_")
+
+        let previousReport = whitePaperReports[report.id]
+        let previousItem = actionItems.first(where: { $0.id == item.id })
+        var optimistic = report
+        optimistic.infographicStatus = .planning
+        optimistic.infographicProgress = 10
+        optimistic.infographicStage = "Refining infographic..."
+        if let orientation { optimistic.infographicOrientation = orientation }
+        if let style { optimistic.infographicStyle = style }
+        optimistic.infographicError = nil
+        whitePaperReports[report.id] = optimistic
+        if var optItem = previousItem {
+            optItem.infographicStatus = .planning
+            optItem.infographicProgress = 10
+            if let orientation { optItem.infographicOrientation = orientation }
+            replaceItem(optItem)
+        }
+
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.refineWhitePaperInfographic(
+                    reportId: report.id,
+                    instructions: trimmed,
+                    orientation: orientation,
+                    style: style
+                )
+            }
+            invalidateCachedInfographicImage(reportId: report.id)
+            if updated.id != report.id {
+                invalidateCachedInfographicImage(reportId: updated.id)
+            }
+            if isStandaloneBrief {
+                applyBriefInfographicReport(updated, itemId: item.id)
+            } else {
+                applyFetchedWhitePaper(updated, itemId: item.id)
+            }
+            MeekerHaptics.lightTap()
+            showToast("Refining infographic...")
+            startPollingInfographic(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
+        } catch {
+            if let previousReport { whitePaperReports[report.id] = previousReport }
+            if let previousItem { replaceItem(previousItem) }
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    private func infographicImageDiskURL(for reportId: String) -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let cleaned = reportId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        let safeId = cleaned.isEmpty ? "infographic" : cleaned
+        return caches
+            .appendingPathComponent("MeekerInfographics", isDirectory: true)
+            .appendingPathComponent("\(safeId).img")
+    }
+
+    private func invalidateCachedInfographicImage(reportId: String) {
+        infographicImageCache.removeValue(forKey: reportId)
+        let url = infographicImageDiskURL(for: reportId)
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Loads rendered Infographic PNG/JPEG bytes from memory cache, disk cache (`Caches/MeekerInfographics`),
+    /// or Cloud Run `/api/research/reports/:id/infographic/image`.
+    func loadInfographicImageData(reportId: String, forceRefresh: Bool = false) async throws -> Data {
+        if !forceRefresh, let cached = infographicImageCache[reportId], !cached.isEmpty {
+            return cached
+        }
+        let diskURL = infographicImageDiskURL(for: reportId)
+        if !forceRefresh,
+           let diskData = try? Data(contentsOf: diskURL),
+           diskData.count > 256 {
+            infographicImageCache[reportId] = diskData
+            return diskData
+        }
+        await ensureFirebaseAuthSession()
+        let fetched = try await performAuthedCloudCall {
+            try await self.api.fetchWhitePaperInfographicImage(reportId: reportId)
+        }
+        let dir = diskURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fetched.data.write(to: diskURL, options: [.atomic])
+        infographicImageCache[reportId] = fetched.data
+        return fetched.data
+    }
+
+    private func startPollingInfographic(reportId: String, itemId: String, isStandaloneBrief: Bool) {
+        infographicPollTasks[reportId]?.cancel()
+        let bgKey = "meeker-infographic-\(reportId)"
+        beginManagedBackgroundTask(key: bgKey)
+        infographicPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.infographicPollTasks.removeValue(forKey: reportId)
+                self.endManagedBackgroundTask(key: bgKey)
+            }
+            for _ in 0..<120 {
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: .seconds(2.5))
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if isStandaloneBrief {
+                        self.applyBriefInfographicReport(remote, itemId: itemId)
+                    } else {
+                        self.applyFetchedWhitePaper(remote, itemId: itemId)
+                    }
+                    if remote.hasCompletedInfographic {
+                        _ = try? await self.loadInfographicImageData(reportId: remote.id, forceRefresh: true)
+                        MeekerHaptics.actionApproved()
+                        MeekerNotificationManager.shared.notifyInfographicReady(
+                            report: remote,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        let orient = (remote.infographicOrientation ?? .portrait).shortName
+                        self.showToast("\(orient) infographic ready!")
+                        return
+                    }
+                    if remote.infographicStatus == .failed {
+                        MeekerHaptics.warning()
+                        MeekerNotificationManager.shared.notifyJobFailed(
+                            title: "Infographic Failed",
+                            detail: "\(remote.title): \(remote.infographicError ?? "Could not generate infographic.")",
+                            itemId: itemId,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        self.showToast("Infographic failed: \(remote.infographicError ?? "Unknown error")")
+                        return
+                    }
+                } catch {
+                    // Keep polling through brief network hiccups
+                }
+            }
+        }
     }
 
     /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
@@ -3451,6 +4040,24 @@ final class MeekerAppModel {
         }
     }
 
+    /// Runs an on-demand Narrative Critique against a generated Google Slides deck for a targeted coaching preset.
+    func critiqueGoogleSlides(
+        for item: ActionItem,
+        report: WhitePaperReport,
+        preset: SlideCritiquePreset
+    ) async throws -> SlideCritiqueResponse {
+        await ensureFirebaseAuthSession()
+        let response = try await performAuthedCloudCall {
+            try await self.api.critiqueWhitePaperSlides(
+                reportId: report.id,
+                preset: preset,
+                fallbackReport: report
+            )
+        }
+        MeekerHaptics.lightTap()
+        return response
+    }
+
     /// Surgically refines an existing Google Sheet in place (keeping the same Drive link).
     func refineGoogleSheet(
         for item: ActionItem,
@@ -3555,23 +4162,45 @@ final class MeekerAppModel {
         }
     }
 
-    /// Starts (or refreshes) full-length audiobook narration of the entire white paper.
-    func startFullWhitePaperAudio(report: WhitePaperReport, force: Bool = false) async throws {
+    /// Starts (or refreshes) full-length audiobook or 2-host podcast narration of the entire white paper.
+    func startFullWhitePaperAudio(
+        report: WhitePaperReport,
+        format: AudioProductionFormat = .audiobook,
+        podcastStyle: PodcastStyle? = nil,
+        cohostVoiceName: String? = nil,
+        force: Bool = false
+    ) async throws {
         if preferences.enableCompletionNotifications {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         await ensureFirebaseAuthSession()
+        let isPodcast = format == .podcast
+        let resolvedPodcastStyle: PodcastStyle? = isPodcast ? (podcastStyle ?? .conversational) : nil
+        let trimmedCohost = cohostVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCohost: String? = isPodcast ? ((trimmedCohost?.isEmpty == false) ? trimmedCohost : nil) : nil
+        let formatChanged = format != report.fullAudioFormat
+        let podcastOptionsChanged = isPodcast && (
+            resolvedPodcastStyle != report.fullAudioPodcastStyle
+            || (resolvedCohost != nil && resolvedCohost != report.fullAudioCohostVoiceName)
+        )
+
         let previousReport = whitePaperReports[report.id]
         let previousItem = actionItems.first(where: { $0.id == report.actionItemId })
         var optimistic = report
         optimistic.fullAudioStatus = .queued
         optimistic.fullAudioProgress = 4
-        optimistic.fullAudioStage = "Preparing full-paper narration (\(preferences.voiceName))..."
+        optimistic.fullAudioFormat = format
+        optimistic.fullAudioPodcastStyle = resolvedPodcastStyle
+        optimistic.fullAudioCohostVoiceName = resolvedCohost
+        optimistic.fullAudioStage = isPodcast
+            ? "Scripting 2-Host Podcast..."
+            : "Preparing full-paper narration (\(preferences.voiceName))..."
         optimistic.fullAudioError = nil
         whitePaperReports[report.id] = optimistic
         if var optItem = previousItem {
             optItem.fullAudioStatus = .queued
             optItem.fullAudioProgress = 4
+            optItem.fullAudioFormat = format
             replaceItem(optItem)
         }
         do {
@@ -3579,17 +4208,24 @@ final class MeekerAppModel {
                 try await self.api.startWhitePaperFullAudio(
                     reportId: report.id,
                     voiceName: self.preferences.voiceName,
+                    format: format,
+                    podcastStyle: resolvedPodcastStyle,
+                    cohostVoiceName: resolvedCohost,
                     force: force,
                     fallbackReport: report
                 )
             }
             applyFetchedWhitePaper(updated, itemId: report.actionItemId)
-            if force {
+            if force || formatChanged || podcastOptionsChanged {
                 invalidateCachedFullAudio(for: updated)
             }
             if updated.isGeneratingFullAudio {
                 MeekerHaptics.lightTap()
-                showToast("Rendering full white paper audio (\(preferences.voiceName))...")
+                showToast(
+                    isPodcast
+                        ? "Scripting 2-Host Podcast..."
+                        : "Rendering full white paper audio (\(preferences.voiceName))..."
+                )
                 startPollingFullAudio(reportId: updated.id, itemId: report.actionItemId)
             } else if updated.hasCompletedFullAudio {
                 _ = try? await downloadFullWhitePaperAudioFile(report: updated)
@@ -3628,19 +4264,30 @@ final class MeekerAppModel {
             ?? FileManager.default.temporaryDirectory
         let safeId = report.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         let ext = (report.fullAudioMimeType?.lowercased().contains("wav") == true) ? "wav" : "m4a"
+        let isPodcast = report.fullAudioFormat == .podcast
+        let formatTag = isPodcast ? "Podcast" : "Audiobook"
         let defaultStem = ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: report.title)
             .replacingOccurrences(of: ".pdf", with: "")
-        let fileName = (report.fullAudioFileName?.isEmpty == false)
-            ? report.fullAudioFileName!
-            : "\(defaultStem)-Audiobook.\(ext)"
+        let fileName: String = {
+            if let raw = report.fullAudioFileName, !raw.isEmpty {
+                return raw
+            }
+            return "\(defaultStem)-\(formatTag).\(ext)"
+        }()
         return caches
             .appendingPathComponent("MeekerFullAudio", isDirectory: true)
             .appendingPathComponent(safeId, isDirectory: true)
+            .appendingPathComponent(formatTag.lowercased(), isDirectory: true)
             .appendingPathComponent(fileName)
     }
 
     private func invalidateCachedFullAudio(for report: WhitePaperReport) {
-        let dir = fullAudioDiskURL(for: report).deletingLastPathComponent()
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let safeId = report.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        let dir = caches
+            .appendingPathComponent("MeekerFullAudio", isDirectory: true)
+            .appendingPathComponent(safeId, isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
     }
 
@@ -3690,18 +4337,20 @@ final class MeekerAppModel {
                             enabled: self.preferences.enableCompletionNotifications
                         )
                         let dur = remote.formattedFullAudioDuration ?? "Ready"
-                        self.showToast("Full white paper audio ready (\(dur))!")
+                        let label = remote.fullAudioFormat == .podcast ? "2-Host Podcast" : "Full white paper audio"
+                        self.showToast("\(label) ready (\(dur))!")
                         return
                     }
                     if remote.fullAudioStatus == .failed {
                         MeekerHaptics.warning()
+                        let isPodcast = remote.fullAudioFormat == .podcast
                         MeekerNotificationManager.shared.notifyJobFailed(
-                            title: "Full Audio Failed",
+                            title: isPodcast ? "2-Host Podcast Failed" : "Full Audio Failed",
                             detail: "\(remote.title): \(remote.fullAudioError ?? "Could not narrate audio.")",
                             itemId: itemId,
                             enabled: self.preferences.enableCompletionNotifications
                         )
-                        self.showToast("Full audio failed: \(remote.fullAudioError ?? "Unknown error")")
+                        self.showToast("\(isPodcast ? "Podcast" : "Full audio") failed: \(remote.fullAudioError ?? "Unknown error")")
                         return
                     }
                 } catch {
@@ -3793,6 +4442,38 @@ final class MeekerAppModel {
         if report.hasCompletedGoogleSheet {
             item.status = .completed
         }
+        replaceItem(item)
+        persistAndReloadWidgets()
+    }
+
+    private func applyBriefInfographicReport(_ report: WhitePaperReport, itemId: String) {
+        whitePaperReports[report.id] = report
+        wpCache.saveReport(report)
+
+        guard var item = actionItems.first(where: { $0.id == itemId }),
+              item.status != .dismissed, item.status != .undone else { return }
+        item.applyArtifactMetadata(from: report, isStandaloneBrief: true)
+        if !report.abstract.isEmpty && (item.condensedAnswer?.isEmpty ?? true) {
+            item.condensedAnswer = report.abstract
+        }
+        if !report.markdown.isEmpty && (item.detailedAnswer?.isEmpty ?? true) {
+            item.detailedAnswer = report.markdown
+        }
+        if !report.sources.isEmpty && (item.sources?.isEmpty ?? true) {
+            item.sources = report.sources
+        }
+        if report.hasCompletedInfographic {
+            item.status = .completed
+            item.error = nil
+        } else if report.infographicStatus == .failed {
+            if let err = report.infographicError, !err.isEmpty {
+                item.error = err
+            }
+            if item.status == .pending {
+                item.status = .failed
+            }
+        }
+        item.updatedAt = report.updatedAt
         replaceItem(item)
         persistAndReloadWidgets()
     }
@@ -4306,6 +4987,9 @@ final class MeekerAppModel {
         pendingMutations = []
         whitePaperReports = [:]
         whitePaperAssetPayloads = [:]
+        infographicImageCache = [:]
+        infographicPollTasks.values.forEach { $0.cancel() }
+        infographicPollTasks.removeAll()
         dailyBriefing = nil
         persistAndReloadWidgets(markLocalMutation: true)
         showToast(clearICloudSync ? "Signed out across all synced devices." : "Signed out on this device.")
@@ -4666,17 +5350,26 @@ final class MeekerAppModel {
                 startPollingLiveResearch(itemId: item.id)
             } else if item.isWhitePaperGenerating, let wpId = item.whitePaperId, whitePaperPollTasks[wpId] == nil {
                 startPollingWhitePaper(reportId: wpId, itemId: item.id)
-            } else if item.isGeneratingGoogleSlides {
+            }
+            if item.isGeneratingGoogleSlides {
                 let targetId = item.whitePaperId ?? Self.briefSlidesReportId(for: item.id)
                 let isBrief = item.whitePaperId == nil
                 if googleSlidesPollTasks[targetId] == nil {
                     startPollingGoogleSlides(reportId: targetId, itemId: item.id, isStandaloneBrief: isBrief)
                 }
-            } else if item.isGeneratingGoogleSheet {
+            }
+            if item.isGeneratingGoogleSheet {
                 let targetId = item.whitePaperId ?? Self.briefSheetReportId(for: item.id)
                 let isBrief = item.whitePaperId == nil
                 if googleSheetPollTasks[targetId] == nil {
                     startPollingGoogleSheet(reportId: targetId, itemId: item.id, isStandaloneBrief: isBrief)
+                }
+            }
+            if item.isGeneratingInfographic {
+                let isStandalone = !item.hasCompletedWhitePaper
+                let targetId = isStandalone ? Self.briefInfographicReportId(for: item.id) : (item.whitePaperId ?? Self.briefInfographicReportId(for: item.id))
+                if infographicPollTasks[targetId] == nil {
+                    startPollingInfographic(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
         }
@@ -4745,6 +5438,13 @@ final class MeekerAppModel {
         if item.status == .dismissed || item.status == .undone {
             liveResearchPollTasks[item.id]?.cancel()
             liveResearchPollTasks.removeValue(forKey: item.id)
+            if let wpId = item.whitePaperId {
+                infographicPollTasks[wpId]?.cancel()
+                infographicPollTasks.removeValue(forKey: wpId)
+            }
+            let briefInfoId = Self.briefInfographicReportId(for: item.id)
+            infographicPollTasks[briefInfoId]?.cancel()
+            infographicPollTasks.removeValue(forKey: briefInfoId)
             if activeFocusSession?.itemId == item.id {
                 activeFocusSession = nil
             }
@@ -4790,6 +5490,11 @@ final class MeekerAppModel {
         if merged.isGeneratingGoogleSheet {
             let targetId = merged.whitePaperId ?? Self.briefSheetReportId(for: merged.id)
             startPollingGoogleSheet(reportId: targetId, itemId: merged.id, isStandaloneBrief: merged.whitePaperId == nil)
+        }
+        if merged.isGeneratingInfographic {
+            let isStandalone = !merged.hasCompletedWhitePaper
+            let targetId = isStandalone ? Self.briefInfographicReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefInfographicReportId(for: merged.id))
+            startPollingInfographic(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
         }
         if merged.kind == .calendarEvent && merged.status == .scheduled && preferences.syncAppleCalendar {
             let snapshot = merged
@@ -5085,6 +5790,9 @@ final class MeekerAppModel {
                 noteParts.append(q.requestedSlideCount.map { "\($0)-slide Google Slides deck" } ?? "Google Slides presentation")
             } else if artifact == .sheet {
                 noteParts.append("Google Sheet workbook")
+            } else if artifact == .infographic {
+                let orient = (q.requestedInfographicOrientation ?? preferences.defaultInfographicOrientation).displayName
+                noteParts.append("\(orient) Infographic")
             } else if artifact == .whitepaper {
                 noteParts.append("Full illustrated White Paper")
             }
@@ -5101,6 +5809,7 @@ final class MeekerAppModel {
                 sourceText: q.sourceText,
                 requestedArtifact: artifact,
                 requestedSlideCount: q.requestedSlideCount,
+                requestedInfographicOrientation: q.requestedInfographicOrientation,
                 deliverableAudience: q.audience,
                 deliverableInstructions: q.instructions
             ))

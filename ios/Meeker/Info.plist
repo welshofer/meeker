@@ -62,6 +62,8 @@
 	<string>Meeker lets you point your camera at whiteboards, schedules, flyers, or receipts during Live Companion so Gemini Live can extract events and tasks.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Meeker listens to your spoken thoughts and brain dumps to organize events, tasks, and notes.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Meeker saves generated research infographics to your Photos library when you tap Save to Photos.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>Meeker reads and writes your Apple Reminders lists and syncs checkmarks across Meeker and Widgets.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

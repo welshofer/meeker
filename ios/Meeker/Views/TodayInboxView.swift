@@ -350,11 +350,25 @@ struct TodayInboxView: View {
             }
             .sheet(isPresented: $showingQuickAdd) {
                 QuickAddActionSheet(
+                    initialKind: bucket == .research ? .searchQuery : (bucket == .events ? .calendarEvent : .task),
                     reminderLists: model.appleRemindersAuthorized ? model.appleReminderLists : [],
-                    defaultReminderListId: (reminderListScope != "today" && reminderListScope != "all") ? reminderListScope : nil
-                ) { kind, title, notes, dueDate, start, end, allDay, approveNow, priority, tags, directAppleListId, buildGoogleSheet in
+                    defaultReminderListId: (reminderListScope != "today" && reminderListScope != "all") ? reminderListScope : nil,
+                    defaultInfographicOrientation: model.preferences.defaultInfographicOrientation
+                ) { kind, title, notes, dueDate, start, end, allDay, approveNow, priority, tags, directAppleListId, researchOutput, infographicOrientation in
                     Task {
-                        if kind == .searchQuery && buildGoogleSheet {
+                        if kind == .searchQuery && researchOutput == .infographic {
+                            bucket = .research
+                            do {
+                                let trimmedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                _ = try await model.startStandaloneInfographic(
+                                    query: title,
+                                    orientation: infographicOrientation,
+                                    instructions: (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
+                                )
+                            } catch {
+                                model.showToast("Infographic failed: \(error.localizedDescription)")
+                            }
+                        } else if kind == .searchQuery && researchOutput == .sheet {
                             bucket = .research
                             do {
                                 _ = try await model.startStandaloneGoogleSheet(query: title)
@@ -1285,10 +1299,18 @@ struct TodayInboxView: View {
     }
 }
 
+private enum QuickResearchOutput: String, CaseIterable, Identifiable {
+    case brief = "Brief"
+    case sheet = "Sheet"
+    case infographic = "Infographic"
+
+    var id: String { rawValue }
+}
+
 private struct QuickAddActionSheet: View {
     @Environment(\.dismiss) private var dismiss
     let reminderLists: [AppleReminderList]
-    @State private var kind: ActionItemKind = .task
+    @State private var kind: ActionItemKind
     @State private var title: String = ""
     @State private var notes: String = ""
     @State private var includeDueDate: Bool = true
@@ -1297,23 +1319,46 @@ private struct QuickAddActionSheet: View {
     @State private var durationMinutes: Int = 30
     @State private var allDay: Bool = false
     @State private var approveImmediately: Bool = true
-    @State private var buildGoogleSheet: Bool = false
+    @State private var researchOutput: QuickResearchOutput = .brief
+    @State private var infographicOrientation: InfographicOrientation
     @State private var directAppleListId: String
 
-    let onSave: (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, Bool) -> Void
+    let onSave: (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, QuickResearchOutput, InfographicOrientation) -> Void
 
     init(
+        initialKind: ActionItemKind = .task,
         reminderLists: [AppleReminderList] = [],
         defaultReminderListId: String? = nil,
-        onSave: @escaping (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, Bool) -> Void
+        defaultInfographicOrientation: InfographicOrientation = .portrait,
+        onSave: @escaping (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, QuickResearchOutput, InfographicOrientation) -> Void
     ) {
         self.reminderLists = reminderLists
         self.onSave = onSave
+        _kind = State(initialValue: initialKind)
         _directAppleListId = State(initialValue: defaultReminderListId ?? "")
+        _infographicOrientation = State(initialValue: defaultInfographicOrientation)
     }
 
     private var smartParsed: ParsedQuickAdd {
         NaturalDateQuickParser.parse(title)
+    }
+
+    private var titlePlaceholder: String {
+        guard kind == .searchQuery else {
+            return "e.g. Pay rent tomorrow #home !urgent"
+        }
+        switch researchOutput {
+        case .brief: return "Question to research"
+        case .sheet: return "Topic or dataset for Google Sheet"
+        case .infographic: return "Topic for grounded infographic"
+        }
+    }
+
+    private var notesPlaceholder: String {
+        if kind == .searchQuery && researchOutput == .infographic {
+            return "Visual direction or focus (optional)"
+        }
+        return "Notes (optional)"
     }
 
     var body: some View {
@@ -1329,10 +1374,7 @@ private struct QuickAddActionSheet: View {
                 }
 
                 Section {
-                    TextField(
-                        kind == .searchQuery ? "Question to research" : "e.g. Pay rent tomorrow #home !urgent",
-                        text: $title
-                    )
+                    TextField(titlePlaceholder, text: $title)
                     if kind != .searchQuery && smartParsed.hasDetectedTokens {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
@@ -1353,7 +1395,7 @@ private struct QuickAddActionSheet: View {
                             }
                         }
                     }
-                    TextField("Notes (optional)", text: $notes, axis: .vertical)
+                    TextField(notesPlaceholder, text: $notes, axis: .vertical)
                         .lineLimit(2...4)
                 } header: {
                     Text("Details")
@@ -1398,15 +1440,47 @@ private struct QuickAddActionSheet: View {
                         }
                     }
                 } else if kind == .searchQuery {
-                    Section("Google Sheets Studio") {
-                        Toggle(isOn: $buildGoogleSheet) {
-                            Label("Build Google Sheet from Data", systemImage: "tablecells.fill")
+                    Section {
+                        Picker("Deliverable", selection: $researchOutput) {
+                            ForEach(QuickResearchOutput.allCases) { output in
+                                Text(output.rawValue).tag(output)
+                            }
                         }
-                        .tint(MeekerTheme.sheetsGreen)
+                        .pickerStyle(.segmented)
+
+                        if researchOutput == .infographic {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label("Create Infographic", systemImage: infographicOrientation.iconName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color(red: 0.42, green: 0.30, blue: 0.84))
+                                Picker("Orientation", selection: $infographicOrientation) {
+                                    ForEach(InfographicOrientation.allCases) { orient in
+                                        Text(orient.displayName).tag(orient)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                            }
+                            .padding(.vertical, 2)
+                        } else if researchOutput == .sheet {
+                            Label("Build multi-tab Google Sheet from grounded data", systemImage: "tablecells.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(MeekerTheme.sheetsGreen)
+                        }
+                    } header: {
+                        Text("Studio Deliverable")
+                    } footer: {
+                        switch researchOutput {
+                        case .brief:
+                            Text("Runs a grounded Gemini Search brief that you can upgrade to a White Paper, Slides, Sheet, or Infographic.")
+                        case .sheet:
+                            Text("Researches live facts with Google Search and builds a multi-tab Google Sheet with live formulas.")
+                        case .infographic:
+                            Text("Researches verified facts with Google Search and renders a publication-grade \(infographicOrientation.displayName) visual.")
+                        }
                     }
                 }
 
-                if !(kind == .searchQuery && buildGoogleSheet) {
+                if !(kind == .searchQuery && researchOutput != .brief) {
                     Section {
                         Toggle("Approve & Sync Now", isOn: $approveImmediately)
                     } footer: {
@@ -1421,7 +1495,7 @@ private struct QuickAddActionSheet: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") {
+                    Button(kind == .searchQuery && researchOutput != .brief ? "Create" : "Add") {
                         let parsed = kind == .searchQuery ? ParsedQuickAdd(cleanTitle: title) : smartParsed
                         let finalTitle = parsed.cleanTitle
                         let effectiveDue = parsed.dueDate ?? dueDate
@@ -1443,7 +1517,8 @@ private struct QuickAddActionSheet: View {
                             parsed.priority,
                             parsed.tags.isEmpty ? nil : parsed.tags,
                             directAppleListId.isEmpty ? nil : directAppleListId,
-                            buildGoogleSheet
+                            researchOutput,
+                            infographicOrientation
                         )
                         dismiss()
                     }

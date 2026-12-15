@@ -160,14 +160,31 @@ final class MeekerNotificationManager: NSObject {
     func notifyFullAudioReady(report: WhitePaperReport, enabled: Bool) {
         guard enabled else { return }
         let dur = report.formattedFullAudioDuration.map { " (\($0))" } ?? ""
+        let isPodcast = report.fullAudioFormat == .podcast
         let voice = report.fullAudioVoiceName ?? "Aoede"
-        let body = "\(report.title)\(dur) narrated by \(voice). Tap to listen or download M4A."
+        let cohost = report.fullAudioCohostVoiceName ?? "Puck"
+        let body = isPodcast
+            ? "\(report.title)\(dur) · 2-Host Podcast (\(voice) & \(cohost)). Tap to listen or download."
+            : "\(report.title)\(dur) narrated by \(voice). Tap to listen or download M4A."
         post(
             identifier: "meeker-audio-ready-\(report.id)",
-            title: "Full White Paper Audio Ready",
+            title: isPodcast ? "2-Host Podcast Ready" : "Full White Paper Audio Ready",
             body: body,
             itemId: report.actionItemId,
             threadId: "meeker-audio"
+        )
+    }
+
+    func notifyInfographicReady(report: WhitePaperReport, enabled: Bool) {
+        guard enabled else { return }
+        let orientLabel = (report.infographicOrientation ?? .portrait).displayName
+        let body = "\(report.infographicTitle ?? report.title) · \(orientLabel) visual ready to preview, share, or save."
+        post(
+            identifier: "meeker-infographic-ready-\(report.id)",
+            title: "Infographic Ready",
+            body: body,
+            itemId: report.actionItemId,
+            threadId: "meeker-infographics"
         )
     }
 

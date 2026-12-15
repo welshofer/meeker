@@ -43,6 +43,7 @@ import {
   verifyTimingSafeSecret,
 } from "./utils/server-utils";
 import {
+  briefInfographicReportIdForItem,
   briefSheetReportIdForItem,
   briefSlidesReportIdForItem,
   getAuthContext,
@@ -99,8 +100,15 @@ import {
   exportWhitePaperToGoogleDocs,
   startFullWhitePaperAudioJob,
 } from "./services/whitepaper-extras";
-import { refineGoogleSlidesJob, startGoogleSlidesJob } from "./services/slides-studio";
+import { critiqueWhitePaperSlides, refineGoogleSlidesJob, startGoogleSlidesJob } from "./services/slides-studio";
 import { refineGoogleSheetJob, startGoogleSheetJob } from "./services/sheets-studio";
+import {
+  INFOGRAPHIC_ASSET_ID,
+  normalizeInfographicOrientation,
+  refineWhitePaperInfographic,
+  startStandaloneInfographic,
+  startWhitePaperInfographic,
+} from "./services/infographic-studio";
 import { emitUserSyncEvent, subscribeToUserSyncEvents } from "./services/sync-events";
 import { sanitizeBrandKit } from "./services/brand-kit";
 import {
@@ -228,7 +236,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.2.1",
+  version: "2.3.0",
   store: store.backend,
   firebaseReady,
   decisionsApiEnabled: isDecisionsApiEnabled(),
@@ -248,7 +256,7 @@ app.get("/api/openapi.json", (_req, res) => { res.json(buildOpenApiSpec(MODEL));
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.2.1",
+    version: "2.3.0",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -899,6 +907,7 @@ api.post("/search", aiRateLimit, async (req, res) => {
 
 const StartWhitePaperSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  editorialVoice: z.enum(["briefer", "operator", "analyst", "scholar", "narrator"]).optional(),
   query: z.string().min(1).max(MAX_QUERY_CHARS).optional(),
 });
 
@@ -940,6 +949,7 @@ api.post("/research/:itemId/whitepaper", aiRateLimit, async (req, res) => {
       userId,
       item,
       style: data.style,
+      editorialVoice: data.editorialVoice,
     });
     res.status(202).json({
       ok: true,
@@ -1347,6 +1357,9 @@ const FallbackWhitePaperSchema = z.object({
 
 const FullAudioSchema = z.object({
   voiceName: z.string().max(40).optional(),
+  format: z.enum(["audiobook", "podcast"]).optional(),
+  podcastStyle: z.enum(["educational", "conversational", "interview", "storytelling", "debate", "newscast"]).optional(),
+  cohostVoiceName: z.string().max(40).optional(),
   force: z.boolean().optional(),
   fallbackReport: FallbackWhitePaperSchema.optional(),
 });
@@ -1443,6 +1456,191 @@ api.post("/research/reports/:reportId/google-slides/refine", aiRateLimit, async 
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
+});
+
+const SlideCritiqueSchema = z.object({
+  preset: z.enum(["counter_narrative", "throughline", "belief_shift", "cold_open", "timing"]),
+  fallbackReport: FallbackWhitePaperSchema.optional(),
+});
+
+api.post("/research/reports/:reportId/google-slides/critique", aiRateLimit, async (req, res) => {
+  const data = parseOr400(SlideCritiqueSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const critique = await critiqueWhitePaperSlides({
+      store,
+      userId,
+      reportId,
+      preset: data.preset,
+      fallbackReport: data.fallbackReport,
+    });
+    res.status(200).json({ ok: true, critique });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not critique presentation");
+    const status = /not found/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+// ---- Infographic Studio (Portrait 3:4 & Landscape 16:9) --------------------
+
+const InfographicJobSchema = z.object({
+  orientation: z.enum(["portrait", "landscape"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  instructions: z.string().max(1500).optional(),
+  force: z.boolean().optional(),
+  accessToken: z.string().min(10).optional(),
+  fallbackReport: FallbackWhitePaperSchema.optional(),
+});
+
+const StandaloneInfographicSchema = z.object({
+  query: z.string().min(2).max(MAX_QUERY_CHARS),
+  orientation: z.enum(["portrait", "landscape"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  actionItemId: z.string().max(120).optional(),
+  instructions: z.string().max(1500).optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+const RefineInfographicSchema = z.object({
+  instructions: z.string().min(3).max(1500),
+  orientation: z.enum(["portrait", "landscape"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+api.post("/research/reports/:reportId/infographic", aiRateLimit, async (req, res) => {
+  const data = parseOr400(InfographicJobSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const prefs = await store.getPreferences(userId).catch(() => null);
+    const report = await startWhitePaperInfographic({
+      store,
+      userId,
+      reportId,
+      orientation: data.orientation ?? prefs?.defaultInfographicOrientation,
+      style: data.style ?? prefs?.reportStyle,
+      instructions: data.instructions,
+      force: data.force,
+      googleAccessToken: token,
+      brandKit: prefs?.brandKit,
+      fallbackReport: data.fallbackReport,
+    });
+    res.status(report.infographicStatus === "completed" ? 200 : 202).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start Infographic Studio");
+    console.warn(`[infographic] Failed for ${reportId} (user=${userId}):`, msg);
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.post("/research/infographic", aiRateLimit, async (req, res) => {
+  const data = parseOr400(StandaloneInfographicSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  try {
+    const prefs = await store.getPreferences(userId).catch(() => null);
+    const orientation = normalizeInfographicOrientation(data.orientation ?? prefs?.defaultInfographicOrientation);
+    const orientLabel = orientation === "landscape" ? "Landscape 16:9" : "Portrait 3:4";
+    const now = new Date().toISOString();
+    const actionItemId = data.actionItemId
+      ? safeSeg(data.actionItemId, `info_${crypto.randomUUID().slice(0, 12)}`)
+      : `info_${crypto.randomUUID().slice(0, 12)}`;
+    const existingItem = await store.getActionItem(userId, actionItemId).catch(() => null);
+    const actionItem = existingItem ?? await store.upsertActionItem({
+      id: actionItemId,
+      userId,
+      sessionId: "infographic-studio",
+      kind: "searchQuery",
+      title: data.query.trim(),
+      notes: `${orientLabel} Infographic`,
+      status: "pending",
+      requestedArtifact: "infographic",
+      requestedInfographicOrientation: orientation,
+      deliverableInstructions: data.instructions,
+      infographicStatus: "researching",
+      infographicProgress: 6,
+      infographicOrientation: orientation,
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    emitUserSyncEvent(userId, { type: "action_upsert", item: actionItem });
+    const report = await startStandaloneInfographic({
+      store,
+      userId,
+      query: data.query.trim(),
+      orientation,
+      style: data.style ?? prefs?.reportStyle,
+      actionItemId,
+      instructions: data.instructions,
+      googleAccessToken: token,
+      brandKit: prefs?.brandKit,
+    });
+    res.status(202).json({ ok: true, item: actionItem, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start standalone infographic");
+    console.warn(`[infographic] Standalone start failed (user=${userId}):`, msg);
+    res.status(500).json({ error: msg });
+  }
+});
+
+api.post("/research/reports/:reportId/infographic/refine", aiRateLimit, async (req, res) => {
+  const data = parseOr400(RefineInfographicSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const prefs = await store.getPreferences(userId).catch(() => null);
+    const report = await refineWhitePaperInfographic({
+      store,
+      userId,
+      reportId,
+      instructions: data.instructions,
+      orientation: data.orientation,
+      style: data.style,
+      googleAccessToken: token,
+      brandKit: prefs?.brandKit,
+    });
+    res.status(202).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not refine infographic");
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.get("/research/reports/:reportId/infographic/image", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Infographic report not found" });
+    return;
+  }
+  const assetId = report.infographicAssetId || INFOGRAPHIC_ASSET_ID;
+  const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
+  if (!blob) {
+    res.status(404).json({ error: "Infographic image has not been generated yet" });
+    return;
+  }
+  res.setHeader("Content-Type", blob.mimeType || "image/png");
+  res.setHeader("Cache-Control", "private, max-age=86400");
+  res.setHeader("Content-Length", String(blob.data.length));
+  res.setHeader("Content-Disposition", `inline; filename="${blob.fileName.replace(/"/g, "")}"`);
+  res.status(200).send(blob.data);
 });
 
 const RefineSheetSchema = z.object({
@@ -1628,6 +1826,9 @@ api.post("/research/reports/:reportId/audio", aiRateLimit, async (req, res) => {
       userId,
       reportId,
       voiceName: data.voiceName,
+      format: data.format,
+      podcastStyle: data.podcastStyle,
+      cohostVoiceName: data.cohostVoiceName,
       force: data.force,
       fallbackReport: data.fallbackReport,
     });
@@ -2030,6 +2231,50 @@ async function executeActionItemRecord(
         return await store.getActionItem(item.userId, item.id);
       }
 
+      if (effectiveArtifact === "infographic" && (!item.infographicStatus || item.infographicStatus === "failed" || isRetry)) {
+        const prefs = await store.getPreferences(item.userId).catch(() => null);
+        const orientation = normalizeInfographicOrientation(
+          item.requestedInfographicOrientation ?? prefs?.defaultInfographicOrientation,
+        );
+        const driveToken = !isSandbox ? googleAccessToken : undefined;
+        const hasSubstantiveBody = (item.detailedAnswer || "").trim().length >= 80;
+        if (hasSubstantiveBody) {
+          await startWhitePaperInfographic({
+            store,
+            userId: item.userId,
+            reportId: item.whitePaperId || briefInfographicReportIdForItem(item.id),
+            orientation,
+            style: prefs?.reportStyle,
+            googleAccessToken: driveToken,
+            brandKit: prefs?.brandKit,
+            instructions: item.deliverableInstructions || item.notes || undefined,
+            force: isRetry || Boolean(item.infographicStatus === "completed"),
+            fallbackReport: {
+              actionItemId: item.id,
+              query: item.title,
+              title: item.title,
+              abstract: item.condensedAnswer || "",
+              markdown: item.detailedAnswer || "",
+              sources: item.sources || [],
+              style: prefs?.reportStyle,
+            },
+          });
+        } else {
+          await startStandaloneInfographic({
+            store,
+            userId: item.userId,
+            query: item.title,
+            orientation,
+            style: prefs?.reportStyle,
+            actionItemId: item.id,
+            googleAccessToken: driveToken,
+            brandKit: prefs?.brandKit,
+            instructions: item.deliverableInstructions || item.notes || undefined,
+          });
+        }
+        return await store.getActionItem(item.userId, item.id);
+      }
+
       if (effectiveArtifact === "whitepaper" && (!item.whitePaperId || isRetry)) {
         const prefs = await store.getPreferences(item.userId).catch(() => null);
         const started = await startWhitePaperJob({
@@ -2037,6 +2282,7 @@ async function executeActionItemRecord(
           userId: item.userId,
           item,
           style: prefs?.reportStyle,
+          editorialVoice: prefs?.editorialVoice,
         });
         return started.item;
       }
@@ -2277,9 +2523,14 @@ api.patch("/actions/:id", async (req, res) => {
               googleSheetStatus: undefined,
               googleSheetProgress: undefined,
               googleSheetTabCount: undefined,
+              infographicStatus: undefined,
+              infographicProgress: undefined,
+              infographicOrientation: undefined,
+              infographicDriveUrl: undefined,
               fullAudioStatus: undefined,
               fullAudioProgress: undefined,
               fullAudioDurationSeconds: undefined,
+              fullAudioFormat: undefined,
               error: undefined,
             }
           : {}),
@@ -2293,6 +2544,7 @@ api.patch("/actions/:id", async (req, res) => {
     if (existing.kind === "searchQuery") {
       await store.deleteWhitePaperReport(userId, briefSlidesReportIdForItem(existing.id)).catch(() => {});
       await store.deleteWhitePaperReport(userId, briefSheetReportIdForItem(existing.id)).catch(() => {});
+      await store.deleteWhitePaperReport(userId, briefInfographicReportIdForItem(existing.id)).catch(() => {});
     }
   }
 
@@ -2421,6 +2673,7 @@ api.delete("/actions/:id", async (req, res) => {
     if (existing.kind === "searchQuery") {
       await store.deleteWhitePaperReport(userId, briefSlidesReportIdForItem(existing.id)).catch(() => {});
       await store.deleteWhitePaperReport(userId, briefSheetReportIdForItem(existing.id)).catch(() => {});
+      await store.deleteWhitePaperReport(userId, briefInfographicReportIdForItem(existing.id)).catch(() => {});
     }
   }
   await store.deleteActionItem(userId, req.params.id);
@@ -2632,6 +2885,8 @@ const PreferencesPatchSchema = z.object({
   voiceName: z.string().min(2).max(64).optional(),
   liveThinkingLevel: z.enum(["MINIMAL", "LOW", "MEDIUM", "HIGH"]).optional(),
   reportStyle: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  editorialVoice: z.enum(["briefer", "operator", "analyst", "scholar", "narrator"]).optional(),
+  defaultInfographicOrientation: z.enum(["portrait", "landscape"]).optional(),
   timeZone: z.string().optional(),
 });
 

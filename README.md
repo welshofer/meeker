@@ -4,7 +4,7 @@
 
 # Meeker
 
-### Native iOS 18+ Voice-to-Action Companion, Live Multimodal Voice & Vision, Research White Paper, Google Slides & Google Sheets Studio — Powered by Google ADK, Gemini, Nano Banana, Vertex AI & Firebase
+### Native iOS 18+ Voice-to-Action Companion, Live Multimodal Voice & Vision, Research White Paper, Infographic, Google Slides, Google Sheets & 2-Host Podcast Studio — Powered by Google ADK, Gemini, Nano Banana, Vertex AI & Firebase
 
 [![CI](https://github.com/welshofer/meeker/actions/workflows/ci.yml/badge.svg)](https://github.com/welshofer/meeker/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-D97706?style=for-the-badge)](LICENSE)
@@ -35,7 +35,7 @@ When we first opened [`milesLV/Scribant-Agent`](https://github.com/milesLV/Scrib
 
 ## Meet Meeker
 
-Speak a messy brain dump, hold a real-time voice + camera conversation, ask a deep research question, or check off tasks right from your Lock Screen. Meeker turns unfiltered human thought into organized reality across **Apple Calendar, Apple Reminders, Google Calendar, Google Tasks, Google Docs, Google Slides, Google Drive, PDF white papers, and offline audiobooks** — with an adaptive split-screen UI engineered for iPhone, iPad, and wide/foldable landscape displays.
+Speak a messy brain dump, hold a real-time voice + camera conversation, ask a deep research question, or check off tasks right from your Lock Screen. Meeker turns unfiltered human thought into organized reality across **Apple Calendar, Apple Reminders, Google Calendar, Google Tasks, Google Docs, Google Slides, Google Sheets, Google Drive, PDF white papers, portrait & landscape infographics, and offline audiobooks & 2-host podcasts** — with an adaptive split-screen UI engineered for iPhone, iPad, and wide/foldable landscape displays.
 
 <div align="center">
 <table>
@@ -106,11 +106,12 @@ Speak a messy brain dump, hold a real-time voice + camera conversation, ask a de
 | Pillar | What Meeker Does | Powered By |
 | :--- | :--- | :--- |
 | **Voice Capture Studio & Live Meeting Mode** | Real-time streaming dictation with live audio waveform monitor, on-device + Gemini Cloud STT, instant disfluency-safe proofreading, rolling outline summary, automatic Calendar / Task / Research extraction, calibrated **Gemini Decisions API (`gemini-decision-1`) Autonomy Consent Gate**, **Live Diarized Meeting Mode** (bounded 25s rolling PCM chunks for 90+ min meetings, fast **Decisions API filler-skipping chunk triage**, tap-to-rename speakers, live decisions/questions/actions, and one-tap **Google Docs Minutes & Recap Slides**), undo snapshots, and quick templates. | Google ADK (`SequentialAgent` + `ParallelAgent`), Gemini 3.8 Flash, `gemini-decision-1`, Cloud STT Diarization, `chrono-node` |
-| **Live Voice & Vision Companion** | Low-latency duplex voice conversation with echo-safe half-duplex gating, selectable Gemini voices (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`), live rear/front **Camera "Point & Organize"** with **Proactive Video** (scan whiteboards, flyers, receipts), **Gemini 4 Live** (`v1beta` + background reasoning `interactionStatus` + automatic Vertex AI fallback), and **18 non-blocking live tools** (Calendar, Tasks, Memory, Leave-Safe Research, Apple Reminders RPC, voice-triggered **Google Slides & Sheets**, plus **in-place Refine with Voice** for Slides, Sheets & White Papers). | Gemini 4 Live / Gemini 3.8 Live over `/ws/live` WebSockets, Proactive Video, Live Camera JPEG streaming |
+| **Live Voice & Vision Companion** | Low-latency duplex voice conversation with echo-safe half-duplex gating, selectable Gemini voices (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`), live rear/front **Camera "Point & Organize"** with **Proactive Video** (scan whiteboards, flyers, receipts), **Gemini 4 Live** (`v1beta` + background reasoning `interactionStatus` + automatic Vertex AI fallback), and **20 non-blocking live tools** (Calendar, Tasks, Memory, Leave-Safe Research, Apple Reminders RPC, voice-triggered **Google Slides, Google Sheets & Portrait/Landscape Infographics**, plus **in-place Refine with Voice** for Slides, Sheets, White Papers & Infographics). | Gemini 4 Live / Gemini 3.8 Live over `/ws/live` WebSockets, Proactive Video, Live Camera JPEG streaming |
 | **Executive Google Sheets Studio & Iterative Refine** | Say *"find me this data and make a Google Sheet of it"* (via Capture, Live Voice, or Quick Add), export any White Paper / Research Brief, or **refine existing sheets in place** (*"add a 2027 forecast column"*) — styled **multi-tab Google Sheets** with Brand Kit headers, frozen header rows, zebra banding, live **`=SUM` / `=AVERAGE` / `=COUNTA` / `=HYPERLINK`** formulas, Decisions API source grading, and automatic `Meeker Sheets` filing (same Drive URL on refine!). | Gemini 3.1 Pro, Google Search Grounding, `gemini-decision-1`, Google Sheets API v4 / Drive API v3 |
-| **Publication White Paper Studio & Refine** | Upgrades any research question into a multi-thousand-word cited white paper with **6 parallel Google-Search-grounded research tracks**, **single-pass `gemini-decision-1` Source Authority & Freshness Grading**, **exact vector SVG charts** (including negative-value bars, waterfalls & donuts), **Nano Banana 3** hero art, **Nano Banana Pro** architecture diagrams, **5 visual styles**, **in-place iterative refinement** (*"add a section with a chart"*), vector **PDF export**, and portable **Markdown + Assets `.zip`** bundles. | Gemini 3.1 Pro, `gemini-decision-1`, Google Search Grounding, Nano Banana 3 (`gemini-nano-banana-3`), Nano Banana Pro (`gemini-3-pro-image`) |
-| **Full-Paper M4A Audiobook Studio** | Splits an entire white paper into natural spoken chapters (zero prompt leak, citation-scrubbed), synthesizes in parallel, stitches PCM with chapter pauses, and encodes portable fast-start **M4A (AAC-LC)** audiobooks for offline playback and device download. | Gemini 3.8 Flash TTS (`gemini-3.8-flash-tts`), `ffmpeg`, chunked Firestore / GCS binary storage |
-| **Google Slides Studio v3, Custom 5–30 Slide Decks & In-Place Refine** | Builds **5–30 slide native widescreen (16:9) Google Slides presentations** from White Papers, Briefs, or raw voice prompts (auto-running 4-track live Google Search grounding + Decisions API source grading), with **audience-adaptive voice** (University Professor / TED-Ed for educational topics vs. Executive Director for board decks), **15 curated layouts**, **4 Deck Modes**, cohesive **Visual Art Bible** (dark-matched cover/divider art), overlay badge geometry, dynamic pill widths, **2400px SVG charts** (negative bars, tight-scaled waterfalls, clean donuts), **2-Pass Decisions API Vision QA**, **Speaker Notes**, and **in-place Refine with Voice / Instructions** keeping the exact same Drive link! | Gemini 3.1 Pro + `gemini-decision-1` QA, Nano Banana 3 & Pro, Google Slides API v1, Google Drive API v3 |
+| **Publication White Paper Studio, 5 Editorial Voices & Quality Gates** | Upgrades any research question into a multi-thousand-word cited white paper with a **Sub-question Research Brief** (3–7 sub-questions + expected source disagreements), **thesis-per-section outline**, **6 parallel Google-Search-grounded research tracks**, **single-pass `gemini-decision-1` Source Authority & Freshness Grading**, **5 named Editorial Voices** (`Executive Briefer`, `Plain-Spoken Operator`, `Skeptical Analyst`, `Academic Survey`, `Explanatory Narrator`), deterministic mechanical acceptance & per-paragraph citation coverage gate (`checkWhitePaperContract`) + full-context **Coherence & 3-Persona Review** (Domain Expert, Skeptical Reader, Senior Editor) surfacing live citation coverage % and 0–100 quality score badges, **exact vector SVG charts**, **Nano Banana 3 & Pro** art/diagrams, **5 visual styles**, **in-place refinement**, vector **PDF export**, and portable **Markdown + Assets `.zip`** bundles. | Gemini 3.1 Pro, `gemini-decision-1`, Google Search Grounding, Nano Banana 3 (`gemini-nano-banana-3`), Nano Banana Pro (`gemini-3-pro-image`) |
+| **Full-Paper M4A Audiobook & 2-Host Podcast Studio** | Switch between single-voice **Audiobook** and **2-Host Podcast** (`Host` + contrasting Gemini TTS `Cohost`) across **6 podcast styles** (`Conversational`, `Educational`, `Interview`, `Storytelling`, `Debate`, `Newscast`), with strict TTS scrubbing (zero markdown, URLs, citations, LaTeX, or stage directions), parallel synthesis, PCM chapter stitching, and fast-start **M4A (AAC-LC)** encoding for offline playback and download. | Gemini 3.8 Flash TTS (`gemini-3.8-flash-tts`), `ffmpeg`, chunked Firestore / GCS binary storage |
+| **Infographic Studio (`3:4` Portrait & `16:9` Landscape)** | First-class visual artifact offering alongside White Papers, Slides, Sheets, Docs, and Audio/Podcast. Creates **Portrait (`3:4`)** and **Landscape (`16:9`)** infographics from any White Paper, Research Brief, Today `+` Quick Add, Voice Capture (*"create a landscape infographic on..."*), or Live Companion (`create_infographic` & `refine_infographic`), with grounded structured planning, Nano Banana Pro rendering, fullscreen zoomable lightbox, Save to Photos/Share, optional automatic backup to **`Meeker Infographics`** in Google Drive, and in-place refinement & orientation switching. | Gemini 3.1 Pro / 3.8 Flash + Google Search Grounding, Nano Banana Pro (`gemini-3-pro-image`), Google Drive API v3 |
+| **Google Slides Studio v3 & Presentation Narrative Engine v3** | Builds **5–30 slide native editable 16:9 Google Slides presentations** from White Papers, Briefs, or raw voice prompts using **Presentation Narrative Engine v3**: **13 canonical narrative arcs** with automatic LLM selection + deterministic beat allocation, **7 Audience Personas × 3 Goals** (`Inform`, `Persuade`, `Inspire`), waterfill markdown section budgeting, numeric grounding gate (`_paper_numbers`), deterministic layout-variety & KPI promotion normalizer, 6-dimension editorial review → surgical `slideIndex`-patch revision, **5 one-tap Narrative Critique presets** (`POST .../google-slides/critique`) with one-tap apply-to-slides, **15 curated native layouts**, **2400px SVG charts**, selective Nano Banana visuals, **2-Pass Decisions API Vision QA**, **Speaker Notes**, and **in-place Refine** keeping the exact Drive link. | Narrative Engine v3, Gemini 3.1 Pro + `gemini-decision-1` QA, Nano Banana 3 & Pro, Google Slides API v1, Google Drive API v3 |
 | **Shareable Interactive Web Reader (`/r/:token`)** | Opt-in 256-bit cryptographically random, revocable, expiring public reader links for any White Paper — zero-JavaScript CSP-locked (`script-src 'none'`) responsive dark/light article with collapsible TOC, inline vector SVG charts & Nano Banana visuals, HTTP `206 Range` M4A audiobook player, ETag caching, and quick-open Google Slides CTA. | Cloud Run Zero-JS HTML Renderer, Strict CSP, HTTP Range Streaming |
 | **Proactive Morning Briefings & Smart Push Alerts** | Timezone-aware daily Morning Briefing push notifications (configurable hour/minute in Settings) + remote completion pushes when White Papers, Slides, or Audiobooks finish — backed by a zero-dependency native HTTP/2 Apple APNs ES256 provider, Cloud Scheduler cron, iOS `BGAppRefreshTask`, and local `UNCalendarNotificationTrigger` fallback. | Native Node `http2` APNs ES256, Cloud Scheduler, iOS `BGAppRefreshTask` & `UserNotifications` |
 | **Google Docs & Drive Export** | Exports any White Paper with all inline visuals (1600px rasterized SVG charts + optimized Nano Banana images) directly into a native editable **Google Doc** plus a full-resolution **`Visual Assets`** Drive subfolder, returning live one-tap links. | Google Drive API v3 (`drive.file` narrow scope), `rsvg-convert`, `ffmpeg` |
@@ -128,7 +129,7 @@ flowchart TB
     subgraph IOS["iPhone / iPad / Duo Landscape — Native SwiftUI (Swift 6, iOS 18+)"]
         APP["Meeker App<br/>Capture · Today · Memory · Settings"]
         LIVEUI["Live Voice & Camera Companion<br/>Half-Duplex Echo Gate · 16kHz PCM · Vision"]
-        WPUI["Research Studio Sheet<br/>MarkdownUI · Vector PDF · Google Docs · Slides · M4A Audio"]
+        WPUI["Research Studio Sheet<br/>MarkdownUI · Vector PDF · Infographics · Slides · Audiobook & Podcast"]
         WIDGETS["Widgets & Siri<br/>Action Hub · Lock Screen · Control Center · Dynamic Island"]
         EK["Apple EventKit Bridge<br/>Calendar + Full Multi-List Reminders (Today-First)"]
         STORE["Shared App Group Store (flock)<br/>+ Shared Keychain Access Group"]
@@ -143,12 +144,13 @@ flowchart TB
 
     subgraph CLOUD["Google Cloud Run (cloud/) — Express + TypeScript + @google/adk"]
         ORCH["ADK Orchestrator (SequentialAgent)<br/>Proofreader → Summarizer ∥ Intent Classifier → Chrono Resolver"]
-        LIVESRV["Live Companion Proxy (/ws/live)<br/>Gemini 4 / 3.8 Live · Proactive Video · 18 Tools + EventKit RPC"]
-        WPENG["White Paper Studio & Refine<br/>6-Track Search → Decisions Grader → 3.1 Pro → Nano Banana + SVG"]
-        SLIDES["Google Slides Studio v3 & In-Place Refine<br/>5–30 Slides → Audience Voice → Nano Banana → Decisions Vision QA"]
+        LIVESRV["Live Companion Proxy (/ws/live)<br/>Gemini 4 / 3.8 Live · Proactive Video · 20 Tools + EventKit RPC"]
+        WPENG["White Paper Studio & Refine<br/>Sub-Questions → 6-Track Search → 5 Voices → Contract & 3-Persona QA"]
+        SLIDES["Google Slides Studio v3 · Narrative Engine v3<br/>13 Arcs · 7×3 Personas · Grounding Gate · 6-Dim Review · 5 Critiques"]
+        INFO["Infographic Studio (3:4 Portrait & 16:9 Landscape)<br/>Grounded Plan → Nano Banana Pro → Meeker Infographics"]
         SHEETS["Google Sheets Studio & In-Place Refine<br/>Grounded Search → 3.1 Pro Workbook → Live Formulas & Drive Fallback"]
         SSE["Multi-Device SSE Sync Hub (/api/events/stream)<br/>Sub-200ms Per-User Live Action, Report & Session Push"]
-        AUDIO["Full-Paper Audio Studio<br/>Parallel Gemini TTS → PCM Stitch → ffmpeg M4A"]
+        AUDIO["Audiobook & 2-Host Podcast Studio<br/>TTS Scrub → Single Voice or Host+Cohost (6 Styles) → ffmpeg M4A"]
         WS["Google Workspace Tools<br/>Calendar · Tasks · Drive · Docs · Slides · Sheets"]
     end
 
@@ -162,22 +164,26 @@ flowchart TB
     LIVEUI <-- "Bidirectional WebSocket (/ws/live)<br/>Audio · Camera JPEG · Device Tool RPC" --> LIVESRV
     WPUI -- "Async Cloud Jobs + Polling" --> WPENG
     WPUI -- "Google Slides API + Ephemeral Media" --> SLIDES
+    WPUI -- "Portrait 3:4 & Landscape 16:9" --> INFO
     WPUI -- "M4A Stream & Offline Download" --> AUDIO
 
     ORCH --> VERTEX
     LIVESRV --> VERTEX
     WPENG --> VERTEX
     SLIDES --> VERTEX
+    INFO --> VERTEX
     AUDIO --> VERTEX
 
     ORCH --> FS
     LIVESRV --> FS
     WPENG --> FS
     SLIDES --> FS
+    INFO --> FS
     AUDIO --> FS
 
     WS --> GWS
     SLIDES --> GWS
+    INFO --> GWS
     WPENG --> GWS
     LIVESRV --> WS
 ```
@@ -267,8 +273,8 @@ Paste your new `https://meeker-cloud-....run.app` URL into **Meeker → Settings
 
 | Guide | What's Inside |
 | :--- | :--- |
-| **[docs/CAPABILITIES.md](docs/CAPABILITIES.md)** | Exhaustive breakdown of every screen, affordance, widget, Siri shortcut, Live Voice/Camera tool, White Paper style, Nano Banana workflow, Google Slides layout, Audio Studio pipeline, and Apple Reminders/Calendar capability. |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Deep engineering diagrams, ADK agent graph, WebSocket Device RPC protocol, Google Slides ephemeral media architecture, single-source-of-truth Firestore sync model, and complete REST/WS API reference. |
+| **[docs/CAPABILITIES.md](docs/CAPABILITIES.md)** | Exhaustive breakdown of every screen, affordance, widget, Siri shortcut, Live Voice/Camera tool, White Paper voices & quality gates, Infographic Studio (`3:4` & `16:9`), Narrative Engine v3 & Google Slides critiques, 2-Host Podcast Studio, and Apple Reminders/Calendar capability. |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Deep engineering diagrams, ADK agent graph, WebSocket Device RPC protocol, Narrative Engine v3 & Infographic Studio pipelines, Google Slides ephemeral media architecture, single-source-of-truth Firestore sync model, and complete REST/WS API reference. |
 | **[docs/SETUP.md](docs/SETUP.md)** | Step-by-step setup & deployment playbook for Google Cloud, Vertex AI, Firebase Auth, Google Workspace OAuth (iOS PKCE), Xcode signing, App Groups, Keychain Access Groups, and troubleshooting. |
 | **[SECURITY.md](SECURITY.md)** | Defense-in-depth security model, zero-secret conventions, Keychain & Firestore tenant isolation, and vulnerability reporting. |
 | **[CONTRIBUTING.md](CONTRIBUTING.md)** | Local checks (`npm run check`, `swift test`), XcodeGen regeneration workflow, and PR checklist. |

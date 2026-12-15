@@ -116,6 +116,8 @@ export const defaultPreferences = (): UserPreferences => ({
   syncAppleReminders: true,
   enableHaptics: true,
   reportStyle: "editorial",
+  editorialVoice: "briefer",
+  defaultInfographicOrientation: "portrait",
   timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Los_Angeles",
   updatedAt: new Date().toISOString(),
 });
@@ -236,6 +238,7 @@ function mergePlanIntoActionItems(
                   ? {
                       requestedArtifact: candidate.requestedArtifact ?? (candidate.whitePaper ? "whitepaper" : undefined) ?? match.requestedArtifact,
                       requestedSlideCount: candidate.requestedSlideCount ?? match.requestedSlideCount,
+                      requestedInfographicOrientation: candidate.requestedInfographicOrientation ?? match.requestedInfographicOrientation,
                       deliverableAudience: sanitizeDeliverableAudience(candidate.audience ?? candidate.deliverableAudience) ?? sanitizeDeliverableAudience(match.deliverableAudience),
                       deliverableInstructions: candidate.instructions ?? candidate.deliverableInstructions ?? match.deliverableInstructions,
                     }
@@ -266,6 +269,7 @@ function mergePlanIntoActionItems(
             ? {
                 requestedArtifact: candidate.requestedArtifact ?? (candidate.whitePaper ? "whitepaper" : undefined),
                 requestedSlideCount: typeof candidate.requestedSlideCount === "number" ? candidate.requestedSlideCount : undefined,
+                requestedInfographicOrientation: candidate.requestedInfographicOrientation || undefined,
                 deliverableAudience: sanitizeDeliverableAudience(candidate.audience || candidate.deliverableAudience),
                 deliverableInstructions: candidate.instructions || candidate.deliverableInstructions || undefined,
               }
@@ -293,6 +297,9 @@ function mergePlanIntoActionItems(
         briefParts.push(q.requestedSlideCount ? `${q.requestedSlideCount}-slide Google Slides deck` : "Google Slides presentation");
       } else if (q.requestedArtifact === "sheet") {
         briefParts.push("Google Sheet workbook");
+      } else if (q.requestedArtifact === "infographic") {
+        const orient = q.requestedInfographicOrientation === "landscape" ? "Landscape 16:9" : "Portrait 3:4";
+        briefParts.push(`${orient} Infographic`);
       } else if (q.requestedArtifact === "whitepaper" || q.whitePaper) {
         briefParts.push("Full illustrated White Paper");
       }
@@ -842,9 +849,26 @@ function hasActiveOrCompletedSheet(report?: WhitePaperReport): boolean {
   );
 }
 
+export function briefInfographicReportIdForItem(actionItemId: string): string {
+  return `wp_info_${safeSeg(actionItemId, "item")}`.slice(0, 64);
+}
+
+function hasActiveOrCompletedInfographic(report?: WhitePaperReport): boolean {
+  if (!report) return false;
+  if (
+    report.infographicStatus === "queued"
+    || report.infographicStatus === "researching"
+    || report.infographicStatus === "planning"
+    || report.infographicStatus === "rendering"
+  ) {
+    return true;
+  }
+  return report.infographicStatus === "completed" && Boolean(report.infographicAssetId);
+}
+
 /**
  * Enriches active `searchQuery` action items with rendered artifact metadata (Google Slides,
- * Google Docs, Full Paper Audio) from their associated `WhitePaperReport` records so clients
+ * Google Sheets, Infographics, Google Docs, Full Paper Audio/Podcast) from their associated `WhitePaperReport` records so clients
  * immediately render artifact pills even for reports created before artifact mirroring existed.
  */
 export function hydrateResearchArtifacts(
@@ -857,6 +881,7 @@ export function hydrateResearchArtifacts(
   const primaryByActionId = new Map<string, WhitePaperReport>();
   const briefSlidesByActionId = new Map<string, WhitePaperReport>();
   const briefSheetByActionId = new Map<string, WhitePaperReport>();
+  const briefInfoByActionId = new Map<string, WhitePaperReport>();
 
   for (const r of reports) {
     byId.set(r.id, r);
@@ -870,6 +895,11 @@ export function hydrateResearchArtifacts(
       const prev = briefSheetByActionId.get(r.actionItemId);
       if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
         briefSheetByActionId.set(r.actionItemId, r);
+      }
+    } else if (r.id.startsWith("wp_info_") || r.id.startsWith("info_")) {
+      const prev = briefInfoByActionId.get(r.actionItemId);
+      if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
+        briefInfoByActionId.set(r.actionItemId, r);
       }
     } else {
       const prev = primaryByActionId.get(r.actionItemId);
@@ -889,8 +919,10 @@ export function hydrateResearchArtifacts(
       ?? briefSlidesByActionId.get(item.id);
     const briefSheet = byId.get(briefSheetReportIdForItem(item.id))
       ?? briefSheetByActionId.get(item.id);
+    const briefInfo = byId.get(briefInfographicReportIdForItem(item.id))
+      ?? briefInfoByActionId.get(item.id);
 
-    if (!primary && !briefSlides && !briefSheet) return item;
+    if (!primary && !briefSlides && !briefSheet && !briefInfo) return item;
 
     const patch: Partial<ActionItemRecord> = {};
 
@@ -921,12 +953,27 @@ export function hydrateResearchArtifacts(
       if (sheetSrc.googleSheetTabCount !== undefined) patch.googleSheetTabCount = sheetSrc.googleSheetTabCount;
     }
 
+    const infoSrc = hasActiveOrCompletedInfographic(primary)
+      ? primary
+      : hasActiveOrCompletedInfographic(briefInfo)
+        ? briefInfo
+        : hasActiveOrCompletedInfographic(briefSlides)
+          ? briefSlides
+          : undefined;
+    if (infoSrc) {
+      patch.infographicStatus = infoSrc.infographicStatus;
+      if (infoSrc.infographicProgress !== undefined) patch.infographicProgress = infoSrc.infographicProgress;
+      if (infoSrc.infographicOrientation) patch.infographicOrientation = infoSrc.infographicOrientation;
+      if (infoSrc.infographicDriveUrl) patch.infographicDriveUrl = infoSrc.infographicDriveUrl;
+    }
+
     if (hasActiveOrCompletedAudio(primary) && primary) {
       patch.fullAudioStatus = primary.fullAudioStatus;
       if (primary.fullAudioProgress !== undefined) patch.fullAudioProgress = primary.fullAudioProgress;
       if (primary.fullAudioDurationSeconds !== undefined) {
         patch.fullAudioDurationSeconds = primary.fullAudioDurationSeconds;
       }
+      if (primary.fullAudioFormat) patch.fullAudioFormat = primary.fullAudioFormat;
     }
 
     if (Object.keys(patch).length === 0) return item;

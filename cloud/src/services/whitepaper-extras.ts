@@ -1,27 +1,39 @@
 // White Paper Studio Extras:
 // 1. Export White Paper + ALL embedded visuals (rasterized SVG charts + optimized Nano Banana images)
 //    directly into Google Drive as a native Google Doc, plus full-res visual assets in a Drive subfolder.
-// 2. Full-Paper Studio Audio Narration: splits the entire white paper into natural spoken sections,
-//    synthesizes in parallel via Gemini 3.8 Flash TTS (zero prompt leak), stitches PCM seamlessly with
-//    clean section pauses, and encodes studio-quality M4A (AAC faststart) ready for offline download.
+// 2. Full-Paper Studio Audio Narration & Two-Host Podcast Studio:
+//    - Audiobook mode: splits the entire white paper into strictly TTS-scrubbed spoken chapters
+//    - Two-Host Podcast mode: scripts a grounded Host + Cohost dialogue (6 styles, zero generic filler)
+//      and synthesizes contrasting Gemini 3.8 Flash TTS voices in bounded parallel batches,
+//      stitching PCM with natural conversational turn pauses into faststart M4A ready for offline playback.
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import type { GoogleGenAI } from "@google/genai";
 import type {
+  AudioProductionFormat,
+  PodcastStyle,
   ReportStyle,
   WhitePaperAssetBlob,
   WhitePaperAudioStatus,
   WhitePaperReport,
 } from "../types";
+import { cleanJsonString } from "../utils/server-utils";
 import type { DataStore } from "./firebase";
 import { normalizeReportStyle, renderWhitePaperGoogleDocsHTML } from "./report-html";
 import { ensureWavBuffer, prepareSpokenScript, synthesizeSpeechWav } from "./tts";
 import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-companion";
-import { slugifyTitle } from "./whitepaper";
+import {
+  WHITEPAPER_AUTHOR_MODEL,
+  WHITEPAPER_FAST_MODEL,
+  createGenAIClient,
+  slugifyTitle,
+} from "./whitepaper";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { emitUserSyncEvent } from "./sync-events";
 import {
@@ -34,7 +46,13 @@ const execFileAsync = promisify(execFile);
 
 export const FULL_AUDIO_ASSET_ID = "audio-full";
 
-const activeAudioJobs = new Map<string, Promise<void>>();
+interface ActiveAudioJob {
+  promise: Promise<void>;
+  signature: string;
+  runId: string;
+}
+
+const activeAudioJobs = new Map<string, ActiveAudioJob>();
 
 // ---- Binary Media Helpers (rsvg-convert + ffmpeg) --------------------------
 
@@ -252,13 +270,507 @@ export async function exportWhitePaperToGoogleDocs(opts: {
   };
 }
 
-// ---- 2. Full-Paper Studio Audio Narration & M4A Packaging ------------------
+// ---- 2. Strict TTS Scrubbing, Full-Paper Narration & Two-Host Podcast ------
 
 export interface NarrationChunk {
   index: number;
   label: string;
   text: string;
   pauseAfterMs: number;
+}
+
+export interface PodcastDialogueTurn {
+  speaker: "Host" | "Cohost";
+  text: string;
+}
+
+const STAGE_DIRECTION_WORDS =
+  "(?:laughs?|laughter|chuckles?|giggles?|snickers?|sighs?|pauses?|pause|short\\s+pause|long\\s+pause|beat|music|intro\\s+music|outro\\s+music|upbeat\\s+music|applause|clears\\s+throat|cough(?:s|ing)?|excited|smiles?|smiling|whispers?|whispering|crosstalk|gasps?|nods?|groans?|scoffs?|shrugs?|laughs?\\s+softly|chuckles?\\s+warmly|fade(?:s)?\\s+(?:in|out)|sfx[^\\])\\n]*|sound\\s+effect[^\\])\\n]*)";
+
+const BRACKET_STAGE_RE = new RegExp(`\\[\\s*${STAGE_DIRECTION_WORDS}\\s*\\]`, "gi");
+const PAREN_STAGE_RE = new RegExp(`\\(\\s*${STAGE_DIRECTION_WORDS}\\s*\\)`, "gi");
+const ASTERISK_STAGE_RE = new RegExp(`\\*\\s*${STAGE_DIRECTION_WORDS}\\s*\\*`, "gi");
+
+function convertLatexMathFragment(expr: string, preserveNewlines = false): string {
+  let out = String(expr || "");
+  // Convert nested \frac{a}{b} up to 2 passes
+  for (let i = 0; i < 2; i++) {
+    out = out.replace(/\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, "$1 over $2");
+  }
+  out = out
+    .replace(/\\sqrt\s*\{([^{}]+)\}/g, "square root of $1")
+    .replace(/\\(?:text|mathrm|mathbf|mathit|operatorname)\s*\{([^{}]+)\}/g, "$1")
+    .replace(/\\times\b/g, " times ")
+    .replace(/\\cdot\b/g, " times ")
+    .replace(/\\div\b/g, " divided by ")
+    .replace(/\\pm\b/g, " plus or minus ")
+    .replace(/\\approx\b/g, " approximately ")
+    .replace(/\\(?:neq|ne)\b/g, " not equal to ")
+    .replace(/\\(?:leq|le)\b/g, " less than or equal to ")
+    .replace(/\\(?:geq|ge)\b/g, " greater than or equal to ")
+    .replace(/\\(?:rightarrow|to)\b/g, " to ")
+    .replace(/\\infty\b/g, " infinity ")
+    .replace(/\\percent\b|\\%/g, "%")
+    .replace(/\\alpha\b/g, " alpha ")
+    .replace(/\\beta\b/g, " beta ")
+    .replace(/\\gamma\b/g, " gamma ")
+    .replace(/\\delta\b/g, " delta ")
+    .replace(/\\epsilon\b/g, " epsilon ")
+    .replace(/\\theta\b/g, " theta ")
+    .replace(/\\lambda\b/g, " lambda ")
+    .replace(/\\mu\b/g, " mu ")
+    .replace(/\\pi\b/g, " pi ")
+    .replace(/\\sigma\b/g, " sigma ")
+    .replace(/\\omega\b/g, " omega ")
+    .replace(/\\([a-zA-Z]+)\b/g, " ")
+    .replace(/\^2\b/g, " squared")
+    .replace(/\^3\b/g, " cubed")
+    .replace(/[{}^_]/g, " ");
+  return preserveNewlines
+    ? out.replace(/[ \t]+/g, " ")
+    : out.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Strict TTS-clean text scrubber ensuring neither Audiobook nor Two-Host Podcast
+ * ever leaks Markdown tables/pipes, URLs, inline citations, LaTeX math delimiters,
+ * figure anchors, or spoken stage directions into Gemini TTS.
+ */
+export function scrubForSpokenAudio(text: string): string {
+  let out = String(text || "").replace(/\r\n/g, "\n");
+
+  // 1. Strip fenced code blocks, figure anchors, images, and standalone figure caption lines
+  out = out
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/\{\{\s*FIGURE\s*:[^}]*\}\}/gi, " ")
+    .replace(/\{\{[^{}\n]{1,80}\}\}/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, " ")
+    .replace(/^\s*\*Figure\s+\d+:[^*\n]*\*\s*$/gim, " ");
+
+  // 2. Strip stage directions BEFORE stripping punctuation/asterisks
+  out = out
+    .replace(BRACKET_STAGE_RE, " ")
+    .replace(PAREN_STAGE_RE, " ")
+    .replace(ASTERISK_STAGE_RE, " ")
+    .replace(/<\s*(?:short\s+pause|pause|break\b[^>]*)>/gi, ". ");
+
+  // 3. Strip Markdown tables completely (separator rows + pipe rows) & stray pipes
+  out = out
+    .replace(/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/gm, "")
+    .replace(/^\s*\|.*\|\s*$/gm, "")
+    .replace(/\|/g, ", ");
+
+  // 4. Convert Markdown links [Label](url) -> Label, then strip raw URLs
+  out = out
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/[^)]+|mailto:[^)]+)\)/g, "$1")
+    .replace(/<https?:\/\/[^>]+>/gi, " ")
+    .replace(/https?:\/\/[^\s)>\]]+/gi, " ")
+    .replace(/\bwww\.[^\s)>\]]+/gi, " ");
+
+  // 5. Strip inline citation brackets like [1], [2][4], [1, 3], [1-4], [source 2]
+  out = out.replace(/\[\s*(?:(?:ref|source|citation)\s*)?\d+(?:\s*[,;\-–—]\s*\d+)*\s*\]/gi, "");
+
+  // 6. Clean LaTeX / math expressions while preserving natural currency ($10 million to $25 million)
+  out = out
+    .replace(/\\\$/g, "$")
+    .replace(/\$\$([\s\S]*?)\$\$/g, (_m, inner: string) => ` ${convertLatexMathFragment(inner)} `)
+    .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner: string) => ` ${convertLatexMathFragment(inner)} `)
+    .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner: string) => ` ${convertLatexMathFragment(inner)} `)
+    .replace(/(?<!\\)\$([^\s$][^$\n]{0,160}?[^\s$]|[^\s$0-9])\$/g, (full, inner: string) => {
+      const hasExplicitMathToken = /[\\^_=<>×÷{}]/.test(inner);
+      const isSymbolicAlgebra = !/^\d/.test(inner) && /^[a-zA-Z](?:\s*[+\-*/]\s*[a-zA-Z0-9()]+)*$/.test(inner);
+      if (hasExplicitMathToken || isSymbolicAlgebra) {
+        return ` ${convertLatexMathFragment(inner)} `;
+      }
+      return full;
+    });
+
+  // Also convert any bare LaTeX commands outside math delimiters (preserving newlines for heading parsing)
+  if (out.includes("\\")) {
+    out = convertLatexMathFragment(out, true);
+  }
+
+  // 7. Clean remaining Markdown syntax (headings, rules, quotes, bullets, emphasis)
+  out = out
+    .replace(/^\s*[-*_]{3,}\s*$/gm, "")
+    .replace(/^\s{0,3}#{1,6}\s+(.+?)\s*$/gm, (_m, heading: string) => {
+      const cleanHeading = heading.replace(/[*_`~]/g, "").trim();
+      if (!cleanHeading) return "";
+      return /[.!?]$/.test(cleanHeading) ? `\n${cleanHeading}\n` : `\n${cleanHeading}.\n`;
+    })
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/^\s*[-*•]\s+/gm, "")
+    .replace(/[*_`~]/g, "");
+
+  // 8. Collapse punctuation artifacts and whitespace cleanly
+  out = out
+    .replace(/[ \t]+([.,!?;:])/g, "$1")
+    .replace(/,\s*,+/g, ",")
+    .replace(/([!?])\./g, "$1")
+    .replace(/\.{2,}/g, ".")
+    .replace(/[ \t]+/g, " ")
+    .replace(/ *\n */g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return out;
+}
+
+export function normalizeAudioProductionFormat(raw?: string | null): AudioProductionFormat {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (
+    clean === "podcast"
+    || clean === "two-host"
+    || clean === "two_host"
+    || clean === "dialogue"
+    || clean === "dialog"
+    || clean === "conversation"
+    || clean === "conversational"
+    || clean === "show"
+    || clean === "hosts"
+  ) {
+    return "podcast";
+  }
+  return "audiobook";
+}
+
+export function normalizePodcastStyle(raw?: string | null): PodcastStyle {
+  const clean = String(raw || "").trim().toLowerCase();
+  switch (clean) {
+    case "educational":
+    case "edu":
+    case "explainer":
+    case "deep-dive":
+    case "deep_dive":
+      return "educational";
+    case "interview":
+    case "qa":
+    case "q&a":
+      return "interview";
+    case "storytelling":
+    case "story":
+    case "narrative":
+      return "storytelling";
+    case "debate":
+    case "panel":
+    case "versus":
+      return "debate";
+    case "newscast":
+    case "news":
+    case "briefing":
+      return "newscast";
+    case "conversational":
+    default:
+      return "conversational";
+  }
+}
+
+const CONTRASTING_VOICE_PAIRS: Readonly<Record<string, string>> = Object.freeze({
+  aoede: "Puck",
+  kore: "Charon",
+  zephyr: "Fenrir",
+  puck: "Aoede",
+  charon: "Aoede",
+  fenrir: "Kore",
+});
+
+const MALE_PRESET_VOICES = new Set([
+  "puck",
+  "charon",
+  "fenrir",
+  "orus",
+  "enceladus",
+  "iapetus",
+  "umbriel",
+  "algieba",
+  "algenib",
+  "rasalgethi",
+  "alnilam",
+  "schedar",
+  "gacrux",
+  "achird",
+  "zubenelgenubi",
+  "sadaltager",
+  "sadachbia",
+  "achernar",
+]);
+
+/**
+ * Picks a genuinely contrasting Gemini TTS co-host voice so Host and Cohost sound clearly distinct.
+ */
+export function pickContrastingCohostVoice(hostVoice: string, requestedCohost?: string): string {
+  const normalizedHost = normalizeVoiceName(hostVoice || DEFAULT_VOICE_NAME);
+  const hostLower = normalizedHost.toLowerCase();
+
+  if (requestedCohost && requestedCohost.trim()) {
+    const candidate = normalizeVoiceName(requestedCohost);
+    if (candidate.toLowerCase() !== hostLower) {
+      return candidate;
+    }
+  }
+
+  const direct = CONTRASTING_VOICE_PAIRS[hostLower];
+  if (direct && direct.toLowerCase() !== hostLower) {
+    return direct;
+  }
+
+  if (MALE_PRESET_VOICES.has(hostLower)) {
+    return hostLower === "aoede" ? "Kore" : "Aoede";
+  }
+  return hostLower === "charon" ? "Puck" : "Charon";
+}
+
+const PODCAST_STYLE_DIRECTIVES: Readonly<Record<PodcastStyle, string>> = Object.freeze({
+  conversational:
+    "Lively, sharp editorial conversation between two smart analysts riffing naturally on the evidence, trading reactions, and surfacing practical trade-offs.",
+  educational:
+    "Clear, engaging explainer where Host builds understanding step-by-step while Cohost asks clarifying questions and translates technical metrics into vivid analogies.",
+  interview:
+    "Tight journalist-meets-lead-researcher interview: Host asks pointed, skeptical questions and Cohost answers directly with verified numbers and concrete examples.",
+  storytelling:
+    "Narrative documentary cadence: open with the defining shift in the paper, trace what drove it, examine the turning point, and close on what changes next.",
+  debate:
+    "Constructive steel-man debate: Host presses the upside and momentum backed by the paper's data while Cohost probes risks, bottlenecks, and counter-evidence before converging on grounded reality.",
+  newscast:
+    "Crisp executive briefing desk: anchor-and-correspondent rhythm delivering the headline numbers, key drivers, and bottom-line impact with zero fluff.",
+});
+
+const LEADING_SPEAKER_LABEL_RE =
+  /^(?:host|co-?host|speaker\s*[12]|anchor|analyst|correspondent)\s*[:—–-]\s*/i;
+
+const GENERIC_PODCAST_OPENING_RE =
+  /^(?:hey\s+everyone|hello\s+everyone|welcome\s+(?:back\s+)?to\s+(?:the\s+|our\s+)?(?:show|podcast|episode)|today\s+we(?:'re|\s+are)\s+(?:diving|talking|looking)\s+(?:in)?to|in\s+this\s+episode)[^.!?]*[.!?]\s*/i;
+
+function sanitizePodcastTurnText(raw: string, isFirstTurn = false): string {
+  let cleaned = scrubForSpokenAudio(String(raw || "").replace(LEADING_SPEAKER_LABEL_RE, ""));
+  if (isFirstTurn) {
+    cleaned = cleaned.replace(GENERIC_PODCAST_OPENING_RE, "").trim();
+  }
+  if (cleaned.length > 1_350) {
+    cleaned = prepareSpokenScript(cleaned, 1_350);
+  }
+  return cleaned;
+}
+
+/**
+ * Deterministic fallback two-host podcast script builder — guarantees synthesis never crashes
+ * even if structured LLM scripting fails, while opening directly on verified findings.
+ */
+export function buildFallbackPodcastTurns(
+  report: Pick<WhitePaperReport, "title" | "subtitle" | "abstract" | "keyMetrics" | "markdown">,
+  style: PodcastStyle = "conversational",
+  maxTurns = 22,
+): PodcastDialogueTurn[] {
+  const cap = Math.max(4, Math.min(28, Math.floor(maxTurns || 22)));
+  const title = scrubForSpokenAudio(report.title || "this research briefing").replace(/\.$/, "");
+  const abstract = scrubForSpokenAudio(report.abstract || report.subtitle || "");
+  const metrics = (report.keyMetrics || []).filter(m => m?.label && m?.value).slice(0, 4);
+
+  const turns: PodcastDialogueTurn[] = [];
+  const pushTurn = (speaker: "Host" | "Cohost", rawText: string) => {
+    if (turns.length >= cap) return;
+    const text = sanitizePodcastTurnText(rawText, turns.length === 0);
+    if (text.length >= 12) {
+      turns.push({ speaker, text });
+    }
+  };
+
+  // Cold open: immediately lead with the paper's sharpest verified metric or executive thesis
+  const leadMetric = metrics[0];
+  const firstSentence = abstract.split(/(?<=[.!?])\s+/)[0] || `${title} is reshaping how teams operate right now.`;
+  if (leadMetric) {
+    const note = leadMetric.note ? `, ${scrubForSpokenAudio(leadMetric.note).replace(/\.$/, "")}` : "";
+    pushTurn(
+      "Host",
+      `${scrubForSpokenAudio(leadMetric.value)} for ${scrubForSpokenAudio(leadMetric.label)}${note}. That is the headline number standing out in ${title}.`,
+    );
+  } else {
+    pushTurn("Host", `${firstSentence} That is the core finding from ${title}.`);
+  }
+
+  const cohostOpener = style === "debate"
+    ? `Hold on, let's stress-test what is actually driving that result. ${abstract || firstSentence}`
+    : style === "interview"
+      ? `Break down why that matters right now. ${abstract || firstSentence}`
+      : `And the context behind that number makes it even sharper. ${abstract || firstSentence}`;
+  pushTurn("Cohost", cohostOpener);
+
+  if (metrics.length > 1) {
+    const extraStats = metrics
+      .slice(1, 4)
+      .map(m => `${scrubForSpokenAudio(m.label)} sits at ${scrubForSpokenAudio(m.value)}${m.note ? `, ${scrubForSpokenAudio(m.note).replace(/\.$/, "")}` : ""}`)
+      .join(". ");
+    pushTurn("Host", `Look at the companion benchmarks alongside it. ${extraStats}.`);
+    pushTurn(
+      "Cohost",
+      "Put those side by side and the trajectory becomes clear. Let's walk through what is actually working in practice.",
+    );
+  }
+
+  // Extract ## markdown sections for alternating grounded turns
+  const sections = (report.markdown || "")
+    .replace(/\r\n/g, "\n")
+    .split(/^##\s+/m)
+    .slice(1);
+
+  let nextSpeaker: "Host" | "Cohost" = turns.length % 2 === 0 ? "Host" : "Cohost";
+  for (const rawSection of sections) {
+    if (turns.length >= cap - 2) break;
+    const lines = rawSection.split("\n");
+    const heading = scrubForSpokenAudio(lines[0] || "").replace(/^\d+\.\s*/, "").replace(/\.$/, "");
+    if (!heading || /^(?:references?|sources?)$/i.test(heading)) continue;
+
+    const body = scrubForSpokenAudio(lines.slice(1).join("\n"));
+    if (body.length < 30) continue;
+
+    const sentences = body.split(/(?<=[.!?])\s+/).filter(s => s.length >= 15);
+    if (sentences.length === 0) continue;
+
+    const firstHalf = sentences.slice(0, 2).join(" ");
+    const secondHalf = sentences.slice(2, 4).join(" ");
+
+    pushTurn(nextSpeaker, `${heading}. ${firstHalf}`);
+    nextSpeaker = nextSpeaker === "Host" ? "Cohost" : "Host";
+
+    if (secondHalf && turns.length < cap - 2) {
+      const bridge = style === "debate"
+        ? "That also raises the trade-off worth watching."
+        : style === "educational"
+          ? "To put that in practical terms:"
+          : "What stands out next is how that plays out operationally.";
+      pushTurn(nextSpeaker, `${bridge} ${secondHalf}`);
+      nextSpeaker = nextSpeaker === "Host" ? "Cohost" : "Host";
+    }
+  }
+
+  // Crisp closing exchange
+  if (turns.length < cap) {
+    pushTurn(
+      nextSpeaker,
+      `So the bottom line on ${title}: the verified numbers point to real momentum, provided execution keeps pace with the fundamentals.`,
+    );
+    nextSpeaker = nextSpeaker === "Host" ? "Cohost" : "Host";
+  }
+  if (turns.length < cap) {
+    pushTurn(
+      nextSpeaker,
+      "That gives leaders a clear benchmark to act on immediately. Thanks for listening.",
+    );
+  }
+
+  return turns.slice(0, cap);
+}
+
+/**
+ * Generates a lively, strictly grounded two-host podcast script (Host + Cohost) from a WhitePaperReport.
+ * Opens directly on the sharpest verified finding (zero generic "Welcome to the podcast!" filler),
+ * scrubs every turn for clean TTS output, and falls back deterministically if LLM JSON fails.
+ */
+export async function generateTwoHostPodcastTurns(
+  ai: GoogleGenAI,
+  report: Pick<WhitePaperReport, "title" | "subtitle" | "abstract" | "keyMetrics" | "markdown" | "sources">,
+  style: PodcastStyle = "conversational",
+  maxTurns = 22,
+): Promise<PodcastDialogueTurn[]> {
+  const normalizedStyle = normalizePodcastStyle(style);
+  const cap = Math.max(6, Math.min(28, Math.floor(maxTurns || 22)));
+  const minTurns = Math.min(10, Math.max(6, Math.floor(cap * 0.6)));
+
+  const metricsBlock = (report.keyMetrics || [])
+    .slice(0, 6)
+    .map(m => `- ${m.label}: ${m.value}${m.note ? ` (${m.note})` : ""}`)
+    .join("\n");
+
+  const prompt = [
+    `You are an award-winning audio producer scripting a sharp, natural two-host podcast episode ("Host" and "Cohost") from a verified research white paper.`,
+    "",
+    `PODCAST STYLE: ${normalizedStyle.toUpperCase()} — ${PODCAST_STYLE_DIRECTIVES[normalizedStyle]}`,
+    "",
+    `TITLE: ${report.title}`,
+    report.subtitle ? `SUBTITLE: ${report.subtitle}` : "",
+    report.abstract ? `ABSTRACT:\n${report.abstract}` : "",
+    metricsBlock ? `VERIFIED KEY FIGURES:\n${metricsBlock}` : "",
+    "",
+    "WHITE PAPER CONTENT:",
+    (report.markdown || "").slice(0, 22_000),
+    "",
+    `Return ONLY valid JSON with this exact schema:`,
+    `{
+  "turns": [
+    { "speaker": "Host", "text": "Spoken dialogue turn..." },
+    { "speaker": "Cohost", "text": "Spoken response turn..." }
+  ]
+}`,
+    "",
+    "STRICT AUDIO PRODUCTION RULES:",
+    `1. Produce between ${minTurns} and ${cap} alternating turns between "Host" and "Cohost".`,
+    `2. COLD OPEN REQUIRED: Turn 1 MUST open immediately with the single sharpest verified statistic, surprising finding, or high-stakes tension from the paper. NEVER start with "Welcome to the podcast", "Hey everyone", "Today we're diving into", or generic filler!`,
+    "3. STRICT FACTUAL GROUNDING: Every number, percentage, date, dollar amount, and benchmark MUST come directly from the white paper above. Never fabricate figures.",
+    "4. PURE SPOKEN ENGLISH ONLY: Write crisp natural speech (2–4 concise sentences per turn, roughly 35–90 words). NEVER include markdown, URLs, bracket citations like [1], LaTeX formulas, tables, stage directions like [laughs] or (chuckles) or *pauses*, or speaker prefixes like 'Host:' inside `text`.",
+    "5. End with a sharp, actionable takeaway exchange (no robotic sign-offs).",
+  ].filter(Boolean).join("\n");
+
+  for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
+    try {
+      const res = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          temperature: 0.45,
+          maxOutputTokens: 8192,
+        },
+      });
+      const rawText = (res.text || "").trim();
+      if (!rawText) continue;
+      const parsed = JSON.parse(cleanJsonString(rawText));
+      const rawTurns: unknown[] = Array.isArray(parsed?.turns)
+        ? parsed.turns
+        : Array.isArray(parsed)
+          ? parsed
+          : [];
+
+      const out: PodcastDialogueTurn[] = [];
+      for (const item of rawTurns) {
+        if (out.length >= cap) break;
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const rawSpeaker = String(rec.speaker || "").trim().toLowerCase();
+        const speaker: "Host" | "Cohost" =
+          rawSpeaker.includes("cohost") || rawSpeaker.includes("co-host") || rawSpeaker === "b" || rawSpeaker === "2"
+            ? "Cohost"
+            : rawSpeaker.includes("host") || rawSpeaker === "a" || rawSpeaker === "1"
+              ? "Host"
+              : (out.length % 2 === 0 ? "Host" : "Cohost");
+        const cleanText = sanitizePodcastTurnText(String(rec.text || ""), out.length === 0);
+        if (cleanText.length >= 12) {
+          out.push({ speaker, text: cleanText });
+        }
+      }
+
+      if (out.length >= 4) {
+        return out;
+      }
+    } catch (err: any) {
+      console.warn(`[whitepaper-extras] Podcast script model ${model} failed:`, String(err?.message || err).slice(0, 180));
+    }
+  }
+
+  return buildFallbackPodcastTurns(report, normalizedStyle, cap);
+}
+
+function computePodcastTurnPauseMs(turns: PodcastDialogueTurn[], idx: number): number {
+  if (idx >= turns.length - 1) return 0;
+  const current = turns[idx];
+  const next = turns[idx + 1];
+  if (!next) return 0;
+  const isTopicShiftCue = /^(?:now\b|speaking of\b|shifting\b|moving on\b|turning to\b|another\b|let(?:'s| us) look at\b|before we wrap\b|on the other hand\b|on the flip side\b|so what does\b|that brings us\b)/i.test(
+    next.text,
+  );
+  if (current.speaker === next.speaker || isTopicShiftCue || (idx + 1) % 4 === 0) {
+    return 380; // Natural topic beat pause
+  }
+  return 160; // Crisp conversational speaker handoff
 }
 
 function splitLongSpokenBlock(text: string, maxChars = 1_350): string[] {
@@ -327,7 +839,7 @@ export function buildFullWhitePaperNarrationChunks(
     );
     introParts.push(`Key figures at a glance. ${kpiLines.join(" ")}`);
   }
-  const introSpoken = prepareSpokenScript(introParts.join("\n\n"), 2_600);
+  const introSpoken = prepareSpokenScript(scrubForSpokenAudio(introParts.join("\n\n")), 2_600);
   if (introSpoken) {
     rawSections.push({ label: "Introduction & Abstract", text: introSpoken, isMajorBoundary: true });
   }
@@ -342,8 +854,8 @@ export function buildFullWhitePaperNarrationChunks(
     const joined = buf.join("\n").trim();
     buf = [];
     if (!joined) return;
-    // Use generous maxChars so prepareSpokenScript never truncates a full section before chunking
-    const cleaned = prepareSpokenScript(joined, 12_000);
+    // Apply strict TTS scrubbing before chunking so zero tables, URLs, LaTeX, citations, or anchors leak
+    const cleaned = prepareSpokenScript(scrubForSpokenAudio(joined), 12_000);
     if (cleaned.length >= 16) {
       rawSections.push({ label: currentHeading, text: cleaned, isMajorBoundary: true });
     }
@@ -429,12 +941,14 @@ export function extractPcmFromWav(wav: Buffer): { pcm: Buffer; sampleRate: numbe
 export async function stitchAndEncodeAudio(
   wavChunks: Array<{ wav: Buffer; pauseAfterMs: number }>,
   titleSlug: string,
+  format: AudioProductionFormat = "audiobook",
 ): Promise<{
   data: Buffer;
   mimeType: string;
   fileName: string;
   durationSeconds: number;
 }> {
+  const suffix = format === "podcast" ? "podcast" : "audiobook";
   let sampleRate = 24_000;
   let channels = 1;
   const pcmParts: Buffer[] = [];
@@ -486,7 +1000,7 @@ export async function stitchAndEncodeAudio(
       return {
         data: m4a,
         mimeType: "audio/mp4",
-        fileName: `${titleSlug}-audiobook.m4a`,
+        fileName: `${titleSlug}-${suffix}.m4a`,
         durationSeconds,
       };
     }
@@ -499,7 +1013,7 @@ export async function stitchAndEncodeAudio(
   return {
     data: masterWav,
     mimeType: "audio/wav",
-    fileName: `${titleSlug}-audiobook.wav`,
+    fileName: `${titleSlug}-${suffix}.wav`,
     durationSeconds,
   };
 }
@@ -563,6 +1077,9 @@ export async function startFullWhitePaperAudioJob(opts: {
   userId: string;
   reportId: string;
   voiceName?: string;
+  format?: AudioProductionFormat;
+  podcastStyle?: PodcastStyle;
+  cohostVoiceName?: string;
   force?: boolean;
   fallbackReport?: FallbackWhitePaperSeed;
 }): Promise<WhitePaperReport> {
@@ -580,31 +1097,51 @@ export async function startFullWhitePaperAudioJob(opts: {
   }
 
   const prefs = await store.getPreferences(userId);
+  const format = normalizeAudioProductionFormat(opts.format);
+  const podcastStyle = format === "podcast" ? normalizePodcastStyle(opts.podcastStyle) : undefined;
   const voiceName = normalizeVoiceName(opts.voiceName || prefs.voiceName || DEFAULT_VOICE_NAME);
+  const cohostVoiceName = format === "podcast"
+    ? pickContrastingCohostVoice(voiceName, opts.cohostVoiceName)
+    : undefined;
 
-  // Return immediately if already completed for this voice (unless force=true)
+  const existingFormat = normalizeAudioProductionFormat(report.fullAudioFormat);
+  const samePodcastConfig = format !== "podcast"
+    || (report.fullAudioPodcastStyle === podcastStyle && report.fullAudioCohostVoiceName === cohostVoiceName);
+
+  // Return immediately ONLY if already completed for the EXACT same format, voice, and podcast config
+  // (switching audiobook <-> podcast always triggers regeneration even when force=false!)
   if (
     !force
     && report.fullAudioStatus === "completed"
     && report.fullAudioAssetId
+    && existingFormat === format
     && report.fullAudioVoiceName === voiceName
+    && samePodcastConfig
   ) {
     const existingBlob = await store.getWhitePaperAssetBlob(userId, reportId, report.fullAudioAssetId);
     if (existingBlob) return report;
   }
 
   const jobKey = `${userId}::${reportId}::audio`;
-  if (!force && activeAudioJobs.has(jobKey)) {
+  const signature = `${format}|${podcastStyle || ""}|${voiceName}|${cohostVoiceName || ""}`;
+  const active = activeAudioJobs.get(jobKey);
+  if (!force && active && active.signature === signature) {
     return report;
   }
 
   const now = new Date().toISOString();
+  const initialStage = format === "podcast"
+    ? `Scripting two-host ${podcastStyle} podcast (${voiceName} & ${cohostVoiceName})...`
+    : `Preparing full-paper narration (${voiceName})...`;
   const queued = await store.upsertWhitePaperReport({
     ...report,
     fullAudioStatus: "queued",
     fullAudioProgress: 4,
-    fullAudioStage: `Preparing full-paper narration (${voiceName})...`,
+    fullAudioStage: initialStage,
     fullAudioVoiceName: voiceName,
+    fullAudioFormat: format,
+    fullAudioPodcastStyle: podcastStyle,
+    fullAudioCohostVoiceName: cohostVoiceName,
     fullAudioError: undefined,
     updatedAt: now,
   });
@@ -617,18 +1154,35 @@ export async function startFullWhitePaperAudioJob(opts: {
       const updated = await store.updateActionItem(userId, queued.actionItemId, {
         fullAudioStatus: "queued",
         fullAudioProgress: 4,
+        fullAudioFormat: format,
       }).catch(() => null);
       if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
     }
   }
 
-  const job = runFullAudioPipeline({ store, userId, report: queued, voiceName })
+  const runId = crypto.randomBytes(6).toString("hex");
+  const promise = runFullAudioPipeline({
+    store,
+    userId,
+    report: queued,
+    voiceName,
+    format,
+    podcastStyle,
+    cohostVoiceName,
+    jobKey,
+    runId,
+  })
     .catch(err => console.error("[whitepaper-extras] Uncaught audio pipeline error:", err))
-    .finally(() => activeAudioJobs.delete(jobKey));
-  activeAudioJobs.set(jobKey, job);
+    .finally(() => {
+      const cur = activeAudioJobs.get(jobKey);
+      if (cur?.runId === runId) activeAudioJobs.delete(jobKey);
+    });
+  activeAudioJobs.set(jobKey, { promise, signature, runId });
 
   return queued;
 }
+
+export const startFullWhitePaperAudio = startFullWhitePaperAudioJob;
 
 async function synthesizeChunkWithRetry(text: string, voiceName: string): Promise<Buffer> {
   try {
@@ -646,9 +1200,19 @@ async function runFullAudioPipeline(opts: {
   userId: string;
   report: WhitePaperReport;
   voiceName: string;
+  format: AudioProductionFormat;
+  podcastStyle?: PodcastStyle;
+  cohostVoiceName?: string;
+  jobKey: string;
+  runId: string;
 }): Promise<void> {
-  const { store, userId, voiceName } = opts;
+  const { store, userId, voiceName, format, podcastStyle, cohostVoiceName, jobKey, runId } = opts;
   let current = { ...opts.report };
+
+  const isSuperseded = () => {
+    const active = activeAudioJobs.get(jobKey);
+    return Boolean(active && active.runId !== runId);
+  };
 
   const checkpoint = async (
     status: WhitePaperAudioStatus,
@@ -656,6 +1220,7 @@ async function runFullAudioPipeline(opts: {
     progress: number,
     extra: Partial<WhitePaperReport> = {},
   ) => {
+    if (isSuperseded()) return false;
     const latest = await store.getWhitePaperReport(userId, current.id);
     if (!latest) return false;
     current = {
@@ -665,6 +1230,9 @@ async function runFullAudioPipeline(opts: {
       fullAudioStage: stage,
       fullAudioProgress: progress,
       fullAudioVoiceName: voiceName,
+      fullAudioFormat: format,
+      fullAudioPodcastStyle: podcastStyle,
+      fullAudioCohostVoiceName: cohostVoiceName,
       updatedAt: new Date().toISOString(),
     };
     await store.upsertWhitePaperReport(current);
@@ -675,6 +1243,7 @@ async function runFullAudioPipeline(opts: {
         const updated = await store.updateActionItem(userId, current.actionItemId, {
           fullAudioStatus: status,
           fullAudioProgress: progress,
+          fullAudioFormat: format,
           ...(extra.fullAudioDurationSeconds !== undefined
             ? { fullAudioDurationSeconds: extra.fullAudioDurationSeconds }
             : {}),
@@ -686,42 +1255,92 @@ async function runFullAudioPipeline(opts: {
   };
 
   try {
-    const chunks = buildFullWhitePaperNarrationChunks(current);
-    if (chunks.length === 0) {
-      throw new Error("White paper contains no narratable text.");
-    }
+    let wavByIndex: Array<{ wav: Buffer; pauseAfterMs: number }> = [];
+    let segmentCount = 0;
 
-    if (!(await checkpoint("synthesizing", `Narrating ${chunks.length} chapters with ${voiceName}...`, 8))) return;
+    if (format === "podcast") {
+      const style = podcastStyle || "conversational";
+      const cohost = cohostVoiceName || pickContrastingCohostVoice(voiceName);
 
-    const wavByIndex = new Array<{ wav: Buffer; pauseAfterMs: number }>(chunks.length);
-    const concurrency = 4;
-    let completed = 0;
+      if (!(await checkpoint("synthesizing", `Writing two-host ${style} podcast script...`, 8))) return;
+      const ai = createGenAIClient();
+      const turns = await generateTwoHostPodcastTurns(ai, current, style, 22);
+      if (turns.length === 0) {
+        throw new Error("White paper contains no dialogue-ready text for podcast synthesis.");
+      }
+      segmentCount = turns.length;
 
-    for (let start = 0; start < chunks.length; start += concurrency) {
-      const batch = chunks.slice(start, start + concurrency);
-      await Promise.all(
-        batch.map(async chunk => {
-          const wav = await synthesizeChunkWithRetry(chunk.text, voiceName);
-          wavByIndex[chunk.index] = { wav, pauseAfterMs: chunk.pauseAfterMs };
-          completed++;
-        }),
-      );
-      const pct = 8 + Math.round((completed / chunks.length) * 76);
-      const lastLabel = batch[batch.length - 1]?.label || `Part ${completed}`;
-      if (!(await checkpoint("synthesizing", `Narrated ${completed}/${chunks.length}: ${lastLabel.slice(0, 42)}`, pct))) {
+      if (!(await checkpoint("synthesizing", `Recording ${turns.length} dialogue turns (${voiceName} & ${cohost})...`, 16))) {
         return;
+      }
+
+      wavByIndex = new Array<{ wav: Buffer; pauseAfterMs: number }>(turns.length);
+      const concurrency = 4;
+      let completed = 0;
+
+      for (let start = 0; start < turns.length; start += concurrency) {
+        const batch = turns.slice(start, start + concurrency);
+        await Promise.all(
+          batch.map(async (turn, offset) => {
+            const idx = start + offset;
+            const speakerVoice = turn.speaker === "Cohost" ? cohost : voiceName;
+            const wav = await synthesizeChunkWithRetry(turn.text, speakerVoice);
+            wavByIndex[idx] = { wav, pauseAfterMs: computePodcastTurnPauseMs(turns, idx) };
+            completed++;
+          }),
+        );
+        const pct = 16 + Math.round((completed / turns.length) * 68);
+        const lastSpeaker = batch[batch.length - 1]?.speaker || "Host";
+        if (!(await checkpoint("synthesizing", `Recorded ${completed}/${turns.length} turns (${lastSpeaker})`, pct))) {
+          return;
+        }
+      }
+    } else {
+      const chunks = buildFullWhitePaperNarrationChunks(current);
+      if (chunks.length === 0) {
+        throw new Error("White paper contains no narratable text.");
+      }
+      segmentCount = chunks.length;
+
+      if (!(await checkpoint("synthesizing", `Narrating ${chunks.length} chapters with ${voiceName}...`, 8))) return;
+
+      wavByIndex = new Array<{ wav: Buffer; pauseAfterMs: number }>(chunks.length);
+      const concurrency = 4;
+      let completed = 0;
+
+      for (let start = 0; start < chunks.length; start += concurrency) {
+        const batch = chunks.slice(start, start + concurrency);
+        await Promise.all(
+          batch.map(async chunk => {
+            const wav = await synthesizeChunkWithRetry(chunk.text, voiceName);
+            wavByIndex[chunk.index] = { wav, pauseAfterMs: chunk.pauseAfterMs };
+            completed++;
+          }),
+        );
+        const pct = 8 + Math.round((completed / chunks.length) * 76);
+        const lastLabel = batch[batch.length - 1]?.label || `Part ${completed}`;
+        if (!(await checkpoint("synthesizing", `Narrated ${completed}/${chunks.length}: ${lastLabel.slice(0, 42)}`, pct))) {
+          return;
+        }
       }
     }
 
-    if (!(await checkpoint("encoding", "Stitching seamless audio & encoding M4A...", 88))) return;
+    const encodingMsg = format === "podcast"
+      ? "Mixing two-host podcast & encoding M4A..."
+      : "Stitching seamless audio & encoding M4A...";
+    if (!(await checkpoint("encoding", encodingMsg, 88))) return;
 
     const slug = slugifyTitle(current.title);
-    const encoded = await stitchAndEncodeAudio(wavByIndex, slug);
+    const encoded = await stitchAndEncodeAudio(wavByIndex, slug, format);
+    if (isSuperseded()) return;
 
-    if (!(await checkpoint("encoding", "Saving audiobook to cloud library...", 95))) return;
+    const savingMsg = format === "podcast"
+      ? "Saving podcast episode to cloud library..."
+      : "Saving audiobook to cloud library...";
+    if (!(await checkpoint("encoding", savingMsg, 95))) return;
 
     console.log(
-      `[whitepaper-extras] Saving full audio for ${current.id}: ${(encoded.data.length / 1024 / 1024).toFixed(2)} MB (${encoded.mimeType}, ${encoded.durationSeconds}s)`,
+      `[whitepaper-extras] Saving full ${format} for ${current.id}: ${(encoded.data.length / 1024 / 1024).toFixed(2)} MB (${encoded.mimeType}, ${encoded.durationSeconds}s)`,
     );
     await store.saveWhitePaperAssetBlob(userId, current.id, {
       assetId: FULL_AUDIO_ASSET_ID,
@@ -732,54 +1351,135 @@ async function runFullAudioPipeline(opts: {
 
     const mins = Math.floor(encoded.durationSeconds / 60);
     const secs = String(encoded.durationSeconds % 60).padStart(2, "0");
-    await checkpoint("completed", `Full audio ready · ${mins}:${secs}`, 100, {
+    const readyLabel = format === "podcast"
+      ? `Two-host podcast ready · ${mins}:${secs}`
+      : `Full audio ready · ${mins}:${secs}`;
+
+    await checkpoint("completed", readyLabel, 100, {
       fullAudioAssetId: FULL_AUDIO_ASSET_ID,
       fullAudioFileName: encoded.fileName,
       fullAudioMimeType: encoded.mimeType,
       fullAudioDurationSeconds: encoded.durationSeconds,
       fullAudioByteSize: encoded.data.length,
+      fullAudioFormat: format,
+      fullAudioPodcastStyle: podcastStyle,
+      fullAudioCohostVoiceName: cohostVoiceName,
       fullAudioError: undefined,
     });
 
     console.log(
-      `[whitepaper-extras] Completed full audio for ${current.id}: ${chunks.length} chunks, ${mins}:${secs}, ${(encoded.data.length / 1024 / 1024).toFixed(2)} MB (${encoded.mimeType})`,
+      `[whitepaper-extras] Completed full ${format} for ${current.id}: ${segmentCount} segments, ${mins}:${secs}, ${(encoded.data.length / 1024 / 1024).toFixed(2)} MB (${encoded.mimeType})`,
     );
     notifyUserJobCompletePush(store, userId, {
-      title: "White Paper Audiobook Ready",
-      body: `${current.title} (${mins}:${secs}) is ready to listen or download.`,
+      title: format === "podcast" ? "Two-Host Podcast Ready" : "White Paper Audiobook Ready",
+      body: format === "podcast"
+        ? `${current.title} (${mins}:${secs}, ${voiceName} & ${cohostVoiceName}) is ready to listen or download.`
+        : `${current.title} (${mins}:${secs}) is ready to listen or download.`,
       deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
       threadId: "meeker-audio",
     }).catch(() => {});
   } catch (err: any) {
     const msg = String(err?.message || err).slice(0, 280);
-    console.error(`[whitepaper-extras] Full audio failed for ${current.id}:`, msg);
-    await checkpoint("failed", "Audio narration failed", 0, {
+    console.error(`[whitepaper-extras] Full ${format} failed for ${current.id}:`, msg);
+    await checkpoint("failed", format === "podcast" ? "Podcast production failed" : "Audio narration failed", 0, {
       fullAudioError: msg,
     });
   }
 }
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
-  const chunks = buildFullWhitePaperNarrationChunks({
+  // 1. Strict TTS scrubbing verification
+  const dirtySpoken = [
+    "## Performance Benchmarks",
+    "Read the [full report](https://example.com/report) or visit https://docs.example.org/spec [1][2, 3].",
+    "{{FIGURE:fig-1}}",
+    "Throughput scaled by $\\frac{8}{2} \\times 100$ and $2 \\times 10^3$ while cost fell from $10 million to $25 million capex [4].",
+    "Formula: $$E = m \\times c^2$$ and bare \\times check.",
+    "[laughs] That surprised analysts (chuckles) *pauses* across the industry.",
+    "| Model | Score | Latency |",
+    "| --- | ---: | ---: |",
+    "| Alpha | 91% | 120ms |",
+    "Inline pipe A | B stays clean.",
+  ].join("\n");
+
+  const scrubbed = scrubForSpokenAudio(dirtySpoken);
+  assert.ok(!scrubbed.includes("https://"), "must strip raw URLs");
+  assert.ok(!scrubbed.includes("[1]"), "must strip inline numeric citations");
+  assert.ok(!scrubbed.includes("[2, 3]"), "must strip multi-number citations");
+  assert.ok(!scrubbed.includes("{{FIGURE:fig-1}}"), "must strip figure anchors");
+  assert.ok(!scrubbed.includes("\\frac"), "must convert LaTeX frac");
+  assert.ok(!scrubbed.includes("\\times"), "must convert LaTeX times");
+  assert.ok(!scrubbed.includes("$$"), "must strip display math delimiters");
+  assert.ok(!scrubbed.includes("|"), "must strip markdown tables and pipes");
+  assert.ok(!scrubbed.toLowerCase().includes("[laughs]"), "must strip bracket stage directions");
+  assert.ok(!scrubbed.toLowerCase().includes("(chuckles)"), "must strip paren stage directions");
+  assert.ok(!scrubbed.toLowerCase().includes("*pauses*"), "must strip asterisk stage directions");
+  assert.ok(scrubbed.includes("8 over 2 times 100"), "expected spoken LaTeX conversion");
+  assert.ok(scrubbed.includes("2 times 10 cubed"), "expected digit-prefixed LaTeX math conversion");
+  assert.ok(scrubbed.includes("$10 million to $25 million"), "must preserve natural currency");
+  assert.ok(scrubbed.includes("Performance Benchmarks."), "must preserve markdown headings across newlines with bare LaTeX");
+  assert.ok(scrubbed.includes("full report"), "must preserve markdown link labels");
+
+  // 2. Audio format, podcast style & contrasting cohost voice helpers
+  assert.equal(normalizeAudioProductionFormat(undefined), "audiobook");
+  assert.equal(normalizeAudioProductionFormat("audiobook"), "audiobook");
+  assert.equal(normalizeAudioProductionFormat("podcast"), "podcast");
+  assert.equal(normalizeAudioProductionFormat("TWO-HOST"), "podcast");
+  assert.equal(normalizeAudioProductionFormat("dialogue"), "podcast");
+
+  assert.equal(normalizePodcastStyle(undefined), "conversational");
+  assert.equal(normalizePodcastStyle("educational"), "educational");
+  assert.equal(normalizePodcastStyle("interview"), "interview");
+  assert.equal(normalizePodcastStyle("storytelling"), "storytelling");
+  assert.equal(normalizePodcastStyle("debate"), "debate");
+  assert.equal(normalizePodcastStyle("newscast"), "newscast");
+  assert.equal(normalizePodcastStyle("unknown-mode"), "conversational");
+
+  const cohostForAoede = pickContrastingCohostVoice("Aoede");
+  assert.notEqual(cohostForAoede.toLowerCase(), "aoede");
+  assert.equal(cohostForAoede, "Puck");
+  const cohostForCharon = pickContrastingCohostVoice("Charon");
+  assert.equal(cohostForCharon, "Aoede");
+  const cohostForFenrir = pickContrastingCohostVoice("Fenrir");
+  assert.equal(cohostForFenrir, "Kore");
+  // Explicit distinct cohost respected; duplicate cohost overridden
+  assert.equal(pickContrastingCohostVoice("Aoede", "Charon"), "Charon");
+  assert.notEqual(pickContrastingCohostVoice("Aoede", "Aoede").toLowerCase(), "aoede");
+
+  // 3. Fallback two-host podcast turn builder
+  const sampleReport = {
     title: "Autonomous SDLC 2026",
     subtitle: "Enterprise Agent Architecture",
     abstract: "AI agents now automate end-to-end software delivery across CI/CD pipelines.",
     keyMetrics: [{ label: "SWE-bench", value: "91%", note: "late-2026 frontier" }],
     markdown: [
       "## 1. Executive Context",
-      "Organizations are shifting from chat assistants to autonomous loops [1][2].",
+      "Organizations are shifting from chat assistants to autonomous loops [1][2]. Verification gates cut regression rates by 42%.",
       "![Figure 1: Trend](assets/fig-1.svg)",
       "*Figure 1: Adoption curve.*",
       "## 2. Architecture",
-      "Multi-agent workflows split planning, coding, and verification cleanly.",
+      "Multi-agent workflows split planning, coding, and verification cleanly. Teams deploy isolated sandboxes for deterministic builds.",
     ].join("\n\n"),
-  });
+  };
+
+  const fallbackTurns = buildFallbackPodcastTurns(sampleReport, "debate", 12);
+  assert.ok(fallbackTurns.length >= 4 && fallbackTurns.length <= 12);
+  assert.equal(fallbackTurns[0].speaker, "Host");
+  assert.equal(fallbackTurns[1].speaker, "Cohost");
+  assert.ok(fallbackTurns[0].text.includes("91%"), "cold open should lead with sharpest verified stat");
+  assert.ok(!fallbackTurns[0].text.toLowerCase().includes("welcome to the podcast"));
+  assert.ok(!fallbackTurns.some(t => t.text.includes("[1]") || t.text.includes("assets/fig-1.svg")));
+  assert.equal(computePodcastTurnPauseMs(fallbackTurns, fallbackTurns.length - 1), 0);
+  assert.ok([160, 380].includes(computePodcastTurnPauseMs(fallbackTurns, 0)));
+
+  // 4. Full-paper audiobook chunking
+  const chunks = buildFullWhitePaperNarrationChunks(sampleReport);
   assert.ok(chunks.length >= 4);
   assert.ok(chunks[0].text.includes("Autonomous SDLC 2026"));
   assert.ok(!chunks.some(c => c.text.includes("assets/fig-1.svg") || c.text.includes("[1]")));
   assert.equal(chunks[chunks.length - 1].label, "Closing");
 
-  // Verify WAV PCM extraction + stitching round-trip cleanly
+  // 5. Verify WAV PCM extraction + stitching round-trip cleanly (audiobook & podcast filenames)
   const sampleWav1 = ensureWavBuffer(Buffer.alloc(24_000 * 2, 1), 24_000, 1); // 1 second
   const sampleWav2 = ensureWavBuffer(Buffer.alloc(24_000 * 2, 2), 24_000, 1); // 1 second
   const extracted = extractPcmFromWav(sampleWav1);
@@ -793,10 +1493,14 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         { wav: sampleWav2, pauseAfterMs: 0 },
       ],
       "test-paper",
+      "podcast",
     );
     assert.ok(stitched.data.length > 500);
+    assert.ok(stitched.fileName.includes("-podcast."));
     assert.ok(stitched.durationSeconds >= 2 && stitched.durationSeconds <= 3);
-    console.log(`whitepaper-extras self-check ✓ (${stitched.mimeType}, ${stitched.data.length} bytes)`);
+    console.log(
+      `whitepaper-extras self-check ✓ (${stitched.mimeType}, ${stitched.data.length} bytes, podcast + strict TTS scrubbing verified)`,
+    );
   })().catch(err => {
     console.error(err);
     process.exit(1);

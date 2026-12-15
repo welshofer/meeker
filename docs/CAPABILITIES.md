@@ -1,6 +1,6 @@
 # Meeker — Complete Capabilities Reference
 
-This guide documents **every single capability** built into Meeker across iOS 18+, Widgets, Siri, Live Voice & Vision Companion, the Publication White Paper Studio, the Executive Google Slides Studio, Full-Paper Audio Narration, Two-Way Apple Reminders & Calendar Sync, and the Google Cloud Run + Firebase backend.
+This guide documents **every single capability** built into Meeker across iOS 18+, Widgets, Siri, Live Voice & Vision Companion (**20 non-blocking tools**), the Publication White Paper Studio (**5 Editorial Voices** & quality gates), the Infographic Studio (**Portrait `3:4` & Landscape `16:9`**), the Executive Google Slides Studio (**Presentation Narrative Engine v3**), Audiobook & **2-Host Podcast Studio**, Two-Way Apple Reminders & Calendar Sync, and the Google Cloud Run + Firebase backend.
 
 ---
 
@@ -40,7 +40,7 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (
   - Streams throttled JPEG frames straight to Gemini Live so you can point at whiteboards, event flyers, conference schedules, receipts, or handwritten lists and say *"Put all of those dates on my calendar"* or *"Add those ingredients to my grocery list"*.
   - Automatic session reconnection and clean teardown when entering/exiting camera mode repeatedly.
 - **Live Text Interjection:** Type silently mid-call when you can't speak aloud.
-- **18 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
+- **20 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
 
 | Tool Name | Where It Runs | What It Does |
 | :--- | :--- | :--- |
@@ -52,11 +52,13 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (
 | `delete_action` | Cloud + Google Workspace | Permanently dismisses/deletes Meeker tasks, calendar events, or research items with monotonic tombstone sync. |
 | `query_memory` | Cloud (Vertex AI Memory Bank) | Searches your persistent cross-session Second Brain memory and quotes past context accurately. |
 | `run_research` | Cloud (Google Search) | Instant-ack leave-safe grounded Google Search (`brief`, `deepDive`, `compare`, or full `whitepaper`), immediately persists to Firestore + emits a live receipt card (`Open Research →`), runs detached on Cloud Run, and notifies you on completion even if you leave voice or the app. |
-| `create_google_slides_deck` | Cloud (Google Slides Studio v3) | Builds a custom **5–30 slide** widescreen Google Slides deck from an existing White Paper/Brief OR from scratch on any topic (auto-running 4-track live Google Search grounding), with audience-adaptive tone, bespoke Nano Banana visuals, negative-bar/waterfall/donut SVG charts, Decisions API Vision QA, and speaker notes saved directly into `Meeker Presentations`. |
+| `create_google_slides_deck` | Cloud (Google Slides Studio v3 + Narrative Engine v3) | Builds a custom **5–30 slide** native editable widescreen Google Slides deck from an existing White Paper/Brief OR from scratch on any topic (auto-running 4-track live Google Search grounding), using **Presentation Narrative Engine v3** (13 canonical arcs, 7 Audience Personas × 3 Goals, numeric grounding, 6-dimension editorial review), bespoke Nano Banana visuals, 2400px negative-bar/waterfall/donut SVG charts, Decisions API Vision QA, and speaker notes saved directly into `Meeker Presentations`. |
 | `create_google_sheet` | Cloud (Google Sheets Studio) | Either turns an existing White Paper/Research Brief into a multi-tab Google Sheet, OR runs fresh grounded Google Search (`"find me this data and make a Google Sheet of it"`) + Decisions API source grading + styled workbook with live `=SUM`/`=AVERAGE`/`=COUNTA`/`=HYPERLINK` formulas saved in `Meeker Sheets`. |
+| `create_infographic` | Cloud (Infographic Studio) | Creates a publication-grade visual **Infographic** in **Portrait (`3:4`)** or **Landscape (`16:9`)** from an existing White Paper/Brief OR from scratch via grounded Google Search research, rendered with Nano Banana Pro and optionally backed up to **`Meeker Infographics`** in Google Drive. |
 | `refine_google_slides` | Cloud (Google Slides Studio v3) | Surgically refines an **existing Google Slides deck in place** from spoken feedback (*"Make slide 12 more visual and add a slide on nuclear fusion"*), preserving the exact same Google Slides link in Drive. |
 | `refine_google_sheet` | Cloud (Google Sheets Studio) | Surgically updates an **existing Google Sheet in place** (*"Add a 2027 forecast column with growth formulas"*), preserving the exact same Google Sheets link in Drive. |
 | `refine_white_paper` | Cloud (White Paper Studio) | Surgically revises or expands an **existing completed White Paper** with targeted live Google Search and optional new vector SVG charts. |
+| `refine_infographic` | Cloud (Infographic Studio) | Refines an **existing Infographic in place** or switches its orientation between **Portrait (`3:4`)** and **Landscape (`16:9`)** from spoken instructions (*"Switch it to landscape 16:9 and highlight the cost savings"*). |
 | `list_apple_reminders` | **On-Device EventKit RPC** | Reads real Apple Reminders across **any** list (`Today`, `Reminders`, `Trader Joe's`, `Work`, etc.), filterable by list, due window, or keyword. |
 | `create_apple_reminders` | **On-Device EventKit RPC** | Atomically commits **1 to 40 reminders in a single `EKEventStore.commit()`** into any list (e.g., adding every ingredient from a recipe to your grocery list in one voice follow-up) with fuzzy apostrophe-safe list matching. |
 | `complete_apple_reminder` | **On-Device EventKit RPC** | Checks off or reopens any native Apple Reminder by fuzzy title & optional list name. |
@@ -76,15 +78,23 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (
 Start with fast grounded search (`Brief`, `Deep Dive`, or `Compare` modes), then upgrade any topic into an executive-ready illustrated White Paper on demand:
 
 - **Multi-Stage Cloud Research Pipeline:**
-  1. **Editorial Architect:** Plans thesis, section structure, quantitative data targets, and search strategy anchored to the current date.
-  2. **6 Parallel Grounded Research Tracks + Single-Pass Source Authority Grading:** Runs concurrent Google-Search-grounded passes, resolves Vertex redirect URLs to canonical authoritative sources, and (when `GEMINI_API_KEY` is configured) scores up to 32 citations in a single `gemini-decision-1` call for **authority (0–3)**, **relevance (0–3)**, and **stale/clickbait fluff (`noul`)**, automatically filtering low-signal SEO pages before synthesis.
-  3. **Lead Author (`gemini-3.1-pro-preview`):** Writes a structured, thoroughly cited multi-thousand-word white paper with Executive Abstract, 4 Key Metric callouts, Markdown tables, and explicit figure slot contracts (`{{FIGURE:fig-1}}`..`{{FIGURE:fig-4}}`).
-  4. **Visual Art Director + Hybrid Visual Studio (5 Cohesive Assets):**
+  1. **Editorial Architect & Sub-Question Research Brief:** Plans central thesis, a **Sub-question Research Brief** (**3–7 concrete sub-questions** plus **expected source disagreements** to investigate from both sides), a **thesis-per-section outline**, quantitative data targets, and search strategy anchored to the current date.
+  2. **6 Parallel Grounded Research Tracks + Single-Pass Source Authority Grading:** Runs concurrent Google-Search-grounded passes targeting the sub-questions and counter-evidence, resolves Vertex redirect URLs to canonical authoritative sources, and (when `GEMINI_API_KEY` is configured) scores up to 32 citations in a single `gemini-decision-1` call for **authority (0–3)**, **relevance (0–3)**, and **stale/clickbait fluff (`noul`)**, automatically filtering low-signal SEO pages before synthesis.
+  3. **Lead Author (`gemini-3.1-pro-preview`) + 5 Named Editorial Voices:** Writes a structured, thoroughly cited multi-thousand-word white paper in your chosen **Editorial Voice** (configurable in Settings and per White Paper):
+     - **`Executive Briefer`** — Answer-first boardroom synthesis with crisp trade-offs and quantitative rigor.
+     - **`Plain-Spoken Operator`** — Direct, pragmatic prose with short sentences, concrete mechanics, and numbers before adjectives.
+     - **`Skeptical Analyst`** — Evidence-first scrutiny carrying caveats inline, surfacing methodology limits, vendor bias, and counter-evidence.
+     - **`Academic Survey`** — Methodical literature synthesis in formal register with explicit uncertainty bounds and balanced attribution.
+     - **`Explanatory Narrator`** — Vivid, structured teaching prose building intuition before formalism for smart non-specialists.
+  4. **Deterministic Mechanical Acceptance & 3-Persona Coherence Review:**
+     - **Mechanical Contract & Citation Coverage Gate (`checkWhitePaperContract`):** Deterministically audits every body paragraph for inline `[N]` citation coverage, flags out-of-range `[N]` references, catches placeholders (`TODO`/`TBD`/`TKTK`/`FIXME`), verifies non-empty sections, and ensures all figure placement anchors (`{{FIGURE:fig-1}}`..`{{FIGURE:fig-4}}`) are intact.
+     - **Full-Context Coherence & 3-Persona Review Pass:** Evaluates the complete paper through three editorial lenses — **Domain Expert** (technical accuracy & temporal consistency), **Skeptical Reader** (claim qualification & inline citation repair), and **Senior Editor** (voice fidelity, deduplication & narrative flow) — surfacing live **citation coverage %** and **0–100 quality score** badges directly in `ResearchReportSheet`.
+  5. **Visual Art Director + Hybrid Visual Studio (5 Cohesive Assets):**
      - **Cover Artwork:** Bespoke 16:9 widescreen hero art generated by **Nano Banana 3** (`gemini-nano-banana-3`, pure text-free editorial composition).
      - **Quantitative Charts:** 100% mathematically accurate deterministic **Vector SVG Charts** (`bar`, `horizontalBar`, `line`, `donut`) rendered from verified paper data with clean typography and source attribution (`chart-svg.ts`).
      - **Architecture & Process Diagrams:** Reasoning-driven diagrams generated by **Nano Banana Pro** (`gemini-3-pro-image`).
      - **Infographics & Editorial Photography:** Generated by **Nano Banana 3** with automatic fallback to `gemini-3.1-flash-image`.
-  5. **Background Audio Summary Pre-Warming:** Automatically synthesizes an instant executive summary briefing so tapping **Listen** starts immediately with zero lag and zero prompt leak.
+  6. **Background Audio Summary Pre-Warming:** Automatically synthesizes an instant executive summary briefing so tapping **Listen** starts immediately with zero lag and zero prompt leak.
 - **5 Selectable Publication Design Styles** (with visual style thumbnails in Settings & inline style chooser):
   - **Editorial Executive:** Warm charcoal headers, burnished amber (`#B45309`), editorial serif headlines, magazine hero aesthetic.
   - **Strategy Consulting:** Deep navy (`#0F2942`), electric cobalt accents, structured KPI grids, partner-deck sharpness.
@@ -99,13 +109,19 @@ Start with fast grounded search (`Brief`, `Deep Dive`, or `Compare` modes), then
 
 ---
 
-## 4. Executive Google Slides Studio v2 (Nano Banana + Vision QA Powered)
+## 4. Executive Google Slides Studio v3 (Presentation Narrative Engine v3 + Vision QA)
 
-Turn any completed **White Paper** — or even a standard **Research Brief** — into a boardroom-grade, editable native **Google Slides** presentation saved straight to your Google Drive in one tap (or via Live Voice):
+Turn any completed **White Paper** — or even a standard **Research Brief** or raw voice prompt — into a boardroom-grade, **100% native editable Google Slides** presentation saved straight to your Google Drive in one tap (or via Live Companion), retaining native Google Slides API layouts + 2400px SVG vector charts + selective Nano Banana artwork (never full-slide rasterization):
 
 - **Works Immediately with Narrow `drive.file` Scope:** Uses Google Slides API v1 (`slides.googleapis.com`) authorized under your existing `drive.file` OAuth scope — zero extra re-login or broad Drive permissions required.
-- **4 Narrative Deck Modes:** Pick the exact storytelling style inline on the Slides card (or ask Live Voice): **`Strategy Deck`** (11–13 slides, full McKinsey SCQA arc), **`Executive Brief`** (8–10 slides, concise boardroom memo), **`Keynote Visual`** (10–12 slides, Apple/TED breathing room), or **`Technical Deep-Dive`** (11–13 slides, architecture & benchmarks).
-- **Two-Pass SCQA Architect + Editorial Critic (`gemini-3.1-pro-preview` + `gemini-3.8-flash`):** Pass 1 builds an answer-first SCQA story arc and a unified **Visual Art Bible**; Pass 2 runs a ruthless editorial audit that checks horizontal title logic, trims word bloat into native **Speaker Notes**, eliminates repeated metrics and consecutive duplicate layouts, and guarantees dark visual breather pacing.
+- **Presentation Narrative Engine v3 (`narrative-engine.ts` + `slides-studio.ts`):**
+  - **13 Canonical Narrative Arcs:** Automatic LLM arc selection + deterministic beat allocation across **`Learning Journey`**, **`Data Storytelling`**, **`Problem–Solution`**, **`What Is → What Could Be`**, **`The Reveal`**, **`Case Study`**, **`PARL`**, **`Roadmap / Future-State`**, **`Conflict–Struggle–Resolution`**, **`Converging Ideas`**, **`Three-Act`**, **`Hero's Journey`**, and **`Hero's Journey for Change`**.
+  - **7 Structured Audience Personas × 3 Goals (`Inform`, `Persuade`, `Inspire`):** Tailors vocabulary, assumed concepts, intensity curves, and copy discipline across **`Executives`**, **`Investors`**, **`Government & Policy`**, **`Customers & General Public`**, **`Colleagues & Cross-Functional Teams`**, **`Students & Educators`**, and **`Technical Experts & Architects`**.
+  - **Waterfill Markdown Section Budgeting & Numeric Grounding Gate:** Proportionally budgets every source section (`waterfillMarkdownSections`) so late sections are never clipped, and validates projected slide metrics/charts against extracted source statistics (`_paper_numbers` / `findUngroundedSlideNumbers`) to prevent ungrounded numbers.
+  - **Deterministic Layout-Variety & KPI Promotion Normalizer:** Prevents consecutive layout repeats, enforces bullet/density caps, promotes key metrics cleanly, and keeps internal production notes out of audience-visible slide text (`detectAudienceCopyLeaks`).
+  - **6-Dimension Editorial Review → Surgical `slideIndex`-Patch Revision:** Audits the draft storyboard across **`briefFit`**, **`story`**, **`substance`**, **`economy`**, **`visualPlan`**, and **`delivery`**, applying targeted `slideIndex`-scoped patches rather than rewriting the whole deck.
+  - **5 One-Tap Narrative Critique Presets (`POST /api/research/reports/:id/google-slides/critique`):** Run instant structured critiques on any deck — **`Stress-Test Objections`**, **`Throughline Check`**, **`Belief-Shift Map`**, **`Sharper Cold Open`**, and **`Speaking Timing`** — complete with one-tap **Apply to Slides** refinement.
+- **4 Deck Modes:** Pick the pacing preset inline on the Slides card (or ask Live Companion): **`Strategy Deck`**, **`Executive Brief`**, **`Keynote Visual`**, or **`Technical Deep-Dive`**.
 - **15 Distinct Pixel-Exact Widescreen 16:9 Layouts (`720 × 405 pt`):**
   1. `cover` — Edge-to-edge full-bleed `3:4` Nano Banana 3 right hero panel, sleek vertical accent seam, bold display headline, and metadata bar.
   2. `executive_summary` — Elevated thesis card with inset accent ribbon + 3–4 elevated KPI cards with oversized colored figures.
@@ -128,13 +144,20 @@ Turn any completed **White Paper** — or even a standard **Research Brief** —
 
 ---
 
-## 5. Full-Paper Studio Audiobook (M4A) & Google Docs Export
+## 5. Full-Paper Studio Audiobook & 2-Host Podcast (M4A), Infographic Studio, Google Sheets & Docs
 
-### Full-Paper M4A Audiobook Studio
-- **Complete Chapter Narration:** Splits Title, Subtitle, Executive Abstract, Key Figures, and every `##` section into naturally paced chunks (scrubbing Markdown syntax, figure paths, and bracketed citations so narration sounds like a real human podcast/audiobook with zero prompt leak).
-- **Parallel Gemini TTS + Seamless Stitching:** Synthesizes chunks in parallel via `gemini-3.8-flash-tts` in your selected voice, parses RIFF/WAV subchunks cleanly, inserts chapter pauses, and encodes fast-start **64 kbps mono AAC M4A** via `ffmpeg`.
+### Full-Paper M4A Audiobook & 2-Host Podcast Studio
+- **Audiobook or 2-Host Podcast Format Switch:** Switch seamlessly between single-voice **Audiobook** narration and a **2-Host Podcast** (`Host` + a contrasting Gemini TTS `Cohost`) across **6 podcast styles** — **`Conversational`**, **`Educational`**, **`Interview`**, **`Storytelling`**, **`Debate`**, and **`Newscast`**.
+- **Strict TTS Scrubbing:** Splits Title, Subtitle, Executive Abstract, Key Figures, and every `##` section (or generates multi-turn Host/Cohost dialogue), strictly scrubbing Markdown syntax, raw URLs, `[N]` citations, LaTeX math, figure paths, and stage directions so every second sounds like natural spoken audio with zero prompt leak.
+- **Parallel Gemini TTS + Seamless Stitching:** Synthesizes chunks or dialogue turns in parallel via `gemini-3.8-flash-tts`, parses RIFF/WAV subchunks cleanly, inserts natural turn/chapter pauses, and encodes fast-start **64 kbps mono AAC M4A** via `ffmpeg`.
 - **Resilient Large-Blob Storage:** Writes audio blobs using independent 350 KB Firestore chunk documents (zero `WriteBatch` transaction size limits) or optional Google Cloud Storage (`RESEARCH_STORAGE_BUCKET`), with paginated chunk streaming on download.
 - **In-App Player & Offline Device Download:** Play/pause, skip ±15s, cycle playback speed (`1×`, `1.25×`, `1.5×`, `2×`), and export the `.m4a` file directly to Apple Files, AirDrop, or podcasts/audio players.
+
+### Infographic Studio — Portrait `3:4` & Landscape `16:9`
+- **First-Class Visual Artifact:** Generate publication-grade infographics right alongside White Papers, Google Slides, Google Sheets, Google Docs, and Audio/Podcasts.
+- **Portrait (`3:4`) & Landscape (`16:9`) Orientations:** Create mobile/poster-ready **Portrait (`3:4`)** or widescreen executive **Landscape (`16:9`)** infographics from any **White Paper**, **Research Brief**, **Today `+` Quick Add**, **Voice Capture** (*"create a landscape infographic on..."*), or **Live Companion** (`create_infographic` & `refine_infographic`).
+- **Grounded Planning + Nano Banana Pro Rendering:** Plans structured sections, verified metrics, and source attribution grounded in live research before rendering in high resolution with **Nano Banana Pro** (`gemini-3-pro-image`).
+- **Lightbox, Sharing, Drive Backup & In-Place Refinement:** Inspect in a fullscreen zoomable lightbox, **Save to Photos** or **Share**, enable optional automatic backup into **`Meeker Infographics`** in Google Drive, and refine copy, visual emphasis, style, or switch orientations in place.
 
 ### Executive Google Sheets Studio (Data Research → Multi-Tab Formulas)
 - **Standalone Data Research or One-Tap Report Export:** Ask Live Voice (*"Find me the top 2026 electric SUVs with range and pricing and make a Google Sheet of it"*), toggle **Build Google Sheet from Data** inside Today's Quick Add → Research sheet, or tap **Create Google Sheet** inside any White Paper / Research Brief.
@@ -214,7 +237,7 @@ Turn any completed **White Paper** — or even a standard **Research Brief** —
 ### Custom Brand Kit & Deck Templates (`Settings → Brand Kit`)
 - **Cross-Device Synced Identity:** Configure your **Brand Name**, **Primary**, **Accent**, and **Canvas Background** hex colors (with curated presets like *Executive Navy*, *Warm Editorial*, *Midnight Tech*, *Forest Sage*, and native iOS `ColorPicker`), **Typography Pairing** (`Editorial Serif`, `Consulting Sans`, `Technical Mono`, `Minimal Swiss`), **Default Deck Mode**, and an optional **Brand Logo** (`PhotosPicker`, auto-downscaled ≤ 256px PNG with strict server-side PNG/JPEG magic-byte validation).
 - **Live Mini Slide Preview:** Instant live preview card in Settings showing how your colors, typography, colophon, and logo compose onto a 16:9 slide.
-- **Unified Rendering Everywhere:** Automatically styles **Google Slides Studio v2** (theme palette, font pairing, colophon, and cover logo), **White Paper HTML / PDF** exports, and **SVG Vector Charts**.
+- **Unified Rendering Everywhere:** Automatically styles **Google Slides Studio v3** (theme palette, font pairing, colophon, and cover logo), **Infographic Studio** (`3:4` & `16:9`), **White Paper HTML / PDF** exports, and **SVG Vector Charts**.
 
 ### Shareable Interactive Web Reader (`/r/:token` & `/r/:token/audio`)
 - **Opt-In Private-by-Default Sharing:** Reports remain 100% owner-private until you tap **Create Shareable Link** inside `ResearchReportSheet`. Generates a 256-bit cryptographically random revocable token (`1–90` day expiry; instant 1-tap **Revoke** invalidates the link immediately).

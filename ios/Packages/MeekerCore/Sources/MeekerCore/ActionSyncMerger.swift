@@ -479,11 +479,14 @@ public enum ActionSyncMerger {
             if item.hasCompletedGoogleSheet || item.isGeneratingGoogleSheet {
                 artifactKeywords.append("sheet sheets spreadsheet table")
             }
+            if item.hasCompletedInfographic || item.isGeneratingInfographic {
+                artifactKeywords.append("infographic poster visual chart")
+            }
             if item.hasCompletedGoogleDoc {
                 artifactKeywords.append("docs doc google")
             }
             if item.hasCompletedFullAudio || item.isGeneratingFullAudio {
-                artifactKeywords.append("audio audiobook")
+                artifactKeywords.append("audio audiobook podcast")
             }
             let haystack = [
                 item.title,
@@ -612,13 +615,19 @@ public enum ActionSyncMerger {
         if target.googleSheetStatus == nil { target.googleSheetStatus = fallback.googleSheetStatus }
         if target.googleSheetProgress == nil { target.googleSheetProgress = fallback.googleSheetProgress }
         if target.googleSheetTabCount == nil { target.googleSheetTabCount = fallback.googleSheetTabCount }
+        if target.infographicStatus == nil { target.infographicStatus = fallback.infographicStatus }
+        if target.infographicProgress == nil { target.infographicProgress = fallback.infographicProgress }
+        if target.infographicOrientation == nil { target.infographicOrientation = fallback.infographicOrientation }
+        if target.infographicDriveUrl == nil { target.infographicDriveUrl = fallback.infographicDriveUrl }
         if target.fullAudioStatus == nil { target.fullAudioStatus = fallback.fullAudioStatus }
         if target.fullAudioProgress == nil { target.fullAudioProgress = fallback.fullAudioProgress }
         if target.fullAudioDurationSeconds == nil { target.fullAudioDurationSeconds = fallback.fullAudioDurationSeconds }
+        if target.fullAudioFormat == nil { target.fullAudioFormat = fallback.fullAudioFormat }
         if target.suggestedReminderListId == nil { target.suggestedReminderListId = fallback.suggestedReminderListId }
         if target.suggestedReminderListName == nil { target.suggestedReminderListName = fallback.suggestedReminderListName }
         if target.requestedArtifact == nil { target.requestedArtifact = fallback.requestedArtifact }
         if target.requestedSlideCount == nil { target.requestedSlideCount = fallback.requestedSlideCount }
+        if target.requestedInfographicOrientation == nil { target.requestedInfographicOrientation = fallback.requestedInfographicOrientation }
         if target.deliverableAudience == nil { target.deliverableAudience = fallback.deliverableAudience }
         if target.deliverableInstructions == nil { target.deliverableInstructions = fallback.deliverableInstructions }
     }

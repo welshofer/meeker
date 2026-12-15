@@ -16,6 +16,7 @@ import type { GoogleGenAI } from "@google/genai";
 import type {
   BrandKit,
   ReportStyle,
+  SlideCritiquePreset,
   SlideDeckMode,
   WhitePaperAssetBlob,
   WhitePaperReport,
@@ -67,6 +68,25 @@ import {
 } from "./decisions";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { emitUserSyncEvent } from "./sync-events";
+import {
+  AUDIENCE_COPY_STANDARD,
+  DEFINITION_FIDELITY_STANDARD,
+  EDITORIAL_DIMENSIONS,
+  GOAL_PROFILES,
+  NARRATIVE_VISUAL_SUPPORT_STANDARD,
+  assignBeatsToSlides,
+  computeEditorialHealthSummary,
+  detectAudienceCopyLeaks,
+  enforceLayoutVarietyAndNormalize,
+  estimateDeckTiming,
+  extractPaperNumbers,
+  findUngroundedSlideNumbers,
+  formatBeatPlanForPrompt,
+  selectNarrativeArc,
+  waterfillMarkdownSections,
+  type EditorialDimension,
+  type NarrativeValence,
+} from "./narrative-engine";
 
 const execFileAsync = promisify(execFile);
 
@@ -513,6 +533,12 @@ export interface SlideSpec {
   processSteps?: SlideProcessStep[];
   visual?: SlideVisualDirective;
   speakerNotes: string;
+  beatIndex?: number;
+  beatName?: string;
+  purpose?: string;
+  intent?: string;
+  expectedIntensity?: number;
+  expectedValence?: NarrativeValence;
 }
 
 export type PresentationTone = "educational" | "general" | "executive";
@@ -523,6 +549,12 @@ export interface DeckStoryboard {
   deckMode: SlideDeckMode;
   audienceTone?: PresentationTone;
   visualArtBible: string;
+  narrativeArcId?: string;
+  narrativeArcName?: string;
+  narrativeArcReasoning?: string;
+  audiencePersona?: string;
+  presentationGoal?: string;
+  editorialScoreSummary?: string;
   slides: SlideSpec[];
 }
 
@@ -1243,6 +1275,25 @@ async function sendSlidesBatches(
   }
 }
 
+function buildReportNumberSource(
+  report: Pick<WhitePaperReport, "title" | "subtitle" | "abstract" | "markdown" | "keyMetrics">,
+): string {
+  const metricsText = (report.keyMetrics || [])
+    .map(m => `${m.value} ${m.label} ${m.note || ""}`)
+    .join("\n");
+  return [report.title, report.subtitle || "", report.abstract, metricsText, report.markdown]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function extractMarkdownSectionHeadings(markdown: string): string[] {
+  return String(markdown || "")
+    .split("\n")
+    .map(line => line.match(/^##\s+(.+)$/)?.[1]?.trim())
+    .filter((h): h is string => Boolean(h))
+    .slice(0, 12);
+}
+
 export function normalizeDeckStoryboard(
   raw: any,
   report: WhitePaperReport,
@@ -1267,10 +1318,25 @@ export function normalizeDeckStoryboard(
     raw?.visualArtBible
       || `Cohesive ${theme.name} architectural editorial aesthetic; crisp studio lighting, refined ${theme.accentHex} accents, calm generous negative space, museum-grade finish.`,
   ).slice(0, 420);
+  const narrativeArcId = typeof raw?.narrativeArcId === "string" && raw.narrativeArcId.trim()
+    ? raw.narrativeArcId.trim().slice(0, 60)
+    : undefined;
+  const narrativeArcName = typeof raw?.narrativeArcName === "string" && raw.narrativeArcName.trim()
+    ? stripMd(raw.narrativeArcName).slice(0, 80)
+    : undefined;
+  const narrativeArcReasoning = typeof raw?.narrativeArcReasoning === "string" && raw.narrativeArcReasoning.trim()
+    ? stripMd(raw.narrativeArcReasoning).slice(0, 280)
+    : undefined;
+  const audiencePersona = typeof raw?.audiencePersona === "string" && raw.audiencePersona.trim()
+    ? stripMd(raw.audiencePersona).slice(0, 60)
+    : undefined;
+  const presentationGoal = typeof raw?.presentationGoal === "string" && raw.presentationGoal.trim()
+    ? stripMd(raw.presentationGoal).slice(0, 40)
+    : undefined;
 
   const existingIds = new Set(report.assets.map(a => a.id));
   const rawSlides: any[] = Array.isArray(raw?.slides) ? raw.slides : [];
-  const slides: SlideSpec[] = [];
+  let slides: SlideSpec[] = [];
   const maxSlidesAllowed = effectiveTarget
     ? Math.min(30, Math.max(effectiveTarget, modeMeta.maxSlides))
     : Math.max(modeMeta.maxSlides, 15);
@@ -1301,7 +1367,8 @@ export function normalizeDeckStoryboard(
       }
     }
 
-    const bullets = normalizeBulletsList(s.bullets, layout === "big_stat_spotlight" ? 3 : 4);
+    // Parse up to 10 bullets so enforceLayoutVarietyAndNormalize can spill overflow cleanly into speakerNotes
+    const bullets = normalizeBulletsList(s.bullets, 10);
 
     const metrics: SlideMetric[] | undefined = Array.isArray(s.metrics)
       ? s.metrics
@@ -1388,7 +1455,8 @@ export function normalizeDeckStoryboard(
     }
 
     let matrix: SlideMatrixSpec | undefined;
-    if (s.matrix && typeof s.matrix === "object" && Array.isArray(s.matrix.quadrants) && s.matrix.quadrants.length >= 4) {
+    if (s.matrix && typeof s.matrix === "object" && Array.isArray(s.matrix.quadrants) && s.matrix.quadrants.length >= 1) {
+      // Preserve 1..4 quadrants here so enforceLayoutVarietyAndNormalize salvages malformed (<4) matrices cleanly
       const quadrants = s.matrix.quadrants.slice(0, 4).map((q: any, qIdx: number) => ({
         title: stripMd(q?.title || `Quadrant ${qIdx + 1}`).slice(0, 40),
         body: stripMd(q?.body || "").slice(0, 130),
@@ -1463,6 +1531,20 @@ export function normalizeDeckStoryboard(
       }
     }
 
+    const rawBeatIdx = Number(s.beatIndex);
+    const beatIndex = Number.isInteger(rawBeatIdx) && rawBeatIdx >= -1 && rawBeatIdx <= 20 ? rawBeatIdx : undefined;
+    const beatName = s.beatName ? stripMd(s.beatName).slice(0, 64) : undefined;
+    const purpose = s.purpose ? stripMd(s.purpose).slice(0, 180) : undefined;
+    const intent = s.intent ? stripMd(s.intent).slice(0, 120) : undefined;
+    const rawIntensity = Number(s.expectedIntensity);
+    const expectedIntensity = Number.isFinite(rawIntensity)
+      ? Math.max(0, Math.min(1, Number(rawIntensity.toFixed(2))))
+      : undefined;
+    const expectedValence: NarrativeValence | undefined =
+      s.expectedValence === "negative" || s.expectedValence === "neutral" || s.expectedValence === "positive"
+        ? s.expectedValence
+        : undefined;
+
     slides.push({
       id: `s${String(slides.length + 1).padStart(2, "0")}`,
       layout,
@@ -1482,6 +1564,12 @@ export function normalizeDeckStoryboard(
       processSteps,
       visual,
       speakerNotes: stripMd(s.speakerNotes || `Present key findings for ${title}.`).slice(0, 1_500),
+      ...(beatIndex !== undefined ? { beatIndex } : {}),
+      ...(beatName ? { beatName } : {}),
+      ...(purpose ? { purpose } : {}),
+      ...(intent ? { intent } : {}),
+      ...(expectedIntensity !== undefined ? { expectedIntensity } : {}),
+      ...(expectedValence ? { expectedValence } : {}),
     });
   }
 
@@ -1509,7 +1597,46 @@ export function normalizeDeckStoryboard(
     });
   }
 
-  // Ensure every full_visual_showcase slide ALWAYS has a visual directive (so Slide 6 can NEVER be blank!)
+  // Ensure a closing slide caps the deck (without exceeding an explicit targetSlideCount)
+  if (slides[slides.length - 1]?.layout !== "closing_takeaways") {
+    const closingSlide: SlideSpec = {
+      id: `s${String(slides.length + 1).padStart(2, "0")}`,
+      layout: "closing_takeaways",
+      eyebrow: resolvedTone === "educational" ? "SYNTHESIS & KEY TAKEAWAYS" : "SYNTHESIS & NEXT STEPS",
+      title: "Key Takeaways & Verified Sources",
+      bullets: [
+        { lead: "Core Thesis", body: stripMd(report.abstract).slice(0, 145) || deckSubtitle },
+        { lead: "Key Evidence", body: "Ground decisions and understanding in the verified quantitative data presented across this deck." },
+        { lead: "Further Reading", body: "Explore the verified primary sources linked alongside this presentation for deeper study." },
+      ],
+      speakerNotes: "Thank you for your attention. Here are the three core takeaways and verified sources to anchor our discussion.",
+    };
+    if (effectiveTarget && slides.length >= effectiveTarget) {
+      slides[effectiveTarget - 1] = closingSlide;
+      slides.length = effectiveTarget;
+    } else {
+      slides.push(closingSlide);
+    }
+  }
+
+  // Always enforce deterministic layout variety, malformed-matrix salvage, numeric bullet promotion,
+  // section-divider capping (<= 3), dominance capping, and overflow bullet spilling into speakerNotes!
+  const shaped = enforceLayoutVarietyAndNormalize(slides, { maxBullets: 4, maxSectionDividers: 3 });
+  slides = shaped.slides;
+
+  // Enforce big_stat_spotlight 3-bullet visual ceiling while spilling any 4th bullet into speakerNotes
+  for (const s of slides) {
+    if (s.layout === "big_stat_spotlight" && s.bullets && s.bullets.length > 3) {
+      const overflow = s.bullets.slice(3);
+      s.bullets = s.bullets.slice(0, 3);
+      const extra = overflow.map(b => (b.lead ? `${b.lead} — ${b.body}` : b.body)).join("; ");
+      if (extra) {
+        s.speakerNotes = `${s.speakerNotes} Additional detail: ${extra}.`.slice(0, 1_500);
+      }
+    }
+  }
+
+  // Ensure every full_visual_showcase slide ALWAYS has a visual directive (so visual slides can NEVER be blank!)
   for (const s of slides) {
     if (s.layout === "full_visual_showcase" && !s.visual) {
       s.visual = {
@@ -1574,34 +1701,28 @@ export function normalizeDeckStoryboard(
     }
   }
 
-  // Ensure a closing slide caps the deck (without exceeding an explicit targetSlideCount)
-  if (slides[slides.length - 1]?.layout !== "closing_takeaways") {
-    const closingSlide: SlideSpec = {
-      id: `s${String(slides.length + 1).padStart(2, "0")}`,
-      layout: "closing_takeaways",
-      eyebrow: resolvedTone === "educational" ? "SYNTHESIS & KEY TAKEAWAYS" : "SYNTHESIS & NEXT STEPS",
-      title: "Key Takeaways & Verified Sources",
-      bullets: [
-        { lead: "Core Thesis", body: stripMd(report.abstract).slice(0, 145) || deckSubtitle },
-        { lead: "Key Evidence", body: "Ground decisions and understanding in the verified quantitative data presented across this deck." },
-        { lead: "Further Reading", body: "Explore the verified primary sources linked alongside this presentation for deeper study." },
-      ],
-      speakerNotes: "Thank you for your attention. Here are the three core takeaways and verified sources to anchor our discussion.",
-    };
-    if (effectiveTarget && slides.length >= effectiveTarget) {
-      slides[effectiveTarget - 1] = closingSlide;
-      slides.length = effectiveTarget;
-    } else {
-      slides.push(closingSlide);
-    }
-  }
-
   // Re-index clean deterministic slide IDs (`slide_01`..`slide_30`)
   slides.forEach((s, idx) => {
     s.id = `slide_${String(idx + 1).padStart(2, "0")}`;
   });
 
-  return { deckTitle, deckSubtitle, deckMode, audienceTone: resolvedTone, visualArtBible, slides };
+  const paperNumbers = extractPaperNumbers(buildReportNumberSource(report));
+  const health = computeEditorialHealthSummary(slides, paperNumbers);
+
+  return {
+    deckTitle,
+    deckSubtitle,
+    deckMode,
+    audienceTone: resolvedTone,
+    visualArtBible,
+    ...(narrativeArcId ? { narrativeArcId } : {}),
+    ...(narrativeArcName ? { narrativeArcName } : {}),
+    ...(narrativeArcReasoning ? { narrativeArcReasoning } : {}),
+    ...(audiencePersona ? { audiencePersona } : {}),
+    ...(presentationGoal ? { presentationGoal } : {}),
+    editorialScoreSummary: health.summary,
+    slides,
+  };
 }
 
 interface StoryboardCustomization {
@@ -1622,12 +1743,34 @@ async function planPresentationStoryboard(
   const modeMeta = SLIDE_DECK_MODE_META[deckMode];
   const dateCtx = getCurrentDateContext();
   const targetCount = clampTargetSlideCount(custom.targetSlideCount);
+  const plannedSlideCount = targetCount ?? Math.round((modeMeta.minSlides + modeMeta.maxSlides) / 2);
   const tone = detectPresentationTone(custom.audience, custom.instructions, report.query || report.title, deckMode);
   const slideTargetLabel = targetCount ? `EXACTLY ${targetCount} slides` : `${modeMeta.slideRange} slides`;
   const nanoTargetLabel = targetCount && targetCount >= 20 ? "5–7 Nano Banana visuals" : targetCount && targetCount >= 15 ? "4–5 Nano Banana visuals" : "3–4 Nano Banana visuals";
   const chartTargetLabel = targetCount && targetCount >= 18 ? "4–6 crisp quantitative charts" : "1–2 crisp quantitative charts";
+
+  // Wave 1 Narrative Engine: Select Canonical Narrative Arc + Audience Persona + Presentation Goal + Beat Allocation
+  const sectionHeadings = extractMarkdownSectionHeadings(report.markdown);
+  const arcSelection = await selectNarrativeArc({
+    ai,
+    topic: report.title || report.query,
+    abstract: report.abstract,
+    audience: custom.audience,
+    instructions: custom.instructions,
+    deckMode,
+    slideCount: plannedSlideCount,
+    sectionHeadings,
+  });
+  const selectedArc = arcSelection.arc;
+  const persona = arcSelection.persona;
+  const goalProfile = GOAL_PROFILES[arcSelection.goal];
+  const beatAssignments = assignBeatsToSlides(plannedSlideCount, selectedArc);
+  const beatPlanText = formatBeatPlanForPrompt(plannedSlideCount, selectedArc);
+  // Waterfill section budgeting guarantees late Conclusions / Mitigations / Roadmaps are NEVER chopped off!
+  const budgetedResearchMarkdown = waterfillMarkdownSections(report.markdown, 26_000);
+
   const chapterGuidance = targetCount && targetCount >= 16
-    ? `\n- **MULTI-CHAPTER ARC (${targetCount} SLIDES)**: Organize this ${targetCount}-slide deck into 3–4 distinct thematic chapters separated by dark \`section_divider\` slides (sectionNumber "01", "02", "03", "04"). Do NOT prefix divider titles with "Act 01:" or "Part 1:" (the giant 01 number is already shown!) and make each divider's \`eyebrow\` a thematic category (e.g., "PHYSICAL MECHANISMS", "REGIONAL IMPACTS", "SOLUTIONS & POLICY"), NOT "ACT 01". Every slide MUST advance a unique sub-point with zero filler or repetition.`
+    ? `\n- **MULTI-CHAPTER ARC (${targetCount} SLIDES)**: Use at most 3 dark \`section_divider\` slides (sectionNumber "01", "02", "03") to pace the deck's major narrative transitions cleanly. Do NOT prefix divider titles with "Act 01:" or "Part 1:" (the giant 01 number is already shown!) and make each divider's \`eyebrow\` a thematic category (e.g., "PHYSICAL MECHANISMS", "REGIONAL IMPACTS", "SOLUTIONS & POLICY"), NOT "ACT 01". Every slide MUST advance a unique sub-point with zero filler or repetition.`
     : "";
   const audienceBlock = custom.audience?.trim()
     ? `\nTARGET AUDIENCE (CRITICAL — TUNE VOCABULARY, EXAMPLES, & ENGAGEMENT DIRECTLY TO THIS GROUP): ${custom.audience.trim()}`
@@ -1643,7 +1786,7 @@ Transform this verified ${dateCtx.currentYear} research material into a GORGEOUS
       ? `You are a Principal Editorial Presentation Designer (The Economist / National Geographic / Apple Keynote).
 Transform this verified ${dateCtx.currentYear} research material into a GORGEOUS, PUBLICATION-GRADE **${slideTargetLabel} Google Slides presentation** using clear answer-first storytelling, rich visual rhythm across 15 layouts, accurate quantitative charts, and a unified visual art style.`
       : `You are a Principal Presentation Designer and McKinsey / Apple Keynote Editorial Director.
-Transform this research material into a GORGEOUS, PUBLICATION-GRADE **${slideTargetLabel} Google Slides deck** (${modeMeta.name} mode) using the **SCQA Pyramid Principle**, rich visual rhythm across 15 layouts, bespoke quantitative charts, and a unified **Nano Banana Visual Art Bible**.`;
+Transform this research material into a GORGEOUS, PUBLICATION-GRADE **${slideTargetLabel} Google Slides deck** (${modeMeta.name} mode) structured by the selected **Canonical Narrative Arc**, rich visual rhythm across 15 layouts, bespoke quantitative charts, and a unified **Nano Banana Visual Art Bible**.`;
 
   const toneGuardrails = tone === "educational"
     ? `\n6. **AUDIENCE-AUTHENTIC VOICE (ZERO CORPORATE JARGON)**:
@@ -1676,6 +1819,31 @@ TOPIC TITLE: ${report.title}
 SUBTITLE: ${report.subtitle || ""}
 ABSTRACT: ${report.abstract}
 
+SELECTED NARRATIVE ARC: ${selectedArc.name} (${selectedArc.id})
+- Premise: ${selectedArc.premise}
+- Arc Crafting Hint: ${selectedArc.llmHint}
+- Selection Rationale: ${arcSelection.reasoning}
+
+AUDIENCE PERSONA & GOAL PROFILE:
+- Persona: ${persona.name} (${persona.description})
+- Voice Directive: ${persona.voiceDirective}
+- Preferred Vocabulary: ${persona.preferredTerms.join(", ")}
+- Strictly Avoid Terms: ${persona.avoidTerms.join(", ")}
+- Assumed Concepts: ${persona.assumedConcepts.join(", ")}
+- Concepts Needing Plain Explanation: ${persona.needsExplanation.join(", ")}
+- Peak Emotional Intensity Cap: ${persona.peakIntensity}
+- Presentation Goal: ${goalProfile.name} — ${goalProfile.directive}
+- Closing Rule: ${goalProfile.closingRule}
+
+BEAT-BY-BEAT SLIDE ALLOCATION PLAN (FOLLOW THIS PROGRESSION MONOTONICALLY):
+${beatPlanText}
+
+${AUDIENCE_COPY_STANDARD}
+
+${NARRATIVE_VISUAL_SUPPORT_STANDARD}
+
+${DEFINITION_FIDELITY_STANDARD}
+
 KEY METRICS:
 ${kpiBlock}
 
@@ -1685,15 +1853,16 @@ ${sourcesHint}
 EXISTING WHITE PAPER VISUAL ASSETS (reuse exact SVG data charts via source="existing_asset" where appropriate!):
 ${existingAssetInventory}
 
-FULL RESEARCH CONTENT:
-${report.markdown.slice(0, 24_000)}
+FULL RESEARCH CONTENT (WATERFILL-BUDGETED ACROSS ALL SECTIONS):
+${budgetedResearchMarkdown}
 
 DESIGN & STORYTELLING RULES (STRICT — FOLLOW EVERY ONE):
-1. **CLEAR HORIZONTAL LOGIC & EXACT LENGTH (${slideTargetLabel})**:
+1. **CLEAR HORIZONTAL LOGIC, BEAT PROGRESSION & EXACT LENGTH (${slideTargetLabel})**:
    - Produce **${slideTargetLabel}** (Slide 1 is \`cover\`, final slide is \`closing_takeaways\`).${chapterGuidance}
+   - Populate \`beatName\`, \`purpose\`, \`expectedIntensity\` (0.0–1.0), and \`expectedValence\` ("negative" | "neutral" | "positive") on EVERY slide following the beat plan above.
    - Reading ONLY your slide titles from Slide 1 to the end must tell the ENTIRE story!
    - Every content slide title MUST be a crisp **action headline** (<= 68 chars, stating the conclusion — NEVER passive labels like "Overview").
-   - NEVER repeat the exact same layout on consecutive slides!
+   - NEVER repeat the exact same layout on consecutive slides, and keep \`section_divider\` <= 3 total!
    - Include dark visual breathers mid-deck (\`section_divider\` OR \`quote_insight\`) to create magazine pacing.
 2. **USE OUR FULL 15-LAYOUT TOOLKIT** (pick the highest-signal layout for each point!):
    - \`cover\`: Slide 1 hero cover (full-bleed right dark-backdrop artwork with \`aspectRatio: "3:4"\`; prompt MUST specify deep dark ${theme.darkBgHex} background — NO white/cream background!).
@@ -1701,7 +1870,7 @@ DESIGN & STORYTELLING RULES (STRICT — FOLLOW EVERY ONE):
    - \`big_stat_spotlight\`: ONE show-stopping hero stat (\`metrics: [{ value, label, note }]\` with 1 killer stat + 2–3 sharp "Why It Matters" bullets + optional callout).
    - \`two_column_contrast\`: Side-by-side comparison via \`contrast: { leftTitle, leftTag, leftPoints, rightTitle, rightTag, rightPoints }\`. Keep \`leftTag\` & \`rightTag\` ultra-short (1–3 words, <= 18 chars so they NEVER truncate!).
    - \`quote_insight\`: Dramatic dark breathing-room **Key Insight Spotlight** via \`quote: { quote, attribution, role, context, isVerbatimQuote }\`. CRITICAL: NEVER fabricate or paraphrase a fake quote! Set \`isVerbatimQuote: false\` when writing a sharp synthesis thesis (and attribute the grounded institution/report finding honestly, e.g. "IPCC AR6 Synthesis Report"), and set \`isVerbatimQuote: true\` ONLY if quoting a real verbatim sentence from the research!
-   - \`two_by_two_matrix\`: Clear 2×2 framework via \`matrix: { xAxisLabel, xLowLabel, xHighLabel, yAxisLabel, yLowLabel, yHighLabel, quadrants[4], highlightIndex }\`. Keep every quadrant \`tag\` ultra-short (1–2 words, <= 14 chars, e.g., "Top Priority", "Quick Win", "High Cost", "Low Impact") so pill badges NEVER clip!
+   - \`two_by_two_matrix\`: Clear 2×2 framework via \`matrix: { xAxisLabel, xLowLabel, xHighLabel, yAxisLabel, yLowLabel, yHighLabel, quadrants[4], highlightIndex }\`. MUST supply EXACTLY 4 quadrants. Keep every quadrant \`tag\` ultra-short (1–2 words, <= 14 chars, e.g., "Top Priority", "Quick Win", "High Cost", "Low Impact") so pill badges NEVER clip!
    - \`process_chevron_flow\`: 4–5 step physical mechanism, lifecycle, or system pipeline via \`processSteps: [{ step, title, body, metric }]\`.
    - \`split_visual_right\` / \`split_visual_left\`: Crisp bullets paired with a bespoke \`render_chart\` quantitative chart, \`existing_asset\` chart, or editorial artwork.
    - \`full_visual_showcase\`: Center-stage 16:9 Nano Banana Pro conceptual diagram OR flagship \`render_chart\` (e.g., waterfall bridge or multi-series trend line) + dark takeaway banner. ALWAYS also provide 2–3 backup \`bullets\` or a crisp \`subtitle\` as safety content!
@@ -1710,10 +1879,11 @@ DESIGN & STORYTELLING RULES (STRICT — FOLLOW EVERY ONE):
    - \`section_divider\`: Dramatic dark chapter break with full-bleed right dark-backdrop ambient artwork (\`aspectRatio: "3:4"\`, deep ${theme.darkBgHex} background — NO white/cream background!).
    - \`recommendations_roadmap\`: 3–4 phased timeline/pathway cards with phase, horizon, title, 2–3 crisp actions, impact badge.
    - \`closing_takeaways\`: Final slide with 3 decisive takeaways (paired automatically with clickable Verified Sources).
-3. **ZERO WALLS OF TEXT & ZERO INTERNAL BRANDING**:
-   - Bullets: max ${modeMeta.maxBulletsPerSlide} per slide; each bullet has a 2–4 word \`lead\` and ultra-tight \`body\` (<= ${modeMeta.maxBulletWords} words). Push nuance, scientific mechanisms, relatable classroom examples, and caveats into \`speakerNotes\`!
+3. **ZERO WALLS OF TEXT, ZERO INVENTED NUMBERS & ZERO INTERNAL BRANDING**:
+   - Bullets: max ${modeMeta.maxBulletsPerSlide} per slide; each bullet has a 2–4 word \`lead\` and ultra-tight \`body\` (<= ${modeMeta.maxBulletWords} words). Push nuance, scientific mechanisms, relatable examples, and caveats into \`speakerNotes\`!
+   - EVERY statistic, percentage, dollar figure, or chart value MUST come directly from the verified research text above — NEVER fabricate numbers!
    - NEVER repeat the same headline statistic on two different slides.
-   - NEVER put "Nano Banana" or internal tool names in \`caption\` or \`sourceNote\`! Only put real external data citations (e.g., "Source: NOAA Global Monitoring Lab, 2026") in \`sourceNote\`.
+   - NEVER put "Nano Banana", meta-commentary ("this slide shows", "in this deck"), or internal tool names in visible slide fields! Only put real external data citations (e.g., "Source: NOAA Global Monitoring Lab, 2026") in \`sourceNote\`.
 4. **UNIFIED VISUAL ART BIBLE + ACCURATE DATA CHARTS**:
    - Author ONE \`visualArtBible\` (1–2 sentences) defining illustration medium, palette harmony, and lighting style. Do NOT lock \`visualArtBible\` to a white/cream background because dark cover/divider slides need rich dark ${theme.darkBgHex} backdrops while light slides use ${theme.canvasBgHex}!
    - Commission **${nanoTargetLabel}** (\`source: "generate_nano_banana"\`):
@@ -1733,6 +1903,11 @@ Return ONLY valid JSON matching this schema:
   "slides": [
     {
       "layout": "cover | executive_summary | big_stat_spotlight | two_column_contrast | quote_insight | two_by_two_matrix | process_chevron_flow | section_divider | split_visual_right | split_visual_left | full_visual_showcase | three_pillars | comparison_table | recommendations_roadmap | closing_takeaways",
+      "beatName": "Exact beat name from the beat plan above",
+      "purpose": "Concise 1-sentence communicative job of this slide in the arc",
+      "intent": "Optional short rhetorical intent (e.g. quantify stakes, prove mechanism)",
+      "expectedIntensity": 0.65,
+      "expectedValence": "negative | neutral | positive",
       "eyebrow": "SHORT UPPERCASE TAG",
       "title": "Action headline stating the slide takeaway (<= 68 chars)",
       "subtitle": "Optional concise subheadline",
@@ -1811,13 +1986,420 @@ Return ONLY valid JSON matching this schema:
     parsed = await tryPlan(WHITEPAPER_FAST_MODEL);
   }
 
-  return normalizeDeckStoryboard(parsed, report, style, deckMode, targetCount, tone);
+  const normalized = normalizeDeckStoryboard(
+    {
+      ...parsed,
+      narrativeArcId: selectedArc.id,
+      narrativeArcName: selectedArc.name,
+      narrativeArcReasoning: arcSelection.reasoning,
+      audiencePersona: persona.name,
+      presentationGoal: arcSelection.goal,
+    },
+    report,
+    style,
+    deckMode,
+    targetCount,
+    tone,
+  );
+
+  // Backfill any missing per-slide beat metadata deterministically from the allocated arc beats
+  const finalAssignments =
+    normalized.slides.length === beatAssignments.length
+      ? beatAssignments
+      : assignBeatsToSlides(normalized.slides.length, selectedArc);
+  normalized.slides.forEach((slide, idx) => {
+    const assigned = finalAssignments[idx];
+    if (!assigned) return;
+    if (slide.beatIndex === undefined) slide.beatIndex = assigned.beatIndex;
+    if (!slide.beatName) slide.beatName = assigned.beatName;
+    if (!slide.purpose) slide.purpose = assigned.purpose;
+    if (slide.expectedIntensity === undefined) slide.expectedIntensity = assigned.targetIntensity;
+    if (!slide.expectedValence) slide.expectedValence = assigned.targetValence;
+  });
+
+  console.log(
+    `[slides-studio] Storyboard planned: arc="${selectedArc.name}" (${arcSelection.source}), persona="${persona.id}", goal="${arcSelection.goal}", slides=${normalized.slides.length}`,
+  );
+  return normalized;
+}
+
+// ---- 4b. Two-Phase 6-Dimension Editorial Review → Surgical Slide Patch ----
+
+interface EditorialReviewIssue {
+  slideIndex: number;
+  dimension: EditorialDimension;
+  severity: "critical" | "major" | "minor";
+  repairRequired: boolean;
+  issue: string;
+  fix: string;
+}
+
+interface StoryboardEditorialReview {
+  dimensions: Record<EditorialDimension, { status: "pass" | "revise"; evidence: string }>;
+  issues: EditorialReviewIssue[];
+  repairSlideIndices: number[];
+}
+
+async function reviewPresentationStoryboard(
+  ai: GoogleGenAI,
+  draft: DeckStoryboard,
+  report: WhitePaperReport,
+  custom: StoryboardCustomization = {},
+): Promise<StoryboardEditorialReview> {
+  const paperNumbers = extractPaperNumbers(buildReportNumberSource(report));
+  const copyLeaks = detectAudienceCopyLeaks(draft.slides);
+  const ungrounded = findUngroundedSlideNumbers(draft.slides, paperNumbers);
+  const timing = estimateDeckTiming(draft.slides);
+
+  const deterministicIssues: EditorialReviewIssue[] = [];
+  for (const leak of copyLeaks) {
+    deterministicIssues.push({
+      slideIndex: leak.slideIndex,
+      dimension: "briefFit",
+      severity: "critical",
+      repairRequired: true,
+      issue: `Audience-visible ${leak.field} leaks internal/meta copy ("${leak.matchedText}"): "${leak.excerpt}"`,
+      fix: `Rewrite ${leak.field} into direct, audience-facing subject copy with zero meta-commentary, placeholders, or internal tool names.`,
+    });
+  }
+
+  // Group ungrounded numbers by slideIndex so each flagged slide gets one crisp consolidated repair directive
+  const ungroundedBySlide = new Map<number, string[]>();
+  for (const finding of ungrounded) {
+    const list = ungroundedBySlide.get(finding.slideIndex) || [];
+    if (list.length < 4 && !list.includes(finding.token)) {
+      list.push(finding.token);
+      ungroundedBySlide.set(finding.slideIndex, list);
+    }
+  }
+  for (const [slideIndex, tokens] of ungroundedBySlide) {
+    deterministicIssues.push({
+      slideIndex,
+      dimension: "substance",
+      severity: "major",
+      repairRequired: true,
+      issue: `Slide ${slideIndex + 1} contains numeric figure(s) not grounded in the research text: ${tokens.join(", ")}.`,
+      fix: `Replace ungrounded figure(s) (${tokens.join(", ")}) with exact verified numbers from the source research, or express the point qualitatively without invented statistics.`,
+    });
+  }
+
+  const defaultDims = Object.fromEntries(
+    EDITORIAL_DIMENSIONS.map(d => [d, { status: "pass" as const, evidence: "No major issues flagged." }]),
+  ) as Record<EditorialDimension, { status: "pass" | "revise"; evidence: string }>;
+
+  const compactSlides = draft.slides.map((s, slideIndex) => ({
+    slideIndex,
+    slideNumber: slideIndex + 1,
+    layout: s.layout,
+    beatName: s.beatName,
+    purpose: s.purpose,
+    title: s.title,
+    subtitle: s.subtitle,
+    callout: s.callout,
+    bullets: s.bullets,
+    metrics: s.metrics,
+    pillars: s.pillars,
+    table: s.table ? { headers: s.table.headers, rowCount: s.table.rows.length } : undefined,
+    contrast: s.contrast ? { leftTitle: s.contrast.leftTitle, leftTag: s.contrast.leftTag, rightTitle: s.contrast.rightTitle, rightTag: s.contrast.rightTag } : undefined,
+    quote: s.quote,
+    matrix: s.matrix ? { xAxisLabel: s.matrix.xAxisLabel, yAxisLabel: s.matrix.yAxisLabel, quadrantCount: s.matrix.quadrants.length } : undefined,
+    processSteps: s.processSteps?.map(st => ({ step: st.step, title: st.title, metric: st.metric })),
+    roadmap: s.roadmap?.map(r => ({ phase: r.phase, horizon: r.horizon, title: r.title })),
+    visual: s.visual
+      ? {
+          source: s.visual.source,
+          chartKind: s.visual.chartSpec?.kind,
+          chartTitle: s.visual.chartSpec?.title,
+          caption: s.visual.caption,
+          sourceNote: s.visual.sourceNote,
+        }
+      : undefined,
+    speakerNotesPreview: s.speakerNotes.slice(0, 260),
+    estimatedSeconds: timing.perSlideSeconds[slideIndex],
+  }));
+
+  const modeMeta = SLIDE_DECK_MODE_META[draft.deckMode];
+  const reviewPrompt = `You are a Principal Editorial Director auditing a draft Google Slides storyboard across 6 strict editorial dimensions:
+- briefFit: Matches requested audience (${custom.audience || draft.audiencePersona || draft.audienceTone || "general"}), goal (${draft.presentationGoal || "inform"}), voice purity (zero corporate clichés in educational decks), and brief requirements.
+- story: Reading titles 1..N tells a coherent, causal narrative following "${draft.narrativeArcName || "selected arc"}" with strong opening promise and closing insight.
+- substance: Every slide earns its place with verified evidence, concrete mechanisms, explicit baselines/years, and accurate definitions (no fabricated quotes or unsupported stats).
+- economy: Zero walls of text (<= ${modeMeta.maxBulletsPerSlide} crisp bullets, <= ${modeMeta.maxBulletWords} words/bullet), zero redundant title/subtitle/bullet repetition, zero repeated headline metrics across slides.
+- visualPlan: Layouts match content shape, dark cover/divider prompts use dark backgrounds, tables have 4–5 rows + callout, pill tags <= 14 chars, and explanatory slides visibly illustrate their spoken point.
+- delivery: Natural 3–5 sentence speakerNotes that add explanation/transitions (not reading slides back), balanced pacing (~${timing.totalMinutes} min estimated; dense slides: ${timing.denseSlideIndices.map(i => i + 1).join(", ") || "none"}).
+
+${AUDIENCE_COPY_STANDARD}
+
+${NARRATIVE_VISUAL_SUPPORT_STANDARD}
+
+${DEFINITION_FIDELITY_STANDARD}
+
+DRAFT STORYBOARD OUTLINE (${draft.slides.length} slides):
+${JSON.stringify(compactSlides)}
+
+GROUNDED RESEARCH EXCERPTS (WATERFILLED):
+${waterfillMarkdownSections(report.markdown, 10_000)}
+
+RULES:
+- Flag ONLY genuine, concrete defects with exact 0-based \`slideIndex\` (0 to ${draft.slides.length - 1}).
+- Set \`repairRequired: true\` ONLY for critical/major issues that materially hurt clarity, grounding, audience voice, visual support, or horizontal logic. Do NOT nitpick or invent quotas — passing a strong deck is encouraged!
+- Return at most 8 actionable issues.
+
+Return ONLY valid JSON:
+{
+  "dimensions": {
+    "briefFit": { "status": "pass | revise", "evidence": "Concise evidence" },
+    "story": { "status": "pass | revise", "evidence": "Concise evidence" },
+    "substance": { "status": "pass | revise", "evidence": "Concise evidence" },
+    "economy": { "status": "pass | revise", "evidence": "Concise evidence" },
+    "visualPlan": { "status": "pass | revise", "evidence": "Concise evidence" },
+    "delivery": { "status": "pass | revise", "evidence": "Concise evidence" }
+  },
+  "issues": [
+    {
+      "slideIndex": 2,
+      "dimension": "briefFit | story | substance | economy | visualPlan | delivery",
+      "severity": "critical | major | minor",
+      "repairRequired": true,
+      "issue": "Specific concrete defect on this slide",
+      "fix": "Concrete surgical edit instruction for this slide"
+    }
+  ]
+}`;
+
+  const llmIssues: EditorialReviewIssue[] = [];
+  const dimensions = { ...defaultDims };
+
+  try {
+    const res = await ai.models.generateContent({
+      model: WHITEPAPER_FAST_MODEL,
+      contents: reviewPrompt,
+      config: {
+        responseMimeType: "application/json",
+        temperature: 0.15,
+        maxOutputTokens: 4_096,
+      },
+    });
+    const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+    if (parsed?.dimensions && typeof parsed.dimensions === "object") {
+      for (const dim of EDITORIAL_DIMENSIONS) {
+        const entry = parsed.dimensions[dim];
+        if (entry && typeof entry === "object") {
+          dimensions[dim] = {
+            status: entry.status === "revise" ? "revise" : "pass",
+            evidence: stripMd(entry.evidence || "Reviewed.").slice(0, 220),
+          };
+        }
+      }
+    }
+    if (Array.isArray(parsed?.issues)) {
+      for (const rawIssue of parsed.issues.slice(0, 10)) {
+        const slideIndex = Number(rawIssue?.slideIndex);
+        if (!Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex >= draft.slides.length) continue;
+        const dim: EditorialDimension = (EDITORIAL_DIMENSIONS as readonly string[]).includes(rawIssue?.dimension)
+          ? (rawIssue.dimension as EditorialDimension)
+          : "economy";
+        const severity: "critical" | "major" | "minor" =
+          rawIssue?.severity === "critical" || rawIssue?.severity === "major" ? rawIssue.severity : "minor";
+        const issueText = stripMd(rawIssue?.issue || "").slice(0, 240);
+        const fixText = stripMd(rawIssue?.fix || "").slice(0, 260);
+        if (!issueText || !fixText) continue;
+        llmIssues.push({
+          slideIndex,
+          dimension: dim,
+          severity,
+          repairRequired: rawIssue?.repairRequired === true || severity === "critical",
+          issue: issueText,
+          fix: fixText,
+        });
+      }
+    }
+  } catch (err: any) {
+    console.warn("[slides-studio] Editorial review LLM pass fell back to deterministic audit:", err?.message || err);
+  }
+
+  // Merge deterministic findings (always repairRequired) + LLM findings
+  const mergedIssues = [...deterministicIssues, ...llmIssues];
+  if (copyLeaks.length > 0) {
+    dimensions.briefFit = {
+      status: "revise",
+      evidence: `${copyLeaks.length} audience-copy leak(s) detected deterministically.`,
+    };
+  }
+  if (ungroundedBySlide.size > 0) {
+    dimensions.substance = {
+      status: "revise",
+      evidence: `Ungrounded numeric token(s) detected on ${ungroundedBySlide.size} slide(s).`,
+    };
+  }
+
+  // Prioritize slides with critical/major deterministic or LLM repairRequired findings (max 8 slides patched per pass)
+  const priorityBySlide = new Map<number, number>();
+  for (const item of mergedIssues) {
+    if (!item.repairRequired) continue;
+    const weight = item.severity === "critical" ? 3 : item.severity === "major" ? 2 : 1;
+    priorityBySlide.set(item.slideIndex, (priorityBySlide.get(item.slideIndex) ?? 0) + weight);
+  }
+  const repairSlideIndices = Array.from(priorityBySlide.entries())
+    .sort((a, b) => b[1] - a[1] || a[0] - b[0])
+    .slice(0, 8)
+    .map(([idx]) => idx)
+    .sort((a, b) => a - b);
+
+  return { dimensions, issues: mergedIssues, repairSlideIndices };
+}
+
+async function revisePresentationStoryboard(
+  ai: GoogleGenAI,
+  draft: DeckStoryboard,
+  review: StoryboardEditorialReview,
+  report: WhitePaperReport,
+  style: ReportStyle,
+  custom: StoryboardCustomization = {},
+): Promise<DeckStoryboard> {
+  if (review.repairSlideIndices.length === 0) {
+    return draft;
+  }
+
+  const targetCount = clampTargetSlideCount(custom.targetSlideCount);
+  const tone = draft.audienceTone || detectPresentationTone(custom.audience, custom.instructions, report.query || report.title, draft.deckMode);
+  const modeMeta = SLIDE_DECK_MODE_META[draft.deckMode];
+  const allowedIndices = new Set(review.repairSlideIndices);
+
+  const deckOutline = draft.slides.map((s, idx) => ({
+    slideIndex: idx,
+    slideNumber: idx + 1,
+    layout: s.layout,
+    beatName: s.beatName,
+    title: s.title,
+  }));
+
+  const flaggedPayload = review.repairSlideIndices.map(slideIndex => ({
+    slideIndex,
+    slideNumber: slideIndex + 1,
+    currentSlide: draft.slides[slideIndex],
+    requiredFixes: review.issues
+      .filter(i => i.slideIndex === slideIndex && i.repairRequired)
+      .map(i => ({ dimension: i.dimension, severity: i.severity, issue: i.issue, fix: i.fix })),
+  }));
+
+  const prompt = `You are a Principal Presentation Editor applying SURGICAL SLIDE-LEVEL REPAIRS to ONLY the flagged slides below.
+Untouched slides, deck slide count (${draft.slides.length}), narrative arc ("${draft.narrativeArcName || "selected arc"}"), and Visual Art Bible MUST remain completely intact!
+
+VISUAL ART BIBLE (KEEP COHESIVE):
+${draft.visualArtBible}
+
+DECK MODE & VOICE:
+- Mode: ${modeMeta.name} (${draft.deckMode}) — max ${modeMeta.maxBulletsPerSlide} bullets/slide, max ${modeMeta.maxBulletWords} words/bullet
+- Audience: ${custom.audience || draft.audiencePersona || tone} (Goal: ${draft.presentationGoal || "inform"})
+- ${tone === "educational" ? "Strictly educational university-lecture voice — ZERO corporate buzzwords." : "Sharp publication-grade editorial tone."}
+
+${AUDIENCE_COPY_STANDARD}
+
+${DEFINITION_FIDELITY_STANDARD}
+
+FULL DECK OUTLINE (FOR CONTINUITY & AVOIDING DUPLICATE LAYOUTS/STATS):
+${JSON.stringify(deckOutline)}
+
+FLAGGED SLIDES REQUIRING SURGICAL PATCHES (PATCH ONLY THESE slideIndex VALUES):
+${JSON.stringify(flaggedPayload)}
+
+VERIFIED RESEARCH CONTEXT (USE ONLY NUMBERS GROUNDED HERE):
+${waterfillMarkdownSections(report.markdown, 14_000)}
+
+RULES:
+1. Return ONLY \`{ "changes": [ { "slideIndex": <int>, "slide": { ...complete repaired SlideSpec } } ] }\` for the flagged indices: [${review.repairSlideIndices.join(", ")}].
+2. Keep slide 0 as \`cover\` and slide ${draft.slides.length - 1} as \`closing_takeaways\` if included.
+3. Preserve valid \`visual\` blocks unless fixing a broken chart, missing visual support, or dark-background prompt. Never emit "Nano Banana" in captions/sourceNotes.
+4. Preserve \`beatIndex\`, \`beatName\`, \`purpose\`, \`expectedIntensity\`, and \`expectedValence\` on every patched slide.
+5. Every numeric statistic or chart value MUST match the verified research context above.
+
+Return ONLY valid JSON:
+{
+  "changes": [
+    {
+      "slideIndex": 0,
+      "slide": { ... }
+    }
+  ]
+}`;
+
+  const tryRevise = async (model: string) => {
+    const res = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        temperature: 0.2,
+        maxOutputTokens: 16_384,
+      },
+    });
+    return JSON.parse(cleanJsonString(res.text || "{}"));
+  };
+
+  let parsed: any = null;
+  for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
+    try {
+      parsed = await tryRevise(model);
+      if (Array.isArray(parsed?.changes)) break;
+    } catch (err: any) {
+      console.warn(`[slides-studio] Surgical revision (${model}) failed:`, err?.message || err);
+    }
+  }
+
+  if (!Array.isArray(parsed?.changes) || parsed.changes.length === 0) {
+    return draft;
+  }
+
+  const mergedSlides = draft.slides.map(s => ({ ...s }));
+  const seen = new Set<number>();
+  let appliedCount = 0;
+
+  for (const change of parsed.changes) {
+    const idx = Number(change?.slideIndex);
+    if (!Number.isInteger(idx) || !allowedIndices.has(idx) || seen.has(idx)) continue;
+    const nextSlide = change?.slide;
+    if (!nextSlide || typeof nextSlide !== "object") continue;
+    const prev = mergedSlides[idx];
+    // Preserve bookend layout invariants
+    const safeLayout =
+      idx === 0
+        ? "cover"
+        : idx === mergedSlides.length - 1
+          ? "closing_takeaways"
+          : nextSlide.layout || prev.layout;
+    mergedSlides[idx] = {
+      ...prev,
+      ...nextSlide,
+      layout: safeLayout,
+      beatIndex: nextSlide.beatIndex ?? prev.beatIndex,
+      beatName: nextSlide.beatName || prev.beatName,
+      purpose: nextSlide.purpose || prev.purpose,
+      expectedIntensity: nextSlide.expectedIntensity ?? prev.expectedIntensity,
+      expectedValence: nextSlide.expectedValence || prev.expectedValence,
+    };
+    seen.add(idx);
+    appliedCount += 1;
+  }
+
+  if (appliedCount === 0) return draft;
+
+  return normalizeDeckStoryboard(
+    {
+      ...draft,
+      slides: mergedSlides,
+    },
+    report,
+    style,
+    draft.deckMode,
+    targetCount ?? draft.slides.length,
+    tone,
+  );
 }
 
 /**
- * Pass 2: Fast Brutal Editorial Critic (Gemini Flash).
- * Audits horizontal title logic, trims text bloat into speakerNotes, eliminates consecutive
- * identical layouts & repeated headline metrics, enforces audience voice, and preserves valid visuals.
+ * Pass 2: Two-Phase 6-Dimension Editorial Review → Surgical slideIndex-Patch Revision.
+ * Replaces blind full-deck rewrites: audits briefFit/story/substance/economy/visualPlan/delivery
+ * + deterministic copy-leak & numeric-grounding checks, then patches ONLY flagged slides.
  */
 async function critiqueAndRefineStoryboard(
   ai: GoogleGenAI,
@@ -1826,50 +2408,25 @@ async function critiqueAndRefineStoryboard(
   style: ReportStyle,
   custom: StoryboardCustomization = {},
 ): Promise<DeckStoryboard> {
-  const modeMeta = SLIDE_DECK_MODE_META[draft.deckMode];
-  const targetCount = clampTargetSlideCount(custom.targetSlideCount);
-  const tone = draft.audienceTone || detectPresentationTone(custom.audience, custom.instructions, report.query || report.title, draft.deckMode);
-  const slideTargetDesc = targetCount ? `EXACTLY ${targetCount} slides (DO NOT drop slides below ${targetCount}!)` : `${modeMeta.slideRange} slides`;
-  const audienceLine = custom.audience?.trim() ? `\nTARGET AUDIENCE: ${custom.audience.trim()} — keep tone engaging, clear, and factual for this audience.` : "";
-  const toneAuditRule = tone === "educational"
-    ? "\n6. **Audience Voice Purity (Educational)**: Strip EVERY corporate/consulting buzzword (\"capital allocation\", \"capture value\", \"strategic leadership\", \"boardroom\", \"corporate disclosure\", \"90-day pilot\") and rewrite in clear, vivid, factual university-lecture prose! Keep pill tags (`leftTag`, `rightTag`, quadrant `tag`) <= 14 chars so zero tags truncate."
-    : "\n6. **Tight Pill Tags & Authentic Quotes**: Keep all pill tags (`leftTag`, `rightTag`, quadrant `tag`) <= 14 chars so zero pills truncate, strip any \"Nano Banana\" branding from `sourceNote`, and set `quote.isVerbatimQuote: false` unless it is a genuine verbatim quote.";
-
-  const prompt = `You are a ruthless Senior Presentation Editor reviewing a draft Google Slides storyboard before visual production.
-
-DECK MODE: ${modeMeta.name} (${draft.deckMode}) — target ${slideTargetDesc}, max ${modeMeta.maxBulletsPerSlide} bullets per slide, max ${modeMeta.maxBulletWords} words per bullet body.${audienceLine}
-
-AUDIT & FIX THESE SIX QUALITY DEFECTS IN ONE SURGICAL PASS:
-1. **Horizontal Title Logic & Slide Count**: Preserve ALL ${draft.slides.length} slides (do NOT collapse a ${targetCount ?? draft.slides.length}-slide deck!). Rewrite any vague topic label ("Market Overview", "Key Metrics", "Overview") into a decisive, quantified action title (<= 68 chars) that states the slide's takeaway. On \`section_divider\` slides, remove redundant "Act 01:" / "Part 1:" title prefixes.
-2. **Word-Count Diet + Rich Speaker Notes**: Ruthlessly cut fluff from on-slide bullets, pillars, quadrants, and callouts so every slide breathes cleanly at projection scale! Move all trimmed detail, explanations, and relatable examples into rich 3–5 sentence \`speakerNotes\`.
-3. **Zero Consecutive Duplicate Layouts & Visual Rhythm**: Ensure NO two consecutive slides share the same \`layout\`, and preserve dark breather slides (\`quote_insight\` or \`section_divider\`). Ensure every \`comparison_table\` has 4–5 rows and a bottom \`callout\`.
-4. **Zero Repeated Metrics & Accurate Charts**: Never repeat the exact same headline metric on two slides. Verify every \`render_chart\` has non-zero numeric values (and whole percentages summing to ~100 for \`donut\` with \`unit: "%"\`).
-5. **Preserve Valid Assets & Dark-Slide Prompts**: Keep valid \`visual\` blocks intact (especially on \`cover\` and \`full_visual_showcase\`). Ensure \`cover\` and \`section_divider\` prompts specify a deep dark background (NEVER white/cream paper!). NEVER invent fake statistics or fake quotes!${toneAuditRule}
-
-DRAFT STORYBOARD JSON:
-${JSON.stringify(draft)}
-
-Return ONLY the refined storyboard as valid JSON with the exact same schema.`;
-
   try {
-    const res = await ai.models.generateContent({
-      model: WHITEPAPER_FAST_MODEL,
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        temperature: 0.2,
-        maxOutputTokens: targetCount && targetCount >= 15 ? 32_768 : 16_384,
-      },
-    });
-    const refinedRaw = JSON.parse(cleanJsonString(res.text || "{}"));
-    const minAccepted = targetCount ? Math.max(5, targetCount - 2) : Math.max(5, draft.slides.length - 3);
-    if (Array.isArray(refinedRaw?.slides) && refinedRaw.slides.length >= minAccepted) {
-      return normalizeDeckStoryboard(refinedRaw, report, style, draft.deckMode, targetCount, tone);
+    const review = await reviewPresentationStoryboard(ai, draft, report, custom);
+    const revisedDims = EDITORIAL_DIMENSIONS.filter(d => review.dimensions[d]?.status === "revise");
+    if (review.repairSlideIndices.length === 0) {
+      console.log(
+        `[slides-studio] Editorial review passed cleanly (6/6 dimensions, ${draft.slides.length} slides; ${draft.editorialScoreSummary || ""})`,
+      );
+      return draft;
     }
+
+    const patched = await revisePresentationStoryboard(ai, draft, review, report, style, custom);
+    console.log(
+      `[slides-studio] Editorial review flagged [${revisedDims.join(", ") || "targeted"}] -> surgically patched ${review.repairSlideIndices.length}/${draft.slides.length} slide(s); ${patched.editorialScoreSummary || ""}`,
+    );
+    return patched;
   } catch (err: any) {
-    console.warn("[slides-studio] Editorial critic pass skipped (keeping Pass 1 storyboard):", err?.message || err);
+    console.warn("[slides-studio] Two-phase editorial review/revision skipped (keeping Pass 1 storyboard):", err?.message || err);
+    return draft;
   }
-  return draft;
 }
 
 /**
@@ -1903,15 +2460,15 @@ USER'S REFINEMENT REQUEST (EXECUTE EVERY SINGLE CHANGE ACCURATELY):
 RULES:
 1. **Surgical Fidelity**: Preserve slides the user did NOT ask to change! Apply the user's requested edits cleanly (splitting dense slides, converting text slides into charts/visuals, adding new slides at the requested position, updating tone/data, tightening bullets, or revising speaker notes).
 2. **Slide Count**: ${explicitTarget ? `Target EXACTLY ${explicitTarget} slides.` : "Keep the deck length natural for the requested additions/removals (within 5–30 slides, keeping Slide 1 as `cover` and final slide as `closing_takeaways`)."}
-3. **15-Layout Toolkit & Zero Broken Charts**: Follow the exact same JSON schema and rules — zero consecutive duplicate layouts, pill tags <= 14 chars, 4–5 rows on \`comparison_table\` with a bottom \`callout\`, dark background prompts on \`cover\`/\`section_divider\`, whole percentages on \`donut\`, non-zero values on every \`render_chart\`, and ZERO "Nano Banana" branding in captions/sourceNotes.
+3. **15-Layout Toolkit & Zero Broken Charts**: Follow the exact same JSON schema and rules — zero consecutive duplicate layouts, <= 3 \`section_divider\` slides, pill tags <= 14 chars, 4–5 rows on \`comparison_table\` with a bottom \`callout\`, dark background prompts on \`cover\`/\`section_divider\`, whole percentages on \`donut\`, non-zero values on every \`render_chart\`, and ZERO "Nano Banana" branding or meta-commentary ("this slide shows") in visible copy.
 4. **Audience Voice (${tone})**: ${tone === "educational" ? "Keep clear, factual, engaging university-lecture tone with ZERO corporate jargon." : "Keep sharp executive publication tone."}
-5. **Fresh Grounded Evidence**: Incorporate verified facts from the research context below wherever the user asked for new topics, comparisons, or updated metrics.
+5. **Fresh Grounded Evidence**: Incorporate ONLY verified facts and numbers from the research context below wherever the user asked for new topics, comparisons, or updated metrics.
 
 EXISTING STORYBOARD JSON (1-based \`slideNumber\` matches what the user sees in Google Slides):
 ${JSON.stringify(indexedExisting).slice(0, 32_000)}
 
-GROUNDED RESEARCH CONTEXT & LATEST SUPPLEMENTAL FINDINGS:
-${report.markdown.slice(0, 14_000)}
+GROUNDED RESEARCH CONTEXT & LATEST SUPPLEMENTAL FINDINGS (WATERFILLED):
+${waterfillMarkdownSections(report.markdown, 16_000)}
 
 Return ONLY the complete updated storyboard as valid JSON matching the exact same schema (omit the helper \`slideNumber\` field).`;
 
@@ -1926,7 +2483,21 @@ Return ONLY the complete updated storyboard as valid JSON matching the exact sam
       const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
       if (Array.isArray(parsed?.slides) && parsed.slides.length >= 4) {
         const nextCount = explicitTarget ?? Math.min(30, Math.max(5, parsed.slides.length));
-        return normalizeDeckStoryboard(parsed, report, style, existing.deckMode, nextCount, tone);
+        return normalizeDeckStoryboard(
+          {
+            ...parsed,
+            narrativeArcId: parsed.narrativeArcId || existing.narrativeArcId,
+            narrativeArcName: parsed.narrativeArcName || existing.narrativeArcName,
+            narrativeArcReasoning: parsed.narrativeArcReasoning || existing.narrativeArcReasoning,
+            audiencePersona: parsed.audiencePersona || existing.audiencePersona,
+            presentationGoal: parsed.presentationGoal || existing.presentationGoal,
+          },
+          report,
+          style,
+          existing.deckMode,
+          nextCount,
+          tone,
+        );
       }
     } catch (err: any) {
       console.warn(`[slides-studio] Refinement architect ${model} failed:`, err?.message || err);
@@ -5044,6 +5615,11 @@ async function runGoogleSlidesPipeline(opts: {
         "illustrating",
         `Creating ${visualCountPlanned} Nano Banana visuals & 2400px data charts...`,
         28,
+        {
+          narrativeArcName: storyboard.narrativeArcName,
+          narrativeArcReasoning: storyboard.narrativeArcReasoning,
+          editorialScoreSummary: storyboard.editorialScoreSummary,
+        },
       ))
     ) {
       return;
@@ -5262,13 +5838,16 @@ async function runGoogleSlidesPipeline(opts: {
         googleSlidesCount: totalSlides,
         googleSlidesVisualCount: embeddedVisualCount,
         googleSlidesQaFixes: qaFixes,
+        narrativeArcName: storyboard.narrativeArcName,
+        narrativeArcReasoning: storyboard.narrativeArcReasoning,
+        editorialScoreSummary: storyboard.editorialScoreSummary,
         googleSlidesError: undefined,
         exportedToSlidesAt: now,
       },
     );
 
     console.log(
-      `[slides-studio] ${updatedInPlace ? "Refined in-place" : "Created"} Google Slides "${safeDeckTitle}" (${presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, mode=${deckMode}, style=${style}, qaFixes=${qaFixes})`,
+      `[slides-studio] ${updatedInPlace ? "Refined in-place" : "Created"} Google Slides "${safeDeckTitle}" (${presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, mode=${deckMode}, style=${style}, qaFixes=${qaFixes}, arc="${storyboard.narrativeArcName || "default"}")`,
     );
     notifyUserJobCompletePush(store, userId, {
       title: updatedInPlace ? "Google Slides Updated" : "Google Slides Deck Ready",
@@ -5292,6 +5871,393 @@ async function runGoogleSlidesPipeline(opts: {
       await Promise.all(tokensToClean.map(t => store.deleteEphemeralSlideMediaToken(t).catch(() => {})));
     }
   }
+}
+
+// ---- 8b. Targeted On-Demand Slide Deck Critique Presets --------------------
+
+export interface SlideCritiqueFinding {
+  slideNumber?: number;
+  severity: "high" | "medium" | "low";
+  dimension: string;
+  issue: string;
+  suggestion: string;
+}
+
+export interface SlideCritiqueResult {
+  preset: SlideCritiquePreset;
+  headline: string;
+  summary: string;
+  estimatedMinutes: number;
+  narrativeArcName?: string;
+  findings: SlideCritiqueFinding[];
+  suggestedRefinementPrompt: string;
+}
+
+const CRITIQUE_PRESET_META: Record<
+  SlideCritiquePreset,
+  { label: string; focus: string; defaultRefinement: string }
+> = {
+  counter_narrative: {
+    label: "Counter-Narrative Red Team",
+    focus:
+      "Act as a sharp, fair skeptic in the room. Identify the deck's weakest assumptions, unaddressed counter-arguments, missing risks or tradeoffs, one-sided comparisons, and any overconfident claims that need honest caveats or stronger proof.",
+    defaultRefinement:
+      "Strengthen the deck against skeptical pushback: add explicit tradeoff caveats, address the strongest counter-argument directly, and ground every bold claim with verified baselines.",
+  },
+  throughline: {
+    label: "Throughline & Horizontal Logic",
+    focus:
+      "Audit horizontal logic by reading ONLY the slide titles from Slide 1 to the end. Flag passive topic labels ('Overview', 'Background'), broken causal jumps between consecutive slides, redundant slides that don't advance the narrative arc, and weak transitions in speakerNotes.",
+    defaultRefinement:
+      "Tighten the horizontal throughline: rewrite passive titles into decisive causal action headlines, smooth beat-to-beat transitions in speaker notes, and eliminate redundant points.",
+  },
+  belief_shift: {
+    label: "Belief Shift & Audience Persuasion",
+    focus:
+      "Evaluate whether the deck starts from the audience's current mental model, builds credible tension and proof, and lands a memorable shift in understanding or conviction by the closing slide. Flag missed opportunities for concrete contrast, human-scale consequences, or clearer closing synthesis.",
+    defaultRefinement:
+      "Sharpen the belief shift: anchor the opening in the audience's starting assumption, amplify the contrast between current reality and the key insight, and make the closing takeaways concrete and memorable.",
+  },
+  cold_open: {
+    label: "Cold Open & First-3-Slides Hook",
+    focus:
+      "Audit Slides 1–3 ruthlessly for immediate hook strength, clarity of stakes, and elimination of throat-clearing. Flag generic covers, buried conclusions, slow setup before the core question appears, and weak opening speaker notes.",
+    defaultRefinement:
+      "Upgrade Slides 1–3 for a sharper cold open: open with a concrete hook and unmistakable stakes, lead with the core thesis immediately, and tighten the opening speaker notes.",
+  },
+  timing: {
+    label: "Pacing, Density & Delivery Timing",
+    focus:
+      "Audit pacing, spoken duration, on-slide word density, and breather cadence. Flag overloaded slides that will stall delivery or overwhelm viewers at projection scale, recommend exact bullets to move into speakerNotes, and suggest where to trim or split to hit a crisp delivery rhythm.",
+    defaultRefinement:
+      "Tighten pacing and visual breathing room: trim dense slides to <= 3 concise bullets, push nuance into speaker notes, and streamline slow transitions for a crisp delivery cadence.",
+  },
+};
+
+function synthesizeLightweightStoryboardFromReport(report: WhitePaperReport): DeckStoryboard {
+  const mode = normalizeSlideDeckMode(report.googleSlidesMode);
+  const style = normalizeReportStyle(report.googleSlidesStyle || report.style);
+  const slides: SlideSpec[] = [
+    {
+      id: "slide_01",
+      layout: "cover",
+      title: stripMd(report.googleSlidesTitle || report.title || report.query || "Presentation").slice(0, 110),
+      subtitle: stripMd(report.subtitle || report.abstract).slice(0, 180),
+      speakerNotes: `Welcome everyone. Today we examine ${report.title}.`,
+    },
+  ];
+
+  if (report.keyMetrics && report.keyMetrics.length > 0) {
+    slides.push({
+      id: "slide_02",
+      layout: "executive_summary",
+      title: stripMd(report.abstract.split(/[.!?]/)[0] || report.title).slice(0, 110),
+      callout: stripMd(report.abstract).slice(0, 210),
+      metrics: report.keyMetrics.slice(0, 4).map(m => ({
+        value: stripMd(m.value).slice(0, 20),
+        label: stripMd(m.label).slice(0, 44),
+        note: m.note ? stripMd(m.note).slice(0, 72) : undefined,
+      })),
+      speakerNotes: stripMd(report.abstract).slice(0, 600),
+    });
+  }
+
+  const mdSections = String(report.markdown || "")
+    .split(/\n(?=##\s+)/)
+    .map(block => block.trim())
+    .filter(Boolean);
+
+  for (const block of mdSections.slice(0, 8)) {
+    const lines = block.split("\n");
+    const headingMatch = lines[0]?.match(/^##\s+(.+)$/);
+    const heading = stripMd(headingMatch ? headingMatch[1] : report.title).slice(0, 96);
+    const bodyText = stripMd((headingMatch ? lines.slice(1) : lines).join(" "));
+    if (!bodyText) continue;
+    const sentences = bodyText
+      .split(/(?<=[.!?])\s+/)
+      .map(s => s.trim())
+      .filter(s => s.length >= 16);
+    const bullets: SlideBullet[] = sentences.slice(0, 3).map((sent, idx) => ({
+      lead: `Point ${idx + 1}`,
+      body: sent.slice(0, 150),
+    }));
+    slides.push({
+      id: `slide_${String(slides.length + 1).padStart(2, "0")}`,
+      layout: slides.length % 2 === 0 ? "split_visual_right" : "split_visual_left",
+      title: heading,
+      bullets: bullets.length > 0 ? bullets : [{ lead: "Overview", body: bodyText.slice(0, 150) }],
+      speakerNotes: bodyText.slice(0, 800),
+    });
+  }
+
+  slides.push({
+    id: `slide_${String(slides.length + 1).padStart(2, "0")}`,
+    layout: "closing_takeaways",
+    title: "Key Takeaways & Verified Sources",
+    bullets: [
+      { lead: "Core Thesis", body: stripMd(report.abstract).slice(0, 145) || stripMd(report.title) },
+    ],
+    speakerNotes: "Thank you for joining. Let us open the floor for discussion.",
+  });
+
+  return normalizeDeckStoryboard(
+    {
+      deckTitle: report.googleSlidesTitle || report.title,
+      deckSubtitle: report.subtitle || report.abstract.slice(0, 140),
+      narrativeArcName: report.narrativeArcName,
+      narrativeArcReasoning: report.narrativeArcReasoning,
+      slides,
+    },
+    report,
+    style,
+    mode,
+  );
+}
+
+/**
+ * Runs a targeted editorial critique preset (`counter_narrative`, `throughline`, `belief_shift`,
+ * `cold_open`, or `timing`) against the saved slide deck storyboard (combining deterministic
+ * timing/copy-leak/grounding diagnostics with a focused Gemini critique pass) and returns
+ * structured findings + a ready-to-apply `suggestedRefinementPrompt`.
+ */
+export async function critiqueWhitePaperSlides(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  preset: SlideCritiquePreset;
+  fallbackReport?: FallbackWhitePaperSeed;
+}): Promise<SlideCritiqueResult> {
+  const { store, userId, reportId, preset, fallbackReport } = opts;
+  const presetMeta = CRITIQUE_PRESET_META[preset] || CRITIQUE_PRESET_META.throughline;
+
+  const report = await hydrateFallbackWhitePaperReport({
+    store,
+    userId,
+    reportId,
+    fallbackReport,
+    purpose: "Google Slides critique",
+  });
+  if (!report) {
+    throw new Error("Research report not found");
+  }
+
+  // Load saved storyboard asset blob (primary ID + legacy alias fallback), else synthesize cleanly
+  let storyboard: DeckStoryboard | null = null;
+  for (const blobId of [SLIDES_STORYBOARD_BLOB_ID, "slides-storyboard"]) {
+    try {
+      const blob = await store.getWhitePaperAssetBlob(userId, report.id, blobId);
+      if (blob?.data) {
+        const parsed = JSON.parse(blob.data.toString("utf8"));
+        if (parsed && Array.isArray(parsed.slides) && parsed.slides.length >= 2) {
+          storyboard = parsed as DeckStoryboard;
+          break;
+        }
+      }
+    } catch {
+      // Try next fallback
+    }
+  }
+  if (!storyboard) {
+    storyboard = synthesizeLightweightStoryboardFromReport(report);
+  }
+
+  // Deterministic diagnostics (always run — instant & 100% factual)
+  const timing = estimateDeckTiming(storyboard.slides);
+  const copyLeaks = detectAudienceCopyLeaks(storyboard.slides);
+  const paperNumbers = extractPaperNumbers(buildReportNumberSource(report));
+  const ungrounded = findUngroundedSlideNumbers(storyboard.slides, paperNumbers);
+  const health = computeEditorialHealthSummary(storyboard.slides, paperNumbers);
+
+  const deterministicFindings: SlideCritiqueFinding[] = [];
+  for (const leak of copyLeaks.slice(0, 3)) {
+    deterministicFindings.push({
+      slideNumber: leak.slideNumber,
+      severity: "high",
+      dimension: "audienceCopy",
+      issue: `Audience-visible ${leak.field} contains internal or meta phrasing ("${leak.matchedText}").`,
+      suggestion: `Rewrite ${leak.field} into direct subject-matter copy for the live audience.`,
+    });
+  }
+
+  const ungroundedSlides = new Map<number, string[]>();
+  for (const u of ungrounded) {
+    const list = ungroundedSlides.get(u.slideNumber) || [];
+    if (list.length < 3 && !list.includes(u.token)) {
+      list.push(u.token);
+      ungroundedSlides.set(u.slideNumber, list);
+    }
+  }
+  for (const [slideNumber, tokens] of Array.from(ungroundedSlides.entries()).slice(0, 3)) {
+    deterministicFindings.push({
+      slideNumber,
+      severity: "high",
+      dimension: "substance",
+      issue: `Contains numeric figure(s) not matched in the source research: ${tokens.join(", ")}.`,
+      suggestion: `Verify these figures against the source paper or replace with grounded qualitative framing.`,
+    });
+  }
+
+  if (preset === "timing" || timing.denseSlideIndices.length > 0) {
+    for (const idx of timing.denseSlideIndices.slice(0, 3)) {
+      deterministicFindings.push({
+        slideNumber: idx + 1,
+        severity: preset === "timing" ? "high" : "medium",
+        dimension: "delivery",
+        issue: `Slide ${idx + 1} ("${storyboard.slides[idx].title.slice(0, 48)}") is text-dense (~${timing.perSlideSeconds[idx]}s estimated talk time).`,
+        suggestion: "Trim visible slide copy to 2–3 punchy points and move supporting explanation into speakerNotes.",
+      });
+    }
+  }
+
+  // Targeted Gemini critique pass for the selected preset
+  const slideDigest = storyboard.slides.map((s, idx) => ({
+    slideNumber: idx + 1,
+    layout: s.layout,
+    beatName: s.beatName,
+    purpose: s.purpose,
+    title: s.title,
+    subtitle: s.subtitle,
+    callout: s.callout,
+    bullets: s.bullets?.map(b => `${b.lead ? `${b.lead}: ` : ""}${b.body}`),
+    metrics: s.metrics?.map(m => `${m.value} ${m.label}`),
+    pillars: s.pillars?.map(p => `${p.title}: ${p.body}`),
+    tableSummary: s.table ? `${s.table.headers.join(" | ")} (${s.table.rows.length} rows)` : undefined,
+    contrastSummary: s.contrast ? `${s.contrast.leftTitle} vs ${s.contrast.rightTitle}` : undefined,
+    quote: s.quote?.quote,
+    visualSource: s.visual?.source,
+    estimatedSeconds: timing.perSlideSeconds[idx],
+    speakerNotes: s.speakerNotes.slice(0, 320),
+  }));
+
+  const narrativeArcName = storyboard.narrativeArcName || report.narrativeArcName;
+  const prompt = `You are a Principal Presentation Coach running the "${presetMeta.label}" critique preset (${preset}).
+
+CRITIQUE FOCUS:
+${presetMeta.focus}
+
+DECK CONTEXT:
+- Title: ${storyboard.deckTitle}
+- Narrative Arc: ${narrativeArcName || "Unspecified"}
+- Audience Persona: ${storyboard.audiencePersona || storyboard.audienceTone || "general"}
+- Goal: ${storyboard.presentationGoal || "inform"}
+- Slide Count: ${storyboard.slides.length} slides (~${timing.totalMinutes} min at 140 WPM, avg ${timing.averageSecondsPerSlide}s/slide)
+- Editorial Health: ${health.summary}
+- Dense Slide Numbers: ${timing.denseSlideIndices.map(i => i + 1).join(", ") || "None"}
+
+SLIDE STORYBOARD DIGEST:
+${JSON.stringify(slideDigest)}
+
+SOURCE RESEARCH CONTEXT (WATERFILLED):
+${waterfillMarkdownSections(report.markdown, 8_000)}
+
+INSTRUCTIONS:
+- Return 3 to 6 razor-sharp, concrete, slide-specific findings tailored strictly to the "${preset}" preset.
+- Cite exact 1-based \`slideNumber\` whenever a finding applies to a specific slide (omit \`slideNumber\` only for deck-wide structural points).
+- Also craft ONE ready-to-apply \`suggestedRefinementPrompt\` (2–3 specific sentences) that the user can send directly to the slide refiner to fix the top issues in one click.
+
+Return ONLY valid JSON:
+{
+  "headline": "Sharp 1-line executive verdict (<= 90 chars)",
+  "summary": "2-3 sentence synthesis of the deck's strengths and highest-leverage improvements for this preset.",
+  "findings": [
+    {
+      "slideNumber": 2,
+      "severity": "high | medium | low",
+      "dimension": "story | substance | economy | visualPlan | delivery | briefFit",
+      "issue": "Specific concrete weakness observed in the deck",
+      "suggestion": "Concrete actionable fix"
+    }
+  ],
+  "suggestedRefinementPrompt": "Ready-to-run refinement instruction referencing exact slide numbers and edits."
+}`;
+
+  let llmHeadline = "";
+  let llmSummary = "";
+  let llmFindings: SlideCritiqueFinding[] = [];
+  let llmRefinement = "";
+
+  try {
+    const ai = createGenAIClient();
+    const res = await ai.models.generateContent({
+      model: WHITEPAPER_FAST_MODEL,
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        temperature: 0.25,
+        maxOutputTokens: 3_072,
+      },
+    });
+    const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+    llmHeadline = stripMd(parsed?.headline || "").slice(0, 120);
+    llmSummary = stripMd(parsed?.summary || "").slice(0, 480);
+    llmRefinement = stripMd(parsed?.suggestedRefinementPrompt || "").slice(0, 600);
+    if (Array.isArray(parsed?.findings)) {
+      llmFindings = parsed.findings
+        .slice(0, 8)
+        .map((f: any): SlideCritiqueFinding | null => {
+          const issue = stripMd(f?.issue || "").slice(0, 240);
+          const suggestion = stripMd(f?.suggestion || "").slice(0, 260);
+          if (!issue || !suggestion) return null;
+          const rawSlide = Number(f?.slideNumber);
+          const slideNumber =
+            Number.isInteger(rawSlide) && rawSlide >= 1 && rawSlide <= storyboard!.slides.length
+              ? rawSlide
+              : undefined;
+          const severity: "high" | "medium" | "low" =
+            f?.severity === "high" || f?.severity === "low" ? f.severity : "medium";
+          const dimension = stripMd(f?.dimension || preset).slice(0, 32) || preset;
+          return {
+            ...(slideNumber !== undefined ? { slideNumber } : {}),
+            severity,
+            dimension,
+            issue,
+            suggestion,
+          };
+        })
+        .filter((f: SlideCritiqueFinding | null): f is SlideCritiqueFinding => f !== null);
+    }
+  } catch (err: any) {
+    console.warn(`[slides-studio] Slide critique (${preset}) fell back to deterministic diagnostics:`, err?.message || err);
+  }
+
+  // Merge deterministic + LLM findings cleanly, sorting high -> medium -> low
+  const severityRank: Record<SlideCritiqueFinding["severity"], number> = { high: 0, medium: 1, low: 2 };
+  const merged = [...deterministicFindings, ...llmFindings];
+  const deduped: SlideCritiqueFinding[] = [];
+  const seenKeys = new Set<string>();
+  for (const f of merged) {
+    const key = `${f.slideNumber ?? "deck"}::${f.dimension}::${f.issue.slice(0, 48).toLowerCase()}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    deduped.push(f);
+  }
+  deduped.sort((a, b) => severityRank[a.severity] - severityRank[b.severity] || (a.slideNumber ?? 999) - (b.slideNumber ?? 999));
+
+  const finalFindings = deduped.slice(0, 8);
+  const headline =
+    llmHeadline
+    || `${presetMeta.label}: ${finalFindings.length === 0 ? "Deck passes cleanly" : `${finalFindings.length} targeted improvement${finalFindings.length === 1 ? "" : "s"} identified`}`;
+  const summary =
+    llmSummary
+    || `${health.summary}. Estimated delivery is ~${timing.totalMinutes} minutes across ${storyboard.slides.length} slides${narrativeArcName ? ` using the ${narrativeArcName} arc` : ""}.`;
+  const suggestedRefinementPrompt =
+    llmRefinement
+    || (finalFindings.length > 0
+      ? `${presetMeta.defaultRefinement} Specifically: ${finalFindings
+          .slice(0, 3)
+          .map(f => `${f.slideNumber ? `Slide ${f.slideNumber}: ` : ""}${f.suggestion}`)
+          .join(" ")}`
+      : presetMeta.defaultRefinement);
+
+  return {
+    preset,
+    headline,
+    summary,
+    estimatedMinutes: timing.totalMinutes,
+    ...(narrativeArcName ? { narrativeArcName } : {}),
+    findings: finalFindings,
+    suggestedRefinementPrompt,
+  };
 }
 
 // ---- 9. Built-In Deterministic Self-Check (All 15 Layouts + QA Patches) ----
@@ -5711,7 +6677,58 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const builtAllText = built.structureRequests.map(r => String((r.insertText as any)?.text || "")).join("\n");
   assert.ok(!builtAllText.includes("“"), "Non-verbatim quote_insight must not emit fake opening quotation marks");
 
+  // Verify Wave 1 Narrative Engine integration in normalizeDeckStoryboard:
+  // (a) editorialScoreSummary populated, (b) section_divider capped <= 3, (c) malformed matrix salvaged,
+  // (d) narrative metadata preserved, (e) lightweight storyboard synthesis works cleanly for critique fallback
+  assert.ok(storyboard.editorialScoreSummary?.includes("Editorial "), "Expected editorialScoreSummary on normalized storyboard");
+  assert.ok(
+    board25.slides.filter(s => s.layout === "section_divider").length <= 3,
+    "25-slide deck must cap section_divider slides at <= 3",
+  );
+  const wave1Board = normalizeDeckStoryboard(
+    {
+      deckTitle: "Climate Science 101",
+      deckSubtitle: "Evidence & Solutions",
+      narrativeArcId: "learning_journey",
+      narrativeArcName: "Learning Journey",
+      narrativeArcReasoning: "Scaffolded educational progression for undergraduates.",
+      audiencePersona: "Students & Educators",
+      presentationGoal: "inform",
+      slides: [
+        { layout: "cover", title: "Climate Science 101", beatName: "Opening Cover", expectedIntensity: 0.35, expectedValence: "neutral", speakerNotes: "Welcome." },
+        {
+          layout: "two_by_two_matrix",
+          title: "Malformed 3-Quadrant Tradeoff Matrix",
+          beatName: "Nuance & Pitfalls",
+          purpose: "Compare three adaptation levers",
+          expectedIntensity: 0.72,
+          expectedValence: "negative",
+          matrix: {
+            xAxisLabel: "COST",
+            yAxisLabel: "IMPACT",
+            quadrants: [
+              { title: "Grid Storage", body: "Balances solar peaks." },
+              { title: "Heat Pumps", body: "Decarbonizes buildings." },
+              { title: "Transit", body: "Cuts urban tailpipe CO2." },
+            ],
+          },
+          speakerNotes: "Three major levers.",
+        },
+        { layout: "closing_takeaways", title: "Key Takeaways", bullets: [{ lead: "Act", body: "Electrify cleanly." }], speakerNotes: "Closing." },
+      ],
+    },
+    sampleReport,
+    "academic",
+    "strategy",
+  );
+  assert.equal(wave1Board.narrativeArcName, "Learning Journey");
+  assert.equal(wave1Board.slides[1].layout, "three_pillars", "Malformed 3-quadrant matrix must salvage cleanly to three_pillars");
+  assert.equal(wave1Board.slides[1].beatName, "Nuance & Pitfalls");
+  assert.equal(wave1Board.slides[1].expectedIntensity, 0.72);
+  const synthBoard = synthesizeLightweightStoryboardFromReport(sampleReport);
+  assert.ok(synthBoard.slides.length >= 3 && synthBoard.slides[0].layout === "cover");
+
   console.log(
-    `slides-studio self-check ✓ (${storyboard.slides.length} layouts, ${built.structureRequests.length} Slides API ops, ${built.imageRequests.length} visuals, ${qaOps.length} QA patch ops, 25-slide educational deck & grounding verified)`,
+    `slides-studio self-check ✓ (${storyboard.slides.length} layouts, ${built.structureRequests.length} Slides API ops, ${built.imageRequests.length} visuals, ${qaOps.length} QA patch ops, 25-slide educational deck, grounding & Wave 1 narrative engine verified)`,
   );
 }
