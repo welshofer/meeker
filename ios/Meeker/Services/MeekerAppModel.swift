@@ -72,6 +72,7 @@ final class MeekerAppModel {
     // Connectivity & feedback
     var cloudReachable = false
     var liveSyncConnected = false
+    private(set) var isLiveSyncStreamConnected: Bool = false
     var cloudConfig: CloudConfigResponse?
     var lastHealthLatencyMs: Int?
     var pendingMutations: [PendingCloudMutation] = []
@@ -94,6 +95,14 @@ final class MeekerAppModel {
     private var infographicPollTasks: [String: Task<Void, Never>] = [:]
     private var videoPollTasks: [String: Task<Void, Never>] = [:]
     private var liveSyncStreamTask: Task<Void, Never>?
+    private var liveSyncStreamGeneration: Int = 0
+    private var lastActionsETag: String?
+    private static let maxInfographicMemoryEntries = 16
+    private static let maxVideoThumbnailMemoryEntries = 24
+    private var infographicImageCacheOrder: [String] = []
+    private var videoThumbnailCacheOrder: [String] = []
+    private var didScheduleLaunchMediaPrune = false
+    @ObservationIgnored nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     private var managedBackgroundTasks: [String: UIBackgroundTaskIdentifier] = [:]
     private var debounceTask: Task<Void, Never>?
     private var activePipelineTask: Task<Void, Never>?
@@ -154,6 +163,29 @@ final class MeekerAppModel {
                 await self.refreshAppleReminders(promptIfNeeded: false, force: true)
             }
         }
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evictInMemoryMediaCaches()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func evictInMemoryMediaCaches() {
+        infographicImageCache.removeAll()
+        infographicImageCacheOrder.removeAll()
+        videoThumbnailCache.removeAll()
+        videoThumbnailCacheOrder.removeAll()
+        whitePaperAssetPayloads.removeAll()
     }
 
     private func migrateLocalhostServerURLIfNeeded() {
@@ -314,6 +346,7 @@ final class MeekerAppModel {
                     )
                     self.applyState(diskState)
                     self.actionItems = mergedFromDisk
+                    self.lastActionsETag = nil
                 }
                 self.finishAppBecameActive()
             }
@@ -355,33 +388,53 @@ final class MeekerAppModel {
 
     // MARK: - Real-Time Multi-Device SSE Sync (/api/events/stream)
 
+    private func setLiveSyncStreamConnected(_ connected: Bool) {
+        liveSyncConnected = connected
+        isLiveSyncStreamConnected = connected
+    }
+
+    private func adaptivePollInterval(fast: Duration, sseConnectedSlow: Duration = .seconds(15)) -> Duration {
+        isLiveSyncStreamConnected ? sseConnectedSlow : fast
+    }
+
     func startLiveSyncStream() {
         guard hasCloudURL() else { return }
         if liveSyncStreamTask != nil { return }
+        liveSyncStreamGeneration += 1
+        let streamGen = liveSyncStreamGeneration
         liveSyncStreamTask = Task { [weak self] in
+            defer {
+                if let self, self.liveSyncStreamGeneration == streamGen {
+                    self.setLiveSyncStreamConnected(false)
+                }
+            }
             var backoffSeconds: Double = 2.0
             while !Task.isCancelled {
-                guard let self else { return }
+                guard let self, self.liveSyncStreamGeneration == streamGen else { return }
                 await self.ensureFirebaseAuthSession()
-                guard !Task.isCancelled, self.hasCloudURL() else { return }
+                guard !Task.isCancelled, self.liveSyncStreamGeneration == streamGen, self.hasCloudURL() else { return }
                 do {
                     let stream = self.api.streamUserSyncEvents()
                     for try await event in stream {
-                        if Task.isCancelled { return }
+                        if Task.isCancelled || self.liveSyncStreamGeneration != streamGen { return }
                         backoffSeconds = 2.0
-                        self.liveSyncConnected = true
+                        self.setLiveSyncStreamConnected(true)
                         self.cloudReachable = true
                         self.applyLiveSyncEvent(event)
                     }
                 } catch {
-                    self.liveSyncConnected = false
+                    if self.liveSyncStreamGeneration == streamGen {
+                        self.setLiveSyncStreamConnected(false)
+                    }
                     if Task.isCancelled { return }
                     if case MeekerAPIError.httpError(401, _) = error {
                         await self.ensureFirebaseAuthSession(forceRefresh: true)
                     }
                 }
-                self.liveSyncConnected = false
-                if Task.isCancelled { return }
+                if self.liveSyncStreamGeneration == streamGen {
+                    self.setLiveSyncStreamConnected(false)
+                }
+                if Task.isCancelled || self.liveSyncStreamGeneration != streamGen { return }
                 try? await Task.sleep(for: .seconds(backoffSeconds))
                 backoffSeconds = min(15.0, backoffSeconds * 1.8)
             }
@@ -389,17 +442,19 @@ final class MeekerAppModel {
     }
 
     func stopLiveSyncStream() {
+        liveSyncStreamGeneration += 1
         liveSyncStreamTask?.cancel()
         liveSyncStreamTask = nil
-        liveSyncConnected = false
+        setLiveSyncStreamConnected(false)
     }
 
     private func applyLiveSyncEvent(_ event: LiveSyncEvent) {
         switch event {
         case .connected:
-            liveSyncConnected = true
+            setLiveSyncStreamConnected(true)
 
         case .actionUpsert(let remoteItem):
+            lastActionsETag = nil
             // Monotonic tombstone & offline mutation safety: never resurrect a locally dismissed item.
             if isDismissedOrUndoneLocally(id: remoteItem.id) && remoteItem.status != .dismissed {
                 return
@@ -473,6 +528,7 @@ final class MeekerAppModel {
             }
 
         case .actionDelete(let itemId):
+            lastActionsETag = nil
             if let existing = actionItems.first(where: { $0.id == itemId }) {
                 var tomb = existing
                 tomb.status = .dismissed
@@ -483,6 +539,7 @@ final class MeekerAppModel {
             }
 
         case .reportUpdate(let report):
+            lastActionsETag = nil
             let previousReport = whitePaperReports[report.id]
             let wasCompletedInfographic = previousReport?.hasCompletedInfographic == true
             let previousInfographicAssetId = previousReport?.infographicAssetId
@@ -630,6 +687,7 @@ final class MeekerAppModel {
         self.cloudSettings = state.cloudSettings
         self.dailyBriefing = state.dailyBriefing
         self.pendingMutations = state.pendingMutations
+        self.lastActionsETag = nil
         self.lastAppliedStoreVersion = max(self.lastAppliedStoreVersion, state.stateVersion)
         MeekerHaptics.isEnabled = state.preferences.enableHaptics
         warmCachedReportsForResearchItems()
@@ -641,6 +699,9 @@ final class MeekerAppModel {
         synchronous: Bool = false
     ) {
         localWriteRevision += 1
+        if markLocalMutation {
+            lastActionsETag = nil
+        }
         let sessionsSnap = sessions
         let actionsSnap = actionItems
         let prefsSnap = preferences
@@ -801,21 +862,25 @@ final class MeekerAppModel {
             }
 
             // 1. Flush ALL queued local mutations (creates, deletes, completions, edits) BEFORE pulling Firestore.
-            await flushPendingCloudMutations()
+            let flushedCount = await flushPendingCloudMutations()
+            if flushedCount > 0 {
+                lastActionsETag = nil
+            }
 
             // Snapshot local write revision before network fetch so a user delete/edit made mid-fetch
             // can NEVER be overwritten by a pre-mutation GET response.
             let preFetchRevision = localWriteRevision
+            let etagToSend = pendingMutations.isEmpty ? lastActionsETag : nil
 
-            // 2. Fetch authoritative remote state from Firestore (even when empty!).
-            var remoteActions: [ActionItem]?
+            // 2. Fetch authoritative remote state from Firestore (conditional ETag skips 200 payload + merge when unchanged).
+            var actionsResult: ConditionalActionsResponse?
             do {
-                remoteActions = try await api.fetchActions()
+                actionsResult = try await api.fetchActionsConditional(ifNoneMatch: etagToSend)
             } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized {
                 await ensureFirebaseAuthSession(forceRefresh: true)
-                remoteActions = try? await api.fetchActions()
+                actionsResult = try? await api.fetchActionsConditional(ifNoneMatch: etagToSend)
             } catch {
-                remoteActions = nil
+                actionsResult = nil
             }
             async let remoteSessionsTask = try? api.fetchSessions(limit: 100)
             async let remoteStatsTask = try? api.fetchMemoryStats()
@@ -840,79 +905,87 @@ final class MeekerAppModel {
                 protectedSessionIds.insert(activeSessionId)
             }
 
-            if let remoteActions {
-                let previousAppleById: [String: (kind: ActionItemKind, appleId: String)] = Dictionary(
-                    uniqueKeysWithValues: actionItems.compactMap { item in
-                        guard let appleId = item.appleEventId, !appleId.isEmpty else { return nil }
-                        return (item.id, (item.kind, appleId))
+            if let actionsResult {
+                if actionsResult.notModified {
+                    if let refreshedTag = actionsResult.etag {
+                        lastActionsETag = refreshedTag
                     }
-                )
-                // Firestore is the ONE authoritative source of truth: prune stale cross-UID, demo,
-                // and hard-deleted local ghosts while keeping pending offline creates & monotonic tombstones.
-                var merged = ActionSyncMerger.mergeActions(
-                    local: actionItems,
-                    remote: remoteActions,
-                    pendingMutations: pendingMutations,
-                    authoritativeRemote: true,
-                    protectedSessionIds: protectedSessionIds
-                )
-                var appleToCleanup: [(kind: ActionItemKind, appleId: String)] = []
-                for idx in merged.indices {
-                    if (merged[idx].status == .dismissed || merged[idx].status == .undone),
-                       let old = previousAppleById[merged[idx].id] {
-                        appleToCleanup.append(old)
-                        merged[idx].appleEventId = nil
-                    }
-                }
-                actionItems = merged
-                resumeBackgroundResearchPollersIfNeeded()
-
-                // Propagate ANY remaining local terminal divergence (.dismissed, .completed, .undone)
-                // straight to Firestore so client and backend converge 100% identically.
-                let divergent = ActionSyncMerger.computeDivergentMutationsToPush(
-                    merged: merged,
-                    remote: remoteActions
-                )
-                if !divergent.isEmpty {
-                    var pushedAny = false
-                    for push in divergent {
-                        do {
-                            let res: ActionMutationResponse
-                            switch push.kind {
-                            case .dismiss:
-                                res = try await performAuthedCloudCall {
-                                    try await self.api.patchAction(id: push.itemId, patch: ActionItemPatch(status: .dismissed))
-                                }
-                            case .undo:
-                                res = try await performAuthedCloudCall {
-                                    try await self.api.undoAction(id: push.itemId)
-                                }
-                            case .complete:
-                                res = try await performAuthedCloudCall {
-                                    try await self.api.completeAction(id: push.itemId, completed: true)
-                                }
-                            default:
-                                continue
-                            }
-                            if let serverItem = res.item {
-                                replaceItem(serverItem)
-                            }
-                            pushedAny = true
-                        } catch {
-                            if !isClientDropError(error) {
-                                queueOfflineMutation(itemId: push.itemId, kind: push.kind)
-                            }
+                } else if let remoteActions = actionsResult.items {
+                    lastActionsETag = actionsResult.etag
+                    let previousAppleById: [String: (kind: ActionItemKind, appleId: String)] = Dictionary(
+                        uniqueKeysWithValues: actionItems.compactMap { item in
+                            guard let appleId = item.appleEventId, !appleId.isEmpty else { return nil }
+                            return (item.id, (item.kind, appleId))
+                        }
+                    )
+                    // Firestore is the ONE authoritative source of truth: prune stale cross-UID, demo,
+                    // and hard-deleted local ghosts while keeping pending offline creates & monotonic tombstones.
+                    var merged = ActionSyncMerger.mergeActions(
+                        local: actionItems,
+                        remote: remoteActions,
+                        pendingMutations: pendingMutations,
+                        authoritativeRemote: true,
+                        protectedSessionIds: protectedSessionIds
+                    )
+                    var appleToCleanup: [(kind: ActionItemKind, appleId: String)] = []
+                    for idx in merged.indices {
+                        if (merged[idx].status == .dismissed || merged[idx].status == .undone),
+                           let old = previousAppleById[merged[idx].id] {
+                            appleToCleanup.append(old)
+                            merged[idx].appleEventId = nil
                         }
                     }
-                    if pushedAny {
-                        persistAndReloadWidgets(reloadWidgets: false)
+                    actionItems = merged
+                    resumeBackgroundResearchPollersIfNeeded()
+
+                    // Propagate ANY remaining local terminal divergence (.dismissed, .completed, .undone)
+                    // straight to Firestore so client and backend converge 100% identically.
+                    let divergent = ActionSyncMerger.computeDivergentMutationsToPush(
+                        merged: merged,
+                        remote: remoteActions
+                    )
+                    if !divergent.isEmpty {
+                        var pushedAny = false
+                        for push in divergent {
+                            do {
+                                let res: ActionMutationResponse
+                                switch push.kind {
+                                case .dismiss:
+                                    res = try await performAuthedCloudCall {
+                                        try await self.api.patchAction(id: push.itemId, patch: ActionItemPatch(status: .dismissed))
+                                    }
+                                case .undo:
+                                    res = try await performAuthedCloudCall {
+                                        try await self.api.undoAction(id: push.itemId)
+                                    }
+                                case .complete:
+                                    res = try await performAuthedCloudCall {
+                                        try await self.api.completeAction(id: push.itemId, completed: true)
+                                    }
+                                default:
+                                    continue
+                                }
+                                if let serverItem = res.item {
+                                    replaceItem(serverItem)
+                                }
+                                pushedAny = true
+                            } catch {
+                                if !isClientDropError(error) {
+                                    queueOfflineMutation(itemId: push.itemId, kind: push.kind)
+                                }
+                            }
+                        }
+                        if pushedAny {
+                            lastActionsETag = nil
+                            persistAndReloadWidgets(reloadWidgets: false)
+                        }
                     }
-                }
-                if !appleToCleanup.isEmpty {
-                    let cleanupList = appleToCleanup
-                    Task {
-                        for entry in cleanupList {
-                            await self.removeAppleItem(kind: entry.kind, identifier: entry.appleId)
+                    if !appleToCleanup.isEmpty {
+                        let cleanupList = appleToCleanup
+                        Task {
+                            for entry in cleanupList {
+                                await self.removeAppleItem(kind: entry.kind, identifier: entry.appleId)
+                            }
                         }
                     }
                 }
@@ -1154,6 +1227,7 @@ final class MeekerAppModel {
 
         iCloudIdentityRestored = true
         dismissedGuestSyncBanner = false
+        lastActionsETag = nil
         persistAndReloadWidgets()
         mirrorCloudIdentityToICloudKeychainIfVerified()
 
@@ -1606,6 +1680,7 @@ final class MeekerAppModel {
             localSessionItems: localSessionItems
         )
         actionItems = rec.merged + otherSessions
+        lastActionsETag = nil
         lastPlannedText = sourceText
         lastSyncedTranscript = sourceText
 
@@ -1749,6 +1824,7 @@ final class MeekerAppModel {
         }
 
         actionItems = merged + otherSessions
+        lastActionsETag = nil
         for removed in removedAppleItems {
             await removeAppleCalendarOrReminder(for: removed)
         }
@@ -2198,6 +2274,7 @@ final class MeekerAppModel {
     }
 
     private func queueOfflineMutation(itemId: String, kind: CloudMutationKind) {
+        lastActionsETag = nil
         pendingMutations = OfflineMutationQueue.enqueue(
             PendingCloudMutation(itemId: itemId, kind: kind),
             into: pendingMutations
@@ -2714,37 +2791,300 @@ final class MeekerAppModel {
 
     // MARK: - Publication White Paper Studio
 
+    private struct ArtifactSummaryAccumulator {
+        var summary = ResearchArtifactSummary()
+        var foundSlides = false
+        var foundSheet = false
+        var foundInfographic = false
+        var foundVideo = false
+        var foundDocUrl = false
+        var foundDocVariantCount = false
+        var foundAudio = false
+        var primaryReportId: String?
+        var briefInfographicReportId: String?
+        var briefVideoReportId: String?
+    }
+
+    private enum ArtifactReportRole {
+        case primary
+        case briefVideo
+        case briefInfographic
+        case briefSheet
+        case briefSlides
+    }
+
+    @inline(never)
+    private func primaryMemoryReportLookup(for item: ActionItem) -> WhitePaperReport? {
+        let candidateId = item.whitePaperId ?? "wp_\(item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression))"
+        if let mem = whitePaperReports[candidateId] { return mem }
+        if let wpId = item.whitePaperId {
+            return wpCache.memoryReport(reportId: wpId)
+        }
+        return nil
+    }
+
+    @inline(never)
+    private func reportExistsInMemory(id: String) -> Bool {
+        whitePaperReports.index(forKey: id) != nil || wpCache.memoryReport(reportId: id) != nil
+    }
+
+    @inline(never)
+    private func reportIsCompleted(id: String) -> Bool {
+        memoryReportLookup(id: id)?.status == .completed
+    }
+
+    @inline(never)
+    private func reportHasInfographicActivity(id: String) -> Bool {
+        guard let candidate = memoryReportLookup(id: id) else { return false }
+        return candidate.hasCompletedInfographic || candidate.isGeneratingInfographic || candidate.infographicStatus == .failed
+    }
+
+    @inline(never)
+    private func reportHasGoogleSheetActivity(id: String) -> Bool {
+        guard let candidate = memoryReportLookup(id: id) else { return false }
+        return candidate.hasCompletedGoogleSheet || candidate.isGeneratingGoogleSheet
+    }
+
+    @inline(never)
+    private func reportHasGoogleSlidesActivity(id: String) -> Bool {
+        guard let candidate = memoryReportLookup(id: id) else { return false }
+        return candidate.hasCompletedGoogleSlides || candidate.isGeneratingGoogleSlides
+    }
+
+    @inline(never)
+    private func foldArtifactSummary(
+        reportId: String?,
+        role: ArtifactReportRole,
+        item: ActionItem,
+        into acc: inout ArtifactSummaryAccumulator
+    ) {
+        let report: WhitePaperReport?
+        switch role {
+        case .primary:
+            report = primaryMemoryReportLookup(for: item)
+        case .briefVideo, .briefInfographic, .briefSheet, .briefSlides:
+            report = reportId.flatMap { memoryReportLookup(id: $0) }
+        }
+        guard let report else { return }
+
+        switch role {
+        case .primary:
+            acc.primaryReportId = report.id
+            if !acc.foundSlides, report.isGeneratingGoogleSlides || report.hasCompletedGoogleSlides {
+                acc.foundSlides = true
+                acc.summary.googleSlidesUrl = report.googleSlidesUrl
+                acc.summary.googleSlidesStatus = report.googleSlidesStatus
+                acc.summary.googleSlidesProgress = report.googleSlidesProgress
+                acc.summary.googleSlidesCount = report.googleSlidesCount
+                let resolvedCount = report.resolvedSlidesVariants.count
+                acc.summary.slidesVariantCount = resolvedCount > 0 ? resolvedCount : item.slidesVariantCount
+            }
+            if !acc.foundSheet, report.isGeneratingGoogleSheet || report.hasCompletedGoogleSheet {
+                acc.foundSheet = true
+                acc.summary.googleSheetUrl = report.googleSheetUrl
+                acc.summary.googleSheetStatus = report.googleSheetStatus
+                acc.summary.googleSheetProgress = report.googleSheetProgress
+                acc.summary.googleSheetTabCount = report.googleSheetTabCount
+            }
+            if !acc.foundInfographic, report.isGeneratingInfographic || report.hasCompletedInfographic {
+                acc.foundInfographic = true
+                acc.summary.infographicStatus = report.infographicStatus
+                acc.summary.infographicProgress = report.infographicProgress
+                acc.summary.infographicOrientation = report.infographicOrientation
+                acc.summary.infographicDriveUrl = report.infographicDriveUrl
+                acc.summary.infographicReportId = report.id
+                let resolvedCount = report.resolvedInfographicVariants.count
+                acc.summary.infographicVariantCount = resolvedCount > 0 ? resolvedCount : item.infographicVariantCount
+            }
+            if !acc.foundDocUrl,
+               let docUrl = report.googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !docUrl.isEmpty {
+                acc.foundDocUrl = true
+                acc.summary.googleDocUrl = docUrl
+            }
+            if !acc.foundDocVariantCount {
+                let resolvedCount = report.resolvedGoogleDocVariants.count
+                if resolvedCount > 0 {
+                    acc.foundDocVariantCount = true
+                    acc.summary.googleDocVariantCount = resolvedCount
+                }
+            }
+            if !acc.foundVideo, report.isGeneratingVideo || report.hasCompletedVideo {
+                acc.foundVideo = true
+                acc.summary.videoStatus = report.videoStatus
+                acc.summary.videoProgress = report.videoProgress
+                acc.summary.videoMode = report.videoMode
+                acc.summary.videoDurationSeconds = report.videoDurationSeconds
+                acc.summary.videoDriveUrl = report.videoDriveUrl
+                acc.summary.videoReportId = report.id
+                let resolvedCount = report.resolvedVideoVariants.count
+                acc.summary.videoVariantCount = resolvedCount > 0 ? resolvedCount : item.videoVariantCount
+            }
+            if !acc.foundAudio, report.isGeneratingFullAudio || report.hasCompletedFullAudio {
+                acc.foundAudio = true
+                acc.summary.fullAudioStatus = report.fullAudioStatus
+                acc.summary.fullAudioProgress = report.fullAudioProgress
+                acc.summary.fullAudioDurationSeconds = report.fullAudioDurationSeconds
+                acc.summary.fullAudioFormat = report.fullAudioFormat
+                acc.summary.fullAudioReportId = report.id
+            }
+
+        case .briefVideo:
+            acc.briefVideoReportId = report.id
+            if !acc.foundVideo, report.isGeneratingVideo || report.hasCompletedVideo {
+                acc.foundVideo = true
+                acc.summary.videoStatus = report.videoStatus
+                acc.summary.videoProgress = report.videoProgress
+                acc.summary.videoMode = report.videoMode
+                acc.summary.videoDurationSeconds = report.videoDurationSeconds
+                acc.summary.videoDriveUrl = report.videoDriveUrl
+                acc.summary.videoReportId = report.id
+                let resolvedCount = report.resolvedVideoVariants.count
+                acc.summary.videoVariantCount = resolvedCount > 0 ? resolvedCount : item.videoVariantCount
+            }
+
+        case .briefInfographic:
+            acc.briefInfographicReportId = report.id
+            if !acc.foundInfographic, report.isGeneratingInfographic || report.hasCompletedInfographic {
+                acc.foundInfographic = true
+                acc.summary.infographicStatus = report.infographicStatus
+                acc.summary.infographicProgress = report.infographicProgress
+                acc.summary.infographicOrientation = report.infographicOrientation
+                acc.summary.infographicDriveUrl = report.infographicDriveUrl
+                acc.summary.infographicReportId = report.id
+                let resolvedCount = report.resolvedInfographicVariants.count
+                acc.summary.infographicVariantCount = resolvedCount > 0 ? resolvedCount : item.infographicVariantCount
+            }
+            if !acc.foundVideo, report.isGeneratingVideo || report.hasCompletedVideo {
+                acc.foundVideo = true
+                acc.summary.videoStatus = report.videoStatus
+                acc.summary.videoProgress = report.videoProgress
+                acc.summary.videoMode = report.videoMode
+                acc.summary.videoDurationSeconds = report.videoDurationSeconds
+                acc.summary.videoDriveUrl = report.videoDriveUrl
+                acc.summary.videoReportId = report.id
+                let resolvedCount = report.resolvedVideoVariants.count
+                acc.summary.videoVariantCount = resolvedCount > 0 ? resolvedCount : item.videoVariantCount
+            }
+
+        case .briefSheet:
+            if !acc.foundSheet, report.isGeneratingGoogleSheet || report.hasCompletedGoogleSheet {
+                acc.foundSheet = true
+                acc.summary.googleSheetUrl = report.googleSheetUrl
+                acc.summary.googleSheetStatus = report.googleSheetStatus
+                acc.summary.googleSheetProgress = report.googleSheetProgress
+                acc.summary.googleSheetTabCount = report.googleSheetTabCount
+            }
+
+        case .briefSlides:
+            if !acc.foundSlides, report.isGeneratingGoogleSlides || report.hasCompletedGoogleSlides {
+                acc.foundSlides = true
+                acc.summary.googleSlidesUrl = report.googleSlidesUrl
+                acc.summary.googleSlidesStatus = report.googleSlidesStatus
+                acc.summary.googleSlidesProgress = report.googleSlidesProgress
+                acc.summary.googleSlidesCount = report.googleSlidesCount
+                let resolvedCount = report.resolvedSlidesVariants.count
+                acc.summary.slidesVariantCount = resolvedCount > 0 ? resolvedCount : item.slidesVariantCount
+            }
+            if !acc.foundInfographic, report.isGeneratingInfographic || report.hasCompletedInfographic {
+                acc.foundInfographic = true
+                acc.summary.infographicStatus = report.infographicStatus
+                acc.summary.infographicProgress = report.infographicProgress
+                acc.summary.infographicOrientation = report.infographicOrientation
+                acc.summary.infographicDriveUrl = report.infographicDriveUrl
+                acc.summary.infographicReportId = report.id
+                let resolvedCount = report.resolvedInfographicVariants.count
+                acc.summary.infographicVariantCount = resolvedCount > 0 ? resolvedCount : item.infographicVariantCount
+            }
+            if !acc.foundDocUrl,
+               let docUrl = report.googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !docUrl.isEmpty {
+                acc.foundDocUrl = true
+                acc.summary.googleDocUrl = docUrl
+            }
+            if !acc.foundDocVariantCount {
+                let resolvedCount = report.resolvedGoogleDocVariants.count
+                if resolvedCount > 0 {
+                    acc.foundDocVariantCount = true
+                    acc.summary.googleDocVariantCount = resolvedCount
+                }
+            }
+            if !acc.foundVideo, report.isGeneratingVideo || report.hasCompletedVideo {
+                acc.foundVideo = true
+                acc.summary.videoStatus = report.videoStatus
+                acc.summary.videoProgress = report.videoProgress
+                acc.summary.videoMode = report.videoMode
+                acc.summary.videoDurationSeconds = report.videoDurationSeconds
+                acc.summary.videoDriveUrl = report.videoDriveUrl
+                acc.summary.videoReportId = report.id
+                let resolvedCount = report.resolvedVideoVariants.count
+                acc.summary.videoVariantCount = resolvedCount > 0 ? resolvedCount : item.videoVariantCount
+            }
+        }
+    }
+
     /// Pure in-memory read-only lookup for SwiftUI cards: resolves Google Slides, Google Docs, and
     /// Full Audio states across `ActionItem` and hydrated/cached `WhitePaperReport` records without
     /// mutating state or ever touching disk inside `View.body`.
+    /// Folds at most one `WhitePaperReport?` on the stack at a time to stay well below arm64 stack limits.
+    @inline(never)
     func renderedArtifactSummary(for item: ActionItem) -> ResearchArtifactSummary {
         guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else {
             return ResearchArtifactSummary()
         }
-        let primary: WhitePaperReport? = {
-            let candidateId = item.whitePaperId ?? "wp_\(item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression))"
-            if let mem = whitePaperReports[candidateId] { return mem }
-            if let wpId = item.whitePaperId {
-                return wpCache.memoryReport(reportId: wpId)
-            }
-            return nil
-        }()
-        let briefId = Self.briefSlidesReportId(for: item.id)
-        let briefSlides = whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId)
-        let briefSheetId = Self.briefSheetReportId(for: item.id)
-        let briefSheet = whitePaperReports[briefSheetId] ?? wpCache.memoryReport(reportId: briefSheetId)
-        let briefInfoId = Self.briefInfographicReportId(for: item.id)
-        let briefInfographic = whitePaperReports[briefInfoId] ?? wpCache.memoryReport(reportId: briefInfoId)
-        let briefVideoId = Self.briefVideoReportId(for: item.id)
-        let briefVideo = whitePaperReports[briefVideoId] ?? wpCache.memoryReport(reportId: briefVideoId)
-        return ResearchArtifactSummary.resolve(
-            item: item,
-            primaryReport: primary,
-            briefSlidesReport: briefSlides,
-            briefSheetReport: briefSheet,
-            briefInfographicReport: briefInfographic,
-            briefVideoReport: briefVideo
-        )
+        var acc = ArtifactSummaryAccumulator()
+        foldArtifactSummary(reportId: nil, role: .primary, item: item, into: &acc)
+        foldArtifactSummary(reportId: Self.briefVideoReportId(for: item.id), role: .briefVideo, item: item, into: &acc)
+        foldArtifactSummary(reportId: Self.briefInfographicReportId(for: item.id), role: .briefInfographic, item: item, into: &acc)
+        foldArtifactSummary(reportId: Self.briefSheetReportId(for: item.id), role: .briefSheet, item: item, into: &acc)
+        foldArtifactSummary(reportId: Self.briefSlidesReportId(for: item.id), role: .briefSlides, item: item, into: &acc)
+
+        if !acc.foundSlides {
+            acc.summary.googleSlidesUrl = item.googleSlidesUrl
+            acc.summary.googleSlidesStatus = item.googleSlidesStatus
+            acc.summary.googleSlidesProgress = item.googleSlidesProgress
+            acc.summary.googleSlidesCount = item.googleSlidesCount
+            acc.summary.slidesVariantCount = item.slidesVariantCount
+        }
+        if !acc.foundSheet {
+            acc.summary.googleSheetUrl = item.googleSheetUrl
+            acc.summary.googleSheetStatus = item.googleSheetStatus
+            acc.summary.googleSheetProgress = item.googleSheetProgress
+            acc.summary.googleSheetTabCount = item.googleSheetTabCount
+        }
+        if !acc.foundInfographic, item.isGeneratingInfographic || item.hasCompletedInfographic {
+            acc.summary.infographicStatus = item.infographicStatus
+            acc.summary.infographicProgress = item.infographicProgress
+            acc.summary.infographicOrientation = item.infographicOrientation
+            acc.summary.infographicDriveUrl = item.infographicDriveUrl
+            acc.summary.infographicReportId = acc.primaryReportId ?? acc.briefInfographicReportId ?? item.whitePaperId
+            acc.summary.infographicVariantCount = item.infographicVariantCount
+        }
+        if !acc.foundDocUrl,
+           let itemDoc = item.googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !itemDoc.isEmpty {
+            acc.summary.googleDocUrl = itemDoc
+        }
+        if !acc.foundDocVariantCount {
+            acc.summary.googleDocVariantCount = item.googleDocVariantCount
+        }
+        if !acc.foundVideo, item.isGeneratingVideo || item.hasCompletedVideo {
+            acc.summary.videoStatus = item.videoStatus
+            acc.summary.videoProgress = item.videoProgress
+            acc.summary.videoMode = item.videoMode
+            acc.summary.videoDurationSeconds = item.videoDurationSeconds
+            acc.summary.videoDriveUrl = item.videoDriveUrl
+            acc.summary.videoReportId = acc.primaryReportId ?? acc.briefVideoReportId ?? item.whitePaperId
+            acc.summary.videoVariantCount = item.videoVariantCount
+        }
+        if !acc.foundAudio, item.isGeneratingFullAudio || item.hasCompletedFullAudio {
+            acc.summary.fullAudioStatus = item.fullAudioStatus
+            acc.summary.fullAudioProgress = item.fullAudioProgress
+            acc.summary.fullAudioDurationSeconds = item.fullAudioDurationSeconds
+            acc.summary.fullAudioFormat = item.fullAudioFormat
+            acc.summary.fullAudioReportId = acc.primaryReportId ?? item.whitePaperId
+        }
+        return acc.summary
     }
 
     /// Alias for `renderedArtifactSummary(for:)` for studio/sheet consumers.
@@ -2753,6 +3093,19 @@ final class MeekerAppModel {
     }
 
     private func warmCachedReportsForResearchItems() {
+        if !didScheduleLaunchMediaPrune {
+            didScheduleLaunchMediaPrune = true
+            let fullAudioDir = fullAudioRootDirectoryURL()
+            Task(priority: .utility) {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                MeekerMediaCache.shared.pruneAllKnownCachesInBackground()
+                MeekerMediaCache.shared.scheduleDiskPrune(
+                    directory: fullAudioDir,
+                    maxBytes: MeekerMediaCache.maxAudioDiskBytes
+                )
+            }
+        }
         var idsToWarm: [String] = []
         for idx in actionItems.indices {
             warmCachedReports(for: actionItems[idx], into: &idsToWarm)
@@ -2815,9 +3168,10 @@ final class MeekerAppModel {
     @inline(never)
     private func warmCachedInfographicImagesFromDisk(_ targets: [(reportId: String, assetId: String?)]) {
         let dir = infographicImageDirectoryURL()
+        let boundedTargets = Array(targets.prefix(Self.maxInfographicMemoryEntries))
         Task.detached(priority: .utility) { [weak self] in
             var loadedImages: [(reportId: String, assetId: String?, data: Data)] = []
-            for target in targets {
+            for target in boundedTargets {
                 if Task.isCancelled { return }
                 let safeReport = Self.sanitizeInfographicFileToken(target.reportId, fallback: "infographic")
                 let cleanAsset = target.assetId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2854,9 +3208,10 @@ final class MeekerAppModel {
     @inline(never)
     private func warmCachedVideoThumbnailsFromDisk(_ targets: [(reportId: String, assetId: String?)]) {
         let dir = videoThumbnailDirectoryURL()
+        let boundedTargets = Array(targets.prefix(Self.maxVideoThumbnailMemoryEntries))
         Task.detached(priority: .utility) { [weak self] in
             var loadedThumbs: [(reportId: String, assetId: String?, data: Data)] = []
-            for target in targets {
+            for target in boundedTargets {
                 if Task.isCancelled { return }
                 let safeReport = Self.sanitizeVideoFileToken(target.reportId, fallback: "video")
                 let cleanAsset = target.assetId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2977,9 +3332,10 @@ final class MeekerAppModel {
     }
 
     /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
+    @inline(never)
     func whitePaperReport(for item: ActionItem) -> WhitePaperReport? {
         guard let reportId = item.whitePaperId else { return nil }
-        return whitePaperReports[reportId] ?? wpCache.memoryReport(reportId: reportId)
+        return memoryReportLookup(id: reportId)
     }
 
     func whitePaperAssetPayload(reportId: String, asset: WhitePaperAsset) -> WhitePaperAssetPayload? {
@@ -3504,34 +3860,31 @@ final class MeekerAppModel {
     }
 
     /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
+    /// Keeps at most one `WhitePaperReport?` on the stack at a time to stay well below arm64 stack limits.
+    @inline(never)
     func infographicReport(for item: ActionItem) -> WhitePaperReport? {
         let briefInfoId = Self.briefInfographicReportId(for: item.id)
-        let briefInfo = whitePaperReports[briefInfoId] ?? wpCache.memoryReport(reportId: briefInfoId)
         let briefSlidesId = Self.briefSlidesReportId(for: item.id)
-        let briefSlides = whitePaperReports[briefSlidesId] ?? wpCache.memoryReport(reportId: briefSlidesId)
 
-        if let wp = whitePaperReport(for: item) {
-            if wp.hasCompletedInfographic || wp.isGeneratingInfographic || wp.infographicStatus == .failed {
-                return wp
+        if let wpId = item.whitePaperId, reportExistsInMemory(id: wpId) {
+            if reportHasInfographicActivity(id: wpId) {
+                return memoryReportLookup(id: wpId)
             }
-            if let briefInfo,
-               briefInfo.hasCompletedInfographic || briefInfo.isGeneratingInfographic || briefInfo.infographicStatus == .failed {
-                return briefInfo
+            if reportHasInfographicActivity(id: briefInfoId) {
+                return memoryReportLookup(id: briefInfoId)
             }
-            if let briefSlides,
-               briefSlides.hasCompletedInfographic || briefSlides.isGeneratingInfographic || briefSlides.infographicStatus == .failed {
-                return briefSlides
+            if reportHasInfographicActivity(id: briefSlidesId) {
+                return memoryReportLookup(id: briefSlidesId)
             }
-            if wp.status == .completed {
-                return wp
+            if reportIsCompleted(id: wpId) {
+                return memoryReportLookup(id: wpId)
             }
         }
-        if let briefInfo {
-            return briefInfo
+        if reportExistsInMemory(id: briefInfoId) {
+            return memoryReportLookup(id: briefInfoId)
         }
-        if let briefSlides,
-           briefSlides.hasCompletedInfographic || briefSlides.isGeneratingInfographic || briefSlides.infographicStatus == .failed {
-            return briefSlides
+        if reportHasInfographicActivity(id: briefSlidesId) {
+            return memoryReportLookup(id: briefSlidesId)
         }
         return nil
     }
@@ -3653,7 +4006,7 @@ final class MeekerAppModel {
                 invalidateCachedInfographicImage(reportId: targetReportId, assetId: previousReport?.infographicAssetId)
             } else if force || !sameOrientation || !sameTheme {
                 // Only clear legacy reportId alias; NEVER wipe other variant entries in infographicImageCache.
-                infographicImageCache.removeValue(forKey: targetReportId)
+                removeInfographicCacheEntry(forKey: targetReportId)
             }
         }
 
@@ -3838,6 +4191,7 @@ final class MeekerAppModel {
             return actionItems.first(where: { $0.id == itemId }) ?? optimisticItem
         } catch {
             actionItems.removeAll { $0.id == itemId }
+            lastActionsETag = nil
             whitePaperReports.removeValue(forKey: targetReportId)
             persistAndReloadWidgets()
             MeekerHaptics.warning()
@@ -3997,12 +4351,12 @@ final class MeekerAppModel {
                !nextActiveAsset.isEmpty {
                 let nextKey = Self.infographicCacheKey(reportId: reportId, assetId: nextActiveAsset)
                 if let existingBytes = infographicImageCache[nextKey], !existingBytes.isEmpty {
-                    infographicImageCache[reportId] = existingBytes
+                    setInfographicCacheEntry(existingBytes, forKey: reportId)
                 } else {
-                    infographicImageCache.removeValue(forKey: reportId)
+                    removeInfographicCacheEntry(forKey: reportId)
                 }
             } else if remainingVariants.isEmpty {
-                infographicImageCache.removeValue(forKey: reportId)
+                removeInfographicCacheEntry(forKey: reportId)
                 try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: nil))
             }
 
@@ -4087,21 +4441,46 @@ final class MeekerAppModel {
         return infographicImageDirectoryURL().appendingPathComponent(fileName)
     }
 
+    private func setInfographicCacheEntry(_ data: Data, forKey key: String) {
+        infographicImageCache[key] = data
+        if let existingIdx = infographicImageCacheOrder.firstIndex(of: key) {
+            infographicImageCacheOrder.remove(at: existingIdx)
+        }
+        infographicImageCacheOrder.append(key)
+        while infographicImageCache.count > Self.maxInfographicMemoryEntries {
+            if !infographicImageCacheOrder.isEmpty {
+                let oldest = infographicImageCacheOrder.removeFirst()
+                if oldest != key {
+                    infographicImageCache.removeValue(forKey: oldest)
+                }
+            } else if let victim = infographicImageCache.keys.first(where: { $0 != key }) {
+                infographicImageCache.removeValue(forKey: victim)
+            } else {
+                break
+            }
+        }
+    }
+
+    private func removeInfographicCacheEntry(forKey key: String) {
+        infographicImageCache.removeValue(forKey: key)
+        infographicImageCacheOrder.removeAll { $0 == key }
+    }
+
     @inline(never)
     private func storeCachedInfographicImageData(_ data: Data, reportId: String, assetId: String?) {
         let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
         let key = Self.infographicCacheKey(reportId: reportId, assetId: effectiveAsset)
-        infographicImageCache[key] = data
+        setInfographicCacheEntry(data, forKey: key)
 
         let activeAsset = whitePaperReports[reportId]?.infographicAssetId?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if effectiveAsset == nil {
             if let activeAsset, !activeAsset.isEmpty {
-                infographicImageCache[Self.infographicCacheKey(reportId: reportId, assetId: activeAsset)] = data
+                setInfographicCacheEntry(data, forKey: Self.infographicCacheKey(reportId: reportId, assetId: activeAsset))
             }
         } else if effectiveAsset == activeAsset || (activeAsset == nil && effectiveAsset == "infographic-main") {
-            infographicImageCache[reportId] = data
+            setInfographicCacheEntry(data, forKey: reportId)
         }
     }
 
@@ -4114,18 +4493,18 @@ final class MeekerAppModel {
 
         if let effectiveAsset {
             let key = Self.infographicCacheKey(reportId: reportId, assetId: effectiveAsset)
-            infographicImageCache.removeValue(forKey: key)
+            removeInfographicCacheEntry(forKey: key)
             try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: effectiveAsset))
             if effectiveAsset == activeAsset || (activeAsset == nil && effectiveAsset == "infographic-main") {
-                infographicImageCache.removeValue(forKey: reportId)
+                removeInfographicCacheEntry(forKey: reportId)
                 try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: nil))
             }
         } else {
-            infographicImageCache.removeValue(forKey: reportId)
+            removeInfographicCacheEntry(forKey: reportId)
             try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: nil))
             if let activeAsset, !activeAsset.isEmpty {
                 let activeKey = Self.infographicCacheKey(reportId: reportId, assetId: activeAsset)
-                infographicImageCache.removeValue(forKey: activeKey)
+                removeInfographicCacheEntry(forKey: activeKey)
                 try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: activeAsset))
             }
         }
@@ -4136,7 +4515,7 @@ final class MeekerAppModel {
         let prefix = "\(reportId)::"
         let keysToRemove = infographicImageCache.keys.filter { $0 == reportId || $0.hasPrefix(prefix) }
         for key in keysToRemove {
-            infographicImageCache.removeValue(forKey: key)
+            removeInfographicCacheEntry(forKey: key)
         }
         let safeReport = Self.sanitizeInfographicFileToken(reportId, fallback: "infographic")
         let dir = infographicImageDirectoryURL()
@@ -4187,6 +4566,10 @@ final class MeekerAppModel {
             let activeURL = infographicImageDiskURL(for: reportId, assetId: activeAsset)
             try? fetched.data.write(to: activeURL, options: [.atomic])
         }
+        MeekerMediaCache.shared.scheduleDiskPrune(
+            directory: infographicImageDirectoryURL(),
+            maxBytes: MeekerMediaCache.maxInfographicDiskBytes
+        )
         storeCachedInfographicImageData(fetched.data, reportId: reportId, assetId: effectiveAsset)
         return fetched.data
     }
@@ -4201,9 +4584,10 @@ final class MeekerAppModel {
                 self.infographicPollTasks.removeValue(forKey: reportId)
                 self.endManagedBackgroundTask(key: bgKey)
             }
-            for _ in 0..<120 {
+            let deadline = Date().addingTimeInterval(300)
+            while Date() < deadline {
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
-                try? await Task.sleep(for: .seconds(2.5))
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
@@ -4434,12 +4818,37 @@ final class MeekerAppModel {
         return nil
     }
 
+    private func setVideoThumbnailCacheEntry(_ data: Data, forKey key: String) {
+        videoThumbnailCache[key] = data
+        if let existingIdx = videoThumbnailCacheOrder.firstIndex(of: key) {
+            videoThumbnailCacheOrder.remove(at: existingIdx)
+        }
+        videoThumbnailCacheOrder.append(key)
+        while videoThumbnailCache.count > Self.maxVideoThumbnailMemoryEntries {
+            if !videoThumbnailCacheOrder.isEmpty {
+                let oldest = videoThumbnailCacheOrder.removeFirst()
+                if oldest != key {
+                    videoThumbnailCache.removeValue(forKey: oldest)
+                }
+            } else if let victim = videoThumbnailCache.keys.first(where: { $0 != key }) {
+                videoThumbnailCache.removeValue(forKey: victim)
+            } else {
+                break
+            }
+        }
+    }
+
+    private func removeVideoThumbnailCacheEntry(forKey key: String) {
+        videoThumbnailCache.removeValue(forKey: key)
+        videoThumbnailCacheOrder.removeAll { $0 == key }
+    }
+
     @inline(never)
     private func storeCachedVideoThumbnailData(_ data: Data, reportId: String, assetId: String?) {
         let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
         let key = Self.videoCacheKey(reportId: reportId, assetId: effectiveAsset)
-        videoThumbnailCache[key] = data
+        setVideoThumbnailCacheEntry(data, forKey: key)
 
         let report = whitePaperReports[reportId]
         let activeVideoAsset = report?.videoAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4449,23 +4858,23 @@ final class MeekerAppModel {
             if let matched = report?.resolvedVideoVariants.first(where: {
                 $0.assetId == effectiveAsset || $0.thumbnailAssetId == effectiveAsset || $0.id == effectiveAsset
             }) {
-                videoThumbnailCache[Self.videoCacheKey(reportId: reportId, assetId: matched.assetId)] = data
+                setVideoThumbnailCacheEntry(data, forKey: Self.videoCacheKey(reportId: reportId, assetId: matched.assetId))
                 if let thumbId = matched.thumbnailAssetId, !thumbId.isEmpty {
-                    videoThumbnailCache[Self.videoCacheKey(reportId: reportId, assetId: thumbId)] = data
+                    setVideoThumbnailCacheEntry(data, forKey: Self.videoCacheKey(reportId: reportId, assetId: thumbId))
                 }
             }
             let matchesActive = (activeThumbAsset == effectiveAsset)
                 || (activeVideoAsset == effectiveAsset)
                 || (activeVideoAsset == nil && activeThumbAsset == nil && effectiveAsset == "video-main")
             if matchesActive {
-                videoThumbnailCache[reportId] = data
+                setVideoThumbnailCacheEntry(data, forKey: reportId)
             }
         } else {
             if let activeThumbAsset, !activeThumbAsset.isEmpty {
-                videoThumbnailCache[Self.videoCacheKey(reportId: reportId, assetId: activeThumbAsset)] = data
+                setVideoThumbnailCacheEntry(data, forKey: Self.videoCacheKey(reportId: reportId, assetId: activeThumbAsset))
             }
             if let activeVideoAsset, !activeVideoAsset.isEmpty {
-                videoThumbnailCache[Self.videoCacheKey(reportId: reportId, assetId: activeVideoAsset)] = data
+                setVideoThumbnailCacheEntry(data, forKey: Self.videoCacheKey(reportId: reportId, assetId: activeVideoAsset))
             }
         }
     }
@@ -4485,12 +4894,12 @@ final class MeekerAppModel {
         let activeThumb = report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let effectiveAsset {
-            videoThumbnailCache.removeValue(forKey: Self.videoCacheKey(reportId: reportId, assetId: effectiveAsset))
+            removeVideoThumbnailCacheEntry(forKey: Self.videoCacheKey(reportId: reportId, assetId: effectiveAsset))
             try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: effectiveAsset))
             try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: effectiveAsset))
         }
         if let effectiveThumb {
-            videoThumbnailCache.removeValue(forKey: Self.videoCacheKey(reportId: reportId, assetId: effectiveThumb))
+            removeVideoThumbnailCacheEntry(forKey: Self.videoCacheKey(reportId: reportId, assetId: effectiveThumb))
             try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: effectiveThumb))
         }
         let matchesActive = effectiveAsset == nil
@@ -4498,17 +4907,17 @@ final class MeekerAppModel {
             || (effectiveThumb != nil && effectiveThumb == activeThumb)
             || (activeAsset == nil && effectiveAsset == "video-main")
         if matchesActive {
-            videoThumbnailCache.removeValue(forKey: reportId)
+            removeVideoThumbnailCacheEntry(forKey: reportId)
             try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: nil))
             try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: nil))
             if effectiveAsset == nil {
                 if let activeAsset, !activeAsset.isEmpty {
-                    videoThumbnailCache.removeValue(forKey: Self.videoCacheKey(reportId: reportId, assetId: activeAsset))
+                    removeVideoThumbnailCacheEntry(forKey: Self.videoCacheKey(reportId: reportId, assetId: activeAsset))
                     try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: activeAsset))
                     try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: activeAsset))
                 }
                 if let activeThumb, !activeThumb.isEmpty {
-                    videoThumbnailCache.removeValue(forKey: Self.videoCacheKey(reportId: reportId, assetId: activeThumb))
+                    removeVideoThumbnailCacheEntry(forKey: Self.videoCacheKey(reportId: reportId, assetId: activeThumb))
                     try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: activeThumb))
                 }
             }
@@ -4520,7 +4929,7 @@ final class MeekerAppModel {
         let prefix = "\(reportId)::"
         let keysToRemove = videoThumbnailCache.keys.filter { $0 == reportId || $0.hasPrefix(prefix) }
         for key in keysToRemove {
-            videoThumbnailCache.removeValue(forKey: key)
+            removeVideoThumbnailCacheEntry(forKey: key)
         }
         let safeReport = Self.sanitizeVideoFileToken(reportId, fallback: "video")
         let fm = FileManager.default
@@ -4615,6 +5024,10 @@ final class MeekerAppModel {
             let activeURL = videoThumbnailDiskURL(for: reportId, assetId: activeThumb)
             try? data.write(to: activeURL, options: [.atomic])
         }
+        MeekerMediaCache.shared.scheduleDiskPrune(
+            directory: videoThumbnailDirectoryURL(),
+            maxBytes: MeekerMediaCache.maxVideoThumbDiskBytes
+        )
         storeCachedVideoThumbnailData(data, reportId: reportId, assetId: effectiveAsset)
         if apiThumbAssetId != effectiveAsset {
             storeCachedVideoThumbnailData(data, reportId: reportId, assetId: apiThumbAssetId)
@@ -4647,6 +5060,10 @@ final class MeekerAppModel {
         let dir = targetURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try downloaded.data.write(to: targetURL, options: [.atomic])
+        MeekerMediaCache.shared.scheduleDiskPrune(
+            directory: videoMediaDirectoryURL(),
+            maxBytes: MeekerMediaCache.maxVideoDiskBytes
+        )
         return targetURL
     }
 
@@ -4783,7 +5200,7 @@ final class MeekerAppModel {
                     thumbnailAssetId: previousReport?.videoThumbnailAssetId
                 )
             } else if force || !sameConfig {
-                videoThumbnailCache.removeValue(forKey: targetReportId)
+                removeVideoThumbnailCacheEntry(forKey: targetReportId)
             }
         }
 
@@ -5038,12 +5455,12 @@ final class MeekerAppModel {
             if let nextThumbKey, !nextThumbKey.isEmpty {
                 let cacheKey = Self.videoCacheKey(reportId: reportId, assetId: nextThumbKey)
                 if let existingBytes = videoThumbnailCache[cacheKey], !existingBytes.isEmpty {
-                    videoThumbnailCache[reportId] = existingBytes
+                    setVideoThumbnailCacheEntry(existingBytes, forKey: reportId)
                 } else {
-                    videoThumbnailCache.removeValue(forKey: reportId)
+                    removeVideoThumbnailCacheEntry(forKey: reportId)
                 }
             } else if remainingVariants.isEmpty {
-                videoThumbnailCache.removeValue(forKey: reportId)
+                removeVideoThumbnailCacheEntry(forKey: reportId)
                 try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: nil))
                 try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: nil))
             }
@@ -5082,10 +5499,11 @@ final class MeekerAppModel {
                 self.videoPollTasks.removeValue(forKey: reportId)
                 self.endManagedBackgroundTask(key: bgKey)
             }
-            // Poll every 3s for up to 15 minutes (300 iterations) to accommodate Veo 3.1 Cinematic renders.
-            for _ in 0..<300 {
+            // Poll for up to 15 minutes (adaptive: 15s when SSE live, 3s fallback) to accommodate Veo 3.1 Cinematic renders.
+            let deadline = Date().addingTimeInterval(900)
+            while Date() < deadline {
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(3)))
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
@@ -5135,20 +5553,20 @@ final class MeekerAppModel {
     }
 
     /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
+    /// Keeps at most one `WhitePaperReport?` on the stack at a time to stay well below arm64 stack limits.
+    @inline(never)
     func googleSheetReport(for item: ActionItem) -> WhitePaperReport? {
-        if let wp = whitePaperReport(for: item), wp.status == .completed {
-            if wp.hasCompletedGoogleSheet || wp.isGeneratingGoogleSheet {
-                return wp
-            }
-            let briefId = Self.briefSheetReportId(for: item.id)
-            if let brief = whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId),
-               brief.hasCompletedGoogleSheet || brief.isGeneratingGoogleSheet {
-                return brief
-            }
-            return wp
-        }
         let briefId = Self.briefSheetReportId(for: item.id)
-        return whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId)
+        if let wpId = item.whitePaperId, reportIsCompleted(id: wpId) {
+            if reportHasGoogleSheetActivity(id: wpId) {
+                return memoryReportLookup(id: wpId)
+            }
+            if reportHasGoogleSheetActivity(id: briefId) {
+                return memoryReportLookup(id: briefId)
+            }
+            return memoryReportLookup(id: wpId)
+        }
+        return memoryReportLookup(id: briefId)
     }
 
     /// Generates an executive multi-tab Google Sheet from a White Paper, Research Brief, or fresh Capture item.
@@ -5329,9 +5747,10 @@ final class MeekerAppModel {
                 self.googleSheetPollTasks.removeValue(forKey: reportId)
                 self.endManagedBackgroundTask(key: bgKey)
             }
-            for _ in 0..<100 {
+            let deadline = Date().addingTimeInterval(250)
+            while Date() < deadline {
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
-                try? await Task.sleep(for: .seconds(2.5))
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
@@ -5372,20 +5791,20 @@ final class MeekerAppModel {
     }
 
     /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
+    /// Keeps at most one `WhitePaperReport?` on the stack at a time to stay well below arm64 stack limits.
+    @inline(never)
     func googleSlidesReport(for item: ActionItem) -> WhitePaperReport? {
-        if let wp = whitePaperReport(for: item), wp.status == .completed {
-            if wp.hasCompletedGoogleSlides || wp.isGeneratingGoogleSlides {
-                return wp
-            }
-            let briefId = Self.briefSlidesReportId(for: item.id)
-            if let brief = whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId),
-               brief.hasCompletedGoogleSlides || brief.isGeneratingGoogleSlides {
-                return brief
-            }
-            return wp
-        }
         let briefId = Self.briefSlidesReportId(for: item.id)
-        return whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId)
+        if let wpId = item.whitePaperId, reportIsCompleted(id: wpId) {
+            if reportHasGoogleSlidesActivity(id: wpId) {
+                return memoryReportLookup(id: wpId)
+            }
+            if reportHasGoogleSlidesActivity(id: briefId) {
+                return memoryReportLookup(id: briefId)
+            }
+            return memoryReportLookup(id: wpId)
+        }
+        return memoryReportLookup(id: briefId)
     }
 
     /// Generates an executive Google Slides Studio v2 deck (15 curated 16:9 layouts, 2-pass SCQA critic,
@@ -5551,9 +5970,10 @@ final class MeekerAppModel {
                 self.googleSlidesPollTasks.removeValue(forKey: reportId)
                 self.endManagedBackgroundTask(key: bgKey)
             }
-            for _ in 0..<120 {
+            let deadline = Date().addingTimeInterval(300)
+            while Date() < deadline {
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
-                try? await Task.sleep(for: .seconds(2.5))
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
@@ -5923,12 +6343,20 @@ final class MeekerAppModel {
         let targetName = downloaded.fileName.isEmpty ? localURL.lastPathComponent : downloaded.fileName
         let finalURL = dir.appendingPathComponent(targetName)
         try downloaded.data.write(to: finalURL, options: .atomic)
+        MeekerMediaCache.shared.scheduleDiskPrune(
+            directory: fullAudioRootDirectoryURL(),
+            maxBytes: MeekerMediaCache.maxAudioDiskBytes
+        )
         return finalURL
     }
 
-    private func fullAudioDiskURL(for report: WhitePaperReport) -> URL {
+    private func fullAudioRootDirectoryURL() -> URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("MeekerFullAudio", isDirectory: true)
+    }
+
+    private func fullAudioDiskURL(for report: WhitePaperReport) -> URL {
         let safeId = report.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         let ext = (report.fullAudioMimeType?.lowercased().contains("wav") == true) ? "wav" : "m4a"
         let isPodcast = report.fullAudioFormat == .podcast
@@ -5941,8 +6369,7 @@ final class MeekerAppModel {
             }
             return "\(defaultStem)-\(formatTag).\(ext)"
         }()
-        return caches
-            .appendingPathComponent("MeekerFullAudio", isDirectory: true)
+        return fullAudioRootDirectoryURL()
             .appendingPathComponent(safeId, isDirectory: true)
             .appendingPathComponent(formatTag.lowercased(), isDirectory: true)
             .appendingPathComponent(fileName)
@@ -5986,9 +6413,10 @@ final class MeekerAppModel {
                 self.fullAudioPollTasks.removeValue(forKey: reportId)
                 self.endManagedBackgroundTask(key: bgKey)
             }
-            for _ in 0..<120 {
+            let deadline = Date().addingTimeInterval(300)
+            while Date() < deadline {
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
-                try? await Task.sleep(for: .seconds(2.5))
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
@@ -6037,9 +6465,10 @@ final class MeekerAppModel {
                 self.whitePaperPollTasks.removeValue(forKey: reportId)
                 self.endManagedBackgroundTask(key: bgKey)
             }
-            for _ in 0..<120 {
+            let deadline = Date().addingTimeInterval(300)
+            while Date() < deadline {
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
-                try? await Task.sleep(for: .seconds(2.5))
+                try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
                 if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
@@ -6659,6 +7088,7 @@ final class MeekerAppModel {
             cloudSettings.sandboxMode = false
             cloudSettings.suppressAutoCloudIdentityRestore = false
             dismissedGuestSyncBanner = false
+            lastActionsETag = nil
             persistAndReloadWidgets()
             mirrorCloudIdentityToICloudKeychainIfVerified()
 
@@ -6667,6 +7097,10 @@ final class MeekerAppModel {
                 try? await performAuthedCloudCall {
                     try await self.api.mergeAnonymousAccount(previousFirebaseIdToken: anonToken)
                 }
+            }
+            if previousUserId != cloudSettings.userId {
+                stopLiveSyncStream()
+                startLiveSyncStream()
             }
 
             showToast("Signed in as \(tokens.email ?? tokens.displayName ?? "Google user") — syncing across devices!")
@@ -6693,6 +7127,8 @@ final class MeekerAppModel {
         cloudSettings.suppressAutoCloudIdentityRestore = true
         iCloudIdentityRestored = false
         dismissedGuestSyncBanner = false
+        stopLiveSyncStream()
+        lastActionsETag = nil
         // Clear cached account-scoped items so switching users never leaves cross-UID ghosts behind.
         actionItems = []
         sessions = []
@@ -6700,9 +7136,11 @@ final class MeekerAppModel {
         whitePaperReports = [:]
         whitePaperAssetPayloads = [:]
         infographicImageCache = [:]
+        infographicImageCacheOrder.removeAll()
         infographicPollTasks.values.forEach { $0.cancel() }
         infographicPollTasks.removeAll()
         videoThumbnailCache = [:]
+        videoThumbnailCacheOrder.removeAll()
         videoPollTasks.values.forEach { $0.cancel() }
         videoPollTasks.removeAll()
         try? FileManager.default.removeItem(at: videoMediaDirectoryURL())
@@ -7593,9 +8031,11 @@ final class MeekerAppModel {
             }
         }
         actionItems = mergedCurrent + otherSessions
+        lastActionsETag = nil
     }
 
     private func replaceItem(_ updated: ActionItem) {
+        lastActionsETag = nil
         if let idx = actionItems.firstIndex(where: { $0.id == updated.id }) {
             actionItems[idx] = updated
         } else {
@@ -7824,6 +8264,7 @@ final class MeekerAppModel {
                 actionItems.insert(item, at: 0)
             }
         }
+        lastActionsETag = nil
         whitePaperReports[res.report.id] = res.report
         persistAndReloadWidgets()
         return res

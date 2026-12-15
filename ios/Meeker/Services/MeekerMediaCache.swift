@@ -1,0 +1,211 @@
+import Foundation
+import UIKit
+
+/// Reusable thread-safe, memory-bounded `Data` cache backed by `NSCache`.
+/// Automatically evicts entries under cost/count limits and flushes immediately on
+/// `UIApplication.didReceiveMemoryWarningNotification`.
+final class BoundedDataCache: @unchecked Sendable {
+    private let cache = NSCache<NSString, NSData>()
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    init(totalCostLimit: Int, countLimit: Int, name: String? = nil) {
+        cache.totalCostLimit = max(0, totalCostLimit)
+        cache.countLimit = max(0, countLimit)
+        if let name {
+            cache.name = name
+        }
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.removeAll()
+        }
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func data(forKey key: String) -> Data? {
+        cache.object(forKey: key as NSString) as Data?
+    }
+
+    func setData(_ data: Data, forKey key: String) {
+        cache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
+    }
+
+    func removeData(forKey key: String) {
+        cache.removeObject(forKey: key as NSString)
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+    }
+}
+
+/// Centralized bounded-LRU disk cache pruner for Meeker media directories.
+///
+/// All directory enumeration and file removal runs exclusively off the main thread on a
+/// private serial `.utility` queue. Per-directory scheduling is throttled (at most once
+/// every 30 seconds, with a trailing coalesced pass for write bursts) to avoid redundant
+/// filesystem scans while keeping total disk usage bounded with 20% headroom.
+@MainActor
+final class MeekerMediaCache {
+    static let shared = MeekerMediaCache()
+
+    static let maxVideoDiskBytes: Int64 = 250 * 1024 * 1024
+    static let maxInfographicDiskBytes: Int64 = 60 * 1024 * 1024
+    static let maxVideoThumbDiskBytes: Int64 = 40 * 1024 * 1024
+    static let maxAudioDiskBytes: Int64 = 120 * 1024 * 1024
+    static let maxWhitePaperDiskBytes: Int64 = 80 * 1024 * 1024
+
+    private static let minPruneInterval: TimeInterval = 30
+    private nonisolated static let targetHeadroomRatio: Double = 0.80
+
+    private let ioQueue = DispatchQueue(label: "com.meeker.mediacache.prune", qos: .utility)
+    private var lastPruneScheduledUptime: [String: TimeInterval] = [:]
+    private var pendingTrailingPrunes: [String: Task<Void, Never>] = [:]
+
+    private init() {}
+
+    /// Schedules an asynchronous LRU disk prune for `directory` if it exceeds `maxBytes`.
+    /// Throttled per directory path to at most once every 30 seconds (leading-edge immediate
+    /// on first call, plus a single trailing coalesced pass if writes occur during cooldown).
+    func scheduleDiskPrune(directory: URL, maxBytes: Int64) {
+        guard maxBytes > 0 else { return }
+
+        let key = directory.standardizedFileURL.path
+        let now = ProcessInfo.processInfo.systemUptime
+
+        if let last = lastPruneScheduledUptime[key] {
+            let elapsed = now - last
+            if elapsed < Self.minPruneInterval {
+                if pendingTrailingPrunes[key] == nil {
+                    let remainingSeconds = max(0.5, Self.minPruneInterval - elapsed)
+                    pendingTrailingPrunes[key] = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(remainingSeconds))
+                        guard let self, !Task.isCancelled else { return }
+                        self.pendingTrailingPrunes.removeValue(forKey: key)
+                        self.enqueueDiskPruneNow(directory: directory, key: key, maxBytes: maxBytes)
+                    }
+                }
+                return
+            }
+        }
+
+        pendingTrailingPrunes.removeValue(forKey: key)?.cancel()
+        enqueueDiskPruneNow(directory: directory, key: key, maxBytes: maxBytes)
+    }
+
+    /// Schedules background LRU pruning across all known Meeker media cache directories
+    /// inside `Caches`.
+    func pruneAllKnownCachesInBackground() {
+        guard let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let knownCaches: [(folder: String, maxBytes: Int64)] = [
+            ("MeekerVideos", Self.maxVideoDiskBytes),
+            ("MeekerInfographics", Self.maxInfographicDiskBytes),
+            ("MeekerVideoThumbs", Self.maxVideoThumbDiskBytes),
+            ("MeekerAudio", Self.maxAudioDiskBytes),
+            ("meeker-whitepapers", Self.maxWhitePaperDiskBytes),
+        ]
+        for entry in knownCaches {
+            let dir = cachesDir.appendingPathComponent(entry.folder, isDirectory: true)
+            scheduleDiskPrune(directory: dir, maxBytes: entry.maxBytes)
+        }
+    }
+
+    private func enqueueDiskPruneNow(directory: URL, key: String, maxBytes: Int64) {
+        lastPruneScheduledUptime[key] = ProcessInfo.processInfo.systemUptime
+        ioQueue.async {
+            Self.pruneDirectoryOnIOQueue(directory: directory, maxBytes: maxBytes)
+        }
+    }
+
+    private nonisolated static func pruneDirectoryOnIOQueue(directory: URL, maxBytes: Int64) {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            return
+        }
+
+        let resourceKeys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .isDirectoryKey,
+            .fileSizeKey,
+            .totalFileAllocatedSizeKey,
+            .contentAccessDateKey,
+            .contentModificationDateKey,
+        ]
+
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: Array(resourceKeys),
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        struct CachedFileEntry {
+            let url: URL
+            let size: Int64
+            let lastUsedDate: Date
+        }
+
+        var files: [CachedFileEntry] = []
+        var subdirectories: [URL] = []
+        var totalBytes: Int64 = 0
+
+        while let item = enumerator.nextObject() as? URL {
+            guard let values = try? item.resourceValues(forKeys: resourceKeys) else {
+                continue
+            }
+            if values.isDirectory == true {
+                subdirectories.append(item)
+                continue
+            }
+            guard values.isRegularFile == true else { continue }
+
+            let fileSize = max(0, Int64(values.fileSize ?? values.totalFileAllocatedSize ?? 0))
+            let lastUsedDate: Date
+            if let accessDate = values.contentAccessDate, let modDate = values.contentModificationDate {
+                lastUsedDate = max(accessDate, modDate)
+            } else {
+                lastUsedDate = values.contentAccessDate ?? values.contentModificationDate ?? .distantPast
+            }
+
+            files.append(CachedFileEntry(url: item, size: fileSize, lastUsedDate: lastUsedDate))
+            totalBytes += fileSize
+        }
+
+        guard totalBytes > maxBytes else { return }
+
+        let targetBytes = Int64(Double(maxBytes) * Self.targetHeadroomRatio)
+        files.sort { $0.lastUsedDate < $1.lastUsedDate }
+
+        for entry in files {
+            guard totalBytes > targetBytes else { break }
+            do {
+                try fm.removeItem(at: entry.url)
+                totalBytes = max(0, totalBytes - entry.size)
+            } catch {
+                // Entry may have been deleted concurrently or temporarily locked; continue pruning.
+            }
+        }
+
+        // Remove empty subdirectories deepest-first (never removing the root cache directory itself).
+        let sortedSubdirectories = subdirectories.sorted {
+            $0.pathComponents.count > $1.pathComponents.count
+        }
+        for dirURL in sortedSubdirectories {
+            if let contents = try? fm.contentsOfDirectory(atPath: dirURL.path), contents.isEmpty {
+                try? fm.removeItem(at: dirURL)
+            }
+        }
+    }
+}

@@ -25,6 +25,7 @@ import type {
   WhitePaperReport,
 } from "../types";
 import { cleanJsonString } from "../utils/server-utils";
+import { registerStudioJob, STUDIO_RENDER_SEMAPHORE } from "../utils/resilience";
 import type { DataStore } from "./firebase";
 import { normalizeReportStyle, renderWhitePaperGoogleDocsHTML } from "./report-html";
 import { normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
@@ -1281,6 +1282,15 @@ async function runFullAudioPipeline(opts: {
 }): Promise<void> {
   const { store, userId, voiceName, format, podcastStyle, cohostVoiceName, jobKey, runId } = opts;
   let current = { ...opts.report };
+  const reg = registerStudioJob({
+    kind: "audio",
+    userId,
+    reportId: current.id,
+    actionItemId: current.actionItemId || undefined,
+    label: format === "podcast"
+      ? `Two-host ${podcastStyle || "conversational"} podcast`
+      : `Full-paper audiobook (${voiceName})`,
+  });
 
   const isSuperseded = () => {
     const active = activeAudioJobs.get(jobKey);
@@ -1294,6 +1304,7 @@ async function runFullAudioPipeline(opts: {
     extra: Partial<WhitePaperReport> = {},
   ) => {
     if (isSuperseded()) return false;
+    reg.touch();
     const latest = await store.getWhitePaperReport(userId, current.id);
     if (!latest) return false;
     current = {
@@ -1398,14 +1409,22 @@ async function runFullAudioPipeline(opts: {
       }
     }
 
-    const encodingMsg = format === "podcast"
-      ? "Mixing two-host podcast & encoding M4A..."
-      : "Stitching seamless audio & encoding M4A...";
-    if (!(await checkpoint("encoding", encodingMsg, 88))) return;
+    const renderStats = STUDIO_RENDER_SEMAPHORE.stats();
+    if (renderStats.active >= renderStats.maxConcurrent) {
+      if (!(await checkpoint("encoding", "Waiting for render slot...", 86))) return;
+    }
 
-    const slug = slugifyTitle(current.title);
-    const encoded = await stitchAndEncodeAudio(wavByIndex, slug, format);
-    if (isSuperseded()) return;
+    const encoded = await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+      reg.touch();
+      const encodingMsg = format === "podcast"
+        ? "Mixing two-host podcast & encoding M4A..."
+        : "Stitching seamless audio & encoding M4A...";
+      if (!(await checkpoint("encoding", encodingMsg, 88))) return null;
+
+      const slug = slugifyTitle(current.title);
+      return await stitchAndEncodeAudio(wavByIndex, slug, format);
+    });
+    if (!encoded || isSuperseded()) return;
 
     const savingMsg = format === "podcast"
       ? "Saving podcast episode to cloud library..."
@@ -1457,6 +1476,8 @@ async function runFullAudioPipeline(opts: {
     await checkpoint("failed", format === "podcast" ? "Podcast production failed" : "Audio narration failed", 0, {
       fullAudioError: msg,
     });
+  } finally {
+    reg.finish();
   }
 }
 

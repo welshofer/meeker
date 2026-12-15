@@ -23,6 +23,7 @@ import type {
   WhitePaperReport,
 } from "../types";
 import { buildResearchPrompt, cleanJsonString, safeSeg, splitTiers } from "../utils/server-utils";
+import { registerStudioJob, STUDIO_RENDER_SEMAPHORE } from "../utils/resilience";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import {
   BRAND_FONT_PRESETS,
@@ -925,6 +926,14 @@ async function runInfographicPipeline(opts: {
   const assetId = `infographic-${variantId}`;
   const planAssetId = `infographic-plan-${variantId}`;
 
+  const reg = registerStudioJob({
+    kind: "infographic",
+    userId,
+    reportId: current.id,
+    actionItemId: current.actionItemId || undefined,
+    label: `${isRefinement ? "Refine " : ""}${theme.shortName} ${orientation} infographic`,
+  });
+
   const isSuperseded = () => {
     const active = activeInfographicJobs.get(jobKey);
     return Boolean(active && active.runId !== runId);
@@ -937,6 +946,7 @@ async function runInfographicPipeline(opts: {
     extra: Partial<WhitePaperReport> = {},
   ): Promise<boolean> => {
     if (isSuperseded()) return false;
+    reg.touch();
     const latest = await store.getWhitePaperReport(userId, current.id);
     if (!latest) return false;
     current = {
@@ -1133,22 +1143,31 @@ async function runInfographicPipeline(opts: {
     ]);
 
     // Stage 2: High-res infographic rendering (Nano Banana Pro -> Nano Banana 3 -> Flash Image)
-    if (!(await checkpoint(
-      "rendering",
-      `Rendering high-res ${theme.shortName} ${orientationLabel} infographic...`,
-      66,
-      current.infographicAssetId
-        ? {}
-        : {
-            infographicTitle: plan.title,
-            infographicCaption: plan.subtitle,
-          },
-    ))) {
-      return;
+    const renderStats = STUDIO_RENDER_SEMAPHORE.stats();
+    if (renderStats.active >= renderStats.maxConcurrent) {
+      if (!(await checkpoint("rendering", "Waiting for render slot...", 60))) {
+        return;
+      }
     }
 
-    const rendered = await renderInfographicImage(ai, plan, style, brandKit, effectivePaletteThemeId);
-    if (isSuperseded()) return;
+    const rendered = await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+      reg.touch();
+      if (!(await checkpoint(
+        "rendering",
+        `Rendering high-res ${theme.shortName} ${orientationLabel} infographic...`,
+        66,
+        current.infographicAssetId
+          ? {}
+          : {
+              infographicTitle: plan.title,
+              infographicCaption: plan.subtitle,
+            },
+      ))) {
+        return null;
+      }
+      return await renderInfographicImage(ai, plan, style, brandKit, effectivePaletteThemeId);
+    });
+    if (!rendered || isSuperseded()) return;
 
     const ext = rendered.mimeType.includes("jpeg") || rendered.mimeType.includes("jpg")
       ? "jpg"
@@ -1275,6 +1294,8 @@ async function runInfographicPipeline(opts: {
     await checkpoint("failed", "Infographic generation failed", 0, {
       infographicError: msg,
     });
+  } finally {
+    reg.finish();
   }
 }
 

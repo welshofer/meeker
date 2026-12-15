@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { askAgent, groundedSearcher } from "../agents/agents";
 import type { ActionItemRecord, BrandKit, GroundingSource, ReportStyle, WhitePaperReport } from "../types";
 import { buildResearchPrompt, splitTiers } from "../utils/server-utils";
+import { registerStudioJob } from "../utils/resilience";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import { pickContrastingInkHex, sanitizeBrandKit } from "./brand-kit";
 import { emitDecisionTelemetry, gradeResearchSourcesWithDecisions, isDecisionsApiEnabled } from "./decisions";
@@ -995,6 +996,15 @@ async function runGoogleSheetPipeline(opts: {
 }): Promise<void> {
   const { store, userId, googleAccessToken, style, brandKit, refinementInstructions } = opts;
   let current = opts.report;
+  const reg = registerStudioJob({
+    kind: "sheet",
+    userId,
+    reportId: current.id,
+    actionItemId: current.actionItemId || undefined,
+    label: refinementInstructions
+      ? `Refine Google Sheet: ${(current.title || current.query || "").slice(0, 50)}`
+      : `Google Sheet: ${(current.title || current.query || "").slice(0, 50)}`,
+  });
 
   const updateProgress = async (
     status: WhitePaperReport["googleSheetStatus"],
@@ -1002,6 +1012,7 @@ async function runGoogleSheetPipeline(opts: {
     stage: string,
     extra?: Partial<WhitePaperReport>,
   ) => {
+    reg.touch();
     current = {
       ...current,
       ...extra,
@@ -1298,6 +1309,8 @@ async function runGoogleSheetPipeline(opts: {
     await updateProgress("failed", 0, "Sheet creation failed", {
       googleSheetError: msg,
     });
+  } finally {
+    reg.finish();
   }
 }
 

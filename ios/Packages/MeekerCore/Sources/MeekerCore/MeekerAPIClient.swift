@@ -104,6 +104,18 @@ public struct SessionPatch: Encodable, Sendable {
     }
 }
 
+public struct ConditionalActionsResponse: Equatable, Sendable {
+    public let items: [ActionItem]? // nil when server responded 304 Not Modified
+    public let etag: String?
+    public let notModified: Bool
+
+    public init(items: [ActionItem]?, etag: String?, notModified: Bool) {
+        self.items = items
+        self.etag = etag
+        self.notModified = notModified
+    }
+}
+
 /// Zero-dependency async/await client for Meeker Cloud Run + Firebase + Vertex AI backend.
 public struct MeekerAPIClient: Sendable {
     public let settings: CloudSettings
@@ -1381,10 +1393,97 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: Res.self).sessions
     }
 
-    public func fetchActions() async throws -> [ActionItem] {
-        struct Res: Decodable { let actionItems: [ActionItem] }
-        let req = try makeRequest(path: "/api/actions")
-        return try await perform(req, as: Res.self).actionItems
+    public func fetchActions(
+        status: ActionItemStatus? = nil,
+        kind: ActionItemKind? = nil
+    ) async throws -> [ActionItem] {
+        let result = try await fetchActionsConditional(status: status, kind: kind, ifNoneMatch: nil)
+        return result.items ?? []
+    }
+
+    public func fetchActionsConditional(
+        status: ActionItemStatus? = nil,
+        kind: ActionItemKind? = nil,
+        ifNoneMatch: String? = nil
+    ) async throws -> ConditionalActionsResponse {
+        struct ActionItemsResponse: Decodable {
+            let actionItems: [ActionItem]
+        }
+
+        var queryParts: [String] = []
+        if let status {
+            queryParts.append("status=\(encodeQueryValue(status.rawValue))")
+        }
+        if let kind {
+            queryParts.append("kind=\(encodeQueryValue(kind.rawValue))")
+        }
+        let path = queryParts.isEmpty ? "/api/actions" : "/api/actions?\(queryParts.joined(separator: "&"))"
+
+        var req = try makeRequest(path: path)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let cleanIfNoneMatch = cleanOptionalString(ifNoneMatch)
+        if let cleanIfNoneMatch {
+            req.setValue(cleanIfNoneMatch, forHTTPHeaderField: "If-None-Match")
+        }
+
+        let attemptsAllowed = 1 + maxGetRetries
+        var lastError: Error = MeekerAPIError.offline
+        for attempt in 0..<attemptsAllowed {
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    throw MeekerAPIError.offline
+                }
+                if http.statusCode == 304 {
+                    let respETag = cleanOptionalString(http.value(forHTTPHeaderField: "ETag"))
+                    return ConditionalActionsResponse(
+                        items: nil,
+                        etag: respETag ?? cleanIfNoneMatch,
+                        notModified: true
+                    )
+                }
+                if http.statusCode == 429 {
+                    let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
+                    let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+                    let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
+                    let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
+                    throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+                }
+                if !(200..<300).contains(http.statusCode) {
+                    let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
+                        ?? String(data: data, encoding: .utf8)
+                        ?? "Unknown error"
+                    let apiErr = MeekerAPIError.httpError(http.statusCode, msg)
+                    if Self.retryableStatusCodes.contains(http.statusCode) && attempt + 1 < attemptsAllowed {
+                        lastError = apiErr
+                        let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
+                        if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                        continue
+                    }
+                    throw apiErr
+                }
+                let respETag = cleanOptionalString(http.value(forHTTPHeaderField: "ETag"))
+                do {
+                    let decoded = try JSONDecoder().decode(ActionItemsResponse.self, from: data)
+                    return ConditionalActionsResponse(
+                        items: decoded.actionItems,
+                        etag: respETag,
+                        notModified: false
+                    )
+                } catch {
+                    throw MeekerAPIError.decodingError(error.localizedDescription)
+                }
+            } catch let urlErr as URLError {
+                if shouldRetry(urlError: urlErr) && attempt + 1 < attemptsAllowed {
+                    lastError = urlErr
+                    let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
+                    if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                    continue
+                }
+                throw urlErr
+            }
+        }
+        throw lastError
     }
 
     public func fetchAction(id: String) async throws -> ActionItem {

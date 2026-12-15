@@ -231,17 +231,25 @@ final class LiveCompanionEngine {
     var onSessionSaved: (@MainActor (MeekerSession) -> Void)?
     var onDeviceToolRequest: (@MainActor (String, [String: Any]) async -> [String: Any])?
 
+    private static let reconnectBackoffMs: [Int] = [600, 1_400, 3_000, 5_500]
+
     private var wsSession: URLSession?
     private var wsTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
     private var pingLoopTask: Task<Void, Never>?
     private var connectionGeneration = 0
+    private var consecutiveReconnectAttempts = 0
+    private var consecutivePingFailures = 0
+    private var unansweredPingCount = 0
     private var audioEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var playbackFormat: AVAudioFormat?
     private var tapBridge: LiveMicAudioTapBridge?
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
+    private var configChangeObserver: NSObjectProtocol?
+    private var configChangeDebounceTask: Task<Void, Never>?
+    private var isAudioInterrupted = false
     private var ownsActiveAudioSession = false
     private static var activeAudioEngineCount = 0
     private var scheduledPlaybackBuffers = 0
@@ -322,7 +330,7 @@ final class LiveCompanionEngine {
 
         await openWebSocket(
             generation: gen,
-            attempt: 0,
+            forceRefresh: false,
             requestProvider: requestProvider,
             startPayload: startPayload
         )
@@ -330,20 +338,24 @@ final class LiveCompanionEngine {
 
     private func openWebSocket(
         generation gen: Int,
-        attempt: Int,
+        forceRefresh: Bool,
         requestProvider: @escaping @MainActor (Bool) async throws -> URLRequest,
         startPayload: [String: Any]
     ) async {
         guard gen == connectionGeneration else { return }
 
-        // Force-refresh Firebase & Google tokens on any retry attempt to immediately recover from 401/expired JWTs.
-        let forceRefresh = attempt > 0
         let request: URLRequest
         do {
             request = try await requestProvider(forceRefresh)
         } catch {
             guard gen == connectionGeneration else { return }
-            tearDownInternal(finalState: .error("Connection setup failed: \(error.localizedDescription)"))
+            await scheduleReconnectOrTearDown(
+                generation: gen,
+                error: error,
+                errorPrefix: "Connection setup failed",
+                requestProvider: requestProvider,
+                startPayload: startPayload
+            )
             return
         }
         guard gen == connectionGeneration else { return }
@@ -353,6 +365,8 @@ final class LiveCompanionEngine {
         wsTask = nil
         wsSession?.invalidateAndCancel()
         wsSession = nil
+        consecutivePingFailures = 0
+        unansweredPingCount = 0
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldUsePipelining = false
@@ -372,7 +386,6 @@ final class LiveCompanionEngine {
             await self?.runReceiveLoop(
                 task: task,
                 generation: gen,
-                attempt: attempt,
                 requestProvider: requestProvider,
                 startPayload: startPayload
             )
@@ -383,8 +396,36 @@ final class LiveCompanionEngine {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(20))
                 guard !Task.isCancelled, let self, self.connectionGeneration == gen, self.wsTask === task else { return }
-                if self.state == .connected {
-                    task.sendPing { _ in }
+                guard self.state == .connected else { continue }
+
+                // If two consecutive keepalive pings went completely unanswered (half-open cellular blackhole),
+                // cancel the stale socket so runReceiveLoop triggers an immediate clean reconnect.
+                if self.unansweredPingCount >= 2 {
+                    self.unansweredPingCount = 0
+                    self.consecutivePingFailures = 0
+                    task.cancel(with: .goingAway, reason: nil)
+                    return
+                }
+                self.unansweredPingCount += 1
+
+                task.sendPing { [weak self] pingError in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.connectionGeneration == gen,
+                              self.wsTask === task,
+                              self.state == .connected else { return }
+                        if let pingError {
+                            self.consecutivePingFailures += 1
+                            if self.consecutivePingFailures >= 2 || Self.isFatalPingError(pingError) {
+                                self.consecutivePingFailures = 0
+                                self.unansweredPingCount = 0
+                                task.cancel(with: .goingAway, reason: nil)
+                            }
+                        } else {
+                            self.consecutivePingFailures = 0
+                            self.unansweredPingCount = 0
+                        }
+                    }
                 }
             }
         }
@@ -533,6 +574,7 @@ final class LiveCompanionEngine {
                 }
             }
         )
+        bridge.setMuted(isMuted)
         self.tapBridge = bridge
 
         Self.installTapOffMain(on: inputNode, bridge: bridge)
@@ -563,6 +605,18 @@ final class LiveCompanionEngine {
             }
         }
 
+        // Recover cleanly when hardware route or Bluetooth HFP sample-rate switches stop AVAudioEngine
+        // (e.g., AirPods connected/disconnected mid-call) so Live Voice never silently loses audio.
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleAudioEngineConfigurationChange()
+            }
+        }
+
         // Cleanly pause & recover audio engine if a phone call or Siri interrupts Live Companion.
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
@@ -575,25 +629,79 @@ final class LiveCompanionEngine {
                 guard let self, let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
                 switch type {
                 case .began:
+                    self.isAudioInterrupted = true
                     self.playerNode?.pause()
                     self.audioEngine?.pause()
                     self.activeToolLabel = "Paused for audio interruption"
                 case .ended:
+                    self.isAudioInterrupted = false
                     let shouldResume = rawOpts.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? true
-                    guard shouldResume, self.state == .connected else { return }
+                    guard shouldResume, self.state.isActive else { return }
                     do {
                         try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
-                        try self.audioEngine?.start()
-                        self.playerNode?.play()
+                        if let engine = self.audioEngine {
+                            try engine.start()
+                            self.playerNode?.play()
+                        } else {
+                            try self.startAudioPipeline()
+                        }
                         if self.activeToolLabel == "Paused for audio interruption" {
                             self.activeToolLabel = nil
                         }
                     } catch {
-                        self.activeToolLabel = "Audio paused — tap Mute/Unmute to resume"
+                        do {
+                            try self.startAudioPipeline()
+                            if self.activeToolLabel == "Paused for audio interruption" {
+                                self.activeToolLabel = nil
+                            }
+                        } catch {
+                            self.activeToolLabel = "Audio paused — tap Mute/Unmute to resume"
+                        }
                     }
                 @unknown default:
                     break
                 }
+            }
+        }
+    }
+
+    private func handleAudioEngineConfigurationChange() {
+        guard state.isActive, !isAudioInterrupted else { return }
+        let nowSpeaker = Self.detectSpeakerphoneRoute(AVAudioSession.sharedInstance())
+        isSpeakerphoneRoute = nowSpeaker
+        tapBridge?.setSpeakerphoneRoute(nowSpeaker)
+
+        let gen = connectionGeneration
+        configChangeDebounceTask?.cancel()
+        configChangeDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self,
+                  !Task.isCancelled,
+                  self.connectionGeneration == gen,
+                  self.state.isActive,
+                  !self.isAudioInterrupted else { return }
+            self.configChangeDebounceTask = nil
+
+            let updatedSpeaker = Self.detectSpeakerphoneRoute(AVAudioSession.sharedInstance())
+            self.isSpeakerphoneRoute = updatedSpeaker
+            self.tapBridge?.setSpeakerphoneRoute(updatedSpeaker)
+
+            if !(self.audioEngine?.isRunning ?? false) {
+                do {
+                    try self.startAudioPipeline()
+                } catch {
+                    // Hardware routes (e.g., Bluetooth HFP profile negotiation) may still be settling; retry once.
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled,
+                          self.connectionGeneration == gen,
+                          self.state.isActive,
+                          !self.isAudioInterrupted else { return }
+                    if !(self.audioEngine?.isRunning ?? false) {
+                        try? self.startAudioPipeline()
+                    }
+                }
+            } else if let player = self.playerNode, !player.isPlaying {
+                player.play()
             }
         }
     }
@@ -609,6 +717,12 @@ final class LiveCompanionEngine {
     }
 
     private func stopAudioPipeline() {
+        configChangeDebounceTask?.cancel()
+        configChangeDebounceTask = nil
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
         if let obs = routeObserver {
             NotificationCenter.default.removeObserver(obs)
             routeObserver = nil
@@ -742,7 +856,6 @@ final class LiveCompanionEngine {
     private func runReceiveLoop(
         task: URLSessionWebSocketTask,
         generation gen: Int,
-        attempt: Int,
         requestProvider: @escaping @MainActor (Bool) async throws -> URLRequest,
         startPayload: [String: Any]
     ) async {
@@ -762,26 +875,184 @@ final class LiveCompanionEngine {
                 }
             } catch {
                 guard !Task.isCancelled, gen == connectionGeneration, self.wsTask === task else { return }
-                // Auto-retry up to 2 times with fresh auth when the initial handshake drops (e.g., 401 or Cloud Run cold start).
-                if state == .connecting && attempt < 2 {
-                    let delayMs = attempt == 0 ? 450 : 1_100
-                    activeToolLabel = "Refreshing connection..."
-                    try? await Task.sleep(for: .milliseconds(delayMs))
-                    guard !Task.isCancelled, gen == connectionGeneration else { return }
-                    await openWebSocket(
-                        generation: gen,
-                        attempt: attempt + 1,
-                        requestProvider: requestProvider,
-                        startPayload: startPayload
-                    )
-                    return
-                }
-                if state.isActive {
-                    tearDownInternal(finalState: .error("Connection lost: \(error.localizedDescription)"))
-                }
+                await scheduleReconnectOrTearDown(
+                    generation: gen,
+                    error: error,
+                    errorPrefix: "Connection lost",
+                    requestProvider: requestProvider,
+                    startPayload: startPayload
+                )
                 return
             }
         }
+    }
+
+    private func scheduleReconnectOrTearDown(
+        generation gen: Int,
+        error: Error,
+        errorPrefix: String,
+        requestProvider: @escaping @MainActor (Bool) async throws -> URLRequest,
+        startPayload: [String: Any]
+    ) async {
+        guard !Task.isCancelled, gen == connectionGeneration else { return }
+
+        let canRetry = state.isActive
+            && !Self.isNonRetryableFatalError(error)
+            && consecutiveReconnectAttempts < Self.reconnectBackoffMs.count
+
+        guard canRetry else {
+            if state.isActive {
+                tearDownInternal(finalState: .error("\(errorPrefix): \(error.localizedDescription)"))
+            }
+            return
+        }
+
+        let delayMs = Self.reconnectBackoffMs[consecutiveReconnectAttempts]
+        consecutiveReconnectAttempts += 1
+
+        // Keep transcript (`turns`), `liveActions`, `cameraEnabled`, and the CoreAudio VP-IO pipeline intact;
+        // cleanly pause any partial assistant playback and release the speakerphone echo lock.
+        interruptAssistantPlayback(immediateMicRelease: true)
+        interimUserText = ""
+        state = .connecting
+        activeToolLabel = "Reconnecting Live Companion..."
+
+        // Clean up only the dead socket & ping loop during backoff sleep.
+        pingLoopTask?.cancel()
+        pingLoopTask = nil
+        consecutivePingFailures = 0
+        unansweredPingCount = 0
+        wsTask?.cancel(with: .goingAway, reason: nil)
+        wsTask = nil
+        wsSession?.invalidateAndCancel()
+        wsSession = nil
+
+        try? await Task.sleep(for: .milliseconds(delayMs))
+        guard !Task.isCancelled, gen == connectionGeneration, state.isActive else { return }
+
+        var reconnectPayload = startPayload
+        reconnectPayload["cameraEnabled"] = cameraEnabled
+
+        await openWebSocket(
+            generation: gen,
+            forceRefresh: true,
+            requestProvider: requestProvider,
+            startPayload: reconnectPayload
+        )
+    }
+
+    private static func isNonRetryableFatalError(_ error: Error) -> Bool {
+        if let apiError = error as? MeekerAPIError {
+            switch apiError {
+            case .invalidURL:
+                return true
+            case .httpError(let code, _):
+                // 401 may recover with forceRefresh, 408/429/5xx are transient;
+                // other 4xx errors indicate non-retryable configuration or authorization issues.
+                return (400...499).contains(code) && code != 401 && code != 408 && code != 429
+            case .offline, .rateLimited, .decodingError:
+                return false
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .badURL,
+                 .unsupportedURL,
+                 .appTransportSecurityRequiresSecureConnection,
+                 .serverCertificateHasBadDate,
+                 .serverCertificateUntrusted,
+                 .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid,
+                 .clientCertificateRejected,
+                 .clientCertificateRequired:
+                return true
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch nsError.code {
+            case NSURLErrorBadURL,
+                 NSURLErrorUnsupportedURL,
+                 NSURLErrorAppTransportSecurityRequiresSecureConnection,
+                 NSURLErrorServerCertificateHasBadDate,
+                 NSURLErrorServerCertificateUntrusted,
+                 NSURLErrorServerCertificateHasUnknownRoot,
+                 NSURLErrorServerCertificateNotYetValid,
+                 NSURLErrorClientCertificateRejected,
+                 NSURLErrorClientCertificateRequired:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    private static func isFatalPingError(_ error: Error) -> Bool {
+        if let posixError = error as? POSIXError {
+            switch posixError.code {
+            case .EBADF, .EPIPE, .ENETDOWN, .ENETUNREACH, .ENETRESET,
+                 .ECONNABORTED, .ECONNRESET, .ENOTCONN, .ESHUTDOWN,
+                 .ETIMEDOUT, .EHOSTDOWN, .EHOSTUNREACH:
+                return true
+            default:
+                return false
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut,
+                 .cannotFindHost,
+                 .cannotConnectToHost,
+                 .networkConnectionLost,
+                 .dnsLookupFailed,
+                 .notConnectedToInternet,
+                 .internationalRoamingOff,
+                 .callIsActive,
+                 .dataNotAllowed,
+                 .secureConnectionFailed,
+                 .badServerResponse,
+                 .zeroByteResource:
+                return true
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain {
+            let fatalPOSIXCodes: Set<Int> = [
+                Int(EBADF), Int(EPIPE), Int(ENETDOWN), Int(ENETUNREACH), Int(ENETRESET),
+                Int(ECONNABORTED), Int(ECONNRESET), Int(ENOTCONN), Int(ESHUTDOWN),
+                Int(ETIMEDOUT), Int(EHOSTDOWN), Int(EHOSTUNREACH),
+            ]
+            if fatalPOSIXCodes.contains(nsError.code) {
+                return true
+            }
+        } else if nsError.domain == NSURLErrorDomain {
+            let fatalURLCodes: Set<Int> = [
+                NSURLErrorTimedOut,
+                NSURLErrorCannotFindHost,
+                NSURLErrorCannotConnectToHost,
+                NSURLErrorNetworkConnectionLost,
+                NSURLErrorDNSLookupFailed,
+                NSURLErrorNotConnectedToInternet,
+                NSURLErrorInternationalRoamingOff,
+                NSURLErrorCallIsActive,
+                NSURLErrorDataNotAllowed,
+                NSURLErrorSecureConnectionFailed,
+                NSURLErrorBadServerResponse,
+                NSURLErrorZeroByteResource,
+            ]
+            if fatalURLCodes.contains(nsError.code) {
+                return true
+            }
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isFatalPingError(underlying)
+        }
+        return false
     }
 
     private func handleServerJSON(_ text: String, generation gen: Int) {
@@ -792,6 +1063,9 @@ final class LiveCompanionEngine {
 
         switch type {
         case "ready":
+            consecutiveReconnectAttempts = 0
+            consecutivePingFailures = 0
+            unansweredPingCount = 0
             activeModel = (obj["model"] as? String) ?? activeModel
             activeVoiceName = (obj["voiceName"] as? String) ?? activeVoiceName
             if let lvl = obj["thinkingLevel"] as? String, let parsed = LiveThinkingLevel(rawValue: lvl) {
@@ -933,6 +1207,10 @@ final class LiveCompanionEngine {
         receiveLoopTask = nil
         pingLoopTask?.cancel()
         pingLoopTask = nil
+        consecutiveReconnectAttempts = 0
+        consecutivePingFailures = 0
+        unansweredPingCount = 0
+        isAudioInterrupted = false
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
         wsSession?.invalidateAndCancel()

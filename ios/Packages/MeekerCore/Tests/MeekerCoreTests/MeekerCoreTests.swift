@@ -4481,4 +4481,100 @@ struct MeekerCoreTests {
         #expect(V250StubProtocol.records[6].method == "DELETE")
         #expect(V250StubProtocol.records[6].pathAndQuery == "/api/research/reports/wp_250/video/variants/vv%2F2")
     }
+
+    @Test("v2.5.1 MeekerAPIClient.fetchActionsConditional captures ETag on 200, sends If-None-Match, and short-circuits 304 Not Modified without JSON decode")
+    func apiClientV251ConditionalActionsETag() async throws {
+        final class ActionsETagStubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var records: [(method: String, pathAndQuery: String, ifNoneMatch: String?)] = []
+            nonisolated(unsafe) static var omitETagOn304 = false
+
+            static func reset() {
+                lock.lock()
+                defer { lock.unlock() }
+                records = []
+                omitETagOn304 = false
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let method = request.httpMethod ?? "GET"
+                let url = request.url ?? URL(string: "https://meeker.example.run.app/api/actions")!
+                let pathAndQuery = url.absoluteString.replacingOccurrences(of: "https://meeker.example.run.app", with: "")
+                let inm = request.value(forHTTPHeaderField: "If-None-Match")
+
+                Self.lock.lock()
+                Self.records.append((method, pathAndQuery, inm))
+                let drop304Header = Self.omitETagOn304
+                Self.lock.unlock()
+
+                let currentETag = #"W/"actions-v251-abc123""#
+                if inm == currentETag {
+                    let headers: [String: String] = drop304Header ? [:] : ["ETag": currentETag]
+                    let resp = HTTPURLResponse(url: url, statusCode: 304, httpVersion: nil, headerFields: headers)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    // Intentionally empty body — client must NEVER try to JSON-decode a 304 response.
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                let payload = Data(#"{"actionItems":[{"id":"act_etag_1","userId":"u1","sessionId":"s1","kind":"task","title":"Review v2.5.1 telemetry","notes":"","status":"pending","uncertain":false,"explicitCommand":true,"createdAt":"2026-12-15T04:00:00Z","updatedAt":"2026-12-15T04:00:00Z"}]}"#.utf8)
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: [
+                        "Content-Type": "application/json",
+                        "ETag": currentETag,
+                    ]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: payload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        ActionsETagStubProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [ActionsETagStubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+
+        // 1. Initial unconditional fetch -> HTTP 200 with ETag captured
+        let first = try await client.fetchActionsConditional()
+        #expect(first.notModified == false)
+        #expect(first.etag == #"W/"actions-v251-abc123""#)
+        #expect(first.items?.count == 1)
+        #expect(first.items?.first?.id == "act_etag_1")
+        #expect(ActionsETagStubProtocol.records[0].method == "GET")
+        #expect(ActionsETagStubProtocol.records[0].pathAndQuery == "/api/actions")
+        #expect(ActionsETagStubProtocol.records[0].ifNoneMatch == nil)
+
+        // 2. Conditional fetch with captured ETag -> sends If-None-Match and receives HTTP 304
+        let second = try await client.fetchActionsConditional(ifNoneMatch: first.etag)
+        #expect(second.notModified == true)
+        #expect(second.items == nil)
+        #expect(second.etag == #"W/"actions-v251-abc123""#)
+        #expect(ActionsETagStubProtocol.records[1].ifNoneMatch == #"W/"actions-v251-abc123""#)
+
+        // 3. Conditional 304 without echoed ETag header preserves caller's ifNoneMatch tag
+        ActionsETagStubProtocol.omitETagOn304 = true
+        let third = try await client.fetchActionsConditional(status: .pending, kind: .task, ifNoneMatch: first.etag)
+        #expect(third.notModified == true)
+        #expect(third.items == nil)
+        #expect(third.etag == first.etag)
+        #expect(ActionsETagStubProtocol.records[2].pathAndQuery == "/api/actions?status=pending&kind=task")
+        #expect(ActionsETagStubProtocol.records[2].ifNoneMatch == first.etag)
+
+        // 4. Backward-compatible fetchActions() still returns decoded items cleanly
+        let legacy = try await client.fetchActions()
+        #expect(legacy.count == 1)
+        #expect(legacy.first?.id == "act_etag_1")
+    }
 }

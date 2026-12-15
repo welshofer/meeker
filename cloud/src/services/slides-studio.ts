@@ -83,6 +83,7 @@ import {
 } from "./decisions";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { emitUserSyncEvent } from "./sync-events";
+import { registerStudioJob } from "../utils/resilience";
 import {
   AUDIENCE_COPY_STANDARD,
   DEFINITION_FIDELITY_STANDARD,
@@ -5649,12 +5650,23 @@ async function runGoogleSlidesPipeline(opts: {
       ? resolvedVisualTheme
       : undefined;
 
+  const reg = registerStudioJob({
+    kind: "slides",
+    userId,
+    reportId: current.id,
+    actionItemId: current.actionItemId || undefined,
+    label: refinementInstructions
+      ? `Refine Google Slides (${resolvedVisualTheme.shortName})`
+      : `Google Slides (${SLIDE_DECK_MODE_META[deckMode].shortName}, ${resolvedVisualTheme.shortName})`,
+  });
+
   const checkpoint = async (
     status: WhitePaperSlidesStatus,
     stage: string,
     progress: number,
     extra: Partial<WhitePaperReport> = {},
   ) => {
+    reg.touch();
     const latest = await store.getWhitePaperReport(userId, current.id);
     if (!latest) return false;
     current = {
@@ -6264,6 +6276,7 @@ async function runGoogleSlidesPipeline(opts: {
       googleSlidesError: friendlyMsg,
     });
   } finally {
+    reg.finish();
     if (tokensToClean.length > 0) {
       await Promise.all(tokensToClean.map(t => store.deleteEphemeralSlideMediaToken(t).catch(() => {})));
     }

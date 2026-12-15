@@ -34,6 +34,7 @@ import type {
   WhitePaperVideoStatus,
 } from "../types";
 import { buildResearchPrompt, cleanJsonString, safeSeg, splitTiers } from "../utils/server-utils";
+import { registerStudioJob, STUDIO_RENDER_SEMAPHORE, withRetry } from "../utils/resilience";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import {
   BRAND_FONT_PRESETS,
@@ -2174,15 +2175,18 @@ async function scriptExplainerStoryboard(
 
   for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
     try {
-      const res = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-          temperature: 0.35,
-          maxOutputTokens: 8192,
-        },
-      });
+      const res = await withRetry(
+        () => ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            temperature: 0.35,
+            maxOutputTokens: 8192,
+          },
+        }),
+        { maxAttempts: 3, baseDelayMs: 700, label: `video-studio:explainer-script:${model}` },
+      );
       const rawText = (res.text || "").trim();
       if (!rawText) continue;
       const parsed = JSON.parse(cleanJsonString(rawText)) as Record<string, unknown>;
@@ -2490,15 +2494,18 @@ async function scriptCinematicStoryboard(
 
   for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
     try {
-      const res = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-          temperature: 0.35,
-          maxOutputTokens: 8192,
-        },
-      });
+      const res = await withRetry(
+        () => ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            temperature: 0.35,
+            maxOutputTokens: 8192,
+          },
+        }),
+        { maxAttempts: 3, baseDelayMs: 700, label: `video-studio:cinematic-script:${model}` },
+      );
       const rawText = (res.text || "").trim();
       if (!rawText) continue;
       const parsed = JSON.parse(cleanJsonString(rawText)) as Record<string, unknown>;
@@ -2659,17 +2666,20 @@ async function generateVideoArtworkImage(
   for (const model of models) {
     for (const ratio of ["9:16", "3:4"] as const) {
       try {
-        const res = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            responseModalities: ["IMAGE"],
-            imageConfig: {
-              aspectRatio: ratio,
-              imageSize: "2K",
+        const res = await withRetry(
+          () => ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              responseModalities: ["IMAGE"],
+              imageConfig: {
+                aspectRatio: ratio,
+                imageSize: "2K",
+              },
             },
-          },
-        });
+          }),
+          { maxAttempts: 3, baseDelayMs: 700, label: `video-studio:artwork:${model}` },
+        );
         const parts = res.candidates?.[0]?.content?.parts || [];
         const img = parts.find((p: any) => p.inlineData?.data && (p.inlineData.mimeType || "").startsWith("image/"));
         if (img?.inlineData?.data) {
@@ -2710,37 +2720,46 @@ async function generateVeoLivingClip(opts: {
   motionPrompt: string;
   aspectRatio: VideoAspectRatio;
   segmentId: string;
+  onHeartbeat?: () => void;
 }): Promise<{ mp4: Buffer; model: string } | null> {
-  const { keyframeData, keyframeMimeType, motionPrompt, aspectRatio, segmentId } = opts;
+  const { keyframeData, keyframeMimeType, motionPrompt, aspectRatio, segmentId, onHeartbeat } = opts;
   const veoAi = createVeoVertexClient();
   const candidates = [VEO_PRIMARY_MODEL, VEO_FALLBACK_MODEL].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
   const ratioStr = aspectRatio === "portrait" ? "9:16" : "16:9";
 
   for (const model of candidates) {
     try {
-      let operation = await veoAi.models.generateVideos({
-        model,
-        source: {
-          prompt: motionPrompt,
-          image: {
-            imageBytes: keyframeData.toString("base64"),
-            mimeType: keyframeMimeType || "image/png",
+      let operation = await withRetry(
+        () => veoAi.models.generateVideos({
+          model,
+          source: {
+            prompt: motionPrompt,
+            image: {
+              imageBytes: keyframeData.toString("base64"),
+              mimeType: keyframeMimeType || "image/png",
+            },
           },
-        },
-        config: {
-          aspectRatio: ratioStr,
-          durationSeconds: 8,
-          resolution: "1080p",
-          numberOfVideos: 1,
-          generateAudio: false,
-          personGeneration: "dont_allow",
-        },
-      });
+          config: {
+            aspectRatio: ratioStr,
+            durationSeconds: 8,
+            resolution: "1080p",
+            numberOfVideos: 1,
+            generateAudio: false,
+            personGeneration: "dont_allow",
+          },
+        }),
+        { maxAttempts: 3, baseDelayMs: 700, label: `video-studio:veo-start:${model}` },
+      );
 
       const deadline = Date.now() + 240_000;
       while (!operation.done && Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 6_000));
-        operation = await veoAi.operations.getVideosOperation({ operation });
+        onHeartbeat?.();
+        const currentOp = operation;
+        operation = await withRetry(
+          () => veoAi.operations.getVideosOperation({ operation: currentOp }),
+          { maxAttempts: 3, baseDelayMs: 700, label: `video-studio:veo-poll:${segmentId}` },
+        );
       }
 
       if (!operation.done) {
@@ -2758,12 +2777,19 @@ async function generateVeoLivingClip(opts: {
         }
       }
       if (generated?.uri && /^https?:\/\//i.test(generated.uri)) {
-        const res = await fetch(generated.uri, { signal: AbortSignal.timeout(45_000) });
-        if (res.ok) {
-          const buf = Buffer.from(await res.arrayBuffer());
-          if (buf.length > 10_000) {
-            return { mp4: buf, model };
-          }
+        const uri = generated.uri;
+        const buf = await withRetry(
+          async () => {
+            const res = await fetch(uri, { signal: AbortSignal.timeout(45_000) });
+            if (!res.ok) {
+              throw Object.assign(new Error(`Veo media download HTTP ${res.status}`), { status: res.status });
+            }
+            return Buffer.from(await res.arrayBuffer());
+          },
+          { maxAttempts: 3, baseDelayMs: 700, label: `video-studio:veo-download:${segmentId}` },
+        );
+        if (buf.length > 10_000) {
+          return { mp4: buf, model };
         }
       }
       const raiReasons = operation.response?.raiMediaFilteredReasons?.join("; ");
@@ -2785,14 +2811,11 @@ async function synthesizeTurnWithRetry(text: string, voiceName: string): Promise
   if (!cleaned) {
     return ensureWavBuffer(Buffer.alloc(24_000 * 2, 0), 24_000, 1);
   }
-  try {
-    const res = await synthesizeSpeechWav({ text: cleaned, voiceName, style: "research" });
-    return res.wav;
-  } catch {
-    await new Promise(r => setTimeout(r, 900));
-    const retry = await synthesizeSpeechWav({ text: cleaned, voiceName, style: "research" });
-    return retry.wav;
-  }
+  const res = await withRetry(
+    () => synthesizeSpeechWav({ text: cleaned, voiceName, style: "research" }),
+    { maxAttempts: 3, baseDelayMs: 700, label: `video-studio:tts:${voiceName}` },
+  );
+  return res.wav;
 }
 
 interface SynthesizedSegmentAudio {
@@ -3602,6 +3625,14 @@ async function runVideoPipeline(opts: {
   const assetId = `video-${variantId}`;
   const thumbnailAssetId = `video-thumb-${variantId}`;
 
+  const reg = registerStudioJob({
+    kind: "video",
+    userId,
+    reportId: current.id,
+    actionItemId: current.actionItemId || undefined,
+    label: `${modeLabel} ${theme.shortName} video (${aspectLabel})`,
+  });
+
   const isSuperseded = () => {
     const active = activeVideoJobs.get(jobKey);
     return Boolean(active && active.runId !== runId);
@@ -3614,6 +3645,7 @@ async function runVideoPipeline(opts: {
     extra: Partial<WhitePaperReport> = {},
   ): Promise<boolean> => {
     if (isSuperseded()) return false;
+    reg.touch();
     const latest = await store.getWhitePaperReport(userId, current.id);
     if (!latest) return false;
     current = {
@@ -3643,9 +3675,11 @@ async function runVideoPipeline(opts: {
     return true;
   };
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `meeker-video-${variantId}-`));
+  let tmpDirToClean: string | undefined;
 
   try {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `meeker-video-${variantId}-`));
+    tmpDirToClean = tmpDir;
     const ai = createGenAIClient();
     const dateCtx = getCurrentDateContext();
 
@@ -3729,382 +3763,415 @@ async function runVideoPipeline(opts: {
     const segmentWavs: Buffer[] = [];
     const globalCues: SubtitleCue[] = [];
 
-    if (mode === "explainer") {
-      const storyboard = await scriptExplainerStoryboard(ai, {
-        report: current,
-        aspectRatio,
-        narrationFormat,
-        palette,
-        brandKit,
-        instructions,
-      });
-      videoTitle = storyboard.title;
-      sceneCount = storyboard.scenes.length;
-
-      // Stage 2: Parallel Nano Banana Pro artwork generation (aspect matched to window!)
-      if (!(await checkpoint(
-        "illustrating",
-        `Illustrating ${storyboard.scenes.filter(s => s.hasArtworkWindow).length} custom ${theme.shortName} scenes...`,
-        38,
-        current.videoAssetId ? {} : { videoTitle },
-      ))) {
-        return;
-      }
-
-      const artworkAspect: "4:3" | "16:9" = aspectRatio === "portrait" ? "16:9" : "4:3";
-      const artworkFiles = await Promise.all(
-        storyboard.scenes.map(async scene => {
-          if (!scene.hasArtworkWindow || !scene.imagePrompt) return null;
-          try {
-            const img = await generateVideoArtworkImage(ai, scene.imagePrompt, artworkAspect);
-            const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
-            const filePath = path.join(tmpDir, `${scene.id}_art.${ext}`);
-            await fs.writeFile(filePath, img.data);
-            return filePath;
-          } catch (artErr: any) {
-            console.warn(`[video-studio] Artwork generation failed on ${scene.id}, falling back to locked text plate:`, String(artErr?.message || artErr).slice(0, 150));
-            return null;
-          }
-        }),
-      );
-      if (isSuperseded()) return;
-
-      // Stage 3: Gemini 3.8 Flash TTS Narration Synthesis (Two-Host or Narrator)
-      const voiceLabel = narrationFormat === "two_host" ? `${voiceName} & ${cohostVoiceName}` : voiceName;
-      if (!(await checkpoint(
-        "narrating",
-        `Recording ${sceneCount} narrated scenes (${voiceLabel})...`,
-        58,
-      ))) {
-        return;
-      }
-
-      const audioSegments: SynthesizedSegmentAudio[] = [];
-      for (let start = 0; start < storyboard.scenes.length; start += 3) {
-        const batch = storyboard.scenes.slice(start, start + 3);
-        const batchRes = await Promise.all(
-          batch.map(scene =>
-            synthesizeSegmentAudio({
-              turns: scene.turns,
-              hostVoice: voiceName,
-              cohostVoice: cohostVoiceName,
-              narrationFormat,
-            }),
-          ),
-        );
-        audioSegments.push(...batchRes);
-      }
-      if (isSuperseded()) return;
-
-      // Build exact zero-drift global subtitle timeline
-      let audioTimelineCursor = 0;
-      audioSegments.forEach(seg => {
-        segmentWavs.push(seg.wav);
-        for (const cue of seg.relativeCues) {
-          globalCues.push({
-            start: Number((audioTimelineCursor + cue.start).toFixed(3)),
-            end: Number((audioTimelineCursor + cue.end).toFixed(3)),
-            text: cue.text,
-            speaker: cue.speaker,
-          });
-        }
-        audioTimelineCursor += seg.durationSec;
-      });
-
-      // Stage 4: Rasterize locked-margin SVG plates + render artwork-only Ken Burns scene clips
-      if (!(await checkpoint(
-        "rendering",
-        `Rendering ${sceneCount} locked-margin ${aspectLabel} video scenes...`,
-        74,
-      ))) {
-        return;
-      }
-
-      for (let i = 0; i < storyboard.scenes.length; i++) {
-        if (isSuperseded()) return;
-        const scene = storyboard.scenes[i];
-        const artPath = artworkFiles[i];
-        const effectiveScene: VideoExplainerScene = artPath
-          ? scene
-          : { ...scene, hasArtworkWindow: false };
-
-        const svg = renderVideoSceneSvg({
-          scene: effectiveScene,
-          totalScenes: storyboard.scenes.length,
+    const explainerStoryboard = mode === "explainer"
+      ? await scriptExplainerStoryboard(ai, {
+          report: current,
           aspectRatio,
+          narrationFormat,
           palette,
-          style,
           brandKit,
-          footerSourceLine: storyboard.footerSourceLine,
-        });
-        const overlayPngPath = path.join(tmpDir, `${scene.id}_slide.png`);
-        await rasterizeExactSvgToPng(svg, width, height, overlayPngPath);
+          instructions,
+        })
+      : null;
+    const cinematicStoryboard = mode !== "explainer"
+      ? await scriptCinematicStoryboard(ai, {
+          report: current,
+          aspectRatio,
+          narrationFormat,
+          palette,
+          brandKit,
+          instructions,
+        })
+      : null;
+    if (isSuperseded()) return;
 
-        const isLast = i === storyboard.scenes.length - 1;
-        // Extend non-final clips by exact xfade overlap so audio & video NEVER drift!
-        const clipDur = audioSegments[i].durationSec + (isLast ? 0.55 : XFADE_DURATION_SEC);
-        const clipOut = path.join(tmpDir, `scene_${i}.mp4`);
+    if (explainerStoryboard) {
+      videoTitle = explainerStoryboard.title;
+      sceneCount = explainerStoryboard.scenes.length;
+    } else if (cinematicStoryboard) {
+      videoTitle = cinematicStoryboard.title;
+      sceneCount = cinematicStoryboard.segments.length;
+    }
 
-        if (artPath && effectiveScene.hasArtworkWindow) {
-          await renderExplainerArtworkClip({
-            artworkPath: artPath,
-            overlayPngPath,
-            outPath: clipOut,
-            durationSec: clipDur,
-            aspectRatio,
-            canvasBgHex: palette.canvasBgHex,
-            sceneIndex: i,
-          });
-        } else {
-          await renderLockedPlateClip({
-            platePngPath: overlayPngPath,
-            outPath: clipOut,
-            durationSec: clipDur,
-          });
+    const renderStats = STUDIO_RENDER_SEMAPHORE.stats();
+    if (renderStats.active >= renderStats.maxConcurrent) {
+      if (!(await checkpoint("rendering", "Waiting for render slot...", 26))) {
+        return;
+      }
+    }
+
+    const renderResult = await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+      reg.touch();
+      if (isSuperseded()) return null;
+
+      if (explainerStoryboard) {
+        const storyboard = explainerStoryboard;
+
+        // Stage 2: Parallel Nano Banana Pro artwork generation (aspect matched to window!)
+        if (!(await checkpoint(
+          "illustrating",
+          `Illustrating ${storyboard.scenes.filter(s => s.hasArtworkWindow).length} custom ${theme.shortName} scenes...`,
+          38,
+          current.videoAssetId ? {} : { videoTitle },
+        ))) {
+          return null;
         }
-        clipPaths.push(clipOut);
-      }
-    } else {
-      // ---- CINEMATIC MODE: Hybrid Vertex AI Veo 3.1 Fast + Crisp Data Plates ----
-      const storyboard = await scriptCinematicStoryboard(ai, {
-        report: current,
-        aspectRatio,
-        narrationFormat,
-        palette,
-        brandKit,
-        instructions,
-      });
-      videoTitle = storyboard.title;
-      sceneCount = storyboard.segments.length;
 
-      const veoSegments = storyboard.segments.filter(s => s.kind === "veo_motion");
-      if (!(await checkpoint(
-        "illustrating",
-        `Creating ${veoSegments.length} cinematic ${theme.shortName} keyframes...`,
-        32,
-        current.videoAssetId ? {} : { videoTitle },
-      ))) {
-        return;
-      }
-
-      // 1. Generate 3 Nano Banana Pro starting keyframes (16:9 or 9:16) in parallel
-      const keyframeAspect: "16:9" | "9:16" = aspectRatio === "portrait" ? "9:16" : "16:9";
-      const keyframeBySegId = new Map<string, { data: Buffer; mimeType: string; filePath: string }>();
-      await Promise.all(
-        veoSegments.map(async seg => {
-          const img = await generateVideoArtworkImage(ai, seg.keyframePrompt || seg.headline, keyframeAspect);
-          const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
-          const filePath = path.join(tmpDir, `${seg.id}_keyframe.${ext}`);
-          await fs.writeFile(filePath, img.data);
-          keyframeBySegId.set(seg.id, { data: img.data, mimeType: img.mimeType, filePath });
-        }),
-      );
-      if (isSuperseded()) return;
-
-      // 2. Launch 3 Vertex AI Veo 3.1 Fast living-motion generations in parallel (+ TTS in parallel!)
-      if (!(await checkpoint(
-        "illustrating",
-        `Animating ${veoSegments.length} living-motion scenes with Veo 3.1 Fast...`,
-        46,
-      ))) {
-        return;
-      }
-
-      const veoFilesBySegId = new Map<string, string>();
-      const [veoResults, audioSegments] = await Promise.all([
-        Promise.all(
-          veoSegments.map(async seg => {
-            const kf = keyframeBySegId.get(seg.id);
-            if (!kf) return { id: seg.id, filePath: null as string | null };
-            const clip = await generateVeoLivingClip({
-              keyframeData: kf.data,
-              keyframeMimeType: kf.mimeType,
-              motionPrompt: seg.motionPrompt || "Smooth slow cinema camera dolly with soft atmospheric light.",
-              aspectRatio,
-              segmentId: seg.id,
-            });
-            if (!clip) return { id: seg.id, filePath: null as string | null };
-            const rawPath = path.join(tmpDir, `${seg.id}_veo_raw.mp4`);
-            await fs.writeFile(rawPath, clip.mp4);
-            return { id: seg.id, filePath: rawPath };
+        const artworkAspect: "4:3" | "16:9" = aspectRatio === "portrait" ? "16:9" : "4:3";
+        const artworkFiles = await Promise.all(
+          storyboard.scenes.map(async scene => {
+            if (!scene.hasArtworkWindow || !scene.imagePrompt) return null;
+            try {
+              const img = await generateVideoArtworkImage(ai, scene.imagePrompt, artworkAspect);
+              const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
+              const filePath = path.join(tmpDir, `${scene.id}_art.${ext}`);
+              await fs.writeFile(filePath, img.data);
+              return filePath;
+            } catch (artErr: any) {
+              console.warn(`[video-studio] Artwork generation failed on ${scene.id}, falling back to locked text plate:`, String(artErr?.message || artErr).slice(0, 150));
+              return null;
+            }
           }),
-        ),
-        Promise.all(
-          storyboard.segments.map(seg =>
-            synthesizeSegmentAudio({
-              turns: seg.turns,
-              hostVoice: voiceName,
-              cohostVoice: cohostVoiceName,
-              narrationFormat,
-            }),
-          ),
-        ),
-      ]);
-      if (isSuperseded()) return;
+        );
+        if (isSuperseded()) return null;
 
-      for (const r of veoResults) {
-        if (r.filePath) veoFilesBySegId.set(r.id, r.filePath);
-      }
-
-      if (!(await checkpoint(
-        "narrating",
-        `Mastering narration & ${veoFilesBySegId.size}/${veoSegments.length} Veo motion clips...`,
-        68,
-      ))) {
-        return;
-      }
-
-      // Build exact zero-drift global subtitle timeline
-      let audioTimelineCursor = 0;
-      audioSegments.forEach(seg => {
-        segmentWavs.push(seg.wav);
-        for (const cue of seg.relativeCues) {
-          globalCues.push({
-            start: Number((audioTimelineCursor + cue.start).toFixed(3)),
-            end: Number((audioTimelineCursor + cue.end).toFixed(3)),
-            text: cue.text,
-            speaker: cue.speaker,
-          });
+        // Stage 3: Gemini 3.8 Flash TTS Narration Synthesis (Two-Host or Narrator)
+        const voiceLabel = narrationFormat === "two_host" ? `${voiceName} & ${cohostVoiceName}` : voiceName;
+        if (!(await checkpoint(
+          "narrating",
+          `Recording ${sceneCount} narrated scenes (${voiceLabel})...`,
+          58,
+        ))) {
+          return null;
         }
-        audioTimelineCursor += seg.durationSec;
-      });
 
-      if (!(await checkpoint(
-        "rendering",
-        `Compositing living-motion scenes & themed data plates...`,
-        78,
-      ))) {
-        return;
-      }
+        const audioSegments: SynthesizedSegmentAudio[] = [];
+        for (let start = 0; start < storyboard.scenes.length; start += 3) {
+          const batch = storyboard.scenes.slice(start, start + 3);
+          const batchRes = await Promise.all(
+            batch.map(scene =>
+              synthesizeSegmentAudio({
+                turns: scene.turns,
+                hostVoice: voiceName,
+                cohostVoice: cohostVoiceName,
+                narrationFormat,
+              }),
+            ),
+          );
+          audioSegments.push(...batchRes);
+          reg.touch();
+        }
+        if (isSuperseded()) return null;
 
-      for (let i = 0; i < storyboard.segments.length; i++) {
-        if (isSuperseded()) return;
-        const seg = storyboard.segments[i];
-        const isLast = i === storyboard.segments.length - 1;
-        const targetDur = audioSegments[i].durationSec + (isLast ? 0.55 : XFADE_DURATION_SEC);
-        const clipOut = path.join(tmpDir, `scene_${i}.mp4`);
+        // Build exact zero-drift global subtitle timeline
+        let audioTimelineCursor = 0;
+        audioSegments.forEach(seg => {
+          segmentWavs.push(seg.wav);
+          for (const cue of seg.relativeCues) {
+            globalCues.push({
+              start: Number((audioTimelineCursor + cue.start).toFixed(3)),
+              end: Number((audioTimelineCursor + cue.end).toFixed(3)),
+              text: cue.text,
+              speaker: cue.speaker,
+            });
+          }
+          audioTimelineCursor += seg.durationSec;
+        });
 
-        if (seg.kind === "veo_motion") {
-          const ltSvg = renderCinematicLowerThirdSvg({
-            kicker: seg.kicker,
-            headline: seg.headline,
-            badge: seg.lowerThirdBadge,
+        // Stage 4: Rasterize locked-margin SVG plates + render artwork-only Ken Burns scene clips
+        if (!(await checkpoint(
+          "rendering",
+          `Rendering ${sceneCount} locked-margin ${aspectLabel} video scenes...`,
+          74,
+        ))) {
+          return null;
+        }
+
+        for (let i = 0; i < storyboard.scenes.length; i++) {
+          if (isSuperseded()) return null;
+          reg.touch();
+          const scene = storyboard.scenes[i];
+          const artPath = artworkFiles[i];
+          const effectiveScene: VideoExplainerScene = artPath
+            ? scene
+            : { ...scene, hasArtworkWindow: false };
+
+          const svg = renderVideoSceneSvg({
+            scene: effectiveScene,
+            totalScenes: storyboard.scenes.length,
             aspectRatio,
             palette,
+            style,
+            brandKit,
+            footerSourceLine: storyboard.footerSourceLine,
           });
-          const ltPngPath = path.join(tmpDir, `${seg.id}_lt.png`);
-          await rasterizeExactSvgToPng(ltSvg, width, height, ltPngPath);
+          const overlayPngPath = path.join(tmpDir, `${scene.id}_slide.png`);
+          await rasterizeExactSvgToPng(svg, width, height, overlayPngPath);
 
-          const rawVeoPath = veoFilesBySegId.get(seg.id);
-          const kf = keyframeBySegId.get(seg.id);
-          if (rawVeoPath) {
-            await renderCinematicVeoClip({
-              rawVeoPath,
-              lowerThirdPngPath: ltPngPath,
+          const isLast = i === storyboard.scenes.length - 1;
+          // Extend non-final clips by exact xfade overlap so audio & video NEVER drift!
+          const clipDur = audioSegments[i].durationSec + (isLast ? 0.55 : XFADE_DURATION_SEC);
+          const clipOut = path.join(tmpDir, `scene_${i}.mp4`);
+
+          if (artPath && effectiveScene.hasArtworkWindow) {
+            await renderExplainerArtworkClip({
+              artworkPath: artPath,
+              overlayPngPath,
               outPath: clipOut,
-              targetDurationSec: targetDur,
+              durationSec: clipDur,
               aspectRatio,
-            });
-          } else if (kf) {
-            await renderCinematicKenBurnsFallbackClip({
-              keyframePath: kf.filePath,
-              lowerThirdPngPath: ltPngPath,
-              outPath: clipOut,
-              targetDurationSec: targetDur,
-              aspectRatio,
-              segmentIndex: i,
+              canvasBgHex: palette.canvasBgHex,
+              sceneIndex: i,
             });
           } else {
-            // Extreme safety net: render a themed plate if even keyframe was missing
-            const emergencySvg = renderCinematicDataPlateSvg({
-              segment: { ...seg, kpis: [{ value: seg.kicker, label: seg.headline }] },
+            await renderLockedPlateClip({
+              platePngPath: overlayPngPath,
+              outPath: clipOut,
+              durationSec: clipDur,
+            });
+          }
+          clipPaths.push(clipOut);
+        }
+      } else if (cinematicStoryboard) {
+        // ---- CINEMATIC MODE: Hybrid Vertex AI Veo 3.1 Fast + Crisp Data Plates ----
+        const storyboard = cinematicStoryboard;
+
+        const veoSegments = storyboard.segments.filter(s => s.kind === "veo_motion");
+        if (!(await checkpoint(
+          "illustrating",
+          `Creating ${veoSegments.length} cinematic ${theme.shortName} keyframes...`,
+          32,
+          current.videoAssetId ? {} : { videoTitle },
+        ))) {
+          return null;
+        }
+
+        // 1. Generate 3 Nano Banana Pro starting keyframes (16:9 or 9:16) in parallel
+        const keyframeAspect: "16:9" | "9:16" = aspectRatio === "portrait" ? "9:16" : "16:9";
+        const keyframeBySegId = new Map<string, { data: Buffer; mimeType: string; filePath: string }>();
+        await Promise.all(
+          veoSegments.map(async seg => {
+            const img = await generateVideoArtworkImage(ai, seg.keyframePrompt || seg.headline, keyframeAspect);
+            const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
+            const filePath = path.join(tmpDir, `${seg.id}_keyframe.${ext}`);
+            await fs.writeFile(filePath, img.data);
+            keyframeBySegId.set(seg.id, { data: img.data, mimeType: img.mimeType, filePath });
+          }),
+        );
+        if (isSuperseded()) return null;
+
+        // 2. Launch 3 Vertex AI Veo 3.1 Fast living-motion generations in parallel (+ TTS in parallel!)
+        if (!(await checkpoint(
+          "illustrating",
+          `Animating ${veoSegments.length} living-motion scenes with Veo 3.1 Fast...`,
+          46,
+        ))) {
+          return null;
+        }
+
+        const veoFilesBySegId = new Map<string, string>();
+        const [veoResults, audioSegments] = await Promise.all([
+          Promise.all(
+            veoSegments.map(async seg => {
+              const kf = keyframeBySegId.get(seg.id);
+              if (!kf) return { id: seg.id, filePath: null as string | null };
+              const clip = await generateVeoLivingClip({
+                keyframeData: kf.data,
+                keyframeMimeType: kf.mimeType,
+                motionPrompt: seg.motionPrompt || "Smooth slow cinema camera dolly with soft atmospheric light.",
+                aspectRatio,
+                segmentId: seg.id,
+                onHeartbeat: () => reg.touch(),
+              });
+              if (!clip) return { id: seg.id, filePath: null as string | null };
+              const rawPath = path.join(tmpDir, `${seg.id}_veo_raw.mp4`);
+              await fs.writeFile(rawPath, clip.mp4);
+              return { id: seg.id, filePath: rawPath };
+            }),
+          ),
+          Promise.all(
+            storyboard.segments.map(seg =>
+              synthesizeSegmentAudio({
+                turns: seg.turns,
+                hostVoice: voiceName,
+                cohostVoice: cohostVoiceName,
+                narrationFormat,
+              }),
+            ),
+          ),
+        ]);
+        if (isSuperseded()) return null;
+
+        for (const r of veoResults) {
+          if (r.filePath) veoFilesBySegId.set(r.id, r.filePath);
+        }
+
+        if (!(await checkpoint(
+          "narrating",
+          `Mastering narration & ${veoFilesBySegId.size}/${veoSegments.length} Veo motion clips...`,
+          68,
+        ))) {
+          return null;
+        }
+
+        // Build exact zero-drift global subtitle timeline
+        let audioTimelineCursor = 0;
+        audioSegments.forEach(seg => {
+          segmentWavs.push(seg.wav);
+          for (const cue of seg.relativeCues) {
+            globalCues.push({
+              start: Number((audioTimelineCursor + cue.start).toFixed(3)),
+              end: Number((audioTimelineCursor + cue.end).toFixed(3)),
+              text: cue.text,
+              speaker: cue.speaker,
+            });
+          }
+          audioTimelineCursor += seg.durationSec;
+        });
+
+        if (!(await checkpoint(
+          "rendering",
+          `Compositing living-motion scenes & themed data plates...`,
+          78,
+        ))) {
+          return null;
+        }
+
+        for (let i = 0; i < storyboard.segments.length; i++) {
+          if (isSuperseded()) return null;
+          reg.touch();
+          const seg = storyboard.segments[i];
+          const isLast = i === storyboard.segments.length - 1;
+          const targetDur = audioSegments[i].durationSec + (isLast ? 0.55 : XFADE_DURATION_SEC);
+          const clipOut = path.join(tmpDir, `scene_${i}.mp4`);
+
+          if (seg.kind === "veo_motion") {
+            const ltSvg = renderCinematicLowerThirdSvg({
+              kicker: seg.kicker,
+              headline: seg.headline,
+              badge: seg.lowerThirdBadge,
+              aspectRatio,
+              palette,
+            });
+            const ltPngPath = path.join(tmpDir, `${seg.id}_lt.png`);
+            await rasterizeExactSvgToPng(ltSvg, width, height, ltPngPath);
+
+            const rawVeoPath = veoFilesBySegId.get(seg.id);
+            const kf = keyframeBySegId.get(seg.id);
+            if (rawVeoPath) {
+              await renderCinematicVeoClip({
+                rawVeoPath,
+                lowerThirdPngPath: ltPngPath,
+                outPath: clipOut,
+                targetDurationSec: targetDur,
+                aspectRatio,
+              });
+            } else if (kf) {
+              await renderCinematicKenBurnsFallbackClip({
+                keyframePath: kf.filePath,
+                lowerThirdPngPath: ltPngPath,
+                outPath: clipOut,
+                targetDurationSec: targetDur,
+                aspectRatio,
+                segmentIndex: i,
+              });
+            } else {
+              // Extreme safety net: render a themed plate if even keyframe was missing
+              const emergencySvg = renderCinematicDataPlateSvg({
+                segment: { ...seg, kpis: [{ value: seg.kicker, label: seg.headline }] },
+                totalSegments: storyboard.segments.length,
+                aspectRatio,
+                palette,
+                style,
+                footerSourceLine: storyboard.footerSourceLine,
+              });
+              const pPath = path.join(tmpDir, `${seg.id}_fallback.png`);
+              await rasterizeExactSvgToPng(emergencySvg, width, height, pPath);
+              await renderLockedPlateClip({ platePngPath: pPath, outPath: clipOut, durationSec: targetDur });
+            }
+          } else {
+            const plateSvg = renderCinematicDataPlateSvg({
+              segment: seg,
               totalSegments: storyboard.segments.length,
               aspectRatio,
               palette,
               style,
               footerSourceLine: storyboard.footerSourceLine,
             });
-            const pPath = path.join(tmpDir, `${seg.id}_fallback.png`);
-            await rasterizeExactSvgToPng(emergencySvg, width, height, pPath);
-            await renderLockedPlateClip({ platePngPath: pPath, outPath: clipOut, durationSec: targetDur });
+            const platePngPath = path.join(tmpDir, `${seg.id}_plate.png`);
+            await rasterizeExactSvgToPng(plateSvg, width, height, platePngPath);
+            await renderLockedPlateClip({
+              platePngPath,
+              outPath: clipOut,
+              durationSec: targetDur,
+            });
           }
-        } else {
-          const plateSvg = renderCinematicDataPlateSvg({
-            segment: seg,
-            totalSegments: storyboard.segments.length,
-            aspectRatio,
-            palette,
-            style,
-            footerSourceLine: storyboard.footerSourceLine,
-          });
-          const platePngPath = path.join(tmpDir, `${seg.id}_plate.png`);
-          await rasterizeExactSvgToPng(plateSvg, width, height, platePngPath);
-          await renderLockedPlateClip({
-            platePngPath,
-            outPath: clipOut,
-            durationSec: targetDur,
-          });
+          clipPaths.push(clipOut);
         }
-        clipPaths.push(clipOut);
       }
-    }
 
-    // Stage 5: Uniform-Timebase xfade Stitching + Broadcast Audio Mastering + Soft CC (+ Optional Burned Pills)
-    if (!(await checkpoint(
-      "rendering",
-      "Mastering broadcast audio, captions & final MP4...",
-      86,
-    ))) {
-      return;
-    }
+      // Stage 5: Uniform-Timebase xfade Stitching + Broadcast Audio Mastering + Soft CC (+ Optional Burned Pills)
+      if (!(await checkpoint(
+        "rendering",
+        "Mastering broadcast audio, captions & final MP4...",
+        86,
+      ))) {
+        return null;
+      }
 
-    const stitchedVideoPath = path.join(tmpDir, "stitched_video.mp4");
-    const masteredAudioPath = path.join(tmpDir, "mastered_audio.m4a");
-    const thumbPath = path.join(tmpDir, "poster.jpg");
+      const stitchedVideoPath = path.join(tmpDir, "stitched_video.mp4");
+      const masteredAudioPath = path.join(tmpDir, "mastered_audio.m4a");
+      const thumbPath = path.join(tmpDir, "poster.jpg");
 
-    const [, , thumbBytes] = await Promise.all([
-      stitchVideoClipsWithXfade(clipPaths, stitchedVideoPath),
-      masterBroadcastAudio({ segmentWavs, mode, tmpDir, outM4aPath: masteredAudioPath }),
-      extractPosterThumbnail(clipPaths[0], thumbPath, aspectRatio),
-    ]);
-    if (isSuperseded()) return;
+      const [, , thumbBytes] = await Promise.all([
+        stitchVideoClipsWithXfade(clipPaths, stitchedVideoPath),
+        masterBroadcastAudio({ segmentWavs, mode, tmpDir, outM4aPath: masteredAudioPath }),
+        extractPosterThumbnail(clipPaths[0], thumbPath, aspectRatio),
+      ]);
+      if (isSuperseded()) return null;
+      reg.touch();
 
-    // Optional burned-in frosted-glass caption pills (ONLY when burnCaptions === true)
-    let muxVideoSourcePath = stitchedVideoPath;
-    if (burnCaptions && globalCues.length > 0) {
-      const burnedPath = path.join(tmpDir, "stitched_burned.mp4");
-      await compositeBurnedCaptionPills({
-        inVideoPath: stitchedVideoPath,
-        outVideoPath: burnedPath,
-        cues: globalCues,
-        aspectRatio,
-        palette,
-        tmpDir,
+      // Optional burned-in frosted-glass caption pills (ONLY when burnCaptions === true)
+      let muxVideoSourcePath = stitchedVideoPath;
+      if (burnCaptions && globalCues.length > 0) {
+        const burnedPath = path.join(tmpDir, "stitched_burned.mp4");
+        await compositeBurnedCaptionPills({
+          inVideoPath: stitchedVideoPath,
+          outVideoPath: burnedPath,
+          cues: globalCues,
+          aspectRatio,
+          palette,
+          tmpDir,
+        });
+        muxVideoSourcePath = burnedPath;
+      }
+
+      // ALWAYS write & embed native soft .srt closed-caption track (mov_text)
+      const srtContent = buildSrtSubtitles(globalCues);
+      let srtPath: string | undefined;
+      if (srtContent.trim().length > 0) {
+        srtPath = path.join(tmpDir, "captions.srt");
+        await fs.writeFile(srtPath, srtContent, "utf8");
+      }
+
+      const finalMp4Path = path.join(tmpDir, "final_video.mp4");
+      await muxFinalMp4({
+        videoPath: muxVideoSourcePath,
+        audioPath: masteredAudioPath,
+        srtPath,
+        outMp4Path: finalMp4Path,
       });
-      muxVideoSourcePath = burnedPath;
-    }
+      if (isSuperseded()) return null;
 
-    // ALWAYS write & embed native soft .srt closed-caption track (mov_text)
-    const srtContent = buildSrtSubtitles(globalCues);
-    let srtPath: string | undefined;
-    if (srtContent.trim().length > 0) {
-      srtPath = path.join(tmpDir, "captions.srt");
-      await fs.writeFile(srtPath, srtContent, "utf8");
-    }
-
-    const finalMp4Path = path.join(tmpDir, "final_video.mp4");
-    await muxFinalMp4({
-      videoPath: muxVideoSourcePath,
-      audioPath: masteredAudioPath,
-      srtPath,
-      outMp4Path: finalMp4Path,
+      const [mp4Bytes, finalDurationSec] = await Promise.all([
+        fs.readFile(finalMp4Path),
+        probeDurationSec(finalMp4Path),
+      ]);
+      return { mp4Bytes, thumbBytes, finalDurationSec };
     });
-    if (isSuperseded()) return;
 
-    const [mp4Bytes, finalDurationSec] = await Promise.all([
-      fs.readFile(finalMp4Path),
-      probeDurationSec(finalMp4Path),
-    ]);
+    if (!renderResult || isSuperseded()) return;
+    const { mp4Bytes, thumbBytes, finalDurationSec } = renderResult;
     const durationSeconds = Math.max(1, Math.round(finalDurationSec));
     const slug = slugifyTitle(videoTitle || current.title || "video").slice(0, 44);
     const mp4FileName = `${slug}-${mode}-${theme.id}-${aspectRatio}.mp4`;
@@ -4133,13 +4200,19 @@ async function runVideoPipeline(opts: {
     if (cleanToken) {
       if (!(await checkpoint("rendering", "Saving video to Google Drive...", 94))) return;
       try {
-        const folder = await gdriveEnsureFolder(cleanToken, "Meeker Videos");
-        const uploaded = await gdriveUploadBinaryFile(cleanToken, {
-          fileName: mp4FileName,
-          mimeType: "video/mp4",
-          data: mp4Bytes,
-          folderId: folder.id,
-        });
+        const folder = await withRetry(
+          () => gdriveEnsureFolder(cleanToken, "Meeker Videos"),
+          { maxAttempts: 3, baseDelayMs: 700, label: "video-studio:drive-folder" },
+        );
+        const uploaded = await withRetry(
+          () => gdriveUploadBinaryFile(cleanToken, {
+            fileName: mp4FileName,
+            mimeType: "video/mp4",
+            data: mp4Bytes,
+            folderId: folder.id,
+          }),
+          { maxAttempts: 3, baseDelayMs: 700, label: "video-studio:drive-upload" },
+        );
         driveUrl = uploaded.webViewLink;
         exportedAt = new Date().toISOString();
       } catch (driveErr: any) {
@@ -4255,7 +4328,10 @@ async function runVideoPipeline(opts: {
       videoError: msg,
     });
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    reg.finish();
+    if (tmpDirToClean) {
+      await fs.rm(tmpDirToClean, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 

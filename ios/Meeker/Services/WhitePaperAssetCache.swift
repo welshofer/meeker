@@ -1,5 +1,14 @@
 import Foundation
 import MeekerCore
+import UIKit
+
+private final class CachedPayloadBox: NSObject {
+    let payload: WhitePaperAssetPayload
+
+    init(_ payload: WhitePaperAssetPayload) {
+        self.payload = payload
+    }
+}
 
 /// Persistent local disk + memory cache for White Paper reports and their generated visual assets
 /// (Nano Banana PNG/JPEG figures + deterministic SVG charts) so reports render instantaneously
@@ -11,9 +20,16 @@ import MeekerCore
 final class WhitePaperAssetCache {
     static let shared = WhitePaperAssetCache()
 
+    private static let maxMemoryReports = 40
+    private static let maxPayloadMemoryBytes = 48 * 1024 * 1024
+    private static let maxPayloadMemoryCount = 80
+
     private var memoryReports: [String: WhitePaperReport] = [:]
+    private var reportAccessOrder: [String] = []
     private var missingReportIds: Set<String> = []
-    private var memoryPayloads: [String: WhitePaperAssetPayload] = [:]
+    private let payloadCache = NSCache<NSString, CachedPayloadBox>()
+    private var payloadKeysByReportId: [String: Set<String>] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
 
     private let ioQueue = DispatchQueue(label: "com.meeker.wpcache", qos: .utility)
     private let rootURL: URL
@@ -22,6 +38,48 @@ final class WhitePaperAssetCache {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.rootURL = base.appendingPathComponent("meeker-whitepapers", isDirectory: true)
+
+        payloadCache.name = "com.meeker.whitepaper.payloads"
+        payloadCache.totalCostLimit = Self.maxPayloadMemoryBytes
+        payloadCache.countLimit = Self.maxPayloadMemoryCount
+
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleMemoryWarning()
+            }
+        }
+    }
+
+    private func handleMemoryWarning() {
+        payloadCache.removeAllObjects()
+        payloadKeysByReportId.removeAll()
+    }
+
+    private func storeMemoryReport(_ report: WhitePaperReport) {
+        memoryReports[report.id] = report
+        missingReportIds.remove(report.id)
+        if let existingIdx = reportAccessOrder.firstIndex(of: report.id) {
+            reportAccessOrder.remove(at: existingIdx)
+        }
+        reportAccessOrder.append(report.id)
+        while memoryReports.count > Self.maxMemoryReports, !reportAccessOrder.isEmpty {
+            let oldestId = reportAccessOrder.removeFirst()
+            memoryReports.removeValue(forKey: oldestId)
+        }
+    }
+
+    private func storePayload(_ payload: WhitePaperAssetPayload, reportId: String, fileName: String) {
+        let key = cacheKey(reportId: reportId, fileName: fileName)
+        payloadCache.setObject(
+            CachedPayloadBox(payload),
+            forKey: key as NSString,
+            cost: payload.data.count
+        )
+        payloadKeysByReportId[reportId, default: []].insert(key)
     }
 
     private nonisolated static func reportDirectory(rootURL: URL, reportId: String) -> URL {
@@ -43,8 +101,7 @@ final class WhitePaperAssetCache {
     }
 
     func saveReport(_ report: WhitePaperReport) {
-        memoryReports[report.id] = report
-        missingReportIds.remove(report.id)
+        storeMemoryReport(report)
         let root = rootURL
         ioQueue.async {
             let dir = Self.reportDirectory(rootURL: root, reportId: report.id)
@@ -65,7 +122,7 @@ final class WhitePaperAssetCache {
             missingReportIds.insert(reportId)
             return nil
         }
-        memoryReports[reportId] = decoded
+        storeMemoryReport(decoded)
         return decoded
     }
 
@@ -91,9 +148,11 @@ final class WhitePaperAssetCache {
                 continuation.resume(returning: (loaded, missing))
             }
         }
-        for (id, report) in result.loaded {
-            memoryReports[id] = report
-            missingReportIds.remove(id)
+        // Store in reverse input order so newest/top-of-list reports remain retained if count exceeds cap.
+        for id in toLoad.reversed() {
+            if let report = result.loaded[id] {
+                storeMemoryReport(report)
+            }
         }
         for id in result.missing where memoryReports[id] == nil {
             missingReportIds.insert(id)
@@ -103,8 +162,7 @@ final class WhitePaperAssetCache {
 
     func saveAsset(reportId: String, asset: WhitePaperAsset, data: Data, mimeType: String) {
         let payload = WhitePaperAssetPayload(mimeType: mimeType, data: data)
-        memoryPayloads[cacheKey(reportId: reportId, fileName: asset.fileName)] = payload
-        memoryPayloads[cacheKey(reportId: reportId, fileName: asset.id)] = payload
+        storePayload(payload, reportId: reportId, fileName: asset.fileName)
 
         let root = rootURL
         let fileName = asset.fileName
@@ -113,12 +171,19 @@ final class WhitePaperAssetCache {
             try? FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
             let fileURL = assetsDir.appendingPathComponent(fileName)
             try? data.write(to: fileURL, options: [.atomic])
+            Task { @MainActor in
+                MeekerMediaCache.shared.scheduleDiskPrune(
+                    directory: root,
+                    maxBytes: MeekerMediaCache.maxWhitePaperDiskBytes
+                )
+            }
         }
     }
 
     func loadAsset(reportId: String, asset: WhitePaperAsset) -> WhitePaperAssetPayload? {
-        if let mem = memoryPayloads[cacheKey(reportId: reportId, fileName: asset.fileName)] {
-            return mem
+        let key = cacheKey(reportId: reportId, fileName: asset.fileName)
+        if let cached = payloadCache.object(forKey: key as NSString) {
+            return cached.payload
         }
         let fileURL = reportDirectory(reportId: reportId)
             .appendingPathComponent("assets", isDirectory: true)
@@ -127,8 +192,7 @@ final class WhitePaperAssetCache {
             return nil
         }
         let payload = WhitePaperAssetPayload(mimeType: asset.mimeType, data: data)
-        memoryPayloads[cacheKey(reportId: reportId, fileName: asset.fileName)] = payload
-        memoryPayloads[cacheKey(reportId: reportId, fileName: asset.id)] = payload
+        storePayload(payload, reportId: reportId, fileName: asset.fileName)
         return payload
     }
 
@@ -144,8 +208,14 @@ final class WhitePaperAssetCache {
     }
 
     func invalidateAsset(reportId: String, asset: WhitePaperAsset) {
-        memoryPayloads.removeValue(forKey: cacheKey(reportId: reportId, fileName: asset.fileName))
-        memoryPayloads.removeValue(forKey: cacheKey(reportId: reportId, fileName: asset.id))
+        let fileKey = cacheKey(reportId: reportId, fileName: asset.fileName)
+        payloadCache.removeObject(forKey: fileKey as NSString)
+        payloadKeysByReportId[reportId]?.remove(fileKey)
+        let idKey = cacheKey(reportId: reportId, fileName: asset.id)
+        if idKey != fileKey {
+            payloadCache.removeObject(forKey: idKey as NSString)
+            payloadKeysByReportId[reportId]?.remove(idKey)
+        }
         let root = rootURL
         let fileName = asset.fileName
         ioQueue.async {
@@ -158,9 +228,13 @@ final class WhitePaperAssetCache {
 
     func removeReport(reportId: String) {
         memoryReports.removeValue(forKey: reportId)
+        reportAccessOrder.removeAll { $0 == reportId }
         missingReportIds.insert(reportId)
-        let prefix = "\(reportId)::"
-        memoryPayloads = memoryPayloads.filter { !$0.key.hasPrefix(prefix) }
+        if let keys = payloadKeysByReportId.removeValue(forKey: reportId) {
+            for key in keys {
+                payloadCache.removeObject(forKey: key as NSString)
+            }
+        }
         let root = rootURL
         ioQueue.async {
             try? FileManager.default.removeItem(at: Self.reportDirectory(rootURL: root, reportId: reportId))

@@ -52,6 +52,7 @@ import {
   initFirebaseAndStore,
   verifyAnonymousFirebaseToken,
   verifyFirebaseAuth,
+  type WhitePaperAssetStreamDescriptor,
 } from "./services/firebase";
 import {
   deleteSessionFromMemoryMirror,
@@ -122,7 +123,19 @@ import {
   startWhitePaperVideo,
 } from "./services/video-studio";
 import { listVisualThemeSummaries, normalizeVisualThemeId } from "./services/visual-themes";
-import { emitUserSyncEvent, subscribeToUserSyncEvents } from "./services/sync-events";
+import {
+  SYNC_INSTANCE_ID,
+  attachFirestoreSyncBridge,
+  detachFirestoreSyncBridge,
+  emitUserSyncEvent,
+  subscribeToUserSyncEvents,
+} from "./services/sync-events";
+import {
+  activeStudioJobSummary,
+  interruptActiveStudioJobsOnShutdown,
+  reapStaleStudioJobsForItems,
+  reapStaleStudioReport,
+} from "./utils/resilience";
 import { sanitizeBrandKit } from "./services/brand-kit";
 import {
   createOrRefreshShareLink,
@@ -225,7 +238,95 @@ app.use((req, res, next) => {
 });
 
 const { store, firebaseReady } = initFirebaseAndStore();
+if (store.firestoreDb) {
+  attachFirestoreSyncBridge({ db: store.firestoreDb, store });
+}
 const PORT = Number(process.env.PORT) || 8080;
+
+/**
+ * Streams a `WhitePaperAssetStreamDescriptor` with full HTTP `206 Partial Content` Range support.
+ * When backed by GCS, streams directly from Cloud Storage without loading multi-megabyte MP4/M4A
+ * payloads into Node heap RAM, and destroys the upstream stream immediately on client disconnect.
+ */
+function streamAssetDescriptor(
+  req: express.Request,
+  res: express.Response,
+  descriptor: WhitePaperAssetStreamDescriptor,
+  opts: {
+    defaultMimeType: string;
+    cacheControl?: string;
+    disposition?: "inline" | "attachment";
+    extraHeaders?: Record<string, string>;
+  },
+): void {
+  const totalLen = descriptor.byteSize;
+  const safeName = descriptor.fileName.replace(/"/g, "");
+  res.setHeader("Content-Type", descriptor.mimeType || opts.defaultMimeType);
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Cache-Control", opts.cacheControl || "private, max-age=86400");
+  if (opts.disposition) {
+    res.setHeader("Content-Disposition", `${opts.disposition}; filename="${safeName}"`);
+  }
+  if (opts.extraHeaders) {
+    for (const [k, v] of Object.entries(opts.extraHeaders)) {
+      res.setHeader(k, v);
+    }
+  }
+
+  let start = 0;
+  let end = totalLen - 1;
+  let isRange = false;
+  const rangeHeader = String(req.headers.range || "");
+  const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+  if (match && totalLen > 0) {
+    isRange = true;
+    start = match[1] ? Math.min(totalLen - 1, Number(match[1])) : 0;
+    end = match[2] ? Math.min(totalLen - 1, Number(match[2])) : totalLen - 1;
+    if (start > end || start >= totalLen) {
+      res.status(416).setHeader("Content-Range", `bytes */${totalLen}`).end();
+      return;
+    }
+  }
+
+  const contentLength = totalLen > 0 ? end - start + 1 : 0;
+  if (isRange) {
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLen}`);
+    res.setHeader("Content-Length", String(contentLength));
+  } else {
+    res.status(200);
+    res.setHeader("Content-Length", String(totalLen));
+  }
+
+  if (descriptor.storageBackend === "gcs" && descriptor.createReadStream) {
+    const rs = descriptor.createReadStream(isRange ? { start, end } : undefined);
+    const cleanup = () => {
+      if (typeof (rs as any).destroy === "function" && !(rs as any).destroyed) {
+        (rs as any).destroy();
+      }
+    };
+    res.once("close", cleanup);
+    rs.on("error", (err: any) => {
+      console.warn(`[asset-stream] GCS read failed for ${descriptor.assetId}:`, err?.message || err);
+      if (!res.headersSent) {
+        res.status(502).end();
+      } else {
+        res.end();
+      }
+    });
+    rs.pipe(res);
+    return;
+  }
+
+  const buf = descriptor.data || Buffer.alloc(0);
+  const payload = isRange ? buf.subarray(start, end + 1) : buf;
+  res.send(payload);
+}
+
+function computeWeakETag(payload: string): string {
+  const hash = crypto.createHash("sha256").update(payload).digest("base64url").slice(0, 20);
+  return `W/"${hash}"`;
+}
 
 function parseOr400<T>(schema: z.ZodType<T>, body: unknown, res: express.Response): T | null {
   const parsed = schema.safeParse(body);
@@ -249,14 +350,17 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.5.0",
+  version: "2.5.1",
+  instanceId: SYNC_INSTANCE_ID,
   store: store.backend,
+  assetStorageBackend: (process.env.RESEARCH_STORAGE_BUCKET || "").trim() ? "gcs" : "firestore_chunked",
   firebaseReady,
   decisionsApiEnabled: isDecisionsApiEnabled(),
   apnsConfigured: isApnsConfigured(),
   model: MODEL,
   liveModel: LIVE_MODEL,
   ttsModel: TTS_MODEL,
+  activeJobs: activeStudioJobSummary(),
   uptimeSeconds: Math.floor((Date.now() - startedAtMs) / 1000),
   memoryRssMb: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
   timestamp: new Date().toISOString(),
@@ -272,7 +376,7 @@ app.get("/api/visual-themes", (_req, res) => {
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.5.0",
+    version: "2.5.1",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -402,40 +506,21 @@ app.get("/r/:token/audio", async (req, res) => {
       res.status(404).end();
       return;
     }
-    const blob = await store.getWhitePaperAssetBlob(
+    const descriptor = await store.openWhitePaperAssetStream(
       shareLink.userId,
       shareLink.reportId,
       report.fullAudioAssetId || FULL_AUDIO_ASSET_ID,
     );
-    if (!blob || !blob.data.length) {
+    if (!descriptor || !descriptor.byteSize) {
       res.status(404).end();
       return;
     }
 
-    const totalLen = blob.data.length;
-    res.setHeader("Content-Type", blob.mimeType || "audio/mp4");
-    res.setHeader("Accept-Ranges", "bytes");
-    res.setHeader("Cache-Control", "private, max-age=300");
-    res.setHeader("X-Robots-Tag", "noindex, nofollow");
-
-    const rangeHeader = String(req.headers.range || "");
-    const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
-    if (match) {
-      const start = match[1] ? Math.min(totalLen - 1, Number(match[1])) : 0;
-      const end = match[2] ? Math.min(totalLen - 1, Number(match[2])) : totalLen - 1;
-      if (start > end || start >= totalLen) {
-        res.status(416).setHeader("Content-Range", `bytes */${totalLen}`).end();
-        return;
-      }
-      const chunk = blob.data.subarray(start, end + 1);
-      res.status(206);
-      res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLen}`);
-      res.setHeader("Content-Length", String(chunk.length));
-      res.send(chunk);
-      return;
-    }
-    res.setHeader("Content-Length", String(totalLen));
-    res.status(200).send(blob.data);
+    streamAssetDescriptor(req, res, descriptor, {
+      defaultMimeType: "audio/mp4",
+      cacheControl: "private, max-age=300",
+      extraHeaders: { "X-Robots-Tag": "noindex, nofollow" },
+    });
   } catch (err: any) {
     console.warn("[share-reader] Audio stream failed:", err?.message || err);
     res.status(500).end();
@@ -996,22 +1081,23 @@ api.get("/research/reports/:reportId", async (req, res) => {
     res.status(404).json({ error: "White paper report not found" });
     return;
   }
-  res.json({ report });
+  const healed = await reapStaleStudioReport({ store, userId, report });
+  res.json({ report: healed });
 });
 
 api.get("/research/reports/:reportId/assets/:assetId", async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const assetId = safeSeg(req.params.assetId, "asset");
-  const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
-  if (!blob) {
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, assetId);
+  if (!descriptor) {
     res.status(404).json({ error: "White paper asset not found" });
     return;
   }
-  res.setHeader("Content-Type", blob.mimeType);
-  res.setHeader("Cache-Control", "private, max-age=86400");
-  res.setHeader("Content-Disposition", `inline; filename="${blob.fileName.replace(/"/g, "")}"`);
-  res.status(200).send(blob.data);
+  streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "application/octet-stream",
+    disposition: "inline",
+  });
 });
 
 const RegenerateAssetSchema = z.object({
@@ -1714,16 +1800,15 @@ api.get("/research/reports/:reportId/infographic/image", async (req, res) => {
     }
     assetId = requestedAssetId;
   }
-  const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
-  if (!blob) {
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, assetId);
+  if (!descriptor) {
     res.status(404).json({ error: "Infographic image has not been generated yet" });
     return;
   }
-  res.setHeader("Content-Type", blob.mimeType || "image/png");
-  res.setHeader("Cache-Control", "private, max-age=86400");
-  res.setHeader("Content-Length", String(blob.data.length));
-  res.setHeader("Content-Disposition", `inline; filename="${blob.fileName.replace(/"/g, "")}"`);
-  res.status(200).send(blob.data);
+  streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "image/png",
+    disposition: "inline",
+  });
 });
 
 // ---- Video Studio (Explainer & Cinematic Veo 3.1 Hybrid MP4) ---------------
@@ -1901,35 +1986,15 @@ api.get("/research/reports/:reportId/video/media", async (req, res) => {
     }
     assetId = requestedAssetId;
   }
-  const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
-  if (!blob || !blob.data.length) {
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, assetId);
+  if (!descriptor || !descriptor.byteSize) {
     res.status(404).json({ error: "Video media has not been rendered yet" });
     return;
   }
-  const totalLen = blob.data.length;
-  res.setHeader("Content-Type", blob.mimeType || "video/mp4");
-  res.setHeader("Accept-Ranges", "bytes");
-  res.setHeader("Cache-Control", "private, max-age=86400");
-  res.setHeader("Content-Disposition", `inline; filename="${blob.fileName.replace(/"/g, "")}"`);
-
-  const rangeHeader = String(req.headers.range || "");
-  const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
-  if (match) {
-    const start = match[1] ? Math.min(totalLen - 1, Number(match[1])) : 0;
-    const end = match[2] ? Math.min(totalLen - 1, Number(match[2])) : totalLen - 1;
-    if (start > end || start >= totalLen) {
-      res.status(416).setHeader("Content-Range", `bytes */${totalLen}`).end();
-      return;
-    }
-    const chunk = blob.data.subarray(start, end + 1);
-    res.status(206);
-    res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLen}`);
-    res.setHeader("Content-Length", String(chunk.length));
-    res.send(chunk);
-    return;
-  }
-  res.setHeader("Content-Length", String(totalLen));
-  res.status(200).send(blob.data);
+  streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "video/mp4",
+    disposition: "inline",
+  });
 });
 
 api.get("/research/reports/:reportId/video/thumbnail", async (req, res) => {
@@ -1956,16 +2021,15 @@ api.get("/research/reports/:reportId/video/thumbnail", async (req, res) => {
     }
     thumbAssetId = requestedAssetId;
   }
-  const blob = await store.getWhitePaperAssetBlob(userId, reportId, thumbAssetId);
-  if (!blob || !blob.data.length) {
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, thumbAssetId);
+  if (!descriptor || !descriptor.byteSize) {
     res.status(404).json({ error: "Video thumbnail has not been generated yet" });
     return;
   }
-  res.setHeader("Content-Type", blob.mimeType || "image/jpeg");
-  res.setHeader("Cache-Control", "private, max-age=86400");
-  res.setHeader("Content-Length", String(blob.data.length));
-  res.setHeader("Content-Disposition", `inline; filename="${blob.fileName.replace(/"/g, "")}"`);
-  res.status(200).send(blob.data);
+  streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "image/jpeg",
+    disposition: "inline",
+  });
 });
 
 const RefineSheetSchema = z.object({
@@ -2234,19 +2298,18 @@ api.get("/research/reports/:reportId/audio/download", async (req, res) => {
     return;
   }
   const assetId = report.fullAudioAssetId || FULL_AUDIO_ASSET_ID;
-  const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
-  if (!blob) {
+  const descriptor = await store.openWhitePaperAssetStream(userId, reportId, assetId);
+  if (!descriptor || !descriptor.byteSize) {
     res.status(404).json({ error: "Full white paper audio has not been generated yet" });
     return;
   }
-  res.setHeader("Content-Type", blob.mimeType);
-  res.setHeader("Cache-Control", "private, max-age=86400");
-  res.setHeader("Content-Length", String(blob.data.length));
-  res.setHeader("Content-Disposition", `attachment; filename="${blob.fileName.replace(/"/g, "")}"`);
-  if (report.fullAudioDurationSeconds) {
-    res.setHeader("X-Meeker-Audio-Duration", String(report.fullAudioDurationSeconds));
-  }
-  res.status(200).send(blob.data);
+  streamAssetDescriptor(req, res, descriptor, {
+    defaultMimeType: "audio/mp4",
+    disposition: "attachment",
+    extraHeaders: report.fullAudioDurationSeconds
+      ? { "X-Meeker-Audio-Duration": String(report.fullAudioDurationSeconds) }
+      : undefined,
+  });
 });
 
 // ---- Memory Bank Endpoints -------------------------------------------------
@@ -2801,12 +2864,29 @@ api.get("/actions", async (req, res) => {
   const hasActiveResearch = items.some(
     i => i.kind === "searchQuery" && i.status !== "dismissed" && i.status !== "undone",
   );
+  let resolvedItems = items;
   if (hasActiveResearch) {
-    const reports = await store.listWhitePaperReports(userId, 100).catch(() => []);
-    res.json({ actionItems: hydrateResearchArtifacts(items, reports) });
+    // Field-projected Firestore .select(...) query skips multi-KB markdown/sources/assets (~90% smaller payload)
+    const summaries = await store.listWhitePaperReportArtifactSummaries(userId, 100).catch(() => []);
+    const hydrated = hydrateResearchArtifacts(items, summaries);
+    const reaped = await reapStaleStudioJobsForItems({
+      store,
+      userId,
+      items: hydrated,
+      reports: summaries,
+    }).catch(() => ({ items: hydrated, reapedCount: 0 }));
+    resolvedItems = reaped.items;
+  }
+  const payload = JSON.stringify({ actionItems: resolvedItems });
+  const etag = computeWeakETag(payload);
+  res.setHeader("ETag", etag);
+  res.setHeader("Cache-Control", "private, no-cache");
+  const ifNoneMatch = String(req.headers["if-none-match"] || "").trim();
+  if (ifNoneMatch && ifNoneMatch === etag) {
+    res.status(304).end();
     return;
   }
-  res.json({ actionItems: items });
+  res.type("application/json").status(200).send(payload);
 });
 
 api.get("/actions/:id", async (req, res) => {
@@ -2817,9 +2897,15 @@ api.get("/actions/:id", async (req, res) => {
     return;
   }
   if (item.kind === "searchQuery" && item.status !== "dismissed" && item.status !== "undone") {
-    const reports = await store.listWhitePaperReports(userId, 50).catch(() => []);
-    const [hydrated] = hydrateResearchArtifacts([item], reports);
-    res.json({ item: hydrated });
+    const summaries = await store.listWhitePaperReportArtifactSummaries(userId, 50).catch(() => []);
+    const [hydrated] = hydrateResearchArtifacts([item], summaries);
+    const reaped = await reapStaleStudioJobsForItems({
+      store,
+      userId,
+      items: [hydrated],
+      reports: summaries,
+    }).catch(() => ({ items: [hydrated], reapedCount: 0 }));
+    res.json({ item: reaped.items[0] });
     return;
   }
   res.json({ item });
@@ -3470,18 +3556,30 @@ let shuttingDown = false;
 const gracefulShutdown = (signal: string) => {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(JSON.stringify({ severity: "INFO", service: "meeker-cloud", message: `Received ${signal}, draining connections...` }));
-  try {
-    for (const client of liveWss.clients) {
-      client.close(1001, "Server shutting down");
-    }
-    liveWss.close();
-  } catch {}
-  server.close(() => {
-    console.log(JSON.stringify({ severity: "INFO", service: "meeker-cloud", message: "HTTP server closed cleanly." }));
-    process.exit(0);
-  });
-  setTimeout(() => process.exit(0), 8_000).unref();
+  console.log(JSON.stringify({ severity: "INFO", service: "meeker-cloud", message: `Received ${signal}, draining connections & interrupting active studio jobs...` }));
+  const forceExit = setTimeout(() => process.exit(0), 8_500);
+  forceExit.unref();
+  void (async () => {
+    try {
+      const interrupted = await interruptActiveStudioJobsOnShutdown(store, 4_500);
+      if (interrupted > 0) {
+        console.log(JSON.stringify({ severity: "WARNING", service: "meeker-cloud", message: `Marked ${interrupted} in-flight studio job(s) interrupted for clean retry.` }));
+      }
+    } catch {}
+    try {
+      detachFirestoreSyncBridge();
+    } catch {}
+    try {
+      for (const client of liveWss.clients) {
+        client.close(1001, "Server shutting down");
+      }
+      liveWss.close();
+    } catch {}
+    server.close(() => {
+      console.log(JSON.stringify({ severity: "INFO", service: "meeker-cloud", message: "HTTP server closed cleanly." }));
+      process.exit(0);
+    });
+  })();
 };
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));

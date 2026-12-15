@@ -48,8 +48,21 @@ export interface AccountMergeResult {
   memoriesMerged: number;
 }
 
+export interface WhitePaperAssetStreamDescriptor {
+  assetId: string;
+  fileName: string;
+  mimeType: string;
+  byteSize: number;
+  storageBackend: "gcs" | "buffer";
+  /** Opens a readable stream for GCS objects (supports optional inclusive start/end byte range). */
+  createReadStream?: (range?: { start?: number; end?: number }) => NodeJS.ReadableStream;
+  /** Present for non-GCS legacy Firestore or InMemory blobs. */
+  data?: Buffer;
+}
+
 export interface DataStore {
   readonly backend: "firestore" | "memory";
+  readonly firestoreDb?: FirebaseFirestore.Firestore;
   upsertSession(session: SessionRecord): Promise<SessionRecord>;
   updateSession(
     userId: string,
@@ -78,9 +91,11 @@ export interface DataStore {
   upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport>;
   getWhitePaperReport(userId: string, reportId: string): Promise<WhitePaperReport | null>;
   listWhitePaperReports(userId: string, limit?: number): Promise<WhitePaperReport[]>;
+  listWhitePaperReportArtifactSummaries(userId: string, limit?: number): Promise<WhitePaperReport[]>;
   deleteWhitePaperReport(userId: string, reportId: string): Promise<void>;
   saveWhitePaperAssetBlob(userId: string, reportId: string, blob: WhitePaperAssetBlob): Promise<void>;
   getWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<WhitePaperAssetBlob | null>;
+  openWhitePaperAssetStream(userId: string, reportId: string, assetId: string): Promise<WhitePaperAssetStreamDescriptor | null>;
   deleteWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<void>;
 
   saveEphemeralSlideMediaToken(entry: EphemeralSlideMediaToken): Promise<void>;
@@ -442,10 +457,107 @@ function assembleWidgetSnapshot(
   };
 }
 
+// Lightweight field projection for Firestore `.select(...)` artifact summary queries.
+// Explicitly omits heavy payload fields (markdown, abstract, sources, assets, slidesCritique,
+// infographicPrompt, researchBrief, qualityReview) to keep `/actions` hydration fast & low-memory.
+const ARTIFACT_SUMMARY_FIELDS = [
+  "id",
+  "userId",
+  "actionItemId",
+  "title",
+  "query",
+  "style",
+  "engine",
+  "status",
+  "stageLabel",
+  "progressPercent",
+  "updatedAt",
+  "createdAt",
+  "wordCount",
+  "estimatedReadMinutes",
+  "googleDocUrl",
+  "googleDocThemeId",
+  "googleDocVariants",
+  "googleSlidesUrl",
+  "googleSlidesStatus",
+  "googleSlidesProgress",
+  "googleSlidesStage",
+  "googleSlidesCount",
+  "googleSlidesThemeId",
+  "slidesVariants",
+  "googleSlidesVariants",
+  "googleSheetUrl",
+  "googleSheetStatus",
+  "googleSheetProgress",
+  "googleSheetStage",
+  "googleSheetTabCount",
+  "infographicStatus",
+  "infographicProgress",
+  "infographicStage",
+  "infographicOrientation",
+  "infographicAssetId",
+  "infographicDriveUrl",
+  "infographicThemeId",
+  "infographicVariants",
+  "videoStatus",
+  "videoProgress",
+  "videoStage",
+  "videoMode",
+  "videoAspectRatio",
+  "videoNarrationFormat",
+  "videoDurationSeconds",
+  "videoAssetId",
+  "videoThumbnailAssetId",
+  "videoDriveUrl",
+  "videoThemeId",
+  "videoVariants",
+  "fullAudioStatus",
+  "fullAudioProgress",
+  "fullAudioStage",
+  "fullAudioDurationSeconds",
+  "fullAudioFormat",
+  "fullAudioAssetId",
+] as const;
+
+function projectReportArtifactSummary(
+  raw: Record<string, any>,
+  fallbackId = "",
+  fallbackUserId = "",
+): WhitePaperReport {
+  const projected: Record<string, any> = {};
+  for (const field of ARTIFACT_SUMMARY_FIELDS) {
+    if (raw[field] !== undefined) {
+      projected[field] = raw[field];
+    }
+  }
+  return {
+    ...projected,
+    id: String(projected.id || fallbackId),
+    userId: String(projected.userId || fallbackUserId),
+    actionItemId: String(projected.actionItemId || ""),
+    query: String(projected.query || ""),
+    title: String(projected.title || ""),
+    abstract: "",
+    markdown: "",
+    sources: [],
+    assets: [],
+    style: (projected.style as WhitePaperReport["style"]) || "editorial",
+    engine: String(projected.engine || ""),
+    status: (projected.status as WhitePaperReport["status"]) || "completed",
+    stageLabel: String(projected.stageLabel || ""),
+    progressPercent: typeof projected.progressPercent === "number" ? projected.progressPercent : 0,
+    wordCount: typeof projected.wordCount === "number" ? projected.wordCount : 0,
+    estimatedReadMinutes: typeof projected.estimatedReadMinutes === "number" ? projected.estimatedReadMinutes : 0,
+    createdAt: String(projected.createdAt || ""),
+    updatedAt: String(projected.updatedAt || ""),
+  } as WhitePaperReport;
+}
+
 // ---- InMemory Store (Local Dev & Self-Checks) ------------------------------
 
 export class InMemoryStore implements DataStore {
   readonly backend = "memory" as const;
+  readonly firestoreDb = undefined;
   private sessions = new Map<string, SessionRecord>();
   private actions = new Map<string, ActionItemRecord>();
   private prefs = new Map<string, UserPreferences>();
@@ -616,6 +728,14 @@ export class InMemoryStore implements DataStore {
       .slice(0, limit);
   }
 
+  async listWhitePaperReportArtifactSummaries(userId: string, limit = 100): Promise<WhitePaperReport[]> {
+    return [...this.reports.values()]
+      .filter(r => r.userId === userId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, limit)
+      .map(r => projectReportArtifactSummary(r as unknown as Record<string, any>, r.id, userId));
+  }
+
   async deleteWhitePaperReport(userId: string, reportId: string): Promise<void> {
     this.reports.delete(this.sk(userId, reportId));
     const prefix = `${userId}::${reportId}::`;
@@ -633,6 +753,23 @@ export class InMemoryStore implements DataStore {
 
   async getWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<WhitePaperAssetBlob | null> {
     return this.reportAssets.get(this.ak(userId, reportId, assetId)) ?? null;
+  }
+
+  async openWhitePaperAssetStream(
+    userId: string,
+    reportId: string,
+    assetId: string,
+  ): Promise<WhitePaperAssetStreamDescriptor | null> {
+    const blob = await this.getWhitePaperAssetBlob(userId, reportId, assetId);
+    if (!blob) return null;
+    return {
+      assetId: blob.assetId,
+      fileName: blob.fileName,
+      mimeType: blob.mimeType,
+      byteSize: blob.data.length,
+      storageBackend: "buffer",
+      data: blob.data,
+    };
   }
 
   async deleteWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<void> {
@@ -1049,7 +1186,10 @@ export function planChunkBatchRanges(
 
 export class FirestoreStore implements DataStore {
   readonly backend = "firestore" as const;
-  constructor(private readonly db: FirebaseFirestore.Firestore) {}
+  readonly firestoreDb: FirebaseFirestore.Firestore;
+  constructor(private readonly db: FirebaseFirestore.Firestore) {
+    this.firestoreDb = db;
+  }
 
   private userRef(userId: string) {
     return this.db.collection("users").doc(safeSeg(userId, "default_user"));
@@ -1233,11 +1373,25 @@ export class FirestoreStore implements DataStore {
     return snap.docs.map(d => d.data() as WhitePaperReport);
   }
 
+  async listWhitePaperReportArtifactSummaries(userId: string, limit = 100): Promise<WhitePaperReport[]> {
+    const snap = await this.userRef(userId)
+      .collection("researchReports")
+      .orderBy("updatedAt", "desc")
+      .limit(limit)
+      .select(...ARTIFACT_SUMMARY_FIELDS)
+      .get();
+    return snap.docs.map(d => projectReportArtifactSummary(d.data() as Record<string, any>, d.id, userId));
+  }
+
   async deleteWhitePaperReport(userId: string, reportId: string): Promise<void> {
     const ref = this.reportRef(userId, reportId);
     const assetsSnap = await ref.collection("assets").get().catch(() => null);
     if (assetsSnap) {
       for (const assetDoc of assetsSnap.docs) {
+        const meta = assetDoc.data() as Record<string, any> | undefined;
+        if (meta?.storageBackend === "gcs" && meta.gcsBucket && meta.gcsPath) {
+          await admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath)).delete({ ignoreNotFound: true }).catch(() => {});
+        }
         const chunksSnap = await assetDoc.ref.collection("chunks").get().catch(() => null);
         if (chunksSnap) {
           for (const c of chunksSnap.docs) await c.ref.delete().catch(() => {});
@@ -1257,7 +1411,13 @@ export class FirestoreStore implements DataStore {
       try {
         const gcsPath = `users/${safeSeg(userId, "u")}/reports/${safeSeg(reportId, "wp")}/${assetId}-${blob.fileName.replace(/[^A-Za-z0-9._-]/g, "_")}`;
         const file = admin.storage().bucket(bucketName).file(gcsPath);
-        await file.save(blob.data, { contentType: blob.mimeType, resumable: false });
+        await file.save(blob.data, {
+          resumable: blob.data.length > 5 * 1024 * 1024,
+          metadata: {
+            contentType: blob.mimeType,
+            cacheControl: "private, max-age=86400",
+          },
+        });
         await assetDocRef.set({
           assetId,
           fileName: blob.fileName,
@@ -1389,6 +1549,52 @@ export class FirestoreStore implements DataStore {
     };
   }
 
+  async openWhitePaperAssetStream(
+    userId: string,
+    reportId: string,
+    assetId: string,
+  ): Promise<WhitePaperAssetStreamDescriptor | null> {
+    const cleanAssetId = safeSeg(assetId, "asset");
+    const assetDocRef = this.reportRef(userId, reportId).collection("assets").doc(cleanAssetId);
+    const doc = await assetDocRef.get();
+    if (!doc.exists) return null;
+    const meta = doc.data() as Record<string, any>;
+
+    if (meta.storageBackend === "gcs" && meta.gcsBucket && meta.gcsPath) {
+      const file = admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath));
+      let byteSize = Number(meta.byteSize || 0);
+      if (!Number.isFinite(byteSize) || byteSize <= 0) {
+        const [fmeta] = await file.getMetadata();
+        byteSize = Number(fmeta?.size || 0);
+      }
+      return {
+        assetId: cleanAssetId,
+        fileName: String(meta.fileName || `${cleanAssetId}.bin`),
+        mimeType: String(meta.mimeType || "application/octet-stream"),
+        byteSize,
+        storageBackend: "gcs",
+        createReadStream: (range?: { start?: number; end?: number }) => {
+          if (!range) return file.createReadStream();
+          const opts: { start?: number; end?: number } = {};
+          if (range.start !== undefined) opts.start = range.start;
+          if (range.end !== undefined) opts.end = range.end;
+          return file.createReadStream(opts);
+        },
+      };
+    }
+
+    const blob = await this.getWhitePaperAssetBlob(userId, reportId, cleanAssetId);
+    if (!blob) return null;
+    return {
+      assetId: blob.assetId,
+      fileName: blob.fileName,
+      mimeType: blob.mimeType,
+      byteSize: blob.data.length,
+      storageBackend: "buffer",
+      data: blob.data,
+    };
+  }
+
   async deleteWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<void> {
     const cleanAssetId = safeSeg(assetId, "asset");
     const assetDocRef = this.reportRef(userId, reportId).collection("assets").doc(cleanAssetId);
@@ -1396,7 +1602,7 @@ export class FirestoreStore implements DataStore {
     if (doc?.exists) {
       const meta = doc.data() as Record<string, any>;
       if (meta.storageBackend === "gcs" && meta.gcsBucket && meta.gcsPath) {
-        await admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath)).delete().catch(() => {});
+        await admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath)).delete({ ignoreNotFound: true }).catch(() => {});
       }
       const chunksSnap = await assetDocRef.collection("chunks").get().catch(() => null);
       if (chunksSnap) {
@@ -2057,6 +2263,163 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(await store.getWhitePaperReport("u2", wpReport.id), null);
     assert.equal((await store.getWhitePaperAssetBlob("u1", wpReport.id, "fig-1"))?.data.toString("utf8"), "<svg>ok</svg>");
     assert.equal(await store.getWhitePaperAssetBlob("u2", wpReport.id, "fig-1"), null);
+
+    // Zero-heap asset stream descriptor (buffer fallback path + byteSize + cross-tenant isolation)
+    assert.equal(store.firestoreDb, undefined);
+    const assetStream = await store.openWhitePaperAssetStream("u1", wpReport.id, "fig-1");
+    assert.ok(assetStream);
+    assert.equal(assetStream.assetId, "fig-1");
+    assert.equal(assetStream.fileName, "fig-1.svg");
+    assert.equal(assetStream.mimeType, "image/svg+xml");
+    assert.equal(assetStream.storageBackend, "buffer");
+    assert.equal(assetStream.byteSize, Buffer.byteLength("<svg>ok</svg>", "utf8"));
+    assert.equal(assetStream.data?.toString("utf8"), "<svg>ok</svg>");
+    assert.equal(assetStream.createReadStream, undefined);
+    assert.equal(await store.openWhitePaperAssetStream("u2", wpReport.id, "fig-1"), null);
+    assert.equal(await store.openWhitePaperAssetStream("u1", wpReport.id, "missing-asset"), null);
+
+    // Field-projected artifact summary query strips heavy markdown/abstract/sources/assets while preserving all artifact metadata
+    const richReport: WhitePaperReport & Record<string, any> = {
+      ...wpReport,
+      id: "wp_proj_1",
+      userId: "u_proj",
+      actionItemId: "act_proj_1",
+      markdown: "## Heavy White Paper Body\n" + "lorem ipsum ".repeat(500),
+      abstract: "Heavy abstract that must be excluded from summary projection.",
+      slidesCritique: "Heavy critique text",
+      infographicPrompt: "Heavy prompt text",
+      researchBrief: "Heavy research brief",
+      qualityReview: { score: 98 },
+      googleDocUrl: "https://docs.google.com/document/d/proj-doc/edit",
+      googleDocThemeId: "editorial_ink",
+      googleSlidesUrl: "https://docs.google.com/presentation/d/proj-slides/edit",
+      googleSlidesStatus: "completed",
+      googleSlidesProgress: 100,
+      googleSlidesStage: "Complete",
+      googleSlidesCount: 14,
+      googleSlidesThemeId: "editorial_ink",
+      slidesVariants: [{
+        id: "sv_1",
+        slidesId: "proj-slides",
+        slidesUrl: "https://docs.google.com/presentation/d/proj-slides/edit",
+        title: "Battery Roadmap Deck",
+        style: "consulting",
+        visualThemeId: "editorial_ink",
+        visualThemeName: "Editorial Ink",
+        deckMode: "executive",
+        slideCount: 14,
+        createdAt: "2026-12-14T12:00:00.000Z",
+      }],
+      googleSheetUrl: "https://docs.google.com/spreadsheets/d/proj-sheet/edit",
+      googleSheetStatus: "completed",
+      googleSheetProgress: 100,
+      googleSheetStage: "Complete",
+      googleSheetTabCount: 4,
+      infographicStatus: "completed",
+      infographicProgress: 100,
+      infographicStage: "Complete",
+      infographicOrientation: "portrait",
+      infographicAssetId: "infographic-main",
+      infographicDriveUrl: "https://drive.google.com/file/d/proj-info/view",
+      infographicThemeId: "editorial_ink",
+      videoStatus: "completed",
+      videoProgress: 100,
+      videoStage: "Complete",
+      videoMode: "explainer",
+      videoAspectRatio: "landscape",
+      videoNarrationFormat: "two_host",
+      videoDurationSeconds: 92,
+      videoAssetId: "video-v1",
+      videoThumbnailAssetId: "video-thumb-v1",
+      videoDriveUrl: "https://drive.google.com/file/d/proj-vid/view",
+      videoThemeId: "editorial_ink",
+      videoVariants: [{
+        id: "vv_1",
+        assetId: "video-v1",
+        thumbnailAssetId: "video-thumb-v1",
+        mode: "explainer",
+        aspectRatio: "landscape",
+        narrationFormat: "two_host",
+        burnCaptions: true,
+        style: "consulting",
+        visualThemeId: "editorial_ink",
+        visualThemeName: "Editorial Ink",
+        title: "Solid-State Video Briefing",
+        durationSeconds: 92,
+        driveUrl: "https://drive.google.com/file/d/proj-vid/view",
+        createdAt: "2026-12-14T12:05:00.000Z",
+      }],
+      fullAudioStatus: "completed",
+      fullAudioProgress: 100,
+      fullAudioDurationSeconds: 425,
+      fullAudioFormat: "podcast",
+      fullAudioAssetId: "audio-full",
+    };
+    await store.upsertWhitePaperReport(richReport);
+    const summaries = await store.listWhitePaperReportArtifactSummaries("u_proj", 10);
+    assert.equal(summaries.length, 1);
+    assert.equal((await store.listWhitePaperReportArtifactSummaries("u_other", 10)).length, 0);
+    const proj = summaries[0];
+    assert.equal(proj.markdown, "");
+    assert.equal(proj.abstract, "");
+    assert.deepEqual(proj.sources, []);
+    assert.deepEqual(proj.assets, []);
+    assert.equal((proj as any).slidesCritique, undefined);
+    assert.equal((proj as any).infographicPrompt, undefined);
+    assert.equal((proj as any).researchBrief, undefined);
+    assert.equal((proj as any).qualityReview, undefined);
+    assert.equal(proj.googleDocUrl, richReport.googleDocUrl);
+    assert.equal(proj.googleSlidesUrl, richReport.googleSlidesUrl);
+    assert.equal(proj.googleSlidesCount, 14);
+    assert.equal(proj.slidesVariants?.length, 1);
+    assert.equal(proj.googleSheetUrl, richReport.googleSheetUrl);
+    assert.equal(proj.googleSheetTabCount, 4);
+    assert.equal(proj.infographicAssetId, "infographic-main");
+    assert.equal(proj.infographicOrientation, "portrait");
+    assert.equal(proj.videoStatus, "completed");
+    assert.equal(proj.videoAssetId, "video-v1");
+    assert.equal(proj.videoDurationSeconds, 92);
+    assert.equal(proj.videoVariants?.length, 1);
+    assert.equal(proj.fullAudioStatus, "completed");
+    assert.equal(proj.fullAudioDurationSeconds, 425);
+    assert.equal(proj.fullAudioFormat, "podcast");
+    assert.equal(proj.fullAudioAssetId, "audio-full");
+
+    // Projected summaries hydrate ActionItemRecord cleanly across every artifact modality
+    const [hydratedFromSummary] = hydrateResearchArtifacts(
+      [{
+        id: "act_proj_1",
+        userId: "u_proj",
+        sessionId: "sess_proj_1",
+        kind: "searchQuery",
+        title: "Solid-state battery roadmap",
+        notes: "",
+        status: "completed",
+        uncertain: false,
+        explicitCommand: true,
+        whitePaperId: "wp_proj_1",
+        whitePaperStatus: "completed",
+        createdAt: "2026-12-14T11:00:00.000Z",
+        updatedAt: "2026-12-14T11:00:00.000Z",
+      }],
+      summaries,
+    );
+    assert.equal(hydratedFromSummary.googleDocUrl, richReport.googleDocUrl);
+    assert.equal(hydratedFromSummary.googleSlidesUrl, richReport.googleSlidesUrl);
+    assert.equal(hydratedFromSummary.googleSlidesCount, 14);
+    assert.equal(hydratedFromSummary.googleSheetUrl, richReport.googleSheetUrl);
+    assert.equal(hydratedFromSummary.googleSheetTabCount, 4);
+    assert.equal(hydratedFromSummary.infographicStatus, "completed");
+    assert.equal(hydratedFromSummary.infographicOrientation, "portrait");
+    assert.equal(hydratedFromSummary.infographicDriveUrl, richReport.infographicDriveUrl);
+    assert.equal(hydratedFromSummary.videoStatus, "completed");
+    assert.equal(hydratedFromSummary.videoMode, "explainer");
+    assert.equal(hydratedFromSummary.videoDurationSeconds, 92);
+    assert.equal(hydratedFromSummary.videoDriveUrl, richReport.videoDriveUrl);
+    assert.equal(hydratedFromSummary.videoVariantCount, 1);
+    assert.equal(hydratedFromSummary.fullAudioStatus, "completed");
+    assert.equal(hydratedFromSummary.fullAudioDurationSeconds, 425);
+    assert.equal(hydratedFromSummary.fullAudioFormat, "podcast");
 
     // Anonymous -> Google account migration copies white papers + binary assets + sessions/actions without losing ownership
     const merged = await store.mergeAccountData("u1", "u_google");

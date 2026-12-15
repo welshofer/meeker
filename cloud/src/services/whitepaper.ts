@@ -30,6 +30,7 @@ import { emitDecisionTelemetry, gradeResearchSourcesWithDecisions, isDecisionsAp
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { emitUserSyncEvent } from "./sync-events";
 import { synthesizeSpeechWav } from "./tts";
+import { registerStudioJob } from "../utils/resilience";
 
 export const WHITEPAPER_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 export const WHITEPAPER_AUTHOR_MODEL = process.env.GEMINI_WHITEPAPER_AUTHOR_MODEL || "gemini-3.1-pro-preview";
@@ -1901,6 +1902,13 @@ async function runWhitePaperPipeline(opts: {
 }): Promise<void> {
   const { store, userId, item, style, editorialVoice } = opts;
   let current = { ...opts.report, editorialVoice };
+  const reg = registerStudioJob({
+    kind: "whitepaper",
+    userId,
+    reportId: current.id,
+    actionItemId: item.id || undefined,
+    label: `White paper: ${(item.title || current.title || "").slice(0, 60)}`,
+  });
 
   const isAborted = async (): Promise<boolean> => {
     const latest = await store.getActionItem(userId, item.id);
@@ -1914,6 +1922,7 @@ async function runWhitePaperPipeline(opts: {
     extra: Partial<WhitePaperReport> = {},
   ) => {
     if (await isAborted()) return false;
+    reg.touch();
     current = {
       ...current,
       ...extra,
@@ -2193,6 +2202,8 @@ async function runWhitePaperPipeline(opts: {
     });
     emitUserSyncEvent(userId, { type: "report_update", report: current });
     if (failedItem) emitUserSyncEvent(userId, { type: "action_upsert", item: failedItem });
+  } finally {
+    reg.finish();
   }
 }
 
@@ -2318,12 +2329,20 @@ export async function refineWhitePaperJob(opts: {
 
   const run = (async () => {
     let current = queued;
+    const reg = registerStudioJob({
+      kind: "whitepaper",
+      userId,
+      reportId: current.id,
+      actionItemId: current.actionItemId || undefined,
+      label: `Refine white paper: ${(current.title || "").slice(0, 60)}`,
+    });
     const checkpoint = async (
       status: WhitePaperJobStatus,
       stageLabel: string,
       progressPercent: number,
       extra: Partial<WhitePaperReport> = {},
     ) => {
+      reg.touch();
       const latest = await store.getWhitePaperReport(userId, current.id);
       if (!latest) return false;
       current = {
@@ -2547,6 +2566,8 @@ export async function refineWhitePaperJob(opts: {
       await checkpoint("completed", "Refinement failed (original preserved)", 100, {
         error: msg,
       });
+    } finally {
+      reg.finish();
     }
   })().finally(() => activeJobs.delete(jobKey));
 
