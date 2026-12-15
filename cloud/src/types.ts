@@ -5,8 +5,11 @@ export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
 export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist";
 export type EditorialVoice = "briefer" | "operator" | "analyst" | "scholar" | "narrator";
 export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
-export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic";
+export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic" | "video";
 export type InfographicOrientation = "portrait" | "landscape";
+export type VideoProductionMode = "explainer" | "cinematic";
+export type VideoAspectRatio = "landscape" | "portrait";
+export type VideoNarrationFormat = "two_host" | "narrator";
 export type VisualThemeCategory = "executive" | "editorial" | "technical" | "illustrated" | "dark";
 export type AudioProductionFormat = "audiobook" | "podcast";
 export type PodcastStyle =
@@ -133,6 +136,16 @@ export type WhitePaperInfographicStatus =
   | "completed"
   | "failed";
 
+export type WhitePaperVideoStatus =
+  | "queued"
+  | "researching"
+  | "scripting"
+  | "illustrating"
+  | "narrating"
+  | "rendering"
+  | "completed"
+  | "failed";
+
 export interface EphemeralSlideMediaToken {
   token: string;
   userId: string;
@@ -201,6 +214,25 @@ export interface GoogleDocVariant {
   style: ReportStyle;
   visualThemeId: string;
   visualThemeName: string;
+  createdAt: string;
+}
+
+export interface VideoVariant {
+  id: string;
+  assetId: string;
+  thumbnailAssetId?: string;
+  mode: VideoProductionMode;
+  aspectRatio: VideoAspectRatio;
+  narrationFormat: VideoNarrationFormat;
+  burnCaptions: boolean;
+  style: ReportStyle;
+  visualThemeId: string;
+  visualThemeName: string;
+  title: string;
+  durationSeconds?: number;
+  byteSize?: number;
+  sceneCount?: number;
+  driveUrl?: string;
   createdAt: string;
 }
 
@@ -275,6 +307,24 @@ export interface WhitePaperReport {
   infographicError?: string;
   infographicVariants?: InfographicVariant[];
   exportedInfographicAt?: string;
+  videoStatus?: WhitePaperVideoStatus;
+  videoProgress?: number;
+  videoStage?: string;
+  videoMode?: VideoProductionMode;
+  videoAspectRatio?: VideoAspectRatio;
+  videoNarrationFormat?: VideoNarrationFormat;
+  videoBurnCaptions?: boolean;
+  videoStyle?: ReportStyle;
+  videoThemeId?: string;
+  videoAssetId?: string;
+  videoThumbnailAssetId?: string;
+  videoTitle?: string;
+  videoDurationSeconds?: number;
+  videoByteSize?: number;
+  videoDriveUrl?: string;
+  videoError?: string;
+  videoVariants?: VideoVariant[];
+  exportedVideoAt?: string;
   shareToken?: string;
   shareUrl?: string;
   shareExpiresAt?: string;
@@ -449,6 +499,12 @@ export interface ActionItemRecord {
   infographicVariantCount?: number;
   slidesVariantCount?: number;
   googleDocVariantCount?: number;
+  videoStatus?: WhitePaperVideoStatus;
+  videoProgress?: number;
+  videoMode?: VideoProductionMode;
+  videoDurationSeconds?: number;
+  videoDriveUrl?: string;
+  videoVariantCount?: number;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;
   requestedInfographicOrientation?: InfographicOrientation;
@@ -507,6 +563,10 @@ export interface UserPreferences {
   defaultInfographicThemeId?: string;
   defaultSlidesThemeId?: string;
   defaultDocThemeId?: string;
+  defaultVideoThemeId?: string;
+  defaultVideoMode?: VideoProductionMode;
+  defaultVideoAspectRatio?: VideoAspectRatio;
+  defaultVideoBurnCaptions?: boolean;
   timeZone: string;
   updatedAt: string;
 }

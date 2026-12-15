@@ -12,7 +12,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8080
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg librsvg2-bin fonts-dejavu-core \
+ && apt-get install -y --no-install-recommends ffmpeg librsvg2-bin fonts-dejavu-core fonts-liberation fonts-noto-core \
  && rm -rf /var/lib/apt/lists/*
 COPY package*.json ./
 RUN npm ci --omit=dev

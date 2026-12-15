@@ -46,6 +46,7 @@ import {
   briefInfographicReportIdForItem,
   briefSheetReportIdForItem,
   briefSlidesReportIdForItem,
+  briefVideoReportIdForItem,
   getAuthContext,
   hydrateResearchArtifacts,
   initFirebaseAndStore,
@@ -110,6 +111,16 @@ import {
   startStandaloneInfographic,
   startWhitePaperInfographic,
 } from "./services/infographic-studio";
+import {
+  VIDEO_ASSET_ID,
+  VEO_PRIMARY_MODEL,
+  deleteVideoVariant,
+  normalizeVideoAspectRatio,
+  normalizeVideoNarrationFormat,
+  normalizeVideoProductionMode,
+  startStandaloneVideo,
+  startWhitePaperVideo,
+} from "./services/video-studio";
 import { listVisualThemeSummaries, normalizeVisualThemeId } from "./services/visual-themes";
 import { emitUserSyncEvent, subscribeToUserSyncEvents } from "./services/sync-events";
 import { sanitizeBrandKit } from "./services/brand-kit";
@@ -238,7 +249,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.4.0",
+  version: "2.5.0",
   store: store.backend,
   firebaseReady,
   decisionsApiEnabled: isDecisionsApiEnabled(),
@@ -261,13 +272,14 @@ app.get("/api/visual-themes", (_req, res) => {
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.4.0",
+    version: "2.5.0",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
     whitePaperAuthorModel: WHITEPAPER_AUTHOR_MODEL,
     whitePaperImageModel: WHITEPAPER_IMAGE_MODEL,
     whitePaperDiagramModel: WHITEPAPER_DIAGRAM_MODEL,
+    videoVeoModel: VEO_PRIMARY_MODEL,
     deepResearchAgent: DEEP_RESEARCH_AGENT,
     liveWebsocketPath: "/ws/live",
     voices: CURATED_MEEKER_VOICES,
@@ -1714,6 +1726,248 @@ api.get("/research/reports/:reportId/infographic/image", async (req, res) => {
   res.status(200).send(blob.data);
 });
 
+// ---- Video Studio (Explainer & Cinematic Veo 3.1 Hybrid MP4) ---------------
+
+const VideoJobSchema = z.object({
+  mode: z.enum(["explainer", "cinematic"]).optional(),
+  aspectRatio: z.enum(["landscape", "portrait"]).optional(),
+  narrationFormat: z.enum(["two_host", "narrator"]).optional(),
+  burnCaptions: z.boolean().optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  visualTheme: z.string().max(64).optional(),
+  createNewVariant: z.boolean().optional(),
+  instructions: z.string().max(1500).optional(),
+  force: z.boolean().optional(),
+  accessToken: z.string().min(10).optional(),
+  fallbackReport: FallbackWhitePaperSchema.optional(),
+});
+
+const StandaloneVideoSchema = z.object({
+  query: z.string().min(2).max(MAX_QUERY_CHARS),
+  mode: z.enum(["explainer", "cinematic"]).optional(),
+  aspectRatio: z.enum(["landscape", "portrait"]).optional(),
+  narrationFormat: z.enum(["two_host", "narrator"]).optional(),
+  burnCaptions: z.boolean().optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  visualTheme: z.string().max(64).optional(),
+  actionItemId: z.string().max(120).optional(),
+  instructions: z.string().max(1500).optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+api.post("/research/reports/:reportId/video", aiRateLimit, async (req, res) => {
+  const data = parseOr400(VideoJobSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const prefs = await store.getPreferences(userId).catch(() => null);
+    const report = await startWhitePaperVideo({
+      store,
+      userId,
+      reportId,
+      mode: data.mode ?? prefs?.defaultVideoMode,
+      aspectRatio: data.aspectRatio ?? prefs?.defaultVideoAspectRatio,
+      narrationFormat: data.narrationFormat,
+      burnCaptions: data.burnCaptions ?? prefs?.defaultVideoBurnCaptions,
+      style: data.style ?? prefs?.reportStyle,
+      visualTheme: data.visualTheme ?? prefs?.defaultVideoThemeId,
+      voiceName: prefs?.voiceName,
+      createNewVariant: data.createNewVariant,
+      instructions: data.instructions,
+      force: data.force,
+      googleAccessToken: token,
+      brandKit: prefs?.brandKit,
+      fallbackReport: data.fallbackReport,
+    });
+    res.status(report.videoStatus === "completed" ? 200 : 202).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start Video Studio");
+    console.warn(`[video-studio] Failed for ${reportId} (user=${userId}):`, msg);
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.post("/research/video", aiRateLimit, async (req, res) => {
+  const data = parseOr400(StandaloneVideoSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  try {
+    const prefs = await store.getPreferences(userId).catch(() => null);
+    const mode = normalizeVideoProductionMode(data.mode ?? prefs?.defaultVideoMode);
+    const aspectRatio = normalizeVideoAspectRatio(data.aspectRatio ?? prefs?.defaultVideoAspectRatio);
+    const narrationFormat = normalizeVideoNarrationFormat(data.narrationFormat, mode);
+    const modeLabel = mode === "cinematic" ? "Cinematic Video (Veo 3.1)" : "Explainer Video";
+    const now = new Date().toISOString();
+    const actionItemId = data.actionItemId
+      ? safeSeg(data.actionItemId, `vid_${crypto.randomUUID().slice(0, 12)}`)
+      : `vid_${crypto.randomUUID().slice(0, 12)}`;
+    const existingItem = await store.getActionItem(userId, actionItemId).catch(() => null);
+    const actionItem = existingItem
+      ? (await store.updateActionItem(userId, actionItemId, {
+          videoStatus: "researching",
+          videoProgress: 5,
+          videoMode: mode,
+          ...(data.instructions ? { deliverableInstructions: data.instructions } : {}),
+          error: undefined,
+        })) ?? existingItem
+      : await store.upsertActionItem({
+          id: actionItemId,
+          userId,
+          sessionId: "video-studio",
+          kind: "searchQuery",
+          title: data.query.trim(),
+          notes: `${modeLabel} (${aspectRatio === "portrait" ? "9:16" : "16:9"})`,
+          status: "pending",
+          requestedArtifact: "video",
+          deliverableInstructions: data.instructions,
+          videoStatus: "researching",
+          videoProgress: 5,
+          videoMode: mode,
+          uncertain: false,
+          explicitCommand: true,
+          createdAt: now,
+          updatedAt: now,
+        });
+    emitUserSyncEvent(userId, { type: "action_upsert", item: actionItem });
+    const report = await startStandaloneVideo({
+      store,
+      userId,
+      query: data.query.trim(),
+      mode,
+      aspectRatio,
+      narrationFormat,
+      burnCaptions: data.burnCaptions ?? prefs?.defaultVideoBurnCaptions,
+      style: data.style ?? prefs?.reportStyle,
+      visualTheme: data.visualTheme ?? prefs?.defaultVideoThemeId,
+      voiceName: prefs?.voiceName,
+      actionItemId,
+      instructions: data.instructions,
+      googleAccessToken: token,
+      brandKit: prefs?.brandKit,
+    });
+    res.status(202).json({ ok: true, item: actionItem, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not start standalone video");
+    console.warn(`[video-studio] Standalone start failed (user=${userId}):`, msg);
+    res.status(500).json({ error: msg });
+  }
+});
+
+api.delete("/research/reports/:reportId/video/variants/:variantId", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = safeSeg(req.params.variantId, "");
+  if (!variantId) {
+    res.status(400).json({ error: "Invalid variantId" });
+    return;
+  }
+  try {
+    const report = await deleteVideoVariant({ store, userId, reportId, variantId });
+    res.status(200).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not delete video variant");
+    const status = /not found/i.test(msg) ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.get("/research/reports/:reportId/video/media", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Video report not found" });
+    return;
+  }
+  const requestedAssetId = typeof req.query.assetId === "string" && req.query.assetId.trim()
+    ? safeSeg(req.query.assetId.trim(), "")
+    : "";
+  let assetId = report.videoAssetId || VIDEO_ASSET_ID;
+  if (requestedAssetId) {
+    const allowedAssets = new Set<string>([
+      VIDEO_ASSET_ID,
+      ...(report.videoAssetId ? [report.videoAssetId] : []),
+      ...((report.videoVariants || []).map(v => v.assetId)),
+    ]);
+    if (!allowedAssets.has(requestedAssetId)) {
+      res.status(404).json({ error: "Requested video variant asset not found" });
+      return;
+    }
+    assetId = requestedAssetId;
+  }
+  const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
+  if (!blob || !blob.data.length) {
+    res.status(404).json({ error: "Video media has not been rendered yet" });
+    return;
+  }
+  const totalLen = blob.data.length;
+  res.setHeader("Content-Type", blob.mimeType || "video/mp4");
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Cache-Control", "private, max-age=86400");
+  res.setHeader("Content-Disposition", `inline; filename="${blob.fileName.replace(/"/g, "")}"`);
+
+  const rangeHeader = String(req.headers.range || "");
+  const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+  if (match) {
+    const start = match[1] ? Math.min(totalLen - 1, Number(match[1])) : 0;
+    const end = match[2] ? Math.min(totalLen - 1, Number(match[2])) : totalLen - 1;
+    if (start > end || start >= totalLen) {
+      res.status(416).setHeader("Content-Range", `bytes */${totalLen}`).end();
+      return;
+    }
+    const chunk = blob.data.subarray(start, end + 1);
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLen}`);
+    res.setHeader("Content-Length", String(chunk.length));
+    res.send(chunk);
+    return;
+  }
+  res.setHeader("Content-Length", String(totalLen));
+  res.status(200).send(blob.data);
+});
+
+api.get("/research/reports/:reportId/video/thumbnail", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    res.status(404).json({ error: "Video report not found" });
+    return;
+  }
+  const requestedAssetId = typeof req.query.assetId === "string" && req.query.assetId.trim()
+    ? safeSeg(req.query.assetId.trim(), "")
+    : "";
+  let thumbAssetId = report.videoThumbnailAssetId || `${VIDEO_ASSET_ID}-thumb`;
+  if (requestedAssetId) {
+    const allowedThumbs = new Set<string>([
+      `${VIDEO_ASSET_ID}-thumb`,
+      ...(report.videoThumbnailAssetId ? [report.videoThumbnailAssetId] : []),
+      ...((report.videoVariants || []).map(v => v.thumbnailAssetId).filter((id): id is string => Boolean(id))),
+    ]);
+    if (!allowedThumbs.has(requestedAssetId)) {
+      res.status(404).json({ error: "Requested video thumbnail asset not found" });
+      return;
+    }
+    thumbAssetId = requestedAssetId;
+  }
+  const blob = await store.getWhitePaperAssetBlob(userId, reportId, thumbAssetId);
+  if (!blob || !blob.data.length) {
+    res.status(404).json({ error: "Video thumbnail has not been generated yet" });
+    return;
+  }
+  res.setHeader("Content-Type", blob.mimeType || "image/jpeg");
+  res.setHeader("Cache-Control", "private, max-age=86400");
+  res.setHeader("Content-Length", String(blob.data.length));
+  res.setHeader("Content-Disposition", `inline; filename="${blob.fileName.replace(/"/g, "")}"`);
+  res.status(200).send(blob.data);
+});
+
 const RefineSheetSchema = z.object({
   instructions: z.string().min(3).max(1500),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
@@ -2370,6 +2624,57 @@ async function executeActionItemRecord(
         return await store.getActionItem(item.userId, item.id);
       }
 
+      if (effectiveArtifact === "video" && (!item.videoStatus || item.videoStatus === "failed" || isRetry)) {
+        const prefs = await store.getPreferences(item.userId).catch(() => null);
+        const mode = normalizeVideoProductionMode(item.videoMode ?? prefs?.defaultVideoMode);
+        const aspectRatio = normalizeVideoAspectRatio(prefs?.defaultVideoAspectRatio);
+        const driveToken = !isSandbox ? googleAccessToken : undefined;
+        const hasSubstantiveBody = (item.detailedAnswer || "").trim().length >= 80;
+        if (hasSubstantiveBody) {
+          await startWhitePaperVideo({
+            store,
+            userId: item.userId,
+            reportId: item.whitePaperId || briefVideoReportIdForItem(item.id),
+            mode,
+            aspectRatio,
+            burnCaptions: prefs?.defaultVideoBurnCaptions,
+            style: prefs?.reportStyle,
+            visualTheme: prefs?.defaultVideoThemeId,
+            voiceName: prefs?.voiceName,
+            googleAccessToken: driveToken,
+            brandKit: prefs?.brandKit,
+            instructions: item.deliverableInstructions || item.notes || undefined,
+            force: isRetry || Boolean(item.videoStatus === "completed"),
+            fallbackReport: {
+              actionItemId: item.id,
+              query: item.title,
+              title: item.title,
+              abstract: item.condensedAnswer || "",
+              markdown: item.detailedAnswer || "",
+              sources: item.sources || [],
+              style: prefs?.reportStyle,
+            },
+          });
+        } else {
+          await startStandaloneVideo({
+            store,
+            userId: item.userId,
+            query: item.title,
+            mode,
+            aspectRatio,
+            burnCaptions: prefs?.defaultVideoBurnCaptions,
+            style: prefs?.reportStyle,
+            visualTheme: prefs?.defaultVideoThemeId,
+            voiceName: prefs?.voiceName,
+            actionItemId: item.id,
+            googleAccessToken: driveToken,
+            brandKit: prefs?.brandKit,
+            instructions: item.deliverableInstructions || item.notes || undefined,
+          });
+        }
+        return await store.getActionItem(item.userId, item.id);
+      }
+
       if (effectiveArtifact === "whitepaper" && (!item.whitePaperId || isRetry)) {
         const prefs = await store.getPreferences(item.userId).catch(() => null);
         const started = await startWhitePaperJob({
@@ -2622,6 +2927,12 @@ api.patch("/actions/:id", async (req, res) => {
               infographicProgress: undefined,
               infographicOrientation: undefined,
               infographicDriveUrl: undefined,
+              videoStatus: undefined,
+              videoProgress: undefined,
+              videoMode: undefined,
+              videoDurationSeconds: undefined,
+              videoDriveUrl: undefined,
+              videoVariantCount: undefined,
               fullAudioStatus: undefined,
               fullAudioProgress: undefined,
               fullAudioDurationSeconds: undefined,
@@ -2640,6 +2951,7 @@ api.patch("/actions/:id", async (req, res) => {
       await store.deleteWhitePaperReport(userId, briefSlidesReportIdForItem(existing.id)).catch(() => {});
       await store.deleteWhitePaperReport(userId, briefSheetReportIdForItem(existing.id)).catch(() => {});
       await store.deleteWhitePaperReport(userId, briefInfographicReportIdForItem(existing.id)).catch(() => {});
+      await store.deleteWhitePaperReport(userId, briefVideoReportIdForItem(existing.id)).catch(() => {});
     }
   }
 
@@ -2769,6 +3081,7 @@ api.delete("/actions/:id", async (req, res) => {
       await store.deleteWhitePaperReport(userId, briefSlidesReportIdForItem(existing.id)).catch(() => {});
       await store.deleteWhitePaperReport(userId, briefSheetReportIdForItem(existing.id)).catch(() => {});
       await store.deleteWhitePaperReport(userId, briefInfographicReportIdForItem(existing.id)).catch(() => {});
+      await store.deleteWhitePaperReport(userId, briefVideoReportIdForItem(existing.id)).catch(() => {});
     }
   }
   await store.deleteActionItem(userId, req.params.id);
@@ -2836,8 +3149,10 @@ const IN_PROGRESS_STUDIO_STATUSES = new Set([
   "queued",
   "planning",
   "researching",
+  "scripting",
   "writing",
   "illustrating",
+  "narrating",
   "packaging",
   "structuring",
   "building",
@@ -2852,6 +3167,7 @@ function isActionBackgroundJobActive(item: ActionItemRecord): boolean {
     (item.googleSlidesStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.googleSlidesStatus)) ||
     (item.googleSheetStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.googleSheetStatus)) ||
     (item.infographicStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.infographicStatus)) ||
+    (item.videoStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.videoStatus)) ||
     (item.fullAudioStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.fullAudioStatus))
   );
 }
@@ -3009,6 +3325,10 @@ const PreferencesPatchSchema = z.object({
   defaultInfographicThemeId: z.string().max(64).nullable().optional(),
   defaultSlidesThemeId: z.string().max(64).nullable().optional(),
   defaultDocThemeId: z.string().max(64).nullable().optional(),
+  defaultVideoThemeId: z.string().max(64).nullable().optional(),
+  defaultVideoMode: z.enum(["explainer", "cinematic"]).optional(),
+  defaultVideoAspectRatio: z.enum(["landscape", "portrait"]).optional(),
+  defaultVideoBurnCaptions: z.boolean().optional(),
   timeZone: z.string().optional(),
 });
 
@@ -3021,6 +3341,7 @@ api.put("/preferences", async (req, res) => {
     defaultInfographicThemeId: rawInfoTheme,
     defaultSlidesThemeId: rawSlidesTheme,
     defaultDocThemeId: rawDocTheme,
+    defaultVideoThemeId: rawVideoTheme,
     ...rest
   } = data;
   const sanitizedPatch = {
@@ -3029,6 +3350,7 @@ api.put("/preferences", async (req, res) => {
     ...(rawInfoTheme !== undefined ? { defaultInfographicThemeId: rawInfoTheme ? normalizeVisualThemeId(rawInfoTheme) : undefined } : {}),
     ...(rawSlidesTheme !== undefined ? { defaultSlidesThemeId: rawSlidesTheme ? normalizeVisualThemeId(rawSlidesTheme) : undefined } : {}),
     ...(rawDocTheme !== undefined ? { defaultDocThemeId: rawDocTheme ? normalizeVisualThemeId(rawDocTheme) : undefined } : {}),
+    ...(rawVideoTheme !== undefined ? { defaultVideoThemeId: rawVideoTheme ? normalizeVisualThemeId(rawVideoTheme) : undefined } : {}),
   };
   const updated = await store.updatePreferences(userId, sanitizedPatch);
   // Propagate morning briefing schedule updates to all registered user push devices

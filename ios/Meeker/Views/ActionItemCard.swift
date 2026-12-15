@@ -22,6 +22,7 @@ struct ActionItemCard: View {
     var onInspectResearch: ((ActionItem) -> Void)? = nil
 
     private static let infographicIndigo = Color(red: 0.42, green: 0.30, blue: 0.84)
+    private static let videoRose = Color(red: 0.78, green: 0.22, blue: 0.44)
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
@@ -332,12 +333,46 @@ struct ActionItemCard: View {
                 )
             }
             .buttonStyle(.plain)
+        } else if summary.isGeneratingVideo || item.isGeneratingVideo {
+            let videoStage = appModel?.videoReport(for: item)?.videoStage ?? "Rendering Video Overview..."
+            let progressPct = summary.videoProgress ?? item.videoProgress
+            Button {
+                openResearchSheet()
+            } label: {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(Self.videoRose)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(videoStage)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text("Producing in Video Studio — tap to view live progress.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if let pct = progressPct {
+                        Text("\(pct)%")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(Self.videoRose)
+                    }
+                }
+                .padding(11)
+                .background(Self.videoRose.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Self.videoRose.opacity(0.28), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
         }
     }
 
     @ViewBuilder
     private var statusPill: some View {
-        if isActionInFlight && !item.isWhitePaperGenerating && !item.isGeneratingGoogleSlides && !item.isGeneratingGoogleSheet && !item.isGeneratingInfographic {
+        if isActionInFlight && !item.isWhitePaperGenerating && !item.isGeneratingGoogleSlides && !item.isGeneratingGoogleSheet && !item.isGeneratingInfographic && !item.isGeneratingVideo {
             HStack(spacing: 4) {
                 ProgressView()
                     .controlSize(.mini)
@@ -447,6 +482,12 @@ struct ActionItemCard: View {
                         systemImage: orient?.iconName ?? "rectangle.3.group.fill",
                         color: Self.infographicIndigo
                     )
+                } else if effectiveRequestedArtifact == .video && !item.hasCompletedVideo && !item.isGeneratingVideo {
+                    PillBadge(
+                        "Video Overview",
+                        systemImage: "film.stack",
+                        color: Self.videoRose
+                    )
                 } else if effectiveRequestedArtifact == .whitepaper && !item.hasCompletedWhitePaper && !item.isWhitePaperGenerating {
                     PillBadge("White Paper", systemImage: "book.pages.fill", color: MeekerTheme.amber)
                 }
@@ -541,7 +582,8 @@ struct ActionItemCard: View {
 
     private var artifactSummary: ResearchArtifactSummary {
         guard item.kind == .searchQuery else { return ResearchArtifactSummary() }
-        return appModel?.renderedArtifactSummary(for: item) ?? ResearchArtifactSummary.resolve(item: item)
+        return appModel?.renderedArtifactSummary(for: item)
+            ?? ResearchArtifactSummary.resolve(item: item, briefVideoReport: appModel?.videoReport(for: item))
     }
 
     @ViewBuilder
@@ -701,6 +743,50 @@ struct ActionItemCard: View {
                         .accessibilityLabel("Open \(ratioLabel) infographic for \(item.title)")
                     }
 
+                    if summary.isGeneratingVideo {
+                        Button {
+                            openResearchSheet()
+                        } label: {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(Self.videoRose)
+                                Text(summary.videoProgress.map { "Video \($0)%" } ?? "Video…")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Self.videoRose.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Self.videoRose)
+                            .overlay(
+                                Capsule().stroke(Self.videoRose.opacity(0.28), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Video Overview rendering for \(item.title). Tap to view progress.")
+                    } else if summary.hasCompletedVideo {
+                        let durationPart = summary.formattedVideoDuration.map { " · \($0)" } ?? ""
+                        Button {
+                            openResearchSheet()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "film.stack")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("Video\(durationPart)")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Self.videoRose.opacity(0.15), in: Capsule())
+                            .foregroundStyle(Self.videoRose)
+                            .overlay(
+                                Capsule().stroke(Self.videoRose.opacity(0.28), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open Video Overview for \(item.title)")
+                    }
+
                     if summary.hasCompletedDoc,
                        let urlStr = summary.googleDocUrl,
                        let docURL = URL(string: urlStr) {
@@ -846,6 +932,9 @@ struct ActionItemCard: View {
                 }
                 return "Create Infographic"
             }
+            if effectiveRequestedArtifact == .video {
+                return item.status == .failed ? "Retry Video" : "Render Video"
+            }
             if effectiveRequestedArtifact == .whitepaper {
                 return item.status == .failed ? "Retry White Paper" : "Write White Paper"
             }
@@ -860,6 +949,7 @@ struct ActionItemCard: View {
         case .slides: return "play.rectangle.on.rectangle.fill"
         case .sheet: return "tablecells.fill"
         case .infographic: return item.requestedInfographicOrientation?.iconName ?? "rectangle.3.group.fill"
+        case .video: return "film.stack"
         case .whitepaper: return "book.pages.fill"
         default: return "sparkles"
         }
@@ -871,6 +961,7 @@ struct ActionItemCard: View {
         case .slides: return MeekerTheme.slidesGold
         case .sheet: return MeekerTheme.sheetsGreen
         case .infographic: return Self.infographicIndigo
+        case .video: return Self.videoRose
         default: return accentColor
         }
     }
@@ -883,7 +974,8 @@ struct ActionItemCard: View {
                 && !item.isWhitePaperGenerating
                 && !item.isGeneratingGoogleSlides
                 && !item.isGeneratingGoogleSheet
-                && !item.isGeneratingInfographic {
+                && !item.isGeneratingInfographic
+                && !item.isGeneratingVideo {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
@@ -900,7 +992,8 @@ struct ActionItemCard: View {
                 && !item.isWhitePaperGenerating
                 && !item.isGeneratingGoogleSlides
                 && !item.isGeneratingGoogleSheet
-                && !item.isGeneratingInfographic {
+                && !item.isGeneratingInfographic
+                && !item.isGeneratingVideo {
                 Button(action: onApprove) {
                     Label(primaryApproveLabel, systemImage: primaryApproveIcon)
                     .font(.caption.weight(.semibold))

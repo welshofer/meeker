@@ -381,7 +381,7 @@ function assembleWidgetSnapshot(
   const active = items.filter(i => i.status !== "dismissed" && i.status !== "undone");
   const isInProgressJob = (i: ActionItemRecord): boolean => {
     const inProg = (s?: string) => Boolean(s && s !== "completed" && s !== "failed");
-    return inProg(i.whitePaperStatus) || inProg(i.googleSlidesStatus) || inProg(i.googleSheetStatus) || inProg(i.infographicStatus) || inProg(i.fullAudioStatus);
+    return inProg(i.whitePaperStatus) || inProg(i.googleSlidesStatus) || inProg(i.googleSheetStatus) || inProg(i.infographicStatus) || inProg(i.videoStatus) || inProg(i.fullAudioStatus);
   };
   const pendingApprovals = active
     .filter(i => i.status === "pending" && !isInProgressJob(i))
@@ -862,6 +862,25 @@ export function briefInfographicReportIdForItem(actionItemId: string): string {
   return `wp_info_${safeSeg(actionItemId, "item")}`.slice(0, 64);
 }
 
+export function briefVideoReportIdForItem(actionItemId: string): string {
+  return `wp_vid_${safeSeg(actionItemId, "item")}`.slice(0, 64);
+}
+
+function hasActiveOrCompletedVideo(report?: WhitePaperReport): boolean {
+  if (!report) return false;
+  if (
+    report.videoStatus === "queued"
+    || report.videoStatus === "researching"
+    || report.videoStatus === "scripting"
+    || report.videoStatus === "illustrating"
+    || report.videoStatus === "narrating"
+    || report.videoStatus === "rendering"
+  ) {
+    return true;
+  }
+  return report.videoStatus === "completed" && Boolean(report.videoAssetId || (report.videoVariants && report.videoVariants.length > 0));
+}
+
 function hasActiveOrCompletedInfographic(report?: WhitePaperReport): boolean {
   if (!report) return false;
   if (
@@ -891,6 +910,7 @@ export function hydrateResearchArtifacts(
   const briefSlidesByActionId = new Map<string, WhitePaperReport>();
   const briefSheetByActionId = new Map<string, WhitePaperReport>();
   const briefInfoByActionId = new Map<string, WhitePaperReport>();
+  const briefVideoByActionId = new Map<string, WhitePaperReport>();
 
   for (const r of reports) {
     byId.set(r.id, r);
@@ -909,6 +929,11 @@ export function hydrateResearchArtifacts(
       const prev = briefInfoByActionId.get(r.actionItemId);
       if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
         briefInfoByActionId.set(r.actionItemId, r);
+      }
+    } else if (r.id.startsWith("wp_vid_") || r.id.startsWith("vid_")) {
+      const prev = briefVideoByActionId.get(r.actionItemId);
+      if (!prev || (r.updatedAt || "") > (prev.updatedAt || "")) {
+        briefVideoByActionId.set(r.actionItemId, r);
       }
     } else {
       const prev = primaryByActionId.get(r.actionItemId);
@@ -930,8 +955,10 @@ export function hydrateResearchArtifacts(
       ?? briefSheetByActionId.get(item.id);
     const briefInfo = byId.get(briefInfographicReportIdForItem(item.id))
       ?? briefInfoByActionId.get(item.id);
+    const briefVideo = byId.get(briefVideoReportIdForItem(item.id))
+      ?? briefVideoByActionId.get(item.id);
 
-    if (!primary && !briefSlides && !briefSheet && !briefInfo) return item;
+    if (!primary && !briefSlides && !briefSheet && !briefInfo && !briefVideo) return item;
 
     const patch: Partial<ActionItemRecord> = {};
 
@@ -974,6 +1001,21 @@ export function hydrateResearchArtifacts(
       if (infoSrc.infographicProgress !== undefined) patch.infographicProgress = infoSrc.infographicProgress;
       if (infoSrc.infographicOrientation) patch.infographicOrientation = infoSrc.infographicOrientation;
       if (infoSrc.infographicDriveUrl) patch.infographicDriveUrl = infoSrc.infographicDriveUrl;
+    }
+
+    const videoSrc = hasActiveOrCompletedVideo(primary)
+      ? primary
+      : hasActiveOrCompletedVideo(briefVideo)
+        ? briefVideo
+        : undefined;
+    if (videoSrc) {
+      patch.videoStatus = videoSrc.videoStatus;
+      if (videoSrc.videoProgress !== undefined) patch.videoProgress = videoSrc.videoProgress;
+      if (videoSrc.videoMode) patch.videoMode = videoSrc.videoMode;
+      if (videoSrc.videoDurationSeconds !== undefined) patch.videoDurationSeconds = videoSrc.videoDurationSeconds;
+      if (videoSrc.videoDriveUrl) patch.videoDriveUrl = videoSrc.videoDriveUrl;
+      const vidCount = videoSrc.videoVariants?.length || (videoSrc.videoAssetId ? 1 : 0);
+      if (vidCount > 0) patch.videoVariantCount = vidCount;
     }
 
     if (hasActiveOrCompletedAudio(primary) && primary) {

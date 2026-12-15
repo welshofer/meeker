@@ -58,6 +58,9 @@ final class MeekerAppModel {
     /// Observed cache of rendered Infographic Studio image bytes (PNG/JPEG),
     /// keyed by `infographicCacheKey(reportId:assetId:)` and mirrored by `reportId` for the active variant.
     var infographicImageCache: [String: Data] = [:]
+    /// Observed cache of rendered Video Studio poster thumbnail bytes (JPEG/PNG),
+    /// keyed by `videoCacheKey(reportId:assetId:)` and mirrored by `reportId` for the active variant.
+    var videoThumbnailCache: [String: Data] = [:]
     /// Action IDs with an approval or studio-generation start request currently in flight (instant UI feedback).
     var inFlightActionIds: Set<String> = []
 
@@ -89,6 +92,7 @@ final class MeekerAppModel {
     private var googleSlidesPollTasks: [String: Task<Void, Never>] = [:]
     private var googleSheetPollTasks: [String: Task<Void, Never>] = [:]
     private var infographicPollTasks: [String: Task<Void, Never>] = [:]
+    private var videoPollTasks: [String: Task<Void, Never>] = [:]
     private var liveSyncStreamTask: Task<Void, Never>?
     private var managedBackgroundTasks: [String: UIBackgroundTaskIdentifier] = [:]
     private var debounceTask: Task<Void, Never>?
@@ -460,6 +464,13 @@ final class MeekerAppModel {
                     startPollingInfographic(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
+            if merged.isGeneratingVideo {
+                let isStandalone = !merged.hasCompletedWhitePaper
+                let targetId = isStandalone ? Self.briefVideoReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefVideoReportId(for: merged.id))
+                if videoPollTasks[targetId] == nil {
+                    startPollingVideo(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
+                }
+            }
 
         case .actionDelete(let itemId):
             if let existing = actionItems.first(where: { $0.id == itemId }) {
@@ -476,9 +487,13 @@ final class MeekerAppModel {
             let wasCompletedInfographic = previousReport?.hasCompletedInfographic == true
             let previousInfographicAssetId = previousReport?.infographicAssetId
             let previousInfographicVariantCount = previousReport?.resolvedInfographicVariants.count ?? 0
+            let wasCompletedVideo = previousReport?.hasCompletedVideo == true
+            let previousVideoAssetId = previousReport?.videoAssetId
+            let previousVideoVariantCount = previousReport?.resolvedVideoVariants.count ?? 0
             let isBriefSlides = report.id.hasPrefix("slides_")
             let isBriefSheet = report.id.hasPrefix("sheet_")
             let isBriefInfographic = report.id.hasPrefix("wp_info_") || report.id.hasPrefix("info_")
+            let isBriefVideo = report.id.hasPrefix("wp_vid_")
             let matchedId: String? = {
                 if !report.actionItemId.isEmpty, actionItems.contains(where: { $0.id == report.actionItemId }) {
                     return report.actionItemId
@@ -488,10 +503,13 @@ final class MeekerAppModel {
                         || (isBriefSlides && Self.briefSlidesReportId(for: item.id) == report.id)
                         || (isBriefSheet && Self.briefSheetReportId(for: item.id) == report.id)
                         || (isBriefInfographic && Self.briefInfographicReportId(for: item.id) == report.id)
+                        || (isBriefVideo && Self.briefVideoReportId(for: item.id) == report.id)
                 }?.id
             }()
             if let itemId = matchedId, !isDismissedOrUndoneLocally(id: itemId) {
-                if isBriefInfographic {
+                if isBriefVideo {
+                    applyBriefVideoReport(report, itemId: itemId)
+                } else if isBriefInfographic {
                     applyBriefInfographicReport(report, itemId: itemId)
                 } else if isBriefSheet {
                     applyBriefSheetReport(report, itemId: itemId)
@@ -525,6 +543,35 @@ final class MeekerAppModel {
                     let orient = (report.infographicOrientation ?? .portrait).shortName
                     showToast("\(orient) infographic ready!")
                 }
+                let videoJustCompleted = report.hasCompletedVideo && (
+                    !wasCompletedVideo
+                        || (report.videoAssetId != nil && report.videoAssetId != previousVideoAssetId)
+                        || report.resolvedVideoVariants.count > previousVideoVariantCount
+                )
+                if videoJustCompleted {
+                    videoPollTasks[report.id]?.cancel()
+                    videoPollTasks.removeValue(forKey: report.id)
+                    let completedReport = report
+                    Task { [weak self] in
+                        guard let self else { return }
+                        _ = try? await self.loadVideoThumbnailData(
+                            reportId: completedReport.id,
+                            assetId: completedReport.videoThumbnailAssetId,
+                            forceRefresh: true
+                        )
+                    }
+                    MeekerHaptics.actionApproved()
+                    if preferences.enableCompletionNotifications {
+                        MeekerNotificationManager.shared.notifyVideoReady(
+                            title: report.videoTitle ?? report.title,
+                            mode: report.videoMode ?? .explainer,
+                            durationLabel: report.formattedVideoDuration,
+                            itemId: itemId,
+                            reportId: report.id
+                        )
+                    }
+                    showToast("Video ready!")
+                }
             } else {
                 whitePaperReports[report.id] = report
                 wpCache.saveReport(report)
@@ -555,6 +602,10 @@ final class MeekerAppModel {
             next.defaultInfographicThemeId = remotePrefs.defaultInfographicThemeId
             next.defaultSlidesThemeId = remotePrefs.defaultSlidesThemeId
             next.defaultDocThemeId = remotePrefs.defaultDocThemeId
+            next.defaultVideoThemeId = remotePrefs.defaultVideoThemeId
+            next.defaultVideoMode = remotePrefs.defaultVideoMode
+            next.defaultVideoAspectRatio = remotePrefs.defaultVideoAspectRatio
+            next.defaultVideoBurnCaptions = remotePrefs.defaultVideoBurnCaptions
             next.brandKit = remotePrefs.brandKit
             next.morningBriefingEnabled = remotePrefs.morningBriefingEnabled
             next.morningBriefingHour = remotePrefs.morningBriefingHour
@@ -1140,6 +1191,10 @@ final class MeekerAppModel {
         preferences.defaultInfographicThemeId = remote.defaultInfographicThemeId
         preferences.defaultSlidesThemeId = remote.defaultSlidesThemeId
         preferences.defaultDocThemeId = remote.defaultDocThemeId
+        preferences.defaultVideoThemeId = remote.defaultVideoThemeId
+        preferences.defaultVideoMode = remote.defaultVideoMode
+        preferences.defaultVideoAspectRatio = remote.defaultVideoAspectRatio
+        preferences.defaultVideoBurnCaptions = remote.defaultVideoBurnCaptions
         preferences.updatedAt = remote.updatedAt
         MeekerHaptics.isEnabled = preferences.enableHaptics
     }
@@ -1852,6 +1907,28 @@ final class MeekerAppModel {
                     }
                     return
                 }
+                if effectiveArtifact == .video && (!item.hasCompletedVideo || item.status == .failed) && !item.isGeneratingVideo {
+                    do {
+                        let hasCompletedWP = item.whitePaperId != nil && (whitePaperReport(for: item)?.status == .completed || item.hasCompletedWhitePaper)
+                        let hasSubstantiveBrief = (item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).count ?? 0) >= 180
+                        if hasCompletedWP || hasSubstantiveBrief {
+                            try await startVideo(
+                                for: item,
+                                instructions: item.deliverableInstructions,
+                                force: item.status == .failed || item.hasCompletedVideo
+                            )
+                        } else {
+                            try await startStandaloneVideo(
+                                query: item.title,
+                                actionItemId: item.id,
+                                instructions: item.deliverableInstructions
+                            )
+                        }
+                    } catch {
+                        showToast("Video Overview: \(error.localizedDescription)")
+                    }
+                    return
+                }
                 if effectiveArtifact == .whitepaper && (!item.hasCompletedWhitePaper || item.status == .failed) && !item.isWhitePaperGenerating {
                     await upgradeToWhitePaper(item)
                     return
@@ -2223,6 +2300,9 @@ final class MeekerAppModel {
             infographicPollTasks[wpId]?.cancel()
             infographicPollTasks.removeValue(forKey: wpId)
             invalidateAllCachedInfographicImages(for: wpId)
+            videoPollTasks[wpId]?.cancel()
+            videoPollTasks.removeValue(forKey: wpId)
+            invalidateAllCachedVideos(for: wpId)
             whitePaperReports.removeValue(forKey: wpId)
             wpCache.removeReport(reportId: wpId)
         }
@@ -2242,6 +2322,12 @@ final class MeekerAppModel {
         invalidateAllCachedInfographicImages(for: briefInfoId)
         whitePaperReports.removeValue(forKey: briefInfoId)
         wpCache.removeReport(reportId: briefInfoId)
+        let briefVideoId = Self.briefVideoReportId(for: item.id)
+        videoPollTasks[briefVideoId]?.cancel()
+        videoPollTasks.removeValue(forKey: briefVideoId)
+        invalidateAllCachedVideos(for: briefVideoId)
+        whitePaperReports.removeValue(forKey: briefVideoId)
+        wpCache.removeReport(reportId: briefVideoId)
         updated.clearResearchArtifacts()
         updated.error = nil
         updated.updatedAt = ISO8601DateFormatter().string(from: Date())
@@ -2649,12 +2735,15 @@ final class MeekerAppModel {
         let briefSheet = whitePaperReports[briefSheetId] ?? wpCache.memoryReport(reportId: briefSheetId)
         let briefInfoId = Self.briefInfographicReportId(for: item.id)
         let briefInfographic = whitePaperReports[briefInfoId] ?? wpCache.memoryReport(reportId: briefInfoId)
+        let briefVideoId = Self.briefVideoReportId(for: item.id)
+        let briefVideo = whitePaperReports[briefVideoId] ?? wpCache.memoryReport(reportId: briefVideoId)
         return ResearchArtifactSummary.resolve(
             item: item,
             primaryReport: primary,
             briefSlidesReport: briefSlides,
             briefSheetReport: briefSheet,
-            briefInfographicReport: briefInfographic
+            briefInfographicReport: briefInfographic,
+            briefVideoReport: briefVideo
         )
     }
 
@@ -2693,6 +2782,10 @@ final class MeekerAppModel {
         if whitePaperReports.index(forKey: briefInfoId) == nil {
             idsToWarm.append(briefInfoId)
         }
+        let briefVideoId = Self.briefVideoReportId(for: item.id)
+        if whitePaperReports.index(forKey: briefVideoId) == nil {
+            idsToWarm.append(briefVideoId)
+        }
         if let wpId = item.whitePaperId, whitePaperReports.index(forKey: wpId) == nil {
             idsToWarm.append(wpId)
         }
@@ -2701,14 +2794,21 @@ final class MeekerAppModel {
     @inline(never)
     private func applyWarmedCachedReports(_ loaded: [String: WhitePaperReport]) {
         var infographicTargets: [(reportId: String, assetId: String?)] = []
+        var videoThumbTargets: [(reportId: String, assetId: String?)] = []
         for (id, report) in loaded where whitePaperReports.index(forKey: id) == nil {
             whitePaperReports[id] = report
             if report.hasCompletedInfographic {
                 infographicTargets.append((reportId: id, assetId: report.infographicAssetId))
             }
+            if report.hasCompletedVideo {
+                videoThumbTargets.append((reportId: id, assetId: report.videoThumbnailAssetId))
+            }
         }
         if !infographicTargets.isEmpty {
             warmCachedInfographicImagesFromDisk(infographicTargets)
+        }
+        if !videoThumbTargets.isEmpty {
+            warmCachedVideoThumbnailsFromDisk(videoThumbTargets)
         }
     }
 
@@ -2751,11 +2851,50 @@ final class MeekerAppModel {
         }
     }
 
+    @inline(never)
+    private func warmCachedVideoThumbnailsFromDisk(_ targets: [(reportId: String, assetId: String?)]) {
+        let dir = videoThumbnailDirectoryURL()
+        Task.detached(priority: .utility) { [weak self] in
+            var loadedThumbs: [(reportId: String, assetId: String?, data: Data)] = []
+            for target in targets {
+                if Task.isCancelled { return }
+                let safeReport = Self.sanitizeVideoFileToken(target.reportId, fallback: "video")
+                let cleanAsset = target.assetId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let candidateNames: [String] = cleanAsset.isEmpty
+                    ? ["thumb-\(safeReport).jpg"]
+                    : [
+                        "thumb-\(safeReport)-\(Self.sanitizeVideoFileToken(cleanAsset, fallback: "main")).jpg",
+                        "thumb-\(safeReport).jpg",
+                    ]
+                for fileName in candidateNames {
+                    let url = dir.appendingPathComponent(fileName)
+                    if let data = try? Data(contentsOf: url), data.count > 256 {
+                        loadedThumbs.append((target.reportId, cleanAsset.isEmpty ? nil : cleanAsset, data))
+                        break
+                    }
+                }
+            }
+            guard !Task.isCancelled, !loadedThumbs.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                self?.applyWarmedVideoThumbnails(loadedThumbs)
+            }
+        }
+    }
+
+    @inline(never)
+    private func applyWarmedVideoThumbnails(_ thumbs: [(reportId: String, assetId: String?, data: Data)]) {
+        for entry in thumbs {
+            if cachedVideoThumbnailData(reportId: entry.reportId, assetId: entry.assetId) == nil {
+                storeCachedVideoThumbnailData(entry.data, reportId: entry.reportId, assetId: entry.assetId)
+            }
+        }
+    }
+
     private func hydrateReportsFromCloud(_ reports: [WhitePaperReport]) {
         guard !reports.isEmpty else { return }
         let ordered = reports.sorted { lhs, rhs in
-            let lhsBrief = lhs.id.hasPrefix("slides_") || lhs.id.hasPrefix("sheet_") || lhs.id.hasPrefix("wp_info_") || lhs.id.hasPrefix("info_")
-            let rhsBrief = rhs.id.hasPrefix("slides_") || rhs.id.hasPrefix("sheet_") || rhs.id.hasPrefix("wp_info_") || rhs.id.hasPrefix("info_")
+            let lhsBrief = lhs.id.hasPrefix("slides_") || lhs.id.hasPrefix("sheet_") || lhs.id.hasPrefix("wp_info_") || lhs.id.hasPrefix("info_") || lhs.id.hasPrefix("wp_vid_")
+            let rhsBrief = rhs.id.hasPrefix("slides_") || rhs.id.hasPrefix("sheet_") || rhs.id.hasPrefix("wp_info_") || rhs.id.hasPrefix("info_") || rhs.id.hasPrefix("wp_vid_")
             if lhsBrief != rhsBrief { return lhsBrief }
             return lhs.updatedAt < rhs.updatedAt
         }
@@ -2764,7 +2903,8 @@ final class MeekerAppModel {
             let isBriefSlides = report.id.hasPrefix("slides_")
             let isBriefSheet = report.id.hasPrefix("sheet_")
             let isBriefInfographic = report.id.hasPrefix("wp_info_") || report.id.hasPrefix("info_")
-            let isStandaloneBrief = isBriefSlides || isBriefSheet || isBriefInfographic
+            let isBriefVideo = report.id.hasPrefix("wp_vid_")
+            let isStandaloneBrief = isBriefSlides || isBriefSheet || isBriefInfographic || isBriefVideo
             let matchedIdx = actionItems.firstIndex { item in
                 guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else { return false }
                 if !report.actionItemId.isEmpty && item.id == report.actionItemId { return true }
@@ -2772,6 +2912,7 @@ final class MeekerAppModel {
                 if isBriefSlides && Self.briefSlidesReportId(for: item.id) == report.id { return true }
                 if isBriefSheet && Self.briefSheetReportId(for: item.id) == report.id { return true }
                 if isBriefInfographic && Self.briefInfographicReportId(for: item.id) == report.id { return true }
+                if isBriefVideo && Self.briefVideoReportId(for: item.id) == report.id { return true }
                 return false
             }
 
@@ -2792,6 +2933,9 @@ final class MeekerAppModel {
                 }
                 if report.isGeneratingInfographic && infographicPollTasks[report.id] == nil {
                     startPollingInfographic(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
+                }
+                if report.isGeneratingVideo && videoPollTasks[report.id] == nil {
+                    startPollingVideo(reportId: report.id, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
                 }
                 if !isStandaloneBrief && report.isGeneratingFullAudio && fullAudioPollTasks[report.id] == nil {
                     startPollingFullAudio(reportId: report.id, itemId: itemId)
@@ -2966,8 +3110,9 @@ final class MeekerAppModel {
         let briefSlidesId = Self.briefSlidesReportId(for: item.id)
         let briefSheetId = Self.briefSheetReportId(for: item.id)
         let briefInfoId = Self.briefInfographicReportId(for: item.id)
+        let briefVideoId = Self.briefVideoReportId(for: item.id)
 
-        // Hydrate any locally cached standalone Slides / Sheet / Infographic reports into memory (outside View.body).
+        // Hydrate any locally cached standalone Slides / Sheet / Infographic / Video reports into memory (outside View.body).
         if whitePaperReports[briefSlidesId] == nil, let cachedSlides = wpCache.loadReport(reportId: briefSlidesId) {
             applyBriefSlidesReport(cachedSlides, itemId: item.id)
             if cachedSlides.isGeneratingGoogleSlides {
@@ -2992,13 +3137,26 @@ final class MeekerAppModel {
                 }
             }
         }
+        if whitePaperReports[briefVideoId] == nil, let cachedVideo = wpCache.loadReport(reportId: briefVideoId) {
+            applyBriefVideoReport(cachedVideo, itemId: item.id)
+            if cachedVideo.isGeneratingVideo {
+                startPollingVideo(reportId: briefVideoId, itemId: item.id, isStandaloneBrief: true)
+            } else if cachedVideo.hasCompletedVideo,
+                      cachedVideoThumbnailData(reportId: briefVideoId, assetId: cachedVideo.videoThumbnailAssetId) == nil {
+                let targetThumbId = cachedVideo.videoThumbnailAssetId
+                Task { [weak self] in
+                    _ = try? await self?.loadVideoThumbnailData(reportId: briefVideoId, assetId: targetThumbId)
+                }
+            }
+        }
 
         let shouldFetchBriefSlides = item.isGeneratingGoogleSlides || item.hasCompletedGoogleSlides || item.requestedArtifact == .slides
         let shouldFetchBriefSheet = item.isGeneratingGoogleSheet || item.hasCompletedGoogleSheet || item.requestedArtifact == .sheet
         let shouldFetchBriefInfographic = item.isGeneratingInfographic || item.hasCompletedInfographic || item.requestedArtifact == .infographic
+        let shouldFetchBriefVideo = item.isGeneratingVideo || item.hasCompletedVideo || item.requestedArtifact == .video
 
         guard let reportId = item.whitePaperId else {
-            if shouldFetchBriefSlides || shouldFetchBriefSheet || shouldFetchBriefInfographic {
+            if shouldFetchBriefSlides || shouldFetchBriefSheet || shouldFetchBriefInfographic || shouldFetchBriefVideo {
                 await ensureFirebaseAuthSession()
                 if shouldFetchBriefSlides {
                     if let remoteSlides = try? await performAuthedCloudCall({
@@ -3032,6 +3190,22 @@ final class MeekerAppModel {
                             let targetAssetId = remoteInfo.infographicAssetId
                             Task { [weak self] in
                                 _ = try? await self?.loadInfographicImageData(reportId: remoteInfo.id, assetId: targetAssetId)
+                            }
+                        }
+                    }
+                }
+                if shouldFetchBriefVideo {
+                    if let remoteVideo = try? await performAuthedCloudCall({
+                        try await self.api.fetchWhitePaperReport(reportId: briefVideoId)
+                    }), !isDismissedOrUndoneLocally(id: item.id) {
+                        applyBriefVideoReport(remoteVideo, itemId: item.id)
+                        if remoteVideo.isGeneratingVideo {
+                            startPollingVideo(reportId: briefVideoId, itemId: item.id, isStandaloneBrief: true)
+                        } else if remoteVideo.hasCompletedVideo,
+                                  cachedVideoThumbnailData(reportId: remoteVideo.id, assetId: remoteVideo.videoThumbnailAssetId) == nil {
+                            let targetThumbId = remoteVideo.videoThumbnailAssetId
+                            Task { [weak self] in
+                                _ = try? await self?.loadVideoThumbnailData(reportId: remoteVideo.id, assetId: targetThumbId)
                             }
                         }
                     }
@@ -3078,8 +3252,17 @@ final class MeekerAppModel {
                         _ = try? await self?.loadInfographicImageData(reportId: remote.id, assetId: targetAssetId)
                     }
                 }
+                if remote.isGeneratingVideo {
+                    startPollingVideo(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                } else if remote.hasCompletedVideo,
+                          cachedVideoThumbnailData(reportId: remote.id, assetId: remote.videoThumbnailAssetId) == nil {
+                    let targetThumbId = remote.videoThumbnailAssetId
+                    Task { [weak self] in
+                        _ = try? await self?.loadVideoThumbnailData(reportId: remote.id, assetId: targetThumbId)
+                    }
+                }
             }
-            // If standalone Slides/Sheets/Infographics exist alongside a White Paper, fetch them too when active.
+            // If standalone Slides/Sheets/Infographics/Videos exist alongside a White Paper, fetch them too when active.
             if shouldFetchBriefSlides && !remote.isGeneratingGoogleSlides && !remote.hasCompletedGoogleSlides {
                 if let remoteSlides = try? await performAuthedCloudCall({
                     try await self.api.fetchWhitePaperReport(reportId: briefSlidesId)
@@ -3112,6 +3295,22 @@ final class MeekerAppModel {
                         let targetAssetId = remoteInfo.infographicAssetId
                         Task { [weak self] in
                             _ = try? await self?.loadInfographicImageData(reportId: remoteInfo.id, assetId: targetAssetId)
+                        }
+                    }
+                }
+            }
+            if shouldFetchBriefVideo && !remote.isGeneratingVideo && !remote.hasCompletedVideo {
+                if let remoteVideo = try? await performAuthedCloudCall({
+                    try await self.api.fetchWhitePaperReport(reportId: briefVideoId)
+                }), !isDismissedOrUndoneLocally(id: item.id) {
+                    applyBriefVideoReport(remoteVideo, itemId: item.id)
+                    if remoteVideo.isGeneratingVideo {
+                        startPollingVideo(reportId: briefVideoId, itemId: item.id, isStandaloneBrief: true)
+                    } else if remoteVideo.hasCompletedVideo,
+                              cachedVideoThumbnailData(reportId: remoteVideo.id, assetId: remoteVideo.videoThumbnailAssetId) == nil {
+                        let targetThumbId = remoteVideo.videoThumbnailAssetId
+                        Task { [weak self] in
+                            _ = try? await self?.loadVideoThumbnailData(reportId: remoteVideo.id, assetId: targetThumbId)
                         }
                     }
                 }
@@ -4044,6 +4243,892 @@ final class MeekerAppModel {
                     }
                 } catch {
                     // Keep polling through brief network hiccups
+                }
+            }
+        }
+    }
+
+    // MARK: - Video Studio
+
+    nonisolated static func briefVideoReportId(for actionItemId: String) -> String {
+        WhitePaperReport.briefVideoReportId(for: actionItemId)
+    }
+
+    nonisolated static func videoCacheKey(reportId: String, assetId: String?) -> String {
+        let clean = assetId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return clean.isEmpty ? reportId : "\(reportId)::\(clean)"
+    }
+
+    @inline(never)
+    private func memoryReportLookup(id: String) -> WhitePaperReport? {
+        whitePaperReports[id] ?? wpCache.memoryReport(reportId: id)
+    }
+
+    @inline(never)
+    private func reportWithVideoActivity(id: String) -> WhitePaperReport? {
+        guard let candidate = memoryReportLookup(id: id) else { return nil }
+        if candidate.hasCompletedVideo || candidate.isGeneratingVideo || candidate.videoStatus == .failed {
+            return candidate
+        }
+        return nil
+    }
+
+    /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
+    /// Keeps at most one `WhitePaperReport?` on the stack at a time to stay well below arm64 stack limits.
+    @inline(never)
+    func videoReport(for item: ActionItem) -> WhitePaperReport? {
+        let briefVidId = Self.briefVideoReportId(for: item.id)
+        let briefInfoId = Self.briefInfographicReportId(for: item.id)
+        let briefSlidesId = Self.briefSlidesReportId(for: item.id)
+
+        if let wp = whitePaperReport(for: item) {
+            if wp.hasCompletedVideo || wp.isGeneratingVideo || wp.videoStatus == .failed {
+                return wp
+            }
+            if let vid = reportWithVideoActivity(id: briefVidId) { return vid }
+            if let info = reportWithVideoActivity(id: briefInfoId) { return info }
+            if let slides = reportWithVideoActivity(id: briefSlidesId) { return slides }
+            if wp.status == .completed {
+                return wp
+            }
+        }
+        if let briefVid = memoryReportLookup(id: briefVidId) {
+            return briefVid
+        }
+        if let info = reportWithVideoActivity(id: briefInfoId) { return info }
+        if let slides = reportWithVideoActivity(id: briefSlidesId) { return slides }
+        return nil
+    }
+
+    nonisolated private static func sanitizeVideoFileToken(_ raw: String, fallback: String) -> String {
+        let cleaned = raw.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
+    private func videoMediaDirectoryURL() -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("MeekerVideos", isDirectory: true)
+    }
+
+    private func videoThumbnailDirectoryURL() -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("MeekerVideoThumbs", isDirectory: true)
+    }
+
+    private func videoMediaDiskURL(for reportId: String, assetId: String? = nil) -> URL {
+        let safeReport = Self.sanitizeVideoFileToken(reportId, fallback: "video")
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fileName: String
+        if cleanAsset.isEmpty {
+            fileName = "video-\(safeReport).mp4"
+        } else {
+            let safeAsset = Self.sanitizeVideoFileToken(cleanAsset, fallback: "main")
+            fileName = "video-\(safeReport)-\(safeAsset).mp4"
+        }
+        return videoMediaDirectoryURL().appendingPathComponent(fileName)
+    }
+
+    private func videoThumbnailDiskURL(for reportId: String, assetId: String? = nil) -> URL {
+        let safeReport = Self.sanitizeVideoFileToken(reportId, fallback: "video")
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fileName: String
+        if cleanAsset.isEmpty {
+            fileName = "thumb-\(safeReport).jpg"
+        } else {
+            let safeAsset = Self.sanitizeVideoFileToken(cleanAsset, fallback: "main")
+            fileName = "thumb-\(safeReport)-\(safeAsset).jpg"
+        }
+        return videoThumbnailDirectoryURL().appendingPathComponent(fileName)
+    }
+
+    @inline(never)
+    private func resolveVideoThumbnailLookupMeta(
+        reportId: String,
+        effectiveAsset: String?
+    ) -> (activeVideo: String?, activeThumb: String?, siblingCandidates: [String]) {
+        guard let report = whitePaperReports[reportId] else {
+            return (nil, nil, [])
+        }
+        let activeVideo = report.videoAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeThumb = report.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var siblings: [String] = []
+        if let effectiveAsset,
+           let matched = report.resolvedVideoVariants.first(where: {
+               $0.assetId == effectiveAsset || $0.thumbnailAssetId == effectiveAsset || $0.id == effectiveAsset
+           }) {
+            siblings = [matched.thumbnailAssetId, matched.assetId].compactMap { $0 }
+        }
+        return (activeVideo, activeThumb, siblings)
+    }
+
+    /// Pure read-only thumbnail cache lookup for SwiftUI views (checks variant key, sibling variant asset/thumb keys, and active `reportId` mirror).
+    @inline(never)
+    func cachedVideoThumbnailData(reportId: String, assetId: String? = nil) -> Data? {
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
+        let key = Self.videoCacheKey(reportId: reportId, assetId: effectiveAsset)
+        if let cached = videoThumbnailCache[key], !cached.isEmpty {
+            return cached
+        }
+        let meta = resolveVideoThumbnailLookupMeta(reportId: reportId, effectiveAsset: effectiveAsset)
+        let activeVideoAsset = meta.activeVideo
+        let activeThumbAsset = meta.activeThumb
+
+        if let effectiveAsset {
+            for candidate in meta.siblingCandidates {
+                let sibKey = Self.videoCacheKey(reportId: reportId, assetId: candidate)
+                if let data = videoThumbnailCache[sibKey], !data.isEmpty {
+                    return data
+                }
+            }
+            let matchesActive = (activeThumbAsset == effectiveAsset)
+                || (activeVideoAsset == effectiveAsset)
+                || (activeVideoAsset == nil && activeThumbAsset == nil && effectiveAsset == "video-main")
+            if matchesActive, let fallback = videoThumbnailCache[reportId], !fallback.isEmpty {
+                return fallback
+            }
+        } else {
+            if let activeThumbAsset, !activeThumbAsset.isEmpty {
+                let activeKey = Self.videoCacheKey(reportId: reportId, assetId: activeThumbAsset)
+                if let activeData = videoThumbnailCache[activeKey], !activeData.isEmpty {
+                    return activeData
+                }
+            }
+            if let activeVideoAsset, !activeVideoAsset.isEmpty {
+                let activeKey = Self.videoCacheKey(reportId: reportId, assetId: activeVideoAsset)
+                if let activeData = videoThumbnailCache[activeKey], !activeData.isEmpty {
+                    return activeData
+                }
+            }
+            if let fallback = videoThumbnailCache[reportId], !fallback.isEmpty {
+                return fallback
+            }
+        }
+        return nil
+    }
+
+    /// Checks disk for an existing non-empty cached `.mp4` file in `Library/Caches/MeekerVideos` and returns its local `URL`.
+    func cachedVideoFileURL(reportId: String, assetId: String? = nil) -> URL? {
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
+        let activeAsset = whitePaperReports[reportId]?.videoAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var candidates: [URL] = [videoMediaDiskURL(for: reportId, assetId: effectiveAsset)]
+        if effectiveAsset == nil, let activeAsset, !activeAsset.isEmpty {
+            candidates.append(videoMediaDiskURL(for: reportId, assetId: activeAsset))
+        } else if let effectiveAsset, (effectiveAsset == activeAsset || (activeAsset == nil && effectiveAsset == "video-main")) {
+            candidates.append(videoMediaDiskURL(for: reportId, assetId: nil))
+        }
+
+        let fm = FileManager.default
+        for url in candidates {
+            if fm.fileExists(atPath: url.path),
+               let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? Int,
+               size > 512 {
+                return url
+            }
+        }
+        return nil
+    }
+
+    @inline(never)
+    private func storeCachedVideoThumbnailData(_ data: Data, reportId: String, assetId: String?) {
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
+        let key = Self.videoCacheKey(reportId: reportId, assetId: effectiveAsset)
+        videoThumbnailCache[key] = data
+
+        let report = whitePaperReports[reportId]
+        let activeVideoAsset = report?.videoAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeThumbAsset = report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let effectiveAsset {
+            if let matched = report?.resolvedVideoVariants.first(where: {
+                $0.assetId == effectiveAsset || $0.thumbnailAssetId == effectiveAsset || $0.id == effectiveAsset
+            }) {
+                videoThumbnailCache[Self.videoCacheKey(reportId: reportId, assetId: matched.assetId)] = data
+                if let thumbId = matched.thumbnailAssetId, !thumbId.isEmpty {
+                    videoThumbnailCache[Self.videoCacheKey(reportId: reportId, assetId: thumbId)] = data
+                }
+            }
+            let matchesActive = (activeThumbAsset == effectiveAsset)
+                || (activeVideoAsset == effectiveAsset)
+                || (activeVideoAsset == nil && activeThumbAsset == nil && effectiveAsset == "video-main")
+            if matchesActive {
+                videoThumbnailCache[reportId] = data
+            }
+        } else {
+            if let activeThumbAsset, !activeThumbAsset.isEmpty {
+                videoThumbnailCache[Self.videoCacheKey(reportId: reportId, assetId: activeThumbAsset)] = data
+            }
+            if let activeVideoAsset, !activeVideoAsset.isEmpty {
+                videoThumbnailCache[Self.videoCacheKey(reportId: reportId, assetId: activeVideoAsset)] = data
+            }
+        }
+    }
+
+    /// Removes ONLY the specified video variant's cached `.mp4` and poster `.jpg` files and thumbnail memory entries.
+    private func invalidateCachedVideoVariant(
+        reportId: String,
+        assetId: String? = nil,
+        thumbnailAssetId: String? = nil
+    ) {
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
+        let cleanThumb = thumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveThumb = (cleanThumb?.isEmpty == false) ? cleanThumb : nil
+        let report = whitePaperReports[reportId]
+        let activeAsset = report?.videoAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeThumb = report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let effectiveAsset {
+            videoThumbnailCache.removeValue(forKey: Self.videoCacheKey(reportId: reportId, assetId: effectiveAsset))
+            try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: effectiveAsset))
+            try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: effectiveAsset))
+        }
+        if let effectiveThumb {
+            videoThumbnailCache.removeValue(forKey: Self.videoCacheKey(reportId: reportId, assetId: effectiveThumb))
+            try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: effectiveThumb))
+        }
+        let matchesActive = effectiveAsset == nil
+            || effectiveAsset == activeAsset
+            || (effectiveThumb != nil && effectiveThumb == activeThumb)
+            || (activeAsset == nil && effectiveAsset == "video-main")
+        if matchesActive {
+            videoThumbnailCache.removeValue(forKey: reportId)
+            try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: nil))
+            try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: nil))
+            if effectiveAsset == nil {
+                if let activeAsset, !activeAsset.isEmpty {
+                    videoThumbnailCache.removeValue(forKey: Self.videoCacheKey(reportId: reportId, assetId: activeAsset))
+                    try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: activeAsset))
+                    try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: activeAsset))
+                }
+                if let activeThumb, !activeThumb.isEmpty {
+                    videoThumbnailCache.removeValue(forKey: Self.videoCacheKey(reportId: reportId, assetId: activeThumb))
+                    try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: activeThumb))
+                }
+            }
+        }
+    }
+
+    /// Purges every video variant `.mp4` and poster `.jpg` cache entry for a report (used when deleting an ActionItem).
+    private func invalidateAllCachedVideos(for reportId: String) {
+        let prefix = "\(reportId)::"
+        let keysToRemove = videoThumbnailCache.keys.filter { $0 == reportId || $0.hasPrefix(prefix) }
+        for key in keysToRemove {
+            videoThumbnailCache.removeValue(forKey: key)
+        }
+        let safeReport = Self.sanitizeVideoFileToken(reportId, fallback: "video")
+        let fm = FileManager.default
+        if let mediaFiles = try? fm.contentsOfDirectory(at: videoMediaDirectoryURL(), includingPropertiesForKeys: nil) {
+            for file in mediaFiles {
+                let name = file.lastPathComponent
+                if name == "video-\(safeReport).mp4" || name.hasPrefix("video-\(safeReport)-") {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
+        if let thumbFiles = try? fm.contentsOfDirectory(at: videoThumbnailDirectoryURL(), includingPropertiesForKeys: nil) {
+            for file in thumbFiles {
+                let name = file.lastPathComponent
+                if name == "thumb-\(safeReport).jpg" || name.hasPrefix("thumb-\(safeReport)-") {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
+    }
+
+    /// Loads rendered Video Studio poster thumbnail bytes from memory cache, disk cache (`Caches/MeekerVideoThumbs`),
+    /// or Cloud Run `/api/research/reports/:id/video/thumbnail`.
+    func loadVideoThumbnailData(
+        reportId: String,
+        assetId: String? = nil,
+        forceRefresh: Bool = false
+    ) async throws -> Data {
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
+
+        // Map variant MP4 assetIds to their server-accepted thumbnailAssetId when known so
+        // callers can pass either `variant.thumbnailAssetId`, `variant.assetId`, or `nil`.
+        let report = whitePaperReports[reportId]
+        let apiThumbAssetId: String? = {
+            guard let effectiveAsset else { return nil }
+            if let matched = report?.resolvedVideoVariants.first(where: {
+                $0.thumbnailAssetId == effectiveAsset || $0.assetId == effectiveAsset || $0.id == effectiveAsset
+            }) {
+                if let thumb = matched.thumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines), !thumb.isEmpty {
+                    return thumb
+                }
+                return matched.assetId == effectiveAsset ? nil : effectiveAsset
+            }
+            if let activeVideo = report?.videoAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               effectiveAsset == activeVideo,
+               effectiveAsset != report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                let activeThumb = report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (activeThumb?.isEmpty == false) ? activeThumb : nil
+            }
+            return effectiveAsset
+        }()
+
+        if !forceRefresh,
+           let cached = cachedVideoThumbnailData(reportId: reportId, assetId: effectiveAsset ?? apiThumbAssetId),
+           !cached.isEmpty {
+            storeCachedVideoThumbnailData(cached, reportId: reportId, assetId: effectiveAsset)
+            return cached
+        }
+
+        let diskAsset = apiThumbAssetId ?? effectiveAsset
+        let diskURL = videoThumbnailDiskURL(for: reportId, assetId: diskAsset)
+        if !forceRefresh,
+           let diskData = try? Data(contentsOf: diskURL),
+           diskData.count > 256 {
+            storeCachedVideoThumbnailData(diskData, reportId: reportId, assetId: effectiveAsset ?? diskAsset)
+            return diskData
+        }
+
+        if !forceRefresh, diskAsset == nil {
+            let activeThumb = report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let activeThumb, !activeThumb.isEmpty {
+                let activeDiskURL = videoThumbnailDiskURL(for: reportId, assetId: activeThumb)
+                if let diskData = try? Data(contentsOf: activeDiskURL), diskData.count > 256 {
+                    storeCachedVideoThumbnailData(diskData, reportId: reportId, assetId: activeThumb)
+                    return diskData
+                }
+            }
+        }
+
+        await ensureFirebaseAuthSession()
+        let data = try await performAuthedCloudCall {
+            try await self.api.fetchWhitePaperVideoThumbnail(reportId: reportId, assetId: apiThumbAssetId)
+        }
+
+        let dir = diskURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: diskURL, options: [.atomic])
+        if diskAsset == nil,
+           let activeThumb = report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeThumb.isEmpty {
+            let activeURL = videoThumbnailDiskURL(for: reportId, assetId: activeThumb)
+            try? data.write(to: activeURL, options: [.atomic])
+        }
+        storeCachedVideoThumbnailData(data, reportId: reportId, assetId: effectiveAsset)
+        if apiThumbAssetId != effectiveAsset {
+            storeCachedVideoThumbnailData(data, reportId: reportId, assetId: apiThumbAssetId)
+        }
+        return data
+    }
+
+    /// Returns a cached local `.mp4` `URL` immediately when present and `!forceRefresh`, otherwise downloads via
+    /// Cloud Run `/api/research/reports/:id/video/media` and writes atomically to `Library/Caches/MeekerVideos`.
+    func loadVideoFileURL(
+        reportId: String,
+        assetId: String? = nil,
+        forceRefresh: Bool = false
+    ) async throws -> URL {
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
+        let activeAsset = whitePaperReports[reportId]?.videoAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedAssetForDisk = effectiveAsset ?? ((activeAsset?.isEmpty == false) ? activeAsset : nil)
+
+        if !forceRefresh, let cachedURL = cachedVideoFileURL(reportId: reportId, assetId: effectiveAsset) {
+            return cachedURL
+        }
+
+        await ensureFirebaseAuthSession()
+        let downloaded = try await performAuthedCloudCall {
+            try await self.api.downloadWhitePaperVideo(reportId: reportId, assetId: effectiveAsset)
+        }
+
+        let targetURL = videoMediaDiskURL(for: reportId, assetId: resolvedAssetForDisk)
+        let dir = targetURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try downloaded.data.write(to: targetURL, options: [.atomic])
+        return targetURL
+    }
+
+    /// Generates (or switches to a cached variant of) a narrated 16:9 or 9:16 Explainer or Veo Cinematic
+    /// Video Overview from a White Paper, Research Brief, or pending deliverable item.
+    @discardableResult
+    func startVideo(
+        for item: ActionItem,
+        mode: VideoProductionMode? = nil,
+        aspectRatio: VideoAspectRatio? = nil,
+        narrationFormat: VideoNarrationFormat? = nil,
+        burnCaptions: Bool? = nil,
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        createNewVariant: Bool? = nil,
+        instructions: String? = nil,
+        force: Bool = false
+    ) async throws -> WhitePaperReport {
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let trimmedWPId = item.whitePaperId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasWPId = (trimmedWPId?.isEmpty == false)
+        let hydratedWP = hasWPId ? whitePaperReport(for: item) : nil
+        let isStandaloneBrief = !hasWPId || (hydratedWP != nil && hydratedWP?.status != .completed)
+        let targetReportId = isStandaloneBrief ? Self.briefVideoReportId(for: item.id) : trimmedWPId!
+
+        let chosenMode = mode ?? preferences.defaultVideoMode ?? .explainer
+        let chosenAspect = aspectRatio ?? preferences.defaultVideoAspectRatio ?? .landscape
+        let chosenBurnCaptions = burnCaptions ?? preferences.defaultVideoBurnCaptions ?? false
+        let chosenStyle = style ?? hydratedWP?.style ?? preferences.reportStyle
+        let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenTheme: String? = (trimmedTheme?.isEmpty == false)
+            ? trimmedTheme
+            : preferences.defaultVideoThemeId
+        let trimmedInstructions = (instructions ?? item.deliverableInstructions)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveInstructions = (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil
+
+        let existingSeedMarkdown = (hydratedWP?.status == .completed ? hydratedWP?.markdown : nil)
+            ?? whitePaperReports[targetReportId]?.markdown
+            ?? item.detailedAnswer
+            ?? ""
+        let hasSubstantiveResearch = existingSeedMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).count >= 180
+
+        let fallbackSeed: WhitePaperReport? = {
+            if let existing = hydratedWP, existing.status == .completed,
+               !existing.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return existing
+            }
+            guard let bodyMd = [
+                whitePaperReports[targetReportId]?.markdown.trimmingCharacters(in: .whitespacesAndNewlines),
+                item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+            ]
+            .compactMap({ $0 })
+            .first(where: { $0.count >= 40 }) else {
+                return nil
+            }
+            let wc = max(1, bodyMd.split(whereSeparator: \.isWhitespace).count)
+            return WhitePaperReport(
+                id: targetReportId,
+                userId: cloudSettings.userId,
+                actionItemId: item.id,
+                query: item.title,
+                title: item.title,
+                abstract: item.condensedAnswer ?? String(bodyMd.prefix(280)),
+                markdown: bodyMd,
+                sources: item.sources ?? [],
+                style: chosenStyle,
+                status: .completed,
+                stageLabel: "Complete",
+                progressPercent: 100,
+                wordCount: wc,
+                estimatedReadMinutes: max(1, Int((Double(wc) / 220.0).rounded(.up)))
+            )
+        }()
+
+        // Immediate optimistic in-progress state on BOTH whitePaperReports and actionItems
+        let previousReport = whitePaperReports[targetReportId]
+        let previousItem = actionItems.first(where: { $0.id == item.id })
+        var optimisticReport = previousReport ?? fallbackSeed ?? WhitePaperReport(
+            id: targetReportId,
+            userId: cloudSettings.userId,
+            actionItemId: item.id,
+            query: item.title,
+            title: item.title,
+            abstract: item.condensedAnswer ?? "",
+            markdown: item.detailedAnswer ?? "",
+            sources: item.sources ?? [],
+            style: chosenStyle,
+            status: .completed,
+            stageLabel: "Complete",
+            progressPercent: 100
+        )
+        optimisticReport.videoStatus = .scripting
+        optimisticReport.videoProgress = 10
+        optimisticReport.videoMode = chosenMode
+        optimisticReport.videoAspectRatio = chosenAspect
+        optimisticReport.videoNarrationFormat = narrationFormat
+            ?? previousReport?.videoNarrationFormat
+            ?? (chosenMode == .cinematic ? .narrator : .twoHost)
+        optimisticReport.videoBurnCaptions = chosenBurnCaptions
+        optimisticReport.videoStyle = chosenStyle
+        if let chosenTheme, !chosenTheme.isEmpty {
+            optimisticReport.videoThemeId = chosenTheme
+        }
+        let themeShortName = chosenTheme.flatMap { VisualThemePreset.find($0)?.shortName }
+        optimisticReport.videoStage = themeShortName.map {
+            "Scripting \(chosenMode.shortName) \($0) video (\(chosenAspect.shortName))..."
+        } ?? "Scripting \(chosenMode.shortName) video (\(chosenAspect.shortName))..."
+        optimisticReport.videoError = nil
+        whitePaperReports[targetReportId] = optimisticReport
+        if var optItem = previousItem {
+            optItem.videoStatus = .scripting
+            optItem.videoProgress = 10
+            optItem.videoMode = chosenMode
+            optItem.error = nil
+            if optItem.status == .failed { optItem.status = .pending }
+            replaceItem(optItem)
+        }
+
+        if createNewVariant != true {
+            let sameConfig = previousReport?.videoMode == chosenMode
+                && previousReport?.videoAspectRatio == chosenAspect
+                && previousReport?.videoThemeId == chosenTheme
+                && previousReport?.videoBurnCaptions == chosenBurnCaptions
+            if force && sameConfig {
+                invalidateCachedVideoVariant(
+                    reportId: targetReportId,
+                    assetId: previousReport?.videoAssetId,
+                    thumbnailAssetId: previousReport?.videoThumbnailAssetId
+                )
+            } else if force || !sameConfig {
+                videoThumbnailCache.removeValue(forKey: targetReportId)
+            }
+        }
+
+        do {
+            let updated: WhitePaperReport
+            if hasSubstantiveResearch || !isStandaloneBrief {
+                updated = try await performAuthedCloudCall {
+                    try await self.api.startWhitePaperVideo(
+                        reportId: targetReportId,
+                        mode: chosenMode,
+                        aspectRatio: chosenAspect,
+                        narrationFormat: narrationFormat,
+                        burnCaptions: chosenBurnCaptions,
+                        style: chosenStyle,
+                        visualTheme: chosenTheme,
+                        createNewVariant: createNewVariant,
+                        instructions: effectiveInstructions,
+                        force: force,
+                        fallbackReport: fallbackSeed
+                    )
+                }
+            } else {
+                // Flush any queued offline `.create` mutation first so POST /api/research/video reuses `item.id` in place.
+                if let pendingCreate = pendingMutations.first(where: { $0.itemId == item.id && $0.kind == .create }) {
+                    if (try? await performAuthedCloudCall({ try await self.api.createAction(item) })) != nil {
+                        pendingMutations.removeAll { $0.id == pendingCreate.id }
+                    }
+                }
+                let res = try await performAuthedCloudCall {
+                    try await self.api.startStandaloneVideo(
+                        query: item.title,
+                        mode: chosenMode,
+                        aspectRatio: chosenAspect,
+                        narrationFormat: narrationFormat,
+                        burnCaptions: chosenBurnCaptions,
+                        style: chosenStyle,
+                        visualTheme: chosenTheme,
+                        actionItemId: item.id,
+                        instructions: effectiveInstructions
+                    )
+                }
+                replaceItem(res.item)
+                updated = res.report
+            }
+
+            if isStandaloneBrief {
+                applyBriefVideoReport(updated, itemId: item.id)
+            } else {
+                applyFetchedWhitePaper(updated, itemId: item.id)
+            }
+
+            if updated.isGeneratingVideo {
+                MeekerHaptics.lightTap()
+                showToast(
+                    createNewVariant == true
+                        ? "Rendering new \(chosenMode.shortName) video variant..."
+                        : "Rendering \(chosenMode.shortName) video (\(chosenAspect.shortName))..."
+                )
+                startPollingVideo(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
+            } else if updated.hasCompletedVideo {
+                _ = try? await loadVideoThumbnailData(
+                    reportId: updated.id,
+                    assetId: updated.videoThumbnailAssetId,
+                    forceRefresh: force
+                )
+                MeekerHaptics.actionApproved()
+                if preferences.enableCompletionNotifications {
+                    MeekerNotificationManager.shared.notifyVideoReady(
+                        title: updated.videoTitle ?? updated.title,
+                        mode: updated.videoMode ?? chosenMode,
+                        durationLabel: updated.formattedVideoDuration,
+                        itemId: item.id,
+                        reportId: updated.id
+                    )
+                }
+                showToast("Video ready!")
+            }
+            return updated
+        } catch {
+            if let previousReport {
+                whitePaperReports[targetReportId] = previousReport
+            } else {
+                whitePaperReports.removeValue(forKey: targetReportId)
+            }
+            if let previousItem { replaceItem(previousItem) }
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    /// Launches a standalone grounded research + Video Studio job from Today Quick Add, shortcuts, or in-place approval.
+    @discardableResult
+    func startStandaloneVideo(
+        query: String,
+        mode: VideoProductionMode? = nil,
+        aspectRatio: VideoAspectRatio? = nil,
+        narrationFormat: VideoNarrationFormat? = nil,
+        burnCaptions: Bool? = nil,
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        actionItemId: String? = nil,
+        instructions: String? = nil
+    ) async throws -> (item: ActionItem, report: WhitePaperReport) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MeekerAPIError.httpError(400, "Enter a topic or question for the video overview.")
+        }
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let chosenMode = mode ?? preferences.defaultVideoMode ?? .explainer
+        let chosenAspect = aspectRatio ?? preferences.defaultVideoAspectRatio ?? .landscape
+        let chosenBurnCaptions = burnCaptions ?? preferences.defaultVideoBurnCaptions ?? false
+        let chosenStyle = style ?? preferences.reportStyle
+        let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenTheme: String? = (trimmedTheme?.isEmpty == false)
+            ? trimmedTheme
+            : preferences.defaultVideoThemeId
+        let trimmedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveInstructions = (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil
+        let trimmedActionId = actionItemId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanActionItemId = (trimmedActionId?.isEmpty == false) ? trimmedActionId : nil
+
+        let existingItem = cleanActionItemId.flatMap { targetId in
+            actionItems.first(where: { $0.id == targetId })
+        }
+        let optimisticReportId = cleanActionItemId.map { Self.briefVideoReportId(for: $0) }
+        let previousReport = optimisticReportId.flatMap { whitePaperReports[$0] }
+
+        if let existingItem, let optimisticReportId {
+            // Flush any queued offline `.create` mutation first so backend reuses this ActionItem in place.
+            if let pendingCreate = pendingMutations.first(where: { $0.itemId == existingItem.id && $0.kind == .create }) {
+                if (try? await performAuthedCloudCall({ try await self.api.createAction(existingItem) })) != nil {
+                    pendingMutations.removeAll { $0.id == pendingCreate.id }
+                }
+            }
+            var optItem = existingItem
+            optItem.videoStatus = .scripting
+            optItem.videoProgress = 10
+            optItem.videoMode = chosenMode
+            optItem.error = nil
+            if optItem.status == .failed { optItem.status = .pending }
+            replaceItem(optItem)
+
+            var optReport = previousReport ?? WhitePaperReport(
+                id: optimisticReportId,
+                userId: cloudSettings.userId,
+                actionItemId: existingItem.id,
+                query: trimmed,
+                title: trimmed,
+                style: chosenStyle,
+                status: .completed,
+                stageLabel: "Complete",
+                progressPercent: 100
+            )
+            optReport.videoStatus = .scripting
+            optReport.videoProgress = 10
+            optReport.videoMode = chosenMode
+            optReport.videoAspectRatio = chosenAspect
+            optReport.videoBurnCaptions = chosenBurnCaptions
+            optReport.videoStyle = chosenStyle
+            optReport.videoThemeId = chosenTheme
+            optReport.videoStage = "Researching & scripting \(chosenMode.shortName) video..."
+            optReport.videoError = nil
+            whitePaperReports[optimisticReportId] = optReport
+        }
+
+        do {
+            let res = try await performAuthedCloudCall {
+                try await self.api.startStandaloneVideo(
+                    query: trimmed,
+                    mode: chosenMode,
+                    aspectRatio: chosenAspect,
+                    narrationFormat: narrationFormat,
+                    burnCaptions: chosenBurnCaptions,
+                    style: chosenStyle,
+                    visualTheme: chosenTheme,
+                    actionItemId: cleanActionItemId,
+                    instructions: effectiveInstructions
+                )
+            }
+            if let optimisticReportId, res.report.id != optimisticReportId {
+                whitePaperReports.removeValue(forKey: optimisticReportId)
+            }
+            replaceItem(res.item)
+            applyBriefVideoReport(res.report, itemId: res.item.id)
+            let updatedItem = actionItems.first(where: { $0.id == res.item.id }) ?? res.item
+            MeekerHaptics.actionApproved()
+            if res.report.isGeneratingVideo {
+                showToast("Researching & rendering \(chosenMode.shortName) video (\(chosenAspect.shortName))...")
+                startPollingVideo(reportId: res.report.id, itemId: res.item.id, isStandaloneBrief: true)
+            } else if res.report.hasCompletedVideo {
+                _ = try? await loadVideoThumbnailData(
+                    reportId: res.report.id,
+                    assetId: res.report.videoThumbnailAssetId,
+                    forceRefresh: true
+                )
+                if preferences.enableCompletionNotifications {
+                    MeekerNotificationManager.shared.notifyVideoReady(
+                        title: res.report.videoTitle ?? res.report.title,
+                        mode: res.report.videoMode ?? chosenMode,
+                        durationLabel: res.report.formattedVideoDuration,
+                        itemId: res.item.id,
+                        reportId: res.report.id
+                    )
+                }
+                showToast("Video ready!")
+            }
+            return (item: updatedItem, report: res.report)
+        } catch {
+            if let existingItem { replaceItem(existingItem) }
+            if let optimisticReportId {
+                if let previousReport {
+                    whitePaperReports[optimisticReportId] = previousReport
+                } else {
+                    whitePaperReports.removeValue(forKey: optimisticReportId)
+                }
+            }
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    /// Deletes a specific video gallery variant from Cloud Run, purges ONLY that variant's cached `.mp4` and `.jpg` files,
+    /// updates `whitePaperReports` and the linked `ActionItem`, and persists via `SharedStore`.
+    func deleteVideoVariant(for item: ActionItem, reportId: String, variantId: String) async {
+        let existingReport = whitePaperReports[reportId] ?? wpCache.loadReport(reportId: reportId)
+        let matchedVariant = existingReport?.resolvedVideoVariants
+            .first(where: { $0.id == variantId || $0.assetId == variantId })
+        let deletedAssetId = matchedVariant?.assetId ?? variantId
+        let deletedThumbAssetId = matchedVariant?.thumbnailAssetId
+
+        await ensureFirebaseAuthSession()
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.deleteVideoVariant(reportId: reportId, variantId: variantId)
+            }
+            invalidateCachedVideoVariant(
+                reportId: reportId,
+                assetId: deletedAssetId,
+                thumbnailAssetId: deletedThumbAssetId
+            )
+
+            whitePaperReports[reportId] = updated
+            wpCache.saveReport(updated)
+
+            let remainingVariants = updated.resolvedVideoVariants
+            let nextThumbKey = (updated.videoThumbnailAssetId ?? updated.videoAssetId)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let nextThumbKey, !nextThumbKey.isEmpty {
+                let cacheKey = Self.videoCacheKey(reportId: reportId, assetId: nextThumbKey)
+                if let existingBytes = videoThumbnailCache[cacheKey], !existingBytes.isEmpty {
+                    videoThumbnailCache[reportId] = existingBytes
+                } else {
+                    videoThumbnailCache.removeValue(forKey: reportId)
+                }
+            } else if remainingVariants.isEmpty {
+                videoThumbnailCache.removeValue(forKey: reportId)
+                try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: nil))
+                try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: nil))
+            }
+
+            if var linked = actionItems.first(where: { $0.id == item.id }),
+               linked.status != .dismissed, linked.status != .undone {
+                let isStandaloneBrief = reportId == Self.briefVideoReportId(for: item.id)
+                    || reportId.hasPrefix("wp_vid_")
+                linked.applyArtifactMetadata(from: updated, isStandaloneBrief: isStandaloneBrief)
+                linked.videoVariantCount = remainingVariants.isEmpty ? nil : remainingVariants.count
+                linked.videoStatus = updated.videoStatus
+                linked.videoProgress = updated.videoProgress
+                linked.videoMode = updated.videoMode
+                linked.videoDurationSeconds = updated.videoDurationSeconds
+                linked.videoDriveUrl = updated.videoDriveUrl
+                linked.updatedAt = updated.updatedAt
+                replaceItem(linked)
+            }
+
+            persistAndReloadWidgets()
+            MeekerHaptics.lightTap()
+            showToast("Removed video variant")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not remove video variant: \(error.localizedDescription)")
+        }
+    }
+
+    private func startPollingVideo(reportId: String, itemId: String, isStandaloneBrief: Bool) {
+        videoPollTasks[reportId]?.cancel()
+        let bgKey = "meeker-video-\(reportId)"
+        beginManagedBackgroundTask(key: bgKey)
+        videoPollTasks[reportId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.videoPollTasks.removeValue(forKey: reportId)
+                self.endManagedBackgroundTask(key: bgKey)
+            }
+            // Poll every 3s for up to 15 minutes (300 iterations) to accommodate Veo 3.1 Cinematic renders.
+            for _ in 0..<300 {
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                try? await Task.sleep(for: .seconds(3))
+                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                do {
+                    let remote = try await self.performAuthedCloudCall {
+                        try await self.api.fetchWhitePaperReport(reportId: reportId)
+                    }
+                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if isStandaloneBrief {
+                        self.applyBriefVideoReport(remote, itemId: itemId)
+                    } else {
+                        self.applyFetchedWhitePaper(remote, itemId: itemId)
+                    }
+                    if remote.hasCompletedVideo {
+                        _ = try? await self.loadVideoThumbnailData(
+                            reportId: remote.id,
+                            assetId: remote.videoThumbnailAssetId,
+                            forceRefresh: true
+                        )
+                        MeekerHaptics.actionApproved()
+                        if self.preferences.enableCompletionNotifications {
+                            MeekerNotificationManager.shared.notifyVideoReady(
+                                title: remote.videoTitle ?? remote.title,
+                                mode: remote.videoMode ?? .explainer,
+                                durationLabel: remote.formattedVideoDuration,
+                                itemId: itemId,
+                                reportId: remote.id
+                            )
+                        }
+                        self.showToast("Video ready!")
+                        return
+                    }
+                    if remote.videoStatus == .failed {
+                        MeekerHaptics.warning()
+                        MeekerNotificationManager.shared.notifyJobFailed(
+                            title: "Video Failed",
+                            detail: "\(remote.title): \(remote.videoError ?? "Could not generate video.")",
+                            itemId: itemId,
+                            enabled: self.preferences.enableCompletionNotifications
+                        )
+                        self.showToast("Video failed: \(remote.videoError ?? "Unknown error")")
+                        return
+                    }
+                } catch {
+                    // Keep polling through transient network hiccups
                 }
             }
         }
@@ -5060,6 +6145,38 @@ final class MeekerAppModel {
         persistAndReloadWidgets()
     }
 
+    private func applyBriefVideoReport(_ report: WhitePaperReport, itemId: String) {
+        whitePaperReports[report.id] = report
+        wpCache.saveReport(report)
+
+        guard var item = actionItems.first(where: { $0.id == itemId }),
+              item.status != .dismissed, item.status != .undone else { return }
+        item.applyArtifactMetadata(from: report, isStandaloneBrief: true)
+        if !report.abstract.isEmpty && (item.condensedAnswer?.isEmpty ?? true) {
+            item.condensedAnswer = report.abstract
+        }
+        if !report.markdown.isEmpty && (item.detailedAnswer?.isEmpty ?? true) {
+            item.detailedAnswer = report.markdown
+        }
+        if !report.sources.isEmpty && (item.sources?.isEmpty ?? true) {
+            item.sources = report.sources
+        }
+        if report.hasCompletedVideo {
+            item.status = .completed
+            item.error = nil
+        } else if report.videoStatus == .failed {
+            if let err = report.videoError, !err.isEmpty {
+                item.error = err
+            }
+            if item.status == .pending {
+                item.status = .failed
+            }
+        }
+        item.updatedAt = report.updatedAt
+        replaceItem(item)
+        persistAndReloadWidgets()
+    }
+
     private func applyFetchedWhitePaper(_ report: WhitePaperReport, itemId: String) {
         whitePaperReports[report.id] = report
         wpCache.saveReport(report)
@@ -5585,6 +6702,11 @@ final class MeekerAppModel {
         infographicImageCache = [:]
         infographicPollTasks.values.forEach { $0.cancel() }
         infographicPollTasks.removeAll()
+        videoThumbnailCache = [:]
+        videoPollTasks.values.forEach { $0.cancel() }
+        videoPollTasks.removeAll()
+        try? FileManager.default.removeItem(at: videoMediaDirectoryURL())
+        try? FileManager.default.removeItem(at: videoThumbnailDirectoryURL())
         dailyBriefing = nil
         persistAndReloadWidgets(markLocalMutation: true)
         showToast(clearICloudSync ? "Signed out across all synced devices." : "Signed out on this device.")
@@ -5914,7 +7036,11 @@ final class MeekerAppModel {
             } else if item.isWhitePaperGenerating, let wpId = item.whitePaperId {
                 startPollingWhitePaper(reportId: wpId, itemId: item.id)
             }
-            if item.isBackgroundResearching || item.isWhitePaperGenerating || item.isGeneratingGoogleSlides {
+            if item.isBackgroundResearching
+                || item.isWhitePaperGenerating
+                || item.isGeneratingGoogleSlides
+                || item.isGeneratingInfographic
+                || item.isGeneratingVideo {
                 queuedBackgroundTitles.append(item.title)
             }
         }
@@ -5965,6 +7091,13 @@ final class MeekerAppModel {
                 let targetId = isStandalone ? Self.briefInfographicReportId(for: item.id) : (item.whitePaperId ?? Self.briefInfographicReportId(for: item.id))
                 if infographicPollTasks[targetId] == nil {
                     startPollingInfographic(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
+                }
+            }
+            if item.isGeneratingVideo {
+                let isStandalone = !item.hasCompletedWhitePaper
+                let targetId = isStandalone ? Self.briefVideoReportId(for: item.id) : (item.whitePaperId ?? Self.briefVideoReportId(for: item.id))
+                if videoPollTasks[targetId] == nil {
+                    startPollingVideo(reportId: targetId, itemId: item.id, isStandaloneBrief: isStandalone)
                 }
             }
         }
@@ -6036,10 +7169,17 @@ final class MeekerAppModel {
             if let wpId = item.whitePaperId {
                 infographicPollTasks[wpId]?.cancel()
                 infographicPollTasks.removeValue(forKey: wpId)
+                videoPollTasks[wpId]?.cancel()
+                videoPollTasks.removeValue(forKey: wpId)
+                invalidateAllCachedVideos(for: wpId)
             }
             let briefInfoId = Self.briefInfographicReportId(for: item.id)
             infographicPollTasks[briefInfoId]?.cancel()
             infographicPollTasks.removeValue(forKey: briefInfoId)
+            let briefVideoId = Self.briefVideoReportId(for: item.id)
+            videoPollTasks[briefVideoId]?.cancel()
+            videoPollTasks.removeValue(forKey: briefVideoId)
+            invalidateAllCachedVideos(for: briefVideoId)
             if activeFocusSession?.itemId == item.id {
                 activeFocusSession = nil
             }
@@ -6090,6 +7230,11 @@ final class MeekerAppModel {
             let isStandalone = !merged.hasCompletedWhitePaper
             let targetId = isStandalone ? Self.briefInfographicReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefInfographicReportId(for: merged.id))
             startPollingInfographic(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
+        }
+        if merged.isGeneratingVideo {
+            let isStandalone = !merged.hasCompletedWhitePaper
+            let targetId = isStandalone ? Self.briefVideoReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefVideoReportId(for: merged.id))
+            startPollingVideo(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
         }
         if merged.kind == .calendarEvent && merged.status == .scheduled && preferences.syncAppleCalendar {
             let snapshot = merged
@@ -6403,6 +7548,10 @@ final class MeekerAppModel {
             } else if artifact == .infographic {
                 let orient = (q.requestedInfographicOrientation ?? preferences.defaultInfographicOrientation).displayName
                 noteParts.append("\(orient) Infographic")
+            } else if artifact == .video {
+                let modeLabel = (preferences.defaultVideoMode ?? .explainer).shortName
+                let aspectLabel = (preferences.defaultVideoAspectRatio ?? .landscape).shortName
+                noteParts.append("Video Overview (\(modeLabel) · \(aspectLabel))")
             } else if artifact == .whitepaper {
                 noteParts.append("Full illustrated White Paper")
             }

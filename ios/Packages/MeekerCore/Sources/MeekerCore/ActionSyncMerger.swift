@@ -482,6 +482,9 @@ public enum ActionSyncMerger {
             if item.hasCompletedInfographic || item.isGeneratingInfographic {
                 artifactKeywords.append("infographic poster visual chart")
             }
+            if item.hasCompletedVideo || item.isGeneratingVideo {
+                artifactKeywords.append("video overview explainer cinematic mp4")
+            }
             if item.hasCompletedGoogleDoc {
                 artifactKeywords.append("docs doc google")
             }
@@ -619,6 +622,12 @@ public enum ActionSyncMerger {
         if target.infographicProgress == nil { target.infographicProgress = fallback.infographicProgress }
         if target.infographicOrientation == nil { target.infographicOrientation = fallback.infographicOrientation }
         if target.infographicDriveUrl == nil { target.infographicDriveUrl = fallback.infographicDriveUrl }
+        if target.videoStatus == nil { target.videoStatus = fallback.videoStatus }
+        if target.videoProgress == nil { target.videoProgress = fallback.videoProgress }
+        if target.videoMode == nil { target.videoMode = fallback.videoMode }
+        if target.videoDurationSeconds == nil { target.videoDurationSeconds = fallback.videoDurationSeconds }
+        if target.videoDriveUrl == nil { target.videoDriveUrl = fallback.videoDriveUrl }
+        if target.videoVariantCount == nil { target.videoVariantCount = fallback.videoVariantCount }
         if target.fullAudioStatus == nil { target.fullAudioStatus = fallback.fullAudioStatus }
         if target.fullAudioProgress == nil { target.fullAudioProgress = fallback.fullAudioProgress }
         if target.fullAudioDurationSeconds == nil { target.fullAudioDurationSeconds = fallback.fullAudioDurationSeconds }

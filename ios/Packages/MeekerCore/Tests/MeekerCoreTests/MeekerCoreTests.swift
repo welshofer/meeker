@@ -3876,4 +3876,609 @@ struct MeekerCoreTests {
         #expect(json9["defaultSlidesThemeId"] as? String == "eclipse_dark")
         #expect(json9["defaultDocThemeId"] as? String == "xsf_blueprint")
     }
+
+    @Test("v2.5.0 Video Studio enums, RequestedArtifactKind.video, VideoVariant resilient decoding, and briefVideoReportId")
+    func v250VideoEnumsVariantDecodingAndReportId() throws {
+        // RequestedArtifactKind.video metadata & Codable
+        #expect(RequestedArtifactKind.video.rawValue == "video")
+        #expect(RequestedArtifactKind.video.displayName == "Video Overview")
+        #expect(RequestedArtifactKind.video.shortLabel == "Video")
+        #expect(RequestedArtifactKind.video.iconName == "film.stack")
+        #expect(RequestedArtifactKind.allCases.contains(.video))
+        let decodedKind = try JSONDecoder().decode(RequestedArtifactKind.self, from: Data(#""video""#.utf8))
+        #expect(decodedKind == .video)
+
+        // VideoProductionMode
+        #expect(VideoProductionMode.allCases == [.explainer, .cinematic])
+        #expect(VideoProductionMode.explainer.displayName == "Explainer")
+        #expect(VideoProductionMode.explainer.shortName == "Explainer")
+        #expect(VideoProductionMode.explainer.tagline == "Fast NotebookLM-style slides, charts & artwork")
+        #expect(VideoProductionMode.explainer.iconName == "play.rectangle.on.rectangle")
+        #expect(VideoProductionMode.cinematic.displayName == "Cinematic (Veo)")
+        #expect(VideoProductionMode.cinematic.shortName == "Cinematic")
+        #expect(VideoProductionMode.cinematic.tagline == "Vertex AI Veo 3.1 motion clips + crisp data plates")
+        #expect(VideoProductionMode.cinematic.iconName == "sparkles.tv")
+
+        // VideoAspectRatio
+        #expect(VideoAspectRatio.allCases == [.landscape, .portrait])
+        #expect(VideoAspectRatio.landscape.displayName == "Landscape 16:9")
+        #expect(VideoAspectRatio.landscape.shortName == "16:9")
+        #expect(VideoAspectRatio.landscape.iconName == "rectangle.fill")
+        #expect(VideoAspectRatio.portrait.displayName == "Portrait 9:16")
+        #expect(VideoAspectRatio.portrait.shortName == "9:16")
+        #expect(VideoAspectRatio.portrait.iconName == "rectangle.portrait.fill")
+
+        // VideoNarrationFormat
+        #expect(VideoNarrationFormat.allCases == [.twoHost, .narrator])
+        #expect(VideoNarrationFormat.twoHost.rawValue == "two_host")
+        #expect(VideoNarrationFormat.twoHost.displayName == "2-Host Dialogue")
+        #expect(VideoNarrationFormat.twoHost.shortName == "2-Host")
+        #expect(VideoNarrationFormat.twoHost.iconName == "person.2.wave.2")
+        #expect(VideoNarrationFormat.narrator.rawValue == "narrator")
+        #expect(VideoNarrationFormat.narrator.displayName == "Single Narrator")
+        #expect(VideoNarrationFormat.narrator.shortName == "Narrator")
+        #expect(VideoNarrationFormat.narrator.iconName == "person.wave.2")
+
+        // WhitePaperVideoStatus
+        #expect(WhitePaperVideoStatus.allCases.count == 8)
+        for status in [
+            WhitePaperVideoStatus.queued,
+            .researching,
+            .scripting,
+            .illustrating,
+            .narrating,
+            .rendering,
+        ] {
+            #expect(status.isInProgress == true)
+        }
+        #expect(WhitePaperVideoStatus.completed.isInProgress == false)
+        #expect(WhitePaperVideoStatus.failed.isInProgress == false)
+
+        // Full VideoVariant decode + formattedDuration + visualTheme
+        let fullVariantJSON = Data(#"""
+        {
+          "id": "vv_1",
+          "assetId": "video-asset-1",
+          "thumbnailAssetId": "video-thumb-1",
+          "mode": "cinematic",
+          "aspectRatio": "portrait",
+          "narrationFormat": "two_host",
+          "burnCaptions": false,
+          "style": "technical",
+          "visualThemeId": "eclipse_dark",
+          "visualThemeName": "Eclipse Dark",
+          "title": "AI Chips 2026 Reel",
+          "durationSeconds": 74,
+          "byteSize": 8421000,
+          "sceneCount": 6,
+          "driveUrl": "https://drive.google.com/file/d/vid1/view",
+          "createdAt": "2026-12-15T01:00:00Z"
+        }
+        """#.utf8)
+        let fullVariant = try JSONDecoder().decode(VideoVariant.self, from: fullVariantJSON)
+        #expect(fullVariant.id == "vv_1")
+        #expect(fullVariant.assetId == "video-asset-1")
+        #expect(fullVariant.thumbnailAssetId == "video-thumb-1")
+        #expect(fullVariant.mode == .cinematic)
+        #expect(fullVariant.aspectRatio == .portrait)
+        #expect(fullVariant.narrationFormat == .twoHost)
+        #expect(fullVariant.burnCaptions == false)
+        #expect(fullVariant.style == .technical)
+        #expect(fullVariant.visualTheme.id == "eclipse_dark")
+        #expect(fullVariant.formattedDuration == "1:14")
+        #expect(fullVariant.byteSize == 8421000)
+        #expect(fullVariant.sceneCount == 6)
+        #expect(fullVariant.driveUrl == "https://drive.google.com/file/d/vid1/view")
+
+        // Resilient decoding with unknown enum strings and omitted fields
+        let partialVariantJSON = Data(#"""
+        {
+          "assetId": "video-future-9",
+          "mode": "holographic_v9",
+          "aspectRatio": "imax_square",
+          "narrationFormat": "panel_of_five",
+          "style": "futuristic_unknown",
+          "visualThemeId": "vintage_blueprint",
+          "durationSeconds": 0
+        }
+        """#.utf8)
+        let partialVariant = try JSONDecoder().decode(VideoVariant.self, from: partialVariantJSON)
+        #expect(partialVariant.id == "video-future-9")
+        #expect(partialVariant.assetId == "video-future-9")
+        #expect(partialVariant.mode == .explainer)
+        #expect(partialVariant.aspectRatio == .landscape)
+        #expect(partialVariant.narrationFormat == .twoHost)
+        #expect(partialVariant.burnCaptions == true)
+        #expect(partialVariant.style == .editorial)
+        #expect(partialVariant.visualThemeId == "vintage_blueprint")
+        #expect(partialVariant.visualThemeName == "Vintage Blueprint")
+        #expect(partialVariant.title == "Video Overview")
+        #expect(partialVariant.formattedDuration == nil)
+
+        // briefVideoReportId matches cloud wp_vid_<sanitized> capped to 64 chars
+        #expect(WhitePaperReport.briefVideoReportId(for: "act_abc-123") == "wp_vid_act_abc-123")
+        #expect(WhitePaperReport.briefVideoReportId(for: "act/abc 123!") == "wp_vid_actabc123")
+        #expect(WhitePaperReport.briefVideoReportId(for: "///") == "wp_vid_item")
+        let longId = WhitePaperReport.briefVideoReportId(for: String(repeating: "x", count: 120))
+        #expect(longId.hasPrefix("wp_vid_"))
+        #expect(longId.count == 64)
+    }
+
+    @Test("v2.5.0 WhitePaperReport legacy & multi-variant video resolution, hasCompletedVideo, and isGeneratingVideo")
+    func v250WhitePaperReportVideoResolution() throws {
+        // 1. Legacy single-video report without videoVariants synthesizes 1 variant
+        let legacyVideoJSON = Data(#"""
+        {
+          "id": "wp_vid_legacy",
+          "userId": "u1",
+          "actionItemId": "act_vid_1",
+          "query": "Nuclear Fusion Milestones 2026",
+          "title": "Fusion Milestones",
+          "abstract": "Summary",
+          "markdown": "# Fusion\nBody.",
+          "sources": [],
+          "assets": [],
+          "style": "consulting",
+          "engine": "video-studio",
+          "status": "completed",
+          "stageLabel": "Complete",
+          "progressPercent": 100,
+          "wordCount": 1200,
+          "estimatedReadMinutes": 5,
+          "videoStatus": "completed",
+          "videoProgress": 100,
+          "videoStage": "Complete",
+          "videoMode": "explainer",
+          "videoAspectRatio": "landscape",
+          "videoNarrationFormat": "narrator",
+          "videoBurnCaptions": true,
+          "videoStyle": "technical",
+          "videoThemeId": "cyber_galactic",
+          "videoAssetId": "video-main-1",
+          "videoThumbnailAssetId": "video-thumb-1",
+          "videoTitle": "Fusion 2026 Briefing",
+          "videoDurationSeconds": 95,
+          "videoByteSize": 12400000,
+          "videoDriveUrl": "https://drive.google.com/file/d/fusion_vid/view",
+          "exportedVideoAt": "2026-12-15T02:00:00Z",
+          "createdAt": "2026-12-15T01:00:00Z",
+          "updatedAt": "2026-12-15T02:05:00Z"
+        }
+        """#.utf8)
+
+        let legacy = try JSONDecoder().decode(WhitePaperReport.self, from: legacyVideoJSON)
+        #expect(legacy.hasCompletedVideo == true)
+        #expect(legacy.isGeneratingVideo == false)
+        #expect(legacy.formattedVideoDuration == "1:35")
+        #expect(legacy.videoVariants == nil)
+        #expect(legacy.resolvedVideoVariants.count == 1)
+        let synth = try #require(legacy.resolvedVideoVariants.first)
+        #expect(synth.id == "video-main-1")
+        #expect(synth.assetId == "video-main-1")
+        #expect(synth.thumbnailAssetId == "video-thumb-1")
+        #expect(synth.mode == .explainer)
+        #expect(synth.aspectRatio == .landscape)
+        #expect(synth.narrationFormat == .narrator)
+        #expect(synth.burnCaptions == true)
+        #expect(synth.visualTheme.id == "cyber_galactic")
+        #expect(synth.title == "Fusion 2026 Briefing")
+        #expect(synth.formattedDuration == "1:35")
+        #expect(synth.driveUrl == "https://drive.google.com/file/d/fusion_vid/view")
+        #expect(synth.createdAt == "2026-12-15T02:00:00Z")
+
+        // 2. In-progress video report
+        var generating = legacy
+        generating.videoStatus = .rendering
+        generating.videoProgress = 72
+        #expect(generating.isGeneratingVideo == true)
+        #expect(generating.hasCompletedVideo == false)
+        #expect(generating.resolvedVideoVariants.isEmpty)
+
+        // 3. Completed status with neither videoAssetId nor videoVariants is NOT completed
+        var emptyCompleted = legacy
+        emptyCompleted.videoAssetId = nil
+        emptyCompleted.videoVariants = nil
+        #expect(emptyCompleted.hasCompletedVideo == false)
+        #expect(emptyCompleted.resolvedVideoVariants.isEmpty)
+
+        // 4. Multi-variant video report returns explicit variants even when top-level videoAssetId is nil
+        let v1 = VideoVariant(
+            id: "vv_1",
+            assetId: "vid_1",
+            thumbnailAssetId: "th_1",
+            mode: .explainer,
+            aspectRatio: .landscape,
+            narrationFormat: .twoHost,
+            burnCaptions: true,
+            style: .consulting,
+            visualThemeId: "executive_summary",
+            visualThemeName: "Executive Summary",
+            title: "Board Explainer",
+            durationSeconds: 68,
+            sceneCount: 5
+        )
+        let v2 = VideoVariant(
+            id: "vv_2",
+            assetId: "vid_2",
+            thumbnailAssetId: "th_2",
+            mode: .cinematic,
+            aspectRatio: .portrait,
+            narrationFormat: .narrator,
+            burnCaptions: true,
+            style: .editorial,
+            visualThemeId: "eclipse_dark",
+            visualThemeName: "Eclipse Dark",
+            title: "Social Reel (Veo)",
+            durationSeconds: 45,
+            sceneCount: 4
+        )
+        var multi = emptyCompleted
+        multi.videoVariants = [v1, v2]
+        #expect(multi.hasCompletedVideo == true)
+        #expect(multi.resolvedVideoVariants.count == 2)
+        #expect(multi.resolvedVideoVariants[1].mode == .cinematic)
+        #expect(multi.resolvedVideoVariants[1].aspectRatio == .portrait)
+    }
+
+    @Test("v2.5.0 Active video jobs exclude pending items from widget approvals, mirror metadata, and resolve ResearchArtifactSummary")
+    func v250ActiveVideoJobsWidgetFilterAndArtifactSummary() throws {
+        let pendingApproval = ActionItem(
+            id: "act_wait_video",
+            kind: .searchQuery,
+            title: "Wait for user approval",
+            status: .pending,
+            requestedArtifact: .video
+        )
+        let activeVideoJob = ActionItem(
+            id: "act_rendering_video",
+            kind: .searchQuery,
+            title: "Rendering Climate Tech Video",
+            status: .pending,
+            videoStatus: .narrating,
+            videoProgress: 58,
+            videoMode: .cinematic,
+            requestedArtifact: .video
+        )
+        let failedVideoJob = ActionItem(
+            id: "act_failed_video",
+            kind: .searchQuery,
+            title: "Retry Failed Video",
+            status: .pending,
+            videoStatus: .failed,
+            requestedArtifact: .video
+        )
+
+        #expect(!pendingApproval.isAnyBackgroundJobActive)
+        #expect(activeVideoJob.isAnyBackgroundJobActive)
+        #expect(activeVideoJob.isGeneratingVideo)
+        #expect(!activeVideoJob.hasCompletedVideo)
+        #expect(!failedVideoJob.isAnyBackgroundJobActive)
+
+        let state = SharedStore.PersistedState(actionItems: [pendingApproval, activeVideoJob, failedVideoJob])
+        let snapshot = SharedStore.makeWidgetSnapshot(from: state)
+        #expect(snapshot.pendingApprovalsCount == 2)
+        #expect(snapshot.pendingApprovals.map(\.id).contains("act_rendering_video") == false)
+        #expect(snapshot.pendingApprovals.map(\.id).contains("act_wait_video") == true)
+
+        // Apply artifact metadata from standalone brief video report
+        let briefVideoReport = WhitePaperReport(
+            id: WhitePaperReport.briefVideoReportId(for: activeVideoJob.id),
+            actionItemId: activeVideoJob.id,
+            query: activeVideoJob.title,
+            title: "Climate Tech 2026 Video",
+            style: .editorial,
+            status: .completed,
+            videoStatus: .completed,
+            videoProgress: 100,
+            videoMode: .cinematic,
+            videoAspectRatio: .portrait,
+            videoNarrationFormat: .twoHost,
+            videoBurnCaptions: true,
+            videoThemeId: "eclipse_dark",
+            videoAssetId: "vid_asset_2",
+            videoDurationSeconds: 82,
+            videoDriveUrl: "https://drive.google.com/file/d/climate_vid/view",
+            videoVariants: [
+                VideoVariant(
+                    id: "vv_a",
+                    assetId: "vid_asset_1",
+                    mode: .explainer,
+                    aspectRatio: .landscape,
+                    narrationFormat: .twoHost,
+                    burnCaptions: true,
+                    style: .editorial,
+                    visualThemeId: "editorial_magazine",
+                    visualThemeName: "Editorial Magazine",
+                    title: "Explainer Cut",
+                    durationSeconds: 70
+                ),
+                VideoVariant(
+                    id: "vv_b",
+                    assetId: "vid_asset_2",
+                    mode: .cinematic,
+                    aspectRatio: .portrait,
+                    narrationFormat: .twoHost,
+                    burnCaptions: true,
+                    style: .editorial,
+                    visualThemeId: "eclipse_dark",
+                    visualThemeName: "Eclipse Dark",
+                    title: "Veo Reel Cut",
+                    durationSeconds: 82
+                ),
+            ]
+        )
+
+        var mirrored = activeVideoJob
+        mirrored.applyArtifactMetadata(from: briefVideoReport, isStandaloneBrief: true)
+        #expect(mirrored.hasCompletedVideo == true)
+        #expect(mirrored.isGeneratingVideo == false)
+        #expect(mirrored.isAnyBackgroundJobActive == false)
+        #expect(mirrored.videoProgress == 100)
+        #expect(mirrored.videoMode == .cinematic)
+        #expect(mirrored.videoDurationSeconds == 82)
+        #expect(mirrored.videoDriveUrl == "https://drive.google.com/file/d/climate_vid/view")
+        #expect(mirrored.videoVariantCount == 2)
+        #expect(mirrored.hasAnyRenderedArtifacts == true)
+
+        // ResearchArtifactSummary resolution (online with briefVideoReport + offline from ActionItem)
+        let onlineSummary = ResearchArtifactSummary.resolve(item: mirrored, briefVideoReport: briefVideoReport)
+        #expect(onlineSummary.hasVideo == true)
+        #expect(onlineSummary.hasCompletedVideo == true)
+        #expect(onlineSummary.isVideoInProgress == false)
+        #expect(onlineSummary.videoProgress == 100)
+        #expect(onlineSummary.videoMode == .cinematic)
+        #expect(onlineSummary.videoDurationSeconds == 82)
+        #expect(onlineSummary.formattedVideoDuration == "1:22")
+        #expect(onlineSummary.videoDriveUrl == "https://drive.google.com/file/d/climate_vid/view")
+        #expect(onlineSummary.videoReportId == briefVideoReport.id)
+        #expect(onlineSummary.videoVariantCount == 2)
+        #expect(onlineSummary.hasAnyArtifacts == true)
+        #expect(onlineSummary.artifactBadgeCount == 1)
+        #expect(onlineSummary.matchesSearchQuery("video") == true)
+        #expect(onlineSummary.matchesSearchQuery("cinematic mp4") == true)
+        #expect(onlineSummary.matchesSearchQuery("slides") == false)
+
+        let offlineSummary = ResearchArtifactSummary.resolve(item: mirrored)
+        #expect(offlineSummary.hasVideo == true)
+        #expect(offlineSummary.videoVariantCount == 2)
+        #expect(offlineSummary.videoMode == .cinematic)
+
+        let inProgressSummary = ResearchArtifactSummary.resolve(item: activeVideoJob)
+        #expect(inProgressSummary.hasVideo == false)
+        #expect(inProgressSummary.isVideoInProgress == true)
+        #expect(inProgressSummary.videoProgress == 58)
+        #expect(inProgressSummary.artifactBadgeCount == 1)
+        #expect(inProgressSummary.matchesSearchQuery("video") == true)
+
+        mirrored.clearResearchArtifacts()
+        #expect(mirrored.videoStatus == nil)
+        #expect(mirrored.videoProgress == nil)
+        #expect(mirrored.videoMode == nil)
+        #expect(mirrored.videoDurationSeconds == nil)
+        #expect(mirrored.videoDriveUrl == nil)
+        #expect(mirrored.videoVariantCount == nil)
+    }
+
+    @Test("v2.5.0 UserPreferences backward-compatible decoding with and without video defaults")
+    func v250UserPreferencesVideoDefaults() throws {
+        // Legacy payload missing v2.5.0 video keys decodes cleanly
+        let legacyJSON = Data(#"{"autonomyMode":"auto","reportStyle":"editorial","timeZone":"America/New_York"}"#.utf8)
+        let legacy = try JSONDecoder().decode(UserPreferences.self, from: legacyJSON)
+        #expect(legacy.defaultVideoThemeId == nil)
+        #expect(legacy.defaultVideoMode == nil)
+        #expect(legacy.defaultVideoAspectRatio == nil)
+        #expect(legacy.defaultVideoBurnCaptions == nil)
+
+        // Unknown enum values degrade safely to nil instead of throwing
+        let futureJSON = Data(#"{"autonomyMode":"consent","defaultVideoMode":"vr_360","defaultVideoAspectRatio":"ultrawide","defaultVideoBurnCaptions":false,"timeZone":"UTC"}"#.utf8)
+        let future = try JSONDecoder().decode(UserPreferences.self, from: futureJSON)
+        #expect(future.defaultVideoMode == nil)
+        #expect(future.defaultVideoAspectRatio == nil)
+        #expect(future.defaultVideoBurnCaptions == false)
+
+        // Full v2.5.0 video preferences round-trip cleanly
+        let videoPrefs = UserPreferences(
+            defaultVideoThemeId: "eclipse_dark",
+            defaultVideoMode: .cinematic,
+            defaultVideoAspectRatio: .portrait,
+            defaultVideoBurnCaptions: false
+        )
+        let encoded = try JSONEncoder().encode(videoPrefs)
+        let decoded = try JSONDecoder().decode(UserPreferences.self, from: encoded)
+        #expect(decoded.defaultVideoThemeId == "eclipse_dark")
+        #expect(decoded.defaultVideoMode == .cinematic)
+        #expect(decoded.defaultVideoAspectRatio == .portrait)
+        #expect(decoded.defaultVideoBurnCaptions == false)
+    }
+
+    @Test("v2.5.0 MeekerAPIClient supports all 5 Video Studio routes with payloads, query encoding, 180s media timeout, and variant deletion")
+    func apiClientV250VideoStudioRoutes() async throws {
+        final class V250StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var records: [(method: String, pathAndQuery: String, body: String, timeout: TimeInterval)] = []
+
+            static func reset() {
+                lock.lock()
+                defer { lock.unlock() }
+                records = []
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let method = request.httpMethod ?? "GET"
+                let url = request.url ?? URL(string: "https://meeker.example.run.app")!
+                let pathAndQuery = url.absoluteString.replacingOccurrences(of: "https://meeker.example.run.app", with: "")
+                let timeout = request.timeoutInterval
+                var bodyStr = ""
+                if let body = request.httpBody {
+                    bodyStr = String(data: body, encoding: .utf8) ?? ""
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    bodyStr = String(data: data, encoding: .utf8) ?? ""
+                }
+                Self.lock.lock()
+                Self.records.append((method, pathAndQuery, bodyStr, timeout))
+                Self.lock.unlock()
+
+                if url.path.hasSuffix("/video/thumbnail") {
+                    let pngStub = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: pngStub)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if url.path.hasSuffix("/video/media") {
+                    let mp4Stub = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6D, 0x70, 0x34, 0x32])
+                    let headers: [String: String] = url.query != nil
+                        ? ["Content-Type": "video/mp4", "Content-Disposition": #"attachment; filename="quantum-overview.mp4""#]
+                        : ["Content-Type": "video/mp4"]
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: mp4Stub)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if url.path == "/api/research/video" {
+                    let standalonePayload = Data(#"{"ok":true,"item":{"id":"act_vid_standalone","userId":"u1","sessionId":"s1","kind":"searchQuery","title":"Quantum Networking 2026","notes":"Video Overview","status":"pending","requestedArtifact":"video","videoStatus":"queued","videoProgress":5,"videoMode":"cinematic","uncertain":false,"explicitCommand":true,"createdAt":"2026-12-15T03:00:00Z","updatedAt":"2026-12-15T03:00:00Z"},"report":{"id":"wp_vid_act_vid_standalone","userId":"u1","actionItemId":"act_vid_standalone","query":"Quantum Networking 2026","title":"Quantum Networking 2026","abstract":"","markdown":"","sources":[],"assets":[],"style":"technical","engine":"video-studio","status":"completed","stageLabel":"Complete","progressPercent":100,"wordCount":0,"estimatedReadMinutes":1,"videoStatus":"queued","videoProgress":5,"videoMode":"cinematic","videoAspectRatio":"portrait","videoNarrationFormat":"two_host","videoBurnCaptions":true,"createdAt":"2026-12-15T03:00:00Z","updatedAt":"2026-12-15T03:00:00Z"}}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: standalonePayload)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                let reportPayload = Data(##"{"ok":true,"report":{"id":"wp_250","userId":"u1","actionItemId":"act_250","query":"AI Energy Grid","title":"AI Energy Grid","abstract":"Abstract","markdown":"# Grid\nDetails.","sources":[],"assets":[],"style":"consulting","engine":"vertex-adk","status":"completed","stageLabel":"Complete","progressPercent":100,"wordCount":500,"estimatedReadMinutes":2,"videoStatus":"queued","videoProgress":10,"videoMode":"explainer","videoAspectRatio":"landscape","videoNarrationFormat":"narrator","videoBurnCaptions":false,"videoThemeId":"eclipse_dark","createdAt":"2026-12-15T03:00:00Z","updatedAt":"2026-12-15T03:00:00Z"}}"##.utf8)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: reportPayload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        V250StubProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [V250StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", googleAccessToken: "ya29.fake-valid-token", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+
+        func parseJSON(_ raw: String) throws -> [String: Any] {
+            let parsed = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+            return try #require(parsed)
+        }
+
+        // 1. startWhitePaperVideo
+        let fallbackSeed = WhitePaperReport(
+            id: "wp_250",
+            actionItemId: "act_250",
+            query: "AI Energy Grid",
+            title: "AI Energy Grid",
+            abstract: "Abstract",
+            markdown: "# Grid\nSubstantive body.",
+            style: .consulting,
+            status: .completed
+        )
+        let started = try await client.startWhitePaperVideo(
+            reportId: "wp_250",
+            mode: .explainer,
+            aspectRatio: .landscape,
+            narrationFormat: .narrator,
+            burnCaptions: false,
+            style: .consulting,
+            visualTheme: "eclipse_dark",
+            createNewVariant: true,
+            instructions: "Emphasize grid bottlenecks",
+            force: true,
+            fallbackReport: fallbackSeed
+        )
+        #expect(started.id == "wp_250")
+        #expect(started.videoStatus == .queued)
+        #expect(V250StubProtocol.records[0].method == "POST")
+        #expect(V250StubProtocol.records[0].pathAndQuery == "/api/research/reports/wp_250/video")
+        let json1 = try parseJSON(V250StubProtocol.records[0].body)
+        #expect(json1["mode"] as? String == "explainer")
+        #expect(json1["aspectRatio"] as? String == "landscape")
+        #expect(json1["narrationFormat"] as? String == "narrator")
+        #expect(json1["burnCaptions"] as? Bool == false)
+        #expect(json1["style"] as? String == "consulting")
+        #expect(json1["visualTheme"] as? String == "eclipse_dark")
+        #expect(json1["createNewVariant"] as? Bool == true)
+        #expect(json1["instructions"] as? String == "Emphasize grid bottlenecks")
+        #expect(json1["force"] as? Bool == true)
+        #expect(json1["accessToken"] as? String == "ya29.fake-valid-token")
+        let fb1 = try #require(json1["fallbackReport"] as? [String: Any])
+        #expect(fb1["actionItemId"] as? String == "act_250")
+
+        // 2. startStandaloneVideo
+        let standalone = try await client.startStandaloneVideo(
+            query: "Quantum Networking 2026",
+            mode: .cinematic,
+            aspectRatio: .portrait,
+            narrationFormat: .twoHost,
+            burnCaptions: true,
+            style: .technical,
+            visualTheme: "cyber_galactic",
+            actionItemId: "act_vid_standalone",
+            instructions: "Keep under 60 seconds"
+        )
+        #expect(standalone.item.id == "act_vid_standalone")
+        #expect(standalone.item.requestedArtifact == .video)
+        #expect(standalone.report.id == "wp_vid_act_vid_standalone")
+        #expect(V250StubProtocol.records[1].method == "POST")
+        #expect(V250StubProtocol.records[1].pathAndQuery == "/api/research/video")
+        let json2 = try parseJSON(V250StubProtocol.records[1].body)
+        #expect(json2["query"] as? String == "Quantum Networking 2026")
+        #expect(json2["mode"] as? String == "cinematic")
+        #expect(json2["aspectRatio"] as? String == "portrait")
+        #expect(json2["narrationFormat"] as? String == "two_host")
+        #expect(json2["burnCaptions"] as? Bool == true)
+        #expect(json2["style"] as? String == "technical")
+        #expect(json2["visualTheme"] as? String == "cyber_galactic")
+        #expect(json2["actionItemId"] as? String == "act_vid_standalone")
+        #expect(json2["instructions"] as? String == "Keep under 60 seconds")
+
+        // 3. fetchWhitePaperVideoThumbnail (with & without assetId)
+        let thumbWithAsset = try await client.fetchWhitePaperVideoThumbnail(reportId: "wp_250", assetId: "thumb 1&2=3")
+        #expect(thumbWithAsset.count == 8)
+        #expect(V250StubProtocol.records[2].method == "GET")
+        #expect(V250StubProtocol.records[2].pathAndQuery == "/api/research/reports/wp_250/video/thumbnail?assetId=thumb%201%262%3D3")
+
+        let thumbDefault = try await client.fetchWhitePaperVideoThumbnail(reportId: "wp_250")
+        #expect(thumbDefault.count == 8)
+        #expect(V250StubProtocol.records[3].pathAndQuery == "/api/research/reports/wp_250/video/thumbnail")
+
+        // 4. downloadWhitePaperVideo (with & without assetId, 180s timeout, Content-Disposition parsing)
+        let mediaWithAsset = try await client.downloadWhitePaperVideo(reportId: "wp_250", assetId: "vid/var 1")
+        #expect(mediaWithAsset.data.count == 12)
+        #expect(mediaWithAsset.fileName == "quantum-overview.mp4")
+        #expect(V250StubProtocol.records[4].method == "GET")
+        #expect(V250StubProtocol.records[4].pathAndQuery == "/api/research/reports/wp_250/video/media?assetId=vid%2Fvar%201")
+        #expect(V250StubProtocol.records[4].timeout >= 180)
+
+        let mediaDefault = try await client.downloadWhitePaperVideo(reportId: "wp_250")
+        #expect(mediaDefault.data.count == 12)
+        #expect(mediaDefault.fileName == "meeker-video-overview.mp4")
+        #expect(V250StubProtocol.records[5].pathAndQuery == "/api/research/reports/wp_250/video/media")
+
+        // 5. deleteVideoVariant
+        let afterDelete = try await client.deleteVideoVariant(reportId: "wp_250", variantId: "vv/2")
+        #expect(afterDelete.id == "wp_250")
+        #expect(V250StubProtocol.records[6].method == "DELETE")
+        #expect(V250StubProtocol.records[6].pathAndQuery == "/api/research/reports/wp_250/video/variants/vv%2F2")
+    }
 }

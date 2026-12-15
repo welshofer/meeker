@@ -353,10 +353,27 @@ struct TodayInboxView: View {
                     initialKind: bucket == .research ? .searchQuery : (bucket == .events ? .calendarEvent : .task),
                     reminderLists: model.appleRemindersAuthorized ? model.appleReminderLists : [],
                     defaultReminderListId: (reminderListScope != "today" && reminderListScope != "all") ? reminderListScope : nil,
-                    defaultInfographicOrientation: model.preferences.defaultInfographicOrientation
-                ) { kind, title, notes, dueDate, start, end, allDay, approveNow, priority, tags, directAppleListId, researchOutput, infographicOrientation in
+                    defaultInfographicOrientation: model.preferences.defaultInfographicOrientation,
+                    defaultVideoMode: model.preferences.defaultVideoMode ?? .explainer,
+                    defaultVideoAspectRatio: model.preferences.defaultVideoAspectRatio ?? .landscape
+                ) { kind, title, notes, dueDate, start, end, allDay, approveNow, priority, tags, directAppleListId, researchOutput, infographicOrientation, videoMode, videoAspectRatio in
                     Task {
-                        if kind == .searchQuery && researchOutput == .infographic {
+                        if kind == .searchQuery && researchOutput == .video {
+                            bucket = .research
+                            do {
+                                let trimmedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                _ = try await model.startStandaloneVideo(
+                                    query: title,
+                                    mode: videoMode,
+                                    aspectRatio: videoAspectRatio,
+                                    burnCaptions: model.preferences.defaultVideoBurnCaptions ?? false,
+                                    visualTheme: model.preferences.defaultVideoThemeId,
+                                    instructions: (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
+                                )
+                            } catch {
+                                model.showToast("Video Overview failed: \(error.localizedDescription)")
+                            }
+                        } else if kind == .searchQuery && researchOutput == .infographic {
                             bucket = .research
                             do {
                                 let trimmedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1304,8 +1321,18 @@ private enum QuickResearchOutput: String, CaseIterable, Identifiable {
     case brief = "Brief"
     case sheet = "Sheet"
     case infographic = "Infographic"
+    case video = "Video"
 
     var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .brief: return "Research Brief"
+        case .sheet: return "Google Sheet"
+        case .infographic: return "Infographic"
+        case .video: return "Video Overview"
+        }
+    }
 }
 
 private struct QuickAddActionSheet: View {
@@ -1322,22 +1349,28 @@ private struct QuickAddActionSheet: View {
     @State private var approveImmediately: Bool = true
     @State private var researchOutput: QuickResearchOutput = .brief
     @State private var infographicOrientation: InfographicOrientation
+    @State private var videoMode: VideoProductionMode
+    @State private var videoAspectRatio: VideoAspectRatio
     @State private var directAppleListId: String
 
-    let onSave: (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, QuickResearchOutput, InfographicOrientation) -> Void
+    let onSave: (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, QuickResearchOutput, InfographicOrientation, VideoProductionMode, VideoAspectRatio) -> Void
 
     init(
         initialKind: ActionItemKind = .task,
         reminderLists: [AppleReminderList] = [],
         defaultReminderListId: String? = nil,
         defaultInfographicOrientation: InfographicOrientation = .portrait,
-        onSave: @escaping (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, QuickResearchOutput, InfographicOrientation) -> Void
+        defaultVideoMode: VideoProductionMode = .explainer,
+        defaultVideoAspectRatio: VideoAspectRatio = .landscape,
+        onSave: @escaping (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, QuickResearchOutput, InfographicOrientation, VideoProductionMode, VideoAspectRatio) -> Void
     ) {
         self.reminderLists = reminderLists
         self.onSave = onSave
         _kind = State(initialValue: initialKind)
         _directAppleListId = State(initialValue: defaultReminderListId ?? "")
         _infographicOrientation = State(initialValue: defaultInfographicOrientation)
+        _videoMode = State(initialValue: defaultVideoMode)
+        _videoAspectRatio = State(initialValue: defaultVideoAspectRatio)
     }
 
     private var smartParsed: ParsedQuickAdd {
@@ -1352,12 +1385,16 @@ private struct QuickAddActionSheet: View {
         case .brief: return "Question to research"
         case .sheet: return "Topic or dataset for Google Sheet"
         case .infographic: return "Topic for grounded infographic"
+        case .video: return "Topic for narrated Video Overview"
         }
     }
 
     private var notesPlaceholder: String {
         if kind == .searchQuery && researchOutput == .infographic {
             return "Visual direction or focus (optional)"
+        }
+        if kind == .searchQuery && researchOutput == .video {
+            return "Script direction, tone, or focus (optional)"
         }
         return "Notes (optional)"
     }
@@ -1462,6 +1499,25 @@ private struct QuickAddActionSheet: View {
                                 .pickerStyle(.segmented)
                             }
                             .padding(.vertical, 2)
+                        } else if researchOutput == .video {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label("Video Overview", systemImage: "film.stack")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color(red: 0.78, green: 0.22, blue: 0.44))
+                                Picker("Mode", selection: $videoMode) {
+                                    ForEach(VideoProductionMode.allCases) { mode in
+                                        Text(mode.shortName).tag(mode)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                Picker("Aspect Ratio", selection: $videoAspectRatio) {
+                                    ForEach(VideoAspectRatio.allCases) { ratio in
+                                        Text(ratio.displayName).tag(ratio)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                            }
+                            .padding(.vertical, 2)
                         } else if researchOutput == .sheet {
                             Label("Build multi-tab Google Sheet from grounded data", systemImage: "tablecells.fill")
                                 .font(.caption.weight(.medium))
@@ -1472,11 +1528,13 @@ private struct QuickAddActionSheet: View {
                     } footer: {
                         switch researchOutput {
                         case .brief:
-                            Text("Runs a grounded Gemini Search brief that you can upgrade to a White Paper, Slides, Sheet, or Infographic.")
+                            Text("Runs a grounded Gemini Search brief that you can upgrade to a White Paper, Slides, Sheet, Infographic, or Video Overview.")
                         case .sheet:
                             Text("Researches live facts with Google Search and builds a multi-tab Google Sheet with live formulas.")
                         case .infographic:
                             Text("Researches verified facts with Google Search and renders a publication-grade \(infographicOrientation.displayName) visual.")
+                        case .video:
+                            Text("Researches verified facts with Google Search and produces a narrated \(videoMode.displayName) \(videoAspectRatio.shortName) MP4 video overview.")
                         }
                     }
                 }
@@ -1519,7 +1577,9 @@ private struct QuickAddActionSheet: View {
                             parsed.tags.isEmpty ? nil : parsed.tags,
                             directAppleListId.isEmpty ? nil : directAppleListId,
                             researchOutput,
-                            infographicOrientation
+                            infographicOrientation,
+                            videoMode,
+                            videoAspectRatio
                         )
                         dismiss()
                     }

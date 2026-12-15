@@ -881,6 +881,197 @@ public struct MeekerAPIClient: Sendable {
         try await fetchWhitePaperInfographicImage(reportId: reportId, assetId: assetId)
     }
 
+    // MARK: - Video Studio
+
+    /// Starts (or fetches existing) async Video Studio job turning a White Paper or Research Brief
+    /// into a narrated 16:9 or 9:16 explainer or Veo cinematic MP4 video overview.
+    public func startWhitePaperVideo(
+        reportId: String,
+        mode: VideoProductionMode? = nil,
+        aspectRatio: VideoAspectRatio? = nil,
+        narrationFormat: VideoNarrationFormat? = nil,
+        burnCaptions: Bool? = nil,
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        createNewVariant: Bool? = nil,
+        instructions: String? = nil,
+        force: Bool = false,
+        fallbackReport: WhitePaperReport? = nil
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let mode: String?
+            let aspectRatio: String?
+            let narrationFormat: String?
+            let burnCaptions: Bool?
+            let style: String?
+            let visualTheme: String?
+            let createNewVariant: Bool?
+            let instructions: String?
+            let accessToken: String?
+            let force: Bool
+            let fallbackReport: FallbackWhitePaperPayload?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let body = try JSONEncoder().encode(
+            Req(
+                mode: mode?.rawValue,
+                aspectRatio: aspectRatio?.rawValue,
+                narrationFormat: narrationFormat?.rawValue,
+                burnCaptions: burnCaptions,
+                style: style?.rawValue,
+                visualTheme: cleanOptionalString(visualTheme),
+                createNewVariant: createNewVariant,
+                instructions: cleanOptionalString(instructions),
+                accessToken: sanitizedGoogleAccessToken,
+                force: force,
+                fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/video",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
+    /// Starts a standalone grounded research + Video Studio job for any topic or research action item.
+    public func startStandaloneVideo(
+        query: String,
+        mode: VideoProductionMode? = nil,
+        aspectRatio: VideoAspectRatio? = nil,
+        narrationFormat: VideoNarrationFormat? = nil,
+        burnCaptions: Bool? = nil,
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        actionItemId: String? = nil,
+        instructions: String? = nil
+    ) async throws -> StandaloneVideoResponse {
+        struct Req: Encodable {
+            let query: String
+            let mode: String?
+            let aspectRatio: String?
+            let narrationFormat: String?
+            let burnCaptions: Bool?
+            let style: String?
+            let visualTheme: String?
+            let actionItemId: String?
+            let instructions: String?
+            let accessToken: String?
+        }
+        let body = try JSONEncoder().encode(
+            Req(
+                query: query,
+                mode: mode?.rawValue,
+                aspectRatio: aspectRatio?.rawValue,
+                narrationFormat: narrationFormat?.rawValue,
+                burnCaptions: burnCaptions,
+                style: style?.rawValue,
+                visualTheme: cleanOptionalString(visualTheme),
+                actionItemId: cleanOptionalString(actionItemId),
+                instructions: cleanOptionalString(instructions),
+                accessToken: sanitizedGoogleAccessToken
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/video",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: StandaloneVideoResponse.self)
+    }
+
+    /// Fetches the rendered video poster thumbnail image (PNG/JPEG/WebP) with standard authenticated headers.
+    public func fetchWhitePaperVideoThumbnail(
+        reportId: String,
+        assetId: String? = nil
+    ) async throws -> Data {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/video/thumbnail"
+        if let cleanAssetId = cleanOptionalString(assetId) {
+            path += "?assetId=\(encodeQueryValue(cleanAssetId))"
+        }
+        var req = try makeRequest(
+            path: path,
+            timeout: 45
+        )
+        req.setValue("image/*, application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
+        if http.statusCode == 429 {
+            let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
+            let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+            let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
+            let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
+            throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+        }
+        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
+            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
+                ?? "Could not load video thumbnail"
+            throw MeekerAPIError.httpError(http.statusCode, msg)
+        }
+        return data
+    }
+
+    /// Downloads the rendered MP4 video binary for local AVPlayer playback, Photos save, or sharing.
+    public func downloadWhitePaperVideo(
+        reportId: String,
+        assetId: String? = nil
+    ) async throws -> (data: Data, fileName: String) {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/video/media"
+        if let cleanAssetId = cleanOptionalString(assetId) {
+            path += "?assetId=\(encodeQueryValue(cleanAssetId))"
+        }
+        var req = try makeRequest(
+            path: path,
+            timeout: 180
+        )
+        req.setValue("video/mp4, application/octet-stream, application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
+        if http.statusCode == 429 {
+            let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
+            let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+            let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
+            let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
+            throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+        }
+        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
+            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
+                ?? "Could not download video"
+            throw MeekerAPIError.httpError(http.statusCode, msg)
+        }
+        let disposition = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        var fileName = "meeker-video-overview.mp4"
+        if let range = disposition.range(of: #"filename="([^"]+)""#, options: .regularExpression) {
+            let matched = String(disposition[range])
+            let stripped = matched
+                .replacingOccurrences(of: "filename=\"", with: "")
+                .replacingOccurrences(of: "\"", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty { fileName = stripped }
+        }
+        return (data: data, fileName: fileName)
+    }
+
+    /// Deletes a specific video gallery variant from a report and returns the updated `WhitePaperReport`.
+    public func deleteVideoVariant(
+        reportId: String,
+        variantId: String
+    ) async throws -> WhitePaperReport {
+        struct Res: Decodable {
+            let ok: Bool?
+            let report: WhitePaperReport
+        }
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/video/variants/\(encodePathSegment(variantId))",
+            method: "DELETE",
+            timeout: 30
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
     /// Surgically refines an existing Google Sheet in-place from voice/text instructions.
     public func refineWhitePaperGoogleSheet(
         reportId: String,
@@ -1485,6 +1676,18 @@ public struct WhitePaperStartResponse: Codable, Sendable {
     public var ok: Bool?
     public var report: WhitePaperReport
     public var item: ActionItem?
+}
+
+public struct StandaloneVideoResponse: Codable, Sendable {
+    public var ok: Bool?
+    public var item: ActionItem
+    public var report: WhitePaperReport
+
+    public init(ok: Bool? = true, item: ActionItem, report: WhitePaperReport) {
+        self.ok = ok
+        self.item = item
+        self.report = report
+    }
 }
 
 public struct WhitePaperAssetMutationResponse: Codable, Sendable {

@@ -32,6 +32,14 @@ import {
   startStandaloneInfographic,
   startWhitePaperInfographic,
 } from "./infographic-studio";
+import {
+  briefVideoReportIdForItem,
+  normalizeVideoAspectRatio,
+  normalizeVideoNarrationFormat,
+  normalizeVideoProductionMode,
+  startStandaloneVideo,
+  startWhitePaperVideo,
+} from "./video-studio";
 import { emitUserSyncEvent } from "./sync-events";
 import { extractUniqueGroundingSources, refineWhitePaperJob, resolveGroundingSources, startWhitePaperJob } from "./whitepaper";
 import {
@@ -613,6 +621,51 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       required: ["instructions"],
     },
   },
+  {
+    name: "create_video_overview",
+    description:
+      "Create a 1080p MP4 Video Overview from an existing White Paper / Research Brief OR from scratch using live Google Search research — either fast NotebookLM-style Explainer mode (illustrated slides, SVG data charts, 2-Host or Narrator Gemini TTS) OR Cinematic Hybrid mode (Vertex AI Veo 3.1 living motion clips + themed data plates), in 16:9 Landscape or 9:16 Portrait across 20 visual themes, with embedded toggleable soft closed captions (optional burn-in captions) and optional backup to 'Meeker Videos' in Google Drive.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic_query: {
+          type: Type.STRING,
+          description: "Topic for the video overview (e.g. 'The Six Unsolved Millennium Prize Problems') OR keyword matching an existing research report (or 'latest').",
+        },
+        mode: {
+          type: Type.STRING,
+          description: "Optional production mode: 'explainer' (fast NotebookLM-style illustrated video, default) or 'cinematic' (hybrid Vertex AI Veo 3.1 living motion clips + data plates).",
+        },
+        aspect_ratio: {
+          type: Type.STRING,
+          description: "Optional aspect ratio: 'landscape' (16:9 1920x1080, default) or 'portrait' (9:16 1080x1920 vertical).",
+        },
+        narration_format: {
+          type: Type.STRING,
+          description: "Optional narration format: 'two_host' (2-Host conversational dialogue) or 'narrator' (single authoritative narrator).",
+        },
+        visual_theme: {
+          type: Type.STRING,
+          description:
+            "Optional curated visual theme ID (20 options), e.g. 'editorial_magazine', 'eclipse_dark', 'swiss_modernism', 'cyber_galactic', 'vesper_luxe', 'vintage_blueprint', 'risograph_print', 'data_dashboard'.",
+        },
+        burn_captions: {
+          type: Type.BOOLEAN,
+          description: "Optional boolean: false (default) produces clean video with toggleable native closed-caption (CC) track; true additionally burns captions directly into the video frames.",
+        },
+        create_new_variant: {
+          type: Type.BOOLEAN,
+          description: "Set true to add an additional styled/mode video variant alongside previously rendered videos (defaults to preserving prior renders).",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Optional specific angle, emphasis, audience, or pacing instructions.",
+        },
+      },
+      required: ["topic_query"],
+    },
+  },
 ];
 
 export interface DeviceReminderSummary {
@@ -1069,6 +1122,7 @@ export function buildLiveSystemInstruction(opts: {
     "- GOOGLE SLIDES STUDIO: Whenever the user asks to create a Google Slides deck or presentation — either from an existing research paper OR from scratch on a brand-new topic (including custom slide counts like 25 slides, target audience, tone, and speaker notes) — call `create_google_slides_deck` immediately with `topic_query`, `slide_count`, `audience`, and `instructions`. Confirm receipt aloud and reassure them it is saved in Today → Research and safe to leave the conversation.",
     "- GOOGLE SHEETS STUDIO: Whenever the user asks you to find data and create a Google Sheet / spreadsheet / comparison table (or turn an existing research report into a spreadsheet), call `create_google_sheet` immediately. As soon as it returns `status: \"queued\"`, confirm receipt aloud in 1–2 crisp sentences, tell them it is already saved in Today → Research and will file into 'Meeker Sheets' in Google Drive, and reassure them they can leave the conversation or close the app.",
     "- INFOGRAPHIC STUDIO (PORTRAIT 3:4 OR LANDSCAPE 16:9): Whenever the user asks for an infographic or visual one-page poster (portrait/vertical or landscape/widescreen), call `create_infographic` immediately with `topic_query`, `orientation`, and any `instructions`. To revise or flip an existing infographic between Portrait and Landscape, call `refine_infographic`. Confirm aloud that it's queued in Today → Research and safe to leave the conversation.",
+    "- VIDEO STUDIO (EXPLAINER OR CINEMATIC VEO 3.1 HYBRID): Whenever the user asks to turn a research paper into a video, make a video overview, explainer video, or cinematic Veo video (16:9 landscape or 9:16 portrait, 2-host dialogue or single narrator, clean video with toggleable CC by default or burned-in captions), call `create_video_overview` immediately with `topic_query`, `mode`, `aspect_ratio`, `narration_format`, `visual_theme`, `burn_captions`, and any `instructions`. Confirm receipt aloud and reassure them it is rendering in the background in Today → Research and safe to leave the app.",
     "- ITERATIVE REFINEMENT (SLIDES / SHEETS / WHITE PAPERS / INFOGRAPHICS): Whenever the user asks to tweak, improve, expand, add a slide/column/section, or change the tone of an EXISTING Google Slides deck, Google Sheet, White Paper, or Infographic (e.g. 'make slide 12 more visual', 'add a 2027 forecast column to my EV sheet', 'add a nuclear fusion section to my paper', 'switch my infographic to landscape'), call `refine_google_slides`, `refine_google_sheet`, `refine_white_paper`, or `refine_infographic` immediately! Confirm aloud that Meeker is updating it in place and it's safe to close the app.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
@@ -1155,6 +1209,8 @@ interface LiveToolContext {
   startInfographicJob?: typeof startWhitePaperInfographic;
   startStandaloneInfographicJob?: typeof startStandaloneInfographic;
   refineInfographicJob?: typeof refineWhitePaperInfographic;
+  startVideoJob?: typeof startWhitePaperVideo;
+  startStandaloneVideoJob?: typeof startStandaloneVideo;
   runGroundedResearch?: (
     query: string,
     depth: ResearchDepth,
@@ -2473,6 +2529,180 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "create_video_overview") {
+    const rawTopic = String(args.topic_query || args.query || args.topic || "").trim();
+    if (!rawTopic) {
+      return { error: "Missing topic_query for video overview." };
+    }
+    const mode = normalizeVideoProductionMode(
+      typeof args.mode === "string" && args.mode.trim() ? args.mode : ctx.prefs.defaultVideoMode,
+    );
+    const aspectRatio = normalizeVideoAspectRatio(
+      typeof args.aspect_ratio === "string" && args.aspect_ratio.trim()
+        ? args.aspect_ratio
+        : ctx.prefs.defaultVideoAspectRatio,
+    );
+    const narrationFormat = normalizeVideoNarrationFormat(
+      typeof args.narration_format === "string" && args.narration_format.trim()
+        ? args.narration_format
+        : undefined,
+      mode,
+    );
+    const burnCaptions = typeof args.burn_captions === "boolean"
+      ? args.burn_captions
+      : (ctx.prefs.defaultVideoBurnCaptions ?? false);
+    const requestedStyle: ReportStyle = normalizeReportStyle(ctx.prefs.reportStyle);
+    const requestedVisualTheme = normalizeVisualThemeId(
+      typeof args.visual_theme === "string" && args.visual_theme.trim()
+        ? args.visual_theme.trim()
+        : ctx.prefs.defaultVideoThemeId,
+    );
+    const createNewVariant = args.create_new_variant !== false;
+    const resolvedTheme = resolveVisualTheme(requestedVisualTheme, requestedStyle);
+    const instructions = typeof args.instructions === "string" && args.instructions.trim()
+      ? args.instructions.trim().slice(0, 900)
+      : undefined;
+    const token = ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined;
+
+    const wantLatest = /^(latest|recent|last|newest|most recent)(\s+(paper|white\s*paper|report|research|brief))?$/i.test(rawTopic);
+    const needle = rawTopic.toLowerCase();
+    const [reports, searchItems] = await Promise.all([
+      ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []),
+      ctx.store.listActionItems(ctx.userId, { kind: "searchQuery" }).catch(() => []),
+    ]);
+    const completedReports = reports
+      .filter(r => r.status === "completed" && (r.markdown || "").trim().length > 60)
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    const matchedReport = wantLatest
+      ? completedReports[0]
+      : completedReports.find(r => `${r.title} ${r.query}`.toLowerCase().includes(needle));
+    const activeResearch = searchItems
+      .filter(i => i.status !== "dismissed" && i.status !== "undone" && Boolean((i.detailedAnswer || i.condensedAnswer || "").trim()))
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    const matchedItem = !matchedReport
+      ? (wantLatest ? activeResearch[0] : activeResearch.find(i => i.title.toLowerCase().includes(needle)))
+      : undefined;
+
+    const modeLabel = mode === "cinematic" ? "Cinematic Veo 3.1" : "Explainer";
+    const ratioLabel = aspectRatio === "portrait" ? "9:16 portrait" : "16:9 landscape";
+
+    if (matchedReport || matchedItem) {
+      const runner = ctx.startVideoJob || startWhitePaperVideo;
+      const queued = matchedReport
+        ? await runner({
+            store: ctx.store,
+            userId: ctx.userId,
+            reportId: matchedReport.id,
+            mode,
+            aspectRatio,
+            narrationFormat,
+            burnCaptions,
+            style: requestedStyle,
+            visualTheme: requestedVisualTheme,
+            voiceName: ctx.prefs.voiceName,
+            createNewVariant,
+            googleAccessToken: token,
+            brandKit: ctx.prefs.brandKit,
+            instructions,
+            force: true,
+          })
+        : await runner({
+            store: ctx.store,
+            userId: ctx.userId,
+            reportId: briefVideoReportIdForItem(matchedItem!.id),
+            mode,
+            aspectRatio,
+            narrationFormat,
+            burnCaptions,
+            style: requestedStyle,
+            visualTheme: requestedVisualTheme,
+            voiceName: ctx.prefs.voiceName,
+            createNewVariant,
+            googleAccessToken: token,
+            brandKit: ctx.prefs.brandKit,
+            instructions,
+            force: true,
+            fallbackReport: {
+              actionItemId: matchedItem!.id,
+              query: matchedItem!.title,
+              title: matchedItem!.title,
+              abstract: matchedItem!.condensedAnswer || matchedItem!.title,
+              markdown: [matchedItem!.condensedAnswer, matchedItem!.detailedAnswer].filter(Boolean).join("\n\n"),
+              sources: matchedItem!.sources || [],
+              style: requestedStyle,
+            },
+          });
+      return {
+        status: "queued",
+        mode: "existing_report_video",
+        videoMode: mode,
+        aspectRatio,
+        narrationFormat,
+        burnCaptions,
+        reportId: queued.id,
+        visualTheme: resolvedTheme.id,
+        title: queued.title,
+        safeToLeave: true,
+        message: `Queued your ${resolvedTheme.name} ${modeLabel} video (${ratioLabel}) for "${queued.title}". It's rendering in the background with toggleable closed captions and will appear in Today → Research when ready — safe to leave anytime.`,
+      };
+    }
+
+    const actionId = `act_live_vid_${crypto.randomUUID().slice(0, 8)}`;
+    const initialAction: ActionItemRecord = {
+      id: actionId,
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      kind: "searchQuery",
+      title: rawTopic,
+      notes: `${modeLabel} Video (${ratioLabel})`,
+      status: "pending",
+      requestedArtifact: "video",
+      deliverableInstructions: instructions,
+      videoStatus: "researching",
+      videoProgress: 5,
+      videoMode: mode,
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await ctx.store.upsertActionItem(initialAction);
+    ctx.touchedActionIds.add(initialAction.id);
+    ctx.emitToClient({ type: "action_upsert", item: initialAction });
+    emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: initialAction });
+
+    const standaloneRunner = ctx.startStandaloneVideoJob || startStandaloneVideo;
+    const queued = await standaloneRunner({
+      store: ctx.store,
+      userId: ctx.userId,
+      query: rawTopic,
+      mode,
+      aspectRatio,
+      narrationFormat,
+      burnCaptions,
+      style: requestedStyle,
+      visualTheme: requestedVisualTheme,
+      voiceName: ctx.prefs.voiceName,
+      actionItemId: actionId,
+      googleAccessToken: token,
+      brandKit: ctx.prefs.brandKit,
+      instructions,
+    });
+    return {
+      status: "queued",
+      mode: "standalone_video",
+      videoMode: mode,
+      aspectRatio,
+      narrationFormat,
+      burnCaptions,
+      id: actionId,
+      reportId: queued.id,
+      title: rawTopic,
+      safeToLeave: true,
+      message: `Video assignment received for "${rawTopic}" (${modeLabel}, ${ratioLabel}). Meeker is researching and rendering your 1080p video in the background right now — feel free to keep chatting or leave the app, and it will appear in Today → Research.`,
+    };
+  }
+
   return { error: `Unknown tool: ${name}` };
 }
 
@@ -3166,7 +3396,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 20);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 21);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
@@ -3725,6 +3955,60 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(infoRefined.status, "queued");
     assert.equal(infoRefined.mode, "refine_infographic");
     assert.equal(infoRefined.orientation, "portrait");
+
+    // Verify create_video_overview (standalone cinematic Veo 3.1) Live tool
+    const videoCreated = await executeLiveToolCall(
+      "create_video_overview",
+      {
+        topic_query: "Six Unsolved Millennium Prize Problems",
+        mode: "cinematic",
+        aspect_ratio: "landscape",
+        narration_format: "narrator",
+        visual_theme: "eclipse_dark",
+        burn_captions: false,
+      },
+      {
+        ...ctx,
+        startStandaloneVideoJob: async opts => {
+          assert.equal(opts.mode, "cinematic");
+          assert.equal(opts.aspectRatio, "landscape");
+          assert.equal(opts.narrationFormat, "narrator");
+          assert.equal(opts.burnCaptions, false);
+          assert.equal(opts.visualTheme, "eclipse_dark");
+          const rep: any = {
+            id: briefVideoReportIdForItem(opts.actionItemId || "act_vid"),
+            userId: opts.userId,
+            actionItemId: opts.actionItemId || "act_vid",
+            query: opts.query,
+            title: opts.query,
+            abstract: "",
+            markdown: "",
+            sources: [],
+            assets: [],
+            style: "editorial",
+            engine: "video-studio",
+            status: "completed",
+            stageLabel: "Complete",
+            progressPercent: 100,
+            wordCount: 0,
+            estimatedReadMinutes: 1,
+            videoStatus: "completed",
+            videoMode: "cinematic",
+            videoAspectRatio: "landscape",
+            videoNarrationFormat: "narrator",
+            videoAssetId: "video-v1",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          await store.upsertWhitePaperReport(rep);
+          return rep;
+        },
+      },
+    );
+    assert.equal(videoCreated.status, "queued");
+    assert.equal(videoCreated.mode, "standalone_video");
+    assert.equal(videoCreated.videoMode, "cinematic");
+    assert.equal(videoCreated.burnCaptions, false);
 
     console.log("live-companion.ts: all checks passed!");
   })();

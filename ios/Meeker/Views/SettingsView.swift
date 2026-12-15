@@ -373,6 +373,54 @@ struct SettingsView: View {
                     defaultThemeRow(for: .infographic)
                     defaultThemeRow(for: .slides)
                     defaultThemeRow(for: .googleDocs)
+                    defaultThemeRow(for: .video)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label("Video Mode", systemImage: (model.preferences.defaultVideoMode ?? .explainer).iconName)
+                            Spacer()
+                            Picker("Video Mode", selection: Binding(
+                                get: { model.preferences.defaultVideoMode ?? .explainer },
+                                set: { mode in model.updatePreferences { $0.defaultVideoMode = mode } }
+                            )) {
+                                ForEach(VideoProductionMode.allCases) { mode in
+                                    Text(mode.shortName).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: 190)
+                        }
+                        Text((model.preferences.defaultVideoMode ?? .explainer).tagline)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack {
+                        Label("Video Aspect Ratio", systemImage: (model.preferences.defaultVideoAspectRatio ?? .landscape).iconName)
+                        Spacer()
+                        Picker("Video Aspect Ratio", selection: Binding(
+                            get: { model.preferences.defaultVideoAspectRatio ?? .landscape },
+                            set: { ratio in model.updatePreferences { $0.defaultVideoAspectRatio = ratio } }
+                        )) {
+                            ForEach(VideoAspectRatio.allCases) { ratio in
+                                Text(ratio.shortName).tag(ratio)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 150)
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { model.preferences.defaultVideoBurnCaptions ?? false },
+                        set: { burn in model.updatePreferences { $0.defaultVideoBurnCaptions = burn } }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Burn-in Captions")
+                            Text("Clean video with toggleable CC track by default")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
 
                     Toggle(isOn: Binding(
                         get: { model.preferences.enableCompletionNotifications },
@@ -391,7 +439,7 @@ struct SettingsView: View {
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Completion Notifications")
-                            Text("Alert when White Papers, Slides, Sheets, Infographics, and Audio finish")
+                            Text("Alert when White Papers, Slides, Sheets, Infographics, Videos, and Audio finish")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -671,6 +719,7 @@ struct SettingsView: View {
         case infographic
         case slides
         case googleDocs
+        case video
 
         var id: String { rawValue }
 
@@ -679,6 +728,7 @@ struct SettingsView: View {
             case .infographic: return "Infographic Theme"
             case .slides: return "Google Slides Theme"
             case .googleDocs: return "Google Docs Theme"
+            case .video: return "Video Theme"
             }
         }
 
@@ -687,6 +737,7 @@ struct SettingsView: View {
             case .infographic: return "rectangle.3.group.fill"
             case .slides: return "rectangle.on.rectangle.angled"
             case .googleDocs: return "doc.richtext.fill"
+            case .video: return "film.stack"
             }
         }
 
@@ -695,6 +746,7 @@ struct SettingsView: View {
             case .infographic: return MeekerTheme.amber
             case .slides: return MeekerTheme.slidesGold
             case .googleDocs: return MeekerTheme.cobalt
+            case .video: return Color(red: 0.78, green: 0.22, blue: 0.44)
             }
         }
 
@@ -703,6 +755,7 @@ struct SettingsView: View {
             case .infographic: return "Infographic Theme"
             case .slides: return "Google Slides Theme"
             case .googleDocs: return "Google Docs Theme"
+            case .video: return "Video Theme"
             }
         }
 
@@ -711,6 +764,7 @@ struct SettingsView: View {
             case .infographic: return "Default curated palette and visual treatment for new research infographics."
             case .slides: return "Default curated theme applied to new Google Slides decks."
             case .googleDocs: return "Default curated palette and typography applied to exported Google Docs."
+            case .video: return "Default curated palette and visual treatment for new Video Overviews."
             }
         }
     }
@@ -721,6 +775,7 @@ struct SettingsView: View {
         case .infographic: rawId = model.preferences.defaultInfographicThemeId
         case .slides: rawId = model.preferences.defaultSlidesThemeId
         case .googleDocs: rawId = model.preferences.defaultDocThemeId
+        case .video: rawId = model.preferences.defaultVideoThemeId
         }
         return VisualThemePreset.resolve(rawId, fallbackStyle: model.preferences.reportStyle)
     }
@@ -734,6 +789,8 @@ struct SettingsView: View {
                 prefs.defaultSlidesThemeId = theme.id
             case .googleDocs:
                 prefs.defaultDocThemeId = theme.id
+            case .video:
+                prefs.defaultVideoThemeId = theme.id
             }
         }
         MeekerHaptics.lightTap()

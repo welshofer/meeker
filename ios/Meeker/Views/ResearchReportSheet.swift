@@ -247,6 +247,7 @@ struct ResearchReportSheet: View {
     @State private var isStartingGoogleSlides = false
     @State private var isStartingGoogleSheet = false
     @State private var isStartingInfographic = false
+    @State private var isStartingVideo = false
     @State private var isStartingFullAudio = false
     @State private var isDownloadingAudio = false
     @State private var isDownloadingBundle = false
@@ -256,6 +257,7 @@ struct ResearchReportSheet: View {
     @State private var googleSlidesError: String?
     @State private var googleSheetError: String?
     @State private var infographicError: String?
+    @State private var videoError: String?
     @State private var selectedSlidesDeckModeOverride: SlideDeckMode?
     @State private var selectedSlideCountOverride: Int?
     @State private var selectedInfographicOrientationOverride: InfographicOrientation?
@@ -263,6 +265,13 @@ struct ResearchReportSheet: View {
     @State private var selectedSlidesThemeId: String?
     @State private var selectedDocThemeId: String?
     @State private var activeInfographicVariantId: String?
+    @State private var selectedVideoModeOverride: VideoProductionMode?
+    @State private var selectedVideoAspectOverride: VideoAspectRatio?
+    @State private var selectedVideoNarrationOverride: VideoNarrationFormat?
+    @State private var selectedVideoBurnCaptionsOverride: Bool?
+    @State private var selectedVideoThemeId: String?
+    @State private var activeVideoVariantId: String?
+    @State private var videoPlayerPresentation: VideoPlayerPresentation?
     @State private var activeThemePickerTarget: StudioThemePickerTarget?
     @State private var showMultiVariantLightbox = false
     @State private var activeRefineInfographicVariantId: String?
@@ -372,10 +381,17 @@ struct ResearchReportSheet: View {
     }
 
     @inline(never)
+    private func hasVideoReport(for current: ActionItem) -> Bool {
+        if case .some = appModel?.videoReport(for: current) { return true }
+        return false
+    }
+
+    @inline(never)
     private func hasAnyStudioReport(for current: ActionItem) -> Bool {
         if hasSlidesReport(for: current) { return true }
         if hasSheetReport(for: current) { return true }
         if hasInfographicReport(for: current) { return true }
+        if hasVideoReport(for: current) { return true }
         return false
     }
 
@@ -387,12 +403,14 @@ struct ResearchReportSheet: View {
         if current.isGeneratingGoogleSlides || current.hasCompletedGoogleSlides { return true }
         if current.isGeneratingGoogleSheet || current.hasCompletedGoogleSheet { return true }
         if current.isGeneratingInfographic || current.hasCompletedInfographic { return true }
+        if current.isGeneratingVideo || current.hasCompletedVideo { return true }
         if hasAnyStudioReport(for: current) { return true }
         if wpRunning { return false }
         if words >= 40 { return true }
         if current.requestedArtifact == .slides
             || current.requestedArtifact == .sheet
-            || current.requestedArtifact == .infographic {
+            || current.requestedArtifact == .infographic
+            || current.requestedArtifact == .video {
             return true
         }
         return false
@@ -403,6 +421,7 @@ struct ResearchReportSheet: View {
         if current.isGeneratingGoogleSlides || current.hasCompletedGoogleSlides { return true }
         if current.isGeneratingGoogleSheet || current.hasCompletedGoogleSheet { return true }
         if current.isGeneratingInfographic || current.hasCompletedInfographic { return true }
+        if current.isGeneratingVideo || current.hasCompletedVideo { return true }
         if hasAnyStudioReport(for: current) { return true }
         let wpRunning: Bool
         let bodyMd: String
@@ -416,7 +435,8 @@ struct ResearchReportSheet: View {
         if wpRunning { return false }
         if current.requestedArtifact == .slides
             || current.requestedArtifact == .sheet
-            || current.requestedArtifact == .infographic {
+            || current.requestedArtifact == .infographic
+            || current.requestedArtifact == .video {
             return true
         }
         return MarkdownExporter.wordCount(bodyMd) >= 40
@@ -430,8 +450,9 @@ struct ResearchReportSheet: View {
         let slidesPhase = current.isGeneratingGoogleSlides ? "run" : (current.hasCompletedGoogleSlides ? "done" : "none")
         let sheetPhase = current.isGeneratingGoogleSheet ? "run" : (current.hasCompletedGoogleSheet ? "done" : "none")
         let infoPhase = current.isGeneratingInfographic ? "run" : (current.hasCompletedInfographic ? "done" : "none")
+        let videoPhase = current.isGeneratingVideo ? "run" : (current.hasCompletedVideo ? "done" : "none")
         let audioPhase = current.isGeneratingFullAudio ? "run" : (current.hasCompletedFullAudio ? "done" : "none")
-        return "\(current.id)|\(current.whitePaperId ?? "")|\(wpPhase)|\(slidesPhase)|\(sheetPhase)|\(infoPhase)|\(audioPhase)"
+        return "\(current.id)|\(current.whitePaperId ?? "")|\(wpPhase)|\(slidesPhase)|\(sheetPhase)|\(infoPhase)|\(videoPhase)|\(audioPhase)"
     }
 
     @inline(never)
@@ -464,6 +485,18 @@ struct ResearchReportSheet: View {
         hasher.combine(wp.infographicThemeId)
         hasher.combine(wp.infographicVariants?.count ?? 0)
         hasher.combine(wp.infographicVariants?.last?.id)
+        hasher.combine(wp.videoStatus?.rawValue)
+        hasher.combine(wp.videoProgress)
+        hasher.combine(wp.videoStage)
+        hasher.combine(wp.videoMode?.rawValue)
+        hasher.combine(wp.videoAspectRatio?.rawValue)
+        hasher.combine(wp.videoNarrationFormat?.rawValue)
+        hasher.combine(wp.videoBurnCaptions)
+        hasher.combine(wp.videoAssetId)
+        hasher.combine(wp.videoThumbnailAssetId)
+        hasher.combine(wp.videoThemeId)
+        hasher.combine(wp.videoVariants?.count ?? 0)
+        hasher.combine(wp.videoVariants?.last?.id)
         hasher.combine(wp.fullAudioStatus?.rawValue)
         hasher.combine(wp.fullAudioProgress)
         hasher.combine(wp.fullAudioStage)
@@ -512,6 +545,29 @@ struct ResearchReportSheet: View {
             ?? appModel?.infographicImageCache[inf.id]?.count
     }
 
+    @inline(never)
+    private func combineVideoObservation(for current: ActionItem, into hasher: inout Hasher) -> Int? {
+        guard let vid = appModel?.videoReport(for: current) else { return nil }
+        hasher.combine(vid.updatedAt)
+        hasher.combine(vid.videoStatus?.rawValue)
+        hasher.combine(vid.videoProgress)
+        hasher.combine(vid.videoStage)
+        hasher.combine(vid.videoMode?.rawValue)
+        hasher.combine(vid.videoAspectRatio?.rawValue)
+        hasher.combine(vid.videoNarrationFormat?.rawValue)
+        hasher.combine(vid.videoBurnCaptions)
+        hasher.combine(vid.videoAssetId)
+        hasher.combine(vid.videoThumbnailAssetId)
+        hasher.combine(vid.videoThemeId)
+        hasher.combine(vid.videoDurationSeconds)
+        hasher.combine(vid.videoVariants?.count ?? 0)
+        hasher.combine(vid.videoVariants?.last?.id)
+        let thumbAssetId = vid.videoThumbnailAssetId ?? vid.videoAssetId
+        let cacheKey = MeekerAppModel.videoCacheKey(reportId: vid.id, assetId: thumbAssetId)
+        return appModel?.videoThumbnailCache[cacheKey]?.count
+            ?? appModel?.videoThumbnailCache[vid.id]?.count
+    }
+
     /// Touches every reactive live-progress field directly inside `body` so SwiftUI's `@Observable`
     /// tracking always invalidates `ResearchReportSheet` on every progress tick even across
     /// `DuoSplitContainer`'s `@escaping` `GeometryReader` view builders.
@@ -538,6 +594,12 @@ struct ResearchReportSheet: View {
         hasher.combine(current.infographicOrientation?.rawValue)
         hasher.combine(current.infographicDriveUrl)
         hasher.combine(current.infographicVariantCount)
+        hasher.combine(current.videoStatus?.rawValue)
+        hasher.combine(current.videoProgress)
+        hasher.combine(current.videoMode?.rawValue)
+        hasher.combine(current.videoDurationSeconds)
+        hasher.combine(current.videoDriveUrl)
+        hasher.combine(current.videoVariantCount)
         hasher.combine(current.fullAudioStatus?.rawValue)
         hasher.combine(current.fullAudioProgress)
         hasher.combine(current.fullAudioFormat?.rawValue)
@@ -546,8 +608,11 @@ struct ResearchReportSheet: View {
         combineSlidesObservation(for: current, into: &hasher)
         combineSheetObservation(for: current, into: &hasher)
         let infCacheBytes = combineInfographicObservation(for: current, into: &hasher)
+        let vidCacheBytes = combineVideoObservation(for: current, into: &hasher)
         hasher.combine(appModel?.infographicImageCache.count ?? 0)
         hasher.combine(infCacheBytes ?? wpCacheBytes ?? -1)
+        hasher.combine(appModel?.videoThumbnailCache.count ?? 0)
+        hasher.combine(vidCacheBytes ?? -1)
         return hasher.finalize()
     }
 
@@ -679,6 +744,28 @@ struct ResearchReportSheet: View {
     }
 
     @inline(never)
+    private func resolveVideoTheme(reportThemeId: String?, reportStyle: ReportStyle?) -> VisualThemePreset {
+        if let override = selectedVideoThemeId, let preset = VisualThemePreset.find(override) {
+            return preset
+        }
+        if let pref = appModel?.preferences.defaultVideoThemeId, let preset = VisualThemePreset.find(pref) {
+            return preset
+        }
+        if let rTheme = reportThemeId, let preset = VisualThemePreset.find(rTheme) {
+            return preset
+        }
+        return VisualThemePreset.defaultTheme(for: reportStyle ?? activeStyle)
+    }
+
+    @inline(never)
+    private func reportVideoThemeMeta(for current: ActionItem) -> (themeId: String?, style: ReportStyle?) {
+        if let vid = appModel?.videoReport(for: current) {
+            return (vid.videoThemeId, vid.videoStyle ?? vid.style)
+        }
+        return (nil, nil)
+    }
+
+    @inline(never)
     private func reportDocThemeMeta(for current: ActionItem) -> (themeId: String?, style: ReportStyle?) {
         if let wp = appModel?.whitePaperReport(for: current) {
             return (wp.googleDocThemeId, wp.style)
@@ -696,6 +783,9 @@ struct ResearchReportSheet: View {
         case .slides:
             let meta = reportSlidesThemeMeta(for: current)
             return resolveSlidesTheme(reportThemeId: meta.themeId, reportStyle: meta.style).id
+        case .video:
+            let meta = reportVideoThemeMeta(for: current)
+            return resolveVideoTheme(reportThemeId: meta.themeId, reportStyle: meta.style).id
         case .docs:
             let meta = reportDocThemeMeta(for: current)
             return resolveDocTheme(reportThemeId: meta.themeId, reportStyle: meta.style).id
@@ -755,6 +845,15 @@ struct ResearchReportSheet: View {
             selectedSlidesThemeId = theme.id
             if renderImmediately {
                 triggerGoogleSlidesBuild(
+                    force: true,
+                    visualThemeId: theme.id,
+                    createNewVariant: true
+                )
+            }
+        case .video(let renderImmediately):
+            selectedVideoThemeId = theme.id
+            if renderImmediately {
+                triggerVideoBuild(
                     force: true,
                     visualThemeId: theme.id,
                     createNewVariant: true
@@ -947,6 +1046,7 @@ struct ResearchReportSheet: View {
             isAnyGenerating = summary.isGeneratingSlides
                 || summary.isGeneratingSheet
                 || summary.isGeneratingInfographic
+                || summary.isGeneratingVideo
         }
 
         return PaneFlags(
@@ -1081,6 +1181,9 @@ struct ResearchReportSheet: View {
                     )
                 }
             }
+            .fullScreenCover(item: $videoPlayerPresentation) { presentation in
+                MeekerVideoPlayerSheet(presentation: presentation)
+            }
             .sheet(item: $activeThemePickerTarget) { target in
                 VisualThemePickerSheet(
                     title: target.title,
@@ -1165,6 +1268,7 @@ struct ResearchReportSheet: View {
                     _IsolatedSection { googleSlidesStudioCard(wp: resolvedSlidesReport(includePrimary: true)) }
                     _IsolatedSection { googleSheetsStudioCard(wp: resolvedSheetReport(includePrimary: true)) }
                     _IsolatedSection { infographicStudioCard(wp: resolvedInfographicReport(includePrimary: true)) }
+                    _IsolatedSection { videoStudioSection }
                     _IsolatedSection {
                         if let wp = whitePaper {
                             googleDocsCard(wp)
@@ -1184,6 +1288,7 @@ struct ResearchReportSheet: View {
                     _IsolatedSection { googleSlidesStudioCard(wp: slidesReport) }
                     _IsolatedSection { googleSheetsStudioCard(wp: sheetReport) }
                     _IsolatedSection { infographicStudioCard(wp: liveInfographicReport) }
+                    _IsolatedSection { videoStudioSection }
                 }
 
                 if let exportError {
@@ -1307,6 +1412,7 @@ struct ResearchReportSheet: View {
                     _IsolatedSection { googleSlidesStudioCard(wp: resolvedSlidesReport(includePrimary: true)) }
                     _IsolatedSection { googleSheetsStudioCard(wp: resolvedSheetReport(includePrimary: true)) }
                     _IsolatedSection { infographicStudioCard(wp: resolvedInfographicReport(includePrimary: true)) }
+                    _IsolatedSection { videoStudioSection }
                     _IsolatedSection {
                         if let wp = whitePaper {
                             googleDocsCard(wp)
@@ -1326,6 +1432,7 @@ struct ResearchReportSheet: View {
                     _IsolatedSection { googleSlidesStudioCard(wp: slidesReport) }
                     _IsolatedSection { googleSheetsStudioCard(wp: sheetReport) }
                     _IsolatedSection { infographicStudioCard(wp: liveInfographicReport) }
+                    _IsolatedSection { videoStudioSection }
                 }
 
                 if flags.showCompactJumpStrip {
@@ -2558,6 +2665,26 @@ struct ResearchReportSheet: View {
     }
 
     @inline(never)
+    private func resolveVideoPlaceholder(for current: ActionItem) -> GeneratingPlaceholderModel {
+        if let vid = appModel?.videoReport(for: current) {
+            let status = vid.videoStatus ?? current.videoStatus ?? .queued
+            return GeneratingPlaceholderModel(
+                accent: VideoStudioCardView.videoAccent,
+                title: "Producing Video Overview",
+                pct: vid.videoProgress ?? current.videoProgress,
+                stage: vid.videoStage ?? VideoStudioCardView.fallbackStage(for: status)
+            )
+        }
+        let status = current.videoStatus ?? .queued
+        return GeneratingPlaceholderModel(
+            accent: VideoStudioCardView.videoAccent,
+            title: "Producing Video Overview",
+            pct: current.videoProgress,
+            stage: VideoStudioCardView.fallbackStage(for: status)
+        )
+    }
+
+    @inline(never)
     private func resolveGeneratingPlaceholderModel() -> GeneratingPlaceholderModel {
         let current = liveItem
         if let wpModel = resolveWhitePaperPlaceholder(for: current) {
@@ -2572,6 +2699,9 @@ struct ResearchReportSheet: View {
         }
         if summary.isGeneratingInfographic {
             return resolveInfographicPlaceholder(for: current)
+        }
+        if summary.isGeneratingVideo {
+            return resolveVideoPlaceholder(for: current)
         }
         return GeneratingPlaceholderModel(
             accent: MeekerTheme.amber,
@@ -4200,6 +4330,191 @@ struct ResearchReportSheet: View {
         await appModel.deleteInfographicVariant(for: targetItem, reportId: reportId, variantId: variant.id)
         if activeInfographicVariantId == variant.id {
             activeInfographicVariantId = nil
+        }
+    }
+
+    // MARK: - Video Studio Card (Explainer & Hybrid Veo 3.1 · Multi-Variant Gallery)
+
+    @inline(never)
+    private func resolveVideoCardState(for current: ActionItem) -> VideoStudioCardState {
+        let defaultMode = appModel?.preferences.defaultVideoMode ?? .explainer
+        let defaultAspect = appModel?.preferences.defaultVideoAspectRatio ?? .landscape
+        let defaultBurnCaptions = appModel?.preferences.defaultVideoBurnCaptions ?? false
+
+        let reportId: String?
+        let status: WhitePaperVideoStatus?
+        let progress: Int
+        let stage: String?
+        let errorText: String?
+        let activeMode: VideoProductionMode
+        let activeAspectRatio: VideoAspectRatio
+        let activeNarrationFormat: VideoNarrationFormat
+        let burnCaptions: Bool
+        let activeTheme: VisualThemePreset
+        let variants: [VideoVariant]
+        let hasCompleted: Bool
+        let isGenerating: Bool
+        let durationSeconds: Int?
+        let driveUrl: String?
+        let title: String
+
+        if let vid = appModel?.videoReport(for: current) {
+            reportId = vid.id
+            status = vid.videoStatus ?? current.videoStatus
+            isGenerating = isStartingVideo || vid.isGeneratingVideo || current.isGeneratingVideo
+            hasCompleted = !isGenerating && (vid.hasCompletedVideo || current.hasCompletedVideo)
+            progress = max(4, min(99, vid.videoProgress ?? current.videoProgress ?? 6))
+            stage = vid.videoStage
+            errorText = videoError ?? vid.videoError
+            activeMode = selectedVideoModeOverride ?? vid.videoMode ?? current.videoMode ?? defaultMode
+            activeAspectRatio = selectedVideoAspectOverride ?? vid.videoAspectRatio ?? defaultAspect
+            let fallbackNarration: VideoNarrationFormat = activeMode == .cinematic ? .narrator : .twoHost
+            activeNarrationFormat = selectedVideoNarrationOverride ?? vid.videoNarrationFormat ?? fallbackNarration
+            burnCaptions = selectedVideoBurnCaptionsOverride ?? defaultBurnCaptions
+            activeTheme = resolveVideoTheme(reportThemeId: vid.videoThemeId, reportStyle: vid.videoStyle ?? vid.style)
+            variants = vid.resolvedVideoVariants
+            durationSeconds = vid.videoDurationSeconds ?? current.videoDurationSeconds
+            driveUrl = vid.videoDriveUrl ?? current.videoDriveUrl
+            let rawTitle = vid.videoTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            title = rawTitle.isEmpty ? (vid.title.isEmpty ? current.title : vid.title) : rawTitle
+        } else {
+            reportId = nil
+            status = current.videoStatus
+            isGenerating = isStartingVideo || current.isGeneratingVideo
+            hasCompleted = !isGenerating && current.hasCompletedVideo
+            progress = max(4, min(99, current.videoProgress ?? 6))
+            stage = nil
+            errorText = videoError
+            activeMode = selectedVideoModeOverride ?? current.videoMode ?? defaultMode
+            activeAspectRatio = selectedVideoAspectOverride ?? defaultAspect
+            let fallbackNarration: VideoNarrationFormat = activeMode == .cinematic ? .narrator : .twoHost
+            activeNarrationFormat = selectedVideoNarrationOverride ?? fallbackNarration
+            burnCaptions = selectedVideoBurnCaptionsOverride ?? defaultBurnCaptions
+            activeTheme = resolveVideoTheme(reportThemeId: nil, reportStyle: nil)
+            variants = []
+            durationSeconds = current.videoDurationSeconds
+            driveUrl = current.videoDriveUrl
+            title = current.title
+        }
+
+        return VideoStudioCardState(
+            reportId: reportId,
+            status: status,
+            progress: progress,
+            stage: stage,
+            error: errorText,
+            activeMode: activeMode,
+            activeAspectRatio: activeAspectRatio,
+            activeNarrationFormat: activeNarrationFormat,
+            burnCaptions: burnCaptions,
+            activeThemeId: activeTheme.id,
+            variants: variants,
+            selectedVariantId: activeVideoVariantId,
+            hasCompletedVideo: hasCompleted,
+            isGenerating: isGenerating,
+            durationSeconds: durationSeconds,
+            driveUrl: driveUrl,
+            isStarting: isStartingVideo,
+            title: title
+        )
+    }
+
+    @inline(never)
+    private var videoStudioSection: some View {
+        let current = liveItem
+        let state = resolveVideoCardState(for: current)
+        return VideoStudioCardView(
+            state: state,
+            onSelectMode: { mode in
+                selectedVideoModeOverride = mode
+            },
+            onSelectAspectRatio: { ratio in
+                selectedVideoAspectOverride = ratio
+            },
+            onSelectNarrationFormat: { format in
+                selectedVideoNarrationOverride = format
+            },
+            onToggleBurnCaptions: { burn in
+                selectedVideoBurnCaptionsOverride = burn
+            },
+            onOpenThemePicker: { renderImmediately in
+                activeThemePickerTarget = .video(renderImmediately: renderImmediately)
+            },
+            onSelectVariant: { variantId in
+                activeVideoVariantId = variantId
+            },
+            onStartVideo: { createNewVariant, force in
+                triggerVideoBuild(
+                    force: force,
+                    visualThemeId: state.activeThemeId,
+                    createNewVariant: createNewVariant
+                )
+            },
+            onDeleteVariant: { reportId, variantId in
+                await performDeleteVideoVariant(reportId: reportId, variantId: variantId)
+            },
+            onWatchVideo: { presentation in
+                videoPlayerPresentation = presentation
+            },
+            onShareVideo: { fileURL in
+                shareFileURL = fileURL
+            }
+        )
+    }
+
+    @inline(never)
+    private func triggerVideoBuild(
+        force: Bool,
+        visualThemeId: String? = nil,
+        createNewVariant: Bool? = nil
+    ) {
+        guard !isStartingVideo else { return }
+        videoError = nil
+        exportError = nil
+        isStartingVideo = true
+        let targetItem = liveItem
+        let state = resolveVideoCardState(for: targetItem)
+        let resolvedTheme: VisualThemePreset = {
+            if let visualThemeId, let found = VisualThemePreset.find(visualThemeId) {
+                return found
+            }
+            return state.activeTheme
+        }()
+        let mode = state.activeMode
+        let aspectRatio = state.activeAspectRatio
+        let narrationFormat = state.activeNarrationFormat
+        let burnCaptions = state.burnCaptions
+        let instructions = targetItem.deliverableInstructions
+
+        Task {
+            defer { isStartingVideo = false }
+            do {
+                guard let appModel else { throw ResearchPDFExporter.ExportError.renderFailed }
+                _ = try await appModel.startVideo(
+                    for: targetItem,
+                    mode: mode,
+                    aspectRatio: aspectRatio,
+                    narrationFormat: narrationFormat,
+                    burnCaptions: burnCaptions,
+                    style: resolvedTheme.baseStyle,
+                    visualTheme: resolvedTheme.id,
+                    createNewVariant: createNewVariant,
+                    instructions: instructions,
+                    force: force
+                )
+            } catch {
+                MeekerHaptics.warning()
+                videoError = error.localizedDescription
+            }
+        }
+    }
+
+    private func performDeleteVideoVariant(reportId: String, variantId: String) async {
+        guard let appModel else { return }
+        let targetItem = liveItem
+        await appModel.deleteVideoVariant(for: targetItem, reportId: reportId, variantId: variantId)
+        if activeVideoVariantId == variantId {
+            activeVideoVariantId = nil
         }
     }
 

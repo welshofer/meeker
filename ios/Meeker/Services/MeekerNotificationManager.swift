@@ -4,12 +4,13 @@ import UIKit
 @preconcurrency import UserNotifications
 
 /// Optional local notification manager for long-running Meeker jobs:
-/// White Papers, Research Briefs, and Full White Paper Audio narrations.
+/// White Papers, Research Briefs, Infographics, Video Overviews, and Full White Paper Audio narrations.
 /// Supports Lock Screen banners, foreground banners when viewing another screen,
 /// and tap-to-open deep links (`meeker://research?id=<itemId>`).
 @MainActor
 final class MeekerNotificationManager: NSObject {
     static let shared = MeekerNotificationManager()
+    static let videoCategoryIdentifier = "MEEKER_VIDEO"
 
     /// Tracks which research item sheet is currently visible on screen so we don't fire a redundant
     /// foreground banner while the user is already staring directly at that report.
@@ -36,7 +37,15 @@ final class MeekerNotificationManager: NSObject {
         }
         guard !isConfigured else { return }
         isConfigured = true
-        UNUserNotificationCenter.current().delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let videoCategory = UNNotificationCategory(
+            identifier: Self.videoCategoryIdentifier,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([videoCategory])
     }
 
     func registerForRemoteNotificationsIfAuthorized() async {
@@ -188,6 +197,29 @@ final class MeekerNotificationManager: NSObject {
         )
     }
 
+    func notifyVideoReady(
+        title: String,
+        mode: VideoProductionMode,
+        durationLabel: String?,
+        itemId: String,
+        reportId: String
+    ) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = cleanTitle.isEmpty ? "Video Overview" : cleanTitle
+        let cleanDuration = durationLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let durSuffix = (cleanDuration?.isEmpty == false) ? " (\(cleanDuration!))" : ""
+        let body = "\(displayTitle)\(durSuffix) · \(mode.shortName) video ready to watch, save, or share."
+        post(
+            identifier: "meeker-video-ready-\(reportId)",
+            title: "Video Ready",
+            body: body,
+            itemId: itemId,
+            threadId: "meeker-videos",
+            categoryIdentifier: Self.videoCategoryIdentifier,
+            reportId: reportId
+        )
+    }
+
     func notifyGoogleSlidesReady(report: WhitePaperReport, enabled: Bool) {
         guard enabled else { return }
         let count = report.googleSlidesCount ?? 10
@@ -251,7 +283,9 @@ final class MeekerNotificationManager: NSObject {
         title: String,
         body: String,
         itemId: String,
-        threadId: String
+        threadId: String,
+        categoryIdentifier: String? = nil,
+        reportId: String? = nil
     ) {
         let appState = UIApplication.shared.applicationState
         // If the app is active in the foreground AND the user is already staring right at this exact report sheet,
@@ -270,10 +304,17 @@ final class MeekerNotificationManager: NSObject {
             content.sound = .default
             content.threadIdentifier = threadId
             content.interruptionLevel = .active
-            content.userInfo = [
+            if let categoryIdentifier, !categoryIdentifier.isEmpty {
+                content.categoryIdentifier = categoryIdentifier
+            }
+            var info: [String: String] = [
                 "itemId": itemId,
                 "deepLink": "meeker://research?id=\(itemId)",
             ]
+            if let reportId, !reportId.isEmpty {
+                info["reportId"] = reportId
+            }
+            content.userInfo = info
 
             let request = UNNotificationRequest(
                 identifier: identifier,

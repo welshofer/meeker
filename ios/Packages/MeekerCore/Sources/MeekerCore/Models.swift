@@ -815,6 +815,126 @@ public enum WhitePaperInfographicStatus: String, Codable, Hashable, Sendable {
     }
 }
 
+public enum VideoProductionMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case explainer
+    case cinematic
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .explainer: return "Explainer"
+        case .cinematic: return "Cinematic (Veo)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .explainer: return "Explainer"
+        case .cinematic: return "Cinematic"
+        }
+    }
+
+    public var tagline: String {
+        switch self {
+        case .explainer: return "Fast NotebookLM-style slides, charts & artwork"
+        case .cinematic: return "Vertex AI Veo 3.1 motion clips + crisp data plates"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .explainer: return "play.rectangle.on.rectangle"
+        case .cinematic: return "sparkles.tv"
+        }
+    }
+}
+
+public enum VideoAspectRatio: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case landscape
+    case portrait
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .landscape: return "Landscape 16:9"
+        case .portrait: return "Portrait 9:16"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .landscape: return "16:9"
+        case .portrait: return "9:16"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .landscape: return "rectangle.fill"
+        case .portrait: return "rectangle.portrait.fill"
+        }
+    }
+
+    public var aspectRatio: Double {
+        switch self {
+        case .landscape: return 16.0 / 9.0
+        case .portrait: return 9.0 / 16.0
+        }
+    }
+}
+
+public enum VideoNarrationFormat: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case twoHost = "two_host"
+    case narrator
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .twoHost: return "2-Host Dialogue"
+        case .narrator: return "Single Narrator"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .twoHost: return "2-Host"
+        case .narrator: return "Narrator"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .twoHost: return "person.2.wave.2"
+        case .narrator: return "person.wave.2"
+        }
+    }
+}
+
+public enum WhitePaperVideoStatus: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case queued
+    case researching
+    case scripting
+    case illustrating
+    case narrating
+    case rendering
+    case completed
+    case failed
+
+    public var id: String { rawValue }
+
+    public var isInProgress: Bool {
+        switch self {
+        case .queued, .researching, .scripting, .illustrating, .narrating, .rendering:
+            return true
+        case .completed, .failed:
+            return false
+        }
+    }
+}
+
 public enum AudioProductionFormat: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case audiobook
     case podcast
@@ -910,12 +1030,48 @@ public enum SlideCritiquePreset: String, Codable, CaseIterable, Hashable, Sendab
     }
 }
 
-public enum RequestedArtifactKind: String, Codable, Hashable, Sendable {
+public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case research
     case whitepaper
     case slides
     case sheet
     case infographic
+    case video
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .research: return "Research Brief"
+        case .whitepaper: return "White Paper"
+        case .slides: return "Google Slides"
+        case .sheet: return "Google Sheet"
+        case .infographic: return "Infographic"
+        case .video: return "Video Overview"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .research: return "Research"
+        case .whitepaper: return "Paper"
+        case .slides: return "Slides"
+        case .sheet: return "Sheet"
+        case .infographic: return "Infographic"
+        case .video: return "Video"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .research: return "magnifyingglass"
+        case .whitepaper: return "doc.richtext"
+        case .slides: return "rectangle.stack.fill"
+        case .sheet: return "tablecells.fill"
+        case .infographic: return "rectangle.3.group.fill"
+        case .video: return "film.stack"
+        }
+    }
 }
 
 public struct ReminderListDescriptor: Codable, Hashable, Sendable {
@@ -1267,6 +1423,116 @@ public struct GoogleDocVariant: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var assetId: String
+    public var thumbnailAssetId: String?
+    public var mode: VideoProductionMode
+    public var aspectRatio: VideoAspectRatio
+    public var narrationFormat: VideoNarrationFormat
+    public var burnCaptions: Bool
+    public var style: ReportStyle
+    public var visualThemeId: String
+    public var visualThemeName: String
+    public var title: String
+    public var durationSeconds: Int?
+    public var byteSize: Int?
+    public var sceneCount: Int?
+    public var driveUrl: String?
+    public var createdAt: String
+
+    public init(
+        id: String,
+        assetId: String,
+        thumbnailAssetId: String? = nil,
+        mode: VideoProductionMode = .explainer,
+        aspectRatio: VideoAspectRatio = .landscape,
+        narrationFormat: VideoNarrationFormat = .twoHost,
+        burnCaptions: Bool = true,
+        style: ReportStyle = .editorial,
+        visualThemeId: String,
+        visualThemeName: String,
+        title: String,
+        durationSeconds: Int? = nil,
+        byteSize: Int? = nil,
+        sceneCount: Int? = nil,
+        driveUrl: String? = nil,
+        createdAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.assetId = assetId
+        self.thumbnailAssetId = thumbnailAssetId
+        self.mode = mode
+        self.aspectRatio = aspectRatio
+        self.narrationFormat = narrationFormat
+        self.burnCaptions = burnCaptions
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.title = title
+        self.durationSeconds = durationSeconds
+        self.byteSize = byteSize
+        self.sceneCount = sceneCount
+        self.driveUrl = driveUrl
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, assetId, thumbnailAssetId, mode, aspectRatio, narrationFormat, burnCaptions
+        case style, visualThemeId, visualThemeName, title, durationSeconds, byteSize, sceneCount, driveUrl, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedAssetId = (try? c.decodeIfPresent(String.self, forKey: .assetId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedAssetId = (decodedAssetId?.isEmpty == false) ? decodedAssetId! : "video-main"
+        let decodedId = (try? c.decodeIfPresent(String.self, forKey: .id))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = (decodedId?.isEmpty == false) ? decodedId! : resolvedAssetId
+        self.assetId = resolvedAssetId
+        self.thumbnailAssetId = try? c.decodeIfPresent(String.self, forKey: .thumbnailAssetId)
+        self.mode = (try? c.decodeIfPresent(VideoProductionMode.self, forKey: .mode)) ?? .explainer
+        self.aspectRatio = (try? c.decodeIfPresent(VideoAspectRatio.self, forKey: .aspectRatio)) ?? .landscape
+        self.narrationFormat = (try? c.decodeIfPresent(VideoNarrationFormat.self, forKey: .narrationFormat)) ?? .twoHost
+        self.burnCaptions = (try? c.decodeIfPresent(Bool.self, forKey: .burnCaptions)) ?? true
+        let resolvedStyle = (try? c.decodeIfPresent(ReportStyle.self, forKey: .style)) ?? .editorial
+        self.style = resolvedStyle
+        let rawThemeId = (try? c.decodeIfPresent(String.self, forKey: .visualThemeId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTheme = VisualThemePreset.resolve(rawThemeId, fallbackStyle: resolvedStyle)
+        self.visualThemeId = (rawThemeId?.isEmpty == false) ? rawThemeId! : resolvedTheme.id
+        let rawThemeName = (try? c.decodeIfPresent(String.self, forKey: .visualThemeName))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.visualThemeName = (rawThemeName?.isEmpty == false) ? rawThemeName! : resolvedTheme.name
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = (rawTitle?.isEmpty == false) ? rawTitle! : "Video Overview"
+        if let secsInt = try? c.decodeIfPresent(Int.self, forKey: .durationSeconds) {
+            self.durationSeconds = secsInt
+        } else if let secsDouble = try? c.decodeIfPresent(Double.self, forKey: .durationSeconds) {
+            self.durationSeconds = Int(secsDouble.rounded())
+        } else {
+            self.durationSeconds = nil
+        }
+        self.byteSize = try? c.decodeIfPresent(Int.self, forKey: .byteSize)
+        self.sceneCount = try? c.decodeIfPresent(Int.self, forKey: .sceneCount)
+        self.driveUrl = try? c.decodeIfPresent(String.self, forKey: .driveUrl)
+        self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
+    }
+
+    public var visualTheme: VisualThemePreset {
+        VisualThemePreset.resolve(visualThemeId, fallbackStyle: style)
+    }
+
+    public var formattedDuration: String? {
+        guard let secs = durationSeconds, secs > 0 else { return nil }
+        let mins = secs / 60
+        let rem = secs % 60
+        return String(format: "%d:%02d", mins, rem)
+    }
+}
+
 public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var userId: String
@@ -1338,6 +1604,24 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var infographicError: String?
     public var infographicVariants: [InfographicVariant]?
     public var exportedInfographicAt: String?
+    public var videoStatus: WhitePaperVideoStatus?
+    public var videoProgress: Int?
+    public var videoStage: String?
+    public var videoMode: VideoProductionMode?
+    public var videoAspectRatio: VideoAspectRatio?
+    public var videoNarrationFormat: VideoNarrationFormat?
+    public var videoBurnCaptions: Bool?
+    public var videoStyle: ReportStyle?
+    public var videoThemeId: String?
+    public var videoAssetId: String?
+    public var videoThumbnailAssetId: String?
+    public var videoTitle: String?
+    public var videoDurationSeconds: Int?
+    public var videoByteSize: Int?
+    public var videoDriveUrl: String?
+    public var videoError: String?
+    public var videoVariants: [VideoVariant]?
+    public var exportedVideoAt: String?
     public var shareToken: String?
     public var shareUrl: String?
     public var shareExpiresAt: String?
@@ -1429,6 +1713,24 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         infographicError: String? = nil,
         infographicVariants: [InfographicVariant]? = nil,
         exportedInfographicAt: String? = nil,
+        videoStatus: WhitePaperVideoStatus? = nil,
+        videoProgress: Int? = nil,
+        videoStage: String? = nil,
+        videoMode: VideoProductionMode? = nil,
+        videoAspectRatio: VideoAspectRatio? = nil,
+        videoNarrationFormat: VideoNarrationFormat? = nil,
+        videoBurnCaptions: Bool? = nil,
+        videoStyle: ReportStyle? = nil,
+        videoThemeId: String? = nil,
+        videoAssetId: String? = nil,
+        videoThumbnailAssetId: String? = nil,
+        videoTitle: String? = nil,
+        videoDurationSeconds: Int? = nil,
+        videoByteSize: Int? = nil,
+        videoDriveUrl: String? = nil,
+        videoError: String? = nil,
+        videoVariants: [VideoVariant]? = nil,
+        exportedVideoAt: String? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
         shareExpiresAt: String? = nil,
@@ -1519,6 +1821,24 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.infographicError = infographicError
         self.infographicVariants = infographicVariants
         self.exportedInfographicAt = exportedInfographicAt
+        self.videoStatus = videoStatus
+        self.videoProgress = videoProgress
+        self.videoStage = videoStage
+        self.videoMode = videoMode
+        self.videoAspectRatio = videoAspectRatio
+        self.videoNarrationFormat = videoNarrationFormat
+        self.videoBurnCaptions = videoBurnCaptions
+        self.videoStyle = videoStyle
+        self.videoThemeId = videoThemeId
+        self.videoAssetId = videoAssetId
+        self.videoThumbnailAssetId = videoThumbnailAssetId
+        self.videoTitle = videoTitle
+        self.videoDurationSeconds = videoDurationSeconds
+        self.videoByteSize = videoByteSize
+        self.videoDriveUrl = videoDriveUrl
+        self.videoError = videoError
+        self.videoVariants = videoVariants
+        self.exportedVideoAt = exportedVideoAt
         self.shareToken = shareToken
         self.shareUrl = shareUrl
         self.shareExpiresAt = shareExpiresAt
@@ -1586,6 +1906,71 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
 
     public var isGeneratingInfographic: Bool {
         infographicStatus?.isInProgress == true
+    }
+
+    public var hasCompletedVideo: Bool {
+        guard videoStatus == .completed else { return false }
+        if let id = videoAssetId, !id.isEmpty { return true }
+        if let vars = videoVariants, !vars.isEmpty { return true }
+        return false
+    }
+
+    public var isGeneratingVideo: Bool {
+        videoStatus?.isInProgress == true
+    }
+
+    public var resolvedVideoVariants: [VideoVariant] {
+        if let variants = videoVariants, !variants.isEmpty {
+            return variants
+        }
+        guard hasCompletedVideo else { return [] }
+        let assetId: String
+        if let rawId = videoAssetId, !rawId.isEmpty {
+            assetId = rawId
+        } else {
+            assetId = "video-main"
+        }
+        let resolvedStyle = videoStyle ?? style
+        let theme = VisualThemePreset.resolve(videoThemeId, fallbackStyle: resolvedStyle)
+        let resolvedTitle: String
+        if let rawTitle = videoTitle, !rawTitle.isEmpty {
+            resolvedTitle = rawTitle
+        } else {
+            resolvedTitle = title
+        }
+        return [
+            VideoVariant(
+                id: assetId,
+                assetId: assetId,
+                thumbnailAssetId: videoThumbnailAssetId,
+                mode: videoMode ?? .explainer,
+                aspectRatio: videoAspectRatio ?? .landscape,
+                narrationFormat: videoNarrationFormat ?? .twoHost,
+                burnCaptions: videoBurnCaptions ?? true,
+                style: resolvedStyle,
+                visualThemeId: theme.id,
+                visualThemeName: theme.name,
+                title: resolvedTitle,
+                durationSeconds: videoDurationSeconds,
+                byteSize: videoByteSize,
+                sceneCount: nil,
+                driveUrl: videoDriveUrl,
+                createdAt: exportedVideoAt ?? updatedAt
+            )
+        ]
+    }
+
+    public var formattedVideoDuration: String? {
+        guard let secs = videoDurationSeconds, secs > 0 else { return nil }
+        let mins = secs / 60
+        let rem = secs % 60
+        return String(format: "%d:%02d", mins, rem)
+    }
+
+    public static func briefVideoReportId(for actionItemId: String) -> String {
+        let stripped = actionItemId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "", options: .regularExpression)
+        let safe = stripped.isEmpty ? "item" : String(stripped.prefix(64))
+        return String("wp_vid_\(safe)".prefix(64))
     }
 
     public var resolvedInfographicVariants: [InfographicVariant] {
@@ -1934,6 +2319,12 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var infographicVariantCount: Int?
     public var slidesVariantCount: Int?
     public var googleDocVariantCount: Int?
+    public var videoStatus: WhitePaperVideoStatus?
+    public var videoProgress: Int?
+    public var videoMode: VideoProductionMode?
+    public var videoDurationSeconds: Int?
+    public var videoDriveUrl: String?
+    public var videoVariantCount: Int?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
     public var requestedInfographicOrientation: InfographicOrientation?
@@ -2001,6 +2392,12 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         infographicVariantCount: Int? = nil,
         slidesVariantCount: Int? = nil,
         googleDocVariantCount: Int? = nil,
+        videoStatus: WhitePaperVideoStatus? = nil,
+        videoProgress: Int? = nil,
+        videoMode: VideoProductionMode? = nil,
+        videoDurationSeconds: Int? = nil,
+        videoDriveUrl: String? = nil,
+        videoVariantCount: Int? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
         requestedInfographicOrientation: InfographicOrientation? = nil,
@@ -2067,6 +2464,12 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.infographicVariantCount = infographicVariantCount
         self.slidesVariantCount = slidesVariantCount
         self.googleDocVariantCount = googleDocVariantCount
+        self.videoStatus = videoStatus
+        self.videoProgress = videoProgress
+        self.videoMode = videoMode
+        self.videoDurationSeconds = videoDurationSeconds
+        self.videoDriveUrl = videoDriveUrl
+        self.videoVariantCount = videoVariantCount
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
         self.requestedInfographicOrientation = requestedInfographicOrientation
@@ -2118,6 +2521,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             || isGeneratingGoogleSlides
             || isGeneratingGoogleSheet
             || isGeneratingInfographic
+            || isGeneratingVideo
             || isGeneratingFullAudio
     }
 
@@ -2127,6 +2531,21 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
 
     public var isGeneratingInfographic: Bool {
         infographicStatus?.isInProgress == true
+    }
+
+    public var hasCompletedVideo: Bool {
+        videoStatus == .completed
+    }
+
+    public var isGeneratingVideo: Bool {
+        videoStatus?.isInProgress == true
+    }
+
+    public var formattedVideoDuration: String? {
+        guard let secs = videoDurationSeconds, secs > 0 else { return nil }
+        let mins = secs / 60
+        let rem = secs % 60
+        return String(format: "%d:%02d", mins, rem)
     }
 
     public var hasCompletedGoogleDoc: Bool {
@@ -2175,6 +2594,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         hasCompletedGoogleSlides || isGeneratingGoogleSlides
             || hasCompletedGoogleSheet || isGeneratingGoogleSheet
             || hasCompletedInfographic || isGeneratingInfographic
+            || hasCompletedVideo || isGeneratingVideo
             || hasCompletedGoogleDoc
             || hasCompletedFullAudio || isGeneratingFullAudio
     }
@@ -2235,6 +2655,24 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
             self.infographicVariantCount = infoVarCount
         }
 
+        if let vidStatus = report.videoStatus {
+            self.videoStatus = vidStatus
+            self.videoProgress = report.videoProgress
+            if let mode = report.videoMode {
+                self.videoMode = mode
+            }
+            if let secs = report.videoDurationSeconds {
+                self.videoDurationSeconds = secs
+            }
+            if let driveUrl = report.videoDriveUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !driveUrl.isEmpty {
+                self.videoDriveUrl = driveUrl
+            }
+        }
+        let videoVarCount = report.resolvedVideoVariants.count
+        if videoVarCount > 0 {
+            self.videoVariantCount = videoVarCount
+        }
+
         guard !isStandaloneBrief else { return }
 
         if let docUrl = report.googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !docUrl.isEmpty {
@@ -2280,6 +2718,12 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         infographicVariantCount = nil
         slidesVariantCount = nil
         googleDocVariantCount = nil
+        videoStatus = nil
+        videoProgress = nil
+        videoMode = nil
+        videoDurationSeconds = nil
+        videoDriveUrl = nil
+        videoVariantCount = nil
         fullAudioStatus = nil
         fullAudioProgress = nil
         fullAudioDurationSeconds = nil
@@ -2319,6 +2763,13 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var infographicDriveUrl: String?
     public var infographicReportId: String?
     public var infographicVariantCount: Int?
+    public var videoStatus: WhitePaperVideoStatus?
+    public var videoProgress: Int?
+    public var videoMode: VideoProductionMode?
+    public var videoDurationSeconds: Int?
+    public var videoDriveUrl: String?
+    public var videoReportId: String?
+    public var videoVariantCount: Int?
     public var googleDocUrl: String?
     public var googleDocVariantCount: Int?
     public var fullAudioStatus: WhitePaperAudioStatus?
@@ -2343,6 +2794,13 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         infographicDriveUrl: String? = nil,
         infographicReportId: String? = nil,
         infographicVariantCount: Int? = nil,
+        videoStatus: WhitePaperVideoStatus? = nil,
+        videoProgress: Int? = nil,
+        videoMode: VideoProductionMode? = nil,
+        videoDurationSeconds: Int? = nil,
+        videoDriveUrl: String? = nil,
+        videoReportId: String? = nil,
+        videoVariantCount: Int? = nil,
         googleDocUrl: String? = nil,
         googleDocVariantCount: Int? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
@@ -2366,6 +2824,13 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.infographicDriveUrl = infographicDriveUrl
         self.infographicReportId = infographicReportId
         self.infographicVariantCount = infographicVariantCount
+        self.videoStatus = videoStatus
+        self.videoProgress = videoProgress
+        self.videoMode = videoMode
+        self.videoDurationSeconds = videoDurationSeconds
+        self.videoDriveUrl = videoDriveUrl
+        self.videoReportId = videoReportId
+        self.videoVariantCount = videoVariantCount
         self.googleDocUrl = googleDocUrl
         self.googleDocVariantCount = googleDocVariantCount
         self.fullAudioStatus = fullAudioStatus
@@ -2405,6 +2870,29 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         infographicStatus?.isInProgress == true
     }
 
+    public var hasCompletedVideo: Bool {
+        videoStatus == .completed
+    }
+
+    public var hasVideo: Bool {
+        hasCompletedVideo
+    }
+
+    public var isGeneratingVideo: Bool {
+        videoStatus?.isInProgress == true
+    }
+
+    public var isVideoInProgress: Bool {
+        isGeneratingVideo
+    }
+
+    public var formattedVideoDuration: String? {
+        guard let secs = videoDurationSeconds, secs > 0 else { return nil }
+        let mins = secs / 60
+        let rem = secs % 60
+        return String(format: "%d:%02d", mins, rem)
+    }
+
     public var hasCompletedDoc: Bool {
         guard let url = googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         return !url.isEmpty
@@ -2429,8 +2917,35 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         hasCompletedSlides || isGeneratingSlides
             || hasCompletedSheet || isGeneratingSheet
             || hasCompletedInfographic || isGeneratingInfographic
+            || hasCompletedVideo || isGeneratingVideo
             || hasCompletedDoc
             || hasCompletedAudio || isGeneratingAudio
+    }
+
+    public var artifactBadgeCount: Int {
+        var count = 0
+        if hasCompletedSlides || isGeneratingSlides { count += 1 }
+        if hasCompletedSheet || isGeneratingSheet { count += 1 }
+        if hasCompletedInfographic || isGeneratingInfographic { count += 1 }
+        if hasCompletedVideo || isGeneratingVideo { count += 1 }
+        if hasCompletedDoc { count += 1 }
+        if hasCompletedAudio || isGeneratingAudio { count += 1 }
+        return count
+    }
+
+    public func matchesSearchQuery(_ query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return false }
+        var tokens: [String] = []
+        if hasCompletedSlides || isGeneratingSlides { tokens.append("slides presentation deck") }
+        if hasCompletedSheet || isGeneratingSheet { tokens.append("sheet sheets spreadsheet table") }
+        if hasCompletedInfographic || isGeneratingInfographic { tokens.append("infographic poster visual chart") }
+        if hasCompletedVideo || isGeneratingVideo { tokens.append("video overview explainer cinematic mp4") }
+        if hasCompletedDoc { tokens.append("docs doc google") }
+        if hasCompletedAudio || isGeneratingAudio { tokens.append("audio audiobook podcast") }
+        let haystack = tokens.joined(separator: " ")
+        let terms = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        return !terms.isEmpty && terms.allSatisfy { haystack.contains($0) }
     }
 
     public static func resolve(
@@ -2438,7 +2953,8 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         primaryReport: WhitePaperReport? = nil,
         briefSlidesReport: WhitePaperReport? = nil,
         briefSheetReport: WhitePaperReport? = nil,
-        briefInfographicReport: WhitePaperReport? = nil
+        briefInfographicReport: WhitePaperReport? = nil,
+        briefVideoReport: WhitePaperReport? = nil
     ) -> ResearchArtifactSummary {
         guard item.kind == .searchQuery, item.status != .dismissed, item.status != .undone else {
             return ResearchArtifactSummary()
@@ -2554,6 +3070,60 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
 
+        let videoSourceReport: WhitePaperReport? = {
+            if let primary = primaryReport,
+               primary.isGeneratingVideo || primary.hasCompletedVideo {
+                return primary
+            }
+            if let briefVid = briefVideoReport,
+               briefVid.isGeneratingVideo || briefVid.hasCompletedVideo {
+                return briefVid
+            }
+            if let briefInfo = briefInfographicReport,
+               briefInfo.isGeneratingVideo || briefInfo.hasCompletedVideo {
+                return briefInfo
+            }
+            if let briefSlides = briefSlidesReport,
+               briefSlides.isGeneratingVideo || briefSlides.hasCompletedVideo {
+                return briefSlides
+            }
+            return nil
+        }()
+
+        let vidStatus: WhitePaperVideoStatus?
+        let vidProgress: Int?
+        let vidMode: VideoProductionMode?
+        let vidDuration: Int?
+        let vidDriveUrl: String?
+        let vidReportId: String?
+        let vidVarCount: Int?
+        if let src = videoSourceReport {
+            vidStatus = src.videoStatus
+            vidProgress = src.videoProgress
+            vidMode = src.videoMode
+            vidDuration = src.videoDurationSeconds
+            vidDriveUrl = src.videoDriveUrl
+            vidReportId = src.id
+            let resolvedCount = src.resolvedVideoVariants.count
+            vidVarCount = resolvedCount > 0 ? resolvedCount : item.videoVariantCount
+        } else if item.isGeneratingVideo || item.hasCompletedVideo {
+            vidStatus = item.videoStatus
+            vidProgress = item.videoProgress
+            vidMode = item.videoMode
+            vidDuration = item.videoDurationSeconds
+            vidDriveUrl = item.videoDriveUrl
+            vidReportId = primaryReport?.id ?? briefVideoReport?.id ?? item.whitePaperId
+            vidVarCount = item.videoVariantCount
+        } else {
+            vidStatus = nil
+            vidProgress = nil
+            vidMode = nil
+            vidDuration = nil
+            vidDriveUrl = nil
+            vidReportId = nil
+            vidVarCount = nil
+        }
+
         let docVarCount: Int? = {
             if let c = primaryReport?.resolvedGoogleDocVariants.count, c > 0 { return c }
             if let c = briefSlidesReport?.resolvedGoogleDocVariants.count, c > 0 { return c }
@@ -2602,6 +3172,13 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             infographicDriveUrl: infoDriveUrl,
             infographicReportId: infoReportId,
             infographicVariantCount: infoVarCount,
+            videoStatus: vidStatus,
+            videoProgress: vidProgress,
+            videoMode: vidMode,
+            videoDurationSeconds: vidDuration,
+            videoDriveUrl: vidDriveUrl,
+            videoReportId: vidReportId,
+            videoVariantCount: vidVarCount,
             googleDocUrl: docUrl,
             googleDocVariantCount: docVarCount,
             fullAudioStatus: audioStatus,
@@ -2989,6 +3566,10 @@ public struct UserPreferences: Codable, Hashable, Sendable {
     public var defaultInfographicThemeId: String?
     public var defaultSlidesThemeId: String?
     public var defaultDocThemeId: String?
+    public var defaultVideoThemeId: String?
+    public var defaultVideoMode: VideoProductionMode?
+    public var defaultVideoAspectRatio: VideoAspectRatio?
+    public var defaultVideoBurnCaptions: Bool?
     public var timeZone: String
     public var updatedAt: String
 
@@ -3015,6 +3596,10 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         defaultInfographicThemeId: String? = nil,
         defaultSlidesThemeId: String? = nil,
         defaultDocThemeId: String? = nil,
+        defaultVideoThemeId: String? = nil,
+        defaultVideoMode: VideoProductionMode? = nil,
+        defaultVideoAspectRatio: VideoAspectRatio? = nil,
+        defaultVideoBurnCaptions: Bool? = nil,
         timeZone: String = TimeZone.current.identifier,
         updatedAt: String = ISO8601DateFormatter().string(from: Date())
     ) {
@@ -3040,12 +3625,16 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.defaultInfographicThemeId = defaultInfographicThemeId
         self.defaultSlidesThemeId = defaultSlidesThemeId
         self.defaultDocThemeId = defaultDocThemeId
+        self.defaultVideoThemeId = defaultVideoThemeId
+        self.defaultVideoMode = defaultVideoMode
+        self.defaultVideoAspectRatio = defaultVideoAspectRatio
+        self.defaultVideoBurnCaptions = defaultVideoBurnCaptions
         self.timeZone = timeZone
         self.updatedAt = updatedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, morningBriefingEnabled, morningBriefingHour, morningBriefingMinute, brandKit, voiceName, liveThinkingLevel, reportStyle, editorialVoice, defaultInfographicOrientation, defaultInfographicThemeId, defaultSlidesThemeId, defaultDocThemeId, timeZone, updatedAt
+        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, morningBriefingEnabled, morningBriefingHour, morningBriefingMinute, brandKit, voiceName, liveThinkingLevel, reportStyle, editorialVoice, defaultInfographicOrientation, defaultInfographicThemeId, defaultSlidesThemeId, defaultDocThemeId, defaultVideoThemeId, defaultVideoMode, defaultVideoAspectRatio, defaultVideoBurnCaptions, timeZone, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -3072,6 +3661,10 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.defaultInfographicThemeId = try c.decodeIfPresent(String.self, forKey: .defaultInfographicThemeId)
         self.defaultSlidesThemeId = try c.decodeIfPresent(String.self, forKey: .defaultSlidesThemeId)
         self.defaultDocThemeId = try c.decodeIfPresent(String.self, forKey: .defaultDocThemeId)
+        self.defaultVideoThemeId = try c.decodeIfPresent(String.self, forKey: .defaultVideoThemeId)
+        self.defaultVideoMode = try? c.decodeIfPresent(VideoProductionMode.self, forKey: .defaultVideoMode)
+        self.defaultVideoAspectRatio = try? c.decodeIfPresent(VideoAspectRatio.self, forKey: .defaultVideoAspectRatio)
+        self.defaultVideoBurnCaptions = try c.decodeIfPresent(Bool.self, forKey: .defaultVideoBurnCaptions)
         self.timeZone = try c.decodeIfPresent(String.self, forKey: .timeZone) ?? TimeZone.current.identifier
         self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ISO8601DateFormatter().string(from: Date())
     }

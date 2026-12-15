@@ -1,0 +1,5137 @@
+// Production Video Studio Engine — transforms any White Paper, Research Brief, or standalone
+// query into a publication-grade narrated MP4 video in two production modes:
+//   - "explainer": NotebookLM-style 6-scene visual storyboard with locked safe margins,
+//     deterministic vector data charts (chart-svg.ts), artwork-only Ken Burns inside rounded
+//     cutout windows (Nano Banana Pro), and Two-Host or Narrator Gemini 3.8 Flash TTS audio.
+//   - "cinematic": 5-segment hybrid documentary/keynote production pairing 3 Vertex AI Veo 3.1 Fast
+//     living-motion scenes (animated from Nano Banana Pro keyframes with seamless boomerang timing
+//     and translucent lower-thirds) with 2 razor-sharp themed Scorecard & Frontier SVG data plates.
+// Every render embeds a native soft closed-caption track (mov_text SRT) with clause-aware splitting,
+// supports optional burned-in frosted-glass caption pills (burnCaptions: true), masters audio to
+// broadcast loudness (-15 LUFS, amix normalize=0 + subtle ambient pad), stores MP4 + JPEG poster
+// thumbnail as a multi-variant history (max 6), and optionally backs up into "Meeker Videos" on Drive.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { GoogleGenAI } from "@google/genai";
+import { askAgent, groundedSearcher } from "../agents/agents";
+import type {
+  ActionItemRecord,
+  BrandKit,
+  GroundingSource,
+  ReportStyle,
+  VideoAspectRatio,
+  VideoNarrationFormat,
+  VideoProductionMode,
+  VideoVariant,
+  WhitePaperMetric,
+  WhitePaperReport,
+  WhitePaperVideoStatus,
+} from "../types";
+import { buildResearchPrompt, cleanJsonString, safeSeg, splitTiers } from "../utils/server-utils";
+import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
+import {
+  BRAND_FONT_PRESETS,
+  darkenHex,
+  ensureAccessibleColorOnBg,
+  isValidHexColor,
+  mixWithWhiteHex,
+  pickContrastingInkHex,
+  sanitizeBrandKit,
+} from "./brand-kit";
+import {
+  renderPublicationChartSVG,
+  type ChartDataPoint,
+  type PublicationChartSpec,
+} from "./chart-svg";
+import {
+  emitDecisionTelemetry,
+  gradeResearchSourcesWithDecisions,
+  isDecisionsApiEnabled,
+} from "./decisions";
+import type { DataStore } from "./firebase";
+import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-companion";
+import { notifyUserJobCompletePush } from "./push-notifications";
+import { normalizeReportStyle } from "./report-html";
+import { emitUserSyncEvent } from "./sync-events";
+import { ensureWavBuffer, synthesizeSpeechWav } from "./tts";
+import {
+  getVisualThemeById,
+  normalizeVisualThemeId,
+  resolveVisualTheme,
+  type VisualThemeDefinition,
+} from "./visual-themes";
+import {
+  WHITEPAPER_AUTHOR_MODEL,
+  WHITEPAPER_DIAGRAM_MODEL,
+  WHITEPAPER_FAST_MODEL,
+  WHITEPAPER_IMAGE_FALLBACK_MODEL,
+  WHITEPAPER_IMAGE_MODEL,
+  createGenAIClient,
+  extractUniqueGroundingSources,
+  generateImageWithGoogleModel,
+  getCurrentDateContext,
+  resolveGroundingSources,
+  slugifyTitle,
+} from "./whitepaper";
+import {
+  extractPcmFromWav,
+  hydrateFallbackWhitePaperReport,
+  pickContrastingCohostVoice,
+  scrubForSpokenAudio,
+  type FallbackWhitePaperSeed,
+} from "./whitepaper-extras";
+import { gdriveEnsureFolder, gdriveUploadBinaryFile } from "./workspace-tools";
+
+const execFileAsync = promisify(execFile);
+
+export const VIDEO_ASSET_ID = "video-main";
+export const MAX_VIDEO_VARIANTS = 6;
+export const VEO_PRIMARY_MODEL = process.env.GEMINI_VEO_MODEL || "veo-3.1-fast-generate-001";
+export const VEO_FALLBACK_MODEL = process.env.GEMINI_VEO_FALLBACK_MODEL || "veo-3.0-fast-generate-001";
+
+const SAFE_MARGIN_X = 88;
+const SAFE_MARGIN_TOP = 56;
+const SAFE_MARGIN_BOTTOM = 150;
+const XFADE_DURATION_SEC = 0.45;
+const VIDEO_FPS = 30;
+const VIDEO_TIMESCALE = 30_000;
+
+export interface VideoDialogueTurn {
+  speaker: "Host" | "Cohost";
+  text: string;
+}
+
+export interface VideoStatBlock {
+  value: string;
+  label: string;
+  note?: string;
+}
+
+export interface VideoBulletItem {
+  label: string;
+  text: string;
+}
+
+export type ExplainerSceneLayout = "hero" | "chart" | "stat" | "bullets";
+
+export interface VideoExplainerScene {
+  id: string;
+  index: number;
+  kicker: string;
+  headline: string;
+  subtitle: string;
+  layout: ExplainerSceneLayout;
+  stat?: VideoStatBlock;
+  bullets?: VideoBulletItem[];
+  chartSpec?: PublicationChartSpec;
+  imagePrompt?: string;
+  hasArtworkWindow: boolean;
+  turns: VideoDialogueTurn[];
+  narration: string;
+}
+
+export interface ExplainerStoryboard {
+  mode: "explainer";
+  title: string;
+  subtitle: string;
+  footerSourceLine: string;
+  scenes: VideoExplainerScene[];
+}
+
+export interface VideoCinematicScorecardRow {
+  entity: string;
+  metricA: string;
+  metricB: string;
+  verdict: string;
+  highlight?: boolean;
+}
+
+export interface VideoCinematicSegment {
+  id: string;
+  index: number;
+  kind: "veo_motion" | "data_plate";
+  kicker: string;
+  headline: string;
+  subtitle: string;
+  keyframePrompt?: string;
+  motionPrompt?: string;
+  lowerThirdBadge?: string;
+  kpis?: VideoStatBlock[];
+  tableColumns?: [string, string, string, string];
+  tableRows?: VideoCinematicScorecardRow[];
+  bullets?: VideoBulletItem[];
+  chartSpec?: PublicationChartSpec;
+  turns: VideoDialogueTurn[];
+  narration: string;
+}
+
+export interface CinematicStoryboard {
+  mode: "cinematic";
+  title: string;
+  subtitle: string;
+  footerSourceLine: string;
+  segments: VideoCinematicSegment[];
+}
+
+export interface VideoPalette {
+  visualThemeId: string;
+  themeName: string;
+  shortName: string;
+  isDark: boolean;
+  canvasBgHex: string;
+  surfaceBgHex: string;
+  darkBgHex: string;
+  accentHex: string;
+  secondaryHex: string;
+  accessibleAccentHex: string;
+  accessibleSecondaryHex: string;
+  accentInkHex: string;
+  inkHex: string;
+  mutedInkHex: string;
+  borderHex: string;
+  gridHex: string;
+  displayFontCss: string;
+  bodyFontCss: string;
+  monoFontCss: string;
+  artDirection: string;
+  brandName?: string;
+}
+
+export interface VideoArtworkRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  r: number;
+}
+
+export interface CaptionChunk {
+  text: string;
+  startOffset: number;
+  endOffset: number;
+  durationSec: number;
+}
+
+export interface SubtitleCue {
+  start: number;
+  end: number;
+  text: string;
+  speaker?: string;
+}
+
+interface ActiveVideoJob {
+  promise: Promise<void>;
+  signature: string;
+  runId: string;
+}
+
+const activeVideoJobs = new Map<string, ActiveVideoJob>();
+
+// ---- 1. Normalization & Deterministic ID Helpers ---------------------------
+
+export function briefVideoReportIdForItem(actionItemId: string): string {
+  return `wp_vid_${safeSeg(actionItemId, "item")}`.slice(0, 64);
+}
+
+export function normalizeVideoProductionMode(raw?: string | null): VideoProductionMode {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (
+    clean === "cinematic"
+    || clean === "veo"
+    || clean === "film"
+    || clean === "movie"
+    || clean === "trailer"
+    || clean === "documentary"
+    || clean === "living"
+    || clean === "hybrid"
+    || clean === "motion"
+  ) {
+    return "cinematic";
+  }
+  return "explainer";
+}
+
+export function normalizeVideoAspectRatio(raw?: string | null): VideoAspectRatio {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (
+    clean === "portrait"
+    || clean === "vertical"
+    || clean === "9:16"
+    || clean === "9x16"
+    || clean === "reels"
+    || clean === "shorts"
+    || clean === "tiktok"
+    || clean === "mobile"
+    || clean === "phone"
+    || clean === "tall"
+  ) {
+    return "portrait";
+  }
+  return "landscape";
+}
+
+export function normalizeVideoNarrationFormat(
+  raw?: string | null,
+  mode?: VideoProductionMode,
+): VideoNarrationFormat {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (
+    clean === "narrator"
+    || clean === "single"
+    || clean === "single_narrator"
+    || clean === "single-narrator"
+    || clean === "solo"
+    || clean === "voiceover"
+    || clean === "monologue"
+    || clean === "audiobook"
+  ) {
+    return "narrator";
+  }
+  if (
+    clean === "two_host"
+    || clean === "two-host"
+    || clean === "twohost"
+    || clean === "podcast"
+    || clean === "dialogue"
+    || clean === "dialog"
+    || clean === "hosts"
+    || clean === "conversation"
+    || clean === "conversational"
+  ) {
+    return "two_host";
+  }
+  return mode === "cinematic" ? "narrator" : "two_host";
+}
+
+export function getVideoCanvasSize(aspectRatio: VideoAspectRatio): { width: number; height: number } {
+  return aspectRatio === "portrait"
+    ? { width: 1080, height: 1920 }
+    : { width: 1920, height: 1080 };
+}
+
+/**
+ * Locked artwork window geometry for Explainer scenes:
+ * - Landscape (1920x1080): exact 4:3 right-hand cutout (800x600) strictly inside 88px/56px/150px safe margins
+ * - Portrait (1080x1920): exact 16:9 top cutout (904x508) strictly inside 88px/56px/150px safe margins
+ */
+export function getExplainerArtworkRect(aspectRatio: VideoAspectRatio): VideoArtworkRect {
+  if (aspectRatio === "portrait") {
+    return { x: SAFE_MARGIN_X, y: 158, w: 904, h: 508, r: 22 };
+  }
+  return { x: 1032, y: 186, w: 800, h: 600, r: 22 };
+}
+
+function buildFontStack(fontName: string, kind: "display" | "body" | "mono"): string {
+  if (kind === "mono") {
+    return `'${fontName}', 'Liberation Mono', 'DejaVu Sans Mono', monospace`;
+  }
+  const lower = fontName.toLowerCase();
+  const isSerif = lower.includes("playfair") || lower.includes("merriweather") || lower.includes("georgia") || lower.includes("serif");
+  if (isSerif) {
+    return `'${fontName}', 'Noto Serif', 'Liberation Serif', 'DejaVu Serif', Georgia, serif`;
+  }
+  return `'${fontName}', 'Noto Sans', 'Liberation Sans', 'DejaVu Sans', Arial, sans-serif`;
+}
+
+function blendHex(hexA: string, hexB: string, ratioB: number): string {
+  if (!isValidHexColor(hexA) || !isValidHexColor(hexB)) return hexA;
+  const a = parseInt(hexA.slice(1), 16);
+  const b = parseInt(hexB.slice(1), 16);
+  const mix = (ca: number, cb: number) =>
+    Math.max(0, Math.min(255, Math.round(ca * (1 - ratioB) + cb * ratioB)));
+  const toHex = (n: number) => n.toString(16).padStart(2, "0").toUpperCase();
+  return `#${toHex(mix((a >> 16) & 255, (b >> 16) & 255))}${toHex(mix((a >> 8) & 255, (b >> 8) & 255))}${toHex(mix(a & 255, b & 255))}`;
+}
+
+function paletteFromVisualTheme(theme: VisualThemeDefinition): VideoPalette {
+  const accessibleAccentHex = ensureAccessibleColorOnBg(theme.accentHex, theme.canvasBgHex, 4.5);
+  const accessibleSecondaryHex = ensureAccessibleColorOnBg(theme.secondaryHex, theme.canvasBgHex, 4.2);
+  const accentInkHex = pickContrastingInkHex(theme.accentHex, "#FFFFFF", "#0F172A");
+  const borderHex = theme.isDark
+    ? blendHex(theme.surfaceBgHex, theme.inkHex, 0.16)
+    : blendHex(theme.canvasBgHex, theme.inkHex, 0.14);
+  const gridHex = theme.isDark
+    ? blendHex(theme.surfaceBgHex, theme.inkHex, 0.12)
+    : blendHex(theme.canvasBgHex, theme.inkHex, 0.09);
+
+  return {
+    visualThemeId: theme.id,
+    themeName: theme.name,
+    shortName: theme.shortName,
+    isDark: theme.isDark,
+    canvasBgHex: theme.canvasBgHex,
+    surfaceBgHex: theme.surfaceBgHex,
+    darkBgHex: theme.darkBgHex,
+    accentHex: theme.accentHex,
+    secondaryHex: theme.secondaryHex,
+    accessibleAccentHex,
+    accessibleSecondaryHex,
+    accentInkHex,
+    inkHex: theme.inkHex,
+    mutedInkHex: theme.mutedInkHex,
+    borderHex,
+    gridHex,
+    displayFontCss: buildFontStack(theme.displayFont, "display"),
+    bodyFontCss: buildFontStack(theme.bodyFont, "body"),
+    monoFontCss: buildFontStack(theme.monoFont, "mono"),
+    artDirection: theme.slidesArtDirection,
+  };
+}
+
+export function resolveVideoPalette(
+  style: ReportStyle,
+  brandKit?: BrandKit,
+  visualThemeId?: string,
+): VideoPalette {
+  const explicitTheme = getVisualThemeById(visualThemeId);
+  if (explicitTheme) {
+    return paletteFromVisualTheme(explicitTheme);
+  }
+
+  const cleanKit = sanitizeBrandKit(brandKit);
+  if (cleanKit?.enabled) {
+    const canvasBgHex = cleanKit.canvasHex || "#FFFFFF";
+    const inkHex = pickContrastingInkHex(canvasBgHex, "#F8FAFC", "#0F172A");
+    const isDark = inkHex === "#F8FAFC";
+    const surfaceBgHex = isDark
+      ? blendHex(canvasBgHex, "#FFFFFF", 0.08)
+      : mixWithWhiteHex(cleanKit.primaryHex, 0.07);
+    const mutedInkHex = isDark ? "#CBD5E1" : "#475569";
+    const accessibleAccentHex = ensureAccessibleColorOnBg(cleanKit.primaryHex, canvasBgHex, 4.5);
+    const accessibleSecondaryHex = ensureAccessibleColorOnBg(cleanKit.secondaryHex, canvasBgHex, 4.2);
+    const fontPair = BRAND_FONT_PRESETS[cleanKit.fontPreset || "editorial"] || BRAND_FONT_PRESETS.editorial;
+    return {
+      visualThemeId: "brand_kit",
+      themeName: `${cleanKit.brandName} Brand`,
+      shortName: cleanKit.brandName.slice(0, 18),
+      isDark,
+      canvasBgHex,
+      surfaceBgHex,
+      darkBgHex: isDark ? darkenHex(canvasBgHex, 0.5) : cleanKit.primaryHex,
+      accentHex: cleanKit.primaryHex,
+      secondaryHex: cleanKit.secondaryHex,
+      accessibleAccentHex,
+      accessibleSecondaryHex,
+      accentInkHex: pickContrastingInkHex(cleanKit.primaryHex, "#FFFFFF", "#0F172A"),
+      inkHex,
+      mutedInkHex,
+      borderHex: isDark ? blendHex(surfaceBgHex, "#FFFFFF", 0.16) : blendHex(canvasBgHex, "#0F172A", 0.13),
+      gridHex: isDark ? blendHex(surfaceBgHex, "#FFFFFF", 0.10) : blendHex(canvasBgHex, "#0F172A", 0.08),
+      displayFontCss: buildFontStack(fontPair.displayFont, "display"),
+      bodyFontCss: buildFontStack(fontPair.bodyFont, "body"),
+      monoFontCss: buildFontStack("JetBrains Mono", "mono"),
+      artDirection: `Refined editorial studio photography and clean architectural minimalism in ${cleanKit.primaryHex} and ${cleanKit.secondaryHex} tailored for ${cleanKit.brandName}.`,
+      brandName: cleanKit.brandName,
+    };
+  }
+
+  return paletteFromVisualTheme(resolveVisualTheme(undefined, style));
+}
+
+// ---- 2. Clause-Aware Subtitles & SRT Generation ----------------------------
+
+const DANGLING_END_WORDS = new Set([
+  "and", "or", "but", "nor", "so", "yet",
+  "the", "a", "an",
+  "of", "to", "in", "for", "with", "on", "at", "by", "from", "into", "onto", "over", "under", "about", "as",
+  "that", "which", "who", "whom", "whose", "where", "when", "while", "if", "than", "then",
+  "is", "are", "was", "were", "be", "has", "have", "had",
+  "its", "their", "our", "your", "his", "her", "this", "these", "those",
+]);
+
+function normalizeWordToken(word: string): string {
+  return word.replace(/^["'“‘(\[]+|["'”’.,!?;:)\]]+$/g, "").toLowerCase();
+}
+
+function isDanglingEndWord(word: string): boolean {
+  if (!word) return false;
+  // A word ending a complete sentence (e.g. "brought in.") is terminal, not dangling.
+  if (/[.!?]["'”’)\]]*$/.test(word)) return false;
+  const bare = normalizeWordToken(word);
+  return DANGLING_END_WORDS.has(bare);
+}
+
+/**
+ * Splits spoken narration into ~10-16 word caption chunks strictly preferring sentence/clause
+ * boundaries (. ? ! — ; ,) and NEVER ending a chunk on a dangling article, conjunction, or
+ * preposition ("and", "or", "but", "the", "a", "an", "of", "to", "in", "for", "with", "that", "which").
+ */
+export function splitCaptionChunksClauseAware(text: string, durationSec: number): CaptionChunk[] {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 1;
+  if (!clean) return [];
+
+  const words = clean.split(" ").filter(Boolean);
+  if (words.length === 0) return [];
+  if (words.length <= 16) {
+    return [{
+      text: clean,
+      startOffset: 0,
+      endOffset: safeDur,
+      durationSec: safeDur,
+    }];
+  }
+
+  const rawChunks: string[] = [];
+  let cursor = 0;
+
+  while (cursor < words.length) {
+    const remaining = words.length - cursor;
+    if (remaining <= 16) {
+      rawChunks.push(words.slice(cursor).join(" "));
+      break;
+    }
+
+    // Balanced target prevents awkward 2-3 word orphan tails on the final chunk
+    const idealTarget = remaining <= 26 ? Math.round(remaining / 2) : 13;
+    const minLen = Math.max(5, Math.min(8, idealTarget - 4));
+    const maxLen = Math.min(remaining - 4, 17);
+    const searchMax = Math.max(minLen, maxLen);
+
+    let bestLen = Math.min(Math.max(idealTarget, minLen), searchMax);
+    let bestScore = -Infinity;
+
+    for (let len = minLen; len <= searchMax; len++) {
+      const endWord = words[cursor + len - 1];
+      const nextWord = words[cursor + len] || "";
+      const tailRemaining = remaining - len;
+
+      let score = -Math.abs(len - idealTarget) * 3.5;
+
+      // Strongest preference: sentence termination (. ? !)
+      if (/[.!?]["'”’)\]]*$/.test(endWord)) {
+        score += 110;
+      } else if (/[—–;:]["'”’)\]]*$/.test(endWord)) {
+        // Strong clause pause (em-dash, semicolon, colon)
+        score += 75;
+      } else if (/[,]["'”’)\]]*$/.test(endWord)) {
+        // Comma clause boundary
+        score += 55;
+      }
+
+      // Hard penalty for dangling articles/conjunctions/prepositions at chunk end
+      if (isDanglingEndWord(endWord)) {
+        score -= 240;
+      }
+
+      // Mild bonus if the next chunk starts on a natural clause connector or capitalized word
+      if (/^(?:and|but|while|because|however|yet|so|which|where|when|although|instead|meanwhile)$/i.test(normalizeWordToken(nextWord))) {
+        score += 18;
+      }
+
+      // Avoid splitting immediately between a standalone number/currency and its unit
+      if (/^[$€£¥]?\d+(?:[.,]\d+)?$/.test(endWord) && /^(?:percent|billion|million|thousand|trillion|gigawatts?|megawatts?|dollars?|euros?|years?|months?|days?|hours?|times|x)$/i.test(normalizeWordToken(nextWord))) {
+        score -= 45;
+      }
+
+      // Keep chunks comfortably inside the 10-16 word sweet spot unless a sentence ends cleanly
+      if (len >= 10 && len <= 16) {
+        score += 12;
+      }
+
+      // Penalize leaving a tiny non-sentence orphan at the end
+      if (tailRemaining < 5 && !/[.!?]["'”’)\]]*$/.test(endWord)) {
+        score -= 40;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestLen = len;
+      }
+    }
+
+    // Strict post-guard: NEVER end a chunk on a dangling word if any nearby non-dangling cut exists
+    if (isDanglingEndWord(words[cursor + bestLen - 1])) {
+      let fixedLen = bestLen;
+      for (let delta = 1; delta <= 6; delta++) {
+        const back = bestLen - delta;
+        if (back >= 4 && !isDanglingEndWord(words[cursor + back - 1])) {
+          fixedLen = back;
+          break;
+        }
+        const fwd = bestLen + delta;
+        if (fwd < remaining - 2 && fwd <= 19 && !isDanglingEndWord(words[cursor + fwd - 1])) {
+          fixedLen = fwd;
+          break;
+        }
+      }
+      bestLen = fixedLen;
+    }
+
+    rawChunks.push(words.slice(cursor, cursor + bestLen).join(" "));
+    cursor += bestLen;
+  }
+
+  // Weight duration proportionally to spoken syllable/char length + natural punctuation pauses
+  const weights = rawChunks.map(chunk => {
+    const wc = chunk.split(/\s+/).length;
+    const pauseBonus = (chunk.match(/[.!?]/g)?.length || 0) * 2.2
+      + (chunk.match(/[,;:—–]/g)?.length || 0) * 1.1;
+    return Math.max(1, wc + chunk.length * 0.14 + pauseBonus);
+  });
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0);
+
+  let running = 0;
+  return rawChunks.map((chunkText, idx) => {
+    const isLast = idx === rawChunks.length - 1;
+    const chunkDur = isLast
+      ? Math.max(0.2, safeDur - running)
+      : Math.max(0.2, (weights[idx] / totalWeight) * safeDur);
+    const startOffset = Number(running.toFixed(3));
+    const endOffset = isLast ? Number(safeDur.toFixed(3)) : Number((running + chunkDur).toFixed(3));
+    running = endOffset;
+    return {
+      text: chunkText,
+      startOffset,
+      endOffset,
+      durationSec: Number((endOffset - startOffset).toFixed(3)),
+    };
+  });
+}
+
+function formatSrtTimestamp(sec: number): string {
+  const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const totalMs = Math.round(clamped * 1000);
+  const hours = Math.floor(totalMs / 3_600_000);
+  const minutes = Math.floor((totalMs % 3_600_000) / 60_000);
+  const seconds = Math.floor((totalMs % 60_000) / 1000);
+  const millis = totalMs % 1000;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")},${String(millis).padStart(3, "0")}`;
+}
+
+export function buildSrtSubtitles(cues: SubtitleCue[]): string {
+  const valid = cues
+    .map(c => ({
+      start: Math.max(0, Number(c.start) || 0),
+      end: Math.max(0, Number(c.end) || 0),
+      text: String(c.text || "").replace(/\s+/g, " ").trim(),
+      speaker: c.speaker ? String(c.speaker).trim() : undefined,
+    }))
+    .filter(c => c.text.length > 0 && c.end > c.start + 0.04)
+    .sort((a, b) => a.start - b.start);
+
+  if (valid.length === 0) return "";
+
+  const blocks: string[] = [];
+  for (let i = 0; i < valid.length; i++) {
+    const cue = valid[i];
+    const nextStart = i + 1 < valid.length ? valid[i + 1].start : Infinity;
+    const safeEnd = Math.max(cue.start + 0.15, Math.min(cue.end, nextStart - 0.02));
+    const lineText = cue.speaker ? `${cue.speaker}: ${cue.text}` : cue.text;
+    blocks.push(
+      `${i + 1}\n${formatSrtTimestamp(cue.start)} --> ${formatSrtTimestamp(safeEnd)}\n${lineText}`,
+    );
+  }
+  return `${blocks.join("\n\n")}\n`;
+}
+
+// ---- 3. Clean Plain-Text & XML/SVG Helpers ---------------------------------
+
+const INTERNAL_BRAND_RE =
+  /\b(?:nano\s*banana(?:\s+pro|\s+\d+)?|google\s+genai|vertex\s*ai|imagen(?:\s*\d+)?|veo(?:\s*\d+(?:\.\d+)?)?|meeker\s+internal|adk\s+agent)\b/gi;
+const STRICT_FOOTER_BRAND_RE =
+  /\b(?:nano\s*banana(?:\s+pro|\s+\d+)?|gemini(?:\s+[\d.]+(?:\s*(?:pro|flash|ultra|live|image|preview))*)?|vertex\s*ai|google\s+genai|imagen(?:\s*\d+)?|veo(?:\s*\d+(?:\.\d+)?)?|meeker\s+internal|adk\s+agent)\b/gi;
+const GENERATED_CREDIT_RE = /\b(?:generated|created|powered|rendered|made|produced)\s+(?:by|with|using)\s+[^.,;|]+/gi;
+
+function stripInternalMentions(raw: string, strictFooter = false): string {
+  return String(raw || "")
+    .replace(GENERATED_CREDIT_RE, "")
+    .replace(strictFooter ? STRICT_FOOTER_BRAND_RE : INTERNAL_BRAND_RE, "")
+    .replace(/\(\s*\)/g, "")
+    .replace(/\s*[,;|·—–-]+\s*$/g, "")
+    .replace(/^\s*[,;|·—–-]+\s*/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function cleanSlideText(raw: unknown, maxLen: number): string {
+  const cleaned = String(raw || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\[\d+(?:\s*,\s*\d+)*\]/g, "")
+    .replace(/\{\{\s*FIGURE\s*:[^}]*\}\}/gi, "")
+    .replace(/[*_`~#>|]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const stripped = stripInternalMentions(cleaned, false);
+  if (stripped.length <= maxLen) return stripped;
+  const cut = stripped.slice(0, maxLen).trim();
+  const lastSpace = cut.lastIndexOf(" ");
+  const best = lastSpace > maxLen * 0.62 ? cut.slice(0, lastSpace) : cut;
+  return `${best.replace(/[,;:\s-]+$/, "").trim()}…`;
+}
+
+function escXml(s: string): string {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function wrapSvgText(
+  raw: string,
+  maxWidthPx: number,
+  fontSizePx: number,
+  maxLines: number,
+  widthRatio = 0.56,
+): string[] {
+  const clean = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  const maxChars = Math.max(8, Math.floor((maxWidthPx * 0.92) / (fontSizePx * widthRatio)));
+  if (clean.length <= maxChars || maxLines <= 1) {
+    return [clean.length <= maxChars ? clean : `${clean.slice(0, Math.max(4, maxChars - 1)).trimEnd()}…`];
+  }
+  const words = clean.split(" ");
+  const lines: string[] = [];
+  let current = "";
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length <= maxChars) {
+      current = candidate;
+    } else if (!current) {
+      lines.push(`${word.slice(0, Math.max(4, maxChars - 1))}…`);
+      if (lines.length >= maxLines) return lines;
+    } else {
+      lines.push(current);
+      if (lines.length >= maxLines - 1) {
+        const rest = words.slice(i).join(" ");
+        lines.push(rest.length <= maxChars ? rest : `${rest.slice(0, Math.max(4, maxChars - 1)).trimEnd()}…`);
+        return lines;
+      }
+      current = word;
+    }
+  }
+  if (current) {
+    lines.push(current.length <= maxChars ? current : `${current.slice(0, Math.max(4, maxChars - 1)).trimEnd()}…`);
+  }
+  return lines.slice(0, maxLines);
+}
+
+function svgTextBlock(opts: {
+  x: number;
+  y: number;
+  lines: string[];
+  lineHeight: number;
+  fontFamily: string;
+  fontSize: number;
+  fontWeight?: number | string;
+  fill: string;
+  anchor?: "start" | "middle" | "end";
+  letterSpacing?: number;
+}): string {
+  if (opts.lines.length === 0) return "";
+  const anchorAttr = opts.anchor && opts.anchor !== "start" ? ` text-anchor="${opts.anchor}"` : "";
+  const weightAttr = opts.fontWeight ? ` font-weight="${opts.fontWeight}"` : "";
+  const lsAttr = opts.letterSpacing ? ` letter-spacing="${opts.letterSpacing}"` : "";
+  if (opts.lines.length === 1) {
+    return `<text x="${opts.x.toFixed(1)}" y="${opts.y.toFixed(1)}"${anchorAttr} font-family="${escXml(opts.fontFamily)}" font-size="${opts.fontSize}"${weightAttr}${lsAttr} fill="${opts.fill}">${escXml(opts.lines[0])}</text>`;
+  }
+  const tspans = opts.lines
+    .map((line, i) => `<tspan x="${opts.x.toFixed(1)}" dy="${i === 0 ? 0 : opts.lineHeight}">${escXml(line)}</tspan>`)
+    .join("");
+  return `<text x="${opts.x.toFixed(1)}" y="${opts.y.toFixed(1)}"${anchorAttr} font-family="${escXml(opts.fontFamily)}" font-size="${opts.fontSize}"${weightAttr}${lsAttr} fill="${opts.fill}">${tspans}</text>`;
+}
+
+function roundedRectSubpath(x: number, y: number, w: number, h: number, r: number): string {
+  const rad = Math.min(r, w / 2, h / 2);
+  return [
+    `M ${(x + rad).toFixed(1)} ${y.toFixed(1)}`,
+    `H ${(x + w - rad).toFixed(1)}`,
+    `A ${rad.toFixed(1)} ${rad.toFixed(1)} 0 0 1 ${(x + w).toFixed(1)} ${(y + rad).toFixed(1)}`,
+    `V ${(y + h - rad).toFixed(1)}`,
+    `A ${rad.toFixed(1)} ${rad.toFixed(1)} 0 0 1 ${(x + w - rad).toFixed(1)} ${(y + h).toFixed(1)}`,
+    `H ${(x + rad).toFixed(1)}`,
+    `A ${rad.toFixed(1)} ${rad.toFixed(1)} 0 0 1 ${x.toFixed(1)} ${(y + h - rad).toFixed(1)}`,
+    `V ${(y + rad).toFixed(1)}`,
+    `A ${rad.toFixed(1)} ${rad.toFixed(1)} 0 0 1 ${(x + rad).toFixed(1)} ${y.toFixed(1)}`,
+    "Z",
+  ].join(" ");
+}
+
+function buildSourceLine(sources?: GroundingSource[], brandKit?: BrandKit): string {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const s of sources || []) {
+    let host = "";
+    try {
+      const u = new URL(s.uri);
+      const h = u.hostname.replace(/^www\./i, "");
+      if (h && !h.includes("vertexaisearch.cloud.google.com")) host = h;
+    } catch {
+      // Fallback to title
+    }
+    const label = stripInternalMentions(host || cleanSlideText(s.title, 28), true);
+    if (!label || seen.has(label.toLowerCase())) continue;
+    seen.add(label.toLowerCase());
+    names.push(label);
+    if (names.length >= 3) break;
+  }
+  if (names.length > 0) return `Sources: ${names.join(" · ")}`;
+  const cleanKit = sanitizeBrandKit(brandKit);
+  return cleanKit?.enabled ? `${cleanKit.brandName} Research` : "Meeker Research Brief";
+}
+
+// ---- 4. Embedded Deterministic Chart SVG (Light & Dark Theme Aware!) -------
+
+function embedChartIntoVideoSvg(opts: {
+  spec: PublicationChartSpec;
+  style: ReportStyle;
+  palette: VideoPalette;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}): string {
+  const { spec, style, palette, x, y, width, height } = opts;
+  const chartBrandKit: BrandKit = {
+    enabled: true,
+    brandName: palette.brandName || palette.themeName,
+    primaryHex: palette.accessibleAccentHex,
+    secondaryHex: palette.accessibleSecondaryHex,
+    canvasHex: palette.surfaceBgHex,
+  };
+
+  let rawSvg = renderPublicationChartSVG(
+    spec,
+    palette.isDark ? "technical" : style,
+    {
+      canvasBgHex: palette.isDark ? undefined : palette.surfaceBgHex,
+      borderless: true,
+      showTopRule: false,
+      brandKit: chartBrandKit,
+    },
+  );
+
+  // Re-map technical light tokens cleanly to dark theme tokens when rendering on dark canvases
+  if (palette.isDark) {
+    rawSvg = rawSvg
+      .replace(/fill="#F8FAFC"/gi, `fill="${palette.surfaceBgHex}"`)
+      .replace(/fill="#FFFFFF"/gi, `fill="${palette.canvasBgHex}"`)
+      .replace(/fill="#0F172A"/gi, `fill="${palette.inkHex}"`)
+      .replace(/fill="#475569"/gi, `fill="${palette.mutedInkHex}"`)
+      .replace(/fill="#334155"/gi, `fill="${palette.inkHex}"`)
+      .replace(/stroke="#334155"/gi, `stroke="${palette.mutedInkHex}"`)
+      .replace(/stroke="#E2E8F0"/gi, `stroke="${palette.gridHex}"`)
+      .replace(/fill="#64748B"/gi, `fill="${palette.mutedInkHex}"`)
+      .replace(/stroke="#64748B"/gi, `stroke="${palette.mutedInkHex}"`);
+  }
+
+  // Strip outer <svg ...> opening & closing tags and wrap inside nested positioned <svg>
+  const inner = rawSvg
+    .replace(/^<svg\b[^>]*>/i, "")
+    .replace(/<\/svg>\s*$/i, "");
+
+  return [
+    `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="20" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.5"/>`,
+    `<svg x="${x + 14}" y="${y + 14}" width="${width - 28}" height="${height - 28}" viewBox="0 0 920 520" preserveAspectRatio="xMidYMid meet">`,
+    inner,
+    `</svg>`,
+  ].join("\n");
+}
+
+// ---- 5. Deterministic Slide, Data Plate, Lower-Third & Caption SVG Renderers
+
+function renderSlideHeaderChrome(opts: {
+  width: number;
+  kicker: string;
+  sceneIndex: number;
+  totalScenes: number;
+  palette: VideoPalette;
+  brandLabel: string;
+}): string {
+  const { width, kicker, sceneIndex, totalScenes, palette, brandLabel } = opts;
+  const innerRight = width - SAFE_MARGIN_X;
+  const headerY = SAFE_MARGIN_TOP;
+  const pillText = cleanSlideText(kicker || "INSIGHT", 32).toUpperCase();
+  const pillW = Math.min(460, Math.max(150, pillText.length * 12.2 + 44));
+  const counterText = `${String(sceneIndex).padStart(2, "0")} / ${String(totalScenes).padStart(2, "0")}`;
+
+  return [
+    // Subtle top accent bar spanning safe width
+    `<rect x="${SAFE_MARGIN_X}" y="${headerY - 18}" width="104" height="5" rx="2.5" fill="${palette.accessibleAccentHex}"/>`,
+    // Kicker pill
+    `<rect x="${SAFE_MARGIN_X}" y="${headerY}" width="${pillW.toFixed(0)}" height="38" rx="19" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.2"/>`,
+    `<circle cx="${SAFE_MARGIN_X + 20}" cy="${headerY + 19}" r="5" fill="${palette.accessibleAccentHex}"/>`,
+    `<text x="${SAFE_MARGIN_X + 34}" y="${headerY + 25}" font-family="${escXml(palette.monoFontCss)}" font-size="16" font-weight="700" letter-spacing="1.2" fill="${palette.accessibleAccentHex}">${escXml(pillText)}</text>`,
+    // Right-aligned brand label + scene counter
+    `<text x="${innerRight - 108}" y="${headerY + 25}" text-anchor="end" font-family="${escXml(palette.bodyFontCss)}" font-size="16" font-weight="600" fill="${palette.mutedInkHex}">${escXml(cleanSlideText(brandLabel, 28))}</text>`,
+    `<rect x="${innerRight - 94}" y="${headerY + 2}" width="94" height="34" rx="17" fill="${palette.accentHex}"/>`,
+    `<text x="${innerRight - 47}" y="${headerY + 24}" text-anchor="middle" font-family="${escXml(palette.monoFontCss)}" font-size="15.5" font-weight="700" fill="${palette.accentInkHex}">${escXml(counterText)}</text>`,
+    // Crisp hairline divider
+    `<line x1="${SAFE_MARGIN_X}" y1="${headerY + 58}" x2="${innerRight}" y2="${headerY + 58}" stroke="${palette.borderHex}" stroke-width="1.2"/>`,
+  ].join("\n");
+}
+
+function renderSlideFooterChrome(opts: {
+  width: number;
+  height: number;
+  sceneIndex: number;
+  totalScenes: number;
+  palette: VideoPalette;
+  footerSourceLine?: string;
+}): string {
+  const { width, height, sceneIndex, totalScenes, palette, footerSourceLine } = opts;
+  const footerY = height - SAFE_MARGIN_BOTTOM - 8;
+  const innerRight = width - SAFE_MARGIN_X;
+  const sourceText = cleanSlideText(footerSourceLine || "Meeker Research", width > 1200 ? 78 : 48);
+
+  const dots: string[] = [];
+  const dotSpacing = 22;
+  const dotsTotalW = (totalScenes - 1) * dotSpacing;
+  const dotStartX = innerRight - dotsTotalW - 6;
+  for (let i = 1; i <= totalScenes; i++) {
+    const cx = dotStartX + (i - 1) * dotSpacing;
+    const active = i === sceneIndex;
+    dots.push(
+      active
+        ? `<rect x="${(cx - 10).toFixed(1)}" y="${(footerY - 4).toFixed(1)}" width="20" height="8" rx="4" fill="${palette.accessibleAccentHex}"/>`
+        : `<circle cx="${cx.toFixed(1)}" cy="${footerY.toFixed(1)}" r="4" fill="${palette.borderHex}"/>`,
+    );
+  }
+
+  return [
+    `<line x1="${SAFE_MARGIN_X}" y1="${footerY - 22}" x2="${innerRight}" y2="${footerY - 22}" stroke="${palette.borderHex}" stroke-width="1"/>`,
+    `<text x="${SAFE_MARGIN_X}" y="${footerY + 5}" font-family="${escXml(palette.bodyFontCss)}" font-size="16" fill="${palette.mutedInkHex}">${escXml(sourceText)}</text>`,
+    ...dots,
+  ].join("\n");
+}
+
+/**
+ * Renders a deterministic 1920x1080 (landscape) or 1080x1920 (portrait) Explainer scene SVG.
+ * - Enforces locked safe margins: 88px left/right, 56px top, 150px bottom clearance.
+ * - When `scene.hasArtworkWindow` is true, punches a 100% transparent rounded-rectangle cutout
+ *   using `fill-rule="evenodd"` + crisp border frame so Nano Banana artwork animates via
+ *   Ken Burns strictly inside that window while typography & chrome remain 100% locked!
+ */
+export function renderVideoSceneSvg(opts: {
+  scene: VideoExplainerScene;
+  totalScenes: number;
+  aspectRatio: VideoAspectRatio;
+  palette: VideoPalette;
+  style: ReportStyle;
+  brandKit?: BrandKit;
+  footerSourceLine?: string;
+}): string {
+  const { scene, totalScenes, aspectRatio, palette, style, footerSourceLine } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const isPortrait = aspectRatio === "portrait";
+  const innerW = width - SAFE_MARGIN_X * 2;
+  const brandLabel = palette.brandName || palette.themeName;
+
+  const layers: string[] = [];
+
+  // 1. Background layer (with transparent cutout hole if scene displays Nano Banana artwork!)
+  if (scene.hasArtworkWindow) {
+    const art = getExplainerArtworkRect(aspectRatio);
+    const outerPath = `M 0 0 H ${width} V ${height} H 0 Z`;
+    const holePath = roundedRectSubpath(art.x, art.y, art.w, art.h, art.r);
+    layers.push(
+      `<path d="${outerPath} ${holePath}" fill="${palette.canvasBgHex}" fill-rule="evenodd"/>`,
+    );
+    // Crisp architectural frame border strictly around the transparent artwork cutout
+    layers.push(
+      `<rect x="${art.x}" y="${art.y}" width="${art.w}" height="${art.h}" rx="${art.r}" ry="${art.r}" fill="none" stroke="${palette.borderHex}" stroke-width="2.5"/>`,
+      `<rect x="${art.x + 1}" y="${art.y + 1}" width="${art.w - 2}" height="${art.h - 2}" rx="${art.r - 1}" ry="${art.r - 1}" fill="none" stroke="${palette.accessibleAccentHex}" stroke-opacity="0.35" stroke-width="1"/>`,
+    );
+  } else {
+    layers.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="${palette.canvasBgHex}"/>`);
+  }
+
+  // Subtle geometric theme decoration (blueprint drafting ticks on dark/technical themes, strictly in safe corners)
+  if (palette.visualThemeId === "vintage_blueprint") {
+    layers.push(
+      `<line x1="${SAFE_MARGIN_X - 24}" y1="${SAFE_MARGIN_TOP - 18}" x2="${SAFE_MARGIN_X - 24}" y2="${height - SAFE_MARGIN_BOTTOM}" stroke="${palette.gridHex}" stroke-width="1" stroke-dasharray="6,6"/>`,
+    );
+  }
+
+  // 2. Locked Header & Footer Chrome (strictly inside 88px/56px/150px safe margins)
+  layers.push(renderSlideHeaderChrome({
+    width,
+    kicker: scene.kicker,
+    sceneIndex: scene.index,
+    totalScenes,
+    palette,
+    brandLabel,
+  }));
+  layers.push(renderSlideFooterChrome({
+    width,
+    height,
+    sceneIndex: scene.index,
+    totalScenes,
+    palette,
+    footerSourceLine,
+  }));
+
+  // 3. Scene Layout Body
+  if (scene.layout === "chart" && scene.chartSpec) {
+    if (!isPortrait) {
+      // Landscape Chart Plate (1920x1080)
+      const headLines = wrapSvgText(scene.headline, innerW, 44, 2, 0.56);
+      layers.push(svgTextBlock({
+        x: SAFE_MARGIN_X,
+        y: 176,
+        lines: headLines,
+        lineHeight: 52,
+        fontFamily: palette.displayFontCss,
+        fontSize: 44,
+        fontWeight: 700,
+        fill: palette.inkHex,
+      }));
+      const subY = 176 + (headLines.length - 1) * 52 + 34;
+      const subLines = wrapSvgText(scene.subtitle, innerW, 22, 2, 0.53);
+      layers.push(svgTextBlock({
+        x: SAFE_MARGIN_X,
+        y: subY,
+        lines: subLines,
+        lineHeight: 30,
+        fontFamily: palette.bodyFontCss,
+        fontSize: 22,
+        fill: palette.mutedInkHex,
+      }));
+
+      const contentTop = Math.max(286, subY + subLines.length * 30 + 18);
+      const contentH = Math.max(460, height - SAFE_MARGIN_BOTTOM - 46 - contentTop);
+      const hasRightPanel = Boolean(scene.stat || (scene.bullets && scene.bullets.length > 0));
+      const chartW = hasRightPanel ? 1160 : innerW;
+
+      layers.push(embedChartIntoVideoSvg({
+        spec: scene.chartSpec,
+        style,
+        palette,
+        x: SAFE_MARGIN_X,
+        y: contentTop,
+        width: chartW,
+        height: contentH,
+      }));
+
+      if (hasRightPanel) {
+        const panelX = SAFE_MARGIN_X + chartW + 36;
+        const panelW = innerW - chartW - 36;
+        let curY = contentTop;
+
+        if (scene.stat) {
+          const statH = 196;
+          layers.push(
+            `<rect x="${panelX}" y="${curY}" width="${panelW}" height="${statH}" rx="20" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.5"/>`,
+            `<rect x="${panelX}" y="${curY}" width="8" height="${statH}" rx="4" fill="${palette.accessibleAccentHex}"/>`,
+            svgTextBlock({
+              x: panelX + 30,
+              y: curY + 76,
+              lines: wrapSvgText(scene.stat.value, panelW - 56, 56, 1, 0.58),
+              lineHeight: 60,
+              fontFamily: palette.displayFontCss,
+              fontSize: 56,
+              fontWeight: 800,
+              fill: palette.accessibleAccentHex,
+            }),
+            svgTextBlock({
+              x: panelX + 30,
+              y: curY + 120,
+              lines: wrapSvgText(scene.stat.label, panelW - 56, 21, 2, 0.54),
+              lineHeight: 27,
+              fontFamily: palette.bodyFontCss,
+              fontSize: 21,
+              fontWeight: 700,
+              fill: palette.inkHex,
+            }),
+            scene.stat.note
+              ? svgTextBlock({
+                  x: panelX + 30,
+                  y: curY + 170,
+                  lines: wrapSvgText(scene.stat.note, panelW - 56, 16.5, 1, 0.53),
+                  lineHeight: 22,
+                  fontFamily: palette.bodyFontCss,
+                  fontSize: 16.5,
+                  fill: palette.mutedInkHex,
+                })
+              : "",
+          );
+          curY += statH + 22;
+        }
+
+        const takeaways = (scene.bullets || []).slice(0, 2);
+        const remainingH = contentTop + contentH - curY;
+        const cardH = takeaways.length > 0 ? Math.min(180, Math.floor((remainingH - (takeaways.length - 1) * 16) / takeaways.length)) : 0;
+        takeaways.forEach((b, idx) => {
+          const cy = curY + idx * (cardH + 16);
+          layers.push(
+            `<rect x="${panelX}" y="${cy}" width="${panelW}" height="${cardH}" rx="18" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.2"/>`,
+            svgTextBlock({
+              x: panelX + 26,
+              y: cy + 38,
+              lines: wrapSvgText(b.label.toUpperCase(), panelW - 52, 16, 1, 0.58),
+              lineHeight: 22,
+              fontFamily: palette.monoFontCss,
+              fontSize: 16,
+              fontWeight: 700,
+              fill: palette.accessibleSecondaryHex,
+              letterSpacing: 0.7,
+            }),
+            svgTextBlock({
+              x: panelX + 26,
+              y: cy + 72,
+              lines: wrapSvgText(b.text, panelW - 52, 19.5, 3, 0.54),
+              lineHeight: 26,
+              fontFamily: palette.bodyFontCss,
+              fontSize: 19.5,
+              fill: palette.inkHex,
+            }),
+          );
+        });
+      }
+    } else {
+      // Portrait Chart Plate (1080x1920)
+      const headLines = wrapSvgText(scene.headline, innerW, 46, 3, 0.56);
+      layers.push(svgTextBlock({
+        x: SAFE_MARGIN_X,
+        y: 184,
+        lines: headLines,
+        lineHeight: 56,
+        fontFamily: palette.displayFontCss,
+        fontSize: 46,
+        fontWeight: 700,
+        fill: palette.inkHex,
+      }));
+      const subY = 184 + (headLines.length - 1) * 56 + 40;
+      const subLines = wrapSvgText(scene.subtitle, innerW, 24, 2, 0.54);
+      layers.push(svgTextBlock({
+        x: SAFE_MARGIN_X,
+        y: subY,
+        lines: subLines,
+        lineHeight: 34,
+        fontFamily: palette.bodyFontCss,
+        fontSize: 24,
+        fill: palette.mutedInkHex,
+      }));
+
+      const chartTop = Math.max(390, subY + subLines.length * 34 + 28);
+      const chartH = 560;
+      layers.push(embedChartIntoVideoSvg({
+        spec: scene.chartSpec,
+        style,
+        palette,
+        x: SAFE_MARGIN_X,
+        y: chartTop,
+        width: innerW,
+        height: chartH,
+      }));
+
+      let curY = chartTop + chartH + 34;
+      if (scene.stat) {
+        layers.push(
+          `<rect x="${SAFE_MARGIN_X}" y="${curY}" width="${innerW}" height="170" rx="20" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.5"/>`,
+          `<rect x="${SAFE_MARGIN_X}" y="${curY}" width="10" height="170" rx="5" fill="${palette.accessibleAccentHex}"/>`,
+          svgTextBlock({
+            x: SAFE_MARGIN_X + 34,
+            y: curY + 78,
+            lines: wrapSvgText(scene.stat.value, 320, 56, 1, 0.58),
+            lineHeight: 60,
+            fontFamily: palette.displayFontCss,
+            fontSize: 56,
+            fontWeight: 800,
+            fill: palette.accessibleAccentHex,
+          }),
+          svgTextBlock({
+            x: SAFE_MARGIN_X + 360,
+            y: curY + 62,
+            lines: wrapSvgText(scene.stat.label, innerW - 390, 24, 2, 0.54),
+            lineHeight: 30,
+            fontFamily: palette.bodyFontCss,
+            fontSize: 24,
+            fontWeight: 700,
+            fill: palette.inkHex,
+          }),
+          scene.stat.note
+            ? svgTextBlock({
+                x: SAFE_MARGIN_X + 360,
+                y: curY + 126,
+                lines: wrapSvgText(scene.stat.note, innerW - 390, 19, 1, 0.53),
+                lineHeight: 24,
+                fontFamily: palette.bodyFontCss,
+                fontSize: 19,
+                fill: palette.mutedInkHex,
+              })
+            : "",
+        );
+        curY += 196;
+      }
+
+      const takeaways = (scene.bullets || []).slice(0, 2);
+      takeaways.forEach((b, idx) => {
+        const cy = curY + idx * 182;
+        if (cy + 162 > height - SAFE_MARGIN_BOTTOM - 36) return;
+        layers.push(
+          `<rect x="${SAFE_MARGIN_X}" y="${cy}" width="${innerW}" height="162" rx="18" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.2"/>`,
+          svgTextBlock({
+            x: SAFE_MARGIN_X + 28,
+            y: cy + 42,
+            lines: wrapSvgText(b.label.toUpperCase(), innerW - 56, 18, 1, 0.58),
+            lineHeight: 24,
+            fontFamily: palette.monoFontCss,
+            fontSize: 18,
+            fontWeight: 700,
+            fill: palette.accessibleSecondaryHex,
+            letterSpacing: 0.8,
+          }),
+          svgTextBlock({
+            x: SAFE_MARGIN_X + 28,
+            y: cy + 82,
+            lines: wrapSvgText(b.text, innerW - 56, 22, 3, 0.54),
+            lineHeight: 29,
+            fontFamily: palette.bodyFontCss,
+            fontSize: 22,
+            fill: palette.inkHex,
+          }),
+        );
+      });
+    }
+  } else {
+    // Artwork-window layouts: "hero" | "stat" | "bullets"
+    const colX = SAFE_MARGIN_X;
+    const colW = isPortrait ? innerW : 888;
+    const contentStartY = isPortrait
+      ? (scene.hasArtworkWindow ? 726 : 196)
+      : 204;
+
+    const headSize = scene.layout === "hero" ? (isPortrait ? 56 : 56) : (isPortrait ? 48 : 44);
+    const headLH = Math.round(headSize * 1.18);
+    const headMaxLines = scene.layout === "hero" ? 3 : 2;
+    const headLines = wrapSvgText(scene.headline, colW, headSize, headMaxLines, 0.57);
+
+    layers.push(svgTextBlock({
+      x: colX,
+      y: contentStartY,
+      lines: headLines,
+      lineHeight: headLH,
+      fontFamily: palette.displayFontCss,
+      fontSize: headSize,
+      fontWeight: 800,
+      fill: palette.inkHex,
+    }));
+
+    let curY = contentStartY + (headLines.length - 1) * headLH + 42;
+    const subSize = scene.layout === "hero" ? 26 : 22;
+    const subLH = Math.round(subSize * 1.38);
+    const subLines = wrapSvgText(scene.subtitle, colW, subSize, scene.layout === "hero" ? 4 : 2, 0.54);
+    layers.push(svgTextBlock({
+      x: colX,
+      y: curY,
+      lines: subLines,
+      lineHeight: subLH,
+      fontFamily: palette.bodyFontCss,
+      fontSize: subSize,
+      fill: palette.mutedInkHex,
+    }));
+    curY += subLines.length * subLH + 28;
+
+    const maxBottomY = height - SAFE_MARGIN_BOTTOM - 44;
+
+    if (scene.layout === "stat" && scene.stat) {
+      const cardH = Math.min(isPortrait ? 270 : 244, Math.max(170, maxBottomY - curY - 140));
+      layers.push(
+        `<rect x="${colX}" y="${curY}" width="${colW}" height="${cardH}" rx="22" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.5"/>`,
+        `<rect x="${colX}" y="${curY}" width="10" height="${cardH}" rx="5" fill="${palette.accessibleAccentHex}"/>`,
+        svgTextBlock({
+          x: colX + 36,
+          y: curY + 96,
+          lines: wrapSvgText(scene.stat.value, colW - 72, 74, 1, 0.58),
+          lineHeight: 80,
+          fontFamily: palette.displayFontCss,
+          fontSize: 74,
+          fontWeight: 800,
+          fill: palette.accessibleAccentHex,
+        }),
+        svgTextBlock({
+          x: colX + 36,
+          y: curY + 148,
+          lines: wrapSvgText(scene.stat.label, colW - 72, 26, 2, 0.54),
+          lineHeight: 33,
+          fontFamily: palette.bodyFontCss,
+          fontSize: 26,
+          fontWeight: 700,
+          fill: palette.inkHex,
+        }),
+        scene.stat.note
+          ? svgTextBlock({
+              x: colX + 36,
+              y: curY + cardH - 28,
+              lines: wrapSvgText(scene.stat.note, colW - 72, 19, 1, 0.53),
+              lineHeight: 24,
+              fontFamily: palette.bodyFontCss,
+              fontSize: 19,
+              fill: palette.mutedInkHex,
+            })
+          : "",
+      );
+      curY += cardH + 24;
+    }
+
+    const bullets = (scene.bullets || []).slice(0, scene.layout === "hero" ? 2 : 3);
+    if (bullets.length > 0 && curY + 100 < maxBottomY) {
+      const gap = isPortrait ? 20 : 16;
+      const availH = maxBottomY - curY;
+      const cardH = Math.min(isPortrait ? 185 : 142, Math.max(96, Math.floor((availH - gap * (bullets.length - 1)) / bullets.length)));
+      bullets.forEach((b, idx) => {
+        const by = curY + idx * (cardH + gap);
+        if (by + cardH > maxBottomY + 4) return;
+        const badgeColor = idx % 2 === 0 ? palette.accessibleAccentHex : palette.accessibleSecondaryHex;
+        const badgeInk = pickContrastingInkHex(badgeColor, "#FFFFFF", "#0F172A");
+        layers.push(
+          `<rect x="${colX}" y="${by}" width="${colW}" height="${cardH}" rx="18" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.2"/>`,
+          `<rect x="${colX + 22}" y="${by + 22}" width="34" height="34" rx="10" fill="${badgeColor}"/>`,
+          `<text x="${colX + 39}" y="${by + 45}" text-anchor="middle" font-family="${escXml(palette.monoFontCss)}" font-size="16" font-weight="700" fill="${badgeInk}">${idx + 1}</text>`,
+          svgTextBlock({
+            x: colX + 72,
+            y: by + 44,
+            lines: wrapSvgText(b.label, colW - 96, 21, 1, 0.56),
+            lineHeight: 26,
+            fontFamily: palette.bodyFontCss,
+            fontSize: 21,
+            fontWeight: 700,
+            fill: palette.inkHex,
+          }),
+          svgTextBlock({
+            x: colX + 72,
+            y: by + 76,
+            lines: wrapSvgText(b.text, colW - 96, 19.5, cardH >= 145 ? 3 : 2, 0.54),
+            lineHeight: 25,
+            fontFamily: palette.bodyFontCss,
+            fontSize: 19.5,
+            fill: palette.mutedInkHex,
+          }),
+        );
+      });
+    } else if (scene.layout === "hero" && scene.stat && curY + 130 < maxBottomY) {
+      // Hero accent KPI pill at bottom of left/lower hero column
+      layers.push(
+        `<rect x="${colX}" y="${curY + 12}" width="${colW}" height="128" rx="20" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.5"/>`,
+        `<rect x="${colX}" y="${curY + 12}" width="8" height="128" rx="4" fill="${palette.accessibleAccentHex}"/>`,
+        svgTextBlock({
+          x: colX + 32,
+          y: curY + 78,
+          lines: wrapSvgText(scene.stat.value, 280, 44, 1, 0.58),
+          lineHeight: 48,
+          fontFamily: palette.displayFontCss,
+          fontSize: 44,
+          fontWeight: 800,
+          fill: palette.accessibleAccentHex,
+        }),
+        svgTextBlock({
+          x: colX + 318,
+          y: curY + 62,
+          lines: wrapSvgText(scene.stat.label, colW - 344, 21, 2, 0.54),
+          lineHeight: 26,
+          fontFamily: palette.bodyFontCss,
+          fontSize: 21,
+          fontWeight: 700,
+          fill: palette.inkHex,
+        }),
+        scene.stat.note
+          ? svgTextBlock({
+              x: colX + 318,
+              y: curY + 114,
+              lines: wrapSvgText(scene.stat.note, colW - 344, 16.5, 1, 0.53),
+              lineHeight: 22,
+              fontFamily: palette.bodyFontCss,
+              fontSize: 16.5,
+              fill: palette.mutedInkHex,
+            })
+          : "",
+      );
+    }
+  }
+
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">`,
+    ...layers.filter(Boolean),
+    `</svg>`,
+  ].join("\n");
+}
+
+/**
+ * Renders a razor-sharp themed Data/KPI Scorecard plate for Cinematic segments c2 & c4.
+ */
+export function renderCinematicDataPlateSvg(opts: {
+  segment: VideoCinematicSegment;
+  totalSegments: number;
+  aspectRatio: VideoAspectRatio;
+  palette: VideoPalette;
+  style: ReportStyle;
+  footerSourceLine?: string;
+}): string {
+  const { segment, totalSegments, aspectRatio, palette, style, footerSourceLine } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const isPortrait = aspectRatio === "portrait";
+  const innerW = width - SAFE_MARGIN_X * 2;
+  const brandLabel = palette.brandName || palette.themeName;
+
+  const layers: string[] = [
+    `<rect x="0" y="0" width="${width}" height="${height}" fill="${palette.canvasBgHex}"/>`,
+    renderSlideHeaderChrome({
+      width,
+      kicker: segment.kicker,
+      sceneIndex: segment.index,
+      totalScenes: totalSegments,
+      palette,
+      brandLabel,
+    }),
+    renderSlideFooterChrome({
+      width,
+      height,
+      sceneIndex: segment.index,
+      totalScenes: totalSegments,
+      palette,
+      footerSourceLine,
+    }),
+  ];
+
+  // Title & Subtitle
+  const headSize = isPortrait ? 46 : 44;
+  const headLines = wrapSvgText(segment.headline, innerW, headSize, 2, 0.56);
+  layers.push(svgTextBlock({
+    x: SAFE_MARGIN_X,
+    y: 176,
+    lines: headLines,
+    lineHeight: Math.round(headSize * 1.18),
+    fontFamily: palette.displayFontCss,
+    fontSize: headSize,
+    fontWeight: 800,
+    fill: palette.inkHex,
+  }));
+  const subY = 176 + (headLines.length - 1) * Math.round(headSize * 1.18) + 34;
+  const subLines = wrapSvgText(segment.subtitle, innerW, isPortrait ? 23 : 21, 2, 0.54);
+  layers.push(svgTextBlock({
+    x: SAFE_MARGIN_X,
+    y: subY,
+    lines: subLines,
+    lineHeight: isPortrait ? 31 : 28,
+    fontFamily: palette.bodyFontCss,
+    fontSize: isPortrait ? 23 : 21,
+    fill: palette.mutedInkHex,
+  }));
+
+  // 3 KPI Strip
+  const kpis = (segment.kpis || []).slice(0, 3);
+  let nextY = subY + subLines.length * (isPortrait ? 31 : 28) + 24;
+  if (kpis.length > 0) {
+    if (!isPortrait) {
+      const gap = 28;
+      const cardW = Math.floor((innerW - gap * (kpis.length - 1)) / kpis.length);
+      const cardH = 158;
+      kpis.forEach((kpi, idx) => {
+        const kx = SAFE_MARGIN_X + idx * (cardW + gap);
+        const topAccent = idx === 0 ? palette.accessibleAccentHex : idx === 1 ? palette.accessibleSecondaryHex : palette.accessibleAccentHex;
+        layers.push(
+          `<rect x="${kx}" y="${nextY}" width="${cardW}" height="${cardH}" rx="18" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.5"/>`,
+          `<rect x="${kx}" y="${nextY}" width="${cardW}" height="5" rx="2.5" fill="${topAccent}"/>`,
+          svgTextBlock({
+            x: kx + 26,
+            y: nextY + 66,
+            lines: wrapSvgText(kpi.value, cardW - 52, 46, 1, 0.58),
+            lineHeight: 50,
+            fontFamily: palette.displayFontCss,
+            fontSize: 46,
+            fontWeight: 800,
+            fill: topAccent,
+          }),
+          svgTextBlock({
+            x: kx + 26,
+            y: nextY + 104,
+            lines: wrapSvgText(kpi.label, cardW - 52, 19.5, 1, 0.54),
+            lineHeight: 24,
+            fontFamily: palette.bodyFontCss,
+            fontSize: 19.5,
+            fontWeight: 700,
+            fill: palette.inkHex,
+          }),
+          kpi.note
+            ? svgTextBlock({
+                x: kx + 26,
+                y: nextY + 134,
+                lines: wrapSvgText(kpi.note, cardW - 52, 16, 1, 0.53),
+                lineHeight: 20,
+                fontFamily: palette.bodyFontCss,
+                fontSize: 16,
+                fill: palette.mutedInkHex,
+              })
+            : "",
+        );
+      });
+      nextY += cardH + 28;
+    } else {
+      const cardH = 114;
+      const gap = 16;
+      kpis.forEach((kpi, idx) => {
+        const ky = nextY + idx * (cardH + gap);
+        const accent = idx % 2 === 0 ? palette.accessibleAccentHex : palette.accessibleSecondaryHex;
+        layers.push(
+          `<rect x="${SAFE_MARGIN_X}" y="${ky}" width="${innerW}" height="${cardH}" rx="18" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.5"/>`,
+          `<rect x="${SAFE_MARGIN_X}" y="${ky}" width="8" height="${cardH}" rx="4" fill="${accent}"/>`,
+          svgTextBlock({
+            x: SAFE_MARGIN_X + 30,
+            y: ky + 70,
+            lines: wrapSvgText(kpi.value, 280, 44, 1, 0.58),
+            lineHeight: 48,
+            fontFamily: palette.displayFontCss,
+            fontSize: 44,
+            fontWeight: 800,
+            fill: accent,
+          }),
+          svgTextBlock({
+            x: SAFE_MARGIN_X + 320,
+            y: ky + 48,
+            lines: wrapSvgText(kpi.label, innerW - 348, 22, 1, 0.54),
+            lineHeight: 26,
+            fontFamily: palette.bodyFontCss,
+            fontSize: 22,
+            fontWeight: 700,
+            fill: palette.inkHex,
+          }),
+          kpi.note
+            ? svgTextBlock({
+                x: SAFE_MARGIN_X + 320,
+                y: ky + 84,
+                lines: wrapSvgText(kpi.note, innerW - 348, 17.5, 1, 0.53),
+                lineHeight: 22,
+                fontFamily: palette.bodyFontCss,
+                fontSize: 17.5,
+                fill: palette.mutedInkHex,
+              })
+            : "",
+        );
+      });
+      nextY += kpis.length * cardH + (kpis.length - 1) * gap + 28;
+    }
+  }
+
+  const maxBottomY = height - SAFE_MARGIN_BOTTOM - 44;
+  const panelH = Math.max(280, maxBottomY - nextY);
+
+  // Lower Body: Scorecard Table (c2) OR Chart/Frontier Breakdown (c4)
+  if (segment.tableRows && segment.tableRows.length > 0) {
+    const cols = segment.tableColumns || ["BENCHMARK", "METRIC", "CONTEXT", "TAKEAWAY"];
+    const rows = segment.tableRows.slice(0, isPortrait ? 5 : 4);
+    const headerH = 56;
+    const rowH = Math.min(isPortrait ? 156 : 86, Math.floor((panelH - headerH) / Math.max(1, rows.length)));
+    const tableH = headerH + rowH * rows.length;
+
+    layers.push(
+      `<rect x="${SAFE_MARGIN_X}" y="${nextY}" width="${innerW}" height="${tableH}" rx="20" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.5"/>`,
+      `<rect x="${SAFE_MARGIN_X}" y="${nextY}" width="${innerW}" height="${headerH}" rx="20" fill="${palette.darkBgHex}"/>`,
+      `<rect x="${SAFE_MARGIN_X}" y="${nextY + headerH - 18}" width="${innerW}" height="18" fill="${palette.darkBgHex}"/>`,
+    );
+
+    const headerInk = pickContrastingInkHex(palette.darkBgHex, "#FFFFFF", "#0F172A");
+    const colOffsets = isPortrait
+      ? [0.03, 0.34, 0.58, 0.78]
+      : [0.025, 0.29, 0.50, 0.71];
+    const colWidths = isPortrait
+      ? [innerW * 0.29, innerW * 0.22, innerW * 0.19, innerW * 0.20]
+      : [innerW * 0.25, innerW * 0.20, innerW * 0.20, innerW * 0.27];
+
+    cols.forEach((col, cIdx) => {
+      layers.push(
+        `<text x="${(SAFE_MARGIN_X + innerW * colOffsets[cIdx]).toFixed(1)}" y="${nextY + 35}" font-family="${escXml(palette.monoFontCss)}" font-size="${isPortrait ? 15 : 16}" font-weight="700" letter-spacing="0.9" fill="${headerInk}">${escXml(cleanSlideText(col, 20).toUpperCase())}</text>`,
+      );
+    });
+
+    rows.forEach((row, rIdx) => {
+      const ry = nextY + headerH + rIdx * rowH;
+      if (row.highlight) {
+        layers.push(
+          `<rect x="${SAFE_MARGIN_X + 2}" y="${ry}" width="${innerW - 4}" height="${rowH}" fill="${palette.accessibleAccentHex}" fill-opacity="${palette.isDark ? "0.14" : "0.08"}"/>`,
+          `<rect x="${SAFE_MARGIN_X + 2}" y="${ry}" width="6" height="${rowH}" fill="${palette.accessibleAccentHex}"/>`,
+        );
+      } else if (rIdx % 2 === 1) {
+        layers.push(
+          `<rect x="${SAFE_MARGIN_X + 2}" y="${ry}" width="${innerW - 4}" height="${rowH}" fill="${palette.inkHex}" fill-opacity="0.03"/>`,
+        );
+      }
+      if (rIdx > 0) {
+        layers.push(`<line x1="${SAFE_MARGIN_X}" y1="${ry}" x2="${SAFE_MARGIN_X + innerW}" y2="${ry}" stroke="${palette.borderHex}" stroke-width="1"/>`);
+      }
+
+      const cells = [row.entity, row.metricA, row.metricB, row.verdict];
+      const cellFontSize = isPortrait ? 18 : 19;
+      cells.forEach((val, cIdx) => {
+        const cx = SAFE_MARGIN_X + innerW * colOffsets[cIdx];
+        const lines = wrapSvgText(val, colWidths[cIdx], cellFontSize, isPortrait ? 3 : 2, 0.56);
+        const startY = ry + Math.max(30, (rowH - (lines.length - 1) * 24) / 2 + 6);
+        layers.push(svgTextBlock({
+          x: cx,
+          y: startY,
+          lines,
+          lineHeight: 24,
+          fontFamily: cIdx === 1 ? palette.monoFontCss : palette.bodyFontCss,
+          fontSize: cellFontSize,
+          fontWeight: cIdx === 0 || (cIdx === 1 && row.highlight) ? 700 : 500,
+          fill: cIdx === 1 && row.highlight ? palette.accessibleAccentHex : cIdx === 3 ? palette.mutedInkHex : palette.inkHex,
+        }));
+      });
+    });
+  } else if (segment.chartSpec && !isPortrait) {
+    const chartW = Math.round(innerW * 0.58);
+    layers.push(embedChartIntoVideoSvg({
+      spec: segment.chartSpec,
+      style,
+      palette,
+      x: SAFE_MARGIN_X,
+      y: nextY,
+      width: chartW,
+      height: panelH,
+    }));
+    const bullets = (segment.bullets || []).slice(0, 3);
+    const rightX = SAFE_MARGIN_X + chartW + 28;
+    const rightW = innerW - chartW - 28;
+    const gap = 16;
+    const cardH = Math.floor((panelH - gap * Math.max(0, bullets.length - 1)) / Math.max(1, bullets.length));
+    bullets.forEach((b, idx) => {
+      const by = nextY + idx * (cardH + gap);
+      layers.push(
+        `<rect x="${rightX}" y="${by}" width="${rightW}" height="${cardH}" rx="18" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.2"/>`,
+        svgTextBlock({
+          x: rightX + 24,
+          y: by + 38,
+          lines: wrapSvgText(b.label.toUpperCase(), rightW - 48, 15.5, 1, 0.58),
+          lineHeight: 22,
+          fontFamily: palette.monoFontCss,
+          fontSize: 15.5,
+          fontWeight: 700,
+          fill: idx % 2 === 0 ? palette.accessibleAccentHex : palette.accessibleSecondaryHex,
+        }),
+        svgTextBlock({
+          x: rightX + 24,
+          y: by + 70,
+          lines: wrapSvgText(b.text, rightW - 48, 18.5, 2, 0.54),
+          lineHeight: 24,
+          fontFamily: palette.bodyFontCss,
+          fontSize: 18.5,
+          fill: palette.inkHex,
+        }),
+      );
+    });
+  } else {
+    // Frontier 3-column (landscape) or stacked (portrait) breakdown cards
+    const bullets = (segment.bullets || []).slice(0, 3);
+    if (!isPortrait && bullets.length > 0) {
+      const gap = 28;
+      const cardW = Math.floor((innerW - gap * (bullets.length - 1)) / bullets.length);
+      bullets.forEach((b, idx) => {
+        const bx = SAFE_MARGIN_X + idx * (cardW + gap);
+        const accent = idx % 2 === 0 ? palette.accessibleAccentHex : palette.accessibleSecondaryHex;
+        const badgeInk = pickContrastingInkHex(accent, "#FFFFFF", "#0F172A");
+        layers.push(
+          `<rect x="${bx}" y="${nextY}" width="${cardW}" height="${panelH}" rx="20" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.5"/>`,
+          `<rect x="${bx + 28}" y="${nextY + 28}" width="44" height="44" rx="12" fill="${accent}"/>`,
+          `<text x="${bx + 50}" y="${nextY + 57}" text-anchor="middle" font-family="${escXml(palette.monoFontCss)}" font-size="20" font-weight="800" fill="${badgeInk}">0${idx + 1}</text>`,
+          svgTextBlock({
+            x: bx + 28,
+            y: nextY + 114,
+            lines: wrapSvgText(b.label, cardW - 56, 26, 2, 0.56),
+            lineHeight: 33,
+            fontFamily: palette.displayFontCss,
+            fontSize: 26,
+            fontWeight: 700,
+            fill: palette.inkHex,
+          }),
+          svgTextBlock({
+            x: bx + 28,
+            y: nextY + 194,
+            lines: wrapSvgText(b.text, cardW - 56, 21, 5, 0.54),
+            lineHeight: 30,
+            fontFamily: palette.bodyFontCss,
+            fontSize: 21,
+            fill: palette.mutedInkHex,
+          }),
+        );
+      });
+    } else {
+      const gap = 22;
+      const cardH = Math.min(270, Math.floor((panelH - gap * Math.max(0, bullets.length - 1)) / Math.max(1, bullets.length)));
+      bullets.forEach((b, idx) => {
+        const by = nextY + idx * (cardH + gap);
+        const accent = idx % 2 === 0 ? palette.accessibleAccentHex : palette.accessibleSecondaryHex;
+        layers.push(
+          `<rect x="${SAFE_MARGIN_X}" y="${by}" width="${innerW}" height="${cardH}" rx="20" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.5"/>`,
+          `<rect x="${SAFE_MARGIN_X}" y="${by}" width="8" height="${cardH}" rx="4" fill="${accent}"/>`,
+          svgTextBlock({
+            x: SAFE_MARGIN_X + 34,
+            y: by + 56,
+            lines: wrapSvgText(b.label, innerW - 68, 28, 1, 0.56),
+            lineHeight: 34,
+            fontFamily: palette.displayFontCss,
+            fontSize: 28,
+            fontWeight: 700,
+            fill: palette.inkHex,
+          }),
+          svgTextBlock({
+            x: SAFE_MARGIN_X + 34,
+            y: by + 104,
+            lines: wrapSvgText(b.text, innerW - 68, 22, 4, 0.54),
+            lineHeight: 30,
+            fontFamily: palette.bodyFontCss,
+            fontSize: 22,
+            fill: palette.mutedInkHex,
+          }),
+        );
+      });
+    }
+  }
+
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">`,
+    ...layers.filter(Boolean),
+    `</svg>`,
+  ].join("\n");
+}
+
+/**
+ * Subtle translucent upper-left lower-third overlay rendered onto Veo 3.1 living-motion scenes.
+ * 100% transparent outside the sleek glass badge so the cinema footage shines through unobstructed.
+ */
+export function renderCinematicLowerThirdSvg(opts: {
+  kicker: string;
+  headline: string;
+  badge?: string;
+  aspectRatio: VideoAspectRatio;
+  palette: VideoPalette;
+}): string {
+  const { kicker, headline, badge, aspectRatio, palette } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const isPortrait = aspectRatio === "portrait";
+  const boxX = SAFE_MARGIN_X;
+  const boxY = SAFE_MARGIN_TOP + 12;
+  const boxW = isPortrait ? Math.min(820, width - SAFE_MARGIN_X * 2) : 780;
+  const headLines = wrapSvgText(cleanSlideText(headline, 66), boxW - 56, isPortrait ? 30 : 32, 2, 0.56);
+  const boxH = 54 + headLines.length * (isPortrait ? 38 : 40) + 18;
+  const label = cleanSlideText(badge || kicker || "BRIEFING", 28).toUpperCase();
+
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">`,
+    `<rect x="${boxX}" y="${boxY}" width="${boxW}" height="${boxH}" rx="18" fill="#0A0E17" fill-opacity="0.72" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.5"/>`,
+    `<rect x="${boxX}" y="${boxY}" width="7" height="${boxH}" rx="3.5" fill="${palette.accentHex}"/>`,
+    `<text x="${boxX + 28}" y="${boxY + 34}" font-family="${escXml(palette.monoFontCss)}" font-size="15.5" font-weight="700" letter-spacing="1.4" fill="${ensureAccessibleColorOnBg(palette.accentHex, "#0A0E17", 4.5)}">${escXml(label)}</text>`,
+    svgTextBlock({
+      x: boxX + 28,
+      y: boxY + 72,
+      lines: headLines,
+      lineHeight: isPortrait ? 38 : 40,
+      fontFamily: palette.displayFontCss,
+      fontSize: isPortrait ? 30 : 32,
+      fontWeight: 700,
+      fill: "#F8FAFC",
+    }),
+    `</svg>`,
+  ].join("\n");
+}
+
+/**
+ * Clean frosted-glass burned-in caption pill SVG (ONLY used when `burnCaptions === true`).
+ * Positioned strictly inside the locked 150px bottom safe zone so captions NEVER touch slide content!
+ */
+export function renderCaptionPillSvg(opts: {
+  text: string;
+  speaker?: string;
+  aspectRatio: VideoAspectRatio;
+  palette: VideoPalette;
+}): string {
+  const { text, speaker, aspectRatio, palette } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const isPortrait = aspectRatio === "portrait";
+  const fontSize = isPortrait ? 27 : 29;
+  const lineH = Math.round(fontSize * 1.32);
+  const maxTextW = isPortrait ? width - 160 : 1380;
+  const speakerPrefixW = speaker ? 116 : 0;
+  const lines = wrapSvgText(text, maxTextW - speakerPrefixW, fontSize, 2, 0.54);
+  if (lines.length === 0) {
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}"></svg>`;
+  }
+
+  const longestChars = Math.max(...lines.map(l => l.length), 10);
+  const estTextW = Math.min(maxTextW - speakerPrefixW, Math.round(longestChars * fontSize * 0.56));
+  const pillW = Math.min(width - 96, Math.max(360, estTextW + speakerPrefixW + 68));
+  const pillH = lines.length === 1 ? 74 : 110;
+  const pillX = Math.round((width - pillW) / 2);
+  // Strictly inside bottom 150px safe margin (y >= height - 134)
+  const pillY = height - pillH - 28;
+
+  const badgeColor = speaker === "Cohost" ? palette.secondaryHex : palette.accentHex;
+  const badgeInk = pickContrastingInkHex(badgeColor, "#FFFFFF", "#0F172A");
+
+  const elements: string[] = [
+    `<rect x="${pillX}" y="${pillY}" width="${pillW}" height="${pillH}" rx="20" fill="#0B111E" fill-opacity="0.82" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.5"/>`,
+  ];
+
+  if (speaker) {
+    const badgeY = pillY + Math.round((pillH - 34) / 2);
+    elements.push(
+      `<rect x="${pillX + 20}" y="${badgeY}" width="92" height="34" rx="10" fill="${badgeColor}"/>`,
+      `<text x="${pillX + 66}" y="${badgeY + 23}" text-anchor="middle" font-family="${escXml(palette.monoFontCss)}" font-size="14.5" font-weight="800" letter-spacing="0.8" fill="${badgeInk}">${escXml(speaker.toUpperCase().slice(0, 8))}</text>`,
+    );
+    const textCenterX = pillX + 126 + (pillW - 146) / 2;
+    const textStartY = lines.length === 1 ? pillY + 47 : pillY + 44;
+    elements.push(svgTextBlock({
+      x: textCenterX,
+      y: textStartY,
+      lines,
+      lineHeight: lineH,
+      anchor: "middle",
+      fontFamily: palette.bodyFontCss,
+      fontSize,
+      fontWeight: 600,
+      fill: "#FFFFFF",
+    }));
+  } else {
+    const textStartY = lines.length === 1 ? pillY + 47 : pillY + 44;
+    elements.push(svgTextBlock({
+      x: width / 2,
+      y: textStartY,
+      lines,
+      lineHeight: lineH,
+      anchor: "middle",
+      fontFamily: palette.bodyFontCss,
+      fontSize,
+      fontWeight: 600,
+      fill: "#FFFFFF",
+    }));
+  }
+
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">`,
+    ...elements,
+    `</svg>`,
+  ].join("\n");
+}
+
+// ---- 6. Grounded Storyboard Scripting (Explainer 6-Scene & Cinematic 5-Seg)
+
+function extractFallbackChartFromReport(
+  report: Pick<WhitePaperReport, "title" | "keyMetrics" | "markdown" | "sources">,
+): PublicationChartSpec | undefined {
+  const points: ChartDataPoint[] = [];
+  let unit: string | undefined;
+
+  for (const m of (report.keyMetrics || []).slice(0, 6)) {
+    const match = String(m.value || "").match(/(-?\d+(?:[.,]\d+)?)\s*(%|x|B|M|K|GW|GWh|Wh\/kg|ms)?/i);
+    if (!match) continue;
+    const val = Number(match[1].replace(/,/g, ""));
+    if (!Number.isFinite(val)) continue;
+    if (!unit) {
+      if (String(m.value).trim().startsWith("$")) unit = "$";
+      else if (match[2]) unit = match[2];
+    }
+    points.push({
+      label: cleanSlideText(m.label, 24),
+      value: val,
+      highlight: points.length === 0,
+    });
+  }
+
+  if (points.length >= 2) {
+    return {
+      kind: "horizontalBar",
+      title: cleanSlideText(`${report.title} — Key Benchmarks`, 58),
+      subtitle: "Verified quantitative metrics from research brief",
+      unit,
+      points: points.slice(0, 5),
+      sourceNote: buildSourceLine(report.sources),
+    };
+  }
+  return undefined;
+}
+
+function sanitizeChartSpec(
+  raw: unknown,
+  report: Pick<WhitePaperReport, "title" | "keyMetrics" | "markdown" | "sources">,
+): PublicationChartSpec | undefined {
+  if (!raw || typeof raw !== "object") {
+    return extractFallbackChartFromReport(report);
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawPts = Array.isArray(obj.points) ? obj.points : [];
+  const points: ChartDataPoint[] = [];
+  for (const item of rawPts) {
+    if (!item || typeof item !== "object") continue;
+    const p = item as Record<string, unknown>;
+    const val = Number(p.value);
+    const label = cleanSlideText(p.label, 28);
+    if (!label || !Number.isFinite(val)) continue;
+    points.push({ label, value: val, highlight: Boolean(p.highlight) });
+    if (points.length >= 6) break;
+  }
+  if (points.length < 2) {
+    return extractFallbackChartFromReport(report);
+  }
+  const rawKind = String(obj.kind || "").trim();
+  const kind: PublicationChartSpec["kind"] = rawKind === "bar" ? "bar" : "horizontalBar";
+  return {
+    kind,
+    title: cleanSlideText(obj.title || report.title || "Quantitative Comparison", 60),
+    subtitle: obj.subtitle ? cleanSlideText(obj.subtitle, 84) : undefined,
+    unit: obj.unit ? cleanSlideText(obj.unit, 14) : undefined,
+    sourceNote: buildSourceLine(report.sources),
+    points,
+  };
+}
+
+function sanitizeTurns(
+  rawTurns: unknown,
+  rawNarration: unknown,
+  narrationFormat: VideoNarrationFormat,
+  fallbackText: string,
+): { turns: VideoDialogueTurn[]; narration: string } {
+  const out: VideoDialogueTurn[] = [];
+  if (narrationFormat === "two_host" && Array.isArray(rawTurns)) {
+    for (const item of rawTurns) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const rawSpeaker = String(rec.speaker || "").toLowerCase();
+      const speaker: "Host" | "Cohost" =
+        rawSpeaker.includes("cohost") || rawSpeaker.includes("co-host") || rawSpeaker === "b" || rawSpeaker === "2"
+          ? "Cohost"
+          : rawSpeaker.includes("host") || rawSpeaker === "a" || rawSpeaker === "1"
+            ? "Host"
+            : (out.length % 2 === 0 ? "Host" : "Cohost");
+      const text = scrubForSpokenAudio(String(rec.text || "").replace(/^(?:host|co-?host)\s*[:—-]\s*/i, ""));
+      if (text.length >= 8) {
+        out.push({ speaker, text });
+      }
+      if (out.length >= 4) break;
+    }
+  }
+
+  if (out.length === 0) {
+    const cleanNarration = scrubForSpokenAudio(String(rawNarration || fallbackText || ""));
+    if (narrationFormat === "two_host") {
+      const sentences = cleanNarration.split(/(?<=[.!?])\s+/).filter(Boolean);
+      if (sentences.length >= 2) {
+        const mid = Math.ceil(sentences.length / 2);
+        out.push({ speaker: "Host", text: sentences.slice(0, mid).join(" ") });
+        out.push({ speaker: "Cohost", text: sentences.slice(mid).join(" ") });
+      } else if (cleanNarration) {
+        out.push({ speaker: "Host", text: cleanNarration });
+      }
+    } else if (cleanNarration) {
+      out.push({ speaker: "Host", text: cleanNarration });
+    }
+  }
+
+  if (out.length === 0) {
+    out.push({ speaker: "Host", text: scrubForSpokenAudio(fallbackText) || "Key verified findings from the research brief." });
+  }
+
+  return {
+    turns: out,
+    narration: out.map(t => t.text).join(" "),
+  };
+}
+
+function buildStrictNoTextImagePrompt(rawPrompt: string, palette: VideoPalette, aspectHint: string): string {
+  const cleaned = stripInternalMentions(String(rawPrompt || "").replace(/\s+/g, " ").trim());
+  const darkGuard = palette.isDark
+    ? `Rich dark ground matching ${palette.canvasBgHex} and ${palette.surfaceBgHex} with luminous highlights in ${palette.accentHex} and ${palette.secondaryHex}. Never use a white or bright paper background.`
+    : `Balanced tonal palette harmonizing with ${palette.canvasBgHex}, accented with ${palette.accentHex} and ${palette.secondaryHex}.`;
+  return [
+    cleaned || "Clean evocative editorial visual representing modern research and technology.",
+    `Art direction (${palette.themeName}): ${palette.artDirection}`,
+    darkGuard,
+    `Composition framed cleanly for ${aspectHint} aspect ratio with generous breathing room around the focal subject.`,
+    "CRITICAL STRICT RULE: ZERO text, ZERO words, ZERO letters, ZERO numbers, ZERO labels, ZERO magazine covers, ZERO book covers, ZERO UI screenshots, ZERO watermarks, ZERO borders or frames inside the image. Pure visual art only.",
+  ].join(" ");
+}
+
+function buildFallbackExplainerStoryboard(
+  report: Pick<WhitePaperReport, "title" | "subtitle" | "abstract" | "keyMetrics" | "markdown" | "sources">,
+  narrationFormat: VideoNarrationFormat,
+  palette: VideoPalette,
+  brandKit?: BrandKit,
+): ExplainerStoryboard {
+  const title = cleanSlideText(report.title || "Research Briefing", 64);
+  const subtitle = cleanSlideText(report.subtitle || report.abstract || "Evidence-based executive breakdown", 112);
+  const metrics = (report.keyMetrics || []).slice(0, 4);
+  const chartSpec = extractFallbackChartFromReport(report);
+
+  const sectionHeads = (report.markdown || "")
+    .split(/^##\s+/m)
+    .slice(1)
+    .map(raw => {
+      const lines = raw.split("\n");
+      const heading = cleanSlideText(lines[0] || "", 52);
+      const body = scrubForSpokenAudio(lines.slice(1).join(" ")).slice(0, 320);
+      return { heading, body };
+    })
+    .filter(s => s.heading && !/^(?:references?|sources?)$/i.test(s.heading));
+
+  const m0 = metrics[0] || { value: "Key Shift", label: "Primary Benchmark", note: "Verified finding" };
+  const m1 = metrics[1] || { value: "High Impact", label: "Operational Signal", note: "Core takeaway" };
+
+  const rawDefs: Array<Omit<VideoExplainerScene, "turns" | "narration"> & { fallbackSpeech: string }> = [
+    {
+      id: "s1",
+      index: 1,
+      kicker: "EXECUTIVE BRIEF",
+      headline: title,
+      subtitle,
+      layout: "hero",
+      stat: { value: cleanSlideText(m0.value, 18), label: cleanSlideText(m0.label, 42), note: m0.note ? cleanSlideText(m0.note, 56) : undefined },
+      imagePrompt: `Editorial hero artwork capturing the core theme of ${title}, sculptural clarity and dramatic lighting.`,
+      hasArtworkWindow: true,
+      fallbackSpeech: `${title}. ${scrubForSpokenAudio(report.abstract || subtitle).slice(0, 260)}`,
+    },
+    {
+      id: "s2",
+      index: 2,
+      kicker: "BY THE NUMBERS",
+      headline: chartSpec ? cleanSlideText(chartSpec.title, 56) : "Core Quantitative Benchmarks",
+      subtitle: "Verified metrics extracted directly from the research dossier.",
+      layout: chartSpec ? "chart" : "stat",
+      chartSpec,
+      stat: { value: cleanSlideText(m0.value, 18), label: cleanSlideText(m0.label, 42), note: m0.note ? cleanSlideText(m0.note, 56) : undefined },
+      bullets: metrics.slice(1, 3).map(m => ({
+        label: cleanSlideText(m.label, 34),
+        text: cleanSlideText(`${m.value}${m.note ? ` — ${m.note}` : ""}`, 96),
+      })),
+      imagePrompt: chartSpec ? undefined : `Precision minimalist geometric sculpture representing quantitative growth for ${title}.`,
+      hasArtworkWindow: !chartSpec,
+      fallbackSpeech: `Looking closely at the headline numbers: ${m0.label} reaches ${m0.value}. ${m1.label} stands at ${m1.value}, setting the pace for the broader shift.`,
+    },
+    {
+      id: "s3",
+      index: 3,
+      kicker: "DEFINING METRIC",
+      headline: sectionHeads[0]?.heading || "What Is Driving the Shift",
+      subtitle: cleanSlideText(sectionHeads[0]?.body || subtitle, 108),
+      layout: "stat",
+      stat: { value: cleanSlideText(m1.value, 18), label: cleanSlideText(m1.label, 42), note: m1.note ? cleanSlideText(m1.note, 56) : undefined },
+      bullets: [
+        { label: "Structural Driver", text: cleanSlideText(sectionHeads[0]?.body || report.abstract || subtitle, 110) },
+      ],
+      imagePrompt: `Architectural visual metaphor illustrating ${sectionHeads[0]?.heading || title} with crisp depth and tactile materials.`,
+      hasArtworkWindow: true,
+      fallbackSpeech: sectionHeads[0]?.body || `A deeper look reveals how ${m1.label} at ${m1.value} reshapes baseline assumptions across the sector.`,
+    },
+    {
+      id: "s4",
+      index: 4,
+      kicker: "KEY FINDINGS",
+      headline: sectionHeads[1]?.heading || "Three Pillars of Execution",
+      subtitle: "Critical mechanisms and operational patterns identified in the evidence.",
+      layout: "bullets",
+      bullets: [0, 1, 2].map(i => ({
+        label: cleanSlideText(sectionHeads[i]?.heading || `Finding ${i + 1}`, 34),
+        text: cleanSlideText(sectionHeads[i]?.body || report.abstract || "Grounded insight from verified sources.", 112),
+      })),
+      imagePrompt: `Clean modular visual metaphor showing interconnected systems for ${title}, balanced composition.`,
+      hasArtworkWindow: true,
+      fallbackSpeech: sectionHeads[1]?.body || "Three operational dynamics stand out when you examine the evidence side by side, each compounding measurable gains.",
+    },
+    {
+      id: "s5",
+      index: 5,
+      kicker: "STRATEGIC TRADE-OFFS",
+      headline: sectionHeads[2]?.heading || "Risks, Bottlenecks & Inflection",
+      subtitle: "Where execution succeeds — and what constraints leaders must manage.",
+      layout: "bullets",
+      bullets: [
+        { label: "Primary Bottleneck", text: cleanSlideText(sectionHeads[2]?.body || "Implementation timelines and integration friction require disciplined staging.", 112) },
+        { label: "Competitive Edge", text: cleanSlideText(sectionHeads[3]?.body || "Early movers compound cost and learning advantages over trailing peers.", 112) },
+      ],
+      imagePrompt: `Atmospheric studio still-life symbolizing balance, precision tension, and forward trajectory for ${title}.`,
+      hasArtworkWindow: true,
+      fallbackSpeech: sectionHeads[2]?.body || "Every major shift carries real constraints. Managing execution bottlenecks while preserving momentum separates leaders from laggards.",
+    },
+    {
+      id: "s6",
+      index: 6,
+      kicker: "BOTTOM LINE",
+      headline: "Actionable Takeaway & Next Steps",
+      subtitle: "What decision-makers should prioritize over the coming quarters.",
+      layout: "hero",
+      bullets: [
+        { label: "Immediate Priority", text: cleanSlideText(report.abstract || subtitle, 112) },
+        { label: "Long-Term Signal", text: cleanSlideText(`Anchor plans around ${m0.label} (${m0.value}) and track quarterly velocity.`, 112) },
+      ],
+      imagePrompt: `Inspiring horizon-oriented editorial artwork symbolizing clarity and forward momentum for ${title}.`,
+      hasArtworkWindow: true,
+      fallbackSpeech: `The bottom line on ${title}: anchor strategy to the verified benchmarks, move decisively on high-leverage pilots, and track real outcomes.`,
+    },
+  ];
+
+  return {
+    mode: "explainer",
+    title,
+    subtitle,
+    footerSourceLine: buildSourceLine(report.sources, brandKit),
+    scenes: rawDefs.map(d => {
+      const spoken = sanitizeTurns(undefined, d.fallbackSpeech, narrationFormat, d.fallbackSpeech);
+      return {
+        id: d.id,
+        index: d.index,
+        kicker: d.kicker,
+        headline: d.headline,
+        subtitle: d.subtitle,
+        layout: d.layout,
+        stat: d.stat,
+        bullets: d.bullets,
+        chartSpec: d.chartSpec,
+        imagePrompt: d.imagePrompt ? buildStrictNoTextImagePrompt(d.imagePrompt, palette, "4:3") : undefined,
+        hasArtworkWindow: d.hasArtworkWindow,
+        turns: spoken.turns,
+        narration: spoken.narration,
+      };
+    }),
+  };
+}
+
+async function scriptExplainerStoryboard(
+  ai: GoogleGenAI,
+  opts: {
+    report: WhitePaperReport;
+    aspectRatio: VideoAspectRatio;
+    narrationFormat: VideoNarrationFormat;
+    palette: VideoPalette;
+    brandKit?: BrandKit;
+    instructions?: string;
+  },
+): Promise<ExplainerStoryboard> {
+  const { report, aspectRatio, narrationFormat, palette, brandKit, instructions } = opts;
+  const artworkRatio = aspectRatio === "portrait" ? "16:9" : "4:3";
+  const metricsBlock = (report.keyMetrics || [])
+    .slice(0, 6)
+    .map(m => `- ${m.label}: ${m.value}${m.note ? ` (${m.note})` : ""}`)
+    .join("\n");
+
+  const prompt = [
+    `You are an executive video showrunner scripting a tight, NotebookLM-style 6-scene visual explainer video grounded STRICTLY in the research report below.`,
+    `NARRATION FORMAT: ${narrationFormat === "two_host" ? 'TWO-HOST DIALOGUE ("Host" and "Cohost" trading 2-3 punchy, natural spoken turns per scene, ~32-48 words total per scene)' : 'SINGLE NARRATOR (crisp, authoritative spoken voiceover per scene, ~30-46 words per scene)'}.`,
+    `VISUAL THEME: ${palette.themeName} (${palette.isDark ? "DARK canvas" : "LIGHT canvas"}).`,
+    instructions ? `USER CREATIVE INSTRUCTIONS: ${instructions}` : "",
+    "",
+    `TITLE: ${report.title}`,
+    report.subtitle ? `SUBTITLE: ${report.subtitle}` : "",
+    report.abstract ? `ABSTRACT: ${report.abstract}` : "",
+    metricsBlock ? `VERIFIED METRICS:\n${metricsBlock}` : "",
+    "",
+    "REPORT CONTENT:",
+    (report.markdown || "").slice(0, 18_000),
+    "",
+    "Return ONLY valid JSON matching this EXACT schema:",
+    `{
+  "title": "Crisp video title (<= 56 chars)",
+  "subtitle": "Tight 1-line subtitle (<= 96 chars)",
+  "scenes": [
+    {
+      "kicker": "2-3 WORD UPPERCASE TAG",
+      "headline": "Sharp slide headline (<= 54 chars)",
+      "subtitle": "Concise supporting line (<= 98 chars)",
+      "layout": "hero | chart | stat | bullets",
+      "stat": { "value": "$78/kWh", "label": "Short metric label", "note": "Optional brief context" },
+      "bullets": [
+        { "label": "Short Bold Label (<= 26 chars)", "text": "Concise grounded point (<= 96 chars)" }
+      ],
+      "chartSpec": {
+        "kind": "horizontalBar",
+        "title": "Chart title",
+        "subtitle": "Chart subtitle",
+        "unit": "%",
+        "points": [
+          { "label": "Category A", "value": 68, "highlight": true },
+          { "label": "Category B", "value": 42 }
+        ]
+      },
+      "imagePrompt": "Evocative text-free visual scene prompt (REQUIRED for non-chart scenes; strictly ZERO text, words, letters, numbers, or magazine covers!)",
+      "turns": [
+        { "speaker": "Host", "text": "Spoken line..." },
+        { "speaker": "Cohost", "text": "Spoken response..." }
+      ],
+      "narration": "Combined clean spoken prose if narrator mode."
+    }
+  ]
+}`,
+    "",
+    "STRICT PRODUCTION RULES:",
+    "1. Produce EXACTLY 6 scenes following this visual arc:",
+    '   - Scene 1: layout="hero" (Cold open! Jump straight into the single sharpest verified number or insight — NEVER say "Welcome to the video" or "Today we are talking about").',
+    '   - Scene 2: layout="chart" (MUST include a grounded `chartSpec` using kind="horizontalBar" or "bar" with 3-5 numeric `points` extracted directly from the report + 1 `stat` and up to 2 takeaway `bullets`).',
+    '   - Scene 3: layout="stat" (Highlight a standout verified KPI in `stat` + 1 supporting bullet + bespoke `imagePrompt`).',
+    '   - Scene 4: layout="bullets" (3 sharp, scannable `bullets` explaining the core mechanics + bespoke `imagePrompt`).',
+    '   - Scene 5: layout="bullets" or "stat" (Key trade-offs, bottlenecks, or competitive edge + bespoke `imagePrompt`).',
+    '   - Scene 6: layout="hero" (Actionable verdict and closing takeaway + bespoke `imagePrompt`).',
+    "2. STRICT FACTUAL GROUNDING: Every figure, date, percentage, and claim MUST come directly from the report above.",
+    "3. PURE SPOKEN ENGLISH IN `turns`/`narration`: ZERO markdown, ZERO URLs, ZERO [1] citations, ZERO stage directions like [laughs] or (pause), ZERO speaker prefixes inside `text`. Keep each scene spoken script ~32-48 words so the whole 6-scene video lands at a tight, punchy ~75-105 seconds!",
+    `4. STRICTLY NO TEXT IN \`imagePrompt\`: Every \`imagePrompt\` MUST describe a pure, borderless ${artworkRatio} visual scene or sculptural/editorial metaphor with ZERO words, ZERO letters, ZERO charts, ZERO UI screens, and ZERO magazine/book covers.`,
+  ].filter(Boolean).join("\n");
+
+  for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
+    try {
+      const res = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          temperature: 0.35,
+          maxOutputTokens: 8192,
+        },
+      });
+      const rawText = (res.text || "").trim();
+      if (!rawText) continue;
+      const parsed = JSON.parse(cleanJsonString(rawText)) as Record<string, unknown>;
+      const rawScenes = Array.isArray(parsed?.scenes) ? parsed.scenes : [];
+      if (rawScenes.length < 4) continue;
+
+      const fallback = buildFallbackExplainerStoryboard(report, narrationFormat, palette, brandKit);
+      const scenes: VideoExplainerScene[] = [];
+
+      for (let i = 0; i < 6; i++) {
+        const rawItem = (rawScenes[i] && typeof rawScenes[i] === "object")
+          ? (rawScenes[i] as Record<string, unknown>)
+          : null;
+        const fb = fallback.scenes[i];
+        if (!rawItem) {
+          scenes.push(fb);
+          continue;
+        }
+
+        const rawLayout = String(rawItem.layout || fb.layout).trim().toLowerCase();
+        let layout: ExplainerSceneLayout =
+          rawLayout === "hero" || rawLayout === "chart" || rawLayout === "stat" || rawLayout === "bullets"
+            ? rawLayout
+            : fb.layout;
+
+        let chartSpec: PublicationChartSpec | undefined;
+        if (i === 1 || layout === "chart") {
+          chartSpec = sanitizeChartSpec(rawItem.chartSpec, report);
+          if (chartSpec) {
+            layout = "chart";
+          } else {
+            layout = "stat";
+          }
+        }
+
+        const rawStat = rawItem.stat && typeof rawItem.stat === "object"
+          ? (rawItem.stat as Record<string, unknown>)
+          : null;
+        const stat: VideoStatBlock | undefined = rawStat && rawStat.value && rawStat.label
+          ? {
+              value: cleanSlideText(rawStat.value, 22),
+              label: cleanSlideText(rawStat.label, 48),
+              note: rawStat.note ? cleanSlideText(rawStat.note, 64) : undefined,
+            }
+          : fb.stat;
+
+        const rawBullets = Array.isArray(rawItem.bullets) ? rawItem.bullets : [];
+        const bullets: VideoBulletItem[] = rawBullets
+          .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object"))
+          .map(b => ({
+            label: cleanSlideText(b.label || "Key Point", 34),
+            text: cleanSlideText(b.text || "", 115),
+          }))
+          .filter(b => b.text.length >= 6)
+          .slice(0, 3);
+
+        const hasArtworkWindow = layout !== "chart";
+        const spoken = sanitizeTurns(rawItem.turns, rawItem.narration, narrationFormat, fb.narration);
+
+        scenes.push({
+          id: `s${i + 1}`,
+          index: i + 1,
+          kicker: cleanSlideText(rawItem.kicker || fb.kicker, 30).toUpperCase(),
+          headline: cleanSlideText(rawItem.headline || fb.headline, 62),
+          subtitle: cleanSlideText(rawItem.subtitle || fb.subtitle, 114),
+          layout,
+          stat,
+          bullets: bullets.length > 0 ? bullets : fb.bullets,
+          chartSpec,
+          imagePrompt: hasArtworkWindow
+            ? buildStrictNoTextImagePrompt(String(rawItem.imagePrompt || fb.imagePrompt || ""), palette, artworkRatio)
+            : undefined,
+          hasArtworkWindow,
+          turns: spoken.turns,
+          narration: spoken.narration,
+        });
+      }
+
+      return {
+        mode: "explainer",
+        title: cleanSlideText(parsed.title || report.title, 64),
+        subtitle: cleanSlideText(parsed.subtitle || report.subtitle || report.abstract, 112),
+        footerSourceLine: buildSourceLine(report.sources, brandKit),
+        scenes,
+      };
+    } catch (err: any) {
+      console.warn(`[video-studio] Explainer script model ${model} failed:`, String(err?.message || err).slice(0, 180));
+    }
+  }
+
+  return buildFallbackExplainerStoryboard(report, narrationFormat, palette, brandKit);
+}
+
+function buildFallbackCinematicStoryboard(
+  report: Pick<WhitePaperReport, "title" | "subtitle" | "abstract" | "keyMetrics" | "markdown" | "sources">,
+  narrationFormat: VideoNarrationFormat,
+  palette: VideoPalette,
+  aspectRatio: VideoAspectRatio,
+  brandKit?: BrandKit,
+): CinematicStoryboard {
+  const ratioStr = aspectRatio === "portrait" ? "9:16" : "16:9";
+  const title = cleanSlideText(report.title || "Executive Documentary Brief", 62);
+  const subtitle = cleanSlideText(report.subtitle || report.abstract || "High-impact visual analysis", 108);
+  const metrics = (report.keyMetrics || []).slice(0, 6);
+  const chartSpec = extractFallbackChartFromReport(report);
+
+  const mkKpis = (slice: WhitePaperMetric[]): VideoStatBlock[] => {
+    const out = slice.map(m => ({
+      value: cleanSlideText(m.value, 18),
+      label: cleanSlideText(m.label, 38),
+      note: m.note ? cleanSlideText(m.note, 48) : undefined,
+    }));
+    while (out.length < 3) {
+      out.push({
+        value: out.length === 0 ? "Verified" : out.length === 1 ? "High Signal" : "2026 Outlook",
+        label: out.length === 0 ? "Research Core" : out.length === 1 ? "Strategic Velocity" : "Forward Horizon",
+        note: "Grounded dossier insight",
+      });
+    }
+    return out.slice(0, 3);
+  };
+
+  const c2Rows: VideoCinematicScorecardRow[] = metrics.slice(0, 4).map((m, i) => ({
+    entity: cleanSlideText(m.label, 28),
+    metricA: cleanSlideText(m.value, 18),
+    metricB: cleanSlideText(m.note || "Verified benchmark", 26),
+    verdict: i === 0 ? "Headline inflection" : "Confirmed driver",
+    highlight: i === 0,
+  }));
+  while (c2Rows.length < 3) {
+    c2Rows.push({
+      entity: `Dimension ${c2Rows.length + 1}`,
+      metricA: "Accelerating",
+      metricB: "Cross-sector adoption",
+      verdict: "Monitor quarterly",
+    });
+  }
+
+  const rawSegs: Array<Omit<VideoCinematicSegment, "turns" | "narration"> & { fallbackSpeech: string }> = [
+    {
+      id: "c1",
+      index: 1,
+      kind: "veo_motion",
+      kicker: "OPENING SIGNAL",
+      headline: title,
+      subtitle,
+      lowerThirdBadge: "EXECUTIVE FILM",
+      keyframePrompt: buildStrictNoTextImagePrompt(`Wide cinematic establishing shot representing ${title}, dramatic architectural atmosphere, rich natural volumetric lighting.`, palette, ratioStr),
+      motionPrompt: `Smooth slow cinematic dolly forward with subtle atmospheric light drift across the scene. Calm documentary cinema motion, steady 24fps film feel, zero text, zero cuts, no faces.`,
+      fallbackSpeech: `${title}. ${scrubForSpokenAudio(report.abstract || subtitle).slice(0, 210)}`,
+    },
+    {
+      id: "c2",
+      index: 2,
+      kind: "data_plate",
+      kicker: "EVIDENCE SCORECARD",
+      headline: "Benchmark Scorecard & Key Figures",
+      subtitle: "Side-by-side verified indicators defining the current landscape.",
+      kpis: mkKpis(metrics.slice(0, 3)),
+      tableColumns: ["INDICATOR", "BENCHMARK", "CONTEXT", "IMPLICATION"],
+      tableRows: c2Rows,
+      fallbackSpeech: `The scorecard tells the story immediately. ${metrics.slice(0, 2).map(m => `${m.label} reaches ${m.value}`).join(", while ") || "Every benchmark confirms sustained structural momentum"}.`,
+    },
+    {
+      id: "c3",
+      index: 3,
+      kind: "veo_motion",
+      kicker: "DEEP FEATURE",
+      headline: "Inside the Structural Inflection",
+      subtitle: "How core mechanics are compounding across production deployments.",
+      lowerThirdBadge: "DEEP DIVE",
+      keyframePrompt: buildStrictNoTextImagePrompt(`Tactile macro cinematic environment symbolizing precision engineering and momentum for ${title}, rich depth of field.`, palette, ratioStr),
+      motionPrompt: `Gentle slow lateral camera glide with subtle depth parallax and soft specular light motion. Continuous fluid cinema movement, zero text, zero cuts, no human faces.`,
+      fallbackSpeech: "Beneath the headline metrics, fundamental execution economics are shifting faster than legacy forecasts anticipated, rewarding teams built for speed.",
+    },
+    {
+      id: "c4",
+      index: 4,
+      kind: "data_plate",
+      kicker: "FRONTIER BREAKDOWN",
+      headline: "Strategic Frontier & Priorities",
+      subtitle: "Three decisive levers shaping the next phase of advantage.",
+      kpis: mkKpis(metrics.slice(2, 5).length > 0 ? metrics.slice(2, 5) : metrics.slice(0, 3)),
+      chartSpec,
+      bullets: [
+        { label: "Scale Velocity", text: "Deploying repeatable workflows compounds operational returns quickly." },
+        { label: "Risk Discipline", text: "Resolving core bottlenecks early prevents downstream cost spikes." },
+        { label: "Strategic Positioning", text: "Aligning capital with verified benchmarks creates durable leadership." },
+      ],
+      fallbackSpeech: "Three frontier levers separate outperformers from the field: scaling repeatable systems, resolving bottlenecks early, and anchoring investments to hard benchmarks.",
+    },
+    {
+      id: "c5",
+      index: 5,
+      kind: "veo_motion",
+      kicker: "THE VERDICT",
+      headline: "Looking Ahead With Clarity",
+      subtitle: "The window to act on verified signal is open right now.",
+      lowerThirdBadge: "CLOSING TAKEAWAY",
+      keyframePrompt: buildStrictNoTextImagePrompt(`Expansive golden-hour architectural horizon symbolizing clarity, foresight, and next-generation progress for ${title}.`, palette, ratioStr),
+      motionPrompt: `Slow majestic aerial push-in toward luminous horizon light with tranquil drifting atmosphere. Graceful cinematic closing shot, zero text, zero cuts, no faces.`,
+      fallbackSpeech: `The evidence on ${title} is unambiguous. Teams that translate these verified benchmarks into focused execution today will define the standard tomorrow.`,
+    },
+  ];
+
+  return {
+    mode: "cinematic",
+    title,
+    subtitle,
+    footerSourceLine: buildSourceLine(report.sources, brandKit),
+    segments: rawSegs.map(seg => {
+      const spoken = sanitizeTurns(undefined, seg.fallbackSpeech, narrationFormat, seg.fallbackSpeech);
+      return {
+        ...seg,
+        turns: spoken.turns,
+        narration: spoken.narration,
+      };
+    }),
+  };
+}
+
+async function scriptCinematicStoryboard(
+  ai: GoogleGenAI,
+  opts: {
+    report: WhitePaperReport;
+    aspectRatio: VideoAspectRatio;
+    narrationFormat: VideoNarrationFormat;
+    palette: VideoPalette;
+    brandKit?: BrandKit;
+    instructions?: string;
+  },
+): Promise<CinematicStoryboard> {
+  const { report, aspectRatio, narrationFormat, palette, brandKit, instructions } = opts;
+  const ratioStr = aspectRatio === "portrait" ? "9:16" : "16:9";
+  const metricsBlock = (report.keyMetrics || [])
+    .slice(0, 6)
+    .map(m => `- ${m.label}: ${m.value}${m.note ? ` (${m.note})` : ""}`)
+    .join("\n");
+
+  const prompt = [
+    `You are a documentary film director scripting a prestige 5-segment hybrid cinematic video grounded STRICTLY in the research report below.`,
+    `STRUCTURE: Exactly 5 cohesive segments:`,
+    `  - c1 (veo_motion): Hook — vivid living-motion opening shot + cold-open narration (~24-34 words, ~9-13s).`,
+    `  - c2 (data_plate): Scorecard — 3 crisp KPIs + 4-row comparative Scorecard table (~30-42 words).`,
+    `  - c3 (veo_motion): Deep Feature — immersive living-motion visual metaphor + sharp analytical narration (~24-34 words, ~9-13s).`,
+    `  - c4 (data_plate): Frontier Breakdown — 3 crisp KPIs + 3 strategic frontier levers (+ optional horizontalBar chartSpec) (~30-42 words).`,
+    `  - c5 (veo_motion): Closing — inspiring living-motion horizon shot + bottom-line verdict (~22-32 words, ~8-12s).`,
+    `NARRATION FORMAT: ${narrationFormat === "two_host" ? 'TWO-HOST DIALOGUE ("Host" and "Cohost", 2 concise turns per segment)' : 'SINGLE NARRATOR (cinematic documentary voiceover)'}.`,
+    `VISUAL THEME: ${palette.themeName} (${palette.isDark ? "DARK canvas" : "LIGHT canvas"}).`,
+    instructions ? `USER CREATIVE INSTRUCTIONS: ${instructions}` : "",
+    "",
+    `TITLE: ${report.title}`,
+    report.subtitle ? `SUBTITLE: ${report.subtitle}` : "",
+    report.abstract ? `ABSTRACT: ${report.abstract}` : "",
+    metricsBlock ? `VERIFIED METRICS:\n${metricsBlock}` : "",
+    "",
+    "REPORT CONTENT:",
+    (report.markdown || "").slice(0, 18_000),
+    "",
+    "Return ONLY valid JSON matching this EXACT schema:",
+    `{
+  "title": "Prestige title (<= 58 chars)",
+  "subtitle": "Tight 1-line subtitle (<= 98 chars)",
+  "segments": [
+    {
+      "id": "c1",
+      "kind": "veo_motion",
+      "kicker": "2-3 WORD TAG",
+      "headline": "Crisp lower-third headline (<= 54 chars)",
+      "subtitle": "Brief supporting context",
+      "lowerThirdBadge": "SHORT UPPERCASE BADGE",
+      "keyframePrompt": "Rich ${ratioStr} cinema still frame prompt (ZERO text, ZERO letters, ZERO faces/people, ZERO logos)",
+      "motionPrompt": "Gentle continuous camera & atmospheric motion direction (slow dolly/glide, ZERO cuts, ZERO text, ZERO people)",
+      "turns": [{ "speaker": "Host", "text": "..." }],
+      "narration": "Clean spoken narration"
+    },
+    {
+      "id": "c2",
+      "kind": "data_plate",
+      "kicker": "SCORECARD",
+      "headline": "Comparative Scorecard Headline",
+      "subtitle": "Supporting line",
+      "kpis": [
+        { "value": "68%", "label": "KPI 1", "note": "brief context" },
+        { "value": "$78", "label": "KPI 2", "note": "brief context" },
+        { "value": "3.4x", "label": "KPI 3", "note": "brief context" }
+      ],
+      "tableColumns": ["CATEGORY", "METRIC", "BENCHMARK", "SIGNAL"],
+      "tableRows": [
+        { "entity": "Row 1", "metricA": "68%", "metricB": "2025", "verdict": "Leading growth", "highlight": true }
+      ],
+      "turns": [{ "speaker": "Host", "text": "..." }],
+      "narration": "Clean spoken narration"
+    }
+  ]
+}`,
+    "",
+    "STRICT RULES:",
+    "1. Segments MUST strictly alternate: c1=veo_motion, c2=data_plate, c3=veo_motion, c4=data_plate, c5=veo_motion.",
+    "2. c2 MUST include 3 `kpis` and 3-4 `tableRows`. c4 MUST include 3 `kpis` and 3 `bullets` (and optionally `chartSpec` with kind='horizontalBar' and 3-5 numeric `points`).",
+    "3. STRICT FACTUAL GROUNDING: Every stat, number, date, and row MUST come from the report.",
+    "4. ZERO text/letters/words/numbers/people/faces in `keyframePrompt` and `motionPrompt` (safe for personGeneration='dont_allow').",
+    "5. Keep `veo_motion` narration punchy (~22-34 words) so clips flow seamlessly with zero rush.",
+  ].filter(Boolean).join("\n");
+
+  for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
+    try {
+      const res = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          temperature: 0.35,
+          maxOutputTokens: 8192,
+        },
+      });
+      const rawText = (res.text || "").trim();
+      if (!rawText) continue;
+      const parsed = JSON.parse(cleanJsonString(rawText)) as Record<string, unknown>;
+      const rawSegs = Array.isArray(parsed?.segments) ? parsed.segments : [];
+      if (rawSegs.length < 3) continue;
+
+      const fallback = buildFallbackCinematicStoryboard(report, narrationFormat, palette, aspectRatio, brandKit);
+      const expectedKinds: Array<"veo_motion" | "data_plate"> = [
+        "veo_motion",
+        "data_plate",
+        "veo_motion",
+        "data_plate",
+        "veo_motion",
+      ];
+
+      const segments: VideoCinematicSegment[] = expectedKinds.map((kind, i) => {
+        const fb = fallback.segments[i];
+        const rawItem = (rawSegs[i] && typeof rawSegs[i] === "object")
+          ? (rawSegs[i] as Record<string, unknown>)
+          : null;
+        if (!rawItem) return fb;
+
+        const spoken = sanitizeTurns(rawItem.turns, rawItem.narration, narrationFormat, fb.narration);
+
+        if (kind === "veo_motion") {
+          const motionClean = stripInternalMentions(String(rawItem.motionPrompt || fb.motionPrompt || ""))
+            .replace(/\b(?:text|title|words|letters|people|person|face|human)\b/gi, "")
+            .trim();
+          return {
+            id: `c${i + 1}`,
+            index: i + 1,
+            kind: "veo_motion",
+            kicker: cleanSlideText(rawItem.kicker || fb.kicker, 28).toUpperCase(),
+            headline: cleanSlideText(rawItem.headline || fb.headline, 60),
+            subtitle: cleanSlideText(rawItem.subtitle || fb.subtitle, 108),
+            lowerThirdBadge: cleanSlideText(rawItem.lowerThirdBadge || rawItem.kicker || fb.lowerThirdBadge || "FEATURE", 24).toUpperCase(),
+            keyframePrompt: buildStrictNoTextImagePrompt(
+              `${String(rawItem.keyframePrompt || fb.keyframePrompt || "")} Strictly architectural/environmental/object visual with zero human figures or faces.`,
+              palette,
+              ratioStr,
+            ),
+            motionPrompt: `${motionClean || fb.motionPrompt} Smooth continuous cinema camera movement, zero cuts, no text overlays, no people.`,
+            turns: spoken.turns,
+            narration: spoken.narration,
+          };
+        }
+
+        const rawKpis = Array.isArray(rawItem.kpis) ? rawItem.kpis : [];
+        const kpis: VideoStatBlock[] = rawKpis
+          .filter((k): k is Record<string, unknown> => Boolean(k && typeof k === "object"))
+          .map(k => ({
+            value: cleanSlideText(k.value || "", 20),
+            label: cleanSlideText(k.label || "", 40),
+            note: k.note ? cleanSlideText(k.note, 52) : undefined,
+          }))
+          .filter(k => k.value && k.label)
+          .slice(0, 3);
+
+        const rawRows = Array.isArray(rawItem.tableRows) ? rawItem.tableRows : [];
+        const tableRows: VideoCinematicScorecardRow[] = rawRows
+          .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === "object"))
+          .map(r => ({
+            entity: cleanSlideText(r.entity || "", 32),
+            metricA: cleanSlideText(r.metricA || "", 22),
+            metricB: cleanSlideText(r.metricB || "", 28),
+            verdict: cleanSlideText(r.verdict || "", 40),
+            highlight: Boolean(r.highlight),
+          }))
+          .filter(r => r.entity && r.metricA)
+          .slice(0, 5);
+
+        const rawCols = Array.isArray(rawItem.tableColumns) ? rawItem.tableColumns : [];
+        const tableColumns: [string, string, string, string] | undefined =
+          rawCols.length >= 4
+            ? [
+                cleanSlideText(rawCols[0], 18),
+                cleanSlideText(rawCols[1], 18),
+                cleanSlideText(rawCols[2], 18),
+                cleanSlideText(rawCols[3], 18),
+              ]
+            : fb.tableColumns;
+
+        const rawBullets = Array.isArray(rawItem.bullets) ? rawItem.bullets : [];
+        const bullets: VideoBulletItem[] = rawBullets
+          .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object"))
+          .map(b => ({
+            label: cleanSlideText(b.label || "", 32),
+            text: cleanSlideText(b.text || "", 124),
+          }))
+          .filter(b => b.label && b.text)
+          .slice(0, 3);
+
+        const chartSpec = i === 3 && rawItem.chartSpec
+          ? sanitizeChartSpec(rawItem.chartSpec, report)
+          : undefined;
+
+        return {
+          id: `c${i + 1}`,
+          index: i + 1,
+          kind: "data_plate",
+          kicker: cleanSlideText(rawItem.kicker || fb.kicker, 28).toUpperCase(),
+          headline: cleanSlideText(rawItem.headline || fb.headline, 60),
+          subtitle: cleanSlideText(rawItem.subtitle || fb.subtitle, 108),
+          kpis: kpis.length >= 2 ? kpis : fb.kpis,
+          ...(i === 1
+            ? {
+                tableColumns,
+                tableRows: tableRows.length >= 2 ? tableRows : fb.tableRows,
+              }
+            : {
+                bullets: bullets.length >= 2 ? bullets : fb.bullets,
+                ...(chartSpec ? { chartSpec } : {}),
+              }),
+          turns: spoken.turns,
+          narration: spoken.narration,
+        };
+      });
+
+      return {
+        mode: "cinematic",
+        title: cleanSlideText(parsed.title || report.title, 62),
+        subtitle: cleanSlideText(parsed.subtitle || report.subtitle || report.abstract, 108),
+        footerSourceLine: buildSourceLine(report.sources, brandKit),
+        segments,
+      };
+    } catch (err: any) {
+      console.warn(`[video-studio] Cinematic script model ${model} failed:`, String(err?.message || err).slice(0, 180));
+    }
+  }
+
+  return buildFallbackCinematicStoryboard(report, narrationFormat, palette, aspectRatio, brandKit);
+}
+
+// ---- 7. Media Generation Helpers (Nano Banana Pro, Vertex Veo 3.1, TTS) ----
+
+async function generateVideoArtworkImage(
+  ai: GoogleGenAI,
+  prompt: string,
+  aspectRatio: "4:3" | "16:9" | "9:16" | "3:4",
+): Promise<{ data: Buffer; mimeType: string; model: string }> {
+  // For standard ratios supported by generateImageWithGoogleModel, use the shared helper with Pro -> Image fallback
+  if (aspectRatio !== "9:16") {
+    try {
+      return await generateImageWithGoogleModel(ai, prompt, WHITEPAPER_DIAGRAM_MODEL, aspectRatio);
+    } catch (err: any) {
+      console.warn(
+        `[video-studio] Diagram model (${WHITEPAPER_DIAGRAM_MODEL}) failed for ${aspectRatio}, falling back to ${WHITEPAPER_IMAGE_MODEL}:`,
+        String(err?.message || err).slice(0, 160),
+      );
+      return await generateImageWithGoogleModel(ai, prompt, WHITEPAPER_IMAGE_MODEL, aspectRatio);
+    }
+  }
+
+  // Portrait 9:16 keyframe for Cinematic Veo mode (falls back to 3:4 if 9:16 is unsupported on a model)
+  const models = [WHITEPAPER_DIAGRAM_MODEL, WHITEPAPER_IMAGE_MODEL, WHITEPAPER_IMAGE_FALLBACK_MODEL]
+    .filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
+  let lastErr: unknown;
+  for (const model of models) {
+    for (const ratio of ["9:16", "3:4"] as const) {
+      try {
+        const res = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseModalities: ["IMAGE"],
+            imageConfig: {
+              aspectRatio: ratio,
+              imageSize: "2K",
+            },
+          },
+        });
+        const parts = res.candidates?.[0]?.content?.parts || [];
+        const img = parts.find((p: any) => p.inlineData?.data && (p.inlineData.mimeType || "").startsWith("image/"));
+        if (img?.inlineData?.data) {
+          return {
+            data: Buffer.from(img.inlineData.data, "base64"),
+            mimeType: img.inlineData.mimeType || "image/png",
+            model,
+          };
+        }
+      } catch (err: any) {
+        lastErr = err;
+        console.warn(`[video-studio] 9:16 artwork attempt (${model}, ${ratio}) failed:`, String(err?.message || err).slice(0, 140));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Failed to generate portrait 9:16 keyframe artwork");
+}
+
+function createVeoVertexClient(): GoogleGenAI {
+  const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
+  const location = process.env.VEO_LOCATION || "us-central1";
+  return new GoogleGenAI({
+    vertexai: true,
+    project,
+    location,
+    httpOptions: { timeout: 120_000 },
+  });
+}
+
+/**
+ * Generates an 8s 1080p living-motion clip via Vertex AI Veo 3.1 Fast (fallback Veo 3.0 Fast).
+ * Returns null (never throws) if Veo is unavailable or filtered on this scene so ONLY this clip
+ * falls back cleanly to smooth Ken Burns animation of its Nano Banana keyframe!
+ */
+async function generateVeoLivingClip(opts: {
+  keyframeData: Buffer;
+  keyframeMimeType: string;
+  motionPrompt: string;
+  aspectRatio: VideoAspectRatio;
+  segmentId: string;
+}): Promise<{ mp4: Buffer; model: string } | null> {
+  const { keyframeData, keyframeMimeType, motionPrompt, aspectRatio, segmentId } = opts;
+  const veoAi = createVeoVertexClient();
+  const candidates = [VEO_PRIMARY_MODEL, VEO_FALLBACK_MODEL].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
+  const ratioStr = aspectRatio === "portrait" ? "9:16" : "16:9";
+
+  for (const model of candidates) {
+    try {
+      let operation = await veoAi.models.generateVideos({
+        model,
+        source: {
+          prompt: motionPrompt,
+          image: {
+            imageBytes: keyframeData.toString("base64"),
+            mimeType: keyframeMimeType || "image/png",
+          },
+        },
+        config: {
+          aspectRatio: ratioStr,
+          durationSeconds: 8,
+          resolution: "1080p",
+          numberOfVideos: 1,
+          generateAudio: false,
+          personGeneration: "dont_allow",
+        },
+      });
+
+      const deadline = Date.now() + 240_000;
+      while (!operation.done && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 6_000));
+        operation = await veoAi.operations.getVideosOperation({ operation });
+      }
+
+      if (!operation.done) {
+        throw new Error(`Veo operation timed out after 240s for ${segmentId}`);
+      }
+      if (operation.error) {
+        throw new Error(`Veo error: ${JSON.stringify(operation.error).slice(0, 220)}`);
+      }
+
+      const generated = operation.response?.generatedVideos?.[0]?.video;
+      if (generated?.videoBytes) {
+        const buf = Buffer.from(generated.videoBytes, "base64");
+        if (buf.length > 10_000) {
+          return { mp4: buf, model };
+        }
+      }
+      if (generated?.uri && /^https?:\/\//i.test(generated.uri)) {
+        const res = await fetch(generated.uri, { signal: AbortSignal.timeout(45_000) });
+        if (res.ok) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length > 10_000) {
+            return { mp4: buf, model };
+          }
+        }
+      }
+      const raiReasons = operation.response?.raiMediaFilteredReasons?.join("; ");
+      throw new Error(raiReasons ? `Veo filtered: ${raiReasons}` : "Veo returned empty video payload");
+    } catch (err: any) {
+      console.warn(
+        `[video-studio] Veo model ${model} failed on ${segmentId}, trying fallback:`,
+        String(err?.message || err).slice(0, 180),
+      );
+    }
+  }
+
+  console.warn(`[video-studio] All Veo models skipped on ${segmentId}; falling back to Ken Burns keyframe animation.`);
+  return null;
+}
+
+async function synthesizeTurnWithRetry(text: string, voiceName: string): Promise<Buffer> {
+  const cleaned = scrubForSpokenAudio(text);
+  if (!cleaned) {
+    return ensureWavBuffer(Buffer.alloc(24_000 * 2, 0), 24_000, 1);
+  }
+  try {
+    const res = await synthesizeSpeechWav({ text: cleaned, voiceName, style: "research" });
+    return res.wav;
+  } catch {
+    await new Promise(r => setTimeout(r, 900));
+    const retry = await synthesizeSpeechWav({ text: cleaned, voiceName, style: "research" });
+    return retry.wav;
+  }
+}
+
+interface SynthesizedSegmentAudio {
+  wav: Buffer;
+  durationSec: number;
+  relativeCues: SubtitleCue[];
+}
+
+async function synthesizeSegmentAudio(opts: {
+  turns: VideoDialogueTurn[];
+  hostVoice: string;
+  cohostVoice: string;
+  narrationFormat: VideoNarrationFormat;
+}): Promise<SynthesizedSegmentAudio> {
+  const { turns, hostVoice, cohostVoice, narrationFormat } = opts;
+  const leadMs = 260;
+  const handoffMs = 170;
+  const tailMs = 420;
+
+  // Synthesize turns in parallel (each scene has 1-3 short turns)
+  const wavs = await Promise.all(
+    turns.map(t => {
+      const voice = narrationFormat === "two_host" && t.speaker === "Cohost" ? cohostVoice : hostVoice;
+      return synthesizeTurnWithRetry(t.text, voice);
+    }),
+  );
+
+  let sampleRate = 24_000;
+  let channels = 1;
+  const pcmParts: Buffer[] = [];
+  const relativeCues: SubtitleCue[] = [];
+
+  const firstParsed = wavs[0] ? extractPcmFromWav(wavs[0]) : null;
+  if (firstParsed) {
+    sampleRate = firstParsed.sampleRate;
+    channels = firstParsed.channels;
+  }
+  const bytesPerSec = sampleRate * channels * 2;
+  const makeSilence = (ms: number) => Buffer.alloc(Math.round((sampleRate * ms) / 1000) * channels * 2, 0);
+
+  let cursorSec = 0;
+  const leadBuf = makeSilence(leadMs);
+  pcmParts.push(leadBuf);
+  cursorSec += leadBuf.length / bytesPerSec;
+
+  for (let i = 0; i < turns.length; i++) {
+    const parsed = extractPcmFromWav(wavs[i]);
+    const turnDur = parsed.pcm.length / (parsed.sampleRate * parsed.channels * 2);
+    pcmParts.push(parsed.pcm);
+
+    const chunks = splitCaptionChunksClauseAware(turns[i].text, Math.max(0.25, turnDur));
+    for (const chunk of chunks) {
+      relativeCues.push({
+        start: Number((cursorSec + chunk.startOffset).toFixed(3)),
+        end: Number((cursorSec + chunk.endOffset).toFixed(3)),
+        text: chunk.text,
+        ...(narrationFormat === "two_host" ? { speaker: turns[i].speaker } : {}),
+      });
+    }
+    cursorSec += turnDur;
+
+    if (i < turns.length - 1) {
+      const gap = makeSilence(handoffMs);
+      pcmParts.push(gap);
+      cursorSec += gap.length / bytesPerSec;
+    }
+  }
+
+  const tailBuf = makeSilence(tailMs);
+  pcmParts.push(tailBuf);
+  cursorSec += tailBuf.length / bytesPerSec;
+
+  const masterPcm = Buffer.concat(pcmParts);
+  const wav = ensureWavBuffer(masterPcm, sampleRate, channels);
+  return {
+    wav,
+    durationSec: Number(Math.max(1.5, cursorSec).toFixed(3)),
+    relativeCues,
+  };
+}
+
+// ---- 8. Low-Level Binary Media Tools (rsvg-convert, ffprobe, ffmpeg) -------
+
+async function rasterizeExactSvgToPng(svgContent: string, width: number, height: number, outPath: string): Promise<void> {
+  const png = await new Promise<Buffer>((resolve, reject) => {
+    const child = execFile(
+      "rsvg-convert",
+      ["-w", String(width), "-h", String(height), "-f", "png"],
+      { encoding: "buffer", maxBuffer: 64 * 1024 * 1024, timeout: 30_000 },
+      (err, stdout) => {
+        if (err) return reject(err);
+        resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout));
+      },
+    );
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(Buffer.from(svgContent, "utf8"));
+    }
+  });
+  if (png.length < 128) {
+    throw new Error(`rsvg-convert returned invalid PNG (${png.length} bytes)`);
+  }
+  await fs.writeFile(outPath, png);
+}
+
+export async function probeDurationSec(filePath: string): Promise<number> {
+  const { stdout } = await execFileAsync(
+    "ffprobe",
+    [
+      "-v", "error",
+      "-show_entries", "format=duration",
+      "-of", "default=noprint_wrappers=1:nokey=1",
+      filePath,
+    ],
+    { timeout: 15_000 },
+  );
+  const parsed = Number.parseFloat(String(stdout || "").trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`ffprobe could not determine valid duration for ${path.basename(filePath)}`);
+  }
+  return parsed;
+}
+
+function buildKenBurnsPanExpr(sceneIndex: number, totalFrames: number): { panX: string; panY: string } {
+  const frames = Math.max(1, totalFrames);
+  switch (sceneIndex % 4) {
+    case 0:
+      // Smooth centered zoom-in
+      return {
+        panX: "iw/2-(iw/zoom/2)",
+        panY: "ih/2-(ih/zoom/2)",
+      };
+    case 1:
+      // Subtle left-to-right editorial drift while zooming 1.00 -> 1.07
+      return {
+        panX: `(iw-iw/zoom)*(0.25+0.50*on/${frames})`,
+        panY: "(ih-ih/zoom)*0.46",
+      };
+    case 2:
+      // Subtle right-to-left drift while zooming 1.00 -> 1.07
+      return {
+        panX: `(iw-iw/zoom)*(0.75-0.50*on/${frames})`,
+        panY: "(ih-ih/zoom)*0.54",
+      };
+    default:
+      // Subtle upward reveal while zooming 1.00 -> 1.07
+      return {
+        panX: "(iw-iw/zoom)*0.50",
+        panY: `(ih-ih/zoom)*(0.65-0.30*on/${frames})`,
+      };
+  }
+}
+
+/**
+ * Renders an Explainer scene with artwork-only Ken Burns strictly clipped to the transparent
+ * rounded-rectangle window cutout while the slide overlay stays 100% locked and rock-steady!
+ */
+async function renderExplainerArtworkClip(opts: {
+  artworkPath: string;
+  overlayPngPath: string;
+  outPath: string;
+  durationSec: number;
+  aspectRatio: VideoAspectRatio;
+  canvasBgHex: string;
+  sceneIndex: number;
+}): Promise<void> {
+  const { artworkPath, overlayPngPath, outPath, durationSec, aspectRatio, canvasBgHex, sceneIndex } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const art = getExplainerArtworkRect(aspectRatio);
+  const totalFrames = Math.max(VIDEO_FPS, Math.ceil(durationSec * VIDEO_FPS) + 2);
+  const { panX, panY } = buildKenBurnsPanExpr(sceneIndex, totalFrames);
+  const bgColor = `0x${canvasBgHex.replace(/^#/, "")}`;
+
+  const filterComplex = [
+    `[1:v]scale=${art.w * 2}:${art.h * 2}:force_original_aspect_ratio=increase,crop=${art.w * 2}:${art.h * 2},zoompan=z='1+0.07*(on/${totalFrames})':x='${panX}':y='${panY}':d=${totalFrames}:s=${art.w}x${art.h}:fps=${VIDEO_FPS},format=rgba[art]`,
+    `[0:v][art]overlay=x=${art.x}:y=${art.y}:shortest=1[base]`,
+    `[base][2:v]overlay=0:0:shortest=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE}[vout]`,
+  ].join(";");
+
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-threads", "2",
+      "-f", "lavfi", "-i", `color=c=${bgColor}:s=${width}x${height}:r=${VIDEO_FPS}:d=${durationSec.toFixed(3)}`,
+      "-i", artworkPath,
+      "-loop", "1", "-t", durationSec.toFixed(3), "-i", overlayPngPath,
+      "-filter_complex", filterComplex,
+      "-map", "[vout]",
+      "-t", durationSec.toFixed(3),
+      "-r", String(VIDEO_FPS),
+      "-video_track_timescale", String(VIDEO_TIMESCALE),
+      "-c:v", "libx264",
+      "-preset", "fast",
+      "-crf", "18",
+      "-pix_fmt", "yuv420p",
+      "-an",
+      outPath,
+    ],
+    { timeout: 120_000 },
+  );
+}
+
+/**
+ * Renders a razor-sharp locked static data/chart/scorecard plate with exact uniform timebase.
+ */
+async function renderLockedPlateClip(opts: {
+  platePngPath: string;
+  outPath: string;
+  durationSec: number;
+}): Promise<void> {
+  const { platePngPath, outPath, durationSec } = opts;
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-threads", "2",
+      "-loop", "1",
+      "-t", durationSec.toFixed(3),
+      "-i", platePngPath,
+      "-vf", `fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE}`,
+      "-t", durationSec.toFixed(3),
+      "-r", String(VIDEO_FPS),
+      "-video_track_timescale", String(VIDEO_TIMESCALE),
+      "-c:v", "libx264",
+      "-preset", "fast",
+      "-crf", "18",
+      "-pix_fmt", "yuv420p",
+      "-an",
+      outPath,
+    ],
+    { timeout: 90_000 },
+  );
+}
+
+/**
+ * Renders a Cinematic living-motion Veo clip (0.78x slow-motion = setpts=1.28*PTS ~10.24s,
+ * seamless reverse-mirror boomerang xfade tail if spoken duration > 10.2s, ZERO freeze frames,
+ * plus translucent upper-left lower-third overlay).
+ */
+async function renderCinematicVeoClip(opts: {
+  rawVeoPath: string;
+  lowerThirdPngPath: string;
+  outPath: string;
+  targetDurationSec: number;
+  aspectRatio: VideoAspectRatio;
+}): Promise<void> {
+  const { rawVeoPath, lowerThirdPngPath, outPath, targetDurationSec, aspectRatio } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const rawDur = await probeDurationSec(rawVeoPath);
+  const slowDur = rawDur * 1.28; // 0.78x smooth cinema slow-motion (~10.24s for 8s Veo)
+  const mirrorFade = 0.6;
+  const ltFadeOutStart = Math.max(0.9, targetDurationSec - 0.55).toFixed(3);
+
+  const scaleCrop = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},format=yuv420p`;
+  const ltChain = `[1:v]fps=${VIDEO_FPS},format=rgba,fade=t=in:st=0.35:d=0.45:alpha=1,fade=t=out:st=${ltFadeOutStart}:d=0.45:alpha=1[lt]`;
+
+  let videoChain: string;
+  if (targetDurationSec <= slowDur - 0.05) {
+    videoChain = `[0:v]${scaleCrop},setpts=1.28*(PTS-STARTPTS),fps=${VIDEO_FPS},settb=1/${VIDEO_TIMESCALE},trim=0:${targetDurationSec.toFixed(3)},setpts=PTS-STARTPTS[vid]`;
+  } else if (targetDurationSec <= slowDur * 2 - mirrorFade - 0.1) {
+    // Reverse ONLY the exact needed tail at native 24fps BEFORE slow-mo (3x lower Cloud Run RAM, zero seam!)
+    const needTailSlow = targetDurationSec - slowDur + mirrorFade + 0.35;
+    const needTailRaw = Math.min(rawDur, needTailSlow / 1.28);
+    const revStartRaw = Math.max(0, rawDur - needTailRaw);
+    const offset1 = Math.max(0.5, slowDur - mirrorFade).toFixed(3);
+    videoChain = [
+      `[0:v]${scaleCrop},split=2[rawfwd][rawrev]`,
+      `[rawfwd]setpts=1.28*(PTS-STARTPTS),fps=${VIDEO_FPS},settb=1/${VIDEO_TIMESCALE}[fwd]`,
+      `[rawrev]trim=start=${revStartRaw.toFixed(3)},setpts=PTS-STARTPTS,reverse,setpts=1.28*(PTS-STARTPTS),fps=${VIDEO_FPS},settb=1/${VIDEO_TIMESCALE}[rev]`,
+      `[fwd][rev]xfade=transition=fade:duration=${mirrorFade}:offset=${offset1},trim=0:${targetDurationSec.toFixed(3)},setpts=PTS-STARTPTS[vid]`,
+    ].join(";");
+  } else {
+    // Extended boomerang (forward -> reverse -> forward) for longer narration segments
+    const offset1 = Math.max(0.5, slowDur - mirrorFade).toFixed(3);
+    const midDur = slowDur * 2 - mirrorFade;
+    const offset2 = Math.max(1.0, midDur - mirrorFade).toFixed(3);
+    videoChain = [
+      `[0:v]${scaleCrop},split=3[rawfwd1][rawrev][rawfwd2]`,
+      `[rawfwd1]setpts=1.28*(PTS-STARTPTS),fps=${VIDEO_FPS},settb=1/${VIDEO_TIMESCALE}[fwd1]`,
+      `[rawrev]reverse,setpts=1.28*(PTS-STARTPTS),fps=${VIDEO_FPS},settb=1/${VIDEO_TIMESCALE}[rev]`,
+      `[rawfwd2]setpts=1.28*(PTS-STARTPTS),fps=${VIDEO_FPS},settb=1/${VIDEO_TIMESCALE}[fwd2]`,
+      `[fwd1][rev]xfade=transition=fade:duration=${mirrorFade}:offset=${offset1}[pair]`,
+      `[pair][fwd2]xfade=transition=fade:duration=${mirrorFade}:offset=${offset2},trim=0:${targetDurationSec.toFixed(3)},setpts=PTS-STARTPTS[vid]`,
+    ].join(";");
+  }
+
+  const filterComplex = [
+    videoChain,
+    ltChain,
+    `[vid][lt]overlay=0:0:shortest=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE}[vout]`,
+  ].join(";");
+
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-threads", "2",
+      "-i", rawVeoPath,
+      "-loop", "1", "-t", targetDurationSec.toFixed(3), "-i", lowerThirdPngPath,
+      "-filter_complex", filterComplex,
+      "-map", "[vout]",
+      "-t", targetDurationSec.toFixed(3),
+      "-r", String(VIDEO_FPS),
+      "-video_track_timescale", String(VIDEO_TIMESCALE),
+      "-c:v", "libx264",
+      "-preset", "fast",
+      "-crf", "18",
+      "-pix_fmt", "yuv420p",
+      "-an",
+      outPath,
+    ],
+    { timeout: 150_000 },
+  );
+}
+
+/**
+ * Graceful fallback for a single Cinematic scene when Veo fails/filters:
+ * Smooth full-frame Ken Burns animation on its Nano Banana keyframe + lower-third overlay.
+ */
+async function renderCinematicKenBurnsFallbackClip(opts: {
+  keyframePath: string;
+  lowerThirdPngPath: string;
+  outPath: string;
+  targetDurationSec: number;
+  aspectRatio: VideoAspectRatio;
+  segmentIndex: number;
+}): Promise<void> {
+  const { keyframePath, lowerThirdPngPath, outPath, targetDurationSec, aspectRatio, segmentIndex } = opts;
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+  const totalFrames = Math.max(VIDEO_FPS, Math.ceil(targetDurationSec * VIDEO_FPS) + 2);
+  const { panX, panY } = buildKenBurnsPanExpr(segmentIndex, totalFrames);
+  const ltFadeOutStart = Math.max(0.9, targetDurationSec - 0.55).toFixed(3);
+
+  const filterComplex = [
+    `[0:v]scale=${width * 2}:${height * 2}:force_original_aspect_ratio=increase,crop=${width * 2}:${height * 2},zoompan=z='1+0.07*(on/${totalFrames})':x='${panX}':y='${panY}':d=${totalFrames}:s=${width}x${height}:fps=${VIDEO_FPS},format=yuv420p[vid]`,
+    `[1:v]fps=${VIDEO_FPS},format=rgba,fade=t=in:st=0.35:d=0.45:alpha=1,fade=t=out:st=${ltFadeOutStart}:d=0.45:alpha=1[lt]`,
+    `[vid][lt]overlay=0:0:shortest=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE}[vout]`,
+  ].join(";");
+
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-threads", "2",
+      "-i", keyframePath,
+      "-loop", "1", "-t", targetDurationSec.toFixed(3), "-i", lowerThirdPngPath,
+      "-filter_complex", filterComplex,
+      "-map", "[vout]",
+      "-t", targetDurationSec.toFixed(3),
+      "-r", String(VIDEO_FPS),
+      "-video_track_timescale", String(VIDEO_TIMESCALE),
+      "-c:v", "libx264",
+      "-preset", "fast",
+      "-crf", "18",
+      "-pix_fmt", "yuv420p",
+      "-an",
+      outPath,
+    ],
+    { timeout: 120_000 },
+  );
+}
+
+/**
+ * Stitches uniform-timebase scene clips via `xfade` using freshly ffprobe-measured durations
+ * so xfade NEVER drops or truncates a single scene!
+ */
+async function stitchVideoClipsWithXfade(clipPaths: string[], outPath: string): Promise<number> {
+  if (clipPaths.length === 0) {
+    throw new Error("No scene clips available to stitch.");
+  }
+  const durations = await Promise.all(clipPaths.map(p => probeDurationSec(p)));
+  if (clipPaths.length === 1) {
+    await fs.copyFile(clipPaths[0], outPath);
+    return durations[0];
+  }
+
+  const inputArgs: string[] = [];
+  const filterParts: string[] = [];
+  for (let i = 0; i < clipPaths.length; i++) {
+    inputArgs.push("-i", clipPaths[i]);
+    filterParts.push(`[${i}:v]settb=1/${VIDEO_TIMESCALE},fps=${VIDEO_FPS},format=yuv420p[v${i}]`);
+  }
+
+  let prevLabel = "v0";
+  let cumulative = durations[0];
+  for (let i = 1; i < clipPaths.length; i++) {
+    const xfadeDur = Math.min(XFADE_DURATION_SEC, Math.max(0.15, Math.min(durations[i - 1], durations[i]) * 0.25));
+    const offset = Math.max(0.1, Number((cumulative - xfadeDur).toFixed(3)));
+    const nextLabel = i === clipPaths.length - 1 ? "vout" : `x${i}`;
+    filterParts.push(
+      `[${prevLabel}][v${i}]xfade=transition=fade:duration=${xfadeDur.toFixed(3)}:offset=${offset.toFixed(3)}[${nextLabel}]`,
+    );
+    prevLabel = nextLabel;
+    cumulative = offset + durations[i];
+  }
+
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-threads", "2",
+      ...inputArgs,
+      "-filter_complex", filterParts.join(";"),
+      "-map", "[vout]",
+      "-r", String(VIDEO_FPS),
+      "-video_track_timescale", String(VIDEO_TIMESCALE),
+      "-c:v", "libx264",
+      "-preset", "fast",
+      "-crf", "18",
+      "-pix_fmt", "yuv420p",
+      "-an",
+      outPath,
+    ],
+    { timeout: 180_000 },
+  );
+
+  return await probeDurationSec(outPath);
+}
+
+/**
+ * Broadcast-loud audio mastering:
+ * - Voiceover normalized to -15 LUFS (`loudnorm=I=-15:TP=-1.5:LRA=11`)
+ * - Subtle warm/cinematic ambient harmonic pad at `volume=0.05` with clean fade-in/fade-out
+ * - Mixed with `amix=inputs=2:duration=first:normalize=0` (NEVER default normalize=1!) + `alimiter=limit=0.92`
+ * - Encoded to AAC 192k, 48000 Hz stereo!
+ */
+async function masterBroadcastAudio(opts: {
+  segmentWavs: Buffer[];
+  mode: VideoProductionMode;
+  tmpDir: string;
+  outM4aPath: string;
+}): Promise<number> {
+  const { segmentWavs, mode, tmpDir, outM4aPath } = opts;
+  let sampleRate = 24_000;
+  let channels = 1;
+  const pcmParts: Buffer[] = [];
+
+  for (const wav of segmentWavs) {
+    const parsed = extractPcmFromWav(wav);
+    sampleRate = parsed.sampleRate;
+    channels = parsed.channels;
+    pcmParts.push(parsed.pcm);
+  }
+  // Gentle 0.55s closing breath so final chord resolves smoothly
+  pcmParts.push(Buffer.alloc(Math.round(sampleRate * 0.55) * channels * 2, 0));
+
+  const voiceWav = ensureWavBuffer(Buffer.concat(pcmParts), sampleRate, channels);
+  const voiceWavPath = path.join(tmpDir, "voiceover_raw.wav");
+  await fs.writeFile(voiceWavPath, voiceWav);
+
+  const voiceDur = await probeDurationSec(voiceWavPath);
+  const fadeOutStart = Math.max(1.5, voiceDur - 2.2).toFixed(3);
+  const padDur = (voiceDur + 1.0).toFixed(3);
+
+  // Warm editorial harmonic chord (explainer) vs deeper lush ambient drone (cinematic)
+  const aevalExpr = mode === "cinematic"
+    ? "0.30*sin(2*PI*73.42*t)+0.24*sin(2*PI*110.00*t)+0.20*sin(2*PI*146.83*t)+0.16*sin(2*PI*220.00*t)*(0.85+0.15*sin(2*PI*0.12*t))|0.30*sin(2*PI*73.65*t)+0.24*sin(2*PI*110.22*t)+0.20*sin(2*PI*147.10*t)+0.16*sin(2*PI*219.65*t)*(0.85+0.15*cos(2*PI*0.10*t))"
+    : "0.28*sin(2*PI*130.81*t)+0.24*sin(2*PI*196.00*t)+0.20*sin(2*PI*261.63*t)+0.14*sin(2*PI*329.63*t)*(0.90+0.10*sin(2*PI*0.15*t))|0.28*sin(2*PI*131.05*t)+0.24*sin(2*PI*196.30*t)+0.20*sin(2*PI*261.25*t)+0.14*sin(2*PI*330.10*t)*(0.90+0.10*cos(2*PI*0.13*t))";
+
+  const filterComplex = [
+    `[0:a]aresample=48000,aformat=channel_layouts=stereo,loudnorm=I=-15:TP=-1.5:LRA=11[vo]`,
+    `[1:a]lowpass=f=420,volume=0.05,afade=t=in:st=0:d=1.4,afade=t=out:st=${fadeOutStart}:d=2.0[bed]`,
+    `[vo][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.92[aout]`,
+  ].join(";");
+
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-threads", "2",
+      "-i", voiceWavPath,
+      "-f", "lavfi", "-i", `aevalsrc=${aevalExpr}:s=48000:d=${padDur}`,
+      "-filter_complex", filterComplex,
+      "-map", "[aout]",
+      "-c:a", "aac",
+      "-b:a", "192k",
+      "-ar", "48000",
+      "-ac", "2",
+      outM4aPath,
+    ],
+    { timeout: 120_000 },
+  );
+
+  return await probeDurationSec(outM4aPath);
+}
+
+/**
+ * Optionally composites frosted-glass burned-in caption pills onto the stitched video in bounded
+ * batches (keeping ffmpeg command length and RAM crisp on Cloud Run).
+ */
+async function compositeBurnedCaptionPills(opts: {
+  inVideoPath: string;
+  outVideoPath: string;
+  cues: SubtitleCue[];
+  aspectRatio: VideoAspectRatio;
+  palette: VideoPalette;
+  tmpDir: string;
+}): Promise<void> {
+  const { inVideoPath, outVideoPath, cues, aspectRatio, palette, tmpDir } = opts;
+  if (cues.length === 0) {
+    await fs.copyFile(inVideoPath, outVideoPath);
+    return;
+  }
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+
+  // Rasterize each cue pill SVG -> transparent PNG in parallel batches
+  const pngPaths: Array<{ path: string; cue: SubtitleCue }> = [];
+  const batchSize = 8;
+  for (let start = 0; start < cues.length; start += batchSize) {
+    const slice = cues.slice(start, start + batchSize);
+    const rendered = await Promise.all(
+      slice.map(async (cue, offset) => {
+        const idx = start + offset;
+        const pPath = path.join(tmpDir, `cap_${idx}.png`);
+        const svg = renderCaptionPillSvg({
+          text: cue.text,
+          speaker: cue.speaker,
+          aspectRatio,
+          palette,
+        });
+        await rasterizeExactSvgToPng(svg, width, height, pPath);
+        return { path: pPath, cue };
+      }),
+    );
+    pngPaths.push(...rendered);
+  }
+
+  // Apply overlay passes in groups of 14 cues per ffmpeg pass
+  const groupSize = 14;
+  let currentIn = inVideoPath;
+  for (let g = 0; g < pngPaths.length; g += groupSize) {
+    const group = pngPaths.slice(g, g + groupSize);
+    const isFinalPass = g + groupSize >= pngPaths.length;
+    const passOut = isFinalPass ? outVideoPath : path.join(tmpDir, `burned_pass_${g}.mp4`);
+
+    const inputArgs = ["-i", currentIn];
+    const filters: string[] = [];
+    let prev = "0:v";
+
+    group.forEach((entry, idx) => {
+      inputArgs.push("-i", entry.path);
+      const inputIdx = idx + 1;
+      const next = idx === group.length - 1 ? "vout" : `c${idx}`;
+      const st = Math.max(0, entry.cue.start).toFixed(3);
+      const et = Math.max(entry.cue.start + 0.1, entry.cue.end).toFixed(3);
+      filters.push(`[${prev}][${inputIdx}:v]overlay=0:0:enable='between(t,${st},${et})'[${next}]`);
+      prev = next;
+    });
+
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-y",
+        "-threads", "2",
+        ...inputArgs,
+        "-filter_complex", filters.join(";"),
+        "-map", "[vout]",
+        "-r", String(VIDEO_FPS),
+        "-video_track_timescale", String(VIDEO_TIMESCALE),
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+        "-an",
+        passOut,
+      ],
+      { timeout: 180_000 },
+    );
+
+    currentIn = passOut;
+  }
+}
+
+/**
+ * Final broadcast MP4 encode (+faststart for instant iOS AVPlayer streaming, libx264 crf 20,
+ * broadcast AAC 192k stereo, and ALWAYS embedded native mov_text soft closed-caption track!).
+ */
+async function muxFinalMp4(opts: {
+  videoPath: string;
+  audioPath: string;
+  srtPath?: string;
+  outMp4Path: string;
+}): Promise<void> {
+  const { videoPath, audioPath, srtPath, outMp4Path } = opts;
+  const args: string[] = [
+    "-y",
+    "-threads", "2",
+    "-i", videoPath,
+    "-i", audioPath,
+  ];
+  if (srtPath) {
+    args.push("-i", srtPath);
+  }
+  args.push(
+    "-map", "0:v:0",
+    "-map", "1:a:0",
+  );
+  if (srtPath) {
+    args.push(
+      "-map", "2:s:0",
+      "-c:s", "mov_text",
+      "-metadata:s:s:0", "language=eng",
+      "-metadata:s:s:0", "title=English",
+    );
+  }
+  args.push(
+    "-c:v", "libx264",
+    "-preset", "medium",
+    "-crf", "20",
+    "-pix_fmt", "yuv420p",
+    "-c:a", "copy",
+    "-movflags", "+faststart",
+    outMp4Path,
+  );
+  await execFileAsync("ffmpeg", args, { timeout: 240_000 });
+}
+
+async function extractPosterThumbnail(
+  openingClipPath: string,
+  outJpgPath: string,
+  aspectRatio: VideoAspectRatio,
+): Promise<Buffer> {
+  const thumbWidth = aspectRatio === "portrait" ? 720 : 1280;
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-ss", "0.8",
+      "-i", openingClipPath,
+      "-frames:v", "1",
+      "-vf", `scale=${thumbWidth}:-2`,
+      "-q:v", "3",
+      outJpgPath,
+    ],
+    { timeout: 30_000 },
+  );
+  return await fs.readFile(outJpgPath);
+}
+
+// ---- 9. Multi-Variant History, Action Item Mirroring & Pipeline ------------
+
+export function synthesizeLegacyVideoVariant(report: WhitePaperReport): VideoVariant | null {
+  if (!report.videoAssetId) return null;
+  const legacyStyle = normalizeReportStyle(report.videoStyle || report.style);
+  const legacyTheme = resolveVisualTheme(report.videoThemeId, legacyStyle);
+  const legacyMode = normalizeVideoProductionMode(report.videoMode);
+  return {
+    id: "legacy-main",
+    assetId: report.videoAssetId,
+    ...(report.videoThumbnailAssetId ? { thumbnailAssetId: report.videoThumbnailAssetId } : {}),
+    mode: legacyMode,
+    aspectRatio: normalizeVideoAspectRatio(report.videoAspectRatio),
+    narrationFormat: normalizeVideoNarrationFormat(report.videoNarrationFormat, legacyMode),
+    burnCaptions: Boolean(report.videoBurnCaptions),
+    style: legacyStyle,
+    visualThemeId: normalizeVisualThemeId(report.videoThemeId) || report.videoThemeId || legacyTheme.id,
+    visualThemeName: legacyTheme.name,
+    title: report.videoTitle || report.title || report.query || "Video Brief",
+    ...(report.videoDurationSeconds !== undefined ? { durationSeconds: report.videoDurationSeconds } : {}),
+    ...(report.videoByteSize !== undefined ? { byteSize: report.videoByteSize } : {}),
+    ...(report.videoDriveUrl ? { driveUrl: report.videoDriveUrl } : {}),
+    createdAt: report.exportedVideoAt || report.updatedAt || report.createdAt || new Date().toISOString(),
+  };
+}
+
+function ensureLegacyVideoVariantSeeded(report: WhitePaperReport): VideoVariant[] {
+  if (report.videoVariants && report.videoVariants.length > 0) {
+    return [...report.videoVariants];
+  }
+  const legacy = synthesizeLegacyVideoVariant(report);
+  return legacy ? [legacy] : [];
+}
+
+export function appendVideoVariant(
+  report: WhitePaperReport,
+  newVariant: VideoVariant,
+  maxVariants = MAX_VIDEO_VARIANTS,
+): { nextVariants: VideoVariant[]; droppedVariants: VideoVariant[] } {
+  const existing: VideoVariant[] = [...(report.videoVariants || [])];
+
+  if (
+    existing.length === 0
+    && report.videoAssetId
+    && report.videoAssetId !== newVariant.assetId
+  ) {
+    const legacy = synthesizeLegacyVideoVariant(report);
+    if (legacy) existing.push(legacy);
+  }
+
+  const deduped = existing.filter(v => v.id !== newVariant.id && v.assetId !== newVariant.assetId);
+  const combined = [...deduped, newVariant];
+  if (combined.length <= maxVariants) {
+    return { nextVariants: combined, droppedVariants: [] };
+  }
+
+  const dropCount = combined.length - maxVariants;
+  return {
+    nextVariants: combined.slice(dropCount),
+    droppedVariants: combined.slice(0, dropCount),
+  };
+}
+
+function findMatchingVideoVariant(
+  report: WhitePaperReport,
+  criteria: {
+    mode: VideoProductionMode;
+    aspectRatio: VideoAspectRatio;
+    narrationFormat: VideoNarrationFormat;
+    burnCaptions: boolean;
+    visualThemeId: string;
+  },
+): VideoVariant | null {
+  const targetTheme = normalizeVisualThemeId(criteria.visualThemeId) || criteria.visualThemeId;
+  const variants = ensureLegacyVideoVariantSeeded(report);
+  for (let i = variants.length - 1; i >= 0; i--) {
+    const v = variants[i];
+    const vTheme = normalizeVisualThemeId(v.visualThemeId) || v.visualThemeId;
+    if (
+      v.mode === criteria.mode
+      && v.aspectRatio === criteria.aspectRatio
+      && v.narrationFormat === criteria.narrationFormat
+      && Boolean(v.burnCaptions) === criteria.burnCaptions
+      && vTheme === targetTheme
+    ) {
+      return v;
+    }
+  }
+  return null;
+}
+
+async function mirrorVideoStateToActionItem(
+  store: DataStore,
+  userId: string,
+  actionItemId: string,
+  patch: Partial<ActionItemRecord>,
+): Promise<ActionItemRecord | null> {
+  if (!actionItemId) return null;
+  const linked = await store.getActionItem(userId, actionItemId).catch(() => null);
+  if (!linked || linked.status === "dismissed" || linked.status === "undone") {
+    return null;
+  }
+  const updated = await store.updateActionItem(userId, actionItemId, patch).catch(() => null);
+  if (updated) {
+    emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
+  }
+  return updated;
+}
+
+function formatVideoStageLabels(
+  mode: VideoProductionMode,
+  aspectRatio: VideoAspectRatio,
+): { modeLabel: string; aspectLabel: string } {
+  return {
+    modeLabel: mode === "cinematic" ? "Cinematic Veo" : "Explainer",
+    aspectLabel: aspectRatio === "portrait" ? "9:16 portrait" : "16:9 widescreen",
+  };
+}
+
+async function runVideoPipeline(opts: {
+  store: DataStore;
+  userId: string;
+  report: WhitePaperReport;
+  mode: VideoProductionMode;
+  aspectRatio: VideoAspectRatio;
+  narrationFormat: VideoNarrationFormat;
+  burnCaptions: boolean;
+  style: ReportStyle;
+  visualThemeId: string;
+  paletteVisualThemeId?: string;
+  voiceName: string;
+  cohostVoiceName: string;
+  brandKit?: BrandKit;
+  googleAccessToken?: string;
+  instructions?: string;
+  freshResearchQuery?: string;
+  jobKey: string;
+  runId: string;
+}): Promise<void> {
+  const {
+    store,
+    userId,
+    mode,
+    aspectRatio,
+    narrationFormat,
+    burnCaptions,
+    style,
+    visualThemeId,
+    paletteVisualThemeId,
+    voiceName,
+    cohostVoiceName,
+    brandKit,
+    googleAccessToken,
+    instructions,
+    freshResearchQuery,
+    jobKey,
+    runId,
+  } = opts;
+
+  let current = { ...opts.report };
+  const theme = resolveVisualTheme(visualThemeId, style);
+  const palette = resolveVideoPalette(style, brandKit, paletteVisualThemeId);
+  const { modeLabel, aspectLabel } = formatVideoStageLabels(mode, aspectRatio);
+  const { width, height } = getVideoCanvasSize(aspectRatio);
+
+  const variantId = `vid_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+  const assetId = `video-${variantId}`;
+  const thumbnailAssetId = `video-thumb-${variantId}`;
+
+  const isSuperseded = () => {
+    const active = activeVideoJobs.get(jobKey);
+    return Boolean(active && active.runId !== runId);
+  };
+
+  const checkpoint = async (
+    status: WhitePaperVideoStatus,
+    stage: string,
+    progress: number,
+    extra: Partial<WhitePaperReport> = {},
+  ): Promise<boolean> => {
+    if (isSuperseded()) return false;
+    const latest = await store.getWhitePaperReport(userId, current.id);
+    if (!latest) return false;
+    current = {
+      ...latest,
+      ...extra,
+      videoStatus: status,
+      videoStage: stage,
+      videoProgress: progress,
+      videoMode: mode,
+      videoAspectRatio: aspectRatio,
+      videoNarrationFormat: narrationFormat,
+      videoBurnCaptions: burnCaptions,
+      videoStyle: style,
+      updatedAt: new Date().toISOString(),
+    };
+    await store.upsertWhitePaperReport(current);
+    emitUserSyncEvent(userId, { type: "report_update", report: current });
+
+    await mirrorVideoStateToActionItem(store, userId, current.actionItemId, {
+      videoStatus: status,
+      videoProgress: progress,
+      videoMode: mode,
+      ...(extra.videoDurationSeconds !== undefined ? { videoDurationSeconds: extra.videoDurationSeconds } : {}),
+      ...(extra.videoDriveUrl !== undefined ? { videoDriveUrl: extra.videoDriveUrl } : {}),
+      ...(extra.videoVariants !== undefined ? { videoVariantCount: extra.videoVariants.length } : {}),
+    });
+    return true;
+  };
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `meeker-video-${variantId}-`));
+
+  try {
+    const ai = createGenAIClient();
+    const dateCtx = getCurrentDateContext();
+
+    // Stage 0: Standalone Google-Search-grounded synthesis when starting without an existing paper
+    if (freshResearchQuery && (current.markdown || "").trim().length < 180) {
+      if (!(await checkpoint("researching", "Researching verified facts & figures via Google Search...", 12))) {
+        return;
+      }
+      const searchPrompt = [
+        buildResearchPrompt(freshResearchQuery, "deep"),
+        "IMPORTANT: Prioritize exact quantitative benchmarks, comparisons, dates, and authoritative sources suitable for an executive narrated video.",
+      ].join("\n\n");
+      const response = await askAgent(groundedSearcher, searchPrompt, { userId });
+      const rawSources = extractUniqueGroundingSources(response.grounding);
+      let resolvedSources = await resolveGroundingSources(rawSources, 16);
+      if (isDecisionsApiEnabled() && resolvedSources.length >= 2) {
+        const graded = await gradeResearchSourcesWithDecisions(
+          freshResearchQuery,
+          resolvedSources,
+          { currentYear: dateCtx.currentYear, minKeep: 5 },
+        ).catch(() => null);
+        if (graded && graded.filtered.length > 0) {
+          emitDecisionTelemetry(
+            "video_source_grading",
+            `Graded ${graded.ranked.length} sources for Video Studio (kept ${graded.filtered.length}, dropped ${graded.droppedCount}) in ${graded.latencyMs}ms`,
+            {
+              evaluated: graded.ranked.length,
+              kept: graded.filtered.length,
+              dropped: graded.droppedCount,
+              latencyMs: graded.latencyMs,
+            },
+            userId,
+          );
+          resolvedSources = graded.filtered;
+        }
+      }
+
+      const { condensed, inDepth } = splitTiers(response.text || "");
+      const workingMarkdown = inDepth || condensed || response.text || freshResearchQuery;
+      const workingAbstract = condensed || workingMarkdown.slice(0, 480);
+      const wc = Math.max(1, workingMarkdown.trim().split(/\s+/).filter(Boolean).length);
+
+      current = {
+        ...current,
+        abstract: workingAbstract,
+        markdown: workingMarkdown,
+        sources: resolvedSources,
+        wordCount: wc,
+        estimatedReadMinutes: Math.max(1, Math.ceil(wc / 220)),
+        updatedAt: new Date().toISOString(),
+      };
+      await store.upsertWhitePaperReport(current);
+      emitUserSyncEvent(userId, { type: "report_update", report: current });
+
+      if (current.actionItemId) {
+        const latestAction = await store.getActionItem(userId, current.actionItemId).catch(() => null);
+        if (latestAction && (latestAction.status === "dismissed" || latestAction.status === "undone")) {
+          return;
+        }
+        await mirrorVideoStateToActionItem(store, userId, current.actionItemId, {
+          status: "completed",
+          condensedAnswer: workingAbstract,
+          detailedAnswer: workingMarkdown,
+          sources: resolvedSources,
+        });
+      }
+    }
+
+    // Stage 1: Storyboard & Script Generation
+    if (!(await checkpoint(
+      "scripting",
+      `Scripting ${modeLabel} ${theme.shortName} storyboard (${aspectLabel})...`,
+      22,
+    ))) {
+      return;
+    }
+
+    let videoTitle = current.title || current.query || "Meeker Video Brief";
+    let sceneCount = 0;
+    const clipPaths: string[] = [];
+    const segmentWavs: Buffer[] = [];
+    const globalCues: SubtitleCue[] = [];
+
+    if (mode === "explainer") {
+      const storyboard = await scriptExplainerStoryboard(ai, {
+        report: current,
+        aspectRatio,
+        narrationFormat,
+        palette,
+        brandKit,
+        instructions,
+      });
+      videoTitle = storyboard.title;
+      sceneCount = storyboard.scenes.length;
+
+      // Stage 2: Parallel Nano Banana Pro artwork generation (aspect matched to window!)
+      if (!(await checkpoint(
+        "illustrating",
+        `Illustrating ${storyboard.scenes.filter(s => s.hasArtworkWindow).length} custom ${theme.shortName} scenes...`,
+        38,
+        current.videoAssetId ? {} : { videoTitle },
+      ))) {
+        return;
+      }
+
+      const artworkAspect: "4:3" | "16:9" = aspectRatio === "portrait" ? "16:9" : "4:3";
+      const artworkFiles = await Promise.all(
+        storyboard.scenes.map(async scene => {
+          if (!scene.hasArtworkWindow || !scene.imagePrompt) return null;
+          try {
+            const img = await generateVideoArtworkImage(ai, scene.imagePrompt, artworkAspect);
+            const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
+            const filePath = path.join(tmpDir, `${scene.id}_art.${ext}`);
+            await fs.writeFile(filePath, img.data);
+            return filePath;
+          } catch (artErr: any) {
+            console.warn(`[video-studio] Artwork generation failed on ${scene.id}, falling back to locked text plate:`, String(artErr?.message || artErr).slice(0, 150));
+            return null;
+          }
+        }),
+      );
+      if (isSuperseded()) return;
+
+      // Stage 3: Gemini 3.8 Flash TTS Narration Synthesis (Two-Host or Narrator)
+      const voiceLabel = narrationFormat === "two_host" ? `${voiceName} & ${cohostVoiceName}` : voiceName;
+      if (!(await checkpoint(
+        "narrating",
+        `Recording ${sceneCount} narrated scenes (${voiceLabel})...`,
+        58,
+      ))) {
+        return;
+      }
+
+      const audioSegments: SynthesizedSegmentAudio[] = [];
+      for (let start = 0; start < storyboard.scenes.length; start += 3) {
+        const batch = storyboard.scenes.slice(start, start + 3);
+        const batchRes = await Promise.all(
+          batch.map(scene =>
+            synthesizeSegmentAudio({
+              turns: scene.turns,
+              hostVoice: voiceName,
+              cohostVoice: cohostVoiceName,
+              narrationFormat,
+            }),
+          ),
+        );
+        audioSegments.push(...batchRes);
+      }
+      if (isSuperseded()) return;
+
+      // Build exact zero-drift global subtitle timeline
+      let audioTimelineCursor = 0;
+      audioSegments.forEach(seg => {
+        segmentWavs.push(seg.wav);
+        for (const cue of seg.relativeCues) {
+          globalCues.push({
+            start: Number((audioTimelineCursor + cue.start).toFixed(3)),
+            end: Number((audioTimelineCursor + cue.end).toFixed(3)),
+            text: cue.text,
+            speaker: cue.speaker,
+          });
+        }
+        audioTimelineCursor += seg.durationSec;
+      });
+
+      // Stage 4: Rasterize locked-margin SVG plates + render artwork-only Ken Burns scene clips
+      if (!(await checkpoint(
+        "rendering",
+        `Rendering ${sceneCount} locked-margin ${aspectLabel} video scenes...`,
+        74,
+      ))) {
+        return;
+      }
+
+      for (let i = 0; i < storyboard.scenes.length; i++) {
+        if (isSuperseded()) return;
+        const scene = storyboard.scenes[i];
+        const artPath = artworkFiles[i];
+        const effectiveScene: VideoExplainerScene = artPath
+          ? scene
+          : { ...scene, hasArtworkWindow: false };
+
+        const svg = renderVideoSceneSvg({
+          scene: effectiveScene,
+          totalScenes: storyboard.scenes.length,
+          aspectRatio,
+          palette,
+          style,
+          brandKit,
+          footerSourceLine: storyboard.footerSourceLine,
+        });
+        const overlayPngPath = path.join(tmpDir, `${scene.id}_slide.png`);
+        await rasterizeExactSvgToPng(svg, width, height, overlayPngPath);
+
+        const isLast = i === storyboard.scenes.length - 1;
+        // Extend non-final clips by exact xfade overlap so audio & video NEVER drift!
+        const clipDur = audioSegments[i].durationSec + (isLast ? 0.55 : XFADE_DURATION_SEC);
+        const clipOut = path.join(tmpDir, `scene_${i}.mp4`);
+
+        if (artPath && effectiveScene.hasArtworkWindow) {
+          await renderExplainerArtworkClip({
+            artworkPath: artPath,
+            overlayPngPath,
+            outPath: clipOut,
+            durationSec: clipDur,
+            aspectRatio,
+            canvasBgHex: palette.canvasBgHex,
+            sceneIndex: i,
+          });
+        } else {
+          await renderLockedPlateClip({
+            platePngPath: overlayPngPath,
+            outPath: clipOut,
+            durationSec: clipDur,
+          });
+        }
+        clipPaths.push(clipOut);
+      }
+    } else {
+      // ---- CINEMATIC MODE: Hybrid Vertex AI Veo 3.1 Fast + Crisp Data Plates ----
+      const storyboard = await scriptCinematicStoryboard(ai, {
+        report: current,
+        aspectRatio,
+        narrationFormat,
+        palette,
+        brandKit,
+        instructions,
+      });
+      videoTitle = storyboard.title;
+      sceneCount = storyboard.segments.length;
+
+      const veoSegments = storyboard.segments.filter(s => s.kind === "veo_motion");
+      if (!(await checkpoint(
+        "illustrating",
+        `Creating ${veoSegments.length} cinematic ${theme.shortName} keyframes...`,
+        32,
+        current.videoAssetId ? {} : { videoTitle },
+      ))) {
+        return;
+      }
+
+      // 1. Generate 3 Nano Banana Pro starting keyframes (16:9 or 9:16) in parallel
+      const keyframeAspect: "16:9" | "9:16" = aspectRatio === "portrait" ? "9:16" : "16:9";
+      const keyframeBySegId = new Map<string, { data: Buffer; mimeType: string; filePath: string }>();
+      await Promise.all(
+        veoSegments.map(async seg => {
+          const img = await generateVideoArtworkImage(ai, seg.keyframePrompt || seg.headline, keyframeAspect);
+          const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
+          const filePath = path.join(tmpDir, `${seg.id}_keyframe.${ext}`);
+          await fs.writeFile(filePath, img.data);
+          keyframeBySegId.set(seg.id, { data: img.data, mimeType: img.mimeType, filePath });
+        }),
+      );
+      if (isSuperseded()) return;
+
+      // 2. Launch 3 Vertex AI Veo 3.1 Fast living-motion generations in parallel (+ TTS in parallel!)
+      if (!(await checkpoint(
+        "illustrating",
+        `Animating ${veoSegments.length} living-motion scenes with Veo 3.1 Fast...`,
+        46,
+      ))) {
+        return;
+      }
+
+      const veoFilesBySegId = new Map<string, string>();
+      const [veoResults, audioSegments] = await Promise.all([
+        Promise.all(
+          veoSegments.map(async seg => {
+            const kf = keyframeBySegId.get(seg.id);
+            if (!kf) return { id: seg.id, filePath: null as string | null };
+            const clip = await generateVeoLivingClip({
+              keyframeData: kf.data,
+              keyframeMimeType: kf.mimeType,
+              motionPrompt: seg.motionPrompt || "Smooth slow cinema camera dolly with soft atmospheric light.",
+              aspectRatio,
+              segmentId: seg.id,
+            });
+            if (!clip) return { id: seg.id, filePath: null as string | null };
+            const rawPath = path.join(tmpDir, `${seg.id}_veo_raw.mp4`);
+            await fs.writeFile(rawPath, clip.mp4);
+            return { id: seg.id, filePath: rawPath };
+          }),
+        ),
+        Promise.all(
+          storyboard.segments.map(seg =>
+            synthesizeSegmentAudio({
+              turns: seg.turns,
+              hostVoice: voiceName,
+              cohostVoice: cohostVoiceName,
+              narrationFormat,
+            }),
+          ),
+        ),
+      ]);
+      if (isSuperseded()) return;
+
+      for (const r of veoResults) {
+        if (r.filePath) veoFilesBySegId.set(r.id, r.filePath);
+      }
+
+      if (!(await checkpoint(
+        "narrating",
+        `Mastering narration & ${veoFilesBySegId.size}/${veoSegments.length} Veo motion clips...`,
+        68,
+      ))) {
+        return;
+      }
+
+      // Build exact zero-drift global subtitle timeline
+      let audioTimelineCursor = 0;
+      audioSegments.forEach(seg => {
+        segmentWavs.push(seg.wav);
+        for (const cue of seg.relativeCues) {
+          globalCues.push({
+            start: Number((audioTimelineCursor + cue.start).toFixed(3)),
+            end: Number((audioTimelineCursor + cue.end).toFixed(3)),
+            text: cue.text,
+            speaker: cue.speaker,
+          });
+        }
+        audioTimelineCursor += seg.durationSec;
+      });
+
+      if (!(await checkpoint(
+        "rendering",
+        `Compositing living-motion scenes & themed data plates...`,
+        78,
+      ))) {
+        return;
+      }
+
+      for (let i = 0; i < storyboard.segments.length; i++) {
+        if (isSuperseded()) return;
+        const seg = storyboard.segments[i];
+        const isLast = i === storyboard.segments.length - 1;
+        const targetDur = audioSegments[i].durationSec + (isLast ? 0.55 : XFADE_DURATION_SEC);
+        const clipOut = path.join(tmpDir, `scene_${i}.mp4`);
+
+        if (seg.kind === "veo_motion") {
+          const ltSvg = renderCinematicLowerThirdSvg({
+            kicker: seg.kicker,
+            headline: seg.headline,
+            badge: seg.lowerThirdBadge,
+            aspectRatio,
+            palette,
+          });
+          const ltPngPath = path.join(tmpDir, `${seg.id}_lt.png`);
+          await rasterizeExactSvgToPng(ltSvg, width, height, ltPngPath);
+
+          const rawVeoPath = veoFilesBySegId.get(seg.id);
+          const kf = keyframeBySegId.get(seg.id);
+          if (rawVeoPath) {
+            await renderCinematicVeoClip({
+              rawVeoPath,
+              lowerThirdPngPath: ltPngPath,
+              outPath: clipOut,
+              targetDurationSec: targetDur,
+              aspectRatio,
+            });
+          } else if (kf) {
+            await renderCinematicKenBurnsFallbackClip({
+              keyframePath: kf.filePath,
+              lowerThirdPngPath: ltPngPath,
+              outPath: clipOut,
+              targetDurationSec: targetDur,
+              aspectRatio,
+              segmentIndex: i,
+            });
+          } else {
+            // Extreme safety net: render a themed plate if even keyframe was missing
+            const emergencySvg = renderCinematicDataPlateSvg({
+              segment: { ...seg, kpis: [{ value: seg.kicker, label: seg.headline }] },
+              totalSegments: storyboard.segments.length,
+              aspectRatio,
+              palette,
+              style,
+              footerSourceLine: storyboard.footerSourceLine,
+            });
+            const pPath = path.join(tmpDir, `${seg.id}_fallback.png`);
+            await rasterizeExactSvgToPng(emergencySvg, width, height, pPath);
+            await renderLockedPlateClip({ platePngPath: pPath, outPath: clipOut, durationSec: targetDur });
+          }
+        } else {
+          const plateSvg = renderCinematicDataPlateSvg({
+            segment: seg,
+            totalSegments: storyboard.segments.length,
+            aspectRatio,
+            palette,
+            style,
+            footerSourceLine: storyboard.footerSourceLine,
+          });
+          const platePngPath = path.join(tmpDir, `${seg.id}_plate.png`);
+          await rasterizeExactSvgToPng(plateSvg, width, height, platePngPath);
+          await renderLockedPlateClip({
+            platePngPath,
+            outPath: clipOut,
+            durationSec: targetDur,
+          });
+        }
+        clipPaths.push(clipOut);
+      }
+    }
+
+    // Stage 5: Uniform-Timebase xfade Stitching + Broadcast Audio Mastering + Soft CC (+ Optional Burned Pills)
+    if (!(await checkpoint(
+      "rendering",
+      "Mastering broadcast audio, captions & final MP4...",
+      86,
+    ))) {
+      return;
+    }
+
+    const stitchedVideoPath = path.join(tmpDir, "stitched_video.mp4");
+    const masteredAudioPath = path.join(tmpDir, "mastered_audio.m4a");
+    const thumbPath = path.join(tmpDir, "poster.jpg");
+
+    const [, , thumbBytes] = await Promise.all([
+      stitchVideoClipsWithXfade(clipPaths, stitchedVideoPath),
+      masterBroadcastAudio({ segmentWavs, mode, tmpDir, outM4aPath: masteredAudioPath }),
+      extractPosterThumbnail(clipPaths[0], thumbPath, aspectRatio),
+    ]);
+    if (isSuperseded()) return;
+
+    // Optional burned-in frosted-glass caption pills (ONLY when burnCaptions === true)
+    let muxVideoSourcePath = stitchedVideoPath;
+    if (burnCaptions && globalCues.length > 0) {
+      const burnedPath = path.join(tmpDir, "stitched_burned.mp4");
+      await compositeBurnedCaptionPills({
+        inVideoPath: stitchedVideoPath,
+        outVideoPath: burnedPath,
+        cues: globalCues,
+        aspectRatio,
+        palette,
+        tmpDir,
+      });
+      muxVideoSourcePath = burnedPath;
+    }
+
+    // ALWAYS write & embed native soft .srt closed-caption track (mov_text)
+    const srtContent = buildSrtSubtitles(globalCues);
+    let srtPath: string | undefined;
+    if (srtContent.trim().length > 0) {
+      srtPath = path.join(tmpDir, "captions.srt");
+      await fs.writeFile(srtPath, srtContent, "utf8");
+    }
+
+    const finalMp4Path = path.join(tmpDir, "final_video.mp4");
+    await muxFinalMp4({
+      videoPath: muxVideoSourcePath,
+      audioPath: masteredAudioPath,
+      srtPath,
+      outMp4Path: finalMp4Path,
+    });
+    if (isSuperseded()) return;
+
+    const [mp4Bytes, finalDurationSec] = await Promise.all([
+      fs.readFile(finalMp4Path),
+      probeDurationSec(finalMp4Path),
+    ]);
+    const durationSeconds = Math.max(1, Math.round(finalDurationSec));
+    const slug = slugifyTitle(videoTitle || current.title || "video").slice(0, 44);
+    const mp4FileName = `${slug}-${mode}-${theme.id}-${aspectRatio}.mp4`;
+    const thumbFileName = `${slug}-${mode}-${theme.id}-${aspectRatio}-poster.jpg`;
+
+    // Store BOTH MP4 and JPEG poster thumbnail via store.saveWhitePaperAssetBlob
+    await Promise.all([
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId,
+        fileName: mp4FileName,
+        mimeType: "video/mp4",
+        data: mp4Bytes,
+      }),
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: thumbnailAssetId,
+        fileName: thumbFileName,
+        mimeType: "image/jpeg",
+        data: thumbBytes,
+      }),
+    ]);
+
+    // Stage 6: Optional non-fatal Google Drive upload into "Meeker Videos"
+    let driveUrl: string | undefined;
+    let exportedAt: string | undefined;
+    const cleanToken = googleAccessToken?.trim();
+    if (cleanToken) {
+      if (!(await checkpoint("rendering", "Saving video to Google Drive...", 94))) return;
+      try {
+        const folder = await gdriveEnsureFolder(cleanToken, "Meeker Videos");
+        const uploaded = await gdriveUploadBinaryFile(cleanToken, {
+          fileName: mp4FileName,
+          mimeType: "video/mp4",
+          data: mp4Bytes,
+          folderId: folder.id,
+        });
+        driveUrl = uploaded.webViewLink;
+        exportedAt = new Date().toISOString();
+      } catch (driveErr: any) {
+        // Strictly non-fatal: MP4 & thumbnail are already safely persisted in Meeker cloud storage!
+        console.warn("[video-studio] Optional Google Drive upload skipped:", driveErr?.message || driveErr);
+      }
+    }
+
+    if (isSuperseded()) return;
+    const latestBeforeComplete = (await store.getWhitePaperReport(userId, current.id)) || current;
+    const completedAt = exportedAt || new Date().toISOString();
+    const newVariant: VideoVariant = {
+      id: variantId,
+      assetId,
+      thumbnailAssetId,
+      mode,
+      aspectRatio,
+      narrationFormat,
+      burnCaptions,
+      style,
+      visualThemeId: theme.id,
+      visualThemeName: theme.name,
+      title: videoTitle,
+      durationSeconds,
+      byteSize: mp4Bytes.length,
+      sceneCount,
+      ...(driveUrl ? { driveUrl } : {}),
+      createdAt: completedAt,
+    };
+
+    const { nextVariants, droppedVariants } = appendVideoVariant(latestBeforeComplete, newVariant);
+    if (droppedVariants.length > 0) {
+      await Promise.all(
+        droppedVariants.flatMap(dropped => [
+          store.deleteWhitePaperAssetBlob(userId, current.id, dropped.assetId).catch(() => {}),
+          ...(dropped.thumbnailAssetId
+            ? [store.deleteWhitePaperAssetBlob(userId, current.id, dropped.thumbnailAssetId).catch(() => {})]
+            : []),
+        ]),
+      );
+    }
+
+    const readyStage = `${modeLabel} · ${theme.shortName} (${aspectLabel}, ${durationSeconds}s) ready`;
+    await checkpoint("completed", readyStage, 100, {
+      videoAssetId: assetId,
+      videoThumbnailAssetId: thumbnailAssetId,
+      videoThemeId: theme.id,
+      videoVariants: nextVariants,
+      videoTitle,
+      videoMode: mode,
+      videoAspectRatio: aspectRatio,
+      videoNarrationFormat: narrationFormat,
+      videoBurnCaptions: burnCaptions,
+      videoStyle: style,
+      videoDurationSeconds: durationSeconds,
+      videoByteSize: mp4Bytes.length,
+      videoDriveUrl: driveUrl,
+      ...(exportedAt ? { exportedVideoAt: exportedAt } : {}),
+      videoError: undefined,
+    });
+
+    console.log(
+      `[video-studio] Completed ${mode} (${aspectRatio}, narration=${narrationFormat}, burnCaptions=${burnCaptions}, theme=${theme.id}, variant=${variantId}, total=${nextVariants.length}) for ${current.id}: ${(mp4Bytes.length / (1024 * 1024)).toFixed(2)} MB, ${durationSeconds}s, ${sceneCount} scenes${driveUrl ? ", Drive synced" : ""}`,
+    );
+
+    emitAdkEvent(
+      createEvent({
+        author: "video_studio",
+        invocationId: `video-${current.id}`,
+        content: {
+          role: "model",
+          parts: [{
+            text: `Produced ${modeLabel} ${theme.name} ${aspectLabel} video "${videoTitle}" (${durationSeconds}s, ${sceneCount} scenes)`,
+          }],
+        },
+        actions: createEventActions({
+          stateDelta: {
+            reportId: current.id,
+            variantId,
+            variantCount: nextVariants.length,
+            mode,
+            aspectRatio,
+            narrationFormat,
+            burnCaptions,
+            style,
+            visualThemeId: theme.id,
+            visualThemeName: theme.name,
+            durationSeconds,
+            byteSize: mp4Bytes.length,
+            sceneCount,
+            driveSynced: Boolean(driveUrl),
+          },
+        }),
+      }),
+      userId,
+    );
+
+    const mins = Math.floor(durationSeconds / 60);
+    const secs = durationSeconds % 60;
+    const durLabel = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+    void notifyUserJobCompletePush(store, userId, {
+      title: "Video Ready",
+      subtitle: videoTitle.slice(0, 100),
+      body: `${modeLabel} · ${theme.name} (${aspectLabel}, ${durLabel}) is ready to watch or share.`,
+      deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
+      threadId: "meeker-video",
+      category: "MEEKER_VIDEO",
+    });
+  } catch (err: any) {
+    const msg = String(err?.message || "Video generation failed").slice(0, 280);
+    console.warn(`[video-studio] Failed for ${current.id}:`, msg);
+    await checkpoint("failed", "Video generation failed", 0, {
+      videoError: msg,
+    });
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// ---- 10. Public Entrypoints ------------------------------------------------
+
+export async function startWhitePaperVideo(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  mode?: VideoProductionMode | string;
+  aspectRatio?: VideoAspectRatio | string;
+  narrationFormat?: VideoNarrationFormat | string;
+  burnCaptions?: boolean;
+  style?: ReportStyle;
+  visualTheme?: string;
+  voiceName?: string;
+  cohostVoiceName?: string;
+  createNewVariant?: boolean;
+  googleAccessToken?: string;
+  brandKit?: BrandKit;
+  force?: boolean;
+  fallbackReport?: FallbackWhitePaperSeed;
+  instructions?: string;
+}): Promise<WhitePaperReport> {
+  const { store, userId, reportId, force, fallbackReport, googleAccessToken } = opts;
+  const cleanInstructions = opts.instructions?.trim().slice(0, 1500) || undefined;
+
+  const report = await hydrateFallbackWhitePaperReport({
+    store,
+    userId,
+    reportId,
+    fallbackReport,
+    purpose: "video studio",
+  });
+  if (!report) throw new Error("White paper report not found");
+  if (report.status !== "completed") {
+    throw new Error("Wait until the white paper finishes generating before creating a video.");
+  }
+
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const mode = normalizeVideoProductionMode(
+    opts.mode || report.videoMode || prefs?.defaultVideoMode,
+  );
+  const aspectRatio = normalizeVideoAspectRatio(
+    opts.aspectRatio || report.videoAspectRatio || prefs?.defaultVideoAspectRatio,
+  );
+  const narrationFormat = normalizeVideoNarrationFormat(
+    opts.narrationFormat || (!opts.mode ? report.videoNarrationFormat : undefined),
+    mode,
+  );
+  const burnCaptions = opts.burnCaptions !== undefined
+    ? Boolean(opts.burnCaptions)
+    : (prefs?.defaultVideoBurnCaptions ?? false);
+
+  const explicitThemeFromOpt = getVisualThemeById(opts.visualTheme);
+  const style = normalizeReportStyle(
+    opts.style || explicitThemeFromOpt?.baseStyle || report.videoStyle || report.style || prefs?.reportStyle,
+  );
+  const brandKit = opts.brandKit !== undefined
+    ? (opts.brandKit.enabled ? sanitizeBrandKit(opts.brandKit) : undefined)
+    : (prefs?.brandKit?.enabled ? sanitizeBrandKit(prefs.brandKit) : undefined);
+
+  const visualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || (opts.createNewVariant ? undefined : normalizeVisualThemeId(report.videoThemeId))
+    || normalizeVisualThemeId(prefs?.defaultVideoThemeId)
+    || resolveVisualTheme(undefined, style).id;
+  const theme = resolveVisualTheme(visualThemeId, style);
+
+  const defaultStyleThemeId = resolveVisualTheme(undefined, style).id;
+  const priorNonDefaultThemeId = !opts.createNewVariant
+    ? (() => {
+        const id = normalizeVisualThemeId(report.videoThemeId);
+        return id && id !== defaultStyleThemeId ? id : undefined;
+      })()
+    : undefined;
+  const paletteVisualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || priorNonDefaultThemeId
+    || normalizeVisualThemeId(prefs?.defaultVideoThemeId)
+    || (!brandKit?.enabled ? visualThemeId : undefined);
+
+  const voiceName = normalizeVoiceName(opts.voiceName || prefs?.voiceName || DEFAULT_VOICE_NAME);
+  const cohostVoiceName = pickContrastingCohostVoice(voiceName, opts.cohostVoiceName);
+
+  // Cache-hit switching: return immediately if an existing variant matches all render axes
+  if (!force && !cleanInstructions && !opts.createNewVariant) {
+    const matched = findMatchingVideoVariant(report, {
+      mode,
+      aspectRatio,
+      narrationFormat,
+      burnCaptions,
+      visualThemeId,
+    });
+    if (matched) {
+      const existingBlob = await store.getWhitePaperAssetBlob(userId, reportId, matched.assetId).catch(() => null);
+      if (existingBlob) {
+        const currentThemeId = normalizeVisualThemeId(report.videoThemeId) || report.videoThemeId;
+        if (
+          report.videoStatus === "completed"
+          && report.videoAssetId === matched.assetId
+          && report.videoMode === matched.mode
+          && report.videoAspectRatio === matched.aspectRatio
+          && currentThemeId === matched.visualThemeId
+        ) {
+          return report;
+        }
+        const matchedTheme = resolveVisualTheme(matched.visualThemeId, matched.style);
+        const { modeLabel, aspectLabel } = formatVideoStageLabels(matched.mode, matched.aspectRatio);
+        const seededVariants = ensureLegacyVideoVariantSeeded(report);
+        const switched = await store.upsertWhitePaperReport({
+          ...report,
+          videoStatus: "completed",
+          videoProgress: 100,
+          videoStage: `${modeLabel} · ${matchedTheme.shortName} (${aspectLabel}${matched.durationSeconds ? `, ${matched.durationSeconds}s` : ""}) ready`,
+          videoAssetId: matched.assetId,
+          videoThumbnailAssetId: matched.thumbnailAssetId,
+          videoThemeId: matched.visualThemeId,
+          videoMode: matched.mode,
+          videoAspectRatio: matched.aspectRatio,
+          videoNarrationFormat: matched.narrationFormat,
+          videoBurnCaptions: matched.burnCaptions,
+          videoStyle: matched.style,
+          videoTitle: matched.title,
+          videoDurationSeconds: matched.durationSeconds,
+          videoByteSize: matched.byteSize,
+          videoDriveUrl: matched.driveUrl,
+          videoVariants: seededVariants.length > 0 ? seededVariants : report.videoVariants,
+          videoError: undefined,
+          updatedAt: new Date().toISOString(),
+        });
+        emitUserSyncEvent(userId, { type: "report_update", report: switched });
+        await mirrorVideoStateToActionItem(store, userId, switched.actionItemId, {
+          videoStatus: "completed",
+          videoProgress: 100,
+          videoMode: matched.mode,
+          videoDurationSeconds: matched.durationSeconds,
+          videoDriveUrl: matched.driveUrl,
+          videoVariantCount: (switched.videoVariants || []).length,
+        });
+        return switched;
+      }
+    }
+  }
+
+  const jobKey = `${userId}::${reportId}::video`;
+  const signature = `${mode}|${aspectRatio}|${narrationFormat}|${burnCaptions}|${style}|${visualThemeId}|${opts.createNewVariant ? "new" : "reuse"}|${cleanInstructions || ""}`;
+  const active = activeVideoJobs.get(jobKey);
+  if (!force && active && active.signature === signature) {
+    return report;
+  }
+
+  const now = new Date().toISOString();
+  const { modeLabel, aspectLabel } = formatVideoStageLabels(mode, aspectRatio);
+  const preservedVariants = ensureLegacyVideoVariantSeeded(report);
+  const queued = await store.upsertWhitePaperReport({
+    ...report,
+    ...(preservedVariants.length > 0 ? { videoVariants: preservedVariants } : {}),
+    videoStatus: "queued",
+    videoProgress: 4,
+    videoStage: `Queued ${modeLabel} ${theme.shortName} video (${aspectLabel})...`,
+    videoMode: mode,
+    videoAspectRatio: aspectRatio,
+    videoNarrationFormat: narrationFormat,
+    videoBurnCaptions: burnCaptions,
+    videoStyle: style,
+    videoError: undefined,
+    updatedAt: now,
+  });
+
+  emitUserSyncEvent(userId, { type: "report_update", report: queued });
+  await mirrorVideoStateToActionItem(store, userId, queued.actionItemId, {
+    videoStatus: "queued",
+    videoProgress: 4,
+    videoMode: mode,
+  });
+
+  const runId = crypto.randomBytes(6).toString("hex");
+  const promise = runVideoPipeline({
+    store,
+    userId,
+    report: queued,
+    mode,
+    aspectRatio,
+    narrationFormat,
+    burnCaptions,
+    style,
+    visualThemeId,
+    paletteVisualThemeId,
+    voiceName,
+    cohostVoiceName,
+    brandKit,
+    googleAccessToken,
+    instructions: cleanInstructions,
+    jobKey,
+    runId,
+  })
+    .catch(err => console.error("[video-studio] Uncaught job failure:", err))
+    .finally(() => {
+      const cur = activeVideoJobs.get(jobKey);
+      if (cur?.runId === runId) activeVideoJobs.delete(jobKey);
+    });
+
+  activeVideoJobs.set(jobKey, { promise, signature, runId });
+  return queued;
+}
+
+export async function startStandaloneVideo(opts: {
+  store: DataStore;
+  userId: string;
+  query: string;
+  mode?: VideoProductionMode | string;
+  aspectRatio?: VideoAspectRatio | string;
+  narrationFormat?: VideoNarrationFormat | string;
+  burnCaptions?: boolean;
+  style?: ReportStyle;
+  visualTheme?: string;
+  voiceName?: string;
+  cohostVoiceName?: string;
+  createNewVariant?: boolean;
+  actionItemId?: string;
+  googleAccessToken?: string;
+  brandKit?: BrandKit;
+  instructions?: string;
+}): Promise<WhitePaperReport> {
+  const { store, userId, googleAccessToken } = opts;
+  const cleanQuery = opts.query.trim();
+  if (cleanQuery.length < 2) {
+    throw new Error("Please provide a topic or question for the video.");
+  }
+  const cleanInstructions = opts.instructions?.trim().slice(0, 1500) || undefined;
+  const actionItemId = opts.actionItemId?.trim() || "";
+  const reportId = actionItemId
+    ? briefVideoReportIdForItem(actionItemId)
+    : `wp_vid_${crypto.randomBytes(8).toString("hex")}`;
+
+  const [existing, prefs, linkedItem] = await Promise.all([
+    store.getWhitePaperReport(userId, reportId).catch(() => null),
+    store.getPreferences(userId).catch(() => null),
+    actionItemId ? store.getActionItem(userId, actionItemId).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  const mode = normalizeVideoProductionMode(
+    opts.mode || existing?.videoMode || prefs?.defaultVideoMode,
+  );
+  const aspectRatio = normalizeVideoAspectRatio(
+    opts.aspectRatio || existing?.videoAspectRatio || prefs?.defaultVideoAspectRatio,
+  );
+  const narrationFormat = normalizeVideoNarrationFormat(
+    opts.narrationFormat || (!opts.mode ? existing?.videoNarrationFormat : undefined),
+    mode,
+  );
+  const burnCaptions = opts.burnCaptions !== undefined
+    ? Boolean(opts.burnCaptions)
+    : (prefs?.defaultVideoBurnCaptions ?? false);
+
+  const explicitThemeFromOpt = getVisualThemeById(opts.visualTheme);
+  const style = normalizeReportStyle(
+    opts.style || explicitThemeFromOpt?.baseStyle || existing?.videoStyle || existing?.style || prefs?.reportStyle,
+  );
+  const brandKit = opts.brandKit !== undefined
+    ? (opts.brandKit.enabled ? sanitizeBrandKit(opts.brandKit) : undefined)
+    : (prefs?.brandKit?.enabled ? sanitizeBrandKit(prefs.brandKit) : undefined);
+
+  const visualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || (opts.createNewVariant ? undefined : normalizeVisualThemeId(existing?.videoThemeId))
+    || normalizeVisualThemeId(prefs?.defaultVideoThemeId)
+    || resolveVisualTheme(undefined, style).id;
+  const theme = resolveVisualTheme(visualThemeId, style);
+  const defaultStyleThemeId = resolveVisualTheme(undefined, style).id;
+  const priorNonDefaultThemeId = !opts.createNewVariant
+    ? (() => {
+        const id = normalizeVisualThemeId(existing?.videoThemeId);
+        return id && id !== defaultStyleThemeId ? id : undefined;
+      })()
+    : undefined;
+  const paletteVisualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || priorNonDefaultThemeId
+    || normalizeVisualThemeId(prefs?.defaultVideoThemeId)
+    || (!brandKit?.enabled ? visualThemeId : undefined);
+
+  const voiceName = normalizeVoiceName(opts.voiceName || prefs?.voiceName || DEFAULT_VOICE_NAME);
+  const cohostVoiceName = pickContrastingCohostVoice(voiceName, opts.cohostVoiceName);
+
+  const seedMarkdown = (existing?.markdown && existing.markdown.trim().length >= 180)
+    ? existing.markdown
+    : (linkedItem?.detailedAnswer || "");
+  const seedAbstract = existing?.abstract || linkedItem?.condensedAnswer || "";
+  const seedSources = (existing?.sources && existing.sources.length > 0)
+    ? existing.sources
+    : (linkedItem?.sources || []);
+  const needsResearch = seedMarkdown.trim().length < 180;
+
+  const jobKey = `${userId}::${reportId}::video`;
+  const signature = `standalone|${mode}|${aspectRatio}|${narrationFormat}|${burnCaptions}|${style}|${visualThemeId}|${cleanQuery}|${cleanInstructions || ""}`;
+  const active = activeVideoJobs.get(jobKey);
+  if (active && active.signature === signature && existing) {
+    return existing;
+  }
+
+  const now = new Date().toISOString();
+  const wordCount = Math.max(1, (seedMarkdown || cleanQuery).trim().split(/\s+/).filter(Boolean).length);
+  const initialStatus: WhitePaperVideoStatus = needsResearch ? "researching" : "queued";
+  const { modeLabel, aspectLabel } = formatVideoStageLabels(mode, aspectRatio);
+  const initialStage = needsResearch
+    ? "Researching verified facts & figures..."
+    : `Queued ${modeLabel} ${theme.shortName} video (${aspectLabel})...`;
+
+  const preservedVariants = existing ? ensureLegacyVideoVariantSeeded(existing) : [];
+  const shell: WhitePaperReport = existing
+    ? {
+        ...existing,
+        ...(preservedVariants.length > 0 ? { videoVariants: preservedVariants } : {}),
+        query: existing.query || cleanQuery,
+        abstract: seedAbstract || existing.abstract,
+        markdown: seedMarkdown || existing.markdown,
+        sources: seedSources.length > 0 ? seedSources : existing.sources,
+        videoStatus: initialStatus,
+        videoProgress: 5,
+        videoStage: initialStage,
+        videoMode: mode,
+        videoAspectRatio: aspectRatio,
+        videoNarrationFormat: narrationFormat,
+        videoBurnCaptions: burnCaptions,
+        videoStyle: style,
+        videoError: undefined,
+        updatedAt: now,
+      }
+    : {
+        id: reportId,
+        userId,
+        actionItemId,
+        query: cleanQuery,
+        title: cleanQuery.slice(0, 140),
+        abstract: seedAbstract,
+        markdown: seedMarkdown,
+        sources: seedSources,
+        assets: [],
+        style,
+        engine: "video-studio-grounded",
+        status: "completed",
+        stageLabel: "Complete",
+        progressPercent: 100,
+        wordCount,
+        estimatedReadMinutes: Math.max(1, Math.ceil(wordCount / 220)),
+        videoStatus: initialStatus,
+        videoProgress: 5,
+        videoStage: initialStage,
+        videoMode: mode,
+        videoAspectRatio: aspectRatio,
+        videoNarrationFormat: narrationFormat,
+        videoBurnCaptions: burnCaptions,
+        videoStyle: style,
+        videoThemeId: visualThemeId,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+  const saved = await store.upsertWhitePaperReport(shell);
+  emitUserSyncEvent(userId, { type: "report_update", report: saved });
+
+  await mirrorVideoStateToActionItem(store, userId, actionItemId, {
+    videoStatus: initialStatus,
+    videoProgress: 5,
+    videoMode: mode,
+  });
+
+  const runId = crypto.randomBytes(6).toString("hex");
+  const promise = runVideoPipeline({
+    store,
+    userId,
+    report: saved,
+    mode,
+    aspectRatio,
+    narrationFormat,
+    burnCaptions,
+    style,
+    visualThemeId,
+    paletteVisualThemeId,
+    voiceName,
+    cohostVoiceName,
+    brandKit,
+    googleAccessToken,
+    instructions: cleanInstructions,
+    freshResearchQuery: needsResearch ? cleanQuery : undefined,
+    jobKey,
+    runId,
+  })
+    .catch(err => console.error("[video-studio] Uncaught standalone job failure:", err))
+    .finally(() => {
+      const cur = activeVideoJobs.get(jobKey);
+      if (cur?.runId === runId) activeVideoJobs.delete(jobKey);
+    });
+
+  activeVideoJobs.set(jobKey, { promise, signature, runId });
+  return saved;
+}
+
+export async function deleteVideoVariant(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId: string;
+}): Promise<WhitePaperReport> {
+  const { store, userId, reportId } = opts;
+  const cleanVariantId = String(opts.variantId || "").trim();
+  if (!cleanVariantId) {
+    throw new Error("Video variant ID is required");
+  }
+
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    throw new Error("White paper report not found");
+  }
+
+  const currentVariants = ensureLegacyVideoVariantSeeded(report);
+  const targetIndex = currentVariants.findIndex(
+    v => v.id === cleanVariantId || v.assetId === cleanVariantId,
+  );
+  if (targetIndex === -1) {
+    throw new Error("Video variant not found");
+  }
+
+  const target = currentVariants[targetIndex];
+  const blobsToDelete: string[] = [target.assetId];
+  if (target.thumbnailAssetId) {
+    blobsToDelete.push(target.thumbnailAssetId);
+  }
+  await Promise.all(
+    blobsToDelete.map(aid => store.deleteWhitePaperAssetBlob(userId, reportId, aid).catch(() => {})),
+  );
+
+  const remaining = currentVariants.filter((_, i) => i !== targetIndex);
+  const now = new Date().toISOString();
+  let updatedReport: WhitePaperReport;
+  let actionPatch: Partial<ActionItemRecord>;
+
+  if (remaining.length === 0) {
+    updatedReport = {
+      ...report,
+      videoVariants: [],
+      videoStatus: undefined,
+      videoProgress: undefined,
+      videoStage: undefined,
+      videoMode: undefined,
+      videoAspectRatio: undefined,
+      videoNarrationFormat: undefined,
+      videoBurnCaptions: undefined,
+      videoStyle: undefined,
+      videoThemeId: undefined,
+      videoAssetId: undefined,
+      videoThumbnailAssetId: undefined,
+      videoTitle: undefined,
+      videoDurationSeconds: undefined,
+      videoByteSize: undefined,
+      videoDriveUrl: undefined,
+      videoError: undefined,
+      exportedVideoAt: undefined,
+      updatedAt: now,
+    };
+    actionPatch = {
+      videoStatus: undefined,
+      videoProgress: undefined,
+      videoMode: undefined,
+      videoDurationSeconds: undefined,
+      videoDriveUrl: undefined,
+      videoVariantCount: 0,
+    };
+  } else if (report.videoAssetId === target.assetId) {
+    const fallback = remaining[remaining.length - 1];
+    const fallbackTheme = resolveVisualTheme(fallback.visualThemeId, fallback.style);
+    const { modeLabel, aspectLabel } = formatVideoStageLabels(fallback.mode, fallback.aspectRatio);
+    updatedReport = {
+      ...report,
+      videoVariants: remaining,
+      videoAssetId: fallback.assetId,
+      videoThumbnailAssetId: fallback.thumbnailAssetId,
+      videoThemeId: fallback.visualThemeId,
+      videoMode: fallback.mode,
+      videoAspectRatio: fallback.aspectRatio,
+      videoNarrationFormat: fallback.narrationFormat,
+      videoBurnCaptions: fallback.burnCaptions,
+      videoStyle: fallback.style,
+      videoTitle: fallback.title,
+      videoDurationSeconds: fallback.durationSeconds,
+      videoByteSize: fallback.byteSize,
+      videoDriveUrl: fallback.driveUrl,
+      ...(report.videoStatus === "completed"
+        ? {
+            videoStage: `${modeLabel} · ${fallbackTheme.shortName} (${aspectLabel}${fallback.durationSeconds ? `, ${fallback.durationSeconds}s` : ""}) ready`,
+          }
+        : {}),
+      updatedAt: now,
+    };
+    actionPatch = {
+      videoMode: fallback.mode,
+      videoDurationSeconds: fallback.durationSeconds,
+      videoDriveUrl: fallback.driveUrl,
+      videoVariantCount: remaining.length,
+    };
+  } else {
+    updatedReport = {
+      ...report,
+      videoVariants: remaining,
+      updatedAt: now,
+    };
+    actionPatch = {
+      videoVariantCount: remaining.length,
+    };
+  }
+
+  const saved = await store.upsertWhitePaperReport(updatedReport);
+  emitUserSyncEvent(userId, { type: "report_update", report: saved });
+  await mirrorVideoStateToActionItem(store, userId, saved.actionItemId, actionPatch);
+  return saved;
+}
+
+// ---- 11. Built-in Self-Check (`npx tsx src/services/video-studio.ts`) ------
+
+if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
+  // 1. Normalization helpers (mode, aspectRatio, narrationFormat, report ID)
+  assert.equal(normalizeVideoProductionMode(undefined), "explainer");
+  assert.equal(normalizeVideoProductionMode("explainer"), "explainer");
+  assert.equal(normalizeVideoProductionMode("cinematic"), "cinematic");
+  assert.equal(normalizeVideoProductionMode("VEO"), "cinematic");
+  assert.equal(normalizeVideoProductionMode("documentary"), "cinematic");
+
+  assert.equal(normalizeVideoAspectRatio(undefined), "landscape");
+  assert.equal(normalizeVideoAspectRatio("16:9"), "landscape");
+  assert.equal(normalizeVideoAspectRatio("portrait"), "portrait");
+  assert.equal(normalizeVideoAspectRatio("9:16"), "portrait");
+  assert.equal(normalizeVideoAspectRatio("vertical"), "portrait");
+
+  assert.equal(normalizeVideoNarrationFormat(undefined, "explainer"), "two_host");
+  assert.equal(normalizeVideoNarrationFormat(undefined, "cinematic"), "narrator");
+  assert.equal(normalizeVideoNarrationFormat("two_host", "cinematic"), "two_host");
+  assert.equal(normalizeVideoNarrationFormat("narrator", "explainer"), "narrator");
+  assert.equal(normalizeVideoNarrationFormat("podcast"), "two_host");
+  assert.equal(normalizeVideoNarrationFormat("solo"), "narrator");
+
+  const vidShort = briefVideoReportIdForItem("item_42-xyz");
+  assert.equal(vidShort, "wp_vid_item_42-xyz");
+  const vidLong = briefVideoReportIdForItem("x".repeat(100));
+  assert.ok(vidLong.startsWith("wp_vid_") && vidLong.length <= 64);
+
+  // 2. Clause-aware caption splitting (zero dangling "and" / "the" / "of" / "to" / "with" endings!)
+  const sampleSpeech =
+    "Global grid battery storage surged 68 percent in 2025, and utility operators added 178 gigawatt-hours across major power markets. Meanwhile, turnkey LFP pack costs fell below 78 dollars per kilowatt-hour — unlocking sub-four-year paybacks for commercial fleets and regional utilities.";
+  const chunks = splitCaptionChunksClauseAware(sampleSpeech, 18.0);
+  assert.ok(chunks.length >= 2 && chunks.length <= 5, `expected 2-5 chunks, got ${chunks.length}`);
+  assert.equal(chunks[0].startOffset, 0);
+  assert.equal(chunks[chunks.length - 1].endOffset, 18.0);
+  const forbiddenEnd = new Set(["and", "or", "but", "the", "a", "an", "of", "to", "in", "for", "with", "that", "which"]);
+  for (const ch of chunks) {
+    const words = ch.text.split(/\s+/);
+    const lastBare = normalizeWordToken(words[words.length - 1]);
+    assert.ok(
+      !forbiddenEnd.has(lastBare),
+      `Chunk must NEVER end on dangling word "${lastBare}": "${ch.text}"`,
+    );
+    assert.ok(ch.endOffset > ch.startOffset);
+  }
+  // Stress-test run-on sentence with NO punctuation where index 13 would land directly on "and" / "the" / "of"
+  const runOn =
+    "Grid operators rapidly scale clean dispatchable storage resources across western states and the federal regulators of transmission corridors monitor the interconnection queues in every regional market";
+  const runOnChunks = splitCaptionChunksClauseAware(runOn, 12.0);
+  assert.ok(runOnChunks.length >= 2);
+  for (const ch of runOnChunks) {
+    const words = ch.text.split(/\s+/);
+    const lastBare = normalizeWordToken(words[words.length - 1]);
+    assert.ok(!forbiddenEnd.has(lastBare), `Run-on chunk ended on dangling word "${lastBare}": "${ch.text}"`);
+  }
+
+  // 3. SRT subtitle formatting
+  const srt = buildSrtSubtitles([
+    { start: 0, end: 3.45, text: "Battery storage surged 68 percent in 2025.", speaker: "Host" },
+    { start: 3.5, end: 7.125, text: "Turnkey LFP prices hit record lows.", speaker: "Cohost" },
+  ]);
+  assert.ok(srt.includes("1\n00:00:00,000 --> 00:00:03,450\nHost: Battery storage surged 68 percent in 2025."));
+  assert.ok(srt.includes("2\n00:00:03,500 --> 00:00:07,125\nCohost: Turnkey LFP prices hit record lows."));
+
+  // 4. renderVideoSceneSvg across light & dark themes, landscape (1920x1080) & portrait (1080x1920),
+  //    artwork cutout window, locked safe margins (88/56/150), and embedded vector chart SVG!
+  const testChartSpec: PublicationChartSpec = {
+    kind: "horizontalBar",
+    title: "2025 Grid Storage Additions",
+    subtitle: "Utility-scale commissioned capacity",
+    unit: "GWh",
+    points: [
+      { label: "North America", value: 64, highlight: true },
+      { label: "Asia-Pacific", value: 82 },
+      { label: "Europe", value: 32 },
+    ],
+    sourceNote: "Sources: iea.org · bnef.com",
+  };
+  const artworkScene: VideoExplainerScene = {
+    id: "s1",
+    index: 1,
+    kicker: "EXECUTIVE BRIEF",
+    headline: "Global Grid Storage Hits an Inflection Point",
+    subtitle: "Utility battery deployments jumped 68% in 2025 as LFP turnkey pack costs reached historic lows.",
+    layout: "stat",
+    stat: { value: "178 GWh", label: "Commissioned Utility Capacity", note: "Up 68% YoY worldwide" },
+    bullets: [
+      { label: "Fast Payback", text: "Sub-4-year payback unlocks rapid commercial adoption." },
+      { label: "Grid Resilience", text: "Four-hour systems absorb evening solar ramp peaks cleanly." },
+    ],
+    hasArtworkWindow: true,
+    turns: [{ speaker: "Host", text: "Battery storage crossed 178 gigawatt-hours." }],
+    narration: "Battery storage crossed 178 gigawatt-hours.",
+  };
+  const chartScene: VideoExplainerScene = {
+    id: "s2",
+    index: 2,
+    kicker: "BY THE NUMBERS",
+    headline: "Regional Utility Storage Breakdown",
+    subtitle: "Asia-Pacific and North America lead global grid-scale capacity additions.",
+    layout: "chart",
+    chartSpec: testChartSpec,
+    stat: { value: "$78/kWh", label: "2026 LFP Turnkey Pack", note: "Down 24% since 2024" },
+    bullets: [{ label: "Cost Floor", text: "Cell oversupply compressed turnkey hardware costs across major tenders." }],
+    hasArtworkWindow: false,
+    turns: [{ speaker: "Host", text: "Asia-Pacific leads at 82 gigawatt-hours." }],
+    narration: "Asia-Pacific leads at 82 gigawatt-hours.",
+  };
+
+  for (const themeId of ["editorial_magazine", "eclipse_dark", "vintage_blueprint"]) {
+    const pal = resolveVideoPalette("editorial", undefined, themeId);
+    for (const ar of ["landscape", "portrait"] as const) {
+      const { width, height } = getVideoCanvasSize(ar);
+      const artSvg = renderVideoSceneSvg({
+        scene: artworkScene,
+        totalScenes: 6,
+        aspectRatio: ar,
+        palette: pal,
+        style: "editorial",
+        footerSourceLine: "Sources: iea.org · reuters.com",
+      });
+      assert.ok(artSvg.startsWith(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"`));
+      assert.ok(artSvg.trim().endsWith("</svg>"));
+      assert.ok(artSvg.includes(`fill-rule="evenodd"`), `${themeId}/${ar} artwork scene must punch transparent window cutout`);
+      assert.ok(artSvg.includes(`x="${SAFE_MARGIN_X}"`), `${themeId}/${ar} must respect 88px left safe margin`);
+      assert.ok(artSvg.includes("178 GWh") && artSvg.includes("01 / 06"));
+
+      const chartSvg = renderVideoSceneSvg({
+        scene: chartScene,
+        totalScenes: 6,
+        aspectRatio: ar,
+        palette: pal,
+        style: "editorial",
+        footerSourceLine: "Sources: iea.org · reuters.com",
+      });
+      assert.ok(chartSvg.startsWith(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"`));
+      assert.ok(chartSvg.trim().endsWith("</svg>"));
+      assert.ok(chartSvg.includes(`viewBox="0 0 920 520"`), `${themeId}/${ar} must embed publication chart SVG`);
+      assert.ok(chartSvg.includes("North America") && chartSvg.includes("82 GWh"));
+      if (pal.isDark) {
+        assert.ok(chartSvg.includes(pal.canvasBgHex), `${themeId} dark chart slide must use dark canvas`);
+        assert.ok(!chartSvg.includes(`fill="#F8FAFC"`), `${themeId} dark chart must remap light cardBg`);
+      }
+    }
+  }
+
+  // Also verify cinematic data plate, lower-third & caption pill SVG renderers
+  const darkPal = resolveVideoPalette("technical", undefined, "eclipse_dark");
+  const plateSvg = renderCinematicDataPlateSvg({
+    segment: {
+      id: "c2",
+      index: 2,
+      kind: "data_plate",
+      kicker: "SCORECARD",
+      headline: "Grid Storage Scorecard",
+      subtitle: "Comparing leading battery chemistries.",
+      kpis: [
+        { value: "68%", label: "YoY Growth", note: "2025 record" },
+        { value: "$78/kWh", label: "LFP Pack", note: "Turnkey benchmark" },
+        { value: "3.8 yrs", label: "Payback", note: "Commercial median" },
+      ],
+      tableColumns: ["CHEMISTRY", "PACK COST", "CYCLE LIFE", "VERDICT"],
+      tableRows: [
+        { entity: "LFP", metricA: "$78/kWh", metricB: "6,000+", verdict: "Grid standard", highlight: true },
+        { entity: "Sodium-Ion", metricA: "$65/kWh", metricB: "4,000", verdict: "Emerging cold-climate" },
+      ],
+      turns: [],
+      narration: "",
+    },
+    totalSegments: 5,
+    aspectRatio: "landscape",
+    palette: darkPal,
+    style: "technical",
+  });
+  assert.ok(plateSvg.startsWith("<svg ") && plateSvg.includes("LFP") && plateSvg.includes("$78/kWh") && plateSvg.endsWith("</svg>"));
+
+  const ltSvg = renderCinematicLowerThirdSvg({
+    kicker: "OPENING SIGNAL",
+    headline: "The Battery Inflection",
+    badge: "EXECUTIVE FILM",
+    aspectRatio: "landscape",
+    palette: darkPal,
+  });
+  assert.ok(ltSvg.startsWith("<svg ") && ltSvg.includes("EXECUTIVE FILM") && ltSvg.endsWith("</svg>"));
+
+  const capSvg = renderCaptionPillSvg({
+    text: "Utility storage jumped 68 percent in 2025.",
+    speaker: "Host",
+    aspectRatio: "portrait",
+    palette: darkPal,
+  });
+  assert.ok(capSvg.startsWith("<svg ") && capSvg.includes("HOST") && capSvg.endsWith("</svg>"));
+
+  // 5. appendVideoVariant 6-variant rolling cap + blob eviction + deleteVideoVariant active fallback & full clear
+  void (async () => {
+    const { InMemoryStore } = await import("./firebase");
+    const store = new InMemoryStore();
+    const userId = "test-video-user";
+    const actionItemId = "act_vid_1";
+    const reportId = "wp_vid_test_1";
+    const now = new Date().toISOString();
+
+    await store.upsertActionItem({
+      id: actionItemId,
+      userId,
+      sessionId: "sess_vid",
+      kind: "searchQuery",
+      title: "Grid Storage Video Test",
+      notes: "Video variant self-check",
+      status: "completed",
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    let report: WhitePaperReport = {
+      id: reportId,
+      userId,
+      actionItemId,
+      query: "Grid Storage Outlook",
+      title: "Grid Storage Outlook 2026",
+      abstract: "Utility storage surged 68% in 2025.",
+      markdown: "## Overview\nBattery storage crossed 178 GWh worldwide in 2025.",
+      sources: [],
+      assets: [],
+      style: "editorial",
+      engine: "whitepaper",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 20,
+      estimatedReadMinutes: 1,
+      videoStatus: "completed",
+      videoProgress: 100,
+      videoMode: "explainer",
+      videoAspectRatio: "landscape",
+      videoNarrationFormat: "two_host",
+      videoBurnCaptions: false,
+      videoStyle: "editorial",
+      videoThemeId: "editorial_magazine",
+      createdAt: now,
+      updatedAt: now,
+    };
+    await store.upsertWhitePaperReport(report);
+
+    // Append 8 variants -> verify strict MAX_VIDEO_VARIANTS = 6 rolling cap & dropped eviction
+    const allDropped: VideoVariant[] = [];
+    for (let i = 1; i <= 8; i++) {
+      const v: VideoVariant = {
+        id: `vid_${i}`,
+        assetId: `video-vid_${i}`,
+        thumbnailAssetId: `video-thumb-vid_${i}`,
+        mode: i % 2 === 0 ? "cinematic" : "explainer",
+        aspectRatio: i % 3 === 0 ? "portrait" : "landscape",
+        narrationFormat: i % 2 === 0 ? "narrator" : "two_host",
+        burnCaptions: false,
+        style: "editorial",
+        visualThemeId: i % 2 === 0 ? "eclipse_dark" : "editorial_magazine",
+        visualThemeName: i % 2 === 0 ? "Eclipse Dark" : "Editorial Magazine",
+        title: `Video Variant ${i}`,
+        durationSeconds: 60 + i,
+        byteSize: 1024 * i,
+        sceneCount: i % 2 === 0 ? 5 : 6,
+        createdAt: new Date(Date.now() + i * 1000).toISOString(),
+      };
+      await store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: v.assetId,
+        fileName: `${v.id}.mp4`,
+        mimeType: "video/mp4",
+        data: Buffer.from(`mp4-${i}`),
+      });
+      await store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: v.thumbnailAssetId!,
+        fileName: `${v.id}.jpg`,
+        mimeType: "image/jpeg",
+        data: Buffer.from(`jpg-${i}`),
+      });
+
+      const { nextVariants, droppedVariants } = appendVideoVariant(report, v);
+      for (const dropped of droppedVariants) {
+        allDropped.push(dropped);
+        await store.deleteWhitePaperAssetBlob(userId, reportId, dropped.assetId);
+        if (dropped.thumbnailAssetId) {
+          await store.deleteWhitePaperAssetBlob(userId, reportId, dropped.thumbnailAssetId);
+        }
+      }
+      report = await store.upsertWhitePaperReport({
+        ...report,
+        videoVariants: nextVariants,
+        videoAssetId: v.assetId,
+        videoThumbnailAssetId: v.thumbnailAssetId,
+        videoMode: v.mode,
+        videoAspectRatio: v.aspectRatio,
+        videoThemeId: v.visualThemeId,
+        videoTitle: v.title,
+        videoDurationSeconds: v.durationSeconds,
+      });
+    }
+
+    assert.equal(report.videoVariants?.length, MAX_VIDEO_VARIANTS);
+    assert.equal(allDropped.length, 2);
+    assert.equal(allDropped[0].id, "vid_1");
+    assert.equal(allDropped[1].id, "vid_2");
+    assert.equal(report.videoVariants?.[0].id, "vid_3");
+    assert.equal(report.videoVariants?.[5].id, "vid_8");
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vid_1"), null);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-thumb-vid_1"), null);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vid_2"), null);
+    assert.ok(await store.getWhitePaperAssetBlob(userId, reportId, "video-vid_8"));
+
+    // Delete active variant vid_8 -> must fall back to vid_7 and evict vid_8 blobs
+    const afterDelActive = await deleteVideoVariant({
+      store,
+      userId,
+      reportId,
+      variantId: "vid_8",
+    });
+    assert.equal(afterDelActive.videoVariants?.length, 5);
+    assert.equal(afterDelActive.videoAssetId, "video-vid_7");
+    assert.equal(afterDelActive.videoThumbnailAssetId, "video-thumb-vid_7");
+    assert.equal(afterDelActive.videoTitle, "Video Variant 7");
+    assert.equal(afterDelActive.videoMode, "explainer");
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vid_8"), null);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-thumb-vid_8"), null);
+    const actAfter5 = await store.getActionItem(userId, actionItemId);
+    assert.equal(actAfter5?.videoVariantCount, 5);
+
+    // Delete non-active variant vid_4 -> active vid_7 stays active, count drops to 4
+    const afterDelNonActive = await deleteVideoVariant({
+      store,
+      userId,
+      reportId,
+      variantId: "vid_4",
+    });
+    assert.equal(afterDelNonActive.videoVariants?.length, 4);
+    assert.equal(afterDelNonActive.videoAssetId, "video-vid_7");
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vid_4"), null);
+
+    // Delete all remaining variants -> clears videoStatus, videoAssetId, videoThumbnailAssetId, action count = 0
+    for (const remId of ["vid_3", "vid_5", "vid_6", "vid_7"]) {
+      await deleteVideoVariant({ store, userId, reportId, variantId: remId });
+    }
+    const cleared = await store.getWhitePaperReport(userId, reportId);
+    assert.equal(cleared?.videoVariants?.length, 0);
+    assert.equal(cleared?.videoStatus, undefined);
+    assert.equal(cleared?.videoAssetId, undefined);
+    assert.equal(cleared?.videoThumbnailAssetId, undefined);
+    const actAfter0 = await store.getActionItem(userId, actionItemId);
+    assert.equal(actAfter0?.videoVariantCount, 0);
+    assert.equal(actAfter0?.videoStatus, undefined);
+
+    console.log(
+      `video-studio self-check ✓ (normalization, clause-aware captions, SRT, light/dark 16:9 & 9:16 scene/chart/plate SVGs, 6-variant rolling cap + blob eviction, deleteVideoVariant verified)`,
+    );
+  })().catch(err => {
+    console.error("[video-studio] self-check FAILED:", err);
+    process.exit(1);
+  });
+}

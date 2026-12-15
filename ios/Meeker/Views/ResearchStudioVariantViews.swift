@@ -8,12 +8,14 @@ import UIKit
 enum StudioThemePickerTarget: Identifiable, Hashable {
     case infographic(renderImmediately: Bool)
     case slides(renderImmediately: Bool)
+    case video(renderImmediately: Bool)
     case docs
 
     var id: String {
         switch self {
         case .infographic(let imm): return "infographic-\(imm)"
         case .slides(let imm): return "slides-\(imm)"
+        case .video(let imm): return "video-\(imm)"
         case .docs: return "docs"
         }
     }
@@ -24,6 +26,8 @@ enum StudioThemePickerTarget: Identifiable, Hashable {
             return imm ? "Render Another Style" : "Infographic Visual Theme"
         case .slides(let imm):
             return imm ? "Re-Render Deck Style" : "Google Slides Theme"
+        case .video(let imm):
+            return imm ? "Render Video in Style" : "Video Visual Theme"
         case .docs:
             return "Google Doc Visual Theme"
         }
@@ -39,6 +43,10 @@ enum StudioThemePickerTarget: Identifiable, Hashable {
             return imm
                 ? "Pick a curated palette & art direction to create an additional styled deck in Google Slides."
                 : "Choose from 20 curated palettes & art directions for your Google Slides deck."
+        case .video(let imm):
+            return imm
+                ? "Pick any of 20 curated art directions to immediately render a new narrated video alongside your existing gallery."
+                : "Choose from 20 curated art directions for your narrated video overview."
         case .docs:
             return "Choose from 20 curated color & typography themes for your native Google Doc export."
         }

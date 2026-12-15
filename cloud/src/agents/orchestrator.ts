@@ -97,6 +97,7 @@ export interface DetectedDeliverableMeta {
 const SLIDES_INTENT_RX = /\b(google\s+slides?|slide\s+deck|slides?\s+deck|presentation\s+deck|powerpoint|keynote\s+deck|\d{1,2}\s*[- ]?slides?\b|create\s+(?:a|an|me\s+a)?\s*(?:\d{1,2}\s*[- ]?slide\s+)?(?:google\s+)?(?:slide|presentation))/i;
 const SHEET_INTENT_RX = /\b(google\s+sheets?|spreadsheet|make\s+(?:a|me\s+a)?\s*sheet\b|create\s+(?:a|me\s+a)?\s*(?:google\s+)?sheet\b)/i;
 const INFOGRAPHIC_INTENT_RX = /\b(infographic|visual\s+poster|one[- ]?page\s+(?:visual|poster|infographic))\b/i;
+const VIDEO_INTENT_RX = /\b(video\s+overview|explainer\s+video|cinematic\s+video|video\s+brief(?:ing)?|turn\s+(?:this|it|that)\s+into\s+a\s+video|(?:create|make|generate|render|produce)\s+(?:a|an|me\s+a|me\s+an)?\s*(?:short\s+|cinematic\s+|explainer\s+|vertical\s+|portrait\s+|landscape\s+|widescreen\s+)?video\b)/i;
 const WHITEPAPER_INTENT_RX = /\b(white\s*paper|formal\s+research\s+paper|full\s+research\s+report|(?:thorough|comprehensive|full|deep|detailed)\s+research\s+(?:document|paper|report)|illustrated\s+(?:research\s+)?report)\b/i;
 
 const FILLER_AUDIENCE_RX = /^(?:hey|hi|hello|um|uh|so|well|like|ok|okay|please|and|the|a|an|to|for|of|that|this|it|going|forward|me|us|you)$/i;
@@ -122,6 +123,7 @@ export function detectDeliverableMetadata(text: string): DetectedDeliverableMeta
   let artifact: RequestedArtifactKind | null = null;
   if (SLIDES_INTENT_RX.test(combined)) artifact = "slides";
   else if (INFOGRAPHIC_INTENT_RX.test(combined)) artifact = "infographic";
+  else if (VIDEO_INTENT_RX.test(combined)) artifact = "video";
   else if (SHEET_INTENT_RX.test(combined)) artifact = "sheet";
   else if (WHITEPAPER_INTENT_RX.test(combined)) artifact = "whitepaper";
   if (!artifact) return null;
@@ -167,8 +169,8 @@ export function detectDeliverableMetadata(text: string): DetectedDeliverableMeta
 
 function cleanDeliverableTopic(rawTitle: string, transcript: string): string {
   const stripped = rawTitle
-    .replace(/^(?:please\s+)?(?:create|build|make|generate|draft|write)\s+(?:a|an|me\s+a|me\s+an)?\s*/i, "")
-    .replace(/^(?:\d{1,2}\s*[- ]?slide\s+)?(?:portrait\s+|landscape\s+|vertical\s+|horizontal\s+)?(?:google\s+)?(?:slides?\s+deck|slide\s+deck|presentation|google\s+sheet|spreadsheet|infographic|visual\s+poster|white\s*paper)\s*(?:on|about|of|for|:|-)?\s*/i, "")
+    .replace(/^(?:please\s+)?(?:create|build|make|generate|draft|write|render|produce)\s+(?:a|an|me\s+a|me\s+an)?\s*/i, "")
+    .replace(/^(?:\d{1,2}\s*[- ]?slide\s+)?(?:portrait\s+|landscape\s+|vertical\s+|horizontal\s+|cinematic\s+|explainer\s+|short\s+)?(?:google\s+)?(?:slides?\s+deck|slide\s+deck|presentation|google\s+sheet|spreadsheet|infographic|visual\s+poster|video\s+overview|video\s+briefing|video|white\s*paper)\s*(?:on|about|of|for|:|-)?\s*/i, "")
     .trim();
   if (stripped.length >= 3) {
     return stripped.charAt(0).toUpperCase() + stripped.slice(1);
@@ -239,7 +241,7 @@ export function reclassifyStudioDeliverables(plan: Record<string, any>, transcri
           audience: itemDetected.audience ?? transcriptMeta?.audience,
           instructions: itemDetected.instructions,
         }
-      : (/\b(slide|deck|presentation|sheet|spreadsheet|infographic|white\s*paper)\b/i.test(itemText) ? transcriptMeta : null);
+      : (/\b(slide|deck|presentation|sheet|spreadsheet|infographic|video|white\s*paper)\b/i.test(itemText) ? transcriptMeta : null);
     // Only reclassify when the speaker asked the AI to generate a deliverable (not "review Bob's slide deck" or "email the deck")
     const looksLikeHumanChore = /\b(review|edit|send|email|share|print|present|rehearse|practice|submit|upload|feedback\s+on)\b/i.test(t.title || "");
     if (detected && !looksLikeHumanChore) {
@@ -524,6 +526,22 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const portraitMeta = detectDeliverableMetadata("Make a vertical portrait infographic on solid-state battery energy density");
     assert.equal(portraitMeta?.artifact, "infographic");
     assert.equal(portraitMeta?.infographicOrientation, "portrait");
+
+    // Video Overview intent detection + rescue from tasks
+    const videoRescued = await drive(planResolver(), {
+      refISO: "2026-12-15T04:00:00",
+      rawText: "Make a cinematic video overview of the six unsolved Millennium Prize Problems",
+      planRaw: JSON.stringify({
+        ideasSummary: "Cinematic video on Millennium Prize Problems",
+        calendarEvents: [],
+        tasks: [{ title: "Make a cinematic video overview of the six unsolved Millennium Prize Problems", notes: "", explicitCommand: true }],
+        searchQueries: [],
+      }),
+    });
+    assert.equal(videoRescued.plan.tasks.length, 0);
+    assert.equal(videoRescued.plan.searchQueries.length, 1);
+    assert.equal(videoRescued.plan.searchQueries[0].requestedArtifact, "video");
+    assert.ok(/Millennium Prize Problems/i.test(videoRescued.plan.searchQueries[0].query));
 
     // withTimeout resolves fast work and rejects hung promises
     assert.equal(await withTimeout(Promise.resolve(42), 200, "fast"), 42);
