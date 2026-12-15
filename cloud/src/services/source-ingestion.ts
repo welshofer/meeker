@@ -1,0 +1,2171 @@
+// Meeker v2.6.0 "Bring Your Own Sources" (BYOS) ingestion service.
+// Securely ingests URLs, YouTube videos, PDFs, images, text, and Markdown into
+// completed Research Items + WhitePaperReports (ready for White Paper Upgrade,
+// Google Slides, Google Sheets, Infographics, Podcasts, and Video Overviews),
+// or attaches additional sources to existing reports with ironclad SSRF & magic-byte guards.
+// Self-check: TZ=UTC npx tsx src/services/source-ingestion.ts
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import dns from "node:dns";
+import net from "node:net";
+import { fileURLToPath } from "node:url";
+import { GoogleGenAI } from "@google/genai";
+import type {
+  ActionItemRecord,
+  GroundingSource,
+  UserSourceAttachment,
+  UserSourceKind,
+  WhitePaperMetric,
+  WhitePaperReport,
+} from "../types";
+import type { DataStore } from "./firebase";
+import { emitUserSyncEvent, subscribeToUserSyncEvents, type UserSyncEvent } from "./sync-events";
+import { withRetry } from "../utils/resilience";
+import { cleanJsonString, safeSeg } from "../utils/server-utils";
+
+export const MAX_USER_SOURCE_BYTES = 18 * 1024 * 1024;
+export const MAX_SOURCES_PER_REPORT = 10;
+
+const MAX_WEB_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_WEB_REDIRECT_HOPS = 4;
+const WEB_FETCH_TIMEOUT_MS = 15_000;
+const DNS_LOOKUP_TIMEOUT_MS = 5_000;
+const YOUTUBE_OEMBED_TIMEOUT_MS = 5_000;
+const MAX_WEB_TEXT_CHARS = 35_000;
+const MAX_TEXT_SOURCE_CHARS = 80_000;
+const MAX_STORED_EXCERPT_CHARS = 18_000;
+const MAX_ATTACHED_SECTION_EXCERPT_CHARS = 14_000;
+const MAX_URL_LENGTH = 2_048;
+
+const SOURCE_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const SOURCE_PRO_MODEL = process.env.GEMINI_WHITEPAPER_AUTHOR_MODEL || "gemini-3.1-pro-preview";
+
+export class SourceIngestionError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = "SourceIngestionError";
+    this.statusCode = statusCode;
+  }
+}
+
+export interface IngestSourceInput {
+  kind?: UserSourceKind;
+  url?: string;
+  fileName?: string;
+  mimeType?: string;
+  dataBase64?: string;
+  text?: string;
+  title?: string;
+  instructions?: string;
+}
+
+function createGenAIClient(): GoogleGenAI {
+  const useVertex = process.env.GOOGLE_GENAI_USE_VERTEXAI !== "false";
+  if (useVertex) {
+    const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
+    const location = process.env.GOOGLE_CLOUD_LOCATION || "global";
+    return new GoogleGenAI({ vertexai: true, project, location, httpOptions: { timeout: 90_000 } });
+  }
+  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { timeout: 90_000 } });
+}
+
+function countWords(text: string): number {
+  const trimmed = (text || "").trim();
+  return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
+function cleanSingleLine(raw: string | undefined | null, maxLen: number): string {
+  return String(raw || "")
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function sanitizeFileName(raw?: string): string | undefined {
+  if (!raw || typeof raw !== "string") return undefined;
+  const base = raw.split(/[\\/]/).pop() || "";
+  const cleaned = base
+    .replace(/[\u0000-\u001F\u007F<>:"|?*]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+  return cleaned || undefined;
+}
+
+function truncateCleanly(text: string, maxChars: number): string {
+  const trimmed = (text || "").trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const slice = trimmed.slice(0, Math.max(0, maxChars - 1)).trimEnd();
+  return `${slice}…`;
+}
+
+function demoteMarkdownHeadings(markdown: string): string {
+  // Demote # and ## headings inside embedded source bodies so top-level report sections stay unambiguous.
+  return (markdown || "").replace(/^(#{1,2})(\s+)/gm, (_m, hashes: string, sp: string) => {
+    const nextLevel = Math.min(4, hashes.length + 2);
+    return `${"#".repeat(nextLevel)}${sp}`;
+  });
+}
+
+function formatSourceKindLabel(kind: UserSourceKind): string {
+  switch (kind) {
+    case "url":
+      return "Web Article";
+    case "youtube":
+      return "YouTube Video";
+    case "pdf":
+      return "PDF Document";
+    case "image":
+      return "Image / Document Scan";
+    case "markdown":
+      return "Markdown Note";
+    case "text":
+      return "Text Note";
+  }
+}
+
+export function sourceReportIdForItem(actionItemId: string): string {
+  return `wp_src_${safeSeg(actionItemId, "item")}`.slice(0, 64);
+}
+
+// ---- 1. Ironclad SSRF Protection -------------------------------------------
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith("0")) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function isPrivateOrReservedIpv4Octets(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 ("this network")
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918 private)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT RFC6598)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918 private)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918 private)
+  if (a >= 224) return true; // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved/broadcast)
+  return false;
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  let addr = raw.toLowerCase();
+  const lastColon = addr.lastIndexOf(":");
+  let ipv4Groups: [number, number] | null = null;
+
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes(".")) {
+    const octets = parseIpv4Octets(addr.slice(lastColon + 1));
+    if (!octets) return null;
+    ipv4Groups = [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]];
+    addr = addr.slice(0, lastColon);
+    // Preserve trailing "::" when embedded IPv4 directly follows "::" (e.g. "::127.0.0.1" or "64:ff9b::169.254.169.254")
+    if (addr.endsWith(":")) addr += ":";
+  }
+
+  const targetGroups = ipv4Groups ? 6 : 8;
+  const doubleColonParts = addr.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const out: number[] = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+      out.push(parseInt(tok, 16));
+    }
+    return out;
+  };
+
+  let groups: number[];
+  if (doubleColonParts.length === 2) {
+    const left = parseSide(doubleColonParts[0]);
+    const right = parseSide(doubleColonParts[1]);
+    if (!left || !right) return null;
+    const missing = targetGroups - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...new Array<number>(missing).fill(0), ...right];
+  } else {
+    const all = parseSide(doubleColonParts[0]);
+    if (!all || all.length !== targetGroups) return null;
+    groups = all;
+  }
+
+  if (ipv4Groups) {
+    groups.push(ipv4Groups[0], ipv4Groups[1]);
+  }
+  return groups.length === 8 ? groups : null;
+}
+
+export function isPrivateOrReservedIp(ip: string): boolean {
+  let clean = String(ip || "").trim().toLowerCase();
+  if (clean.startsWith("[") && clean.endsWith("]")) {
+    clean = clean.slice(1, -1);
+  }
+  // Strip IPv6 zone identifier (e.g. fe80::1%en0)
+  const pctIdx = clean.indexOf("%");
+  if (pctIdx !== -1) {
+    clean = clean.slice(0, pctIdx);
+  }
+  if (!clean) return true;
+
+  const ipVersion = net.isIP(clean);
+  if (ipVersion === 4) {
+    const octets = parseIpv4Octets(clean);
+    return octets ? isPrivateOrReservedIpv4Octets(octets) : true;
+  }
+  if (ipVersion === 6) {
+    const groups = parseIpv6Groups(clean);
+    if (!groups) return true;
+
+    // :: (unspecified)
+    if (groups.every(g => g === 0)) return true;
+    // ::1 (loopback)
+    if (groups.slice(0, 7).every(g => g === 0) && groups[7] === 1) return true;
+
+    // IPv4-mapped IPv6 ::ffff:0:0/96 -> enforce IPv4 rules!
+    if (
+      groups[0] === 0
+      && groups[1] === 0
+      && groups[2] === 0
+      && groups[3] === 0
+      && groups[4] === 0
+      && groups[5] === 0xffff
+    ) {
+      return isPrivateOrReservedIpv4Octets([
+        (groups[6] >> 8) & 0xff,
+        groups[6] & 0xff,
+        (groups[7] >> 8) & 0xff,
+        groups[7] & 0xff,
+      ]);
+    }
+
+    // IPv4-translated ::ffff:0:0:0/96 -> enforce IPv4 rules
+    if (
+      groups[0] === 0
+      && groups[1] === 0
+      && groups[2] === 0
+      && groups[3] === 0
+      && groups[4] === 0xffff
+      && groups[5] === 0
+    ) {
+      return isPrivateOrReservedIpv4Octets([
+        (groups[6] >> 8) & 0xff,
+        groups[6] & 0xff,
+        (groups[7] >> 8) & 0xff,
+        groups[7] & 0xff,
+      ]);
+    }
+
+    // Deprecated IPv4-compatible ::/96
+    if (
+      groups[0] === 0
+      && groups[1] === 0
+      && groups[2] === 0
+      && groups[3] === 0
+      && groups[4] === 0
+      && groups[5] === 0
+    ) {
+      return true;
+    }
+
+    // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
+    if (groups[0] === 0x0064 && groups[1] === 0xff9b) {
+      if (groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0) {
+        return isPrivateOrReservedIpv4Octets([
+          (groups[6] >> 8) & 0xff,
+          groups[6] & 0xff,
+          (groups[7] >> 8) & 0xff,
+          groups[7] & 0xff,
+        ]);
+      }
+      if (groups[2] === 1) return true;
+    }
+
+    // 6to4 2002::/16 -> check embedded IPv4
+    if (groups[0] === 0x2002) {
+      return isPrivateOrReservedIpv4Octets([
+        (groups[1] >> 8) & 0xff,
+        groups[1] & 0xff,
+        (groups[2] >> 8) & 0xff,
+        groups[2] & 0xff,
+      ]);
+    }
+
+    // Unique Local Addresses fc00::/7
+    if ((groups[0] & 0xfe00) === 0xfc00) return true;
+    // Link-local fe80::/10
+    if ((groups[0] & 0xffc0) === 0xfe80) return true;
+    // Deprecated site-local fec0::/10
+    if ((groups[0] & 0xffc0) === 0xfec0) return true;
+    // Multicast ff00::/8
+    if ((groups[0] & 0xff00) === 0xff00) return true;
+    // Discard-only 100::/64
+    if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true;
+    // Documentation 2001:db8::/32
+    if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
+
+    return false;
+  }
+
+  // Fail closed on unparseable / malformed IP strings
+  return true;
+}
+
+const BLOCKED_EXACT_HOSTS = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+]);
+
+const BLOCKED_HOST_SUFFIXES = [
+  ".internal",
+  ".local",
+  ".localhost",
+  ".localdomain",
+  ".home.arpa",
+  ".metadata.google.internal",
+];
+
+async function lookupHostAddressesWithTimeout(hostname: string, timeoutMs = DNS_LOOKUP_TIMEOUT_MS): Promise<dns.LookupAddress[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const lookupPromise = dns.promises.lookup(hostname, { all: true, verbatim: true });
+    lookupPromise.catch(() => {});
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new SourceIngestionError("DNS lookup timed out", 502)), timeoutMs);
+    });
+    return await Promise.race([lookupPromise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export async function validateSafeExternalUrl(
+  rawUrl: string,
+  opts?: { skipDnsLookup?: boolean },
+): Promise<URL> {
+  if (typeof rawUrl !== "string") {
+    throw new SourceIngestionError("URL must be a string", 400);
+  }
+  // Reject non-standard control characters anywhere in the raw URL
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(rawUrl)) {
+    throw new SourceIngestionError("URL contains disallowed control characters", 400);
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > MAX_URL_LENGTH) {
+    throw new SourceIngestionError("URL is empty or exceeds maximum allowed length", 400);
+  }
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+    throw new SourceIngestionError("URL contains disallowed control characters", 400);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new SourceIngestionError("Invalid URL format", 400);
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new SourceIngestionError(`Unsupported URL protocol: ${parsed.protocol}`, 400);
+  }
+
+  // Reject embedded credentials (including empty userinfo like http://@host/)
+  if (parsed.username || parsed.password || /^https?:\/\/[^/?#]*@/i.test(trimmed)) {
+    throw new SourceIngestionError("URLs with embedded credentials are not allowed", 400);
+  }
+
+  if (parsed.port === "0") {
+    throw new SourceIngestionError("Invalid URL port", 400);
+  }
+
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost.replace(/\.+$/, "");
+  if (!host) {
+    throw new SourceIngestionError("URL hostname is empty", 400);
+  }
+
+  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (
+    BLOCKED_EXACT_HOSTS.has(unbracketed)
+    || BLOCKED_HOST_SUFFIXES.some(suffix => unbracketed.endsWith(suffix))
+  ) {
+    throw new SourceIngestionError(`Blocked internal or restricted hostname: ${host}`, 400);
+  }
+
+  if (net.isIP(unbracketed) !== 0) {
+    if (isPrivateOrReservedIp(unbracketed)) {
+      throw new SourceIngestionError(`Blocked private or reserved IP address: ${unbracketed}`, 400);
+    }
+    return parsed;
+  }
+
+  // Reject single-label non-FQDN hostnames (e.g. http://redis/, http://intranet/)
+  if (!unbracketed.includes(".")) {
+    throw new SourceIngestionError(`Blocked non-public hostname: ${host}`, 400);
+  }
+
+  if (!opts?.skipDnsLookup) {
+    let records: dns.LookupAddress[];
+    try {
+      records = await lookupHostAddressesWithTimeout(unbracketed);
+    } catch (err) {
+      if (err instanceof SourceIngestionError) throw err;
+      throw new SourceIngestionError(`Could not resolve hostname: ${host}`, 400);
+    }
+    if (!records || records.length === 0) {
+      throw new SourceIngestionError(`Hostname resolved to no IP addresses: ${host}`, 400);
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        throw new SourceIngestionError(`Blocked private or reserved destination for ${host}`, 400);
+      }
+    }
+  }
+
+  return parsed;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+async function readResponseBodyWithLimit(res: Response, maxBytes: number): Promise<Buffer> {
+  const declaredLen = res.headers.get("content-length");
+  if (declaredLen) {
+    const parsedLen = Number(declaredLen);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new SourceIngestionError(`Remote response exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`, 413);
+    }
+  }
+
+  if (!res.body) {
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength > maxBytes) {
+      throw new SourceIngestionError(`Remote response exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`, 413);
+    }
+    return Buffer.from(ab);
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new SourceIngestionError(`Remote response exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`, 413);
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+export async function fetchSafeExternalUrl(
+  rawUrl: string,
+  opts?: { timeoutMs?: number; maxBytes?: number; maxRedirects?: number },
+): Promise<{ finalUrl: string; contentType: string; body: Buffer }> {
+  const timeoutMs = Math.max(1_000, opts?.timeoutMs ?? WEB_FETCH_TIMEOUT_MS);
+  const maxBytes = Math.max(1_024, opts?.maxBytes ?? MAX_WEB_RESPONSE_BYTES);
+  const maxRedirects = Math.max(0, opts?.maxRedirects ?? MAX_WEB_REDIRECT_HOPS);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new SourceIngestionError(`Timed out fetching URL after ${Math.round(timeoutMs / 1000)}s`, 502));
+  }, timeoutMs);
+
+  let currentUrl = rawUrl;
+  try {
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const safeUrl = await validateSafeExternalUrl(currentUrl);
+      let res: Response;
+      try {
+        res = await fetch(safeUrl.toString(), {
+          method: "GET",
+          redirect: "manual",
+          signal: controller.signal,
+          headers: {
+            "User-Agent": "MeekerResearchBot/2.6 (+https://meeker.app)",
+            Accept: "text/html,application/xhtml+xml,text/plain,text/markdown,application/pdf;q=0.9,*/*;q=0.5",
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+        });
+      } catch (err: any) {
+        if (err instanceof SourceIngestionError) throw err;
+        if (controller.signal.aborted) {
+          const reason = controller.signal.reason;
+          if (reason instanceof SourceIngestionError) throw reason;
+          throw new SourceIngestionError(`Timed out fetching URL after ${Math.round(timeoutMs / 1000)}s`, 502);
+        }
+        throw new SourceIngestionError(`Failed to fetch URL: ${err?.message || String(err)}`, 502);
+      }
+
+      if (REDIRECT_STATUSES.has(res.status)) {
+        await res.body?.cancel().catch(() => {});
+        const location = res.headers.get("location");
+        if (!location) {
+          throw new SourceIngestionError(`Upstream redirect (${res.status}) missing Location header`, 502);
+        }
+        if (hop >= maxRedirects) {
+          throw new SourceIngestionError(`Too many redirects (max ${maxRedirects})`, 400);
+        }
+        try {
+          currentUrl = new URL(location, safeUrl).toString();
+        } catch {
+          throw new SourceIngestionError("Invalid redirect Location URL", 400);
+        }
+        continue;
+      }
+
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new SourceIngestionError(`Remote server returned HTTP ${res.status}`, 502);
+      }
+
+      const contentType = (res.headers.get("content-type") || "text/html").split(";")[0].trim().toLowerCase();
+      const body = await readResponseBodyWithLimit(res, maxBytes);
+      return { finalUrl: safeUrl.toString(), contentType, body };
+    }
+
+    throw new SourceIngestionError(`Too many redirects (max ${maxRedirects})`, 400);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---- 2. YouTube Detection & Canonicalization -------------------------------
+
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const YOUTUBE_HOSTS = new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "music.youtube.com",
+  "youtube-nocookie.com",
+  "www.youtube-nocookie.com",
+]);
+const YOUTU_BE_HOSTS = new Set(["youtu.be", "www.youtu.be"]);
+
+export function detectYouTubeVideoId(rawUrl: string): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  const segments = parsed.pathname.split("/").filter(Boolean);
+
+  if (YOUTU_BE_HOSTS.has(host)) {
+    const candidate = segments[0] || "";
+    return YOUTUBE_VIDEO_ID_RE.test(candidate) ? candidate : null;
+  }
+
+  if (YOUTUBE_HOSTS.has(host)) {
+    const vParam = parsed.searchParams.get("v") || "";
+    if (YOUTUBE_VIDEO_ID_RE.test(vParam)) return vParam;
+
+    if (segments.length >= 2) {
+      const prefix = segments[0].toLowerCase();
+      const candidate = segments[1];
+      if (
+        (prefix === "shorts" || prefix === "live" || prefix === "embed" || prefix === "v")
+        && YOUTUBE_VIDEO_ID_RE.test(candidate)
+      ) {
+        return candidate;
+      }
+    }
+  }
+
+  return null;
+}
+
+export function canonicalYouTubeUrl(videoId: string): string {
+  return `https://www.youtube.com/watch?v=${videoId}`;
+}
+
+async function fetchYouTubeOEmbed(canonicalUrl: string): Promise<{ title?: string; authorName?: string } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), YOUTUBE_OEMBED_TIMEOUT_MS);
+  try {
+    const endpoint = `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`;
+    const res = await fetch(endpoint, {
+      method: "GET",
+      signal: controller.signal,
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { title?: unknown; author_name?: unknown };
+    const title = typeof data?.title === "string" ? cleanSingleLine(data.title, 180) : undefined;
+    const authorName = typeof data?.author_name === "string" ? cleanSingleLine(data.author_name, 100) : undefined;
+    return { title: title || undefined, authorName: authorName || undefined };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---- 3. HTML Stripping & Entity Decoding -----------------------------------
+
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = Object.freeze({
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  mdash: "—",
+  ndash: "–",
+  hellip: "…",
+  lsquo: "‘",
+  rsquo: "’",
+  ldquo: "“",
+  rdquo: "”",
+  copy: "©",
+  reg: "®",
+  trade: "™",
+  bull: "•",
+  middot: "·",
+  times: "×",
+  divide: "÷",
+  euro: "€",
+  pound: "£",
+  yen: "¥",
+  cent: "¢",
+  laquo: "«",
+  raquo: "»",
+});
+
+function decodeHtmlEntities(raw: string): string {
+  if (!raw || !raw.includes("&")) return raw || "";
+  // Single-pass decode prevents double-unescaping sequences like &amp;lt;
+  return raw.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g, (match, body: string) => {
+    if (body.startsWith("#x") || body.startsWith("#X")) {
+      const code = parseInt(body.slice(2), 16);
+      if (Number.isInteger(code) && code >= 0 && code <= 0x10ffff) {
+        return code === 160 ? " " : String.fromCodePoint(code);
+      }
+      return match;
+    }
+    if (body.startsWith("#")) {
+      const code = parseInt(body.slice(1), 10);
+      if (Number.isInteger(code) && code >= 0 && code <= 0x10ffff) {
+        return code === 160 ? " " : String.fromCodePoint(code);
+      }
+      return match;
+    }
+    const mapped = NAMED_HTML_ENTITIES[body.toLowerCase()];
+    return mapped !== undefined ? mapped : match;
+  });
+}
+
+function extractMetaContent(html: string, attrName: "name" | "property", attrValue: string): string {
+  const escaped = attrValue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const metaTagRe = /<meta\b[^>]*>/gi;
+  const keyRe = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+  const contentRe = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
+
+  let m: RegExpExecArray | null;
+  while ((m = metaTagRe.exec(html)) !== null) {
+    const tag = m[0];
+    const km = tag.match(keyRe);
+    const matchedVal = (km?.[1] ?? km?.[2] ?? km?.[3] ?? "").trim().toLowerCase();
+    if (matchedVal !== attrValue.toLowerCase() && !new RegExp(`^${escaped}$`, "i").test(matchedVal)) {
+      continue;
+    }
+    const cm = tag.match(contentRe);
+    const val = cm?.[1] ?? cm?.[2] ?? cm?.[3] ?? "";
+    const decoded = cleanSingleLine(decodeHtmlEntities(val), 500);
+    if (decoded) return decoded;
+  }
+  return "";
+}
+
+export function stripHtmlToReadableText(html: string): {
+  title: string;
+  description: string;
+  text: string;
+} {
+  const source = String(html || "");
+  if (!source.trim()) {
+    return { title: "", description: "", text: "" };
+  }
+
+  const ogTitle = extractMetaContent(source, "property", "og:title")
+    || extractMetaContent(source, "name", "twitter:title");
+  const titleTagMatch = source.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const titleTag = cleanSingleLine(decodeHtmlEntities(titleTagMatch?.[1] || ""), 200);
+  const title = ogTitle || titleTag;
+
+  const description = extractMetaContent(source, "name", "description")
+    || extractMetaContent(source, "property", "og:description")
+    || extractMetaContent(source, "name", "twitter:description");
+
+  let body = source
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, " ")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, " ")
+    .replace(/<nav\b[^>]*>[\s\S]*?<\/nav>/gi, " ")
+    .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, " ")
+    .replace(/<aside\b[^>]*>[\s\S]*?<\/aside>/gi, " ")
+    .replace(/<template\b[^>]*>[\s\S]*?<\/template>/gi, " ")
+    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, " ");
+
+  // Insert clean structural line breaks before stripping tags
+  body = body
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<li\b[^>]*>/gi, "\n- ")
+    .replace(/<\/(?:p|div|section|article|main|blockquote|pre|tr|h[1-6]|li|ul|ol|dl|dt|dd|figure|figcaption|header)>/gi, "\n")
+    .replace(/<(?:p|h[1-6]|blockquote|section|article)\b[^>]*>/gi, "\n")
+    .replace(/<\/(?:td|th)>/gi, " | ")
+    .replace(/<[^>]+>/g, " ");
+
+  const decoded = decodeHtmlEntities(body);
+  const normalized = decoded
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map(line => line.replace(/[ \t\f\v]+/g, " ").trim())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return {
+    title,
+    description,
+    text: normalized.slice(0, MAX_WEB_TEXT_CHARS).trim(),
+  };
+}
+
+// ---- 4. Binary Magic-Byte Validation (PDF & Image) -------------------------
+
+const HEIC_HEIF_BRANDS = new Set([
+  "heic",
+  "heix",
+  "hevc",
+  "hevx",
+  "heif",
+  "heim",
+  "heis",
+  "hevm",
+  "hevs",
+  "mif1",
+  "msf1",
+]);
+
+const AVIF_BRANDS = new Set(["avif", "avis"]);
+
+export function detectBinarySourceMime(
+  buf: Buffer,
+  declaredMime?: string,
+): { kind: "pdf" | "image"; mimeType: string } | null {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return null;
+
+  // PDF: "%PDF-" (25 50 44 46 2D)
+  if (
+    buf.length >= 5
+    && buf[0] === 0x25
+    && buf[1] === 0x50
+    && buf[2] === 0x44
+    && buf[3] === 0x46
+    && buf[4] === 0x2d
+  ) {
+    return { kind: "pdf", mimeType: "application/pdf" };
+  }
+
+  // PNG: 89 50 4E 47
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { kind: "image", mimeType: "image/png" };
+  }
+
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { kind: "image", mimeType: "image/jpeg" };
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 12
+    && buf[0] === 0x52
+    && buf[1] === 0x49
+    && buf[2] === 0x46
+    && buf[3] === 0x46
+    && buf[8] === 0x57
+    && buf[9] === 0x45
+    && buf[10] === 0x42
+    && buf[11] === 0x50
+  ) {
+    return { kind: "image", mimeType: "image/webp" };
+  }
+
+  // ISO BMFF (HEIC / HEIF / AVIF): bytes 4..7 === "ftyp"
+  if (
+    buf.length >= 12
+    && buf[4] === 0x66
+    && buf[5] === 0x74
+    && buf[6] === 0x79
+    && buf[7] === 0x70
+  ) {
+    const majorBrand = buf.subarray(8, 12).toString("ascii").toLowerCase();
+    if (AVIF_BRANDS.has(majorBrand)) {
+      return { kind: "image", mimeType: "image/avif" };
+    }
+    if (HEIC_HEIF_BRANDS.has(majorBrand)) {
+      // Compatible brand scan (up to box size / 64 bytes) to disambiguate generic mif1/msf1 containers
+      const scanEnd = Math.min(buf.length, 64);
+      const compatBrands: string[] = [];
+      for (let off = 16; off + 4 <= scanEnd; off += 4) {
+        compatBrands.push(buf.subarray(off, off + 4).toString("ascii").toLowerCase());
+      }
+      if (compatBrands.some(b => AVIF_BRANDS.has(b))) {
+        return { kind: "image", mimeType: "image/avif" };
+      }
+      const lowerDeclared = (declaredMime || "").split(";")[0].trim().toLowerCase();
+      if ((majorBrand === "mif1" || majorBrand === "msf1") && lowerDeclared === "image/avif") {
+        return { kind: "image", mimeType: "image/avif" };
+      }
+      if (majorBrand === "heif" || lowerDeclared === "image/heif") {
+        return { kind: "image", mimeType: "image/heif" };
+      }
+      return { kind: "image", mimeType: "image/heic" };
+    }
+  }
+
+  return null;
+}
+
+function decodeBase64Payload(
+  rawInput: string,
+  maxBytes = MAX_USER_SOURCE_BYTES,
+): { buffer: Buffer; cleanBase64: string; dataUrlMime?: string } {
+  const trimmed = String(rawInput || "").trim();
+  if (!trimmed) {
+    throw new SourceIngestionError("Base64 payload is empty", 400);
+  }
+
+  let dataUrlMime: string | undefined;
+  let body = trimmed;
+  const dataUrlMatch = trimmed.match(/^data:([^;,]+)(?:;[^;,]*)*;base64,([\s\S]+)$/i);
+  if (dataUrlMatch) {
+    dataUrlMime = dataUrlMatch[1].trim().toLowerCase();
+    body = dataUrlMatch[2];
+  }
+
+  const cleanBase64 = body.replace(/\s+/g, "");
+  if (!cleanBase64) {
+    throw new SourceIngestionError("Base64 payload is empty", 400);
+  }
+
+  const maxBase64Chars = Math.ceil((maxBytes * 4) / 3) + 64;
+  if (cleanBase64.length > maxBase64Chars) {
+    throw new SourceIngestionError(`Source file exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`, 413);
+  }
+
+  if (cleanBase64.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanBase64)) {
+    throw new SourceIngestionError("Invalid base64 payload encoding", 400);
+  }
+
+  const buffer = Buffer.from(cleanBase64, "base64");
+  if (buffer.length === 0) {
+    throw new SourceIngestionError("Decoded source payload is empty", 400);
+  }
+  if (buffer.length > maxBytes) {
+    throw new SourceIngestionError(`Source file exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`, 413);
+  }
+
+  return { buffer, cleanBase64, dataUrlMime };
+}
+
+// ---- 5. Deterministic Text Synthesis & LLM Extraction Helpers --------------
+
+interface StructuredExtraction {
+  title: string;
+  summary: string;
+  keyPoints: string[];
+  extractedMarkdown?: string;
+}
+
+function deriveTitleFromUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.replace(/^www\./i, "");
+    const lastSeg = u.pathname.split("/").filter(Boolean).pop();
+    if (lastSeg) {
+      const readable = decodeURIComponent(lastSeg)
+        .replace(/\.[a-z0-9]{1,5}$/i, "")
+        .replace(/[-_]+/g, " ")
+        .trim();
+      if (readable.length >= 3) {
+        return cleanSingleLine(`${readable} (${host})`, 120);
+      }
+    }
+    return cleanSingleLine(host, 120) || "Web Source";
+  } catch {
+    return "Web Source";
+  }
+}
+
+function deriveTitleFromText(text: string, fallback: string): string {
+  const lines = (text || "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map(l => l.trim())
+    .filter(Boolean);
+
+  const heading = lines.find(l => /^#{1,3}\s+/.test(l));
+  if (heading) {
+    const clean = cleanSingleLine(heading.replace(/^#{1,3}\s+/, "").replace(/[*_`]/g, ""), 100);
+    if (clean.length >= 3) return clean;
+  }
+
+  const firstLine = lines[0]?.replace(/^[-*•\d.)\s]+/, "").replace(/[*_`]/g, "").trim() || "";
+  if (firstLine.length >= 4) {
+    const firstSentence = firstLine.split(/(?<=[.!?])\s+/)[0] || firstLine;
+    return firstSentence.length > 96
+      ? `${firstSentence.slice(0, 93).trimEnd()}...`
+      : firstSentence;
+  }
+
+  return fallback;
+}
+
+function deterministicSummarizeText(
+  text: string,
+  opts?: { preferredTitle?: string; description?: string; fallbackTitle?: string },
+): StructuredExtraction {
+  const cleanedText = (text || "").trim();
+  const title = cleanSingleLine(opts?.preferredTitle, 140)
+    || deriveTitleFromText(cleanedText, opts?.fallbackTitle || "Imported Source");
+
+  const plainForSentences = cleanedText
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^[-*•]\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const sentences = plainForSentences
+    .split(/(?<=[.!?])\s+/)
+    .map(s => s.trim())
+    .filter(s => s.length >= 20);
+
+  let summary = cleanSingleLine(opts?.description, 420);
+  if (summary.length < 24) {
+    if (sentences.length > 0) {
+      summary = truncateCleanly(sentences.slice(0, 2).join(" "), 420);
+    } else if (plainForSentences) {
+      summary = truncateCleanly(plainForSentences, 420);
+    } else {
+      summary = `Imported source: ${title}.`;
+    }
+  }
+
+  // Prefer explicit Markdown bullets if present, otherwise top substantive sentences
+  const mdBullets = cleanedText
+    .split("\n")
+    .map(l => l.trim())
+    .filter(l => /^[-*•]\s+\S/.test(l))
+    .map(l => cleanSingleLine(l.replace(/^[-*•]\s+/, ""), 240))
+    .filter(b => b.length >= 10);
+
+  const keyPoints = (mdBullets.length >= 2 ? mdBullets : sentences)
+    .map(p => truncateCleanly(cleanSingleLine(p, 260), 240))
+    .filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx)
+    .slice(0, 5);
+
+  if (keyPoints.length === 0 && summary) {
+    keyPoints.push(truncateCleanly(summary, 240));
+  }
+
+  return { title, summary, keyPoints };
+}
+
+function parseStructuredExtractionJson(
+  rawText: string,
+  fallback: StructuredExtraction,
+  opts?: { allowExtractedMarkdown?: boolean },
+): StructuredExtraction {
+  const raw = (rawText || "").trim();
+  if (!raw) return fallback;
+
+  try {
+    const parsed = JSON.parse(cleanJsonString(raw)) as Record<string, unknown>;
+    const title = cleanSingleLine(typeof parsed.title === "string" ? parsed.title : "", 150) || fallback.title;
+    const summary = cleanSingleLine(typeof parsed.summary === "string" ? parsed.summary : "", 600) || fallback.summary;
+    const rawPoints = Array.isArray(parsed.keyPoints) ? parsed.keyPoints : [];
+    const keyPoints = rawPoints
+      .map(p => cleanSingleLine(typeof p === "string" ? p : "", 280))
+      .filter(Boolean)
+      .slice(0, 8);
+    const extractedMarkdown = opts?.allowExtractedMarkdown && typeof parsed.extractedMarkdown === "string"
+      ? parsed.extractedMarkdown.trim()
+      : undefined;
+
+    return {
+      title,
+      summary,
+      keyPoints: keyPoints.length > 0 ? keyPoints : fallback.keyPoints,
+      ...(extractedMarkdown ? { extractedMarkdown } : {}),
+    };
+  } catch {
+    // Graceful recovery if Gemini returned clean prose/markdown instead of strict JSON
+    if (opts?.allowExtractedMarkdown && raw.length >= 30) {
+      const recovered = deterministicSummarizeText(raw, { preferredTitle: fallback.title });
+      return {
+        ...recovered,
+        extractedMarkdown: raw,
+      };
+    }
+    return fallback;
+  }
+}
+
+async function summarizeTextWithGemini(params: {
+  kind: "url" | "text" | "markdown";
+  text: string;
+  hintTitle?: string;
+  url?: string;
+  instructions?: string;
+  fallback: StructuredExtraction;
+}): Promise<StructuredExtraction> {
+  const focusLine = params.instructions?.trim()
+    ? `User focus / instructions: ${cleanSingleLine(params.instructions, 400)}`
+    : "";
+
+  const prompt = [
+    `You are Meeker's research ingestion analyst processing a user-provided ${formatSourceKindLabel(params.kind)}.`,
+    params.url ? `Source URL: ${params.url}` : "",
+    params.hintTitle ? `Hint Title: ${params.hintTitle}` : "",
+    focusLine,
+    "",
+    "Extract a crisp, factual executive summary and key takeaways faithfully grounded ONLY in the source content below.",
+    "Preserve exact metrics, dates, names, technical specs, and conclusions — never fabricate details.",
+    'Return ONLY valid JSON: { "title": "concise descriptive title (<= 110 chars)", "summary": "2-3 sentence executive summary (<= 450 chars)", "keyPoints": ["crisp takeaway 1", "...up to 6 takeaways"] }',
+    "",
+    "SOURCE CONTENT:",
+    params.text.slice(0, params.kind === "url" ? MAX_WEB_TEXT_CHARS : MAX_TEXT_SOURCE_CHARS),
+  ].filter(Boolean).join("\n");
+
+  try {
+    const ai = createGenAIClient();
+    const res = await withRetry(
+      () =>
+        ai.models.generateContent({
+          model: SOURCE_FAST_MODEL,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            temperature: 0.15,
+          },
+        }),
+      { maxAttempts: 2, baseDelayMs: 500, maxDelayMs: 4_000, timeoutMs: 45_000, label: `source-${params.kind}` },
+    );
+    return parseStructuredExtractionJson(res.text || "", params.fallback);
+  } catch (err: any) {
+    console.warn(`[source-ingestion] Gemini ${params.kind} summarization fallback:`, err?.message || err);
+    return params.fallback;
+  }
+}
+
+// ---- 6. Per-Kind Extractors ------------------------------------------------
+
+async function extractYouTubeSource(input: IngestSourceInput, videoId: string): Promise<UserSourceAttachment> {
+  const canonicalUrl = canonicalYouTubeUrl(videoId);
+  const oembed = await fetchYouTubeOEmbed(canonicalUrl);
+  const preferredTitle = cleanSingleLine(input.title, 150) || oembed?.title || `YouTube Video (${videoId})`;
+  const authorNote = oembed?.authorName ? `Channel / Author: ${oembed.authorName}` : "";
+  const focusLine = input.instructions?.trim()
+    ? `User focus / instructions: ${cleanSingleLine(input.instructions, 400)}`
+    : "";
+
+  const multimodalPrompt = [
+    "You are Meeker's senior multimedia research analyst.",
+    `Analyze this YouTube video (${canonicalUrl}) thoroughly.`,
+    oembed?.title ? `Video Title: ${oembed.title}` : "",
+    authorNote,
+    focusLine,
+    "",
+    "Extract:",
+    "1. A crisp, accurate title",
+    "2. A 2-3 sentence executive summary",
+    "3. 5-8 concrete key takeaways (preserving numbers, claims, and frameworks)",
+    "4. Detailed structured Markdown study notes covering core concepts, notable quotes, key timestamps/sections, and actionable insights",
+    "",
+    'Return ONLY valid JSON: { "title": "...", "summary": "...", "keyPoints": ["..."], "extractedMarkdown": "### Core Concepts\\n...\\n### Notable Quotes & Insights\\n...\\n### Detailed Notes\\n..." }',
+  ].filter(Boolean).join("\n");
+
+  const fallbackBase: StructuredExtraction = {
+    title: preferredTitle,
+    summary: oembed?.title
+      ? `YouTube video "${oembed.title}"${oembed.authorName ? ` by ${oembed.authorName}` : ""} (${canonicalUrl}).`
+      : `YouTube video source (${canonicalUrl}).`,
+    keyPoints: [
+      oembed?.title ? `Video: ${oembed.title}` : `YouTube Video ID: ${videoId}`,
+      ...(oembed?.authorName ? [`Channel: ${oembed.authorName}`] : []),
+      `Canonical URL: ${canonicalUrl}`,
+    ],
+    extractedMarkdown: [
+      `Video: ${preferredTitle}`,
+      ...(oembed?.authorName ? [`Channel: ${oembed.authorName}`] : []),
+      `URL: ${canonicalUrl}`,
+    ].join("\n"),
+  };
+
+  let extracted: StructuredExtraction | null = null;
+  let ai: GoogleGenAI | null = null;
+  try {
+    ai = createGenAIClient();
+  } catch (err: any) {
+    console.warn(`[source-ingestion] GenAI client unavailable for YouTube extraction:`, err?.message || err);
+  }
+
+  // Attempt 1: Native multimodal YouTube URI via Gemini (fast model, then Pro fallback)
+  if (ai) {
+    const client = ai;
+    const multimodalModels = Array.from(new Set([SOURCE_FAST_MODEL, SOURCE_PRO_MODEL]));
+    for (const model of multimodalModels) {
+      try {
+        const res = await withRetry(
+          () =>
+            client.models.generateContent({
+              model,
+              contents: [
+                {
+                  role: "user",
+                  parts: [
+                    { fileData: { fileUri: canonicalUrl, mimeType: "video/mp4" } },
+                    { text: multimodalPrompt },
+                  ],
+                },
+              ],
+              config: {
+                responseMimeType: "application/json",
+                temperature: 0.2,
+              },
+            }),
+          { maxAttempts: 2, baseDelayMs: 600, maxDelayMs: 4_000, timeoutMs: 60_000, label: `source-youtube-${model}` },
+        );
+        const parsed = parseStructuredExtractionJson(res.text || "", fallbackBase, { allowExtractedMarkdown: true });
+        if (parsed.extractedMarkdown && parsed.extractedMarkdown.length >= 40) {
+          extracted = parsed;
+          break;
+        }
+        if (parsed.summary !== fallbackBase.summary) {
+          extracted = parsed;
+          break;
+        }
+      } catch (err: any) {
+        console.warn(`[source-ingestion] YouTube fileData failed on ${model}:`, err?.message || err);
+      }
+    }
+  }
+
+  // Attempt 2: Clean Google Search Grounding fallback on canonical URL + video title
+  if (!extracted && ai) {
+    const client = ai;
+    try {
+      const groundedPrompt = [
+        "Use Google Search to research and synthesize the contents of this YouTube video.",
+        `Video URL: ${canonicalUrl}`,
+        `Video Title: ${preferredTitle}`,
+        authorNote,
+        focusLine,
+        "",
+        "Produce detailed, factual Markdown notes summarizing the video's main thesis, key takeaways, core concepts, notable quotes, and concrete facts.",
+        "Start with a 2-3 sentence summary, followed by a bulleted Key Takeaways section and Detailed Notes.",
+      ].filter(Boolean).join("\n");
+
+      const groundedRes = await withRetry(
+        () =>
+          client.models.generateContent({
+            model: SOURCE_FAST_MODEL,
+            contents: groundedPrompt,
+            config: {
+              tools: [{ googleSearch: {} }],
+              temperature: 0.2,
+            },
+          }),
+        { maxAttempts: 2, baseDelayMs: 600, maxDelayMs: 4_000, timeoutMs: 45_000, label: "source-youtube-grounded" },
+      );
+
+      const groundedText = (groundedRes.text || "").trim();
+      if (groundedText.length >= 40) {
+        const synthesized = deterministicSummarizeText(groundedText, {
+          preferredTitle,
+          fallbackTitle: preferredTitle,
+        });
+        extracted = {
+          ...synthesized,
+          extractedMarkdown: groundedText,
+        };
+      }
+    } catch (err: any) {
+      console.warn(`[source-ingestion] YouTube grounded fallback failed:`, err?.message || err);
+    }
+  }
+
+  const final = extracted || fallbackBase;
+  const fullContent = (final.extractedMarkdown || final.summary || "").trim();
+  const now = new Date().toISOString();
+
+  return {
+    id: `src_${crypto.randomUUID().slice(0, 12)}`,
+    kind: "youtube",
+    title: cleanSingleLine(input.title, 150) || final.title,
+    url: canonicalUrl,
+    mimeType: "video/mp4",
+    summary: final.summary,
+    keyPoints: final.keyPoints,
+    extractedExcerpt: truncateCleanly(fullContent, MAX_STORED_EXCERPT_CHARS),
+    wordCount: Math.max(1, countWords(fullContent)),
+    addedAt: now,
+  };
+}
+
+async function extractWebUrlSource(input: IngestSourceInput): Promise<UserSourceAttachment> {
+  const rawUrl = String(input.url || "").trim();
+  const fetched = await fetchSafeExternalUrl(rawUrl);
+
+  // If the remote URL directly serves a PDF (verified via magic bytes), route to binary PDF extraction
+  const binaryCheck = detectBinarySourceMime(fetched.body, fetched.contentType);
+  if (binaryCheck?.kind === "pdf") {
+    return extractBinarySource({
+      ...input,
+      kind: "pdf",
+      url: fetched.finalUrl,
+      mimeType: "application/pdf",
+      dataBase64: fetched.body.toString("base64"),
+      fileName: input.fileName || sanitizeFileName(new URL(fetched.finalUrl).pathname.split("/").pop()),
+    });
+  }
+
+  const rawTextBody = fetched.body.toString("utf8");
+  const isPlainOrMarkdown = fetched.contentType === "text/plain" || fetched.contentType === "text/markdown";
+
+  let extractedTitle = "";
+  let extractedDescription = "";
+  let readableText = "";
+
+  if (isPlainOrMarkdown) {
+    readableText = rawTextBody.replace(/\r\n?/g, "\n").trim().slice(0, MAX_WEB_TEXT_CHARS);
+    extractedTitle = deriveTitleFromText(readableText, deriveTitleFromUrl(fetched.finalUrl));
+  } else {
+    const stripped = stripHtmlToReadableText(rawTextBody);
+    extractedTitle = stripped.title;
+    extractedDescription = stripped.description;
+    readableText = stripped.text;
+  }
+
+  if (!readableText && !extractedDescription) {
+    throw new SourceIngestionError("Could not extract readable text from the provided URL", 422);
+  }
+
+  const effectiveText = readableText || extractedDescription;
+  const preferredTitle = cleanSingleLine(input.title, 150) || extractedTitle || deriveTitleFromUrl(fetched.finalUrl);
+  const fallback = deterministicSummarizeText(effectiveText, {
+    preferredTitle,
+    description: extractedDescription,
+    fallbackTitle: deriveTitleFromUrl(fetched.finalUrl),
+  });
+
+  const structured = await summarizeTextWithGemini({
+    kind: "url",
+    text: effectiveText,
+    hintTitle: preferredTitle,
+    url: fetched.finalUrl,
+    instructions: input.instructions,
+    fallback,
+  });
+
+  const now = new Date().toISOString();
+  return {
+    id: `src_${crypto.randomUUID().slice(0, 12)}`,
+    kind: "url",
+    title: cleanSingleLine(input.title, 150) || structured.title,
+    url: fetched.finalUrl,
+    mimeType: fetched.contentType || "text/html",
+    summary: structured.summary,
+    keyPoints: structured.keyPoints,
+    extractedExcerpt: truncateCleanly(effectiveText, MAX_STORED_EXCERPT_CHARS),
+    wordCount: Math.max(1, countWords(effectiveText)),
+    byteSize: fetched.body.byteLength,
+    addedAt: now,
+  };
+}
+
+async function extractBinarySource(input: IngestSourceInput): Promise<UserSourceAttachment> {
+  const { buffer, cleanBase64, dataUrlMime } = decodeBase64Payload(input.dataBase64 || "", MAX_USER_SOURCE_BYTES);
+  const detected = detectBinarySourceMime(buffer, input.mimeType || dataUrlMime);
+  if (!detected) {
+    throw new SourceIngestionError(
+      "Unsupported or invalid binary file format. Allowed binary types: PDF, PNG, JPEG, WebP, HEIC, AVIF.",
+      400,
+    );
+  }
+
+  const fileName = sanitizeFileName(input.fileName);
+  const defaultTitle = cleanSingleLine(input.title, 150)
+    || (fileName ? fileName.replace(/\.[a-z0-9]{1,6}$/i, "").replace(/[-_]+/g, " ").trim() : "")
+    || (detected.kind === "pdf" ? "Uploaded PDF Document" : "Uploaded Image Source");
+  const focusLine = input.instructions?.trim()
+    ? `User focus / instructions: ${cleanSingleLine(input.instructions, 400)}`
+    : "";
+
+  const prompt = [
+    `You are Meeker's high-precision document & visual extraction specialist analyzing a user-uploaded ${formatSourceKindLabel(detected.kind)}.`,
+    fileName ? `Original File Name: ${fileName}` : "",
+    focusLine,
+    "",
+    "Extract ALL substantive facts, headings, numbers, percentages, dates, tables (as clean GFM tables), charts/diagram labels, and conclusions faithfully.",
+    "Do NOT omit important figures or invent facts not visible in the document/image.",
+    'Return ONLY valid JSON: { "title": "descriptive document title (<= 110 chars)", "summary": "2-3 sentence executive summary (<= 450 chars)", "keyPoints": ["key finding 1", "...up to 8 findings"], "extractedMarkdown": "faithful structured GFM extraction of all headings, facts, tables, and key prose" }',
+  ].filter(Boolean).join("\n");
+
+  let rawOutput = "";
+  try {
+    const ai = createGenAIClient();
+    const res = await withRetry(
+      () =>
+        ai.models.generateContent({
+          model: SOURCE_FAST_MODEL,
+          contents: [
+            {
+              role: "user",
+              parts: [
+                { inlineData: { data: cleanBase64, mimeType: detected.mimeType } },
+                { text: prompt },
+              ],
+            },
+          ],
+          config: {
+            responseMimeType: "application/json",
+            temperature: 0.1,
+          },
+        }),
+      { maxAttempts: 2, baseDelayMs: 600, maxDelayMs: 5_000, timeoutMs: 60_000, label: `source-${detected.kind}` },
+    );
+    rawOutput = (res.text || "").trim();
+  } catch (err: any) {
+    throw new SourceIngestionError(
+      `Failed to analyze ${detected.kind.toUpperCase()} document: ${err?.message || String(err)}`,
+      502,
+    );
+  }
+
+  const fallback: StructuredExtraction = {
+    title: defaultTitle,
+    summary: `Extracted content from ${fileName || defaultTitle}.`,
+    keyPoints: [`Source file: ${fileName || defaultTitle}`],
+    extractedMarkdown: "",
+  };
+
+  const structured = parseStructuredExtractionJson(rawOutput, fallback, { allowExtractedMarkdown: true });
+  const extractedContent = (structured.extractedMarkdown || structured.summary || "").trim();
+  const now = new Date().toISOString();
+
+  return {
+    id: `src_${crypto.randomUUID().slice(0, 12)}`,
+    kind: detected.kind,
+    title: cleanSingleLine(input.title, 150) || structured.title,
+    ...(input.url ? { url: input.url } : {}),
+    ...(fileName ? { fileName } : {}),
+    mimeType: detected.mimeType,
+    summary: structured.summary,
+    keyPoints: structured.keyPoints,
+    extractedExcerpt: truncateCleanly(extractedContent, MAX_STORED_EXCERPT_CHARS),
+    wordCount: Math.max(1, countWords(extractedContent)),
+    byteSize: buffer.byteLength,
+    addedAt: now,
+  };
+}
+
+async function extractTextOrMarkdownSource(
+  input: IngestSourceInput,
+  kind: "text" | "markdown",
+): Promise<UserSourceAttachment> {
+  let rawText = typeof input.text === "string" ? input.text : "";
+  let byteSize: number | undefined;
+
+  if (!rawText.trim() && input.dataBase64) {
+    const decoded = decodeBase64Payload(input.dataBase64, MAX_USER_SOURCE_BYTES);
+    byteSize = decoded.buffer.byteLength;
+    rawText = decoded.buffer.toString("utf8");
+  }
+
+  const cleaned = rawText
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+    .replace(/\r\n?/g, "\n")
+    .trim()
+    .slice(0, MAX_TEXT_SOURCE_CHARS);
+
+  if (!cleaned) {
+    throw new SourceIngestionError("Text source content is empty", 400);
+  }
+
+  const fileName = sanitizeFileName(input.fileName);
+  const fileStemTitle = fileName ? fileName.replace(/\.[a-z0-9]{1,6}$/i, "").replace(/[-_]+/g, " ").trim() : "";
+  const firstHeadingMatch = cleaned.match(/^#{1,3}\s+(.+)$/m);
+  const headingTitle = firstHeadingMatch
+    ? cleanSingleLine(firstHeadingMatch[1].replace(/[*_`]/g, ""), 120)
+    : "";
+  const preferredTitle = cleanSingleLine(input.title, 150) || headingTitle || fileStemTitle || undefined;
+  const fallback = deterministicSummarizeText(cleaned, {
+    preferredTitle,
+    fallbackTitle: kind === "markdown" ? "Markdown Source" : "Text Source",
+  });
+
+  // Skip LLM call for very short notes so quick pastes stay instant and deterministic
+  const structured = cleaned.length >= 160
+    ? await summarizeTextWithGemini({
+        kind,
+        text: cleaned,
+        hintTitle: preferredTitle || fallback.title,
+        instructions: input.instructions,
+        fallback,
+      })
+    : fallback;
+
+  const now = new Date().toISOString();
+  return {
+    id: `src_${crypto.randomUUID().slice(0, 12)}`,
+    kind,
+    title: cleanSingleLine(input.title, 150) || structured.title,
+    ...(fileName ? { fileName } : {}),
+    mimeType: kind === "markdown" ? "text/markdown" : "text/plain",
+    summary: structured.summary,
+    keyPoints: structured.keyPoints,
+    extractedExcerpt: truncateCleanly(cleaned, MAX_STORED_EXCERPT_CHARS),
+    wordCount: Math.max(1, countWords(cleaned)),
+    byteSize: byteSize ?? Buffer.byteLength(cleaned, "utf8"),
+    addedAt: now,
+  };
+}
+
+export async function extractUserSource(input: IngestSourceInput): Promise<UserSourceAttachment> {
+  if (!input || typeof input !== "object") {
+    throw new SourceIngestionError("Source payload is required", 400);
+  }
+
+  const rawUrl = typeof input.url === "string" ? input.url.trim() : "";
+  if (rawUrl) {
+    const ytId = detectYouTubeVideoId(rawUrl);
+    if (ytId) {
+      return extractYouTubeSource(input, ytId);
+    }
+    if (input.kind === "youtube") {
+      throw new SourceIngestionError("Provided URL is not a valid YouTube video link", 400);
+    }
+    return extractWebUrlSource(input);
+  }
+
+  if (typeof input.dataBase64 === "string" && input.dataBase64.trim()) {
+    const lowerMime = (input.mimeType || "").split(";")[0].trim().toLowerCase();
+    const lowerName = (input.fileName || "").toLowerCase();
+    const isExplicitTextUpload =
+      input.kind === "text"
+      || input.kind === "markdown"
+      || lowerMime === "text/plain"
+      || lowerMime === "text/markdown"
+      || lowerName.endsWith(".md")
+      || lowerName.endsWith(".markdown")
+      || lowerName.endsWith(".txt");
+
+    if (isExplicitTextUpload) {
+      const resolvedTextKind: "text" | "markdown" =
+        input.kind === "markdown" || lowerMime === "text/markdown" || lowerName.endsWith(".md") || lowerName.endsWith(".markdown")
+          ? "markdown"
+          : "text";
+      return extractTextOrMarkdownSource(input, resolvedTextKind);
+    }
+    return extractBinarySource(input);
+  }
+
+  if (typeof input.text === "string" && input.text.trim()) {
+    const lowerMime = (input.mimeType || "").split(";")[0].trim().toLowerCase();
+    const lowerName = (input.fileName || "").toLowerCase();
+    const resolvedKind: "text" | "markdown" =
+      input.kind === "markdown"
+      || lowerMime === "text/markdown"
+      || lowerName.endsWith(".md")
+      || lowerName.endsWith(".markdown")
+        ? "markdown"
+        : "text";
+    return extractTextOrMarkdownSource(input, resolvedKind);
+  }
+
+  throw new SourceIngestionError("Source input must include url, dataBase64, or text", 400);
+}
+
+// ---- 7. Markdown Assembly & Persistence Contract ---------------------------
+
+function normalizeSourceAttachment(raw: UserSourceAttachment): UserSourceAttachment {
+  const now = new Date().toISOString();
+  const excerpt = truncateCleanly((raw.extractedExcerpt || "").trim(), MAX_STORED_EXCERPT_CHARS);
+  const summary = cleanSingleLine(raw.summary, 600) || truncateCleanly(excerpt, 360) || raw.title;
+  const keyPoints = Array.isArray(raw.keyPoints)
+    ? raw.keyPoints.map(k => cleanSingleLine(k, 280)).filter(Boolean).slice(0, 8)
+    : undefined;
+
+  return {
+    ...raw,
+    id: raw.id?.trim() || `src_${crypto.randomUUID().slice(0, 12)}`,
+    title: cleanSingleLine(raw.title, 160) || formatSourceKindLabel(raw.kind),
+    summary,
+    ...(keyPoints && keyPoints.length > 0 ? { keyPoints } : {}),
+    extractedExcerpt: excerpt,
+    wordCount: typeof raw.wordCount === "number" && raw.wordCount > 0 ? raw.wordCount : Math.max(1, countWords(excerpt || summary)),
+    addedAt: raw.addedAt || now,
+  };
+}
+
+function buildPrimarySourceMarkdown(source: UserSourceAttachment, instructions?: string): string {
+  const lines: string[] = [
+    "## Executive Summary",
+    "",
+    source.summary,
+    "",
+  ];
+
+  const cleanInstructions = cleanSingleLine(instructions, 400);
+  if (cleanInstructions) {
+    lines.push(`> **Research Focus:** ${cleanInstructions}`, "");
+  }
+
+  if (source.keyPoints && source.keyPoints.length > 0) {
+    lines.push("## Key Takeaways", "");
+    for (const pt of source.keyPoints) {
+      lines.push(`- ${pt}`);
+    }
+    lines.push("");
+  }
+
+  lines.push("## Extracted Source Content", "");
+  const provenanceParts: string[] = [formatSourceKindLabel(source.kind)];
+  if (source.url) provenanceParts.push(`[${source.url}](${source.url})`);
+  else if (source.fileName) provenanceParts.push(source.fileName);
+  lines.push(`> **Source:** ${source.title} · ${provenanceParts.join(" · ")}`, "");
+
+  const body = demoteMarkdownHeadings(truncateCleanly(source.extractedExcerpt || source.summary, MAX_STORED_EXCERPT_CHARS));
+  lines.push(body);
+
+  return lines.join("\n").trim();
+}
+
+function buildAttachedSourceMarkdownSection(source: UserSourceAttachment): string {
+  const lines: string[] = [
+    `## Attached Source: ${source.title}`,
+    "",
+  ];
+
+  const metaParts: string[] = [formatSourceKindLabel(source.kind)];
+  if (source.url) metaParts.push(`[${source.url}](${source.url})`);
+  else if (source.fileName) metaParts.push(source.fileName);
+  lines.push(`> **Source:** ${metaParts.join(" · ")}`, "");
+
+  if (source.summary) {
+    lines.push(source.summary, "");
+  }
+
+  if (source.keyPoints && source.keyPoints.length > 0) {
+    lines.push("### Key Takeaways", "");
+    for (const pt of source.keyPoints) {
+      lines.push(`- ${pt}`);
+    }
+    lines.push("");
+  }
+
+  if (source.extractedExcerpt) {
+    lines.push("### Extracted Notes", "");
+    lines.push(
+      demoteMarkdownHeadings(
+        truncateCleanly(source.extractedExcerpt, MAX_ATTACHED_SECTION_EXCERPT_CHARS),
+      ),
+    );
+  }
+
+  return lines.join("\n").trim();
+}
+
+function removeAttachedSourceSectionFromMarkdown(markdown: string, sourceTitle: string): string {
+  const heading = `## Attached Source: ${sourceTitle}`;
+  const lines = (markdown || "").replace(/\r\n?/g, "\n").split("\n");
+  const startIdx = lines.findIndex(line => line.trim() === heading);
+  if (startIdx === -1) return markdown;
+
+  let endIdx = lines.length;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    if (/^##\s+/.test(lines[i].trim())) {
+      endIdx = i;
+      break;
+    }
+  }
+
+  const before = lines.slice(0, startIdx).join("\n").trimEnd();
+  const after = lines.slice(endIdx).join("\n").trimStart();
+  if (before && after) return `${before}\n\n${after}`;
+  return (before || after).trim();
+}
+
+function mergeGroundingSources(existing: GroundingSource[], source: UserSourceAttachment): GroundingSource[] {
+  if (!source.url) return existing;
+  const normalizedUrl = source.url.trim();
+  if (!normalizedUrl) return existing;
+  if (existing.some(s => s.uri.trim() === normalizedUrl)) return existing;
+  return [...existing, { uri: normalizedUrl, title: source.title }];
+}
+
+function buildSourceSubtitle(source: UserSourceAttachment): string {
+  const kindLabel = formatSourceKindLabel(source.kind);
+  if (source.url) {
+    try {
+      const host = new URL(source.url).hostname.replace(/^www\./i, "");
+      return `${kindLabel} · ${host}`;
+    } catch {
+      return kindLabel;
+    }
+  }
+  if (source.fileName) {
+    return `${kindLabel} · ${source.fileName}`;
+  }
+  return `${kindLabel} · ${source.wordCount.toLocaleString("en-US")} words`;
+}
+
+export async function ingestUserSourceToNewResearch(opts: {
+  store: DataStore;
+  userId: string;
+  input: IngestSourceInput;
+  extractOverride?: (input: IngestSourceInput) => Promise<UserSourceAttachment>;
+}): Promise<{ item: ActionItemRecord; report: WhitePaperReport; source: UserSourceAttachment }> {
+  const { store, userId, input, extractOverride } = opts;
+  const rawSource = extractOverride ? await extractOverride(input) : await extractUserSource(input);
+  const source = normalizeSourceAttachment(rawSource);
+
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const now = new Date().toISOString();
+  const actionItemId = `act_src_${crypto.randomUUID().slice(0, 12)}`;
+  const reportId = sourceReportIdForItem(actionItemId);
+  const sessionId = `src_${crypto.randomUUID().slice(0, 10)}`;
+
+  const markdown = buildPrimarySourceMarkdown(source, input.instructions);
+  const wordCount = Math.max(1, countWords(markdown));
+  const estimatedReadMinutes = Math.max(1, Math.ceil(wordCount / 220));
+  const groundingSources: GroundingSource[] = source.url
+    ? [{ uri: source.url, title: source.title }]
+    : [];
+
+  const keyMetrics: WhitePaperMetric[] = [
+    { label: "Source Type", value: formatSourceKindLabel(source.kind) },
+    { label: "Source Words", value: source.wordCount.toLocaleString("en-US") },
+    { label: "Key Takeaways", value: String(source.keyPoints?.length || 0) },
+  ];
+
+  const reportDraft: WhitePaperReport = {
+    id: reportId,
+    userId,
+    actionItemId,
+    query: cleanSingleLine(input.instructions, 300) || source.title,
+    title: source.title,
+    subtitle: buildSourceSubtitle(source),
+    abstract: source.summary,
+    keyMetrics,
+    markdown,
+    sources: groundingSources,
+    userSources: [source],
+    assets: [],
+    style: prefs?.reportStyle || "editorial",
+    ...(prefs?.editorialVoice ? { editorialVoice: prefs.editorialVoice } : {}),
+    engine: "source-ingestion",
+    status: "completed",
+    stageLabel: "Complete",
+    progressPercent: 100,
+    wordCount,
+    estimatedReadMinutes,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const itemDraft: ActionItemRecord = {
+    id: actionItemId,
+    userId,
+    sessionId,
+    kind: "searchQuery",
+    title: source.title,
+    notes: cleanSingleLine(input.instructions, 400) || buildSourceSubtitle(source),
+    status: "completed",
+    uncertain: false,
+    explicitCommand: true,
+    sourceText: source.url || source.fileName || source.title,
+    condensedAnswer: source.summary,
+    detailedAnswer: markdown,
+    sources: groundingSources,
+    whitePaperId: reportId,
+    whitePaperStatus: "completed",
+    whitePaperStage: "Complete",
+    whitePaperProgress: 100,
+    whitePaperFigureCount: 0,
+    whitePaperWordCount: wordCount,
+    userSourceCount: 1,
+    ...(input.instructions?.trim()
+      ? { deliverableInstructions: cleanSingleLine(input.instructions, 600) }
+      : {}),
+    tags: ["source", source.kind],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const report = await store.upsertWhitePaperReport(reportDraft);
+  const item = await store.upsertActionItem(itemDraft);
+
+  emitUserSyncEvent(userId, { type: "report_update", report });
+  emitUserSyncEvent(userId, { type: "action_upsert", item });
+
+  return { item, report, source };
+}
+
+export async function attachUserSourceToReport(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  input: IngestSourceInput;
+  extractOverride?: (input: IngestSourceInput) => Promise<UserSourceAttachment>;
+}): Promise<{ report: WhitePaperReport; source: UserSourceAttachment }> {
+  const { store, userId, reportId, input, extractOverride } = opts;
+  const existing = await store.getWhitePaperReport(userId, reportId);
+  if (!existing) {
+    throw new SourceIngestionError("Research report not found", 404);
+  }
+
+  const currentSources = Array.isArray(existing.userSources) ? existing.userSources : [];
+  if (currentSources.length >= MAX_SOURCES_PER_REPORT) {
+    throw new SourceIngestionError(
+      `Maximum of ${MAX_SOURCES_PER_REPORT} attached sources per report reached`,
+      400,
+    );
+  }
+
+  const rawSource = extractOverride ? await extractOverride(input) : await extractUserSource(input);
+  const source = normalizeSourceAttachment(rawSource);
+
+  const attachedSection = buildAttachedSourceMarkdownSection(source);
+  const baseMarkdown = (existing.markdown || "").trimEnd();
+  const nextMarkdown = baseMarkdown ? `${baseMarkdown}\n\n${attachedSection}` : attachedSection;
+  const nextWordCount = Math.max(1, countWords(nextMarkdown));
+  const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
+  const nextUserSources = [...currentSources, source];
+  const nextGroundingSources = mergeGroundingSources(existing.sources || [], source);
+  const now = new Date().toISOString();
+
+  const updatedReport = await store.upsertWhitePaperReport({
+    ...existing,
+    markdown: nextMarkdown,
+    sources: nextGroundingSources,
+    userSources: nextUserSources,
+    wordCount: nextWordCount,
+    estimatedReadMinutes: nextReadMinutes,
+    updatedAt: now,
+  });
+
+  let updatedItem: ActionItemRecord | null = null;
+  if (existing.actionItemId) {
+    updatedItem = await store.updateActionItem(userId, existing.actionItemId, {
+      userSourceCount: nextUserSources.length,
+      whitePaperWordCount: nextWordCount,
+      detailedAnswer: nextMarkdown,
+      sources: nextGroundingSources,
+    });
+  }
+
+  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+  if (updatedItem) {
+    emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
+  }
+
+  return { report: updatedReport, source };
+}
+
+export async function deleteUserSourceFromReport(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  sourceId: string;
+}): Promise<WhitePaperReport> {
+  const { store, userId, reportId, sourceId } = opts;
+  const existing = await store.getWhitePaperReport(userId, reportId);
+  if (!existing) {
+    throw new SourceIngestionError("Research report not found", 404);
+  }
+
+  const currentSources = Array.isArray(existing.userSources) ? existing.userSources : [];
+  const target = currentSources.find(s => s.id === sourceId);
+  if (!target) {
+    throw new SourceIngestionError("Attached source not found", 404);
+  }
+
+  const nextUserSources = currentSources.filter(s => s.id !== sourceId);
+  const nextMarkdown = removeAttachedSourceSectionFromMarkdown(existing.markdown || "", target.title);
+  const nextWordCount = Math.max(1, countWords(nextMarkdown));
+  const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
+  const now = new Date().toISOString();
+
+  const updatedReport = await store.upsertWhitePaperReport({
+    ...existing,
+    markdown: nextMarkdown,
+    userSources: nextUserSources,
+    wordCount: nextWordCount,
+    estimatedReadMinutes: nextReadMinutes,
+    updatedAt: now,
+  });
+
+  let updatedItem: ActionItemRecord | null = null;
+  if (existing.actionItemId) {
+    updatedItem = await store.updateActionItem(userId, existing.actionItemId, {
+      userSourceCount: nextUserSources.length,
+      whitePaperWordCount: nextWordCount,
+      detailedAnswer: nextMarkdown,
+    });
+  }
+
+  emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
+  if (updatedItem) {
+    emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
+  }
+
+  return updatedReport;
+}
+
+// ---- 8. Offline Self-Check -------------------------------------------------
+
+if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
+  (async () => {
+    // 1. SSRF IP classification (private/reserved vs public)
+    const blockedIps = [
+      "127.0.0.1",
+      "10.0.0.5",
+      "100.64.0.1",
+      "169.254.169.254",
+      "172.16.0.1",
+      "172.31.255.254",
+      "192.168.1.1",
+      "0.0.0.0",
+      "224.0.0.1",
+      "240.0.0.1",
+      "::",
+      "::1",
+      "fc00::1",
+      "fd12:3456:789a::1",
+      "fe80::1",
+      "fe80::1%en0",
+      "ff02::1",
+      "::ffff:169.254.169.254",
+      "::ffff:a9fe:a9fe",
+      "::ffff:127.0.0.1",
+      "64:ff9b::169.254.169.254",
+      "not-an-ip",
+    ];
+    for (const ip of blockedIps) {
+      assert.equal(isPrivateOrReservedIp(ip), true, `Expected ${ip} to be blocked`);
+    }
+
+    const allowedIps = [
+      "93.184.216.34",
+      "2606:2800:220:1::1",
+      "8.8.8.8",
+      "172.32.0.1",
+      "100.128.0.1",
+      "::ffff:93.184.216.34",
+    ];
+    for (const ip of allowedIps) {
+      assert.equal(isPrivateOrReservedIp(ip), false, `Expected ${ip} to be allowed`);
+    }
+
+    // 2. SSRF URL validator
+    const badUrls = [
+      "file:///etc/passwd",
+      "ftp://example.com/report.pdf",
+      "data:text/html,<script>alert(1)</script>",
+      "javascript:alert(1)",
+      "https://user:pass@example.com/secret",
+      "https://@example.com/secret",
+      "http://metadata.google.internal/",
+      "http://metadata/computeMetadata/v1/",
+      "http://service.local/api",
+      "http://db.internal/status",
+      "http://localhost:8080",
+      "http://app.localhost:3000",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[::ffff:169.254.169.254]/latest/meta-data/",
+      "http://2130706433/",
+      "https://example.com/path\r\nX-Injected: 1",
+    ];
+    for (const u of badUrls) {
+      await assert.rejects(
+        () => validateSafeExternalUrl(u, { skipDnsLookup: true }),
+        `Expected unsafe URL to be rejected: ${u}`,
+      );
+    }
+
+    const safeDomainUrl = await validateSafeExternalUrl("https://example.com/research/2026", { skipDnsLookup: true });
+    assert.equal(safeDomainUrl.hostname, "example.com");
+    const safeIpUrl = await validateSafeExternalUrl("https://93.184.216.34/doc");
+    assert.equal(safeIpUrl.hostname, "93.184.216.34");
+
+    // 3. YouTube ID detection across all URL forms
+    assert.equal(detectYouTubeVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s"), "dQw4w9WgXcQ");
+    assert.equal(detectYouTubeVideoId("https://m.youtube.com/watch?v=dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+    assert.equal(detectYouTubeVideoId("https://youtu.be/dQw4w9WgXcQ?si=abc"), "dQw4w9WgXcQ");
+    assert.equal(detectYouTubeVideoId("https://www.youtube.com/shorts/abc123XYZ_-"), "abc123XYZ_-");
+    assert.equal(detectYouTubeVideoId("https://youtube.com/live/Zz99_-Aa11B?feature=share"), "Zz99_-Aa11B");
+    assert.equal(detectYouTubeVideoId("https://example.com/watch?v=dQw4w9WgXcQ"), null);
+    assert.equal(detectYouTubeVideoId("https://youtube.com/watch?v=tooShort"), null);
+
+    // 4. HTML stripping & entity decoding
+    const htmlSample = `
+      <!doctype html>
+      <html>
+        <head>
+          <title>Fallback Title</title>
+          <meta property="og:title" content="AI Energy &amp; Grid Scale &mdash; 2026" />
+          <meta name="description" content="How grid-scale batteries cut peak costs by 38%." />
+          <style>.hero { color: red; }</style>
+        </head>
+        <body>
+          <nav><a href="/">Home</a> <a href="/pricing">Pricing</a></nav>
+          <main>
+            <h1>AI Energy &amp; Grid Scale</h1>
+            <p>Utility batteries reached &gt;120 GWh &amp;lt;verified&amp;gt; in 2026&#39;s Q1.</p>
+            <script>window.__secret = "never-include-me";</script>
+            <noscript>Enable JavaScript</noscript>
+            <svg><text>SVG NOISE</text></svg>
+            <ul><li>Peak shaving saves &#x24;4.2B annually.</li></ul>
+          </main>
+          <aside>Subscribe to our newsletter</aside>
+          <footer>Copyright 2026</footer>
+        </body>
+      </html>
+    `;
+    const stripped = stripHtmlToReadableText(htmlSample);
+    assert.equal(stripped.title, "AI Energy & Grid Scale — 2026");
+    assert.equal(stripped.description, "How grid-scale batteries cut peak costs by 38%.");
+    assert.ok(stripped.text.includes("Utility batteries reached >120 GWh &lt;verified&gt; in 2026's Q1."));
+    assert.ok(stripped.text.includes("Peak shaving saves $4.2B annually."));
+    assert.ok(!stripped.text.includes("never-include-me"));
+    assert.ok(!stripped.text.includes("SVG NOISE"));
+    assert.ok(!stripped.text.includes("Pricing"));
+    assert.ok(!stripped.text.includes("Subscribe to our newsletter"));
+    assert.ok(!stripped.text.includes("Copyright 2026"));
+
+    // 5. Binary magic-byte validation
+    const pdfBuf = Buffer.from("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n", "ascii");
+    const pngBuf = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const jpegBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+    const webpBuf = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x24, 0, 0, 0]), Buffer.from("WEBP"), Buffer.from("VP8 ")]);
+    const heicBuf = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypheic"), Buffer.from([0, 0, 0, 0])]);
+    const avifBuf = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypavif"), Buffer.from([0, 0, 0, 0])]);
+    const bogusPdfBuf = Buffer.from("Hello world, definitely not a real PDF document.", "utf8");
+
+    assert.deepEqual(detectBinarySourceMime(pdfBuf, "application/pdf"), { kind: "pdf", mimeType: "application/pdf" });
+    assert.deepEqual(detectBinarySourceMime(pngBuf, "application/octet-stream"), { kind: "image", mimeType: "image/png" });
+    assert.deepEqual(detectBinarySourceMime(jpegBuf), { kind: "image", mimeType: "image/jpeg" });
+    assert.deepEqual(detectBinarySourceMime(webpBuf), { kind: "image", mimeType: "image/webp" });
+    assert.deepEqual(detectBinarySourceMime(heicBuf), { kind: "image", mimeType: "image/heic" });
+    assert.deepEqual(detectBinarySourceMime(avifBuf), { kind: "image", mimeType: "image/avif" });
+    assert.equal(detectBinarySourceMime(bogusPdfBuf, "application/pdf"), null);
+    assert.equal(detectBinarySourceMime(Buffer.from("tiny")), null);
+
+    // 6. Report ID helper & offline extractor validation
+    assert.equal(sourceReportIdForItem("act_123"), "wp_src_act_123");
+    assert.ok(sourceReportIdForItem("a".repeat(90)).length <= 64);
+
+    const mdSource = await extractUserSource({
+      kind: "markdown",
+      fileName: "notes.md",
+      text: "# Q3 Architecture Notes\n- Cut P99 latency to 140ms\n- Keep zero-trust SSRF validation",
+    });
+    assert.equal(mdSource.kind, "markdown");
+    assert.equal(mdSource.title, "Q3 Architecture Notes");
+    assert.equal(mdSource.mimeType, "text/markdown");
+    assert.ok((mdSource.keyPoints?.length ?? 0) >= 2);
+
+    await assert.rejects(
+      () =>
+        extractUserSource({
+          kind: "pdf",
+          mimeType: "application/pdf",
+          dataBase64: `data:application/pdf;base64,${bogusPdfBuf.toString("base64")}`,
+        }),
+      /Unsupported or invalid binary file format/,
+    );
+
+    // 7. End-to-end persistence & SSE sync against InMemoryStore with extractOverride
+    const { InMemoryStore } = await import("./firebase");
+    const store = new InMemoryStore();
+    const userId = "user_byos_test";
+    const events: UserSyncEvent[] = [];
+    const unsub = subscribeToUserSyncEvents(userId, ev => events.push(ev));
+
+    try {
+      const created = await ingestUserSourceToNewResearch({
+        store,
+        userId,
+        input: { kind: "url", url: "https://example.com/solid-state-2026", instructions: "Focus on energy density" },
+        extractOverride: async () => ({
+          id: "src_primary_1",
+          kind: "url",
+          title: "Solid-State Batteries in 2026",
+          url: "https://example.com/solid-state-2026",
+          mimeType: "text/html",
+          summary: "Commercial solid-state cells hit 450 Wh/kg in pilot automotive lines in 2026.",
+          keyPoints: [
+            "450 Wh/kg pack-adjacent cell energy density verified in pilot runs.",
+            "10-to-80% fast charge achieved in 11 minutes.",
+          ],
+          extractedExcerpt: "## Pilot Results\nPilot lines delivered 450 Wh/kg cells with 1,200 cycle retention.",
+          wordCount: 14,
+          byteSize: 2048,
+          addedAt: "2026-12-15T00:00:00.000Z",
+        }),
+      });
+
+      assert.equal(created.item.kind, "searchQuery");
+      assert.equal(created.item.status, "completed");
+      assert.equal(created.item.whitePaperId, created.report.id);
+      assert.equal(created.item.whitePaperStatus, "completed");
+      assert.equal(created.item.whitePaperProgress, 100);
+      assert.equal(created.item.userSourceCount, 1);
+      assert.equal(created.item.condensedAnswer, created.source.summary);
+      assert.equal(created.report.engine, "source-ingestion");
+      assert.equal(created.report.status, "completed");
+      assert.equal(created.report.userSources?.length, 1);
+      assert.equal(created.report.sources.length, 1);
+      assert.equal(created.report.sources[0].uri, "https://example.com/solid-state-2026");
+      assert.ok(created.report.markdown.includes("## Executive Summary"));
+      assert.ok(created.report.markdown.includes("## Key Takeaways"));
+      assert.ok(created.report.markdown.includes("## Extracted Source Content"));
+      assert.equal(events.length, 2);
+      assert.deepEqual(events.map(e => e.type), ["report_update", "action_upsert"]);
+
+      // Attach a second source (YouTube)
+      const attached = await attachUserSourceToReport({
+        store,
+        userId,
+        reportId: created.report.id,
+        input: { kind: "youtube", url: "https://youtu.be/dQw4w9WgXcQ" },
+        extractOverride: async () => ({
+          id: "src_second_2",
+          kind: "youtube",
+          title: "Battery Teardown Keynote",
+          url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+          mimeType: "video/mp4",
+          summary: "Factory teardown reveals dry-electrode manufacturing cuts cathode cost by 19%.",
+          keyPoints: ["Dry-electrode coating cuts cathode cost by 19%."],
+          extractedExcerpt: "Detailed factory walkthrough confirming dry-electrode line throughput.",
+          wordCount: 9,
+          addedAt: "2026-12-15T00:05:00.000Z",
+        }),
+      });
+
+      assert.equal(attached.report.userSources?.length, 2);
+      assert.equal(attached.report.sources.length, 2);
+      assert.ok(attached.report.markdown.includes("## Attached Source: Battery Teardown Keynote"));
+      assert.ok(attached.report.wordCount > created.report.wordCount);
+
+      const mirroredItemAfterAttach = await store.getActionItem(userId, created.item.id);
+      assert.equal(mirroredItemAfterAttach?.userSourceCount, 2);
+      assert.equal(events.length, 4);
+
+      // Delete the second source
+      const afterDelete = await deleteUserSourceFromReport({
+        store,
+        userId,
+        reportId: created.report.id,
+        sourceId: "src_second_2",
+      });
+
+      assert.equal(afterDelete.userSources?.length, 1);
+      assert.equal(afterDelete.userSources?.[0].id, "src_primary_1");
+      assert.ok(!afterDelete.markdown.includes("## Attached Source: Battery Teardown Keynote"));
+      assert.ok(afterDelete.markdown.includes("## Executive Summary"));
+
+      const mirroredItemAfterDelete = await store.getActionItem(userId, created.item.id);
+      assert.equal(mirroredItemAfterDelete?.userSourceCount, 1);
+      assert.equal(events.length, 6);
+
+      // Enforce MAX_SOURCES_PER_REPORT (10)
+      for (let i = 2; i <= MAX_SOURCES_PER_REPORT; i++) {
+        await attachUserSourceToReport({
+          store,
+          userId,
+          reportId: created.report.id,
+          input: { kind: "text", text: `Extra note ${i}` },
+          extractOverride: async () => ({
+            id: `src_extra_${i}`,
+            kind: "text",
+            title: `Extra Note ${i}`,
+            summary: `Summary for extra note ${i}.`,
+            extractedExcerpt: `Body for extra note ${i}.`,
+            wordCount: 5,
+            addedAt: "2026-12-15T00:10:00.000Z",
+          }),
+        });
+      }
+      await assert.rejects(
+        () =>
+          attachUserSourceToReport({
+            store,
+            userId,
+            reportId: created.report.id,
+            input: { kind: "text", text: "11th source should fail" },
+            extractOverride: async () => ({
+              id: "src_overflow",
+              kind: "text",
+              title: "Overflow",
+              summary: "Overflow",
+              extractedExcerpt: "Overflow",
+              wordCount: 1,
+              addedAt: "2026-12-15T00:11:00.000Z",
+            }),
+          }),
+        /Maximum of 10 attached sources/,
+      );
+    } finally {
+      unsub();
+    }
+
+    console.log("source-ingestion self-check ✓");
+  })().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
+}

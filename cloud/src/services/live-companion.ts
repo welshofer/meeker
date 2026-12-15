@@ -37,6 +37,7 @@ import {
   normalizeVideoAspectRatio,
   normalizeVideoNarrationFormat,
   normalizeVideoProductionMode,
+  refineWhitePaperVideo,
   startStandaloneVideo,
   startWhitePaperVideo,
 } from "./video-studio";
@@ -666,6 +667,50 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       required: ["topic_query"],
     },
   },
+  {
+    name: "refine_video_overview",
+    description:
+      "Refine an EXISTING Meeker Video Overview from spoken feedback (e.g. 'Make it more concise and switch to Cinematic Veo 3.1 dark mode', 'Use a single narrator and burn in captions', 'Focus more on the cost breakdown'). Preserves prior variants in the gallery by default.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic_query: {
+          type: Type.STRING,
+          description: "Title or keyword matching the existing video to refine, or 'latest' for the most recent video.",
+        },
+        instructions: {
+          type: Type.STRING,
+          description: "Exact pacing, tone, visual, mode, or narration refinements requested by the user.",
+        },
+        mode: {
+          type: Type.STRING,
+          description: "Optional mode switch: 'explainer' or 'cinematic'.",
+        },
+        aspect_ratio: {
+          type: Type.STRING,
+          description: "Optional aspect ratio switch: 'landscape' (16:9) or 'portrait' (9:16).",
+        },
+        narration_format: {
+          type: Type.STRING,
+          description: "Optional narration format switch: 'two_host' or 'narrator'.",
+        },
+        visual_theme: {
+          type: Type.STRING,
+          description: "Optional curated visual theme ID.",
+        },
+        burn_captions: {
+          type: Type.BOOLEAN,
+          description: "Optional boolean to enable/disable burned-in captions.",
+        },
+        create_new_variant: {
+          type: Type.BOOLEAN,
+          description: "Set true to preserve prior renders as gallery variants (default true).",
+        },
+      },
+      required: ["instructions"],
+    },
+  },
 ];
 
 export interface DeviceReminderSummary {
@@ -1211,6 +1256,7 @@ interface LiveToolContext {
   refineInfographicJob?: typeof refineWhitePaperInfographic;
   startVideoJob?: typeof startWhitePaperVideo;
   startStandaloneVideoJob?: typeof startStandaloneVideo;
+  refineVideoJob?: typeof refineWhitePaperVideo;
   runGroundedResearch?: (
     query: string,
     depth: ResearchDepth,
@@ -2703,6 +2749,50 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "refine_video_overview") {
+    const instructions = String(args.instructions || "").trim();
+    if (instructions.length < 3) {
+      return { error: "Please share what changes you would like me to make to the video." };
+    }
+    const topicQuery = String(args.topic_query || "latest").trim().toLowerCase();
+    const wantLatest = !topicQuery || /^(latest|recent|last|newest|most recent)(\s+(video|overview|clip))?$/i.test(topicQuery);
+    const reports = await ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []);
+    const eligible = reports
+      .filter(r => Boolean(r.videoAssetId || r.videoStatus === "completed" || (r.videoVariants && r.videoVariants.length > 0)))
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    if (!eligible.length) {
+      return { error: "I couldn't find an existing video overview to refine yet. Ask me to create one first!" };
+    }
+    const matched = wantLatest
+      ? eligible[0]
+      : eligible.find(r => `${r.title} ${r.query} ${r.videoTitle || ""}`.toLowerCase().includes(topicQuery)) || eligible[0];
+    const runner = ctx.refineVideoJob || refineWhitePaperVideo;
+    const token = ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined;
+    const queued = await runner({
+      store: ctx.store,
+      userId: ctx.userId,
+      reportId: matched.id,
+      instructions,
+      mode: typeof args.mode === "string" && args.mode.trim() ? args.mode : undefined,
+      aspectRatio: typeof args.aspect_ratio === "string" && args.aspect_ratio.trim() ? args.aspect_ratio : undefined,
+      narrationFormat: typeof args.narration_format === "string" && args.narration_format.trim() ? args.narration_format : undefined,
+      burnCaptions: typeof args.burn_captions === "boolean" ? args.burn_captions : undefined,
+      visualTheme: typeof args.visual_theme === "string" && args.visual_theme.trim() ? args.visual_theme.trim() : undefined,
+      voiceName: ctx.prefs.voiceName,
+      createNewVariant: args.create_new_variant !== false,
+      googleAccessToken: token,
+      brandKit: ctx.prefs.brandKit,
+    });
+    return {
+      status: "queued",
+      mode: "refine_video",
+      reportId: queued.id,
+      title: matched.videoTitle || matched.title,
+      safeToLeave: true,
+      message: `Got it — Meeker is refining your "${matched.videoTitle || matched.title}" video right now. Feel free to leave the conversation or close the app.`,
+    };
+  }
+
   return { error: `Unknown tool: ${name}` };
 }
 
@@ -3396,7 +3486,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 21);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 22);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
@@ -4009,6 +4099,20 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(videoCreated.mode, "standalone_video");
     assert.equal(videoCreated.videoMode, "cinematic");
     assert.equal(videoCreated.burnCaptions, false);
+
+    const videoRefined = await executeLiveToolCall(
+      "refine_video_overview",
+      { topic_query: "Millennium", instructions: "Switch to Explainer 2-host with editorial magazine theme", mode: "explainer" },
+      {
+        ...ctx,
+        refineVideoJob: async opts => {
+          assert.equal(opts.mode, "explainer");
+          return (await store.getWhitePaperReport("u_live", opts.reportId))!;
+        },
+      },
+    );
+    assert.equal(videoRefined.status, "queued");
+    assert.equal(videoRefined.mode, "refine_video");
 
     console.log("live-companion.ts: all checks passed!");
   })();

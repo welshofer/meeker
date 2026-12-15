@@ -1,9 +1,10 @@
-// Shareable Interactive Web Reader (/r/:token) for Meeker White Papers, Audiobooks & Google Slides.
+// Shareable Interactive Web Reader (/r/:token) for Meeker White Papers, Video Overviews, Audiobooks & Google Slides.
 // Security-first design:
 //   - 256-bit cryptographically random revocable share tokens with bounded TTL (1–90 days)
 //   - Zero inline JavaScript -> strict `script-src 'none'` CSP for ironclad XSS immunity
 //   - Zero exposure of owner UID, email, OAuth tokens, or private Firestore paths
 //   - Native dark/light support, collapsible Table of Contents, inline SVG charts & Nano Banana visuals,
+//     embedded HTML5 MP4 video overview with WebVTT captions & chapter pills (/r/:token/video),
 //     embedded HTML5 M4A audiobook player (/r/:token/audio), and optional Google Slides quick-open card.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -38,6 +39,13 @@ function safeExternalUrl(raw?: string): string | null {
     if (u.protocol === "https:" || u.protocol === "http:") return u.toString();
   } catch {}
   return null;
+}
+
+function formatTimestampMinSec(seconds: number): string {
+  const total = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
 }
 
 export function extractMarkdownHeadings(markdown: string): Array<{ id: string; level: number; text: string }> {
@@ -86,6 +94,7 @@ export async function createOrRefreshShareLink(opts: {
   ttlDays?: number;
   includeSlidesLink?: boolean;
   includeAudio?: boolean;
+  includeVideo?: boolean;
   regenerate?: boolean;
 }): Promise<ReportShareLink> {
   const { store, userId, reportId, publicBaseUrl } = opts;
@@ -121,6 +130,7 @@ export async function createOrRefreshShareLink(opts: {
     viewCount: 0,
     includeSlidesLink: opts.includeSlidesLink !== false,
     includeAudio: opts.includeAudio !== false,
+    includeVideo: opts.includeVideo !== false,
     shareUrl,
   });
 
@@ -163,6 +173,10 @@ export function renderShareableReaderHTML(opts: {
   blobs: WhitePaperAssetBlob[];
   shareLink: ReportShareLink;
   brandKit?: BrandKit;
+  hasVideo?: boolean;
+  videoUrl?: string;
+  videoThumbUrl?: string;
+  videoVttUrl?: string;
 }): string {
   const { report, blobs, shareLink } = opts;
   const style: ReportStyle = normalizeReportStyle(report.style);
@@ -174,6 +188,25 @@ export function renderShareableReaderHTML(opts: {
 
   const safeSlidesUrl = shareLink.includeSlidesLink ? safeExternalUrl(report.googleSlidesUrl) : null;
   const hasAudio = Boolean(shareLink.includeAudio && report.fullAudioStatus === "completed" && report.fullAudioAssetId);
+
+  const activeVideoVariant =
+    (report.videoVariants || []).find(v => v.assetId === report.videoAssetId)
+    || (report.videoVariants && report.videoVariants.length > 0
+      ? report.videoVariants[report.videoVariants.length - 1]
+      : undefined);
+  const inferredHasVideo = Boolean(
+    shareLink.includeVideo !== false
+    && report.videoStatus === "completed"
+    && (report.videoAssetId || (report.videoVariants && report.videoVariants.length > 0)),
+  );
+  const hasVideo = opts.hasVideo !== undefined ? Boolean(opts.hasVideo) : inferredHasVideo;
+  const resolvedVideoUrl = opts.videoUrl || `/r/${shareLink.token}/video`;
+  const resolvedVideoThumbUrl = opts.videoThumbUrl || `/r/${shareLink.token}/video/thumb`;
+  const resolvedVideoVttUrl = opts.videoVttUrl
+    || (report.videoVttAssetId || activeVideoVariant?.vttAssetId
+      ? `/r/${shareLink.token}/video/captions.vtt`
+      : undefined);
+
   const expiresLabel = shareLink.expiresAt.slice(0, 10);
   const audioDur = report.fullAudioDurationSeconds
     ? `${Math.floor(report.fullAudioDurationSeconds / 60)}m ${String(report.fullAudioDurationSeconds % 60).padStart(2, "0")}s`
@@ -191,6 +224,59 @@ export function renderShareableReaderHTML(opts: {
     : "";
 
   const mediaBarParts: string[] = [];
+  if (hasVideo) {
+    const videoMode = report.videoMode || activeVideoVariant?.mode || "explainer";
+    const videoModeLabel = videoMode === "cinematic" ? "Cinematic · Veo 3.1" : "Explainer";
+    const videoAspect = report.videoAspectRatio || activeVideoVariant?.aspectRatio || "landscape";
+    const videoAspectLabel = videoAspect === "portrait" ? "9:16" : "16:9";
+    const videoDurationSec = report.videoDurationSeconds ?? activeVideoVariant?.durationSeconds;
+    const videoDurationLabel = videoDurationSec && videoDurationSec > 0
+      ? formatTimestampMinSec(videoDurationSec)
+      : undefined;
+    const videoChapters = (report.videoChapters && report.videoChapters.length > 0)
+      ? report.videoChapters
+      : (activeVideoVariant?.chapters || []);
+    const videoTitle = report.videoTitle || activeVideoVariant?.title;
+
+    const badgesHtml = [
+      `<span class="share-video-badge share-video-badge-mode">${escapeHtml(videoModeLabel)}</span>`,
+      ...(videoDurationLabel
+        ? [`<span class="share-video-badge">${escapeHtml(videoDurationLabel)}</span>`]
+        : []),
+      `<span class="share-video-badge">${escapeHtml(videoAspectLabel)}</span>`,
+    ].join("");
+
+    const trackHtml = resolvedVideoVttUrl
+      ? `\n          <track kind="captions" srclang="en" label="English" src="${escapeHtml(resolvedVideoVttUrl)}" />`
+      : "";
+
+    const chaptersHtml = videoChapters.length > 0
+      ? `
+        <div class="share-video-chapters" aria-label="Video chapters">
+          ${videoChapters
+            .map(
+              ch =>
+                `<span class="share-chapter-pill"><span class="share-chapter-time">${escapeHtml(formatTimestampMinSec(ch.startSeconds))}</span> <span class="share-chapter-title">${escapeHtml(ch.title)}</span></span>`,
+            )
+            .join("")}
+        </div>`
+      : "";
+
+    mediaBarParts.push(`
+      <div class="share-media-card share-video-card">
+        <div class="share-video-header">
+          <div class="share-video-heading">
+            <span class="share-pill share-pill-video">Video Overview</span>
+            ${videoTitle ? `<span class="share-video-title">${escapeHtml(videoTitle)}</span>` : ""}
+          </div>
+          <div class="share-video-badges">${badgesHtml}</div>
+        </div>
+        <video controls playsinline preload="metadata" poster="${escapeHtml(resolvedVideoThumbUrl)}" style="width:100%;max-height:540px;border-radius:12px;background:#09090b;">
+          <source src="${escapeHtml(resolvedVideoUrl)}" type="video/mp4" />${trackHtml}
+          Your browser does not support embedded video playback.
+        </video>${chaptersHtml}
+      </div>`);
+  }
   if (hasAudio) {
     mediaBarParts.push(`
       <div class="share-media-card">
@@ -281,6 +367,85 @@ export function renderShareableReaderHTML(opts: {
       color: #B45309;
       margin-bottom: 4px;
     }
+    .share-pill-video {
+      background: rgba(79, 70, 229, 0.12);
+      color: #4338CA;
+      text-transform: uppercase;
+    }
+    .share-video-card {
+      padding: 14px 16px;
+    }
+    .share-video-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      margin-bottom: 10px;
+    }
+    .share-video-heading {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .share-video-title {
+      font-weight: 700;
+      font-size: 10pt;
+      color: #0F172A;
+    }
+    .share-video-badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .share-video-badge {
+      display: inline-block;
+      font-size: 7.8pt;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(100, 116, 139, 0.12);
+      color: #334155;
+      font-variant-numeric: tabular-nums;
+    }
+    .share-video-badge-mode {
+      background: rgba(15, 23, 42, 0.08);
+      color: #0F172A;
+    }
+    .share-video-card video {
+      display: block;
+    }
+    .share-video-chapters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 10px;
+    }
+    .share-chapter-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 8.2pt;
+      line-height: 1.3;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      color: #334155;
+    }
+    .share-chapter-time {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-weight: 700;
+      font-size: 7.8pt;
+      color: #4338CA;
+      font-variant-numeric: tabular-nums;
+    }
+    .share-chapter-title {
+      font-weight: 500;
+    }
     .share-slides-row {
       display: flex;
       flex-wrap: wrap;
@@ -335,6 +500,25 @@ export function renderShareableReaderHTML(opts: {
       .share-ribbon, .share-slides-sub, .share-media-meta, .share-toc summary, .doc-meta, figcaption {
         color: #9CA3AF !important;
       }
+      .share-pill-video {
+        background: rgba(129, 140, 248, 0.18) !important;
+        color: #A5B4FC !important;
+      }
+      .share-video-title { color: #F1F5F9 !important; }
+      .share-video-badge {
+        background: rgba(148, 163, 184, 0.16) !important;
+        color: #CBD5E1 !important;
+      }
+      .share-video-badge-mode {
+        background: rgba(241, 245, 249, 0.12) !important;
+        color: #F8FAFC !important;
+      }
+      .share-chapter-pill {
+        background: #1F2430 !important;
+        border-color: #2A303C !important;
+        color: #E2E8F0 !important;
+      }
+      .share-chapter-time { color: #A5B4FC !important; }
       td { border-color: #2A303C !important; }
       tbody tr:nth-child(even) { background: #161922 !important; }
       code { background: #1F2430 !important; color: #E2E8F0; }
@@ -377,6 +561,19 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     fullAudioAssetId: "audio-full",
     fullAudioDurationSeconds: 185,
     fullAudioVoiceName: "Aoede",
+    videoStatus: "completed",
+    videoMode: "cinematic",
+    videoAspectRatio: "landscape",
+    videoAssetId: "video-vid_demo",
+    videoThumbnailAssetId: "video-thumb-vid_demo",
+    videoVttAssetId: "video-vtt-vid_demo",
+    videoTitle: "Solid-State Batteries: The 2026 Inflection",
+    videoDurationSeconds: 74,
+    videoChapters: [
+      { index: 0, title: "Executive Context", kicker: "OPENING", startSeconds: 0, endSeconds: 16 },
+      { index: 1, title: "Pilot Yield Breakthrough", kicker: "DATA", startSeconds: 16, endSeconds: 42 },
+      { index: 2, title: "Supply Chain <script>alert(2)</script>", kicker: "OUTLOOK", startSeconds: 42, endSeconds: 74 },
+    ],
     createdAt: "2026-12-13T00:00:00Z",
     updatedAt: "2026-12-13T00:00:00Z",
   };
@@ -390,13 +587,35 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     viewCount: 0,
     includeSlidesLink: true,
     includeAudio: true,
+    includeVideo: true,
   };
   const html = renderShareableReaderHTML({ report: sampleReport, blobs: [], shareLink: link });
-  assert.ok(!html.includes("<script>alert(1)</script>"), "XSS payload must be escaped");
+  assert.ok(!html.includes("<script"), "Zero <script tags permitted in shareable reader HTML");
   assert.ok(!html.includes("secret-owner-uid-999"), "Owner UID must never leak into shared HTML");
+  assert.ok(html.includes("<video controls"), "Native HTML5 video player should render");
+  assert.ok(html.includes(`/r/${link.token}/video`), "Video stream URL should be wired");
+  assert.ok(html.includes(`/r/${link.token}/video/thumb`), "Video poster thumbnail URL should be wired");
+  assert.ok(html.includes('<track kind="captions"'), "WebVTT captions track should render");
+  assert.ok(html.includes(`/r/${link.token}/video/captions.vtt`), "WebVTT captions URL should be wired");
+  assert.ok(html.includes("Video Overview"), "Video Overview header should render");
+  assert.ok(html.includes("Cinematic · Veo 3.1"), "Cinematic mode badge should render");
+  assert.ok(html.includes("1:14"), "Formatted duration badge should render");
+  assert.ok(html.includes("16:9"), "Aspect ratio badge should render");
+  assert.ok(html.includes("share-chapter-pill"), "Chapter pill strip should render");
+  assert.ok(html.includes("0:00") && html.includes("Executive Context"), "First chapter pill should render");
+  assert.ok(html.includes("0:16") && html.includes("Pilot Yield Breakthrough"), "Second chapter pill should render");
   assert.ok(html.includes(`/r/${link.token}/audio`), "Audio player URL should be wired");
   assert.ok(html.includes("https://docs.google.com/presentation/d/abc123/edit"), "Slides CTA should appear");
   assert.ok(html.includes("Contents (2 sections)"), "Zero-JS TOC should appear");
   assert.ok(html.includes('id="sec-1-1-executive-context"'), "Heading anchors should be injected");
-  console.log("share-reader self-check ✓");
+
+  const htmlNoVideo = renderShareableReaderHTML({
+    report: sampleReport,
+    blobs: [],
+    shareLink: { ...link, includeVideo: false },
+  });
+  assert.ok(!htmlNoVideo.includes("<video controls"), "Video card must omit when includeVideo is false");
+  assert.ok(!htmlNoVideo.includes("<script"), "Zero <script tags when includeVideo is false");
+
+  console.log("share-reader self-check ✓ (zero-JS CSP, video player, WebVTT track, chapters, audiobook, slides, TOC verified)");
 }

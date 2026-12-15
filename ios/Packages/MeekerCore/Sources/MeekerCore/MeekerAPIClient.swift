@@ -1027,6 +1027,9 @@ public struct MeekerAPIClient: Sendable {
     }
 
     /// Downloads the rendered MP4 video binary for local AVPlayer playback, Photos save, or sharing.
+    /// Uses 8 MiB HTTP `206 Partial Content` Range chunks so large (>32 MiB) Cinematic Veo renders
+    /// stay comfortably under Cloud Run's 32 MiB HTTP/1.1 non-chunked response ceiling while
+    /// seamlessly returning full `200 OK` responses for small videos or non-range servers.
     public func downloadWhitePaperVideo(
         reportId: String,
         assetId: String? = nil
@@ -1035,36 +1038,166 @@ public struct MeekerAPIClient: Sendable {
         if let cleanAssetId = cleanOptionalString(assetId) {
             path += "?assetId=\(encodeQueryValue(cleanAssetId))"
         }
-        var req = try makeRequest(
-            path: path,
-            timeout: 180
+
+        let chunkSize = 8 * 1024 * 1024 // 8 MiB
+
+        func fetchRange(start: Int, end: Int) async throws -> (Data, HTTPURLResponse) {
+            var req = try makeRequest(
+                path: path,
+                timeout: 180
+            )
+            req.setValue("video/mp4, application/octet-stream, application/json", forHTTPHeaderField: "Accept")
+            req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
+            if http.statusCode == 429 {
+                let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
+                let headerRetry = Self.headerValue("Retry-After", in: http).flatMap(Int.init)
+                let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
+                let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
+                throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+            }
+            guard (200..<300).contains(http.statusCode), !data.isEmpty else {
+                let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
+                    ?? "Could not download video"
+                throw MeekerAPIError.httpError(http.statusCode, msg)
+            }
+            return (data, http)
+        }
+
+        let (firstData, firstHTTP) = try await fetchRange(start: 0, end: chunkSize - 1)
+        let fileName = Self.parseContentDispositionFilename(
+            Self.headerValue("Content-Disposition", in: firstHTTP),
+            defaultName: "meeker-video-overview.mp4"
         )
-        req.setValue("video/mp4, application/octet-stream, application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
-        if http.statusCode == 429 {
-            let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
-            let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-            let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
-            let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
-            throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+
+        if firstHTTP.statusCode != 206 {
+            return (data: firstData, fileName: fileName)
         }
-        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
-            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
-                ?? "Could not download video"
-            throw MeekerAPIError.httpError(http.statusCode, msg)
+
+        guard let firstRange = Self.headerValue("Content-Range", in: firstHTTP).flatMap(Self.parseContentRange) else {
+            return (data: firstData, fileName: fileName)
         }
-        let disposition = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
-        var fileName = "meeker-video-overview.mp4"
+
+        let totalBytes = firstRange.total
+        var combined = Data()
+        combined.reserveCapacity(min(totalBytes, 256 * 1024 * 1024))
+        combined.append(firstData)
+
+        var nextStart = firstRange.end + 1
+        while nextStart < totalBytes {
+            let rangeEnd = min(nextStart + chunkSize - 1, totalBytes - 1)
+            let (chunkData, chunkHTTP) = try await fetchRange(start: nextStart, end: rangeEnd)
+            if chunkHTTP.statusCode == 200 {
+                return (data: chunkData, fileName: fileName)
+            }
+            combined.append(chunkData)
+            if let chunkRange = Self.headerValue("Content-Range", in: chunkHTTP).flatMap(Self.parseContentRange) {
+                let nextCursor = chunkRange.end + 1
+                guard nextCursor > nextStart else { break }
+                nextStart = nextCursor
+            } else {
+                nextStart += chunkData.count
+            }
+        }
+
+        return (data: combined, fileName: fileName)
+    }
+
+    private static func headerValue(_ name: String, in response: HTTPURLResponse) -> String? {
+        if let direct = response.value(forHTTPHeaderField: name) {
+            return direct
+        }
+        let target = name.lowercased()
+        for (key, value) in response.allHeaderFields {
+            if String(describing: key).lowercased() == target {
+                return String(describing: value)
+            }
+        }
+        return nil
+    }
+
+    private static func parseContentRange(_ header: String) -> (start: Int, end: Int, total: Int)? {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes") else { return nil }
+        let rest = trimmed.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+        let slashParts = rest.split(separator: "/", maxSplits: 1)
+        guard slashParts.count == 2,
+              let total = Int(slashParts[1].trimmingCharacters(in: .whitespaces)),
+              total > 0 else {
+            return nil
+        }
+        let rangeParts = slashParts[0].split(separator: "-", maxSplits: 1)
+        guard rangeParts.count == 2,
+              let start = Int(rangeParts[0].trimmingCharacters(in: .whitespaces)),
+              let end = Int(rangeParts[1].trimmingCharacters(in: .whitespaces)),
+              start >= 0,
+              end >= start else {
+            return nil
+        }
+        return (start, end, total)
+    }
+
+    private static func parseContentDispositionFilename(_ disposition: String?, defaultName: String) -> String {
+        guard let disposition, !disposition.isEmpty else { return defaultName }
         if let range = disposition.range(of: #"filename="([^"]+)""#, options: .regularExpression) {
             let matched = String(disposition[range])
             let stripped = matched
                 .replacingOccurrences(of: "filename=\"", with: "")
                 .replacingOccurrences(of: "\"", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !stripped.isEmpty { fileName = stripped }
+            if !stripped.isEmpty { return stripped }
         }
-        return (data: data, fileName: fileName)
+        return defaultName
+    }
+
+    /// Surgically refines an existing Video Overview in-place (or into a new gallery variant) from voice/text instructions.
+    public func refineWhitePaperVideo(
+        reportId: String,
+        instructions: String,
+        mode: VideoProductionMode? = nil,
+        aspectRatio: VideoAspectRatio? = nil,
+        narrationFormat: VideoNarrationFormat? = nil,
+        burnCaptions: Bool? = nil,
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        sourceVariantId: String? = nil,
+        createNewVariant: Bool? = nil
+    ) async throws -> WhitePaperReport {
+        struct Req: Encodable {
+            let instructions: String
+            let mode: String?
+            let aspectRatio: String?
+            let narrationFormat: String?
+            let burnCaptions: Bool?
+            let style: String?
+            let visualTheme: String?
+            let sourceVariantId: String?
+            let createNewVariant: Bool?
+            let accessToken: String?
+        }
+        struct Res: Decodable { let report: WhitePaperReport }
+        let body = try JSONEncoder().encode(
+            Req(
+                instructions: instructions,
+                mode: mode?.rawValue,
+                aspectRatio: aspectRatio?.rawValue,
+                narrationFormat: narrationFormat?.rawValue,
+                burnCaptions: burnCaptions,
+                style: style?.rawValue,
+                visualTheme: cleanOptionalString(visualTheme),
+                sourceVariantId: cleanOptionalString(sourceVariantId),
+                createNewVariant: createNewVariant,
+                accessToken: sanitizedGoogleAccessToken
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/video/refine",
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try await perform(req, as: Res.self).report
     }
 
     /// Deletes a specific video gallery variant from a report and returns the updated `WhitePaperReport`.
@@ -1078,6 +1211,120 @@ public struct MeekerAPIClient: Sendable {
         }
         let req = try makeRequest(
             path: "/api/research/reports/\(encodePathSegment(reportId))/video/variants/\(encodePathSegment(variantId))",
+            method: "DELETE",
+            timeout: 30
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
+    // MARK: - Bring Your Own Sources (BYOS)
+
+    /// Ingests an external source (URL, YouTube video, PDF, image, pasted text, or Markdown)
+    /// into a new Meeker Research ActionItem + grounded WhitePaperReport.
+    public func ingestSource(
+        kind: UserSourceKind? = nil,
+        url: String? = nil,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        dataBase64: String? = nil,
+        text: String? = nil,
+        title: String? = nil,
+        instructions: String? = nil
+    ) async throws -> IngestSourceResponse {
+        struct Req: Encodable {
+            let kind: String?
+            let url: String?
+            let fileName: String?
+            let mimeType: String?
+            let dataBase64: String?
+            let text: String?
+            let title: String?
+            let instructions: String?
+        }
+        let nonEmptyText: String? = {
+            guard let raw = text, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            return raw
+        }()
+        let body = try JSONEncoder().encode(
+            Req(
+                kind: kind?.rawValue,
+                url: cleanOptionalString(url),
+                fileName: cleanOptionalString(fileName),
+                mimeType: cleanOptionalString(mimeType),
+                dataBase64: cleanOptionalString(dataBase64),
+                text: nonEmptyText,
+                title: cleanOptionalString(title),
+                instructions: cleanOptionalString(instructions)
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/sources/ingest",
+            method: "POST",
+            body: body,
+            timeout: 120
+        )
+        return try await perform(req, as: IngestSourceResponse.self)
+    }
+
+    /// Attaches an external source (URL, YouTube, PDF, image, text, or Markdown) to an existing WhitePaperReport.
+    public func attachSourceToReport(
+        reportId: String,
+        kind: UserSourceKind? = nil,
+        url: String? = nil,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        dataBase64: String? = nil,
+        text: String? = nil,
+        title: String? = nil
+    ) async throws -> AttachSourceResponse {
+        struct Req: Encodable {
+            let kind: String?
+            let url: String?
+            let fileName: String?
+            let mimeType: String?
+            let dataBase64: String?
+            let text: String?
+            let title: String?
+        }
+        let nonEmptyText: String? = {
+            guard let raw = text, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            return raw
+        }()
+        let body = try JSONEncoder().encode(
+            Req(
+                kind: kind?.rawValue,
+                url: cleanOptionalString(url),
+                fileName: cleanOptionalString(fileName),
+                mimeType: cleanOptionalString(mimeType),
+                dataBase64: cleanOptionalString(dataBase64),
+                text: nonEmptyText,
+                title: cleanOptionalString(title)
+            )
+        )
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/sources",
+            method: "POST",
+            body: body,
+            timeout: 120
+        )
+        return try await perform(req, as: AttachSourceResponse.self)
+    }
+
+    /// Deletes a user-attached source from a WhitePaperReport and returns the updated report.
+    public func deleteSourceFromReport(
+        reportId: String,
+        sourceId: String
+    ) async throws -> WhitePaperReport {
+        struct Res: Decodable {
+            let ok: Bool?
+            let report: WhitePaperReport
+        }
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/sources/\(encodePathSegment(sourceId))",
             method: "DELETE",
             timeout: 30
         )
@@ -1597,17 +1844,25 @@ public struct MeekerAPIClient: Sendable {
         ttlDays: Int = 14,
         includeSlidesLink: Bool = true,
         includeAudio: Bool = true,
+        includeVideo: Bool? = nil,
         regenerate: Bool = false
     ) async throws -> ReportShareLinkInfo {
         struct Req: Encodable {
             let ttlDays: Int
             let includeSlidesLink: Bool
             let includeAudio: Bool
+            let includeVideo: Bool?
             let regenerate: Bool
         }
         struct Res: Decodable { let shareLink: ReportShareLinkInfo }
         let body = try JSONEncoder().encode(
-            Req(ttlDays: ttlDays, includeSlidesLink: includeSlidesLink, includeAudio: includeAudio, regenerate: regenerate)
+            Req(
+                ttlDays: ttlDays,
+                includeSlidesLink: includeSlidesLink,
+                includeAudio: includeAudio,
+                includeVideo: includeVideo,
+                regenerate: regenerate
+            )
         )
         let req = try makeRequest(
             path: "/api/research/reports/\(encodePathSegment(reportId))/share",
@@ -1786,6 +2041,41 @@ public struct StandaloneVideoResponse: Codable, Sendable {
         self.ok = ok
         self.item = item
         self.report = report
+    }
+}
+
+public struct IngestSourceResponse: Codable, Sendable {
+    public let ok: Bool?
+    public let item: ActionItem
+    public let report: WhitePaperReport
+    public let source: UserSourceAttachment
+
+    public init(
+        ok: Bool? = true,
+        item: ActionItem,
+        report: WhitePaperReport,
+        source: UserSourceAttachment
+    ) {
+        self.ok = ok
+        self.item = item
+        self.report = report
+        self.source = source
+    }
+}
+
+public struct AttachSourceResponse: Codable, Sendable {
+    public let ok: Bool?
+    public let report: WhitePaperReport
+    public let source: UserSourceAttachment
+
+    public init(
+        ok: Bool? = true,
+        report: WhitePaperReport,
+        source: UserSourceAttachment
+    ) {
+        self.ok = ok
+        self.report = report
+        self.source = source
     }
 }
 

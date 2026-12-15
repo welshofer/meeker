@@ -1663,35 +1663,39 @@ export async function generateImageWithGoogleModel(
   prompt: string,
   preferredModel: string,
   aspectRatio: "16:9" | "4:3" | "3:4" | "1:1" = "16:9",
+  imageSize: "1K" | "2K" | "4K" = "2K",
 ): Promise<{ data: Buffer; mimeType: string; model: string }> {
   const candidates = [preferredModel, WHITEPAPER_IMAGE_FALLBACK_MODEL].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
+  const sizesToTry: Array<"1K" | "2K" | "4K"> = imageSize === "4K" ? ["4K", "2K"] : [imageSize];
   let lastErr: any;
   for (const model of candidates) {
-    try {
-      const res = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          responseModalities: ["IMAGE"],
-          imageConfig: {
-            aspectRatio,
-            imageSize: "2K",
-          },
-        },
-      });
-      const parts = res.candidates?.[0]?.content?.parts || [];
-      const img = parts.find((p: any) => p.inlineData?.data && p.inlineData?.mimeType?.startsWith("image/"));
-      if (img?.inlineData?.data) {
-        return {
-          data: Buffer.from(img.inlineData.data, "base64"),
-          mimeType: img.inlineData.mimeType || "image/png",
+    for (const size of sizesToTry) {
+      try {
+        const res = await ai.models.generateContent({
           model,
-        };
+          contents: prompt,
+          config: {
+            responseModalities: ["IMAGE"],
+            imageConfig: {
+              aspectRatio,
+              imageSize: size,
+            },
+          },
+        });
+        const parts = res.candidates?.[0]?.content?.parts || [];
+        const img = parts.find((p: any) => p.inlineData?.data && p.inlineData?.mimeType?.startsWith("image/"));
+        if (img?.inlineData?.data) {
+          return {
+            data: Buffer.from(img.inlineData.data, "base64"),
+            mimeType: img.inlineData.mimeType || "image/png",
+            model,
+          };
+        }
+        lastErr = new Error(`Model ${model} (${size}) returned no image data`);
+      } catch (err: any) {
+        lastErr = err;
+        console.warn(`[whitepaper] Image model ${model} (${size}) failed:`, String(err?.message || err).slice(0, 160));
       }
-      lastErr = new Error(`Model ${model} returned no image data`);
-    } catch (err: any) {
-      lastErr = err;
-      console.warn(`[whitepaper] Image model ${model} failed:`, String(err?.message || err).slice(0, 160));
     }
   }
   throw lastErr || new Error("Image generation failed");

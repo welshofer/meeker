@@ -1,12 +1,129 @@
-# Meeker — System Architecture & API Reference
+# Meeker — System Architecture & API Reference (v2.6.0)
 
-Meeker builds directly upon the clean multi-agent architecture introduced in [`milesLV/Scribant-Agent`](https://github.com/milesLV/Scribant-Agent) and extends it across four coordinated subsystems: (1) Streaming ADK Capture, (2) Bidirectional Gemini Live Voice/Vision + On-Device EventKit RPC, (3) Multi-Stage White Paper (5 Editorial Voices & Quality Gates) / Infographic Studio (`3:4` & `16:9`) / Presentation Narrative Engine v3 Google Slides / Audiobook & 2-Host Podcast Studios, and (4) Cross-Process Single-Source-of-Truth Sync.
+Meeker builds directly upon the clean multi-agent architecture introduced in [`milesLV/Scribant-Agent`](https://github.com/milesLV/Scribant-Agent) and extends it across five coordinated subsystems:
+1. **Streaming ADK Voice-to-Action Capture**
+2. **Bidirectional Gemini Live Voice/Vision (22 Non-Blocking Tools) + On-Device EventKit RPC**
+3. **Bring Your Own Sources (BYOS) Ingestion & 20-Theme Multi-Variant Creative Studios** (White Paper, Video Studio v2 Explainer + Veo 3.1 Hybrid, Infographic Studio, Narrative Engine v3 Google Slides, Themed Google Docs, Google Sheets, Audiobook & 2-Host Podcast)
+4. **Resiliency, Concurrency & Zero-Heap Streaming Infrastructure** (GCS `206` byte-range streaming, Firestore `.select(...)` + `ETag`, `StudioJobRegistry` + stale-job reaper + `SIGTERM` drain, `STUDIO_RENDER_SEMAPHORE`)
+5. **Cross-Process & Multi-Instance Single-Source-of-Truth Sync** (Firestore `onSnapshot` SSE bridge, iOS bounded LRU caches, POSIX `flock()`, monotonic tombstones)
 
 ---
 
-## 1. ADK Voice-to-Action Capture Pipeline
+## 1. End-to-End Platform Architecture & Service Inventory
 
-Inherited and evolved from `milesLV/Scribant-Agent`'s brilliant `@google/adk` design, every capture route (`/api/live` and `/api/analyze`) runs through one canonical `SequentialAgent` orchestrator (`cloud/src/agents/orchestrator.ts`):
+```mermaid
+flowchart TB
+    subgraph IOS["iOS 18+ Client (Swift 6 · iPhone / iPad / Duo Landscape)"]
+        APP["Meeker.app<br/>Capture · Today · Memory · Settings · BYOS Picker"]
+        LIVE["LiveCompanionEngine<br/>16kHz PCM · Proactive Camera · Auto-Reconnect · Ping Watchdog"]
+        STUDIO_UI["ResearchReportSheet<br/>White Paper · Video AVPlayer + Chapters · Lightbox · Slides · Docs · Sheets · Audio"]
+        CACHE["MeekerMediaCache & WhitePaperAssetCache<br/>Bounded NSCache + Off-Main-Thread LRU Disk Pruner"]
+        EK["EventKitBridge<br/>Calendar + Multi-List Apple Reminders"]
+        STORE["SharedStore (POSIX flock) + KeychainTokenStore"]
+        APP <--> STORE
+        APP <--> EK
+        LIVE <--> EK
+        APP --> STUDIO_UI
+        STUDIO_UI <--> CACHE
+        APP --> LIVE
+    end
+
+    subgraph CLOUD["Google Cloud Run (cloud/src/) — Express + TypeScript + @google/adk"]
+        ORCH["agents/orchestrator.ts<br/>SequentialAgent + ParallelAgent (NDJSON)"]
+        LIVESRV["services/live-companion.ts (/ws/live)<br/>Gemini 4 / 3.8 Live · 22 Tools + EventKit RPC"]
+        BYOS["services/source-ingestion.ts<br/>SSRF Guard · Magic Bytes · Gemini Multimodal Extract"]
+        THEMES["services/visual-themes.ts<br/>20 Light & Dark Themes · WCAG Tokens"]
+        WP["services/whitepaper.ts & whitepaper-extras.ts<br/>5 Voices · 3-Persona QA · Themed Docs · 2-Host Podcast"]
+        SLIDES["services/slides-studio.ts & narrative-engine.ts<br/>13 Arcs · 7x3 Personas · 15 Native Layouts · Vision QA"]
+        INFO["services/infographic-studio.ts<br/>3:4 & 16:9 · Multi-Variant (up to 12)"]
+        VIDEO["services/video-studio.ts<br/>Explainer Plates + Veo 3.1 Hybrid · mov_text + WebVTT"]
+        SHEETS["services/sheets-studio.ts<br/>Multi-Tab Workbooks · Live Formulas"]
+        RESIL["utils/resilience.ts<br/>StudioJobRegistry · Reaper · SIGTERM · STUDIO_RENDER_SEMAPHORE"]
+        SYNC["services/sync-events.ts (/api/events/stream)<br/>Multi-Instance Firestore onSnapshot SSE Bridge"]
+        SHARE["services/share-reader.ts (/r/:token)<br/>Zero-JS CSP Reader · HTML5 Video/Audio + WebVTT"]
+    end
+
+    subgraph GCP["Google Cloud, Vertex AI & Firebase"]
+        VERTEX["Vertex AI + Gemini Decisions API<br/>Gemini 3.8 Flash · 3.1 Pro · 4/3.8 Live · TTS · gemini-decision-1<br/>Veo 3.1 · Nano Banana 3 & Pro · Memory Bank"]
+        FS["Cloud Firestore + Firebase Auth<br/>users/{uid}/... · .select() Projection · _meta/sync_signal"]
+        GCS["Cloud Storage (RESEARCH_STORAGE_BUCKET)<br/>Zero-Heap 206 Byte-Range Media Streaming"]
+        GWS["Google Workspace<br/>Calendar · Tasks · Drive · Docs · Slides · Sheets"]
+    end
+
+    APP -- "HTTPS + NDJSON / ETag 304 / SSE" --> ORCH
+    APP -- "BYOS Upload / URL" --> BYOS
+    LIVE <-- "WebSocket (/ws/live)" --> LIVESRV
+    STUDIO_UI -- "Async 202 Jobs + 206 Media Stream" --> VIDEO
+    STUDIO_UI --> WP
+    STUDIO_UI --> SLIDES
+    STUDIO_UI --> INFO
+    STUDIO_UI --> SHEETS
+
+    THEMES -.-> SLIDES
+    THEMES -.-> INFO
+    THEMES -.-> VIDEO
+    THEMES -.-> WP
+    RESIL -.-> WP
+    RESIL -.-> SLIDES
+    RESIL -.-> INFO
+    RESIL -.-> VIDEO
+    RESIL -.-> SHEETS
+
+    BYOS --> VERTEX
+    ORCH --> VERTEX
+    LIVESRV --> VERTEX
+    WP --> VERTEX
+    SLIDES --> VERTEX
+    INFO --> VERTEX
+    VIDEO --> VERTEX
+    SHEETS --> VERTEX
+
+    WP --> FS
+    SLIDES --> FS
+    INFO --> FS
+    VIDEO --> FS
+    SHEETS --> FS
+    SYNC <--> FS
+    VIDEO --> GCS
+    WP --> GCS
+    INFO --> GCS
+    SHARE --> GCS
+
+    SLIDES --> GWS
+    WP --> GWS
+    INFO --> GWS
+    VIDEO --> GWS
+    SHEETS --> GWS
+```
+
+### Backend Service Inventory (`cloud/src/`)
+
+| Module | Responsibility |
+| :--- | :--- |
+| `agents/orchestrator.ts`, `agents.ts`, `skills.ts`, `transcriber.ts` | Canonical `@google/adk` `SequentialAgent` + `ParallelAgent` capture pipeline, disfluency guard, rolling summary, intent classifier, and `chrono-node` temporal resolver. |
+| `services/live-companion.ts` | Stateful `/ws/live` proxy for Gemini 4 Live / Vertex Gemini 3.8 Live with Proactive Video, **22 non-blocking tools**, and bidirectional On-Device EventKit RPC. |
+| `services/source-ingestion.ts` | **BYOS Source Ingestion Pipeline** — SSRF-guarded URL fetching, YouTube extraction, magic-byte validation for PDF/image uploads, and Gemini multimodal summarization/excerpting (`userSources`). |
+| `services/visual-themes.ts` | Canonical catalog of **20 curated light & dark Visual Themes** across 5 categories (`executive`, `editorial`, `technical`, `illustrated`, `dark`) powering Infographics, Slides, Google Docs, and Video Studio. |
+| `services/video-studio.ts` | **Video Studio v2** — Explainer 6-scene cutout plates (`rsvg-convert` + artwork-only Ken Burns) and Cinematic 5-segment Vertex AI **Veo 3.1** Hybrid with boomerang `xfade`, `-15 LUFS` mastering, `mov_text` + WebVTT captions, `VideoChapter` offsets, in-place refine, and `Meeker Videos` Drive backup. |
+| `services/whitepaper.ts` | Multi-stage White Paper Studio (Sub-Question Brief, 6 parallel grounded search tracks, 5 Editorial Voices, `checkWhitePaperContract`, 3-Persona Coherence Review, Hybrid Nano Banana + SVG Visual Studio, in-place refine). |
+| `services/whitepaper-extras.ts` | Full-Paper M4A Audiobook & **2-Host Podcast Studio** (6 styles, `scrubForSpokenAudio`, `ffmpeg` AAC encoding) + **Themed Google Docs Multi-Variant Export** (up to 12 variants + `Visual Assets` Drive folder). |
+| `services/narrative-engine.ts` & `services/slides-studio.ts` | **Presentation Narrative Engine v3** (13 arcs, 7×3 Personas/Goals, waterfill budgeting, `_paper_numbers` grounding, 6-dim editorial review, 5 critiques) + native editable Google Slides API v1 renderer (15 layouts, 20 themes, WCAG AA adaptation, dark-mode SVG charts, 2-pass Vision QA, up to 12 variants). |
+| `services/infographic-studio.ts` | Portrait `3:4` & Landscape `16:9` Infographic Studio with 20 Visual Themes, dark-canvas prompt guards, Nano Banana Pro rendering, in-place refine, multi-variant history (up to 12), and `Meeker Infographics` Drive backup. |
+| `services/sheets-studio.ts` | Multi-tab Executive Google Sheets Studio with grounded research, live Excel/Sheets formulas, formula-injection sanitization, `Meeker Sheets` filing, Drive HTML→Sheet fallback, and in-place refine. |
+| `services/chart-svg.ts` & `services/report-html.ts` & `services/brand-kit.ts` | Deterministic vector SVG charts (`bar`, `horizontalBar`, `line`, `donut`, `waterfall` with light/dark canvas matching), standalone styled HTML/PDF templates, and WCAG-checked Brand Kit palette/logo handling. |
+| `services/decisions.ts` | Opt-in calibrated **Gemini Decisions API (`gemini-decision-1`)** probability gates across 5 hot paths (Slides Vision QA, Source Authority Grading, Autonomy Consent Gate, Meeting Chunk Triage, Apple Reminders List Auto-Routing). |
+| `services/share-reader.ts` | Zero-JS (`script-src 'none'`) revocable 256-bit Shareable Web Reader (`/r/:token`) with HTML5 `<audio>`, HTML5 `<video>`, poster thumbnail, and WebVTT `<track>` captions. |
+| `services/meeting-studio.ts` | Real-Time Live Meeting Mode (bounded 25s diarized chunks, fast Decisions API chunk triage, live decisions/questions/actions, speaker renaming, Executive Minutes + Docs/Slides recap). |
+| `services/firebase.ts` | Authoritative `FirestoreStore` with `.select(...)` artifact field projection, dual storage backend (**zero-heap GCS byte-range streaming** via `RESEARCH_STORAGE_BUCKET` + 350 KB chunked Firestore fallback), and ephemeral slide media tokens. |
+| `services/sync-events.ts` | Tenant-isolated multi-device SSE hub (`/api/events/stream`) with **multi-instance Firestore `onSnapshot` sync bridge** (`users/{uid}/_meta/sync_signal`). |
+| `services/push-notifications.ts` & `services/workspace-tools.ts` & `services/memory.ts` & `services/adk-events.ts` | Native HTTP/2 Apple APNs ES256 + FCM push dispatch, Google Workspace Calendar/Tasks/Drive/Docs/Slides/Sheets adapters, Vertex AI Memory Bank + Firestore mirror, and live ADK event telemetry. |
+| `utils/resilience.ts` | Unified `withRetry` (transient HTTP/gRPC/network classification + jitter + timeout), `STUDIO_RENDER_SEMAPHORE`, `StudioJobRegistry`, `reapStaleStudioReport`/`reapStaleStudioJobsForItems`, and `interruptActiveStudioJobsOnShutdown` (`SIGTERM` drain). |
+
+---
+
+## 2. ADK Voice-to-Action Capture Pipeline
+
+Inherited and evolved from `milesLV/Scribant-Agent`'s `@google/adk` design, every capture route (`/api/live` and `/api/analyze`) runs through one canonical `SequentialAgent` orchestrator (`cloud/src/agents/orchestrator.ts`):
 
 ```mermaid
 flowchart LR
@@ -24,104 +141,189 @@ flowchart LR
 
 - **Why this works so well (credit to Scribant-Agent):**
   - Agents communicate cleanly through ADK session state (`outputKey`), allowing deterministic TypeScript passes (`correction_applier`, `plan_resolver`) to sit seamlessly between LLM calls.
-  - Streaming NDJSON lets the iOS app render proofread corrections within ~600ms while summary and intent extraction finish concurrently.
+  - Streaming NDJSON lets the iOS app render proofread corrections within ~600 ms while summary and intent extraction finish concurrently.
   - Per-stage retry handles transient Gemini rate limits without redoing completed stages.
 
 ---
 
-## 2. Bidirectional Gemini Live Voice/Vision + On-Device EventKit RPC
+## 3. Bidirectional Gemini Live Voice/Vision + On-Device EventKit RPC
 
-Meeker's Cloud Run server acts as a stateful authenticated proxy between the iPhone and Vertex AI / Gemini Live (`cloud/src/services/live-companion.ts`):
+Meeker's Cloud Run server acts as a stateful authenticated proxy between the iPhone and Gemini 4 Live (`v1beta` with `thinkingLevel` & `interactionStatus`) / Vertex AI `gemini-3.8-live` (`cloud/src/services/live-companion.ts`):
 
 ```mermaid
 sequenceDiagram
     participant iOS as iPhone (LiveCompanionEngine + EventKitBridge)
     participant CR as Cloud Run (/ws/live)
-    participant GL as Gemini Live (gemini-3.8-live)
+    participant GL as Gemini Live (Gemini 4 / 3.8 Live)
 
-    iOS->>CR: WebSocket connect + start (Firebase JWT, TZ, Apple Calendar & Reminders snapshot)
-    CR->>GL: Open Live session (system instruction: Today reminders + list directory + 20 NON_BLOCKING tools)
-    loop Real-Time Duplex Media
-        iOS->>CR: 16kHz PCM audio chunks + optional camera JPEG frames
+    iOS->>CR: WebSocket connect + start (Firebase JWT, TZ, Calendar & Reminders snapshot)
+    CR->>GL: Open Live session (Today reminders + list directory + 22 NON_BLOCKING tools)
+    loop Real-Time Duplex Media + Keepalive Ping Watchdog
+        iOS->>CR: 16kHz PCM audio chunks + optional Proactive Camera JPEG frames
         CR->>GL: Forward audio/video frames
         GL-->>CR: 24kHz PCM audio + input/output transcriptions
         CR-->>iOS: Stream audio (half-duplex echo gated) + transcript bubbles
     end
-    Note over iOS,GL: Example: "Add those recipe ingredients to my Trader Joe's grocery list"
-    GL->>CR: toolCall: create_apple_reminders(list_name: "Trader Joe's", items: [...])
+    Note over iOS,GL: Example: "Add those recipe ingredients to my Farmer's Market list"
+    GL->>CR: toolCall: create_apple_reminders(list_name: "Farmer's Market", items: [...])
     CR->>iOS: WS message: device_tool_request(callId, tool, args)
-    iOS->>iOS: EventKitBridge fuzzy-matches list & commits all items atomically via EKEventStore.commit()
+    iOS->>iOS: EventKitBridge fuzzy-matches list & commits atomically via EKEventStore.commit()
     iOS-->>CR: WS message: device_tool_response(callId, result)
-    CR-->>GL: toolResponse(status: "created", count: 8, listName: "Trader Joe’s")
-    GL-->>iOS: Speaks natural confirmation ("Added all 8 ingredients to Trader Joe's!")
+    CR-->>GL: toolResponse(status: "created", count: 8, listName: "Farmer’s Market")
+    GL-->>iOS: Speaks natural confirmation ("Added all 8 ingredients to Farmer's Market!")
 ```
 
 - **Cloud Run Session Affinity:** Deployed with `--session-affinity` and `--timeout=1800` so long-lived WebSocket connections stay pinned cleanly.
+- **Client-Side Connection & Audio Resiliency (`LiveCompanionEngine.swift`):**
+  - **Mid-Session Auto-Reconnect:** On unexpected socket closure, reconnects automatically using bounded exponential backoff (`[600, 1400, 3000, 5500]` ms) while refreshing auth headers and preserving active `cameraEnabled` state.
+  - **Ping Watchdog:** Sends periodic WebSocket pings and tears down dead half-open cellular sockets after 2 consecutive missed pings so reconnect fires immediately.
+  - **Hardware Route & Interruption Recovery:** Observes `.AVAudioEngineConfigurationChange` (Bluetooth/AirPods HFP sample-rate switches) and `AVAudioSession.interruptionNotification` (phone calls, Siri) to pause and cleanly restart `AVAudioEngine` without losing voice playback.
 - **Timezone Fidelity:** Apple Calendar events are snapshotted with explicit local RFC 3339 offsets (`TimeZone.current`), and `get_calendar_schedule` filters day boundaries in the user's exact IANA timezone — eliminating UTC midnight off-by-one bugs.
 
 ---
 
-## 3. White Paper, Infographic, Google Slides (Narrative Engine v3) & Audiobook/Podcast Pipelines
+## 4. Creative Studios & Pipelines (BYOS, 20 Themes, Video Studio v2, White Paper, Slides, Infographics, Audio)
 
-All long-running creative studios run as **non-blocking background cloud jobs** (`202 Accepted`) with persistent Firestore progress checkpoints, iOS background polling, and local push notifications:
+All long-running creative studios run as **non-blocking background cloud jobs** (`202 Accepted`) registered in `StudioJobRegistry`, gated by `STUDIO_RENDER_SEMAPHORE` where CPU/memory intensive, with persistent Firestore checkpoints, real-time SSE progress events, and push completion alerts:
 
 ```mermaid
 flowchart TB
+    BYOS["BYOS Sources (up to 10/report)<br/>URL · YouTube · PDF · Image · Text/MD"] --> STORE
     REQ["POST /api/research/:itemId/whitepaper"] --> PLAN["Stage 1: Editorial Architect<br/>Sub-Question Brief (3–7) + Disagreements + Thesis Outline"]
     PLAN --> SEARCH["Stage 2: 6 Parallel Grounded Search Tracks<br/>+ Redirect Resolution + Decisions API Authority Grading"]
     SEARCH --> WRITE["Stage 3: Gemini 3.1 Pro Lead Author<br/>5 Editorial Voices + Markdown + KPIs + Figure Contracts"]
-    WRITE --> QA["Stage 3.5: Mechanical Contract Gate (checkWhitePaperContract)<br/>+ Full-Context Coherence & 3-Persona Review (0–100 Score)"]
-    QA --> ART["Stage 4: Hybrid Visual Studio<br/>• Nano Banana 3: Cover, Infographics, Photos<br/>• Nano Banana Pro: Architecture Diagrams<br/>• chart-svg.ts: Exact Vector SVG Charts"]
-    ART --> STORE["Persist Report + Binary Blobs<br/>(350 KB Independent Chunks or GCS)"]
+    WRITE --> QA["Stage 3.5: checkWhitePaperContract<br/>+ 3-Persona Coherence Review (0–100 Score)"]
+    QA --> ART["Stage 4: Hybrid Visual Studio<br/>Nano Banana 3/Pro + Exact Vector SVG Charts"]
+    ART --> STORE["Persist Report + Binary Assets<br/>(GCS Byte-Range Bucket or 350 KB Firestore Chunks)"]
     STORE --> PREWARM["Stage 5: Pre-Warm Summary Audio (TTS)"]
 
-    STORE --> GDOC["POST .../google-doc<br/>rsvg-convert + ffmpeg → Native Google Doc + Drive Visuals"]
-    STORE --> GSLIDES["POST .../google-slides<br/>Narrative Engine v3 (13 Arcs · 7×3 Personas · Waterfill · _paper_numbers)<br/>→ 6-Dim Review → Native Slides API v1 + 2400px SVG + Vision QA"]
-    STORE --> INFO["POST .../infographic & POST /api/research/infographic<br/>Grounded Plan → Nano Banana Pro (3:4 / 16:9) → Meeker Infographics"]
+    THEMES["20 Curated Visual Themes<br/>(Light & Dark · WCAG Tokens)"] -.-> GDOC
+    THEMES -.-> GSLIDES
+    THEMES -.-> INFO
+    THEMES -.-> VIDEO
+
+    STORE --> GDOC["POST .../google-doc<br/>rsvg-convert + ffmpeg → Multi-Variant Themed Doc (up to 12)"]
+    STORE --> GSLIDES["POST .../google-slides & .../refine<br/>Narrative Engine v3 → Native Slides API v1 + Dark/Light SVG + Vision QA"]
+    STORE --> INFO["POST .../infographic & .../refine<br/>Grounded Plan → Nano Banana Pro (3:4 / 16:9 · up to 12 variants)"]
+    STORE --> VIDEO["POST .../video & .../refine<br/>Explainer Cutout Plates or Veo 3.1 Hybrid → 1080p MP4 + mov_text/VTT"]
     STORE --> AUDIO["POST .../audio<br/>Audiobook or 2-Host Podcast (6 Styles) · TTS Scrub → ffmpeg M4A"]
 ```
 
-### Presentation Narrative Engine v3 (`cloud/src/services/narrative-engine.ts` + `slides-studio.ts`)
+### 4.1 Video Studio v2 Pipeline (`cloud/src/services/video-studio.ts`)
+
+Transforms any White Paper, Research Brief, BYOS source bundle, or standalone query into a **1080p 30fps MP4** (`1920×1080` Landscape or `1080×1920` Portrait) across all **20 Visual Themes** and up to **6 saved `VideoVariant` renders** per report:
+
+```mermaid
+flowchart LR
+    IN["Report / Query + BYOS Sources<br/>Mode · Aspect · Narration · Theme"] --> SCRIPT["1. Storyboard & Dialogue Architect<br/>(Gemini 3.1 Pro · 6 Explainer Scenes or 5 Cinematic Segments)"]
+    SCRIPT --> TTS["2. Parallel Gemini 3.8 Flash TTS<br/>(2-Host Dialogue or Single Narrator · Strict Scrub)"]
+    SCRIPT --> VIS["3. Visual Asset Generation<br/>• Explainer: Nano Banana Pro + SVG Charts + rsvg-convert Cutout Plates<br/>• Cinematic: 3x Veo 3.1 Living Clips (Ken Burns fallback) + 2x SVG Data Plates"]
+    TTS --> COMP["4. STUDIO_RENDER_SEMAPHORE → ffmpeg Composition<br/>• Artwork-only Ken Burns inside evenodd cutout windows<br/>• Boomerang xfade for Veo >10.2s + Lower-Thirds<br/>• Uniform 30fps (timescale 30000) ffprobe xfade stitching"]
+    VIS --> COMP
+    COMP --> MASTER["5. Broadcast Mastering & Captions<br/>• loudnorm=I=-15:TP=-1.5:LRA=11<br/>• amix=inputs=2:duration=first:normalize=0 + alimiter=0.92<br/>• Native mov_text Soft CC + WebVTT Sidecar (+ optional burnCaptions)<br/>• VideoChapter Offsets + JPEG Poster"]
+    MASTER --> OUT["GCS / Firestore Blob Storage<br/>+ Optional 'Meeker Videos' Drive Backup"]
+```
+
+- **Explainer Mode (6-Scene Editorial Storyboard):**
+  - Renders themed editorial plates via **`rsvg-convert`** inside strict safe margins (`SAFE_MARGIN_X = 88`, `SAFE_MARGIN_TOP = 56`, `SAFE_MARGIN_BOTTOM = 150`).
+  - On artwork scenes, punches a 100% transparent rounded-rectangle cutout (`fill-rule="evenodd"`) in the SVG plate (`800×600` right-hand `4:3` window in `1920×1080` Landscape; `904×508` top `16:9` window in `1080×1920` Portrait). `ffmpeg` animates **only** the Nano Banana Pro image underneath via `zoompan` (`z='1+0.07*(on/totalFrames)'`) while the surrounding editorial chrome, typography, and KPI callouts remain 100% locked and jitter-free.
+  - Quantitative scenes embed exact theme-matched SVG data charts (`chart-svg.ts`) directly into the high-DPI plate.
+- **Cinematic Hybrid Mode (5-Segment Veo 3.1 Documentary/Keynote):**
+  - Interleaves **3 Vertex AI Veo 3.1 Fast living-motion scenes** (`veo-3.1-fast-generate-001`, fallback `veo-3.0-fast-generate-001`) animated from Nano Banana Pro keyframes with **2 crisp themed Scorecard & Frontier SVG data plates**.
+  - When a spoken narration segment exceeds the raw Veo clip length (`> 10.2s`), applies seamless reverse-mirror boomerang `xfade` timing (`fwd → rev` or `fwd → rev → fwd`) so there are **zero freeze frames**, overlaid with translucent upper-left lower-thirds.
+  - If any Veo call fails due to quota, safety filter, or regional availability, that individual segment falls back cleanly to smooth full-frame Ken Burns animation on its Nano Banana keyframe without failing the job.
+- **Exact Audio-Video Sync & Broadcast Mastering:**
+  - Measures every rendered clip via `ffprobe`, extends non-final clips by the exact `xfade` overlap (`XFADE_DURATION_SEC = 0.45s`), and stitches on a uniform `30 fps` / `30_000` timescale so audio and video never drift.
+  - Normalizes voiceover with `loudnorm=I=-15:TP=-1.5:LRA=11` (48 kHz stereo), mixes a subtle ambient audio bed using **`amix=inputs=2:duration=first:normalize=0`** (explicitly avoiding `ffmpeg`'s default `normalize=1` half-volume attenuation), and peaks through `alimiter=limit=0.92` before encoding `H.264` + `AAC 192k stereo` with `+faststart`.
+- **Toggleable Captions, WebVTT & Chapter Scrubbing:**
+  - Every video generates clause-aware caption cues embedded natively as a toggleable **`mov_text`** subtitle stream (`-c:s mov_text`) AND persisted as a **WebVTT sidecar** (`vttAssetId`) served at `/r/:token/video/captions.vtt`. Enabling `burnCaptions: true` additionally composites frosted-glass caption pills into the video frame.
+  - Computes cumulative scene boundary timestamps into `VideoChapter[]` (`index`, `title`, `kicker`, `startSeconds`, `endSeconds`) stored on the report and each `VideoVariant`, powering clickable chapter scrubbing in native iOS `AVPlayer`.
+- **In-Place Video Refine (`POST /api/research/reports/:reportId/video/refine`):** Revises an existing video's script, focus, production mode, aspect ratio, narration format, theme, or caption burn-in settings from text or Live Companion (`refine_video_overview`) and appends the refined render into `videoVariants` (capped at `MAX_VIDEO_VARIANTS = 6`).
+
+### 4.2 BYOS Source Ingestion Pipeline (`cloud/src/services/source-ingestion.ts`)
+
+Allows users to attach up to **10 custom sources per report** (`UserSourceKind`: `url` | `youtube` | `pdf` | `image` | `text` | `markdown`) from `Today +` or inside `ResearchReportSheet`:
+
+```mermaid
+flowchart LR
+    RAW["User Input<br/>URL · YouTube · PDF · Image · Text/MD"] --> GATE{"Security & Validation Gate"}
+    GATE -- "URL / YouTube" --> SSRF["SSRF Guard<br/>Scheme check · DNS A/AAAA resolution<br/>Reject RFC1918 / loopback / link-local / metadata<br/>Re-validate every redirect hop · Byte cap"]
+    GATE -- "PDF / Image" --> MAGIC["Magic-Byte Verification<br/>Inspect binary header (%PDF-, PNG, JPEG, WebP, HEIC)<br/>Enforce decoded size ceiling"]
+    GATE -- "Text / Markdown" --> SAN["UTF-8 Normalization & Length Bounds"]
+    SSRF --> EXTRACT["Gemini Multimodal & Text Extraction<br/>Title · Summary · Key Points · Clean Excerpt · Word Count"]
+    MAGIC --> EXTRACT
+    SAN --> EXTRACT
+    EXTRACT --> ATTACH["Persist UserSourceAttachment<br/>users/{uid}/researchReports/{reportId}.userSources (max 10)<br/>+ Sync userSourceCount on ActionItem"]
+    ATTACH --> SYNTH["High-Priority Grounding Context for<br/>White Paper · Slides · Sheets · Infographic · Audio · Video"]
+```
+
+- **SSRF Defense-in-Depth:** Validates URL protocol (`http:`/`https:` only, no embedded credentials), resolves hostnames via DNS prior to socket fetch, rejects all private/reserved IPv4 & IPv6 ranges (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` metadata, `::1`, `fc00::/7`, `fe80::/10`, IPv4-mapped IPv6), and manually follows redirects with strict hop & response-size caps so redirect-based SSRF bypasses are impossible.
+- **Magic-Byte File Verification:** Never trusts client-declared MIME types alone — verifies binary file headers (`%PDF-`, PNG `\x89PNG`, JPEG `\xFF\xD8\xFF`, WebP `RIFF...WEBP`, HEIC `ftyp`) before passing bytes to Gemini multimodal extraction.
+- **Structured Normalization:** Returns a normalized `UserSourceAttachment` (`id`, `kind`, `title`, `url`/`fileName`/`mimeType`, `summary`, `keyPoints`, `extractedExcerpt`, `wordCount`, `byteSize`, `addedAt`) that can be previewed on iOS, attached to any report (`POST /api/research/reports/:reportId/sources`), or removed cleanly (`DELETE /api/research/reports/:reportId/sources/:sourceId`).
+
+### 4.3 20 Curated Visual Themes & Multi-Variant Rendering (`cloud/src/services/visual-themes.ts`)
+
+- Defines `VISUAL_THEMES` (20 light & dark design systems across `executive`, `editorial`, `technical`, `illustrated`, `dark`), each exporting exact surface/canvas/accent/secondary/ink hex tokens, font pairings (`displayFont`, `bodyFont`, `monoFont`, `docsFontFamily`), `isDark` flag, `infographicDirection`, `slidesArtDirection`, and `docsStyleLabel`.
+- **WCAG AA Contrast Adaptation & Dark-Mode Charts:** `slides-studio.ts` evaluates `contrastRatio` and `contrastingInkForRgb` for badges, pills, table headers, and dark-theme canvases, and passes `canvasBgHex` + dark palette tokens into `chart-svg.ts` so vector charts blend seamlessly onto dark slides (e.g., *Vintage Blueprint*, *Compiler's Canvas*, *Eclipse Dark*, *Cyber-Galactic*, *Noir Editorial*, *Vesper Plum & Gold*).
+- **Multi-Variant Galleries:** Each creative studio preserves rolling variant histories on `WhitePaperReport` (`infographicVariants` ≤ 12, `slidesVariants` ≤ 12, `googleDocVariants` ≤ 12, `videoVariants` ≤ 6) with corresponding summary counters on `ActionItemRecord`.
+
+### 4.4 Presentation Narrative Engine v3 (`cloud/src/services/narrative-engine.ts` + `slides-studio.ts`)
 - **13 Canonical Narrative Arcs (`CANONICAL_ARCS`):** Automatic LLM arc selection + deterministic beat allocation (`allocateBeatCounts`, `assignBeatsToSlides`) across `Learning Journey`, `Data Storytelling`, `Problem–Solution`, `What Is → What Could Be`, `The Reveal`, `Case Study`, `PARL`, `Roadmap / Future-State`, `Conflict–Struggle–Resolution`, `Converging Ideas`, `Three-Act`, `Hero's Journey`, and `Hero's Journey for Change`.
 - **7 Audience Personas × 3 Goals:** `AUDIENCE_PERSONAS` (`executives`, `investors`, `government`, `customers`, `colleagues`, `students_educators`, `technical_experts`) crossed with `GOAL_PROFILES` (`inform`, `persuade`, `inspire`) govern vocabulary, assumed concepts, intensity curves, and copy discipline.
 - **Budgeting, Grounding & Normalization:** `waterfillMarkdownSections` budgets long source papers proportionally so late sections are never clipped; `extractPaperNumbers` / `findUngroundedSlideNumbers` (`_paper_numbers`) checks projected figures against source statistics; `detectAudienceCopyLeaks` blocks internal production phrasing; and `enforceLayoutVarietyAndNormalize` enforces layout variety, density caps, and KPI promotion.
 - **6-Dimension Editorial Review & Surgical Patching:** Audits the storyboard across `EDITORIAL_DIMENSIONS` (`briefFit`, `story`, `substance`, `economy`, `visualPlan`, `delivery`) and applies targeted `slideIndex` patches while preserving **100% native editable Google Slides API layouts + 2400px SVG vector charts + selective Nano Banana artwork** (never full-slide rasterization).
 - **5 One-Tap Narrative Critique Presets (`critiqueWhitePaperSlides`):** `POST /api/research/reports/:reportId/google-slides/critique` runs deterministic timing/grounding/copy-leak checks plus targeted Gemini critique across `counter_narrative` (*Stress-Test Objections*), `throughline` (*Throughline Check*), `belief_shift` (*Belief-Shift Map*), `cold_open` (*Sharper Cold Open*), and `timing` (*Speaking Timing*), returning a ready-to-apply refinement prompt.
 
-### White Paper Quality Gates & 5 Editorial Voices (`cloud/src/services/whitepaper.ts`)
-- **Sub-Question Brief & 5 Voices:** `planResearch` generates 3–7 `subQuestions`, 2–3 `expectedDisagreements`, and a thesis-per-section outline (`sectionSpecs`). `authorWhitePaper` writes in the selected `EDITORIAL_VOICES` profile (`briefer`, `operator`, `analyst`, `scholar`, `narrator`).
-- **Contract Gate & 3-Persona Review:** `checkWhitePaperContract` computes paragraph-level citation coverage, flags out-of-range `[N]` citations, catches placeholders, and verifies figure anchors. `coherenceAndReviewWhitePaper` runs a full-context review across **Domain Expert**, **Skeptical Reader**, and **Senior Editor** personas and computes `computeWhitePaperQualityScore` (0–100) alongside live citation coverage %.
+### 4.5 White Paper Quality Gates, 2-Host Podcast & Infographic Studios
+- **White Paper Quality Gates (`whitepaper.ts`):** `planResearch` generates 3–7 `subQuestions`, 2–3 `expectedDisagreements`, and a thesis-per-section outline (`sectionSpecs`). `authorWhitePaper` writes in the selected `EDITORIAL_VOICES` profile (`briefer`, `operator`, `analyst`, `scholar`, `narrator`). `checkWhitePaperContract` enforces paragraph-level citation coverage, catches out-of-range `[N]` references and placeholders, and verifies figure anchors; `coherenceAndReviewWhitePaper` evaluates the full paper across **Domain Expert**, **Skeptical Reader**, and **Senior Editor** personas (`computeWhitePaperQualityScore` 0–100).
+- **2-Host Podcast Studio (`whitepaper-extras.ts`):** `startFullWhitePaperAudioJob` supports both single-voice `audiobook` and two-voice `podcast` formats (`Host` + `pickContrastingCohostVoice`) across 6 `PodcastStyle` modes (`conversational`, `educational`, `interview`, `storytelling`, `debate`, `newscast`), passing every turn/chunk through `scrubForSpokenAudio` before parallel Gemini 3.8 Flash TTS synthesis and `ffmpeg` M4A stitching under `STUDIO_RENDER_SEMAPHORE`.
+- **Infographic Studio (`infographic-studio.ts`):** `startWhitePaperInfographic`, `startStandaloneInfographic`, and `refineWhitePaperInfographic` run grounded structured planning (`planInfographic` + `normalizeInfographicPlan`), dark-canvas palette enforcement (`enforceDarkCanvasText`), and high-resolution **Nano Banana Pro** rendering in **Portrait (`3:4`)** or **Landscape (`16:9`)** across all 20 Visual Themes, storing up to 12 `InfographicVariant` items with optional non-fatal Drive filing into **`Meeker Infographics`**.
+- **Google Slides Ephemeral Image Ingestion:** To stay **100% multi-instance safe on Cloud Run** without ever making Drive files public, `slides-studio.ts` saves each visual under `users/{uid}/researchReports/{reportId}/assets/{assetId}`, mints a 256-bit random token in Firestore (`ephemeral_slide_media/{token}`, 15-min TTL), passes `https://<your-cloud-run-url>/api/slides/media/:token` to Google Slides `createImage`, and immediately deletes every token in its `finally` block.
 
-### 2-Host Podcast Studio (`cloud/src/services/whitepaper-extras.ts`)
-- `startFullWhitePaperAudioJob` supports both single-voice `audiobook` and two-voice `podcast` formats (`Host` + contrasting Gemini TTS `Cohost` via `pickContrastingCohostVoice`) across 6 `PodcastStyle` modes (`conversational`, `educational`, `interview`, `storytelling`, `debate`, `newscast`), passing every turn/chunk through `scrubForSpokenAudio` to strip Markdown, URLs, `[N]` citations, LaTeX, and stage directions before parallel TTS synthesis and `ffmpeg` M4A stitching.
-
-### Infographic Studio (`cloud/src/services/infographic-studio.ts`)
-- `startWhitePaperInfographic`, `startStandaloneInfographic`, and `refineWhitePaperInfographic` run grounded structured planning (`planInfographic` + `normalizeInfographicPlan`) and high-resolution **Nano Banana Pro** rendering (`renderInfographicImage`) in **Portrait (`3:4`)** or **Landscape (`16:9`)** aspect ratios, with optional non-fatal Drive filing into **`Meeker Infographics`** and full in-place refinement/orientation switching.
-
-### How Google Slides API v1 Ingests Images Securely
-Google Slides API `createImage` requires Google's backend to fetch each image over HTTPS during `batchUpdate` without user OAuth headers. To stay **100% multi-instance safe on Cloud Run** without ever making Drive files public:
-1. Each slide visual (Nano Banana 3/Pro or 1800px rasterized SVG chart) is saved under `users/{uid}/researchReports/{reportId}/assets/{assetId}`.
-2. `slides-studio.ts` mints a 256-bit cryptographically random token in Firestore (`ephemeral_slide_media/{token}`) with a 15-minute TTL.
-3. Google Slides' image fetcher calls `GET /api/slides/media/:token` (unauthenticated read-only route validated strictly against `/^[a-f0-9]{48}$/` and `expiresAt > Date.now()`), ingests the image bytes permanently into Google's presentation storage, and `slides-studio.ts` immediately deletes every token in its `finally` block.
-
-### Calibrated Decision Layer (`cloud/src/services/decisions.ts`)
+### 4.6 Calibrated Decision Layer (`cloud/src/services/decisions.ts`)
 When `GEMINI_API_KEY` is configured (opt-in; zero client changes required), Meeker uses the **Gemini Decisions API (`gemini-decision-1`)** over `@google/genai` (`vertexai: false, apiVersion: "v1beta"`) for zero-output-token calibrated probability gates across five server-side hot paths (all emitting live `author: "decisions_api"` telemetry into **Settings → ADK Event Stream**):
 1. **Multimodal Google Slides Vision QA (`evaluateSlideThumbnailsWithDecisions`):** Runs 6 parallel binary/choice/rubric questions per high-res slide thumbnail (`has_text_overflow`, `has_element_collision`, `has_visual_crop_issue`, `has_contrast_issue`, `recommended_fix`, `polish_score 0..4`) to drive deterministic `batchUpdate` geometry patches.
-2. **Single-Pass White Paper & Sheets Source Grading (`gradeResearchSourcesWithDecisions`):** Grades up to 32 candidate citations in one call (`authority 0..3`, `relevance 0..3`, `is_stale_or_fluff`) to drop low-authority/SEO links before Lead Author or Sheets Workbook synthesis.
+2. **Single-Pass White Paper & Sheets Source Grading (`gradeResearchSourcesWithDecisions`):** Grades up to 32 candidate citations in one call (`authority 0..3`, `relevance 0..3`, `is_stale_or_fluff`) to drop low-authority/SEO links before Lead Author, Sheets, or Video synthesis.
 3. **Autonomy Consent Gate (`evaluateAutonomyGateWithDecisions`):** Distinguishes explicit commands from ambient speech or STT artifacts before auto-executing under `Consent` mode.
 4. **Live Meeting Chunk Triage (`triageMeetingChunkWithDecisions`):** Skips heavy generative extraction on small-talk/filler 25-second chunks while flagging decisions, action items, and open questions in ~250 ms.
 5. **Apple Reminders List Auto-Routing (`routeReminderListWithDecisions`):** Matches captured tasks against your real on-device Apple Reminders lists (e.g., routing grocery items to your grocery list when confidence ≥ 65%) and stores `suggestedReminderListId` / `suggestedReminderListName` on the task.
 
 When `GEMINI_API_KEY` is omitted, every call falls back cleanly to Vertex AI / deterministic heuristics. Validate end-to-end live accuracy locally with `cd cloud && npm run bench:decisions`.
 
-### How Large Audiobooks Avoid Firestore Limits
-`FirestoreStore.saveWhitePaperAssetBlob` (`cloud/src/services/firebase.ts`) supports:
-1. **Optional Private GCS Bucket (`RESEARCH_STORAGE_BUCKET`):** Streams directly to Google Cloud Storage with a 250-byte Firestore metadata pointer.
-2. **Default Zero-Config Firestore Chunked Storage:** Splits binaries into **350 KB chunks** written via bounded-concurrency **independent single-document `set()` calls** (never multi-document `WriteBatch` transactions, making `3 INVALID_ARGUMENT: datastore transaction or write too big` impossible) and reads them back in paginated 16-chunk pages.
-
 ---
 
-## 4. Single-Source-of-Truth iOS + Widget + Cloud Sync
+## 5. Resiliency, Zero-Heap Streaming & Multi-Instance Sync Architecture
+
+### 5.1 Zero-Heap GCS Byte-Range Streaming (`206 Partial Content`)
+`FirestoreStore` (`cloud/src/services/firebase.ts`) supports two binary storage backends seamlessly:
+1. **Private Google Cloud Storage Bucket (`RESEARCH_STORAGE_BUCKET`):** Stores MP4 videos, M4A audiobooks/podcasts, and high-res visual assets in GCS with a tiny Firestore metadata pointer, returning a `WhitePaperAssetStreamDescriptor` with a lazy `createReadStream(range?: { start?: number; end?: number })`. In `cloud/src/server.ts`, the range helper sets `Accept-Ranges: bytes`, validates `Range` headers (`416 Range Not Satisfiable` on invalid bounds), responds with `206 Partial Content` + `Content-Range`, and pipes `file.createReadStream({ start, end })` directly to Express `res` — delivering seekable 1080p video and audio with **zero Node.js heap buffering**.
+2. **Default Zero-Config Firestore Chunked Storage:** When `RESEARCH_STORAGE_BUCKET` is unset, splits binaries into **350 KB chunks** written via bounded-concurrency **independent single-document `set()` calls** (never multi-document `WriteBatch` transactions, making `3 INVALID_ARGUMENT: datastore transaction or write too big` impossible) and reads them back in paginated batches (`planChunkBatchRanges`).
+
+### 5.2 Firestore `.select(...)` Field Projection & HTTP `ETag` (`304 Not Modified`)
+- **`GET /api/actions` Hydration:** Hydrates associated research report statuses and variant counts using Firestore `.select(...ARTIFACT_SUMMARY_FIELDS)`, explicitly excluding multi-kilobyte `markdown`, `abstract`, `sources`, and `assets` payloads (~90% smaller Firestore reads and memory footprint).
+- **Weak `ETag` Caching:** Computes a SHA-256 weak ETag (`W/"<20-char-base64url>"`) on `/api/actions` and `/r/:token` responses, returning `304 Not Modified` with zero body bytes whenever `If-None-Match` matches.
+
+### 5.3 Studio Resiliency (`cloud/src/utils/resilience.ts`)
+- **`STUDIO_RENDER_SEMAPHORE`:** `AsyncSemaphore` (configured via `STUDIO_RENDER_CONCURRENCY`, default `2`, clamped `1..6`) queues heavy `ffmpeg`, `rsvg-convert`, and Nano Banana rendering tasks across Video, Audio, and Infographic studios so concurrent renders never trigger Cloud Run OOM kills. Live semaphore depth (`active`, `queued`, `maxConcurrent`) is reported in `GET /healthz`.
+- **`StudioJobRegistry` & Stale-Job Reaper:** Every background studio job (`whitepaper`, `slides`, `sheet`, `infographic`, `video`, `audio`) registers via `registerStudioJob(...)` and bumps `touch()` on stage checkpoints. On reads, `reapStaleStudioReport` and `reapStaleStudioJobsForItems` inspect active jobs older than `DEFAULT_STALE_JOB_MS` (`12 min`) or `DEFAULT_CINEMATIC_STALE_JOB_MS` (`20 min` for Veo 3.1 Cinematic renders) that are NOT running locally (`!isStudioJobActiveLocally`), transitioning orphaned jobs cleanly to `failed` with `"Interrupted by server restart — tap Retry"`.
+- **Graceful `SIGTERM` / `SIGINT` Shutdown Drain:** On Cloud Run container shutdown (`server.ts`), `gracefulShutdown` invokes `interruptActiveStudioJobsOnShutdown(store, 4_500)` to mark all locally active jobs interrupted for 1-tap retry, detaches the Firestore SSE bridge, sends WebSocket close `1001` to active `/ws/live` clients, and closes the HTTP listener cleanly inside Cloud Run's termination grace window.
+- **Unified `withRetry`:** Classifies retryable HTTP (`408`, `429`, `500`, `502`, `503`, `504`), gRPC (`DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `ABORTED`, `INTERNAL`, `UNAVAILABLE`), and socket errors while failing fast on `4xx` / non-retryable gRPC codes, applying exponential backoff with jitter, `Retry-After` parsing, and optional per-attempt timeouts.
+
+### 5.4 Multi-Instance Firestore `onSnapshot` SSE Sync Bridge (`cloud/src/services/sync-events.ts`)
+
+```mermaid
+flowchart LR
+    DEV1["iPhone (SSE Connected)<br/>Cloud Run Instance A"] <--> HUBA["UserSyncEventHub A<br/>SYNC_INSTANCE_ID = meeker-rev-a"]
+    HUBA -- "Mutation emits local SSE<br/>+ writes tiny pointer" --> SIG["Firestore Doc<br/>users/{uid}/_meta/sync_signal"]
+    SIG -- "onSnapshot (< 200 ms)<br/>(ignores self instanceId)" --> HUBB["UserSyncEventHub B<br/>SYNC_INSTANCE_ID = meeker-rev-b"]
+    HUBB -- "Serialized per-user hydration<br/>+ SSE fan-out" --> DEV2["iPad (SSE Connected)<br/>Cloud Run Instance B"]
+```
+
+- Every Cloud Run instance stamps a unique `SYNC_INSTANCE_ID`. Local mutations deliver instantaneously to local `/api/events/stream` listeners AND write a tiny signal document (`{ instanceId, type, targetId, ts, seq }`) to `users/{uid}/_meta/sync_signal`.
+- Remote instances holding open SSE connections for that `uid` observe the signal via `onSnapshot`, discard self-originated signals, deduplicate by signal key, serialize per-user hydrations (`remoteQueues`) so delete signals never overtake in-flight upserts, and fan out the hydrated payload to connected clients in `< 200 ms`.
+- **iOS SSE-First Adaptive Polling (`MeekerAppModel.swift`):** While `isLiveSyncStreamConnected` is true, job polling tasks back off to `15s` safety intervals (`adaptivePollInterval`), snapping immediately to `2.5–3s` fallback polling if SSE drops.
+
+### 5.5 Single-Source-of-Truth iOS + Widget Sync & Bounded LRU Media Caches
 
 ```mermaid
 flowchart LR
@@ -129,6 +331,7 @@ flowchart LR
     WID["MeekerWidgets.appex"] -- "POSIX flock() + stateVersion" --> AG
     APP <--> KC["Shared Keychain Access Group<br/>(Firebase + Google OAuth Tokens)"]
     WID <--> KC
+    APP <--> CACHE["MeekerMediaCache & WhitePaperAssetCache<br/>Bounded NSCache + LRU Disk Budgets"]
     AG -- "OfflineMutationQueue<br/>(coalesced create/update/complete/dismiss)" --> API["Cloud Run API"]
     API <--> FS["Cloud Firestore<br/>(Authoritative Remote State)"]
     FS -- "ActionSyncMerger (authoritativeRemote: true)<br/>Monotonic .dismissed Tombstones" --> APP
@@ -136,55 +339,72 @@ flowchart LR
 
 - **Monotonic Deletion Tombstones:** Once an item is dismissed/deleted locally or remotely, `ActionSyncMerger` treats `.dismissed` as terminal regardless of clock skew, and `computeDivergentMutationsToPush` pushes any local mutations back upstream before reconciling.
 - **No Dual-Cache Drift:** EventKit owns Apple Reminders (`model.appleReminders`); Firestore owns Meeker cloud actions (`model.actionItems`); they link cleanly by `appleEventId` and deduplicate in the UI without copying raw Apple Reminders into Firestore.
+- **Bounded iOS Media Caches (`MeekerMediaCache.swift` & `WhitePaperAssetCache.swift`):**
+  - `BoundedDataCache` wraps `NSCache` with explicit cost/count caps and auto-evicts on `UIApplication.didReceiveMemoryWarningNotification`. `WhitePaperAssetCache` caps in-memory reports at `40` and asset payloads at `48 MB` / `80` items while keeping SwiftUI `View.body` lookups 0 ms off disk.
+  - `MeekerMediaCache` runs off-main-thread LRU disk eviction on a serial `.utility` queue (throttled per directory to at most once every 30 s with trailing coalescing and 80% target headroom) across `MeekerVideos` (`250 MB`), `MeekerAudio` (`120 MB`), `meeker-whitepapers` (`80 MB`), `MeekerInfographics` (`60 MB`), and `MeekerVideoThumbs` (`40 MB`).
 
 ---
 
-## 5. REST & WebSocket API Reference
+## 6. REST & WebSocket API Reference
 
-All `/api/*` endpoints (except `/healthz`, `/api/health`, `/api/config`, `/api/openapi.json`, `/api/slides/media/:token`, `/api/cron/proactive-briefings`, and public share reader routes `/r/:token` + `/r/:token/audio`) require `Authorization: Bearer <firebase-id-token>` (unless `ALLOW_SANDBOX_AUTH=true` in local dev) and accept an optional `X-Meeker-Workspace-Token: <google-oauth-access-token>` header. Responses ≥ 1 KB are transparently gzip-compressed (`Content-Encoding: gzip`) via Node's built-in `zlib`, and every response carries HSTS and security hardening headers.
+All `/api/*` endpoints — **except** `/healthz`, `/api/health`, `/api/config`, `/api/openapi.json`, `/api/visual-themes`, `/api/slides/media/:token`, `/api/cron/proactive-briefings`, and public share reader routes (`/r/:token`, `/r/:token/audio`, `/r/:token/video`, `/r/:token/video/thumb`, `/r/:token/video/captions.vtt`) — require `Authorization: Bearer <firebase-id-token>` (unless `ALLOW_SANDBOX_AUTH=true` in local dev) and accept an optional `X-Meeker-Workspace-Token: <google-oauth-access-token>` header. Responses ≥ 1 KB are transparently gzip-compressed (`Content-Encoding: gzip`) via Node's built-in `zlib`, and every response carries HSTS and security hardening headers.
 
 | Method & Path | Purpose |
 | :--- | :--- |
-| `GET /healthz`, `GET /api/health` | Liveness, version (`2.3.0`), model config, `decisionsApiEnabled`, `apnsConfigured`, Firestore readiness, memory RSS & uptime. |
-| `GET /api/config` | Public runtime config (active models, voice list, `decisionsApiEnabled`, `apnsConfigured`, Memory Bank ID, OAuth client ID). |
-| `GET /api/events/stream` | Authenticated per-user **Real-Time Multi-Device SSE Sync** stream pushing `< 200 ms` `action_upsert`, `action_delete`, `report_update`, `session_upsert`, `session_delete`, and `preferences_update` events across all foregrounded iOS/iPadOS devices. |
+| `GET /healthz`, `GET /api/health` | Liveness, version (`2.6.0`), `instanceId`, storage backend (`gcs` / `firestore_chunked`), `activeJobs` + `renderSemaphore` depth, `decisionsApiEnabled`, `apnsConfigured`, Firestore readiness, memory RSS & uptime. |
+| `GET /api/config` | Public runtime config (active models including Veo 3.1, voice list, `decisionsApiEnabled`, `apnsConfigured`, Memory Bank ID, OAuth client ID). |
+| `GET /api/visual-themes` | Public catalog of all **20 curated light & dark Visual Themes** across 5 categories (`executive`, `editorial`, `technical`, `illustrated`, `dark`) with palette, typography, and art-direction summaries. |
+| `GET /api/events/stream` | Authenticated per-user **Real-Time Multi-Device SSE Sync** stream (bridged across Cloud Run instances via Firestore `onSnapshot`) pushing `< 200 ms` `action_upsert`, `action_delete`, `report_update`, `session_upsert`, `session_delete`, and `preferences_update` events. |
 | `GET /api/openapi.json` | Machine-readable OpenAPI 3.1 specification. |
 | `POST /api/live` | Streaming NDJSON capture (`proof` → `summary` → `plan` + optional edit reconciliation). |
 | `POST /api/analyze` | Finalize session transcript, extract actions, archive to Firestore & Memory Bank. |
-| `POST /api/stt/transcribe` | Cloud Speech / Gemini audio transcription fallback (WAV/M4A with MIME & size bounds). |
+| `POST /api/transcribe-audio`, `POST /api/transcribe-correct` | Cloud Speech / Gemini audio transcription fallback (WAV/M4A with MIME & size bounds) and standalone disfluency-safe proofreading. |
 | `POST /api/tts/speak` | Synthesize clean zero-prompt-leak WAV speech via Gemini 3.8 Flash TTS. |
-| `GET /api/sessions`, `PATCH /api/sessions/:id`, `DELETE /api/sessions/:id` | List, rename/edit transcript, or cascade-delete captured sessions. |
-| `GET /api/actions`, `POST /api/actions`, `PATCH /api/actions/:id`, `DELETE /api/actions/:id` | Full CRUD on Calendar Events, Tasks, and Research items. |
-| `POST /api/actions/:id/approve`, `POST /api/actions/:id/complete`, `POST /api/actions/:id/undo` | Execute, complete, or roll back Google Workspace actions (Calendar/Tasks/Drive). |
-| `POST /api/actions/:id/research` | Run grounded Google Search (`brief` / `deep` / `compare`). |
-| `POST /api/research/:itemId/whitepaper` | Start async Publication White Paper Studio job (`202 Accepted`, optional `editorialVoice`, Sub-Question Brief, contract gate & 3-Persona Coherence Review). |
-| `GET /api/research/reports/:reportId` | Fetch white paper status, progress, markdown, sources, assets, Docs/Slides/Audio metadata. |
-| `GET /api/research/reports/:reportId/assets/:assetId` | Download visual asset (SVG/PNG/JPEG) or full-paper M4A audiobook (`audio-full`). |
+| `GET /api/sessions`, `GET /api/sessions/:id`, `PATCH /api/sessions/:id`, `DELETE /api/sessions/:id` | List, fetch, rename/edit transcript, or cascade-delete captured sessions. |
+| `GET /api/actions`, `GET /api/actions/:id`, `POST /api/actions`, `PATCH /api/actions/:id`, `DELETE /api/actions/:id` | Full CRUD on Calendar Events, Tasks, and Research items (`GET /api/actions` uses Firestore `.select(...)` artifact projection + weak `ETag` `304 Not Modified` + automatic stale-job reaping). |
+| `POST /api/actions/:id/approve`, `POST /api/actions/:id/complete`, `POST /api/actions/:id/undo`, `POST /api/execute` | Execute, complete, or roll back Google Workspace actions (Calendar/Tasks/Drive). |
+| `POST /api/search` | Run standalone grounded Google Search (`brief` / `deep` / `compare`). |
+| `POST /api/sources/ingest` | **BYOS Source Ingestion (v2.6.0):** Ingest & extract a Web Article URL (SSRF-guarded), YouTube video, PDF, Document Photo/Image (magic-byte verified), or Pasted Text/Markdown via Gemini multimodal extraction, returning a normalized `UserSourceAttachment`. |
+| `POST /api/research/reports/:reportId/sources` | **BYOS Attach:** Ingest or attach a custom `UserSourceAttachment` onto an existing research report (up to 10 sources per report) for immediate synthesis across all studios. |
+| `DELETE /api/research/reports/:reportId/sources/:sourceId` | **BYOS Remove:** Remove a specific attached user source from a research report and update `userSourceCount`. |
+| `POST /api/research/:itemId/whitepaper` | Start async Publication White Paper Studio job (`202 Accepted`, optional `editorialVoice`, attached BYOS `userSources`, Sub-Question Brief, contract gate & 3-Persona Coherence Review). |
+| `GET /api/research/reports`, `GET /api/research/reports/:reportId` | List or fetch white paper status, progress, markdown, sources, `userSources`, assets, variant galleries, and Docs/Slides/Sheets/Infographic/Video/Audio metadata (with stale-job auto-reaping). |
+| `POST /api/research/reports/:reportId/refine` | Surgically refine an existing completed White Paper (`202 Accepted`) with targeted live Google Search and optional new SVG data chart. |
+| `GET /api/research/reports/:reportId/assets/:assetId` | Stream visual asset (SVG/PNG/JPEG) or media asset with HTTP `206 Partial Content` range support (zero-heap GCS streaming when configured). |
 | `POST /api/research/reports/:reportId/assets/:assetId/regenerate` | Regenerate a single visual figure with custom art direction. |
 | `GET /api/research/reports/:reportId/html`, `.../bundle.zip` | Download standalone styled HTML or full portable Markdown + Assets `.zip`. |
-| `POST /api/research/reports/:reportId/google-doc` | Export illustrated White Paper as native Google Doc + Drive visuals subfolder. |
-| `POST /api/research/reports/:reportId/google-slides` | Start async Google Slides Studio v3 job (`202 Accepted`, 5–30 custom slides, Presentation Narrative Engine v3 with 13 arcs, 7×3 Personas/Goals, waterfill budgeting, `_paper_numbers` grounding gate, 6-dimension review, 15 native layouts, Brand Kit, Vision QA). |
+| `POST /api/research/reports/:reportId/google-doc` | Export illustrated White Paper as a native **Themed Google Doc** (any of the 20 Visual Themes, multi-variant history up to 12) + Drive `Visual Assets` subfolder. |
+| `POST /api/research/reports/:reportId/google-slides` | Start async Google Slides Studio v3 job (`202 Accepted`, 5–30 custom slides, 20 light/dark Visual Themes with WCAG AA & dark-mode SVG charts, Narrative Engine v3, 15 native layouts, Brand Kit, 2-Pass Vision QA, multi-variant up to 12). |
 | `POST /api/research/reports/:reportId/google-slides/refine` | Surgically refine an existing Google Slides deck in place (`202 Accepted`, preserving the exact Drive URL). |
 | `POST /api/research/reports/:reportId/google-slides/critique` | Run one of 5 Narrative Critique presets (`counter_narrative`, `throughline`, `belief_shift`, `cold_open`, `timing`) returning structured findings and a one-tap apply-to-slides refinement prompt. |
-| `POST /api/research/reports/:reportId/infographic` | Start async Infographic Studio job from a White Paper or Brief (`202 Accepted`, Portrait `3:4` or Landscape `16:9`, optional `"Meeker Infographics"` Drive backup). |
-| `POST /api/research/infographic` | Start standalone grounded research + Infographic Studio job (`202 Accepted`, Portrait `3:4` or Landscape `16:9`). |
-| `POST /api/research/reports/:reportId/infographic/refine` | Refine an existing Infographic in place or switch orientation (`3:4` ↔ `16:9`, `202 Accepted`). |
-| `GET /api/research/reports/:reportId/infographic/image` | Stream the rendered high-resolution Infographic image asset. |
-| `POST /api/research/reports/:reportId/google-sheet` | Start async Executive Google Sheets Studio job (`202 Accepted`) converting a White Paper or Research Brief into a multi-tab Google Sheet with live formulas. |
-| `POST /api/research/reports/:reportId/google-sheet/refine` | Surgically refine an existing Google Sheet in place (`202 Accepted`, adding columns, forecasts, formulas, or new tabs on the same Drive URL). |
-| `POST /api/research/reports/:reportId/refine` | Surgically refine an existing completed White Paper (`202 Accepted`) with targeted live Google Search and optional new SVG data chart. |
+| `POST /api/research/reports/:reportId/infographic` | Start async Infographic Studio job from a White Paper, Brief, or BYOS report (`202 Accepted`, Portrait `3:4` or Landscape `16:9`, any of 20 Visual Themes, optional `Meeker Infographics` Drive backup). |
+| `POST /api/research/infographic` | Start standalone grounded research + Infographic Studio job (`202 Accepted`, Portrait `3:4` or Landscape `16:9`, 20 Visual Themes). |
+| `POST /api/research/reports/:reportId/infographic/refine` | Refine an existing Infographic in place, switch Visual Theme, or switch orientation (`3:4` ↔ `16:9`, `202 Accepted`). |
+| `GET /api/research/reports/:reportId/infographic/image` | Stream a rendered high-resolution Infographic image asset (supports `?variantId=...`, zero-heap GCS `206` streaming). |
+| `DELETE /api/research/reports/:reportId/infographic/variants/:variantId` | Delete a specific Infographic variant and its binary blob from a report's multi-variant gallery. |
+| `POST /api/research/reports/:reportId/video` | **Video Studio v2:** Start async 1080p MP4 Video Overview job from a White Paper, Brief, or BYOS report (`202 Accepted`, `mode: "explainer" \| "cinematic"`, `aspectRatio: "landscape" \| "portrait"`, `narrationFormat: "two_host" \| "narrator"`, `visualTheme`, `burnCaptions`, optional `Meeker Videos` Drive backup). |
+| `POST /api/research/video` | **Video Studio v2 (Standalone):** Start grounded research + 1080p MP4 Video Overview job from scratch (`202 Accepted`, supports Explainer & Cinematic Veo 3.1 Hybrid). |
+| `POST /api/research/reports/:reportId/video/refine` | **Video Studio v2 (In-Place Refine):** Refine an existing Video Overview's script, mode, aspect ratio, narration format, theme, or caption burn-in settings (`202 Accepted`), appending into `videoVariants`. |
+| `GET /api/research/reports/:reportId/video/media` | Stream the 1080p MP4 video (supports `?variantId=...`, full HTTP `206 Partial Content` zero-heap GCS byte-range streaming for native `AVPlayer` scrubbing). |
+| `GET /api/research/reports/:reportId/video/thumbnail` | Fetch the JPEG poster thumbnail for a Video Overview (supports `?variantId=...`). |
+| `DELETE /api/research/reports/:reportId/video/variants/:variantId` | Delete a specific Video variant (MP4, JPEG poster, and WebVTT sidecar) from a report's multi-variant gallery. |
+| `POST /api/research/reports/:reportId/google-sheet` | Start async Executive Google Sheets Studio job (`202 Accepted`) converting a White Paper, Brief, or BYOS report into a multi-tab Google Sheet with live formulas. |
 | `POST /api/research/google-sheet` | Start standalone grounded data-research + multi-tab Google Sheet job (`202 Accepted`) saved directly into `Meeker Sheets`. |
-| `POST /api/research/reports/:reportId/share`, `DELETE .../share` | Create/refresh or immediately revoke an opt-in 256-bit Shareable Web Reader link. |
-| `GET /r/:token`, `GET /r/:token/audio` | Public zero-JS CSP-locked interactive HTML reader (with `ETag`) and HTTP `206 Range` M4A audiobook stream. |
-| `GET /api/slides/media/:token` | Short-lived 256-bit ephemeral image endpoint for Google Slides API ingestion (auto-purged). |
-| `POST /api/research/reports/:reportId/audio` | Start async Full-Paper M4A Audiobook or 2-Host Podcast job (`202 Accepted`, `format: "audiobook" \| "podcast"`, 6 `podcastStyle` modes). |
-| `GET /api/briefing`, `POST /api/briefing/test-push` | Timezone-aware Daily Briefing + conflict check, and on-demand test push dispatch. |
+| `POST /api/research/reports/:reportId/google-sheet/refine` | Surgically refine an existing Google Sheet in place (`202 Accepted`, adding columns, forecasts, formulas, or new tabs on the same Drive URL). |
+| `POST /api/research/reports/:reportId/audio` | Start async Full-Paper M4A Audiobook or **2-Host Podcast** job (`202 Accepted`, `format: "audiobook" \| "podcast"`, 6 `podcastStyle` modes). |
+| `GET /api/research/reports/:reportId/audio/download` | Stream or download the synthesized M4A Audiobook / 2-Host Podcast with HTTP `206 Partial Content` byte-range support. |
+| `POST /api/research/reports/:reportId/share`, `DELETE .../share` | Create/refresh or immediately revoke an opt-in 256-bit Shareable Web Reader link (with optional Slides CTA, Audio, and Video toggles). |
+| `GET /r/:token` | Public zero-JS CSP-locked interactive HTML reader (with `ETag` `304`, inline SVG charts & visuals, collapsible TOC, and embedded Audio/Video players). |
+| `GET /r/:token/audio` | Public HTTP `206 Range` M4A audiobook / 2-Host podcast stream for a shared report. |
+| `GET /r/:token/video`, `GET /r/:token/video/thumb`, `GET /r/:token/video/captions.vtt` | Public HTTP `206 Range` 1080p MP4 video stream, JPEG poster thumbnail, and WebVTT closed-caption sidecar powering the embedded HTML5 `<video>` player inside `/r/:token`. |
+| `GET /api/slides/media/:token` | Short-lived 256-bit ephemeral image endpoint for Google Slides API ingestion (auto-purged upon completion). |
+| `GET /api/daily-briefing`, `POST /api/briefing/test-push` | Timezone-aware Daily Briefing + conflict check, and on-demand test push dispatch. |
 | `POST /api/devices/register`, `DELETE /api/devices/:deviceId` | Register or unregister iOS APNs / FCM push tokens and Morning Briefing schedule preferences. |
 | `POST /api/cron/proactive-briefings` | Cloud Scheduler cron hook (constant-time `X-Meeker-Cron-Secret` auth) dispatching timezone-due Morning Briefings. |
-| `POST /api/meetings/start`, `POST .../chunk`, `PATCH .../speakers`, `POST .../finalize`, `GET /api/meetings` | Real-Time Live Meeting Mode (chunked diarization, live decisions/actions, speaker renaming, final Minutes + Docs/Slides recap). |
-| `POST /api/memory/ask`, `POST /api/memory/save` | Query or persist memories across Vertex AI Memory Bank & Firestore mirror. |
-| `GET /api/preferences`, `PATCH /api/preferences` | Sync user preferences (autonomy, voice, thinking level, report style, Brand Kit, Morning Briefing schedule, Reminders prefs, notifications). |
-| `GET /api/widget-snapshot` | Compact payload optimized for iOS Home/Lock Screen widgets. |
-| `GET /api/adk/events`, `DELETE /api/adk/events` | Inspect or clear live `@google/adk` telemetry stream. |
+| `POST /api/meetings`, `GET /api/meetings`, `GET .../meetings/:meetingId`, `POST .../chunk`, `PATCH .../speakers`, `POST .../finalize` | Real-Time Live Meeting Mode (chunked diarization, fast Decisions API chunk triage, live decisions/actions, speaker renaming, final Minutes + Docs/Slides recap). |
+| `POST /api/memory/ingest`, `GET`/`POST /api/memory/retrieve`, `GET /api/memory/stats` | Persist, query, or inspect memories across Vertex AI Memory Bank & Firestore mirror. |
+| `GET /api/preferences`, `PUT /api/preferences` | Sync user preferences (autonomy, voice, thinking level, report style, editorial voice, default Visual Themes & Video Studio settings, Brand Kit, Morning Briefing schedule, Reminders prefs, notifications). |
+| `GET /api/widget/snapshot`, `POST /api/widget/quick-capture` | Compact payload and quick-capture endpoint optimized for iOS Home/Lock Screen widgets. |
+| `GET /api/adk/events`, `POST /api/adk/events/clear`, `GET /api/adk/events/stream` | Inspect, clear, or stream live `@google/adk` & Decisions API telemetry. |
 | `POST /api/account/merge-anonymous` | Seamlessly migrate anonymous Firebase session data when signing in with Google. |
-| `WS /ws/live` | Bidirectional Gemini 4 Live (`v1beta`, background reasoning `interactionStatus`, Proactive Video) / Vertex Gemini 3.8 Live Voice + Camera Companion with 20 non-blocking tools & On-Device EventKit RPC. |
+| `WS /ws/live` | Bidirectional Gemini 4 Live (`v1beta`, background reasoning `interactionStatus`, Proactive Video) / Vertex Gemini 3.8 Live Voice + Camera Companion with **22 non-blocking tools** (including `create_video_overview` & `refine_video_overview`), mid-session WebSocket auto-reconnect, ping watchdog, and On-Device EventKit RPC. |

@@ -1,6 +1,6 @@
-# Meeker — Complete Capabilities Reference
+# Meeker — Complete Capabilities Reference (v2.6.0)
 
-This guide documents **every single capability** built into Meeker across iOS 18+, Widgets, Siri, Live Voice & Vision Companion (**20 non-blocking tools**), the Publication White Paper Studio (**5 Editorial Voices** & quality gates), the Infographic Studio (**Portrait `3:4` & Landscape `16:9`**), the Executive Google Slides Studio (**Presentation Narrative Engine v3**), Audiobook & **2-Host Podcast Studio**, Two-Way Apple Reminders & Calendar Sync, and the Google Cloud Run + Firebase backend.
+This guide documents **every single capability** built into Meeker through **v2.6.0** across iOS 18+, Widgets, Siri, **Live Voice & Vision Companion** (**22 non-blocking tools** with auto-reconnect & hardware audio recovery), **Bring Your Own Sources (BYOS)**, the **20 Curated Visual Themes & Multi-Variant Galleries**, **Video Studio v2** (Explainer & Cinematic Vertex AI **Veo 3.1** Hybrid), the **Publication White Paper Studio** (**5 Editorial Voices** & quality gates), **Infographic Studio** (**Portrait `3:4` & Landscape `16:9`**), **Google Slides Studio v3** (**Presentation Narrative Engine v3**), **Themed Google Docs Export**, **Google Sheets Studio**, **Audiobook & 2-Host Podcast Studio**, Two-Way Apple Reminders & Calendar Sync, Shareable Web Reader, and the resilient Google Cloud Run + Firebase backend.
 
 ---
 
@@ -16,7 +16,7 @@ This guide documents **every single capability** built into Meeker across iOS 18
 - **4-Stage Streaming ADK Pipeline (NDJSON):** Inspired directly by [`milesLV/Scribant-Agent`](https://github.com/milesLV/Scribant-Agent), Meeker streams results stage-by-stage as you talk or type:
   1. **Proofread (`proof`):** Fixes speech-to-text homophones and punctuation while protecting intentional wording via a deterministic disfluency guard.
   2. **Rolling Summary (`summary`):** Compacts messy speech into a crisp hierarchical Markdown outline with compaction ratio tracking.
-  3. **Intent Classification (`plan`):** Extracts structured **Calendar Events**, **Tasks**, and **Research Questions** using a 40-word rolling window enriched with Vertex AI Memory Bank context.
+  3. **Intent Classification (`plan`):** Extracts structured **Calendar Events**, **Tasks**, and **Research Questions** (including requested deliverable kind: White Paper, Google Slides, Google Sheet, Infographic, or Video Overview) using a 40-word rolling window enriched with Vertex AI Memory Bank context.
   4. **Deterministic Date/Time Resolution (`plan_resolver`):** Resolves natural phrases (*"next Thursday at 3pm"*, *"in two weeks"*) against your exact local IANA timezone via `chrono-node`.
 - **Interactive Transcript Editing & Live Reconciliation:** Edit any mistyped word directly in the transcript — Meeker reconciles stale extracted items upstream so bogus transcriptions never linger in your agenda or cloud database.
 - **Capture Templates:** One-tap prompt starters (*Brain Dump*, *Meeting Notes*, *Daily Standup*, *Research Brief*) + quick-try examples for first-time setup.
@@ -32,7 +32,11 @@ This guide documents **every single capability** built into Meeker across iOS 18
 
 Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (`gemini-4-live` via `v1beta` with `thinkingLevel` background reasoning & `interactionStatus` lifecycle) with automatic fallback to **Vertex AI `gemini-3.8-live`**:
 
-- **Zero-Self-Interruption Half-Duplex Echo Guard:** Hardware Voice Processing (`AVAudioSession.Mode.voiceChat` + voice-processing I/O) combined with intelligent playback echo gating ensures Meeker never hears her own speaker output, interrupts herself, or loops in conversation.
+- **Zero-Self-Interruption Half-Duplex Echo Guard:** Hardware Voice Processing (`AVAudioSession.Mode.voiceChat` + voice-processing I/O) combined with intelligent playback echo gating ensures Meeker never hears her own speaker output, interrupts herself, or loops in conversation (while keeping full-duplex wide open on AirPods/headphones).
+- **Mid-Session Auto-Reconnect, Ping Watchdog & Hardware Audio Recovery:**
+  - **Exponential-Backoff WebSocket Reconnect:** Automatically recovers transient cellular or Wi-Fi drops mid-conversation (`600 ms → 1.4 s → 3.0 s → 5.5 s`), seamlessly restoring your live session and preserving active camera state without dropping your flow.
+  - **Keepalive Ping Watchdog:** Continuously probes connection liveness and closes half-open cellular blackholes after 2 consecutive unanswered pings so reconnect triggers immediately instead of stalling silently.
+  - **`AVAudioEngineConfigurationChange` & Interruption Recovery:** Automatically rebuilds and resumes the audio pipeline when Bluetooth headsets/AirPods connect or disconnect mid-call, or after phone call / Siri audio interruptions.
 - **8 Selectable Curated Gemini Voices:** `Aoede` (default), `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr` — selectable live inside the call or in Settings.
 - **Configurable Thinking Depth:** Tune Gemini Live reasoning latency vs depth (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH` — Fast / Balanced / Deep).
 - **Live Camera "Point & Organize" Mode with Proactive Video:**
@@ -40,7 +44,7 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (
   - Streams throttled JPEG frames straight to Gemini Live so you can point at whiteboards, event flyers, conference schedules, receipts, or handwritten lists and say *"Put all of those dates on my calendar"* or *"Add those ingredients to my grocery list"*.
   - Automatic session reconnection and clean teardown when entering/exiting camera mode repeatedly.
 - **Live Text Interjection:** Type silently mid-call when you can't speak aloud.
-- **20 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
+- **22 Non-Blocking Live Tools (Cloud + On-Device EventKit RPC):**
 
 | Tool Name | Where It Runs | What It Does |
 | :--- | :--- | :--- |
@@ -52,14 +56,16 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (
 | `delete_action` | Cloud + Google Workspace | Permanently dismisses/deletes Meeker tasks, calendar events, or research items with monotonic tombstone sync. |
 | `query_memory` | Cloud (Vertex AI Memory Bank) | Searches your persistent cross-session Second Brain memory and quotes past context accurately. |
 | `run_research` | Cloud (Google Search) | Instant-ack leave-safe grounded Google Search (`brief`, `deepDive`, `compare`, or full `whitepaper`), immediately persists to Firestore + emits a live receipt card (`Open Research →`), runs detached on Cloud Run, and notifies you on completion even if you leave voice or the app. |
-| `create_google_slides_deck` | Cloud (Google Slides Studio v3 + Narrative Engine v3) | Builds a custom **5–30 slide** native editable widescreen Google Slides deck from an existing White Paper/Brief OR from scratch on any topic (auto-running 4-track live Google Search grounding), using **Presentation Narrative Engine v3** (13 canonical arcs, 7 Audience Personas × 3 Goals, numeric grounding, 6-dimension editorial review), bespoke Nano Banana visuals, 2400px negative-bar/waterfall/donut SVG charts, Decisions API Vision QA, and speaker notes saved directly into `Meeker Presentations`. |
-| `create_google_sheet` | Cloud (Google Sheets Studio) | Either turns an existing White Paper/Research Brief into a multi-tab Google Sheet, OR runs fresh grounded Google Search (`"find me this data and make a Google Sheet of it"`) + Decisions API source grading + styled workbook with live `=SUM`/`=AVERAGE`/`=COUNTA`/`=HYPERLINK` formulas saved in `Meeker Sheets`. |
-| `create_infographic` | Cloud (Infographic Studio) | Creates a publication-grade visual **Infographic** in **Portrait (`3:4`)** or **Landscape (`16:9`)** from an existing White Paper/Brief OR from scratch via grounded Google Search research, rendered with Nano Banana Pro and optionally backed up to **`Meeker Infographics`** in Google Drive. |
+| `create_google_slides_deck` | Cloud (Google Slides Studio v3 + Narrative Engine v3) | Builds a custom **5–30 slide** native editable widescreen Google Slides deck in any of the **20 Visual Themes** (from an existing White Paper/Brief OR from scratch via 4-track grounded search), using **Presentation Narrative Engine v3** (13 canonical arcs, 7 Audience Personas × 3 Goals, numeric grounding, 6-dimension editorial review), WCAG AA dark/light adaptation, bespoke Nano Banana visuals, 2400px SVG charts, Decisions API Vision QA, and speaker notes saved directly into `Meeker Presentations`. |
+| `create_google_sheet` | Cloud (Google Sheets Studio) | Either turns an existing White Paper/Research Brief into a multi-tab Google Sheet, OR runs fresh grounded Google Search (*"find me this data and make a Google Sheet of it"*) + Decisions API source grading + styled workbook with live `=SUM`/`=AVERAGE`/`=COUNTA`/`=HYPERLINK` formulas saved in `Meeker Sheets`. |
+| `create_infographic` | Cloud (Infographic Studio) | Creates a publication-grade visual **Infographic** in **Portrait (`3:4`)** or **Landscape (`16:9`)** styled in any of the **20 Visual Themes** (`visual_theme`) from an existing White Paper/Brief OR from scratch via grounded Google Search research, rendered with Nano Banana Pro and optionally backed up to **`Meeker Infographics`** in Google Drive. |
+| `create_video_overview` | Cloud (Video Studio v2) | Produces a broadcast-grade **1080p 30fps MP4 Video Overview** in **Explainer** or **Cinematic Veo 3.1 Hybrid** mode, **`16:9` Landscape** or **`9:16` Portrait**, **`2-Host` Dialogue** or Single **`Narrator`**, across all **20 Visual Themes**, with native toggleable `mov_text` closed captions (plus optional burn-in captions), chapter scrubbing, and optional **`Meeker Videos`** Drive backup. |
 | `refine_google_slides` | Cloud (Google Slides Studio v3) | Surgically refines an **existing Google Slides deck in place** from spoken feedback (*"Make slide 12 more visual and add a slide on nuclear fusion"*), preserving the exact same Google Slides link in Drive. |
 | `refine_google_sheet` | Cloud (Google Sheets Studio) | Surgically updates an **existing Google Sheet in place** (*"Add a 2027 forecast column with growth formulas"*), preserving the exact same Google Sheets link in Drive. |
 | `refine_white_paper` | Cloud (White Paper Studio) | Surgically revises or expands an **existing completed White Paper** with targeted live Google Search and optional new vector SVG charts. |
-| `refine_infographic` | Cloud (Infographic Studio) | Refines an **existing Infographic in place** or switches its orientation between **Portrait (`3:4`)** and **Landscape (`16:9`)** from spoken instructions (*"Switch it to landscape 16:9 and highlight the cost savings"*). |
-| `list_apple_reminders` | **On-Device EventKit RPC** | Reads real Apple Reminders across **any** list (`Today`, `Reminders`, `Trader Joe's`, `Work`, etc.), filterable by list, due window, or keyword. |
+| `refine_infographic` | Cloud (Infographic Studio) | Refines an **existing Infographic in place**, applies a new Visual Theme, or switches orientation between **Portrait (`3:4`)** and **Landscape (`16:9`)** from spoken instructions (*"Switch it to landscape 16:9 in Vintage Blueprint and highlight the cost savings"*). |
+| `refine_video_overview` | Cloud (Video Studio v2) | Refines an **existing Video Overview in place** from spoken instructions — adjust pacing, focus, production mode (`explainer` ↔ `cinematic`), aspect ratio (`16:9` ↔ `9:16`), narration format (`2-Host` ↔ `Narrator`), Visual Theme, or caption burn-in settings while saving the updated render cleanly into the report's multi-variant gallery. |
+| `list_apple_reminders` | **On-Device EventKit RPC** | Reads real Apple Reminders across **any** list (`Today`, `Reminders`, `Groceries`, `Work`, etc.), filterable by list, due window, or keyword. |
 | `create_apple_reminders` | **On-Device EventKit RPC** | Atomically commits **1 to 40 reminders in a single `EKEventStore.commit()`** into any list (e.g., adding every ingredient from a recipe to your grocery list in one voice follow-up) with fuzzy apostrophe-safe list matching. |
 | `complete_apple_reminder` | **On-Device EventKit RPC** | Checks off or reopens any native Apple Reminder by fuzzy title & optional list name. |
 | `update_apple_reminder` | **On-Device EventKit RPC** | Renames, updates notes/due date/time/priority, or moves an Apple Reminder between lists. |
@@ -67,7 +73,65 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (
 
 ---
 
-## 3. Publication White Paper Studio (`ResearchReportSheet`)
+## 3. Bring Your Own Sources (BYOS — v2.6.0)
+
+Ground Meeker's entire creative studio suite in **your own documents, links, and media** — not just public web search:
+
+- **6 Supported Source Types:**
+  - **Web Article URLs** (fetched server-side with strict SSRF IP/DNS/redirect guards and automatic article text extraction)
+  - **YouTube Videos** (multimodal video/transcript extraction into structured key points and excerpts)
+  - **PDF Documents** (binary magic-byte validated and parsed with Gemini multimodal understanding)
+  - **Document Photos & Images** (scan whiteboards, slides, charts, printed briefs, or handwritten notes from Photos or Camera)
+  - **Pasted Text & Markdown** (meeting notes, internal memos, product specs, or raw research excerpts)
+- **Two Effortless Entry Points:**
+  - **From `Today +` Quick Add:** Import one or more sources right when starting a new research question or deliverable.
+  - **Inside Any Research Studio Report (`ResearchReportSheet`):** Attach or remove custom sources at any time on an existing White Paper or Research Brief (up to **10 sources per report**, with live source count badge, extracted summary preview, key points, and word counts).
+- **Instant Multi-Format Synthesis:** Every attached source (`userSources`) flows directly as high-priority grounding context into **Publication White Papers**, **Google Slides Studio v3**, **Google Sheets Studio**, **Infographic Studio (`3:4` & `16:9`)**, **Audiobooks & 2-Host Podcasts**, and **1080p Video Overviews**.
+
+---
+
+## 4. 20 Curated Visual Themes & Multi-Variant Galleries
+
+Every visual studio in Meeker shares one cohesive catalog of **20 curated light & dark Visual Themes** (`GET /api/visual-themes`) organized across **5 aesthetic categories**, complete with **Multi-Variant Galleries** so you can re-render the same research in multiple themes side-by-side without overwriting prior outputs:
+
+| Category | Curated Visual Themes |
+| :--- | :--- |
+| **Executive** | *Executive Summary*, *Architectural White*, *Aurora Indigo*, *Carbon Mono* |
+| **Editorial** | *Editorial Magazine*, *Swiss Modernism*, *Illustrated Editorial*, *Mathematical Zen* |
+| **Data & Tech** | *Data Dashboard*, *Vintage Blueprint* (Dark), *Isometric 3D*, *Compiler's Canvas* (Dark) |
+| **Illustrated** | *Risograph Print*, *Cypress Gouache*, *Cut-Paper Collage*, *Terracotta Linocut* |
+| **Dark & Bold** | *Eclipse Dark* (Dark), *Cyber-Galactic* (Dark), *Noir Editorial* (Dark), *Vesper Plum & Gold* (Dark) |
+
+- **Infographic Studio (`3:4` Portrait & `16:9` Landscape):** Keep up to **12 differently themed/oriented variants** per report in a horizontal filmstrip + swipeable zoomable fullscreen lightbox (Save to Photos, Share, Delete individual variant, automatic backup to **`Meeker Infographics`** in Google Drive).
+- **Google Slides Studio v3:** Build native editable 5–30 slide decks in any of the 20 themes (with automatic **WCAG AA contrast adaptation**, **dark-mode SVG chart rendering**, and theme-matched selective Nano Banana artwork — never full-slide rasterization), keeping up to **12 themed deck variants** side-by-side per report.
+- **Themed Google Docs Export:** Export any White Paper into a native editable Google Doc styled in any of the 20 Visual Themes (themed masthead banner, typography pairing, KPI strip, callouts, and table headers) + sibling **`Visual Assets`** Drive folder, retaining up to **12 themed Doc variants** side-by-side.
+- **Video Studio v2:** Render Explainer or Cinematic Hybrid 1080p MP4 videos in any of the 20 light or dark Visual Themes, keeping up to **6 video variants** side-by-side in a horizontal variant filmstrip.
+
+---
+
+## 5. Video Studio v2 (Explainer & Cinematic Vertex AI Veo 3.1 Hybrid)
+
+Turn any White Paper, Research Brief, BYOS source bundle, or brand-new topic into a broadcast-grade **1080p 30fps MP4 Video Overview** directly on iOS or via Live Voice:
+
+- **2 Production Modes:**
+  - **Explainer Mode (Fast NotebookLM-Style Storyboard):** 6-scene editorial storyboard built on **locked-margin editorial plates** (`rsvg-convert`) where typography, headers, KPI tiles, and safe margins remain 100% crisp and rock-steady while **artwork-only Ken Burns motion** glides smoothly inside transparent rounded cutout windows (`Nano Banana Pro`), paired with exact vector SVG data charts (`chart-svg.ts`).
+  - **Cinematic Hybrid Mode (Vertex AI Veo 3.1):** 5-segment documentary/keynote production interleaving **3 Vertex AI Veo 3.1 living-motion clips** (`veo-3.1-fast-generate-001`, animated from Nano Banana Pro keyframes with seamless boomerang timing — zero freeze frames — and translucent lower-thirds) with **2 razor-sharp themed Scorecard & Frontier SVG data plates**. If Veo quota or region availability pauses a clip, that segment automatically falls back to smooth full-frame Ken Burns animation so your render never fails.
+- **Flexible Formats & Voices:**
+  - **Aspect Ratios:** **`16:9` Landscape** (`1920×1080` widescreen) or **`9:16` Portrait** (`1080×1920` mobile/vertical).
+  - **Narration Formats:** **`2-Host` Dialogue** (`Host` + contrasting Gemini 3.8 Flash TTS `Cohost`) or Single **`Narrator`**.
+  - **20 Visual Themes:** Full light & dark palette, typography, and art-direction fidelity matching the rest of your research artifacts.
+- **Clean Video + Toggleable Closed Captions & Optional Burn-In:**
+  - Produces a clean, unobstructed video frame by default with an embedded native **toggleable `mov_text` closed-caption track** (clause-aware splitting) plus a WebVTT sidecar for web playback.
+  - Optional **Burn-in Captions** toggle (`burnCaptions`) renders frosted-glass caption pills directly into the video frames for social/silent-autoplay viewing.
+- **Broadcast Audio Mastering:** Voiceover normalized to **`-15 LUFS`** (`loudnorm=I=-15:TP=-1.5:LRA=11`) mixed with a subtle ambient pad using `amix normalize=0` + peak limiter (`alimiter=limit=0.92`, AAC 192 kbps stereo).
+- **Native iOS Playback, Chapter Scrubbing & In-Place Refine:**
+  - **Clickable Chapter Scrubbing:** Native iOS `AVPlayer` with interactive per-scene **`VideoChapter`** jump pills (`index`, `title`, `kicker`, `startSeconds`, `endSeconds`) so you can jump straight to any section.
+  - **In-Place Video Refine:** Iterate on an existing video (*"Make it tighter for executives, switch to 9:16 Portrait, or use Cinematic Veo 3.1 in Eclipse Dark"*) from `ResearchReportSheet` or via Live Companion (`refine_video_overview`).
+  - **Save, Share, Backup & Web Embed:** Offline caching, **Save to Photos**, native iOS **Share Sheet**, automatic backup to **`Meeker Videos`** in Google Drive, and embedded HTML5 `<video>` + WebVTT captions inside the `/r/:token` Shareable Web Reader.
+
+---
+
+## 6. Publication White Paper Studio (`ResearchReportSheet`)
 
 <p align="center">
   <img src="screenshots/whitepaper-studio.png" alt="White Paper Studio" width="260" />
@@ -75,11 +139,11 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (
   <img src="screenshots/whitepaper-slides-docs.png" alt="White Paper Google Slides and Docs Studio" width="420" />
 </p>
 
-Start with fast grounded search (`Brief`, `Deep Dive`, or `Compare` modes), then upgrade any topic into an executive-ready illustrated White Paper on demand:
+Start with fast grounded search (`Brief`, `Deep Dive`, or `Compare` modes) — or attach your own BYOS sources — then upgrade any topic into an executive-ready illustrated White Paper on demand:
 
 - **Multi-Stage Cloud Research Pipeline:**
-  1. **Editorial Architect & Sub-Question Research Brief:** Plans central thesis, a **Sub-question Research Brief** (**3–7 concrete sub-questions** plus **expected source disagreements** to investigate from both sides), a **thesis-per-section outline**, quantitative data targets, and search strategy anchored to the current date.
-  2. **6 Parallel Grounded Research Tracks + Single-Pass Source Authority Grading:** Runs concurrent Google-Search-grounded passes targeting the sub-questions and counter-evidence, resolves Vertex redirect URLs to canonical authoritative sources, and (when `GEMINI_API_KEY` is configured) scores up to 32 citations in a single `gemini-decision-1` call for **authority (0–3)**, **relevance (0–3)**, and **stale/clickbait fluff (`noul`)**, automatically filtering low-signal SEO pages before synthesis.
+  1. **Editorial Architect & Sub-Question Research Brief:** Plans central thesis, a **Sub-question Research Brief** (**3–7 concrete sub-questions** plus **expected source disagreements** to investigate from both sides), a **thesis-per-section outline**, quantitative data targets, and search strategy anchored to the current date (and incorporating any attached BYOS `userSources`).
+  2. **6 Parallel Grounded Research Tracks + Single-Pass Source Authority Grading:** Runs concurrent Google-Search-grounded passes targeting the sub-questions and counter-evidence, resolves Vertex redirect URLs to canonical authoritative sources, and (when `GEMINI_API_KEY` is configured) scores up to 32 citations in a single `gemini-decision-1` call for **authority (0–3)**, **relevance (0–3)**, and **stale/clickbait fluff**, automatically filtering low-signal SEO pages before synthesis.
   3. **Lead Author (`gemini-3.1-pro-preview`) + 5 Named Editorial Voices:** Writes a structured, thoroughly cited multi-thousand-word white paper in your chosen **Editorial Voice** (configurable in Settings and per White Paper):
      - **`Executive Briefer`** — Answer-first boardroom synthesis with crisp trade-offs and quantitative rigor.
      - **`Plain-Spoken Operator`** — Direct, pragmatic prose with short sentences, concrete mechanics, and numbers before adjectives.
@@ -95,7 +159,7 @@ Start with fast grounded search (`Brief`, `Deep Dive`, or `Compare` modes), then
      - **Architecture & Process Diagrams:** Reasoning-driven diagrams generated by **Nano Banana Pro** (`gemini-3-pro-image`).
      - **Infographics & Editorial Photography:** Generated by **Nano Banana 3** with automatic fallback to `gemini-3.1-flash-image`.
   6. **Background Audio Summary Pre-Warming:** Automatically synthesizes an instant executive summary briefing so tapping **Listen** starts immediately with zero lag and zero prompt leak.
-- **5 Selectable Publication Design Styles** (with visual style thumbnails in Settings & inline style chooser):
+- **5 Base Publication Design Styles** (with visual style thumbnails in Settings & inline style chooser):
   - **Editorial Executive:** Warm charcoal headers, burnished amber (`#B45309`), editorial serif headlines, magazine hero aesthetic.
   - **Strategy Consulting:** Deep navy (`#0F2942`), electric cobalt accents, structured KPI grids, partner-deck sharpness.
   - **Academic Paper:** Classic serif typography, centered scholarly layout, archival rules, Oxford blue (`#1E3A5F`).
@@ -109,11 +173,14 @@ Start with fast grounded search (`Brief`, `Deep Dive`, or `Compare` modes), then
 
 ---
 
-## 4. Executive Google Slides Studio v3 (Presentation Narrative Engine v3 + Vision QA)
+## 7. Executive Google Slides Studio v3 (20 Themes + Narrative Engine v3 + Vision QA)
 
-Turn any completed **White Paper** — or even a standard **Research Brief** or raw voice prompt — into a boardroom-grade, **100% native editable Google Slides** presentation saved straight to your Google Drive in one tap (or via Live Companion), retaining native Google Slides API layouts + 2400px SVG vector charts + selective Nano Banana artwork (never full-slide rasterization):
+Turn any completed **White Paper**, **Research Brief**, **BYOS source bundle**, or raw voice prompt into a boardroom-grade, **100% native editable Google Slides** presentation saved straight to your Google Drive in one tap (or via Live Companion), retaining native Google Slides API layouts + 2400px SVG vector charts + selective Nano Banana artwork (**never** full-slide rasterization):
 
 - **Works Immediately with Narrow `drive.file` Scope:** Uses Google Slides API v1 (`slides.googleapis.com`) authorized under your existing `drive.file` OAuth scope — zero extra re-login or broad Drive permissions required.
+- **20 Light & Dark Visual Themes + WCAG AA Contrast + Multi-Variant Decks:**
+  - Automatically adapts text ink, card borders, badges, and pills via **WCAG AA contrast checks** (`contrastRatio` / `contrastingInkForRgb`) across both light and dark themes.
+  - Renders native **dark-mode SVG vector charts** matched directly to each dark theme's canvas hex, and keeps up to **12 themed deck variants** side-by-side per report.
 - **Presentation Narrative Engine v3 (`narrative-engine.ts` + `slides-studio.ts`):**
   - **13 Canonical Narrative Arcs:** Automatic LLM arc selection + deterministic beat allocation across **`Learning Journey`**, **`Data Storytelling`**, **`Problem–Solution`**, **`What Is → What Could Be`**, **`The Reveal`**, **`Case Study`**, **`PARL`**, **`Roadmap / Future-State`**, **`Conflict–Struggle–Resolution`**, **`Converging Ideas`**, **`Three-Act`**, **`Hero's Journey`**, and **`Hero's Journey for Change`**.
   - **7 Structured Audience Personas × 3 Goals (`Inform`, `Persuade`, `Inspire`):** Tailors vocabulary, assumed concepts, intensity curves, and copy discipline across **`Executives`**, **`Investors`**, **`Government & Policy`**, **`Customers & General Public`**, **`Colleagues & Cross-Functional Teams`**, **`Students & Educators`**, and **`Technical Experts & Architects`**.
@@ -138,49 +205,49 @@ Turn any completed **White Paper** — or even a standard **Research Brief** or 
   13. `comparison_table` — Economist/FT-grade borderless native table (transparent outer & vertical borders, crisp horizontal row hairlines, auto right-aligned numeric columns, and highlighted recommended column).
   14. `recommendations_roadmap` — Horizontal timeline rail + 3–4 phased milestone cards with horizons, hanging-indent action items, and impact pills.
   15. `closing_takeaways` — Dark high-contrast finale pairing 3 numbered takeaways with a **Verified Sources** panel featuring **real clickable URL hyperlinks**.
-- **Cohesive Visual Art Bible + On-Demand 2400px SVG Charts:** Every Nano Banana 3 / Pro visual shares the deck's unified Visual Art Bible and matches the exact slide theme canvas hex; any slide (even from a quick Research Brief) can render crisp on-demand **2400px PNG vector charts** (`bar`, `horizontalBar`, `line`, `donut`, and **cost/value `waterfall` bridges**) via 256-bit short-lived ephemeral tokens auto-purged upon completion.
-- **Automated Multimodal Vision QA Loop (Upgraded with `gemini-decision-1`):** After rendering slides & visuals, Meeker fetches live PNG thumbnails via `presentations.pages.getThumbnail` and inspects every slide in parallel with calibrated **Gemini Decisions API (`gemini-decision-1`)** probability gates (`has_text_overflow`, `has_element_collision`, `has_visual_crop_issue`, `has_contrast_issue`, `recommended_fix`, `polish_score` — falling back to Vertex Vision when unset), applying surgical `batchUpdate` typography polish automatically.
-- **5 Native Google Font Themes + Drive Auto-Filing:** Switch theme & mode inline (`Editorial`, `Consulting`, `Academic`, `Technical`, `Minimalist`), auto-file into **`Meeker Presentations`**, poll cleanly in the background, notify when ready, and open with one tap.
+- **Cohesive Visual Art Bible + On-Demand 2400px SVG Charts:** Every Nano Banana 3 / Pro visual shares the deck's unified Visual Art Bible and matches the exact slide theme canvas hex (light or dark); any slide (even from a quick Research Brief) can render crisp on-demand **2400px PNG vector charts** (`bar`, `horizontalBar`, `line`, `donut`, and **cost/value `waterfall` bridges**) via 256-bit short-lived ephemeral tokens auto-purged upon completion.
+- **2-Pass Automated Multimodal Vision QA Loop (`gemini-decision-1`):** After rendering slides & visuals, Meeker fetches live PNG thumbnails via `presentations.pages.getThumbnail` and inspects every slide in parallel with calibrated **Gemini Decisions API (`gemini-decision-1`)** probability gates (`has_text_overflow`, `has_element_collision`, `has_visual_crop_issue`, `has_contrast_issue`, `recommended_fix`, `polish_score` — falling back to Vertex Vision when unset), applying surgical `batchUpdate` typography polish automatically.
+- **Auto-Filing & In-Place Refine:** Auto-files into **`Meeker Presentations`**, supports in-place refinement preserving the exact Google Slides URL, and supports multi-variant re-rendering across all 20 Visual Themes.
 
 ---
 
-## 5. Full-Paper Studio Audiobook & 2-Host Podcast (M4A), Infographic Studio, Google Sheets & Docs
+## 8. Audiobook & 2-Host Podcast Studio, Infographic Studio, Google Sheets & Themed Google Docs
 
 ### Full-Paper M4A Audiobook & 2-Host Podcast Studio
 - **Audiobook or 2-Host Podcast Format Switch:** Switch seamlessly between single-voice **Audiobook** narration and a **2-Host Podcast** (`Host` + a contrasting Gemini TTS `Cohost`) across **6 podcast styles** — **`Conversational`**, **`Educational`**, **`Interview`**, **`Storytelling`**, **`Debate`**, and **`Newscast`**.
 - **Strict TTS Scrubbing:** Splits Title, Subtitle, Executive Abstract, Key Figures, and every `##` section (or generates multi-turn Host/Cohost dialogue), strictly scrubbing Markdown syntax, raw URLs, `[N]` citations, LaTeX math, figure paths, and stage directions so every second sounds like natural spoken audio with zero prompt leak.
 - **Parallel Gemini TTS + Seamless Stitching:** Synthesizes chunks or dialogue turns in parallel via `gemini-3.8-flash-tts`, parses RIFF/WAV subchunks cleanly, inserts natural turn/chapter pauses, and encodes fast-start **64 kbps mono AAC M4A** via `ffmpeg`.
-- **Resilient Large-Blob Storage:** Writes audio blobs using independent 350 KB Firestore chunk documents (zero `WriteBatch` transaction size limits) or optional Google Cloud Storage (`RESEARCH_STORAGE_BUCKET`), with paginated chunk streaming on download.
+- **Zero-Heap GCS Streaming or Chunked Firestore Storage:** Streams directly from Google Cloud Storage (`RESEARCH_STORAGE_BUCKET`) with HTTP `206 Partial Content` byte ranges (zero Node.js heap buffering), or falls back seamlessly to independent 350 KB Firestore chunk documents.
 - **In-App Player & Offline Device Download:** Play/pause, skip ±15s, cycle playback speed (`1×`, `1.25×`, `1.5×`, `2×`), and export the `.m4a` file directly to Apple Files, AirDrop, or podcasts/audio players.
 
-### Infographic Studio — Portrait `3:4` & Landscape `16:9`
-- **First-Class Visual Artifact:** Generate publication-grade infographics right alongside White Papers, Google Slides, Google Sheets, Google Docs, and Audio/Podcasts.
-- **Portrait (`3:4`) & Landscape (`16:9`) Orientations:** Create mobile/poster-ready **Portrait (`3:4`)** or widescreen executive **Landscape (`16:9`)** infographics from any **White Paper**, **Research Brief**, **Today `+` Quick Add**, **Voice Capture** (*"create a landscape infographic on..."*), or **Live Companion** (`create_infographic` & `refine_infographic`).
-- **Grounded Planning + Nano Banana Pro Rendering:** Plans structured sections, verified metrics, and source attribution grounded in live research before rendering in high resolution with **Nano Banana Pro** (`gemini-3-pro-image`).
-- **Lightbox, Sharing, Drive Backup & In-Place Refinement:** Inspect in a fullscreen zoomable lightbox, **Save to Photos** or **Share**, enable optional automatic backup into **`Meeker Infographics`** in Google Drive, and refine copy, visual emphasis, style, or switch orientations in place.
+### Infographic Studio — Portrait `3:4`, Landscape `16:9` & 20-Theme Gallery
+- **First-Class Visual Artifact:** Generate publication-grade infographics right alongside White Papers, Video Overviews, Google Slides, Google Sheets, Google Docs, and Audio/Podcasts.
+- **Portrait (`3:4`) & Landscape (`16:9`) Across 20 Visual Themes:** Create mobile/poster-ready **Portrait (`3:4`)** or widescreen executive **Landscape (`16:9`)** infographics from any **White Paper**, **Research Brief**, **BYOS sources**, **Today `+` Quick Add**, **Voice Capture**, or **Live Companion** (`create_infographic` & `refine_infographic` with `visual_theme`).
+- **Grounded Planning + Nano Banana Pro Rendering:** Plans structured sections, verified metrics, and source attribution grounded in live research (and dark-canvas contrast guards for dark themes) before rendering in high resolution with **Nano Banana Pro** (`gemini-3-pro-image`).
+- **Multi-Variant Filmstrip & Swipeable Fullscreen Lightbox:** Keep up to **12 differently styled variants** per report, swipe between them in a zoomable fullscreen lightbox, **Save to Photos**, **Share**, delete individual variants, enable optional automatic backup into **`Meeker Infographics`** in Google Drive, and refine copy, theme, or orientation in place.
 
 ### Executive Google Sheets Studio (Data Research → Multi-Tab Formulas)
-- **Standalone Data Research or One-Tap Report Export:** Ask Live Voice (*"Find me the top 2026 electric SUVs with range and pricing and make a Google Sheet of it"*), toggle **Build Google Sheet from Data** inside Today's Quick Add → Research sheet, or tap **Create Google Sheet** inside any White Paper / Research Brief.
-- **Multi-Tab Workbook Architect + Live Formulas:** Uses `gemini-3.1-pro-preview` + Google Search grounding + `gemini-decision-1` source authority grading to design `Summary & KPIs`, structured data tabs (with currency, percentage, date, and numeric formatting, frozen header rows, zebra banding, and formula-injection sanitization), live `=SUM`/`=AVERAGE`/`=COUNTA` summary rows, and clickable `=HYPERLINK(...)` citations in `Verified Sources` — filed cleanly inside `Meeker Sheets` in Google Drive (using Google Sheets API v4 with automatic Google Drive v3 HTML→Sheet native import fallback when `sheets.googleapis.com` is not yet enabled).
+- **Standalone Data Research or One-Tap Report Export:** Ask Live Voice (*"Find me the top 2026 electric SUVs with range and pricing and make a Google Sheet of it"*), toggle **Build Google Sheet from Data** inside Today's Quick Add → Research sheet, or tap **Create Google Sheet** inside any White Paper / Research Brief / BYOS report.
+- **Multi-Tab Workbook Architect + Live Formulas:** Uses `gemini-3.1-pro-preview` + Google Search grounding + `gemini-decision-1` source authority grading to design `Summary & KPIs`, structured data tabs (with currency, percentage, date, and numeric formatting, frozen header rows, zebra banding, and formula-injection sanitization), live `=SUM`/`=AVERAGE`/`=COUNTA` summary rows, and clickable `=HYPERLINK(...)` citations in `Verified Sources` — filed cleanly inside `Meeker Sheets` in Google Drive (using Google Sheets API v4 with automatic Google Drive v3 HTML→Sheet native import fallback when `sheets.googleapis.com` is not yet enabled). Supports in-place refinement on the exact same Drive URL.
 
-### Native Google Docs + Drive Assets Export
-- Converts any White Paper + rasterized 1600px PNG charts + optimized Nano Banana images into a native editable **Google Doc** inside `Meeker White Papers`, plus uploads all full-resolution source images and SVGs into a sibling **`<Title> — Visual Assets`** folder in Google Drive.
+### Themed Google Docs Export + Multi-Variant History
+- Converts any White Paper + rasterized 1600px PNG charts + optimized Nano Banana images into a native editable **Google Doc** styled in any of the **20 Visual Themes** (custom masthead banner, font family pairing, KPI strip, callouts, and table headers) inside `Meeker White Papers`, plus uploads all full-resolution source images and SVGs into a sibling **`<Title> — Visual Assets`** folder in Google Drive — retaining up to **12 themed Doc variants** side-by-side per report.
 
 ---
 
-## 6. Two-Way Apple Reminders & Calendar Engine
+## 9. Two-Way Apple Reminders & Calendar Engine
 
 - **Today-First Day-to-Day Focus:** `Today → Tasks` shows only **Today's** Apple Reminders by default (reminders due today, overdue, or in a list named `"Today"`), keeping your daily workspace uncluttered.
 - **On-Demand Multi-List Browsing:** Tap the Reminders filter pill in `Today → Tasks` to inspect `All Lists`, any specific Apple Reminders list with live open counts, or `Hide Apple Reminders`.
 - **Full Native CRUD:** Create, complete, snooze (`+1d`, `+3d`, next week), reschedule, change priority, move between lists, or delete native Apple Reminders right inside Meeker — plus choose any Apple Reminders list directly inside **Quick Add**.
 - **Configurable Settings:** Choose your **Default Reminders List**, toggle **Show Apple Reminders in Today**, grant permissions inline, or create a dedicated `"Meeker"` list in Apple Reminders with one tap.
-- **Smart Fuzzy List Matching:** Normalizes curly vs straight apostrophes (`Trader Joe’s` vs `Trader Joe's`) and strips spoken suffixes (`"grocery list"`, `"reminders"`) so voice requests always land in your real list without creating duplicates.
+- **Smart Fuzzy List Matching & Decisions API Auto-Routing:** Normalizes curly vs straight apostrophes (`Farmer’s Market` vs `Farmer's Market`) and strips spoken suffixes (`"grocery list"`, `"reminders"`) so voice requests always land in your real list without creating duplicates — plus optional `gemini-decision-1` auto-routing suggests the best on-device list when capturing tasks.
 - **Live Two-Way Sync Without Cache Fights:** Apple EventKit stays the authoritative source of truth for Apple Reminders while Firestore stays the authoritative source of truth for Meeker tasks. `EKEventStoreChanged` refreshes changes made on Mac, Watch, or iOS Reminders in real time and automatically checks off linked Meeker tasks.
 - **Local Conflict Detection & Focus Gaps:** Reads all iOS calendars (iCloud, Work, Google, Exchange) to flag overlapping events and compute open focus blocks across your Agenda timeline.
 
 ---
 
-## 7. Daily Command Center (`Today` Tab), Focus Timer & Memory (`Memory` Tab)
+## 10. Daily Command Center (`Today` Tab), Focus Timer & Memory (`Memory` Tab)
 
 <p align="center">
   <img src="screenshots/today-tasks.png" alt="Today Hub" width="220" />
@@ -194,7 +261,7 @@ Turn any completed **White Paper** — or even a standard **Research Brief** or 
 </p>
 
 - **Executive Daily Briefing Hero Card:** Timezone-aware morning/afternoon/evening synthesis of upcoming events, overdue rescues, and top priorities with inline refresh.
-- **Natural-Language Quick Add:** Type or speak shortcuts like `Prep Q3 slides tomorrow 2pm 45m #work !high every weekday` — parsed offline in milliseconds.
+- **Natural-Language Quick Add + BYOS Import:** Type or speak shortcuts like `Prep Q3 slides tomorrow 2pm 45m #work !high every weekday` — parsed offline in milliseconds — or launch Research, Sheets, Infographics, Video Overviews, and **Bring Your Own Sources (BYOS)** directly from `+`.
 - **Interactive Agenda Timeline:** Day-grouped schedule with free focus-gap detection, `.ics` RFC 5545 calendar invite export, and 1-tap Task ↔ Calendar Event conversion.
 - **Overdue Rescue & Smart Sorting:** Filter by `#tags`, sort by `Smart` (urgency + due date), `Due Date`, or `Newest`, pin priority cards, and bulk-archive completed tasks.
 - **Built-In Focus Sprint Timer:** Pomodoro countdown timer with pause/resume, `+5m` extend, and automatic task completion prompt.
@@ -206,7 +273,7 @@ Turn any completed **White Paper** — or even a standard **Research Brief** or 
 
 ---
 
-## 8. Interactive Widgets, Dynamic Island & Siri Shortcuts
+## 11. Interactive Widgets, Dynamic Island & Siri Shortcuts
 
 - **Meeker Action Hub (`systemSmall`, `systemMedium`, `systemLarge`):** Check off tasks, snooze `+1d`, pin priorities, approve pending AI actions, cycle `Review / Today / All` filters, and switch `Manual / Consent / Auto` autonomy right on your Home Screen.
 - **Quick Brain Dump (`systemSmall`, `systemMedium`):** Instant launch into Voice Capture, Ask Memory, Pending Review counter, and Autonomy toggle.
@@ -221,34 +288,40 @@ Turn any completed **White Paper** — or even a standard **Research Brief** or 
 
 ---
 
-## 9. Cross-Device Identity, Sync Guarantees, Notifications & Backups
-
-- **Unified Cross-Device Identity & iCloud Keychain Continuity:** Sign in with Google once to establish a canonical Firebase Auth identity shared across all your devices (syncing up to 100 conversations, all tasks/events, white papers, memory bank entries, and preferences via Firestore). On Apple devices signed into the same Apple ID, verified Google/Firebase refresh tokens automatically mirror via **iCloud Keychain (`kSecAttrSynchronizable`)** so newly installed iPhones/iPads auto-sign in on first launch — while Guest devices show a 1-tap Sign-In banner and seamlessly merge any guest captures into your account via `POST /api/account/merge-anonymous`.
-- **Single-Source-of-Truth Cloud Sync:** Authoritative Firestore reconciliation with monotonic `.dismissed` tombstones guarantees deleted items never resurrect across devices, widgets, or offline reconnects.
-- **Cross-Process `flock()` App Group Locking:** Eliminates race conditions between `Meeker.app` and `MeekerWidgets.appex` using POSIX file locks + monotonic `stateVersion` checks + persistent `OfflineMutationQueue`.
-- **Proactive Morning Briefings & Smart Push Notifications:** Schedule a timezone-aware daily Morning Briefing time in **Settings** (`UNCalendarNotificationTrigger` + iOS `BGAppRefreshTask` + Cloud Scheduler `/api/cron/proactive-briefings` + native HTTP/2 Apple APNs ES256 provider & FCM fallback), plus deep-linked remote & local completion alerts (`meeker://research?id=...`) when long-running **White Papers**, **Research Briefs**, **Google Slides Decks**, or **Full-Paper Audiobooks** finish in the cloud.
-- **ADK Event Stream Telemetry:** Live in-app inspector showing real-time `@google/adk` agent steps, tool invocations, latencies, and model metadata.
-- **Zero-Secret JSON Backup Export:** Export your complete sessions, actions, preferences, and metadata as portable JSON while strictly stripping all Firebase & Google OAuth tokens.
-
----
-
-## 10. Custom Brand Kit, Shareable Web Reader & Live Meeting Mode (v2.0)
+## 12. Custom Brand Kit, Shareable Web Reader & Live Meeting Mode
 
 ### Custom Brand Kit & Deck Templates (`Settings → Brand Kit`)
 - **Cross-Device Synced Identity:** Configure your **Brand Name**, **Primary**, **Accent**, and **Canvas Background** hex colors (with curated presets like *Executive Navy*, *Warm Editorial*, *Midnight Tech*, *Forest Sage*, and native iOS `ColorPicker`), **Typography Pairing** (`Editorial Serif`, `Consulting Sans`, `Technical Mono`, `Minimal Swiss`), **Default Deck Mode**, and an optional **Brand Logo** (`PhotosPicker`, auto-downscaled ≤ 256px PNG with strict server-side PNG/JPEG magic-byte validation).
 - **Live Mini Slide Preview:** Instant live preview card in Settings showing how your colors, typography, colophon, and logo compose onto a 16:9 slide.
-- **Unified Rendering Everywhere:** Automatically styles **Google Slides Studio v3** (theme palette, font pairing, colophon, and cover logo), **Infographic Studio** (`3:4` & `16:9`), **White Paper HTML / PDF** exports, and **SVG Vector Charts**.
+- **Unified Rendering Everywhere:** Automatically styles **Google Slides Studio v3** (theme palette, font pairing, colophon, and cover logo), **Infographic Studio** (`3:4` & `16:9`), **Video Studio v2**, **White Paper HTML / PDF** exports, and **SVG Vector Charts**.
 
-### Shareable Interactive Web Reader (`/r/:token` & `/r/:token/audio`)
+### Shareable Interactive Web Reader (`/r/:token`)
 - **Opt-In Private-by-Default Sharing:** Reports remain 100% owner-private until you tap **Create Shareable Link** inside `ResearchReportSheet`. Generates a 256-bit cryptographically random revocable token (`1–90` day expiry; instant 1-tap **Revoke** invalidates the link immediately).
 - **Zero-JavaScript Security (`script-src 'none'`):** Serves a responsive dark/light editorial article locked behind a strict CSP, HSTS, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`, with zero user UIDs or internal IDs exposed in HTML or URLs.
-- **Rich Reading & Listening:** Collapsible CSS-only Table of Contents, inline vector SVG charts and Nano Banana visuals, HTTP `206 Partial Content` streaming audio player for the full-paper M4A audiobook, `ETag` / `If-None-Match` caching, and one-tap **Open in Google Slides** CTA.
+- **Rich Reading, Listening & Watching:** Collapsible CSS-only Table of Contents, inline vector SVG charts and Nano Banana visuals, HTTP `206 Partial Content` streaming **M4A audiobook / 2-Host podcast player** (`/r/:token/audio`), embedded **HTML5 `<video>` player** (`/r/:token/video`) with poster thumbnail (`/r/:token/video/thumb`) and native **WebVTT closed captions** (`/r/:token/video/captions.vtt`), `ETag` / `If-None-Match` caching, and one-tap **Open in Google Slides** CTA.
 
 ### Real-Time Live Meeting Mode (Diarized Meeting Studio)
 - **Constant-Memory Long-Meeting Recording (`MeetingCaptureEngine`):** Launches right from the **Capture** tab and streams bounded **25-second 16 kHz PCM16 WAV chunks** to `/api/meetings/:id/chunk`, deleting each temporary file immediately so even 90+ minute meetings stay at ~1 MB RAM.
 - **Live Diarization, Fast Chunk Triage & Tap-to-Rename Speakers:** Automatically separates speakers (`Speaker 1`, `Speaker 2`, …), fast-triages 25s chunks with `gemini-decision-1` to skip heavy extraction on small talk/filler, extracts live **Decisions**, **Open Questions**, and **Action Items** mid-meeting, and lets you tap any speaker chip to map `Speaker 1 → Maya` retroactively across the entire transcript.
 - **One-Tap Post-Meeting Minutes, Docs & Slides:** Ending a meeting compiles structured Executive Minutes into your **Sessions** + **Second Brain Memory Bank**, saves extracted action items to **Today**, and generates a `WhitePaperReport`-compatible recap ready for one-tap **Google Docs Minutes** or **Google Slides Recap Deck** export.
 
-### Security & Cellular Performance Hardening
-- **Native `zlib` Gzip Middleware:** Compresses JSON/HTML/SVG responses ≥ 1 KB on the fly (`Content-Encoding: gzip`, `Vary: Accept-Encoding`), cutting mobile bandwidth by 70–85% with zero extra runtime dependencies.
-- **Defense-in-Depth Headers & Auth:** `Strict-Transport-Security`, constant-time SHA-256 + `crypto.timingSafeEqual` cron secret validation, strict Firestore security rules (`shareLinks` & `briefing_schedules` Admin-SDK-only, strict `brandKit` schema/hex/size enforcement), and strict `brandKit` magic-byte logo checks.
+---
+
+## 13. Performance, Resiliency & Cross-Device Sync
+
+- **Unified Cross-Device Identity & iCloud Keychain Continuity:** Sign in with Google once to establish a canonical Firebase Auth identity shared across all your devices (syncing up to 100 conversations, all tasks/events, white papers, memory bank entries, and preferences via Firestore). On Apple devices signed into the same Apple ID, verified Google/Firebase refresh tokens automatically mirror via **iCloud Keychain (`kSecAttrSynchronizable`)** so newly installed iPhones/iPads auto-sign in on first launch — while Guest devices show a 1-tap Sign-In banner and seamlessly merge any guest captures into your account via `POST /api/account/merge-anonymous`.
+- **Multi-Instance Real-Time SSE Sync:** `/api/events/stream` pushes `< 200 ms` action, research, session, and preference updates across all foregrounded iPhones and iPads, bridged across horizontally scaled Cloud Run instances via Firestore `onSnapshot` (`users/{uid}/_meta/sync_signal`).
+- **SSE-First Adaptive Polling on iOS:** While `/api/events/stream` is live, background job pollers relax to a lightweight `15s` safety heartbeat, dropping automatically to `2.5–3s` fallback polling whenever SSE disconnects.
+- **Zero-Heap GCS Byte-Range Streaming (`206 Partial Content`):** When `RESEARCH_STORAGE_BUCKET` is configured, 1080p MP4 videos, M4A audiobooks, and high-res infographics stream directly from Cloud Storage to clients with full HTTP `Range` / `206` seeking and zero Node.js heap buffering.
+- **Firestore `.select(...)` Field Projection & HTTP `ETag` (`304 Not Modified`):** Action list hydration queries only lightweight artifact summary fields (skipping multi-KB markdown, sources, and assets for ~90% smaller payloads) and serves SHA-256 weak `ETag` headers so unchanged refreshes return instant `304 Not Modified`.
+- **Studio Resiliency — Concurrency Semaphore, Stale-Job Reaper & Graceful `SIGTERM`:**
+  - **`STUDIO_RENDER_SEMAPHORE`:** Bounds concurrent `ffmpeg` / `rsvg-convert` / image renders (default `2`, configurable `1–6`) so parallel Video, Audio, and Infographic jobs never exhaust container memory or CPU.
+  - **Stale-Job Auto-Reaping:** Detects jobs orphaned by server crashes or restarts (`12 min` standard / `20 min` cinematic threshold) and heals them into clean retryable states automatically.
+  - **`SIGTERM` Graceful Interruption:** On Cloud Run revision rollouts or scale-down, `interruptActiveStudioJobsOnShutdown` marks in-flight jobs cleanly as retryable (`"Interrupted by server update — tap Retry to resume"`), detaches Firestore listeners, and drains SSE/WebSockets cleanly before exit.
+  - **Unified Transient Retry & Timeout (`withRetry`):** Classifies retryable HTTP (`408/429/5xx`), gRPC, and socket errors with exponential backoff + jitter, `Retry-After` honoring, and per-attempt timeouts.
+- **Bounded iOS LRU Media Caches (`MeekerMediaCache` & `WhitePaperAssetCache`):** Thread-safe `NSCache` memory layers flush automatically on iOS memory warnings, paired with off-main-thread serial `.utility` LRU disk pruning (80% target headroom, 30s coalesced throttling) across Videos (`250 MB`), Audio (`120 MB`), White Papers (`80 MB`), Infographics (`60 MB`), and Video Thumbnails (`40 MB`).
+- **Single-Source-of-Truth Cloud Sync & Cross-Process `flock()`:** Authoritative Firestore reconciliation with monotonic `.dismissed` tombstones guarantees deleted items never resurrect across devices, widgets, or offline reconnects; POSIX `flock()` locking + monotonic `stateVersion` + `OfflineMutationQueue` eliminate races between `Meeker.app` and `MeekerWidgets.appex`.
+- **Proactive Morning Briefings, Push Alerts, Telemetry & Security:**
+  - Timezone-aware Morning Briefings (`UNCalendarNotificationTrigger`, `BGAppRefreshTask`, Cloud Scheduler `/api/cron/proactive-briefings`, native HTTP/2 Apple APNs ES256 provider + FCM fallback) and deep-linked completion alerts (`meeker://research?id=...`).
+  - Live **ADK Event Stream** observability in Settings and zero-secret JSON backups.
+  - Native `zlib` gzip compression (70–85% cellular bandwidth reduction on responses ≥ 1 KB), HSTS, strict zero-JS CSP on `/r/:token`, constant-time `crypto.timingSafeEqual` cron authentication, SSRF IP/DNS/redirect guards on BYOS URL ingestion, and strict magic-byte validation for uploaded PDFs, images, and Brand Kit logos.

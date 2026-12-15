@@ -491,6 +491,9 @@ public enum ActionSyncMerger {
             if item.hasCompletedFullAudio || item.isGeneratingFullAudio {
                 artifactKeywords.append("audio audiobook podcast")
             }
+            if (item.userSourceCount ?? 0) > 0 {
+                artifactKeywords.append("source pdf url youtube imported")
+            }
             let haystack = [
                 item.title,
                 item.notes,
@@ -628,6 +631,7 @@ public enum ActionSyncMerger {
         if target.videoDurationSeconds == nil { target.videoDurationSeconds = fallback.videoDurationSeconds }
         if target.videoDriveUrl == nil { target.videoDriveUrl = fallback.videoDriveUrl }
         if target.videoVariantCount == nil { target.videoVariantCount = fallback.videoVariantCount }
+        if target.userSourceCount == nil { target.userSourceCount = fallback.userSourceCount }
         if target.fullAudioStatus == nil { target.fullAudioStatus = fallback.fullAudioStatus }
         if target.fullAudioProgress == nil { target.fullAudioProgress = fallback.fullAudioProgress }
         if target.fullAudioDurationSeconds == nil { target.fullAudioDurationSeconds = fallback.fullAudioDurationSeconds }

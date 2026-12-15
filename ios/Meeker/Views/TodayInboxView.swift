@@ -40,6 +40,10 @@ struct TodayInboxView: View {
     @State private var editingReminder: AppleReminderItem?
     @State private var searchQuery: String = ""
     @State private var showingQuickAdd: Bool = false
+    @State private var showImportSourceSheet: Bool = false
+    @State private var openImportSourceAfterQuickAdd: Bool = false
+    @State private var pendingImportedResearchItem: ActionItem?
+    @State private var selectedResearchItem: ActionItem?
     @State private var isBatchApproving: Bool = false
     @State private var confirmClearCompleted: Bool = false
     @State private var refreshingBriefing: Bool = false
@@ -292,7 +296,17 @@ struct TodayInboxView: View {
                 await model.refreshAppleReminders(promptIfNeeded: false)
             }
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        MeekerHaptics.lightTap()
+                        showImportSourceSheet = true
+                    } label: {
+                        Image(systemName: "doc.badge.plus")
+                            .foregroundStyle(MeekerTheme.cobalt)
+                    }
+                    .accessibilityLabel("Import Source")
+                    .help("Import Source")
+
                     Button {
                         showingQuickAdd = true
                     } label: {
@@ -348,14 +362,43 @@ struct TodayInboxView: View {
             )) { identifiable in
                 PDFActivityShareSheet(url: identifiable.url)
             }
-            .sheet(isPresented: $showingQuickAdd) {
+            .sheet(isPresented: $showImportSourceSheet, onDismiss: {
+                if let imported = pendingImportedResearchItem {
+                    pendingImportedResearchItem = nil
+                    selectedResearchItem = imported
+                }
+            }) {
+                ImportSourceSheet(
+                    model: model,
+                    onImportedNewItem: { newItem in
+                        bucket = .research
+                        pendingImportedResearchItem = newItem
+                        showImportSourceSheet = false
+                    }
+                )
+            }
+            .sheet(item: $selectedResearchItem) { item in
+                ResearchReportSheet(item: item) { depth in
+                    await model.rerunResearch(item, depth: depth)
+                }
+                .environment(model)
+            }
+            .sheet(isPresented: $showingQuickAdd, onDismiss: {
+                if openImportSourceAfterQuickAdd {
+                    openImportSourceAfterQuickAdd = false
+                    showImportSourceSheet = true
+                }
+            }) {
                 QuickAddActionSheet(
                     initialKind: bucket == .research ? .searchQuery : (bucket == .events ? .calendarEvent : .task),
                     reminderLists: model.appleRemindersAuthorized ? model.appleReminderLists : [],
                     defaultReminderListId: (reminderListScope != "today" && reminderListScope != "all") ? reminderListScope : nil,
                     defaultInfographicOrientation: model.preferences.defaultInfographicOrientation,
                     defaultVideoMode: model.preferences.defaultVideoMode ?? .explainer,
-                    defaultVideoAspectRatio: model.preferences.defaultVideoAspectRatio ?? .landscape
+                    defaultVideoAspectRatio: model.preferences.defaultVideoAspectRatio ?? .landscape,
+                    onOpenImportSource: {
+                        openImportSourceAfterQuickAdd = true
+                    }
                 ) { kind, title, notes, dueDate, start, end, allDay, approveNow, priority, tags, directAppleListId, researchOutput, infographicOrientation, videoMode, videoAspectRatio in
                     Task {
                         if kind == .searchQuery && researchOutput == .video {
@@ -1353,6 +1396,7 @@ private struct QuickAddActionSheet: View {
     @State private var videoAspectRatio: VideoAspectRatio
     @State private var directAppleListId: String
 
+    let onOpenImportSource: (() -> Void)?
     let onSave: (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, QuickResearchOutput, InfographicOrientation, VideoProductionMode, VideoAspectRatio) -> Void
 
     init(
@@ -1362,9 +1406,11 @@ private struct QuickAddActionSheet: View {
         defaultInfographicOrientation: InfographicOrientation = .portrait,
         defaultVideoMode: VideoProductionMode = .explainer,
         defaultVideoAspectRatio: VideoAspectRatio = .landscape,
+        onOpenImportSource: (() -> Void)? = nil,
         onSave: @escaping (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, QuickResearchOutput, InfographicOrientation, VideoProductionMode, VideoAspectRatio) -> Void
     ) {
         self.reminderLists = reminderLists
+        self.onOpenImportSource = onOpenImportSource
         self.onSave = onSave
         _kind = State(initialValue: initialKind)
         _directAppleListId = State(initialValue: defaultReminderListId ?? "")
@@ -1409,6 +1455,32 @@ private struct QuickAddActionSheet: View {
                         Text("Research").tag(ActionItemKind.searchQuery)
                     }
                     .pickerStyle(.segmented)
+
+                    if kind == .searchQuery, let onOpenImportSource {
+                        Button {
+                            MeekerHaptics.lightTap()
+                            onOpenImportSource()
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.badge.plus")
+                                    .foregroundStyle(MeekerTheme.cobalt)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("Import Source Instead")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text("URL, YouTube, PDF, photo, or pasted notes")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
 
                 Section {

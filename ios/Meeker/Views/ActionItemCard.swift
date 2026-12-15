@@ -589,9 +589,33 @@ struct ActionItemCard: View {
     @ViewBuilder
     private var renderedArtifactsRow: some View {
         let summary = artifactSummary
-        if summary.hasAnyArtifacts {
+        let userSourceCount = item.userSourceCount ?? 0
+        if summary.hasAnyArtifacts || userSourceCount > 0 {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
+                    if userSourceCount > 0 {
+                        let sourceLabel = userSourceCount == 1 ? "1 Source" : "\(userSourceCount) Sources"
+                        Button {
+                            openResearchSheet()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(sourceLabel)
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                            .foregroundStyle(.secondary)
+                            .overlay(
+                                Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(sourceLabel) attached to \(item.title). Tap to inspect sources.")
+                    }
+
                     if summary.isGeneratingSlides {
                         Button {
                             MeekerHaptics.lightTap()

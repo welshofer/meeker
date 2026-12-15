@@ -1423,10 +1423,229 @@ public struct GoogleDocVariant: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public enum UserSourceKind: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case url
+    case youtube
+    case pdf
+    case image
+    case text
+    case markdown
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .url: return "Web Article"
+        case .youtube: return "YouTube Video"
+        case .pdf: return "PDF Document"
+        case .image: return "Document Photo"
+        case .text: return "Pasted Text"
+        case .markdown: return "Markdown"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .url: return "Web"
+        case .youtube: return "YouTube"
+        case .pdf: return "PDF"
+        case .image: return "Image"
+        case .text: return "Text"
+        case .markdown: return "Markdown"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .url: return "globe"
+        case .youtube: return "play.rectangle.fill"
+        case .pdf: return "doc.richtext.fill"
+        case .image: return "photo.fill"
+        case .text: return "doc.text.fill"
+        case .markdown: return "text.alignleft"
+        }
+    }
+}
+
+public struct UserSourceAttachment: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var kind: UserSourceKind
+    public var title: String
+    public var url: String?
+    public var fileName: String?
+    public var mimeType: String?
+    public var summary: String
+    public var keyPoints: [String]?
+    public var extractedExcerpt: String
+    public var wordCount: Int
+    public var byteSize: Int?
+    public var addedAt: String
+
+    public init(
+        id: String = "src_\(UUID().uuidString.prefix(12).lowercased())",
+        kind: UserSourceKind = .text,
+        title: String,
+        url: String? = nil,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        summary: String = "",
+        keyPoints: [String]? = nil,
+        extractedExcerpt: String = "",
+        wordCount: Int = 0,
+        byteSize: Int? = nil,
+        addedAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.url = url
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.summary = summary
+        self.keyPoints = keyPoints
+        self.extractedExcerpt = extractedExcerpt
+        self.wordCount = wordCount
+        self.byteSize = byteSize
+        self.addedAt = addedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, title, url, fileName, mimeType, summary, keyPoints, extractedExcerpt, wordCount, byteSize, addedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawId, !rawId.isEmpty {
+            self.id = rawId
+        } else {
+            self.id = "src_\(UUID().uuidString.prefix(12).lowercased())"
+        }
+        if let rawKind = (try? c.decodeIfPresent(String.self, forKey: .kind))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           let parsedKind = UserSourceKind(rawValue: rawKind) {
+            self.kind = parsedKind
+        } else {
+            self.kind = .text
+        }
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawTitle, !rawTitle.isEmpty {
+            self.title = rawTitle
+        } else {
+            self.title = "Untitled Source"
+        }
+        self.url = try? c.decodeIfPresent(String.self, forKey: .url)
+        self.fileName = try? c.decodeIfPresent(String.self, forKey: .fileName)
+        self.mimeType = try? c.decodeIfPresent(String.self, forKey: .mimeType)
+        self.summary = (try? c.decodeIfPresent(String.self, forKey: .summary)) ?? ""
+        self.keyPoints = try? c.decodeIfPresent([String].self, forKey: .keyPoints)
+        self.extractedExcerpt = (try? c.decodeIfPresent(String.self, forKey: .extractedExcerpt)) ?? ""
+        if let countInt = try? c.decodeIfPresent(Int.self, forKey: .wordCount) {
+            self.wordCount = max(0, countInt)
+        } else if let countDouble = try? c.decodeIfPresent(Double.self, forKey: .wordCount) {
+            self.wordCount = max(0, Int(countDouble.rounded()))
+        } else {
+            self.wordCount = 0
+        }
+        if let bytesInt = try? c.decodeIfPresent(Int.self, forKey: .byteSize) {
+            self.byteSize = bytesInt
+        } else if let bytesDouble = try? c.decodeIfPresent(Double.self, forKey: .byteSize) {
+            self.byteSize = Int(bytesDouble.rounded())
+        } else {
+            self.byteSize = nil
+        }
+        let rawAdded = (try? c.decodeIfPresent(String.self, forKey: .addedAt))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawAdded, !rawAdded.isEmpty {
+            self.addedAt = rawAdded
+        } else {
+            self.addedAt = DateFormatting.isoString()
+        }
+    }
+}
+
+public struct VideoChapter: Codable, Hashable, Sendable, Identifiable {
+    public var id: Int { index }
+    public var index: Int
+    public var title: String
+    public var kicker: String?
+    public var startSeconds: Double
+    public var endSeconds: Double
+
+    public init(
+        index: Int,
+        title: String,
+        kicker: String? = nil,
+        startSeconds: Double = 0,
+        endSeconds: Double = 0
+    ) {
+        self.index = index
+        self.title = title
+        self.kicker = kicker
+        self.startSeconds = startSeconds
+        self.endSeconds = endSeconds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case index, title, kicker, startSeconds, endSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let idx = try? c.decodeIfPresent(Int.self, forKey: .index) {
+            self.index = idx
+        } else if let idxDouble = try? c.decodeIfPresent(Double.self, forKey: .index) {
+            self.index = Int(idxDouble.rounded())
+        } else {
+            self.index = 0
+        }
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawTitle, !rawTitle.isEmpty {
+            self.title = rawTitle
+        } else {
+            self.title = "Chapter \(self.index + 1)"
+        }
+        let rawKicker = (try? c.decodeIfPresent(String.self, forKey: .kicker))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawKicker, !rawKicker.isEmpty {
+            self.kicker = rawKicker
+        } else {
+            self.kicker = nil
+        }
+        if let start = try? c.decodeIfPresent(Double.self, forKey: .startSeconds) {
+            self.startSeconds = max(0, start.isFinite ? start : 0)
+        } else if let startInt = try? c.decodeIfPresent(Int.self, forKey: .startSeconds) {
+            self.startSeconds = Double(max(0, startInt))
+        } else {
+            self.startSeconds = 0
+        }
+        if let end = try? c.decodeIfPresent(Double.self, forKey: .endSeconds) {
+            self.endSeconds = max(self.startSeconds, end.isFinite ? end : self.startSeconds)
+        } else if let endInt = try? c.decodeIfPresent(Int.self, forKey: .endSeconds) {
+            self.endSeconds = max(self.startSeconds, Double(max(0, endInt)))
+        } else {
+            self.endSeconds = self.startSeconds
+        }
+    }
+
+    public var formattedStart: String {
+        let clamped = startSeconds.isFinite ? max(0, startSeconds) : 0
+        let total = Int(clamped.rounded(.down))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%d:%02d", mins, secs)
+    }
+}
+
 public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var assetId: String
     public var thumbnailAssetId: String?
+    public var vttAssetId: String?
     public var mode: VideoProductionMode
     public var aspectRatio: VideoAspectRatio
     public var narrationFormat: VideoNarrationFormat
@@ -1438,6 +1657,7 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
     public var durationSeconds: Int?
     public var byteSize: Int?
     public var sceneCount: Int?
+    public var chapters: [VideoChapter]?
     public var driveUrl: String?
     public var createdAt: String
 
@@ -1445,6 +1665,7 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
         id: String,
         assetId: String,
         thumbnailAssetId: String? = nil,
+        vttAssetId: String? = nil,
         mode: VideoProductionMode = .explainer,
         aspectRatio: VideoAspectRatio = .landscape,
         narrationFormat: VideoNarrationFormat = .twoHost,
@@ -1456,12 +1677,14 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
         durationSeconds: Int? = nil,
         byteSize: Int? = nil,
         sceneCount: Int? = nil,
+        chapters: [VideoChapter]? = nil,
         driveUrl: String? = nil,
         createdAt: String = DateFormatting.isoString()
     ) {
         self.id = id
         self.assetId = assetId
         self.thumbnailAssetId = thumbnailAssetId
+        self.vttAssetId = vttAssetId
         self.mode = mode
         self.aspectRatio = aspectRatio
         self.narrationFormat = narrationFormat
@@ -1473,13 +1696,14 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
         self.durationSeconds = durationSeconds
         self.byteSize = byteSize
         self.sceneCount = sceneCount
+        self.chapters = chapters
         self.driveUrl = driveUrl
         self.createdAt = createdAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, assetId, thumbnailAssetId, mode, aspectRatio, narrationFormat, burnCaptions
-        case style, visualThemeId, visualThemeName, title, durationSeconds, byteSize, sceneCount, driveUrl, createdAt
+        case id, assetId, thumbnailAssetId, vttAssetId, mode, aspectRatio, narrationFormat, burnCaptions
+        case style, visualThemeId, visualThemeName, title, durationSeconds, byteSize, sceneCount, chapters, driveUrl, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1492,6 +1716,7 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
         self.id = (decodedId?.isEmpty == false) ? decodedId! : resolvedAssetId
         self.assetId = resolvedAssetId
         self.thumbnailAssetId = try? c.decodeIfPresent(String.self, forKey: .thumbnailAssetId)
+        self.vttAssetId = try? c.decodeIfPresent(String.self, forKey: .vttAssetId)
         self.mode = (try? c.decodeIfPresent(VideoProductionMode.self, forKey: .mode)) ?? .explainer
         self.aspectRatio = (try? c.decodeIfPresent(VideoAspectRatio.self, forKey: .aspectRatio)) ?? .landscape
         self.narrationFormat = (try? c.decodeIfPresent(VideoNarrationFormat.self, forKey: .narrationFormat)) ?? .twoHost
@@ -1517,6 +1742,7 @@ public struct VideoVariant: Codable, Hashable, Sendable, Identifiable {
         }
         self.byteSize = try? c.decodeIfPresent(Int.self, forKey: .byteSize)
         self.sceneCount = try? c.decodeIfPresent(Int.self, forKey: .sceneCount)
+        self.chapters = try? c.decodeIfPresent([VideoChapter].self, forKey: .chapters)
         self.driveUrl = try? c.decodeIfPresent(String.self, forKey: .driveUrl)
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
     }
@@ -1544,6 +1770,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var keyMetrics: [WhitePaperMetric]?
     public var markdown: String
     public var sources: [GroundingSource]
+    public var userSources: [UserSourceAttachment]?
     public var assets: [WhitePaperAsset]
     public var style: ReportStyle
     public var editorialVoice: EditorialVoice?
@@ -1615,9 +1842,11 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var videoThemeId: String?
     public var videoAssetId: String?
     public var videoThumbnailAssetId: String?
+    public var videoVttAssetId: String?
     public var videoTitle: String?
     public var videoDurationSeconds: Int?
     public var videoByteSize: Int?
+    public var videoChapters: [VideoChapter]?
     public var videoDriveUrl: String?
     public var videoError: String?
     public var videoVariants: [VideoVariant]?
@@ -1653,6 +1882,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         keyMetrics: [WhitePaperMetric]? = nil,
         markdown: String = "",
         sources: [GroundingSource] = [],
+        userSources: [UserSourceAttachment]? = nil,
         assets: [WhitePaperAsset] = [],
         style: ReportStyle = .editorial,
         editorialVoice: EditorialVoice? = nil,
@@ -1724,9 +1954,11 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         videoThemeId: String? = nil,
         videoAssetId: String? = nil,
         videoThumbnailAssetId: String? = nil,
+        videoVttAssetId: String? = nil,
         videoTitle: String? = nil,
         videoDurationSeconds: Int? = nil,
         videoByteSize: Int? = nil,
+        videoChapters: [VideoChapter]? = nil,
         videoDriveUrl: String? = nil,
         videoError: String? = nil,
         videoVariants: [VideoVariant]? = nil,
@@ -1761,6 +1993,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.keyMetrics = keyMetrics
         self.markdown = markdown
         self.sources = sources
+        self.userSources = userSources
         self.assets = assets
         self.style = style
         self.editorialVoice = editorialVoice
@@ -1832,9 +2065,11 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.videoThemeId = videoThemeId
         self.videoAssetId = videoAssetId
         self.videoThumbnailAssetId = videoThumbnailAssetId
+        self.videoVttAssetId = videoVttAssetId
         self.videoTitle = videoTitle
         self.videoDurationSeconds = videoDurationSeconds
         self.videoByteSize = videoByteSize
+        self.videoChapters = videoChapters
         self.videoDriveUrl = videoDriveUrl
         self.videoError = videoError
         self.videoVariants = videoVariants
@@ -1943,6 +2178,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                 id: assetId,
                 assetId: assetId,
                 thumbnailAssetId: videoThumbnailAssetId,
+                vttAssetId: videoVttAssetId,
                 mode: videoMode ?? .explainer,
                 aspectRatio: videoAspectRatio ?? .landscape,
                 narrationFormat: videoNarrationFormat ?? .twoHost,
@@ -1954,6 +2190,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                 durationSeconds: videoDurationSeconds,
                 byteSize: videoByteSize,
                 sceneCount: nil,
+                chapters: videoChapters,
                 driveUrl: videoDriveUrl,
                 createdAt: exportedVideoAt ?? updatedAt
             )
@@ -2325,6 +2562,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var videoDurationSeconds: Int?
     public var videoDriveUrl: String?
     public var videoVariantCount: Int?
+    public var userSourceCount: Int?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
     public var requestedInfographicOrientation: InfographicOrientation?
@@ -2398,6 +2636,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         videoDurationSeconds: Int? = nil,
         videoDriveUrl: String? = nil,
         videoVariantCount: Int? = nil,
+        userSourceCount: Int? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
         requestedInfographicOrientation: InfographicOrientation? = nil,
@@ -2470,6 +2709,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.videoDurationSeconds = videoDurationSeconds
         self.videoDriveUrl = videoDriveUrl
         self.videoVariantCount = videoVariantCount
+        self.userSourceCount = userSourceCount
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
         self.requestedInfographicOrientation = requestedInfographicOrientation
@@ -2672,6 +2912,9 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         if videoVarCount > 0 {
             self.videoVariantCount = videoVarCount
         }
+        if let srcCount = report.userSources?.count, srcCount > 0 {
+            self.userSourceCount = srcCount
+        }
 
         guard !isStandaloneBrief else { return }
 
@@ -2724,6 +2967,7 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         videoDurationSeconds = nil
         videoDriveUrl = nil
         videoVariantCount = nil
+        userSourceCount = nil
         fullAudioStatus = nil
         fullAudioProgress = nil
         fullAudioDurationSeconds = nil
@@ -3404,6 +3648,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
     public var viewCount: Int
     public var includeSlidesLink: Bool
     public var includeAudio: Bool
+    public var includeVideo: Bool?
     public var shareUrl: String?
 
     public init(
@@ -3415,6 +3660,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         viewCount: Int = 0,
         includeSlidesLink: Bool = true,
         includeAudio: Bool = true,
+        includeVideo: Bool? = nil,
         shareUrl: String? = nil
     ) {
         self.token = token
@@ -3425,6 +3671,7 @@ public struct ReportShareLinkInfo: Codable, Hashable, Sendable {
         self.viewCount = viewCount
         self.includeSlidesLink = includeSlidesLink
         self.includeAudio = includeAudio
+        self.includeVideo = includeVideo
         self.shareUrl = shareUrl
     }
 }

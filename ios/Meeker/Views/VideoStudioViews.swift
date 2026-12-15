@@ -78,19 +78,22 @@ struct VideoPlayerPresentation: Identifiable, Hashable, Sendable {
     let title: String
     let subtitle: String
     let driveUrl: String?
+    let chapters: [VideoChapter]
 
     init(
         id: String = UUID().uuidString,
         url: URL,
         title: String,
         subtitle: String,
-        driveUrl: String? = nil
+        driveUrl: String? = nil,
+        chapters: [VideoChapter] = []
     ) {
         self.id = id
         self.url = url
         self.title = title
         self.subtitle = subtitle
         self.driveUrl = driveUrl
+        self.chapters = chapters
     }
 }
 
@@ -108,6 +111,7 @@ struct VideoStudioCardState: Sendable {
     let burnCaptions: Bool
     let activeThemeId: String
     let variants: [VideoVariant]
+    let chapters: [VideoChapter]
     let selectedVariantId: String?
     let hasCompletedVideo: Bool
     let isGenerating: Bool
@@ -115,6 +119,48 @@ struct VideoStudioCardState: Sendable {
     let driveUrl: String?
     let isStarting: Bool
     let title: String
+
+    init(
+        reportId: String?,
+        status: WhitePaperVideoStatus?,
+        progress: Int,
+        stage: String?,
+        error: String?,
+        activeMode: VideoProductionMode,
+        activeAspectRatio: VideoAspectRatio,
+        activeNarrationFormat: VideoNarrationFormat,
+        burnCaptions: Bool,
+        activeThemeId: String,
+        variants: [VideoVariant],
+        chapters: [VideoChapter] = [],
+        selectedVariantId: String?,
+        hasCompletedVideo: Bool,
+        isGenerating: Bool,
+        durationSeconds: Int?,
+        driveUrl: String?,
+        isStarting: Bool,
+        title: String
+    ) {
+        self.reportId = reportId
+        self.status = status
+        self.progress = progress
+        self.stage = stage
+        self.error = error
+        self.activeMode = activeMode
+        self.activeAspectRatio = activeAspectRatio
+        self.activeNarrationFormat = activeNarrationFormat
+        self.burnCaptions = burnCaptions
+        self.activeThemeId = activeThemeId
+        self.variants = variants
+        self.chapters = chapters
+        self.selectedVariantId = selectedVariantId
+        self.hasCompletedVideo = hasCompletedVideo
+        self.isGenerating = isGenerating
+        self.durationSeconds = durationSeconds
+        self.driveUrl = driveUrl
+        self.isStarting = isStarting
+        self.title = title
+    }
 
     var activeTheme: VisualThemePreset {
         VisualThemePreset.resolve(activeThemeId)
@@ -126,6 +172,13 @@ struct VideoStudioCardState: Sendable {
             return matched
         }
         return variants.last ?? variants.first
+    }
+
+    var activeChapters: [VideoChapter] {
+        if let variantChapters = activeVariant?.chapters, !variantChapters.isEmpty {
+            return variantChapters
+        }
+        return chapters
     }
 
     var activeVariantIndex: Int {
@@ -207,6 +260,7 @@ struct VideoStudioCardView: View {
     let onDeleteVariant: (_ reportId: String, _ variantId: String) async -> Void
     let onWatchVideo: (VideoPlayerPresentation) -> Void
     let onShareVideo: (URL) -> Void
+    var onRefineVideo: ((VideoVariant?) -> Void)? = nil
 
     @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
 
@@ -295,6 +349,12 @@ struct VideoStudioCardView: View {
                         MeekerHaptics.lightTap()
                         onOpenThemePicker(true)
                     },
+                    onRefine: onRefineVideo != nil
+                        ? {
+                            MeekerHaptics.lightTap()
+                            onRefineVideo?(active)
+                        }
+                        : nil,
                     onRequestDelete: {
                         MeekerHaptics.lightTap()
                         pendingDeleteVariant = active
@@ -323,6 +383,12 @@ struct VideoStudioCardView: View {
                     onWatchVariant: { variant in
                         watchVariant(variant, reportId: reportId)
                     },
+                    onRefineVariant: onRefineVideo != nil
+                        ? { variant in
+                            MeekerHaptics.lightTap()
+                            onRefineVideo?(variant)
+                        }
+                        : nil,
                     onRequestDelete: { variant in
                         MeekerHaptics.lightTap()
                         pendingDeleteVariant = variant
@@ -471,12 +537,19 @@ struct VideoStudioCardView: View {
             defer { isLoadingPlay = false }
             do {
                 let localURL = try await resolveLocalVideoURL(for: variant, reportId: reportId)
+                let resolvedChapters: [VideoChapter] = {
+                    if let variantChapters = variant.chapters, !variantChapters.isEmpty {
+                        return variantChapters
+                    }
+                    return state.activeChapters
+                }()
                 let presentation = VideoPlayerPresentation(
                     id: "\(reportId)-\(variant.id)",
                     url: localURL,
                     title: variant.title.isEmpty ? state.title : variant.title,
                     subtitle: subtitleForVariant(variant),
-                    driveUrl: variant.driveUrl ?? state.driveUrl
+                    driveUrl: variant.driveUrl ?? state.driveUrl,
+                    chapters: resolvedChapters
                 )
                 onWatchVideo(presentation)
             } catch {
@@ -993,6 +1066,7 @@ private struct VideoActiveActionBar: View {
     let onSaveToPhotos: () -> Void
     let onShare: () -> Void
     let onRenderAnotherStyle: () -> Void
+    let onRefine: (() -> Void)?
     let onRequestDelete: () -> Void
 
     private var driveURL: URL? {
@@ -1077,9 +1151,30 @@ private struct VideoActiveActionBar: View {
             }
 
             HStack(spacing: 8) {
+                if let onRefine {
+                    Button(action: onRefine) {
+                        Label("Refine", systemImage: "wand.and.stars")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8.5)
+                            .background(MeekerTheme.amber.opacity(0.15), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(MeekerTheme.amber.opacity(0.32), lineWidth: 1)
+                            )
+                            .foregroundStyle(MeekerTheme.amber)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isGenerating)
+                    .accessibilityLabel("Refine active video with instructions")
+                }
+
                 Button(action: onRenderAnotherStyle) {
-                    Label("+ Render Style", systemImage: "paintpalette.fill")
+                    Label(onRefine != nil && driveURL != nil ? "+ Style" : "+ Render Style", systemImage: "paintpalette.fill")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.84)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8.5)
                         .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1135,6 +1230,7 @@ private struct VideoVariantFilmstripView: View {
     let accent: Color
     let onSelectVariant: (String) -> Void
     let onWatchVariant: (VideoVariant) -> Void
+    var onRefineVariant: ((VideoVariant) -> Void)? = nil
     let onRequestDelete: (VideoVariant) -> Void
     let onAddAnotherStyle: () -> Void
 
@@ -1172,6 +1268,13 @@ private struct VideoVariantFilmstripView: View {
                                 onWatchVariant(variant)
                             } label: {
                                 Label("Watch Video", systemImage: "play.fill")
+                            }
+                            if let onRefineVariant {
+                                Button {
+                                    onRefineVariant(variant)
+                                } label: {
+                                    Label("Refine Video...", systemImage: "wand.and.stars")
+                                }
                             }
                             Button(role: .destructive) {
                                 onRequestDelete(variant)
@@ -1642,6 +1745,35 @@ private struct VideoNarrationPills: View {
 
 // MARK: - 8. Fullscreen Native AVKit Video Player Sheet
 
+@MainActor
+@Observable
+private final class VideoPlaybackObserver {
+    var currentTime: Double = 0
+    private var timeObserverToken: Any?
+    private weak var observedPlayer: AVPlayer?
+
+    func attach(to player: AVPlayer) {
+        detach()
+        observedPlayer = player
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            let secs = CMTimeGetSeconds(time)
+            guard secs.isFinite else { return }
+            Task { @MainActor [weak self] in
+                self?.currentTime = max(0, secs)
+            }
+        }
+    }
+
+    func detach() {
+        if let token = timeObserverToken, let player = observedPlayer {
+            player.removeTimeObserver(token)
+        }
+        timeObserverToken = nil
+        observedPlayer = nil
+    }
+}
+
 struct MeekerVideoPlayerSheet: View {
     let presentation: VideoPlayerPresentation
 
@@ -1649,10 +1781,15 @@ struct MeekerVideoPlayerSheet: View {
     @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
 
     @State private var player: AVPlayer?
+    @State private var playbackObserver = VideoPlaybackObserver()
     @State private var isSavingToPhotos = false
     @State private var savedToPhotos = false
     @State private var statusError: String?
     @State private var shareURL: URL?
+
+    private var hasChapters: Bool {
+        !presentation.chapters.isEmpty
+    }
 
     var body: some View {
         ZStack {
@@ -1680,9 +1817,14 @@ struct MeekerVideoPlayerSheet: View {
                 }
 
                 if let player {
-                    VideoPlayer(player: player)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .ignoresSafeArea(edges: .bottom)
+                    if hasChapters {
+                        VideoPlayer(player: player)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VideoPlayer(player: player)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .ignoresSafeArea(edges: .bottom)
+                    }
                 } else {
                     VStack(spacing: 10) {
                         ProgressView()
@@ -1692,6 +1834,14 @@ struct MeekerVideoPlayerSheet: View {
                             .foregroundStyle(.white.opacity(0.75))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                if hasChapters {
+                    VideoPlayerChapterStrip(
+                        chapters: presentation.chapters,
+                        currentTime: playbackObserver.currentTime,
+                        onSelectChapter: seekToChapter
+                    )
                 }
             }
         }
@@ -1724,13 +1874,25 @@ struct MeekerVideoPlayerSheet: View {
         let avPlayer = AVPlayer(playerItem: item)
         avPlayer.allowsExternalPlayback = true
         player = avPlayer
+        if hasChapters {
+            playbackObserver.attach(to: avPlayer)
+        }
         avPlayer.play()
     }
 
     private func teardownPlayer() {
+        playbackObserver.detach()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
+    }
+
+    private func seekToChapter(_ chapter: VideoChapter) {
+        let clamped = max(0, chapter.startSeconds)
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        playbackObserver.currentTime = clamped
+        player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        MeekerHaptics.lightTap()
     }
 
     private func closePlayer() {
@@ -1766,6 +1928,112 @@ struct MeekerVideoPlayerSheet: View {
             from: presentation.url,
             title: presentation.title
         )
+    }
+}
+
+private struct VideoPlayerChapterStrip: View {
+    let chapters: [VideoChapter]
+    let currentTime: Double
+    let onSelectChapter: (VideoChapter) -> Void
+
+    private var activeChapter: VideoChapter? {
+        for (idx, chapter) in chapters.enumerated() {
+            if isActive(chapter, index: idx) {
+                return chapter
+            }
+        }
+        return nil
+    }
+
+    private func isActive(_ chapter: VideoChapter, index: Int) -> Bool {
+        if currentTime >= chapter.startSeconds && currentTime < chapter.endSeconds {
+            return true
+        }
+        if index == chapters.count - 1 && chapter.endSeconds <= chapter.startSeconds && currentTime >= chapter.startSeconds {
+            return true
+        }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Label("CHAPTERS (\(chapters.count))", systemImage: "list.bullet.rectangle")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(.white.opacity(0.62))
+                Spacer(minLength: 6)
+                if let active = activeChapter {
+                    Text("\(active.formattedStart) · \(active.title)")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MeekerTheme.warmGold)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(chapters.enumerated()), id: \.element.id) { idx, chapter in
+                            let active = isActive(chapter, index: idx)
+                            Button {
+                                onSelectChapter(chapter)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(chapter.formattedStart)
+                                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                                        .padding(.horizontal, 5.5)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            active ? Color.black.opacity(0.24) : Color.white.opacity(0.12),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(active ? .white : MeekerTheme.warmGold)
+
+                                    Text(chapter.title)
+                                        .font(.caption2.weight(active ? .bold : .semibold))
+                                        .lineLimit(1)
+                                        .foregroundStyle(active ? .white : .white.opacity(0.85))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    active ? MeekerTheme.amber : Color.white.opacity(0.11),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .stroke(
+                                            active ? MeekerTheme.warmGold.opacity(0.85) : Color.white.opacity(0.14),
+                                            lineWidth: active ? 1.2 : 0.8
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .id(chapter.id)
+                            .accessibilityLabel("Jump to chapter \(chapter.title) at \(chapter.formattedStart)\(active ? ", playing" : "")")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                }
+                .onChange(of: activeChapter?.id) { _, newId in
+                    guard let newId else { return }
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        proxy.scrollTo(newId, anchor: .center)
+                    }
+                }
+            }
+        }
+        .padding(.top, 9)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.black.opacity(0.88))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 0.5)
+        }
     }
 }
 
@@ -1845,5 +2113,384 @@ private struct VideoPlayerTopBar: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .background(Color.black.opacity(0.82))
+    }
+}
+
+// MARK: - 9. In-Place Video Refine Sheet (Standalone, Lightweight Stack Frame)
+
+struct VideoRefinementRequest: Sendable {
+    let instructions: String
+    let mode: VideoProductionMode?
+    let narrationFormat: VideoNarrationFormat?
+    let burnCaptions: Bool?
+    let createNewVariant: Bool
+}
+
+private enum RefineVideoModeChoice: String, CaseIterable, Identifiable {
+    case keep
+    case explainer
+    case cinematic
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .keep: return "Keep"
+        case .explainer: return "Explainer"
+        case .cinematic: return "Cinematic"
+        }
+    }
+
+    var modeOverride: VideoProductionMode? {
+        switch self {
+        case .keep: return nil
+        case .explainer: return .explainer
+        case .cinematic: return .cinematic
+        }
+    }
+}
+
+private enum RefineVideoCaptionsChoice: String, CaseIterable, Identifiable {
+    case keep
+    case off
+    case on
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .keep: return "Keep"
+        case .off: return "Off"
+        case .on: return "On"
+        }
+    }
+
+    var burnOverride: Bool? {
+        switch self {
+        case .keep: return nil
+        case .off: return false
+        case .on: return true
+        }
+    }
+}
+
+struct RefineVideoSheet: View {
+    let videoTitle: String
+    let currentMode: VideoProductionMode
+    let currentTheme: VisualThemePreset
+    let currentAspectRatio: VideoAspectRatio
+    let onSubmit: (VideoRefinementRequest) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var instructions: String = ""
+    @State private var modeChoice: RefineVideoModeChoice = .keep
+    @State private var captionsChoice: RefineVideoCaptionsChoice = .keep
+    @State private var saveAsNewVariant: Bool = true
+    @State private var isSubmitting = false
+    @State private var errorMessage: String?
+
+    private static let presetChips: [String] = [
+        "Tighten pacing & punchier hook",
+        "Switch to Cinematic Veo 3.1",
+        "Switch to single narrator",
+        "Burn in captions",
+        "Emphasize key numbers",
+    ]
+
+    private var accent: Color { VideoStudioCardView.videoAccent }
+
+    private var canSubmit: Bool {
+        !isSubmitting && instructions.trimmingCharacters(in: .whitespacesAndNewlines).count >= 3
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    RefineVideoTargetBadgeCard(
+                        title: videoTitle,
+                        mode: currentMode,
+                        theme: currentTheme,
+                        aspectRatio: currentAspectRatio,
+                        accent: accent
+                    )
+
+                    RefineVideoPresetChipsSection(
+                        presets: Self.presetChips,
+                        accent: accent,
+                        onTapPreset: applyPreset
+                    )
+
+                    RefineVideoInstructionsCard(
+                        instructions: $instructions,
+                        accent: accent
+                    )
+
+                    RefineVideoOverridesCard(
+                        modeChoice: $modeChoice,
+                        captionsChoice: $captionsChoice,
+                        saveAsNewVariant: $saveAsNewVariant,
+                        accent: accent
+                    )
+
+                    if let errorMessage, !errorMessage.isEmpty {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(MeekerTheme.coral)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Button(action: submit) {
+                        HStack(spacing: 8) {
+                            if isSubmitting {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: "wand.and.stars")
+                                    .font(.subheadline.weight(.bold))
+                            }
+                            Text(isSubmitting ? "Refining Video..." : "Refine Video")
+                        }
+                        .font(.subheadline.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12.5)
+                        .background(
+                            canSubmit ? accent : Color.secondary.opacity(0.32),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSubmit)
+                }
+                .padding(16)
+            }
+            .background(MeekerTheme.groupedBackground)
+            .navigationTitle("Refine Video")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isSubmitting)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(isSubmitting)
+                }
+            }
+        }
+    }
+
+    private func applyPreset(_ chip: String) {
+        MeekerHaptics.lightTap()
+        let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            instructions = chip
+        } else if !trimmed.localizedCaseInsensitiveContains(chip) {
+            instructions = "\(trimmed); \(chip.lowercased())"
+        }
+        if chip.localizedCaseInsensitiveContains("Cinematic") && modeChoice == .keep {
+            modeChoice = .cinematic
+        }
+        if chip.localizedCaseInsensitiveContains("Burn in captions") && captionsChoice == .keep {
+            captionsChoice = .on
+        }
+    }
+
+    private func submit() {
+        let clean = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count >= 3, !isSubmitting else { return }
+        isSubmitting = true
+        errorMessage = nil
+        let lower = clean.lowercased()
+        let inferredNarration: VideoNarrationFormat?
+        if lower.contains("single narrator") || lower.contains("solo narrator") {
+            inferredNarration = .narrator
+        } else if lower.contains("two host") || lower.contains("two-host") || lower.contains("2-host") {
+            inferredNarration = .twoHost
+        } else {
+            inferredNarration = nil
+        }
+        let request = VideoRefinementRequest(
+            instructions: clean,
+            mode: modeChoice.modeOverride,
+            narrationFormat: inferredNarration,
+            burnCaptions: captionsChoice.burnOverride,
+            createNewVariant: saveAsNewVariant
+        )
+        Task {
+            defer { isSubmitting = false }
+            do {
+                try await onSubmit(request)
+                MeekerHaptics.actionApproved()
+                dismiss()
+            } catch {
+                MeekerHaptics.warning()
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct RefineVideoTargetBadgeCard: View {
+    let title: String
+    let mode: VideoProductionMode
+    let theme: VisualThemePreset
+    let aspectRatio: VideoAspectRatio
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+
+            HStack(spacing: 6) {
+                PillBadge(
+                    mode == .cinematic ? "Veo 3.1" : "Explainer",
+                    systemImage: mode.iconName,
+                    color: accent
+                )
+                PillBadge(
+                    aspectRatio.shortName,
+                    systemImage: aspectRatio.iconName,
+                    color: accent
+                )
+                HStack(spacing: 4) {
+                    VideoThemePaletteDot(theme: theme, size: 9)
+                    Text(theme.shortName)
+                        .font(.caption2.weight(.semibold))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.07), in: Capsule())
+                .foregroundStyle(.primary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(accent.opacity(0.24), lineWidth: 1)
+        )
+    }
+}
+
+private struct RefineVideoPresetChipsSection: View {
+    let presets: [String]
+    let accent: Color
+    let onTapPreset: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Quick refinements")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(presets, id: \.self) { chip in
+                        Button {
+                            onTapPreset(chip)
+                        } label: {
+                            Text(chip)
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(accent.opacity(0.12), in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .stroke(accent.opacity(0.26), lineWidth: 1)
+                                )
+                                .foregroundStyle(accent)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+}
+
+private struct RefineVideoInstructionsCard: View {
+    @Binding var instructions: String
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Refinement instructions")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            TextField(
+                "e.g., Tighten the intro hook, add stronger data visuals, and keep narration punchier...",
+                text: $instructions,
+                axis: .vertical
+            )
+            .font(.subheadline)
+            .lineLimit(3...6)
+            .padding(12)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(accent.opacity(0.32), lineWidth: 1)
+            )
+        }
+    }
+}
+
+private struct RefineVideoOverridesCard: View {
+    @Binding var modeChoice: RefineVideoModeChoice
+    @Binding var captionsChoice: RefineVideoCaptionsChoice
+    @Binding var saveAsNewVariant: Bool
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Production Mode")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Picker("Production Mode", selection: $modeChoice) {
+                    ForEach(RefineVideoModeChoice.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Burn-in Captions")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Picker("Burn-in Captions", selection: $captionsChoice) {
+                    ForEach(RefineVideoCaptionsChoice.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Toggle(isOn: $saveAsNewVariant) {
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("Save as new variant")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("Keeps the current video in your gallery alongside the refined cut")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(accent)
+        }
+        .padding(12)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 }

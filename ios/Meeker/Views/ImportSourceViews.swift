@@ -1,0 +1,1628 @@
+import MeekerCore
+import PhotosUI
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+// MARK: - Source Import Mode & Post-Import Studio Options
+
+private enum ImportSourceMode: String, CaseIterable, Identifiable {
+    case url
+    case file
+    case photo
+    case text
+
+    var id: String { rawValue }
+
+    var pickerLabel: String {
+        switch self {
+        case .url: return "URL / YT"
+        case .file: return "PDF / File"
+        case .photo: return "Doc Photo"
+        case .text: return "Text"
+        }
+    }
+}
+
+private enum PostImportStudioAction: String, CaseIterable, Identifiable {
+    case importOnly
+    case video
+    case infographic
+    case whitePaper
+    case slides
+    case sheet
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .importOnly: return "Import Only"
+        case .video: return "Video"
+        case .infographic: return "4K Infographic"
+        case .whitePaper: return "White Paper"
+        case .slides: return "Slides"
+        case .sheet: return "Sheet"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .importOnly: return "tray.and.arrow.down.fill"
+        case .video: return "film.stack.fill"
+        case .infographic: return "rectangle.3.group.fill"
+        case .whitePaper: return "doc.richtext.fill"
+        case .slides: return "rectangle.stack.fill"
+        case .sheet: return "tablecells.fill"
+        }
+    }
+
+    var accent: Color {
+        switch self {
+        case .importOnly: return MeekerTheme.amber
+        case .video: return VideoStudioCardView.videoAccent
+        case .infographic: return Color(red: 0.48, green: 0.32, blue: 0.82)
+        case .whitePaper: return MeekerTheme.amber
+        case .slides: return MeekerTheme.slidesGold
+        case .sheet: return MeekerTheme.sheetsGreen
+        }
+    }
+}
+
+// MARK: - Lightweight Flat Payloads
+
+private struct SelectedFileAttachment: Sendable {
+    let kind: UserSourceKind
+    let fileName: String
+    let mimeType: String
+    let data: Data
+    let utf8Text: String?
+
+    var byteSize: Int { data.count }
+}
+
+private struct SelectedPhotoAttachment: Sendable {
+    let data: Data
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let fileName: String
+
+    var byteSize: Int { data.count }
+}
+
+private struct PreparedSourcePayload: Sendable {
+    let kind: UserSourceKind
+    let url: String?
+    let fileName: String?
+    let mimeType: String?
+    let dataBase64: String?
+    let text: String?
+    let title: String?
+}
+
+// MARK: - Document Photo Compression & Formatting Helpers
+
+private enum DocumentPhotoProcessor {
+    static let maxDimension: CGFloat = 2400
+    static let maxBytes: Int = 4 * 1024 * 1024
+    static let defaultQuality: CGFloat = 0.82
+
+    nonisolated static func process(_ rawData: Data) -> SelectedPhotoAttachment? {
+        guard let sourceImage = UIImage(data: rawData) else { return nil }
+        let scaled = normalizedAndScaled(sourceImage, maxDimension: maxDimension)
+        let qualities: [CGFloat] = [defaultQuality, 0.72, 0.60, 0.48]
+        var encoded: Data?
+        for quality in qualities {
+            if let jpeg = scaled.jpegData(compressionQuality: quality) {
+                encoded = jpeg
+                if jpeg.count <= maxBytes {
+                    break
+                }
+            }
+        }
+        guard let finalData = encoded, finalData.count <= maxBytes else {
+            return nil
+        }
+        let width = Int((scaled.size.width * scaled.scale).rounded())
+        let height = Int((scaled.size.height * scaled.scale).rounded())
+        return SelectedPhotoAttachment(
+            data: finalData,
+            pixelWidth: width,
+            pixelHeight: height,
+            fileName: "document-photo.jpg"
+        )
+    }
+
+    private nonisolated static func normalizedAndScaled(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
+        let pixelW = image.size.width * image.scale
+        let pixelH = image.size.height * image.scale
+        guard pixelW > 0, pixelH > 0 else { return image }
+        let longest = max(pixelW, pixelH)
+        let ratio = longest > maxDimension ? (maxDimension / longest) : 1.0
+        let targetSize = CGSize(
+            width: max(1, (pixelW * ratio).rounded()),
+            height: max(1, (pixelH * ratio).rounded())
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        return renderer.image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: targetSize))
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+}
+
+private enum ImportSourceFormatting {
+    static let maxFileBytes: Int = 18 * 1024 * 1024
+
+    static func byteCountLabel(_ bytes: Int) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: Int64(max(0, bytes)))
+    }
+
+    static func isYouTubeURL(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.contains("youtube.com") || lower.contains("youtu.be")
+    }
+
+    static func normalizedURLString(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let candidate: String
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            candidate = trimmed
+        } else {
+            candidate = "https://\(trimmed)"
+        }
+        guard let parsed = URL(string: candidate),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host,
+              host.contains(".") else {
+            return nil
+        }
+        return candidate
+    }
+
+    static func wordCount(_ text: String) -> Int {
+        text.split(whereSeparator: \.isWhitespace).count
+    }
+
+    static func formattedWords(_ count: Int) -> String {
+        let clamped = max(0, count)
+        if clamped >= 1000 {
+            let thousands = Double(clamped) / 1000.0
+            return String(format: "%.1fk words", thousands)
+        }
+        return "\(clamped) \(clamped == 1 ? "word" : "words")"
+    }
+
+    static func accentColor(for kind: UserSourceKind) -> Color {
+        switch kind {
+        case .youtube: return Color(red: 0.86, green: 0.14, blue: 0.14)
+        case .pdf: return MeekerTheme.coral
+        case .url: return MeekerTheme.cobalt
+        case .image: return MeekerTheme.sage
+        case .text, .markdown: return MeekerTheme.amber
+        }
+    }
+}
+
+// MARK: - 1. Import Source Sheet
+
+struct ImportSourceSheet: View {
+    let model: MeekerAppModel
+    var targetItem: ActionItem? = nil
+    var targetReportId: String? = nil
+    var onImportedNewItem: ((ActionItem) -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var mode: ImportSourceMode = .url
+    @State private var urlText: String = ""
+    @State private var customTitle: String = ""
+    @State private var pastedText: String = ""
+    @State private var instructionsText: String = ""
+    @State private var postImportAction: PostImportStudioAction = .importOnly
+
+    @State private var showFileImporter = false
+    @State private var selectedFile: SelectedFileAttachment?
+
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var selectedPhoto: SelectedPhotoAttachment?
+    @State private var isProcessingPhoto = false
+
+    @State private var isSubmitting = false
+    @State private var errorMessage: String?
+
+    init(
+        model: MeekerAppModel,
+        targetItem: ActionItem? = nil,
+        targetReportId: String? = nil,
+        onImportedNewItem: ((ActionItem) -> Void)? = nil
+    ) {
+        self.model = model
+        self.targetItem = targetItem
+        self.targetReportId = targetReportId
+        self.onImportedNewItem = onImportedNewItem
+    }
+
+    private static let allowedFileTypes: [UTType] = {
+        var types: [UTType] = [.pdf, .plainText, .utf8PlainText, .text]
+        if let md = UTType(filenameExtension: "md") {
+            types.append(md)
+        }
+        return types
+    }()
+
+    private var isAttachMode: Bool {
+        targetReportId != nil && targetItem != nil
+    }
+
+    private var navigationTitleText: String {
+        targetReportId == nil ? "Import Source" : "Attach Source to Report"
+    }
+
+    private var canSubmit: Bool {
+        guard !isSubmitting, !isProcessingPhoto else { return false }
+        switch mode {
+        case .url:
+            return ImportSourceFormatting.normalizedURLString(urlText) != nil
+        case .file:
+            return selectedFile != nil
+        case .photo:
+            return selectedPhoto != nil
+        case .text:
+            return pastedText.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12
+        }
+    }
+
+    private var submitButtonTitle: String {
+        if isSubmitting {
+            return "Indexing Source..."
+        }
+        if isAttachMode {
+            return "Attach to Report"
+        }
+        switch postImportAction {
+        case .importOnly:
+            return "Import Source"
+        default:
+            return "Import & Launch \(postImportAction.label)"
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ImportModeHeaderCard(
+                        isAttachMode: isAttachMode,
+                        selectedMode: $mode
+                    )
+
+                    activeModePanel
+
+                    if targetReportId == nil {
+                        ImportFocusInstructionsCard(instructionsText: $instructionsText)
+
+                        PostImportStudioStripView(selected: $postImportAction)
+                    }
+
+                    if isSubmitting {
+                        ImportSubmittingBanner()
+                    }
+
+                    if let errorMessage, !errorMessage.isEmpty {
+                        ImportErrorBanner(message: errorMessage)
+                    }
+
+                    ImportSubmitButton(
+                        title: submitButtonTitle,
+                        accent: targetReportId == nil ? postImportAction.accent : MeekerTheme.amber,
+                        isSubmitting: isSubmitting,
+                        isEnabled: canSubmit,
+                        action: handleSubmit
+                    )
+                }
+                .padding(16)
+            }
+            .background(MeekerTheme.groupedBackground)
+            .navigationTitle(navigationTitleText)
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isSubmitting)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(isSubmitting)
+                }
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: Self.allowedFileTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                handleFileImportResult(result)
+            }
+            .onChange(of: selectedPhotoItem) { _, newItem in
+                loadSelectedPhoto(newItem)
+            }
+            .onChange(of: mode) { _, _ in
+                errorMessage = nil
+                MeekerHaptics.lightTap()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var activeModePanel: some View {
+        switch mode {
+        case .url:
+            ImportURLPanelView(
+                urlText: $urlText,
+                customTitle: $customTitle,
+                onPasteURL: pasteURLFromClipboard
+            )
+        case .file:
+            ImportFilePanelView(
+                selectedFile: selectedFile,
+                customTitle: $customTitle,
+                onChooseFile: {
+                    MeekerHaptics.lightTap()
+                    errorMessage = nil
+                    showFileImporter = true
+                },
+                onClearFile: {
+                    MeekerHaptics.lightTap()
+                    selectedFile = nil
+                }
+            )
+        case .photo:
+            ImportPhotoPanelView(
+                selectedPhotoItem: $selectedPhotoItem,
+                selectedPhoto: selectedPhoto,
+                isProcessing: isProcessingPhoto,
+                customTitle: $customTitle,
+                onClearPhoto: {
+                    MeekerHaptics.lightTap()
+                    selectedPhotoItem = nil
+                    selectedPhoto = nil
+                }
+            )
+        case .text:
+            ImportTextPanelView(
+                customTitle: $customTitle,
+                pastedText: $pastedText,
+                onPasteText: pasteTextFromClipboard
+            )
+        }
+    }
+
+    private func pasteURLFromClipboard() {
+        MeekerHaptics.lightTap()
+        errorMessage = nil
+        guard let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !clip.isEmpty else {
+            errorMessage = "Clipboard is empty — copy a web or YouTube link first."
+            return
+        }
+        urlText = clip
+    }
+
+    private func pasteTextFromClipboard() {
+        MeekerHaptics.lightTap()
+        errorMessage = nil
+        guard let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !clip.isEmpty else {
+            errorMessage = "Clipboard is empty."
+            return
+        }
+        if pastedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pastedText = clip
+        } else {
+            pastedText += "\n\n\(clip)"
+        }
+    }
+
+    private func handleFileImportResult(_ result: Result<[URL], Error>) {
+        errorMessage = nil
+        switch result {
+        case .failure(let error):
+            errorMessage = "Could not open file: \(error.localizedDescription)"
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            do {
+                let data = try Data(contentsOf: url)
+                guard !data.isEmpty else {
+                    errorMessage = "Selected file is empty."
+                    return
+                }
+                if data.count > ImportSourceFormatting.maxFileBytes {
+                    let sizeStr = ImportSourceFormatting.byteCountLabel(data.count)
+                    errorMessage = "File is too large (\(sizeStr)). Maximum supported size is 18 MB."
+                    MeekerHaptics.warning()
+                    return
+                }
+                let fileName = url.lastPathComponent
+                let ext = url.pathExtension.lowercased()
+                let kind: UserSourceKind
+                let mimeType: String
+                let utf8Text: String?
+                if ext == "pdf" {
+                    kind = .pdf
+                    mimeType = "application/pdf"
+                    utf8Text = nil
+                } else if ext == "md" || ext == "markdown" {
+                    kind = .markdown
+                    mimeType = "text/markdown"
+                    utf8Text = String(data: data, encoding: .utf8)
+                } else {
+                    kind = .text
+                    mimeType = "text/plain"
+                    utf8Text = String(data: data, encoding: .utf8)
+                }
+                selectedFile = SelectedFileAttachment(
+                    kind: kind,
+                    fileName: fileName,
+                    mimeType: mimeType,
+                    data: data,
+                    utf8Text: utf8Text
+                )
+                MeekerHaptics.actionApproved()
+            } catch {
+                MeekerHaptics.warning()
+                errorMessage = "Could not read file: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func loadSelectedPhoto(_ item: PhotosPickerItem?) {
+        guard let item else { return }
+        errorMessage = nil
+        isProcessingPhoto = true
+        Task {
+            defer { isProcessingPhoto = false }
+            do {
+                guard let rawData = try await item.loadTransferable(type: Data.self), !rawData.isEmpty else {
+                    errorMessage = "Could not load photo data."
+                    return
+                }
+                let processed = await Task.detached(priority: .userInitiated) {
+                    DocumentPhotoProcessor.process(rawData)
+                }.value
+                guard let processed else {
+                    MeekerHaptics.warning()
+                    errorMessage = "Photo could not be compressed under 4 MB. Try a clearer crop."
+                    return
+                }
+                selectedPhoto = processed
+                MeekerHaptics.lightTap()
+            } catch {
+                MeekerHaptics.warning()
+                errorMessage = "Could not load photo: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func buildPreparedPayload() -> Result<PreparedSourcePayload, Error> {
+        let trimmedTitle = customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let optTitle = trimmedTitle.isEmpty ? nil : trimmedTitle
+
+        switch mode {
+        case .url:
+            guard let cleanURL = ImportSourceFormatting.normalizedURLString(urlText) else {
+                return .failure(ImportValidationError.invalidURL)
+            }
+            let kind: UserSourceKind = ImportSourceFormatting.isYouTubeURL(cleanURL) ? .youtube : .url
+            return .success(
+                PreparedSourcePayload(
+                    kind: kind,
+                    url: cleanURL,
+                    fileName: nil,
+                    mimeType: nil,
+                    dataBase64: nil,
+                    text: nil,
+                    title: optTitle
+                )
+            )
+
+        case .file:
+            guard let file = selectedFile else {
+                return .failure(ImportValidationError.missingFile)
+            }
+            if file.kind == .pdf {
+                return .success(
+                    PreparedSourcePayload(
+                        kind: .pdf,
+                        url: nil,
+                        fileName: file.fileName,
+                        mimeType: file.mimeType,
+                        dataBase64: file.data.base64EncodedString(),
+                        text: nil,
+                        title: optTitle
+                    )
+                )
+            }
+            if let decodedText = file.utf8Text, !decodedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .success(
+                    PreparedSourcePayload(
+                        kind: file.kind,
+                        url: nil,
+                        fileName: file.fileName,
+                        mimeType: file.mimeType,
+                        dataBase64: nil,
+                        text: decodedText,
+                        title: optTitle
+                    )
+                )
+            }
+            return .success(
+                PreparedSourcePayload(
+                    kind: file.kind,
+                    url: nil,
+                    fileName: file.fileName,
+                    mimeType: file.mimeType,
+                    dataBase64: file.data.base64EncodedString(),
+                    text: nil,
+                    title: optTitle
+                )
+            )
+
+        case .photo:
+            guard let photo = selectedPhoto else {
+                return .failure(ImportValidationError.missingPhoto)
+            }
+            return .success(
+                PreparedSourcePayload(
+                    kind: .image,
+                    url: nil,
+                    fileName: photo.fileName,
+                    mimeType: "image/jpeg",
+                    dataBase64: photo.data.base64EncodedString(),
+                    text: nil,
+                    title: optTitle
+                )
+            )
+
+        case .text:
+            let trimmed = pastedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 12 else {
+                return .failure(ImportValidationError.textTooShort)
+            }
+            return .success(
+                PreparedSourcePayload(
+                    kind: .text,
+                    url: nil,
+                    fileName: nil,
+                    mimeType: "text/plain",
+                    dataBase64: nil,
+                    text: trimmed,
+                    title: optTitle
+                )
+            )
+        }
+    }
+
+    private func handleSubmit() {
+        guard !isSubmitting else { return }
+        errorMessage = nil
+        let built = buildPreparedPayload()
+        let payload: PreparedSourcePayload
+        switch built {
+        case .success(let value):
+            payload = value
+        case .failure(let error):
+            MeekerHaptics.warning()
+            errorMessage = error.localizedDescription
+            return
+        }
+
+        isSubmitting = true
+        MeekerHaptics.lightTap()
+
+        if let reportId = targetReportId, let existingItem = targetItem {
+            Task {
+                await submitAttach(payload: payload, to: existingItem, reportId: reportId)
+            }
+        } else {
+            let trimmedInstructions = instructionsText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let optInstructions = trimmedInstructions.isEmpty ? nil : trimmedInstructions
+            let chosenStudio = postImportAction
+            Task {
+                await submitNewImport(
+                    payload: payload,
+                    instructions: optInstructions,
+                    studioAction: chosenStudio
+                )
+            }
+        }
+    }
+
+    @inline(never)
+    private func submitAttach(
+        payload: PreparedSourcePayload,
+        to item: ActionItem,
+        reportId: String
+    ) async {
+        defer { isSubmitting = false }
+        do {
+            _ = try await model.attachUserSource(
+                to: item,
+                reportId: reportId,
+                kind: payload.kind,
+                url: payload.url,
+                fileName: payload.fileName,
+                mimeType: payload.mimeType,
+                dataBase64: payload.dataBase64,
+                text: payload.text,
+                title: payload.title
+            )
+            MeekerHaptics.actionApproved()
+            dismiss()
+        } catch {
+            MeekerHaptics.warning()
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @inline(never)
+    private func submitNewImport(
+        payload: PreparedSourcePayload,
+        instructions: String?,
+        studioAction: PostImportStudioAction
+    ) async {
+        defer { isSubmitting = false }
+        do {
+            let result = try await model.ingestUserSource(
+                kind: payload.kind,
+                url: payload.url,
+                fileName: payload.fileName,
+                mimeType: payload.mimeType,
+                dataBase64: payload.dataBase64,
+                text: payload.text,
+                title: payload.title,
+                instructions: instructions
+            )
+            let importedItem = result.item
+            if studioAction != .importOnly {
+                Self.launchPostImportStudio(
+                    action: studioAction,
+                    model: model,
+                    item: importedItem,
+                    report: result.report
+                )
+            }
+            MeekerHaptics.actionApproved()
+            onImportedNewItem?(importedItem)
+            dismiss()
+        } catch {
+            MeekerHaptics.warning()
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @inline(never)
+    private static func launchPostImportStudio(
+        action: PostImportStudioAction,
+        model: MeekerAppModel,
+        item: ActionItem,
+        report: WhitePaperReport
+    ) {
+        Task { @MainActor in
+            do {
+                switch action {
+                case .importOnly:
+                    return
+                case .video:
+                    _ = try await model.startVideo(for: item)
+                case .infographic:
+                    try await model.startInfographic(for: item, report: report)
+                case .whitePaper:
+                    await model.upgradeToWhitePaper(item)
+                case .slides:
+                    try await model.startGoogleSlidesDeck(for: item, report: report)
+                case .sheet:
+                    try await model.startGoogleSheet(for: item, report: report)
+                }
+            } catch {
+                MeekerHaptics.warning()
+                model.showToast("Could not start \(action.label): \(error.localizedDescription)")
+            }
+        }
+    }
+}
+
+private enum ImportValidationError: LocalizedError {
+    case invalidURL
+    case missingFile
+    case missingPhoto
+    case textTooShort
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "Enter a valid web article or YouTube URL (e.g., https://...)."
+        case .missingFile:
+            return "Choose a PDF, Markdown, or text file first."
+        case .missingPhoto:
+            return "Pick a document or whiteboard photo first."
+        case .textTooShort:
+            return "Paste at least a sentence of notes or text (12+ characters)."
+        }
+    }
+}
+
+// MARK: - Private Subviews for ImportSourceSheet
+
+private struct ImportModeHeaderCard: View {
+    let isAttachMode: Bool
+    @Binding var selectedMode: ImportSourceMode
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(
+                isAttachMode
+                    ? "Ground this report with your own PDF, article, YouTube video, photo, or notes. Every Studio will cite it."
+                    : "Bring a PDF, web article, YouTube video, document photo, or notes — Gemini extracts & grounds a new research brief."
+            )
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Picker("Source Type", selection: $selectedMode) {
+                ForEach(ImportSourceMode.allCases) { item in
+                    Text(item.pickerLabel).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+    }
+}
+
+private struct ImportURLPanelView: View {
+    @Binding var urlText: String
+    @Binding var customTitle: String
+    let onPasteURL: () -> Void
+
+    private var isYouTube: Bool {
+        ImportSourceFormatting.isYouTubeURL(urlText)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: isYouTube ? "play.rectangle.fill" : "globe")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(isYouTube ? Color(red: 0.86, green: 0.14, blue: 0.14) : MeekerTheme.cobalt)
+                Text("Web Article or YouTube URL")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Button(action: onPasteURL) {
+                    Label("Paste", systemImage: "doc.on.clipboard")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
+                        .foregroundStyle(MeekerTheme.amber)
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 6) {
+                TextField("https://example.com/article or youtu.be/...", text: $urlText)
+                    .font(.subheadline)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+
+                if !urlText.isEmpty {
+                    Button {
+                        urlText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear URL")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(
+                        isYouTube
+                            ? Color(red: 0.86, green: 0.14, blue: 0.14).opacity(0.45)
+                            : Color.primary.opacity(0.1),
+                        lineWidth: 1
+                    )
+            )
+
+            if isYouTube {
+                HStack(spacing: 6) {
+                    Image(systemName: "play.rectangle.fill")
+                        .font(.caption2.weight(.bold))
+                    Text("YouTube Video Detected")
+                        .font(.caption2.weight(.bold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(red: 0.86, green: 0.14, blue: 0.14).opacity(0.14), in: Capsule())
+                .foregroundStyle(Color(red: 0.86, green: 0.14, blue: 0.14))
+            }
+
+            TextField("Custom title (optional)", text: $customTitle)
+                .font(.caption)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8.5)
+                .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+private struct ImportFilePanelView: View {
+    let selectedFile: SelectedFileAttachment?
+    @Binding var customTitle: String
+    let onChooseFile: () -> Void
+    let onClearFile: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.richtext.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(MeekerTheme.coral)
+                Text("PDF, Text, or Markdown File")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("Up to 18 MB")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            if let file = selectedFile {
+                HStack(spacing: 10) {
+                    Image(systemName: file.kind.iconName)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(ImportSourceFormatting.accentColor(for: file.kind))
+                        .frame(width: 38, height: 38)
+                        .background(
+                            ImportSourceFormatting.accentColor(for: file.kind).opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(file.fileName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text("\(file.kind.displayName) · \(ImportSourceFormatting.byteCountLabel(file.byteSize))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button(action: onClearFile) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove selected file")
+                }
+                .padding(10)
+                .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                Button(action: onChooseFile) {
+                    Label("Choose Different File", systemImage: "folder")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8.5)
+                        .background(MeekerTheme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(MeekerTheme.amber)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button(action: onChooseFile) {
+                    VStack(spacing: 7) {
+                        Image(systemName: "doc.badge.plus")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(MeekerTheme.amber)
+                        Text("Choose PDF or Text File")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("PDF reports, papers, .txt, or .md files (max 18 MB)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 22)
+                    .padding(.horizontal, 12)
+                    .background(MeekerTheme.amber.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                MeekerTheme.amber.opacity(0.45),
+                                style: StrokeStyle(lineWidth: 1.3, dash: [6, 4])
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            TextField("Custom title (optional)", text: $customTitle)
+                .font(.caption)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8.5)
+                .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+private struct ImportPhotoPanelView: View {
+    @Binding var selectedPhotoItem: PhotosPickerItem?
+    let selectedPhoto: SelectedPhotoAttachment?
+    let isProcessing: Bool
+    @Binding var customTitle: String
+    let onClearPhoto: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 6) {
+                Image(systemName: "photo.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(MeekerTheme.sage)
+                Text("Document, Whiteboard, or Slide Photo")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("Auto-optimized")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            if isProcessing {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(MeekerTheme.sage)
+                    Text("Optimizing photo for Gemini vision...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 18)
+                .padding(.horizontal, 12)
+                .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if let photo = selectedPhoto {
+                VStack(alignment: .leading, spacing: 9) {
+                    if let uiImage = UIImage(data: photo.data) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: 210)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+                            )
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("\(photo.pixelWidth)×\(photo.pixelHeight) · \(ImportSourceFormatting.byteCountLabel(photo.byteSize))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                            Text("Replace")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(MeekerTheme.sage.opacity(0.14), in: Capsule())
+                                .foregroundStyle(MeekerTheme.sage)
+                        }
+                        Button(action: onClearPhoto) {
+                            Text("Remove")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(MeekerTheme.coral.opacity(0.12), in: Capsule())
+                                .foregroundStyle(MeekerTheme.coral)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                    VStack(spacing: 7) {
+                        Image(systemName: "photo.badge.plus")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(MeekerTheme.sage)
+                        Text("Pick Photo from Library")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("Charts, book pages, slides, or whiteboard notes (auto-scaled <= 4 MB)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 22)
+                    .padding(.horizontal, 12)
+                    .background(MeekerTheme.sage.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                MeekerTheme.sage.opacity(0.45),
+                                style: StrokeStyle(lineWidth: 1.3, dash: [6, 4])
+                            )
+                    )
+                }
+            }
+
+            TextField("Custom title (optional)", text: $customTitle)
+                .font(.caption)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8.5)
+                .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+private struct ImportTextPanelView: View {
+    @Binding var customTitle: String
+    @Binding var pastedText: String
+    let onPasteText: () -> Void
+
+    private var wordsCount: Int {
+        ImportSourceFormatting.wordCount(pastedText)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.text.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(MeekerTheme.amber)
+                Text("Notes, Article, or Transcript")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if wordsCount > 0 {
+                    Text(ImportSourceFormatting.formattedWords(wordsCount))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Button(action: onPasteText) {
+                    Label("Paste", systemImage: "doc.on.clipboard")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
+                        .foregroundStyle(MeekerTheme.amber)
+                }
+                .buttonStyle(.plain)
+            }
+
+            TextField("Title (optional)", text: $customTitle)
+                .font(.subheadline)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            ZStack(alignment: .topLeading) {
+                if pastedText.isEmpty {
+                    Text("Paste meeting notes, article excerpts, memos, or raw transcripts...")
+                        .font(.subheadline)
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 12)
+                }
+                TextEditor(text: $pastedText)
+                    .font(.subheadline)
+                    .frame(minHeight: 145)
+                    .padding(6)
+                    .scrollContentBackground(.hidden)
+            }
+            .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(MeekerTheme.amber.opacity(0.25), lineWidth: 1)
+            )
+        }
+        .padding(13)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+private struct ImportFocusInstructionsCard: View {
+    @Binding var instructionsText: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Focus angle (optional)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            TextField(
+                "e.g., Focus on financials, risks, and action items",
+                text: $instructionsText,
+                axis: .vertical
+            )
+            .font(.subheadline)
+            .lineLimit(1...3)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        }
+    }
+}
+
+private struct PostImportStudioStripView: View {
+    @Binding var selected: PostImportStudioAction
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                Text("AFTER IMPORT")
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(selected == .importOnly ? "Create brief only" : "Auto-launch \(selected.label)")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(selected.accent)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(PostImportStudioAction.allCases) { option in
+                        let isSelected = selected == option
+                        Button {
+                            MeekerHaptics.lightTap()
+                            selected = option
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: option.iconName)
+                                    .font(.system(size: 10.5, weight: .bold))
+                                Text(option.label)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7.5)
+                            .background(
+                                isSelected ? option.accent : MeekerTheme.cardBackground,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(
+                                        isSelected ? option.accent : Color.primary.opacity(0.11),
+                                        lineWidth: 1
+                                    )
+                            )
+                            .foregroundStyle(isSelected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(option.label)\(isSelected ? ", selected" : "")")
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+}
+
+private struct ImportSubmittingBanner: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(MeekerTheme.amber)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Reading & indexing source with Gemini...")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text("Extracting summary, key points, and grounded excerpts.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(MeekerTheme.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(MeekerTheme.amber.opacity(0.28), lineWidth: 1)
+        )
+    }
+}
+
+private struct ImportErrorBanner: View {
+    let message: String
+
+    var body: some View {
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(MeekerTheme.coral)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(11)
+            .background(MeekerTheme.coral.opacity(0.1), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(MeekerTheme.coral.opacity(0.3), lineWidth: 1)
+            )
+    }
+}
+
+private struct ImportSubmitButton: View {
+    let title: String
+    let accent: Color
+    let isSubmitting: Bool
+    let isEnabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if isSubmitting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                } else {
+                    Image(systemName: "sparkles")
+                        .font(.subheadline.weight(.bold))
+                }
+                Text(title)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .font(.subheadline.weight(.bold))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 13)
+            .background(
+                isEnabled ? accent : Color.secondary.opacity(0.32),
+                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            )
+            .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+    }
+}
+
+// MARK: - 2. Attached Sources Strip View (for ResearchReportSheet)
+
+struct AttachedSourcesStripView: View {
+    let sources: [UserSourceAttachment]
+    let canAddMore: Bool
+    let onAddSource: () -> Void
+    let onDeleteSource: (String) -> Void
+
+    @State private var expandedSourceIds: Set<String> = []
+    @State private var pendingDeleteSource: UserSourceAttachment?
+
+    var body: some View {
+        Group {
+            if sources.isEmpty {
+                emptyAttachButton
+            } else {
+                populatedCard
+            }
+        }
+        .confirmationDialog(
+            "Remove Imported Source?",
+            isPresented: Binding(
+                get: { pendingDeleteSource != nil },
+                set: { if !$0 { pendingDeleteSource = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingDeleteSource {
+                Button("Remove \"\(target.title)\"", role: .destructive) {
+                    let targetId = target.id
+                    pendingDeleteSource = nil
+                    expandedSourceIds.remove(targetId)
+                    MeekerHaptics.lightTap()
+                    onDeleteSource(targetId)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingDeleteSource = nil
+            }
+        } message: {
+            Text("This removes the attached source from this research report.")
+        }
+    }
+
+    private var emptyAttachButton: some View {
+        Button(action: onAddSource) {
+            HStack(spacing: 8) {
+                Image(systemName: "paperclip.badge.ellipsis")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(MeekerTheme.amber)
+                Text("+ Attach PDF, URL, or YouTube Source")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.86)
+                Spacer(minLength: 4)
+                Image(systemName: "plus.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(MeekerTheme.amber)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(MeekerTheme.amber.opacity(0.24), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Attach PDF, web article, or YouTube source to this report")
+    }
+
+    private var populatedCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.on.doc.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(MeekerTheme.amber)
+                    .frame(width: 26, height: 26)
+                    .background(MeekerTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Imported Sources (\(sources.count))")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.primary)
+                    Text("Grounded across Slides, Sheets, Infographics & Video")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if canAddMore {
+                    Button(action: onAddSource) {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("Add Source")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5.5)
+                        .background(MeekerTheme.amber.opacity(0.15), in: Capsule())
+                        .foregroundStyle(MeekerTheme.amber)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Add another source to this report")
+                }
+            }
+
+            VStack(spacing: 8) {
+                ForEach(sources) { source in
+                    AttachedSourceRowView(
+                        source: source,
+                        isExpanded: expandedSourceIds.contains(source.id),
+                        onToggleExpand: {
+                            MeekerHaptics.lightTap()
+                            withAnimation(.snappy(duration: 0.22)) {
+                                if expandedSourceIds.contains(source.id) {
+                                    expandedSourceIds.remove(source.id)
+                                } else {
+                                    expandedSourceIds.insert(source.id)
+                                }
+                            }
+                        },
+                        onRequestDelete: {
+                            MeekerHaptics.lightTap()
+                            pendingDeleteSource = source
+                        }
+                    )
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(MeekerTheme.amber.opacity(0.28), lineWidth: 1)
+        )
+    }
+}
+
+private struct AttachedSourceRowView: View {
+    let source: UserSourceAttachment
+    let isExpanded: Bool
+    let onToggleExpand: () -> Void
+    let onRequestDelete: () -> Void
+
+    private var kindAccent: Color {
+        ImportSourceFormatting.accentColor(for: source.kind)
+    }
+
+    private var keyPoints: [String] {
+        (source.keyPoints ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var hasDetails: Bool {
+        !source.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !keyPoints.isEmpty
+    }
+
+    private var externalURL: URL? {
+        guard let raw = source.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = URL(string: raw),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return parsed
+    }
+
+    private var subtitleLine: String {
+        var parts: [String] = [source.kind.shortLabel]
+        if source.wordCount > 0 {
+            parts.append("\(source.wordCount) words")
+        }
+        if let bytes = source.byteSize, bytes > 0 {
+            parts.append(ImportSourceFormatting.byteCountLabel(bytes))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 9) {
+                Button {
+                    if hasDetails {
+                        onToggleExpand()
+                    }
+                } label: {
+                    HStack(alignment: .center, spacing: 9) {
+                        Image(systemName: source.kind.iconName)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(kindAccent)
+                            .frame(width: 28, height: 28)
+                            .background(kindAccent.opacity(0.13), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(source.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+
+                            Text(subtitleLine)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if let externalURL {
+                    Link(destination: externalURL) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(MeekerTheme.cobalt)
+                            .padding(5)
+                    }
+                    .accessibilityLabel("Open \(source.title) link")
+                }
+
+                if hasDetails {
+                    Button(action: onToggleExpand) {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .padding(5)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "Hide source details" : "Show source summary and key points")
+                }
+
+                Button(action: onRequestDelete) {
+                    Image(systemName: "trash")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(MeekerTheme.coral.opacity(0.85))
+                        .padding(5)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove \(source.title)")
+            }
+
+            if isExpanded && hasDetails {
+                VStack(alignment: .leading, spacing: 6) {
+                    let cleanSummary = source.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanSummary.isEmpty {
+                        Text(cleanSummary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if !keyPoints.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(keyPoints.enumerated()), id: \.offset) { _, point in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Circle()
+                                        .fill(MeekerTheme.amber)
+                                        .frame(width: 4.5, height: 4.5)
+                                        .padding(.top, 5)
+                                    Text(point)
+                                        .font(.caption2)
+                                        .foregroundStyle(.primary.opacity(0.88))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 2)
+                .padding(.leading, 37)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .padding(9)
+        .background(MeekerTheme.groupedBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+        )
+    }
+}

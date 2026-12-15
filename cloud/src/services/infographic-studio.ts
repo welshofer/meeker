@@ -772,17 +772,17 @@ export async function renderInfographicImage(
   const aspectRatio: "3:4" | "16:9" = plan.orientation === "portrait" ? "3:4" : "16:9";
   const fullPrompt = buildInfographicRenderPrompt(plan, style, brandKit, visualThemeId);
 
-  // Primary: Nano Banana Pro (WHITEPAPER_DIAGRAM_MODEL = gemini-3-pro-image) excels at crisp text & layouts.
-  // Automatic fallback chain: WHITEPAPER_DIAGRAM_MODEL -> WHITEPAPER_IMAGE_MODEL -> WHITEPAPER_IMAGE_FALLBACK_MODEL.
+  // Primary: Nano Banana Pro (WHITEPAPER_DIAGRAM_MODEL = gemini-3-pro-image) rendered at native 4K resolution
+  // for razor-sharp editorial typography & fine data legibility (auto-falling back to 2K / fallback model if needed).
   try {
-    const rendered = await generateImageWithGoogleModel(ai, fullPrompt, WHITEPAPER_DIAGRAM_MODEL, aspectRatio);
+    const rendered = await generateImageWithGoogleModel(ai, fullPrompt, WHITEPAPER_DIAGRAM_MODEL, aspectRatio, "4K");
     return { ...rendered, prompt: fullPrompt, aspectRatio };
   } catch (primaryErr: any) {
     console.warn(
-      `[infographic-studio] Diagram model (${WHITEPAPER_DIAGRAM_MODEL}) chain failed, falling back to ${WHITEPAPER_IMAGE_MODEL}:`,
+      `[infographic-studio] Diagram model (${WHITEPAPER_DIAGRAM_MODEL}) 4K chain failed, falling back to ${WHITEPAPER_IMAGE_MODEL}:`,
       String(primaryErr?.message || primaryErr).slice(0, 160),
     );
-    const fallback = await generateImageWithGoogleModel(ai, fullPrompt, WHITEPAPER_IMAGE_MODEL, aspectRatio);
+    const fallback = await generateImageWithGoogleModel(ai, fullPrompt, WHITEPAPER_IMAGE_MODEL, aspectRatio, "4K");
     return { ...fallback, prompt: fullPrompt, aspectRatio };
   }
 }

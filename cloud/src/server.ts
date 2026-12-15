@@ -119,9 +119,16 @@ import {
   normalizeVideoAspectRatio,
   normalizeVideoNarrationFormat,
   normalizeVideoProductionMode,
+  refineWhitePaperVideo,
   startStandaloneVideo,
   startWhitePaperVideo,
 } from "./services/video-studio";
+import {
+  SourceIngestionError,
+  attachUserSourceToReport,
+  deleteUserSourceFromReport,
+  ingestUserSourceToNewResearch,
+} from "./services/source-ingestion";
 import { listVisualThemeSummaries, normalizeVisualThemeId } from "./services/visual-themes";
 import {
   SYNC_INSTANCE_ID,
@@ -198,7 +205,7 @@ app.use(cors({
     }
   },
 }));
-app.use(express.json({ limit: "15mb" }));
+app.use(express.json({ limit: "26mb" }));
 
 // Zero-dependency native gzip response compression for JSON/HTML/text/SVG >= 1 KB (70–85% cellular bandwidth savings).
 app.use((req, res, next) => {
@@ -243,12 +250,15 @@ if (store.firestoreDb) {
 }
 const PORT = Number(process.env.PORT) || 8080;
 
+const CLOUD_RUN_SAFE_INLINE_BYTES = 20 * 1024 * 1024; // Stay safely under Cloud Run's 32 MiB HTTP/1.1 response cap
+
 /**
  * Streams a `WhitePaperAssetStreamDescriptor` with full HTTP `206 Partial Content` Range support.
- * When backed by GCS, streams directly from Cloud Storage without loading multi-megabyte MP4/M4A
- * payloads into Node heap RAM, and destroys the upstream stream immediately on client disconnect.
+ * For large (>20 MiB) GCS-backed assets on non-range (or oversized range) requests, issues a 15-min
+ * V4 GCS Signed URL `302 Found` redirect so downloads bypass Cloud Run's 32 MiB HTTP/1.1 proxy cap
+ * at full GCS line speed without loading anything into Node heap RAM.
  */
-function streamAssetDescriptor(
+async function streamAssetDescriptor(
   req: express.Request,
   res: express.Response,
   descriptor: WhitePaperAssetStreamDescriptor,
@@ -258,20 +268,10 @@ function streamAssetDescriptor(
     disposition?: "inline" | "attachment";
     extraHeaders?: Record<string, string>;
   },
-): void {
+): Promise<void> {
   const totalLen = descriptor.byteSize;
   const safeName = descriptor.fileName.replace(/"/g, "");
-  res.setHeader("Content-Type", descriptor.mimeType || opts.defaultMimeType);
-  res.setHeader("Accept-Ranges", "bytes");
-  res.setHeader("Cache-Control", opts.cacheControl || "private, max-age=86400");
-  if (opts.disposition) {
-    res.setHeader("Content-Disposition", `${opts.disposition}; filename="${safeName}"`);
-  }
-  if (opts.extraHeaders) {
-    for (const [k, v] of Object.entries(opts.extraHeaders)) {
-      res.setHeader(k, v);
-    }
-  }
+  const dispositionHeader = opts.disposition ? `${opts.disposition}; filename="${safeName}"` : undefined;
 
   let start = 0;
   let end = totalLen - 1;
@@ -289,6 +289,38 @@ function streamAssetDescriptor(
   }
 
   const contentLength = totalLen > 0 ? end - start + 1 : 0;
+
+  // Bypass Cloud Run's 32 MiB HTTP/1.1 response limit via a direct 15-minute GCS V4 Signed URL redirect!
+  if (
+    descriptor.storageBackend === "gcs"
+    && descriptor.getSignedUrl
+    && contentLength > CLOUD_RUN_SAFE_INLINE_BYTES
+  ) {
+    try {
+      const signedUrl = await descriptor.getSignedUrl({
+        expiresSeconds: 900,
+        responseDisposition: dispositionHeader,
+      });
+      res.setHeader("Cache-Control", "no-store");
+      res.redirect(302, signedUrl);
+      return;
+    } catch (err: any) {
+      console.warn(`[asset-stream] GCS signed URL failed for ${descriptor.assetId} (${contentLength} B):`, err?.message || err);
+    }
+  }
+
+  res.setHeader("Content-Type", descriptor.mimeType || opts.defaultMimeType);
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Cache-Control", opts.cacheControl || "private, max-age=86400");
+  if (dispositionHeader) {
+    res.setHeader("Content-Disposition", dispositionHeader);
+  }
+  if (opts.extraHeaders) {
+    for (const [k, v] of Object.entries(opts.extraHeaders)) {
+      res.setHeader(k, v);
+    }
+  }
+
   if (isRange) {
     res.status(206);
     res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLen}`);
@@ -350,7 +382,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.5.1",
+  version: "2.6.0",
   instanceId: SYNC_INSTANCE_ID,
   store: store.backend,
   assetStorageBackend: (process.env.RESEARCH_STORAGE_BUCKET || "").trim() ? "gcs" : "firestore_chunked",
@@ -376,7 +408,7 @@ app.get("/api/visual-themes", (_req, res) => {
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.5.1",
+    version: "2.6.0",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -516,13 +548,118 @@ app.get("/r/:token/audio", async (req, res) => {
       return;
     }
 
-    streamAssetDescriptor(req, res, descriptor, {
+    await streamAssetDescriptor(req, res, descriptor, {
       defaultMimeType: "audio/mp4",
       cacheControl: "private, max-age=300",
       extraHeaders: { "X-Robots-Tag": "noindex, nofollow" },
     });
   } catch (err: any) {
     console.warn("[share-reader] Audio stream failed:", err?.message || err);
+    res.status(500).end();
+  }
+});
+
+app.get("/r/:token/video", async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).end();
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeVideo === false) {
+      res.status(404).end();
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.videoStatus !== "completed") {
+      res.status(404).end();
+      return;
+    }
+    const assetId = report.videoAssetId || report.videoVariants?.[report.videoVariants.length - 1]?.assetId || VIDEO_ASSET_ID;
+    const descriptor = await store.openWhitePaperAssetStream(shareLink.userId, shareLink.reportId, assetId);
+    if (!descriptor || !descriptor.byteSize) {
+      res.status(404).end();
+      return;
+    }
+    await streamAssetDescriptor(req, res, descriptor, {
+      defaultMimeType: "video/mp4",
+      cacheControl: "private, max-age=300",
+      disposition: "inline",
+      extraHeaders: { "X-Robots-Tag": "noindex, nofollow" },
+    });
+  } catch (err: any) {
+    console.warn("[share-reader] Video stream failed:", err?.message || err);
+    res.status(500).end();
+  }
+});
+
+app.get("/r/:token/video/thumb", async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).end();
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeVideo === false) {
+      res.status(404).end();
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    if (!report || report.videoStatus !== "completed") {
+      res.status(404).end();
+      return;
+    }
+    const thumbAssetId =
+      report.videoThumbnailAssetId
+      || report.videoVariants?.[report.videoVariants.length - 1]?.thumbnailAssetId
+      || `${VIDEO_ASSET_ID}-thumb`;
+    const descriptor = await store.openWhitePaperAssetStream(shareLink.userId, shareLink.reportId, thumbAssetId);
+    if (!descriptor || !descriptor.byteSize) {
+      res.status(404).end();
+      return;
+    }
+    await streamAssetDescriptor(req, res, descriptor, {
+      defaultMimeType: "image/jpeg",
+      cacheControl: "private, max-age=300",
+      extraHeaders: { "X-Robots-Tag": "noindex, nofollow" },
+    });
+  } catch (err: any) {
+    console.warn("[share-reader] Video thumb failed:", err?.message || err);
+    res.status(500).end();
+  }
+});
+
+app.get("/r/:token/video/captions.vtt", async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    res.status(404).end();
+    return;
+  }
+  try {
+    const shareLink = await store.getReportShareLink(token);
+    if (!shareLink || shareLink.includeVideo === false) {
+      res.status(404).end();
+      return;
+    }
+    const report = await store.getWhitePaperReport(shareLink.userId, shareLink.reportId);
+    const vttAssetId = report?.videoVttAssetId || report?.videoVariants?.[report.videoVariants.length - 1]?.vttAssetId;
+    if (!report || !vttAssetId) {
+      res.status(404).end();
+      return;
+    }
+    const blob = await store.getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, vttAssetId);
+    if (!blob || !blob.data.length) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader("Content-Type", "text/vtt; charset=utf-8");
+    res.setHeader("Cache-Control", "private, max-age=300");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.status(200).send(blob.data);
+  } catch (err: any) {
+    console.warn("[share-reader] Video captions failed:", err?.message || err);
     res.status(500).end();
   }
 });
@@ -1094,7 +1231,7 @@ api.get("/research/reports/:reportId/assets/:assetId", async (req, res) => {
     res.status(404).json({ error: "White paper asset not found" });
     return;
   }
-  streamAssetDescriptor(req, res, descriptor, {
+  await streamAssetDescriptor(req, res, descriptor, {
     defaultMimeType: "application/octet-stream",
     disposition: "inline",
   });
@@ -1153,6 +1290,7 @@ const CreateShareLinkSchema = z.object({
   ttlDays: z.number().int().min(1).max(90).optional(),
   includeSlidesLink: z.boolean().optional(),
   includeAudio: z.boolean().optional(),
+  includeVideo: z.boolean().optional(),
   regenerate: z.boolean().optional(),
 });
 
@@ -1171,6 +1309,7 @@ api.post("/research/reports/:reportId/share", aiRateLimit, async (req, res) => {
       ttlDays: data.ttlDays,
       includeSlidesLink: data.includeSlidesLink,
       includeAudio: data.includeAudio,
+      includeVideo: data.includeVideo,
       regenerate: data.regenerate,
     });
     res.status(200).json({ ok: true, shareLink: link });
@@ -1805,7 +1944,7 @@ api.get("/research/reports/:reportId/infographic/image", async (req, res) => {
     res.status(404).json({ error: "Infographic image has not been generated yet" });
     return;
   }
-  streamAssetDescriptor(req, res, descriptor, {
+  await streamAssetDescriptor(req, res, descriptor, {
     defaultMimeType: "image/png",
     disposition: "inline",
   });
@@ -1991,7 +2130,7 @@ api.get("/research/reports/:reportId/video/media", async (req, res) => {
     res.status(404).json({ error: "Video media has not been rendered yet" });
     return;
   }
-  streamAssetDescriptor(req, res, descriptor, {
+  await streamAssetDescriptor(req, res, descriptor, {
     defaultMimeType: "video/mp4",
     disposition: "inline",
   });
@@ -2026,10 +2165,135 @@ api.get("/research/reports/:reportId/video/thumbnail", async (req, res) => {
     res.status(404).json({ error: "Video thumbnail has not been generated yet" });
     return;
   }
-  streamAssetDescriptor(req, res, descriptor, {
+  await streamAssetDescriptor(req, res, descriptor, {
     defaultMimeType: "image/jpeg",
     disposition: "inline",
   });
+});
+
+const RefineVideoSchema = z.object({
+  instructions: z.string().min(3).max(1500),
+  mode: z.enum(["explainer", "cinematic"]).optional(),
+  aspectRatio: z.enum(["landscape", "portrait"]).optional(),
+  narrationFormat: z.enum(["two_host", "narrator"]).optional(),
+  burnCaptions: z.boolean().optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  visualTheme: z.string().max(64).optional(),
+  sourceVariantId: z.string().max(64).optional(),
+  createNewVariant: z.boolean().optional(),
+  accessToken: z.string().min(10).optional(),
+});
+
+api.post("/research/reports/:reportId/video/refine", aiRateLimit, async (req, res) => {
+  const data = parseOr400(RefineVideoSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId, googleAccessToken } = getAuthContext(req);
+  const rawToken = data.accessToken || googleAccessToken;
+  const token = rawToken && rawToken !== "sandbox" ? rawToken : undefined;
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const prefs = await store.getPreferences(userId).catch(() => null);
+    const report = await refineWhitePaperVideo({
+      store,
+      userId,
+      reportId,
+      instructions: data.instructions,
+      mode: data.mode,
+      aspectRatio: data.aspectRatio,
+      narrationFormat: data.narrationFormat,
+      burnCaptions: data.burnCaptions,
+      style: data.style,
+      visualTheme: data.visualTheme,
+      voiceName: prefs?.voiceName,
+      sourceVariantId: data.sourceVariantId,
+      createNewVariant: data.createNewVariant,
+      googleAccessToken: token,
+      brandKit: prefs?.brandKit,
+    });
+    res.status(202).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not refine video");
+    const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+// ---- Bring Your Own Sources (BYOS: URL, YouTube, PDF, Image, Text) ---------
+
+const IngestSourceSchema = z.object({
+  kind: z.enum(["url", "youtube", "pdf", "image", "text", "markdown"]).optional(),
+  url: z.string().max(2_048).optional(),
+  fileName: z.string().max(260).optional(),
+  mimeType: z.string().max(120).optional(),
+  dataBase64: z.string().max(26_000_000).optional(),
+  text: z.string().max(120_000).optional(),
+  title: z.string().max(300).optional(),
+  instructions: z.string().max(1_500).optional(),
+});
+
+api.post("/sources/ingest", aiRateLimit, async (req, res) => {
+  const data = parseOr400(IngestSourceSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  try {
+    const result = await ingestUserSourceToNewResearch({
+      store,
+      userId,
+      input: data,
+    });
+    res.status(201).json({ ok: true, ...result });
+  } catch (error: any) {
+    const status = error instanceof SourceIngestionError ? error.statusCode : 500;
+    const msg = String(error?.message || "Could not ingest source");
+    console.warn(`[sources] Ingest failed (user=${userId}, status=${status}):`, msg);
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.post("/research/reports/:reportId/sources", aiRateLimit, async (req, res) => {
+  const data = parseOr400(IngestSourceSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  try {
+    const result = await attachUserSourceToReport({
+      store,
+      userId,
+      reportId,
+      input: data,
+    });
+    res.status(201).json({ ok: true, ...result });
+  } catch (error: any) {
+    const status = error instanceof SourceIngestionError
+      ? error.statusCode
+      : /not found/i.test(String(error?.message))
+        ? 404
+        : 500;
+    const msg = String(error?.message || "Could not attach source");
+    console.warn(`[sources] Attach failed for ${reportId} (user=${userId}, status=${status}):`, msg);
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.delete("/research/reports/:reportId/sources/:sourceId", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const sourceId = safeSeg(req.params.sourceId, "");
+  if (!sourceId) {
+    res.status(400).json({ error: "Invalid sourceId" });
+    return;
+  }
+  try {
+    const report = await deleteUserSourceFromReport({ store, userId, reportId, sourceId });
+    res.status(200).json({ ok: true, report });
+  } catch (error: any) {
+    const status = error instanceof SourceIngestionError
+      ? error.statusCode
+      : /not found/i.test(String(error?.message))
+        ? 404
+        : 500;
+    res.status(status).json({ error: String(error?.message || "Could not delete source") });
+  }
 });
 
 const RefineSheetSchema = z.object({
@@ -2303,7 +2567,7 @@ api.get("/research/reports/:reportId/audio/download", async (req, res) => {
     res.status(404).json({ error: "Full white paper audio has not been generated yet" });
     return;
   }
-  streamAssetDescriptor(req, res, descriptor, {
+  await streamAssetDescriptor(req, res, descriptor, {
     defaultMimeType: "audio/mp4",
     disposition: "attachment",
     extraHeaders: report.fullAudioDurationSeconds

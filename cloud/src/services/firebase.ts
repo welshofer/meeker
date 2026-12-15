@@ -56,6 +56,8 @@ export interface WhitePaperAssetStreamDescriptor {
   storageBackend: "gcs" | "buffer";
   /** Opens a readable stream for GCS objects (supports optional inclusive start/end byte range). */
   createReadStream?: (range?: { start?: number; end?: number }) => NodeJS.ReadableStream;
+  /** Issues a short-lived V4 GCS Signed URL so large (>24 MiB) MP4 downloads bypass Cloud Run's 32 MiB HTTP/1.1 response cap. */
+  getSignedUrl?: (opts?: { expiresSeconds?: number; responseDisposition?: string }) => Promise<string>;
   /** Present for non-GCS legacy Firestore or InMemory blobs. */
   data?: Buffer;
 }
@@ -508,9 +510,12 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "videoDurationSeconds",
   "videoAssetId",
   "videoThumbnailAssetId",
+  "videoVttAssetId",
+  "videoChapters",
   "videoDriveUrl",
   "videoThemeId",
   "videoVariants",
+  "userSources",
   "fullAudioStatus",
   "fullAudioProgress",
   "fullAudioStage",
@@ -1164,6 +1169,10 @@ export function hydrateResearchArtifacts(
       if (primary.fullAudioFormat) patch.fullAudioFormat = primary.fullAudioFormat;
     }
 
+    if (primary?.userSources && primary.userSources.length > 0) {
+      patch.userSourceCount = primary.userSources.length;
+    }
+
     if (Object.keys(patch).length === 0) return item;
     return { ...item, ...patch };
   });
@@ -1567,10 +1576,12 @@ export class FirestoreStore implements DataStore {
         const [fmeta] = await file.getMetadata();
         byteSize = Number(fmeta?.size || 0);
       }
+      const fileName = String(meta.fileName || `${cleanAssetId}.bin`);
+      const mimeType = String(meta.mimeType || "application/octet-stream");
       return {
         assetId: cleanAssetId,
-        fileName: String(meta.fileName || `${cleanAssetId}.bin`),
-        mimeType: String(meta.mimeType || "application/octet-stream"),
+        fileName,
+        mimeType,
         byteSize,
         storageBackend: "gcs",
         createReadStream: (range?: { start?: number; end?: number }) => {
@@ -1580,11 +1591,60 @@ export class FirestoreStore implements DataStore {
           if (range.end !== undefined) opts.end = range.end;
           return file.createReadStream(opts);
         },
+        getSignedUrl: async (opts?: { expiresSeconds?: number; responseDisposition?: string }) => {
+          const ttlSec = Math.max(60, Math.min(3600, opts?.expiresSeconds ?? 900));
+          const [url] = await file.getSignedUrl({
+            version: "v4",
+            action: "read",
+            expires: Date.now() + ttlSec * 1000,
+            responseType: mimeType,
+            ...(opts?.responseDisposition ? { responseDisposition: opts.responseDisposition } : {}),
+          });
+          return url;
+        },
       };
     }
 
     const blob = await this.getWhitePaperAssetBlob(userId, reportId, cleanAssetId);
     if (!blob) return null;
+
+    // Auto-promote legacy large (>20 MiB) chunked Firestore blobs into GCS on first access when
+    // RESEARCH_STORAGE_BUCKET is configured so they immediately benefit from direct GCS Signed URLs
+    // and never trip Cloud Run's 32 MiB HTTP/1.1 non-chunked response limit.
+    const bucketName = (process.env.RESEARCH_STORAGE_BUCKET || "").trim();
+    if (bucketName && blob.data.length > 20 * 1024 * 1024) {
+      try {
+        await this.saveWhitePaperAssetBlob(userId, reportId, blob);
+        const promotedDoc = await assetDocRef.get();
+        const promotedMeta = promotedDoc.data() as Record<string, any> | undefined;
+        if (promotedMeta?.storageBackend === "gcs" && promotedMeta.gcsBucket && promotedMeta.gcsPath) {
+          const file = admin.storage().bucket(String(promotedMeta.gcsBucket)).file(String(promotedMeta.gcsPath));
+          return {
+            assetId: cleanAssetId,
+            fileName: blob.fileName,
+            mimeType: blob.mimeType,
+            byteSize: blob.data.length,
+            storageBackend: "gcs",
+            createReadStream: (range?: { start?: number; end?: number }) =>
+              range ? file.createReadStream(range) : file.createReadStream(),
+            getSignedUrl: async (opts?: { expiresSeconds?: number; responseDisposition?: string }) => {
+              const ttlSec = Math.max(60, Math.min(3600, opts?.expiresSeconds ?? 900));
+              const [url] = await file.getSignedUrl({
+                version: "v4",
+                action: "read",
+                expires: Date.now() + ttlSec * 1000,
+                responseType: blob.mimeType,
+                ...(opts?.responseDisposition ? { responseDisposition: opts.responseDisposition } : {}),
+              });
+              return url;
+            },
+          };
+        }
+      } catch (err: any) {
+        console.warn("[firebase] Auto-promote large blob to GCS failed; falling back to buffer:", err?.message || err);
+      }
+    }
+
     return {
       assetId: blob.assetId,
       fileName: blob.fileName,

@@ -5426,6 +5426,348 @@ final class MeekerAppModel {
         }
     }
 
+    /// Surgically refines an existing Video Overview in-place or into a new gallery variant from voice/text instructions.
+    @discardableResult
+    func refineVideo(
+        for item: ActionItem,
+        reportId: String,
+        instructions: String,
+        mode: VideoProductionMode? = nil,
+        aspectRatio: VideoAspectRatio? = nil,
+        narrationFormat: VideoNarrationFormat? = nil,
+        burnCaptions: Bool? = nil,
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        sourceVariantId: String? = nil,
+        createNewVariant: Bool? = nil
+    ) async throws -> WhitePaperReport {
+        let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else {
+            throw MeekerAPIError.httpError(400, "Enter at least 3 characters of refinement instructions.")
+        }
+        if preferences.enableCompletionNotifications {
+            await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+        await ensureFirebaseAuthSession()
+
+        let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTheme: String? = (trimmedTheme?.isEmpty == false) ? trimmedTheme : nil
+        let isStandaloneBrief = Self.isStandaloneArtifactReportId(reportId, itemId: item.id)
+
+        let previousReport = whitePaperReports[reportId]
+        let previousItem = actionItems.first(where: { $0.id == item.id })
+        let targetIds = applyOptimisticVideoRefining(
+            reportId: reportId,
+            item: item,
+            mode: mode,
+            aspectRatio: aspectRatio,
+            narrationFormat: narrationFormat,
+            burnCaptions: burnCaptions,
+            style: style,
+            cleanTheme: cleanTheme,
+            sourceVariantId: sourceVariantId,
+            createNewVariant: createNewVariant
+        )
+        if var optItem = previousItem {
+            optItem.videoStatus = .scripting
+            optItem.videoProgress = 10
+            if let mode { optItem.videoMode = mode }
+            optItem.error = nil
+            if optItem.status == .failed { optItem.status = .pending }
+            replaceItem(optItem)
+        }
+
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.refineWhitePaperVideo(
+                    reportId: reportId,
+                    instructions: trimmed,
+                    mode: mode,
+                    aspectRatio: aspectRatio,
+                    narrationFormat: narrationFormat,
+                    burnCaptions: burnCaptions,
+                    style: style,
+                    visualTheme: cleanTheme,
+                    sourceVariantId: sourceVariantId,
+                    createNewVariant: createNewVariant
+                )
+            }
+            if createNewVariant == false {
+                invalidateCachedVideoVariant(
+                    reportId: reportId,
+                    assetId: targetIds.targetAssetId,
+                    thumbnailAssetId: targetIds.targetThumbAssetId
+                )
+                if updated.id != reportId {
+                    invalidateCachedVideoVariant(
+                        reportId: updated.id,
+                        assetId: updated.videoAssetId,
+                        thumbnailAssetId: updated.videoThumbnailAssetId
+                    )
+                }
+            }
+            if isStandaloneBrief {
+                applyBriefVideoReport(updated, itemId: item.id)
+            } else {
+                applyFetchedWhitePaper(updated, itemId: item.id)
+            }
+
+            if updated.hasCompletedVideo {
+                _ = try? await loadVideoThumbnailData(
+                    reportId: updated.id,
+                    assetId: updated.videoThumbnailAssetId,
+                    forceRefresh: true
+                )
+                MeekerHaptics.actionApproved()
+                if preferences.enableCompletionNotifications {
+                    MeekerNotificationManager.shared.notifyVideoReady(
+                        title: updated.videoTitle ?? updated.title,
+                        mode: updated.videoMode ?? mode ?? .explainer,
+                        durationLabel: updated.formattedVideoDuration,
+                        itemId: item.id,
+                        reportId: updated.id
+                    )
+                }
+                showToast("Video ready!")
+            } else if updated.videoStatus == .failed {
+                MeekerHaptics.warning()
+                showToast("Video refinement failed: \(updated.videoError ?? "Unknown error")")
+            } else {
+                MeekerHaptics.lightTap()
+                showToast(createNewVariant == true ? "Creating new video variant..." : "Refining video...")
+                startPollingVideo(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
+            }
+            return updated
+        } catch {
+            if let previousReport {
+                whitePaperReports[reportId] = previousReport
+            } else {
+                whitePaperReports.removeValue(forKey: reportId)
+            }
+            if let previousItem { replaceItem(previousItem) }
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    @inline(never)
+    private func applyOptimisticVideoRefining(
+        reportId: String,
+        item: ActionItem,
+        mode: VideoProductionMode?,
+        aspectRatio: VideoAspectRatio?,
+        narrationFormat: VideoNarrationFormat?,
+        burnCaptions: Bool?,
+        style: ReportStyle?,
+        cleanTheme: String?,
+        sourceVariantId: String?,
+        createNewVariant: Bool?
+    ) -> (targetAssetId: String?, targetThumbAssetId: String?) {
+        var optimistic = whitePaperReports[reportId]
+            ?? wpCache.loadReport(reportId: reportId)
+            ?? WhitePaperReport(
+                id: reportId,
+                userId: cloudSettings.userId,
+                actionItemId: item.id,
+                query: item.title,
+                title: item.title,
+                abstract: item.condensedAnswer ?? "",
+                markdown: item.detailedAnswer ?? "",
+                sources: item.sources ?? [],
+                style: style ?? preferences.reportStyle,
+                status: .completed,
+                stageLabel: "Complete",
+                progressPercent: 100
+            )
+        var targetAssetId: String? = optimistic.videoAssetId
+        var targetThumbAssetId: String? = optimistic.videoThumbnailAssetId
+        if let sourceVariantId,
+           let matched = optimistic.resolvedVideoVariants.first(where: {
+               $0.id == sourceVariantId || $0.assetId == sourceVariantId
+           }) {
+            targetAssetId = matched.assetId
+            targetThumbAssetId = matched.thumbnailAssetId
+        }
+        optimistic.videoStatus = .scripting
+        optimistic.videoProgress = 10
+        optimistic.videoStage = createNewVariant == true
+            ? "Creating new video variant..."
+            : "Refining video..."
+        if let mode { optimistic.videoMode = mode }
+        if let aspectRatio { optimistic.videoAspectRatio = aspectRatio }
+        if let narrationFormat { optimistic.videoNarrationFormat = narrationFormat }
+        if let burnCaptions { optimistic.videoBurnCaptions = burnCaptions }
+        if let style { optimistic.videoStyle = style }
+        if let cleanTheme { optimistic.videoThemeId = cleanTheme }
+        optimistic.videoError = nil
+        whitePaperReports[reportId] = optimistic
+        return (targetAssetId, targetThumbAssetId)
+    }
+
+    private static func isStandaloneArtifactReportId(_ reportId: String, itemId: String) -> Bool {
+        reportId == briefVideoReportId(for: itemId)
+            || reportId == briefInfographicReportId(for: itemId)
+            || reportId == briefSlidesReportId(for: itemId)
+            || reportId == briefSheetReportId(for: itemId)
+            || reportId.hasPrefix("wp_vid_")
+            || reportId.hasPrefix("wp_info_")
+            || reportId.hasPrefix("info_")
+            || reportId.hasPrefix("slides_")
+            || reportId.hasPrefix("sheet_")
+    }
+
+    // MARK: - Bring Your Own Sources (BYOS)
+
+    /// Ingests an external source (URL, YouTube video, PDF, photo, pasted text, or Markdown) into a
+    /// new grounded Research `ActionItem` and `WhitePaperReport`.
+    @discardableResult
+    func ingestUserSource(
+        kind: UserSourceKind? = nil,
+        url: String? = nil,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        dataBase64: String? = nil,
+        text: String? = nil,
+        title: String? = nil,
+        instructions: String? = nil
+    ) async throws -> (item: ActionItem, report: WhitePaperReport, source: UserSourceAttachment) {
+        await ensureFirebaseAuthSession()
+        do {
+            let res = try await performAuthedCloudCall {
+                try await self.api.ingestSource(
+                    kind: kind,
+                    url: url,
+                    fileName: fileName,
+                    mimeType: mimeType,
+                    dataBase64: dataBase64,
+                    text: text,
+                    title: title,
+                    instructions: instructions
+                )
+            }
+            whitePaperReports[res.report.id] = res.report
+            wpCache.saveReport(res.report)
+
+            var syncedItem = res.item
+            if syncedItem.whitePaperId == nil {
+                syncedItem.whitePaperId = res.report.id
+            }
+            let srcCount = res.report.userSources?.count ?? 0
+            if srcCount > 0 {
+                syncedItem.userSourceCount = srcCount
+            }
+            replaceItem(syncedItem)
+            lastActionsETag = nil
+            syncLocalBriefingWithCurrentActions()
+            persistAndReloadWidgets()
+            MeekerHaptics.actionApproved()
+            showToast("Imported \(res.source.kind.shortLabel): \(res.source.title)")
+            return (item: syncedItem, report: res.report, source: res.source)
+        } catch {
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    /// Attaches an external source (URL, YouTube, PDF, photo, text, or Markdown) to an existing report
+    /// and synchronizes the linked `ActionItem`'s `userSourceCount`, `detailedAnswer`, and `sources`.
+    @discardableResult
+    func attachUserSource(
+        to item: ActionItem,
+        reportId: String,
+        kind: UserSourceKind? = nil,
+        url: String? = nil,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        dataBase64: String? = nil,
+        text: String? = nil,
+        title: String? = nil
+    ) async throws -> (report: WhitePaperReport, source: UserSourceAttachment) {
+        await ensureFirebaseAuthSession()
+        do {
+            let res = try await performAuthedCloudCall {
+                try await self.api.attachSourceToReport(
+                    reportId: reportId,
+                    kind: kind,
+                    url: url,
+                    fileName: fileName,
+                    mimeType: mimeType,
+                    dataBase64: dataBase64,
+                    text: text,
+                    title: title
+                )
+            }
+            whitePaperReports[res.report.id] = res.report
+            wpCache.saveReport(res.report)
+
+            if var linked = actionItems.first(where: { $0.id == item.id }),
+               linked.status != .dismissed, linked.status != .undone {
+                let isStandaloneBrief = Self.isStandaloneArtifactReportId(res.report.id, itemId: item.id)
+                if !isStandaloneBrief, linked.whitePaperId == nil {
+                    linked.whitePaperId = res.report.id
+                }
+                linked.applyArtifactMetadata(from: res.report, isStandaloneBrief: isStandaloneBrief)
+                linked.userSourceCount = res.report.userSources?.isEmpty == false ? res.report.userSources?.count : nil
+                if !res.report.abstract.isEmpty, (linked.condensedAnswer?.isEmpty ?? true) {
+                    linked.condensedAnswer = res.report.abstract
+                }
+                if !res.report.markdown.isEmpty {
+                    linked.detailedAnswer = res.report.markdown
+                }
+                if !res.report.sources.isEmpty {
+                    linked.sources = res.report.sources
+                }
+                if res.report.wordCount > 0 {
+                    linked.whitePaperWordCount = res.report.wordCount
+                }
+                linked.updatedAt = res.report.updatedAt
+                replaceItem(linked)
+            }
+            lastActionsETag = nil
+            persistAndReloadWidgets()
+            MeekerHaptics.actionApproved()
+            showToast("Attached \(res.source.kind.shortLabel) to report")
+            return (report: res.report, source: res.source)
+        } catch {
+            MeekerHaptics.warning()
+            throw error
+        }
+    }
+
+    /// Removes an attached user source from a report and updates the linked `ActionItem`.
+    func deleteUserSource(for item: ActionItem, reportId: String, sourceId: String) async {
+        await ensureFirebaseAuthSession()
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.deleteSourceFromReport(reportId: reportId, sourceId: sourceId)
+            }
+            whitePaperReports[updated.id] = updated
+            wpCache.saveReport(updated)
+
+            if var linked = actionItems.first(where: { $0.id == item.id }),
+               linked.status != .dismissed, linked.status != .undone {
+                let isStandaloneBrief = Self.isStandaloneArtifactReportId(updated.id, itemId: item.id)
+                linked.applyArtifactMetadata(from: updated, isStandaloneBrief: isStandaloneBrief)
+                linked.userSourceCount = updated.userSources?.isEmpty == false ? updated.userSources?.count : nil
+                if !updated.markdown.isEmpty {
+                    linked.detailedAnswer = updated.markdown
+                }
+                if updated.wordCount > 0 {
+                    linked.whitePaperWordCount = updated.wordCount
+                }
+                linked.updatedAt = updated.updatedAt
+                replaceItem(linked)
+            }
+            lastActionsETag = nil
+            persistAndReloadWidgets()
+            MeekerHaptics.lightTap()
+            showToast("Removed source")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not remove source: \(error.localizedDescription)")
+        }
+    }
+
     /// Deletes a specific video gallery variant from Cloud Run, purges ONLY that variant's cached `.mp4` and `.jpg` files,
     /// updates `whitePaperReports` and the linked `ActionItem`, and persists via `SharedStore`.
     func deleteVideoVariant(for item: ActionItem, reportId: String, variantId: String) async {
@@ -6619,6 +6961,9 @@ final class MeekerAppModel {
         item.whitePaperFigureCount = report.figureAssets.count
         item.whitePaperWordCount = report.wordCount
         item.applyArtifactMetadata(from: report, isStandaloneBrief: false)
+        if let userSources = report.userSources {
+            item.userSourceCount = userSources.isEmpty ? nil : userSources.count
+        }
         if report.status == .completed {
             item.status = .completed
             if !report.abstract.isEmpty { item.condensedAnswer = report.abstract }
@@ -8115,13 +8460,19 @@ final class MeekerAppModel {
 
     // MARK: - Opt-In Shareable Web Reader Links
 
-    func createShareLink(for report: WhitePaperReport, ttlDays: Int = 14, regenerate: Bool = false) async throws -> ReportShareLinkInfo {
+    func createShareLink(
+        for report: WhitePaperReport,
+        ttlDays: Int = 14,
+        includeVideo: Bool = true,
+        regenerate: Bool = false
+    ) async throws -> ReportShareLinkInfo {
         let link = try await performAuthedCloudCall {
             try await self.api.createReportShareLink(
                 reportId: report.id,
                 ttlDays: ttlDays,
                 includeSlidesLink: true,
                 includeAudio: true,
+                includeVideo: includeVideo,
                 regenerate: regenerate
             )
         }
@@ -8130,6 +8481,7 @@ final class MeekerAppModel {
         updated.shareUrl = link.shareUrl
         updated.shareExpiresAt = link.expiresAt
         whitePaperReports[report.id] = updated
+        wpCache.saveReport(updated)
         persistAndReloadWidgets()
         return link
     }

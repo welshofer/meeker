@@ -4577,4 +4577,442 @@ struct MeekerCoreTests {
         #expect(legacy.count == 1)
         #expect(legacy.first?.id == "act_etag_1")
     }
+
+    @Test("v2.6.0 UserSourceKind, UserSourceAttachment, VideoChapter, VideoVariant, WhitePaperReport & ReportShareLinkInfo models decode resiliently")
+    func v260ByosAndVideoChapterModels() throws {
+        // UserSourceKind display metadata
+        #expect(UserSourceKind.allCases.count == 6)
+        #expect(UserSourceKind.url.displayName == "Web Article")
+        #expect(UserSourceKind.url.shortLabel == "Web")
+        #expect(UserSourceKind.url.iconName == "globe")
+        #expect(UserSourceKind.youtube.displayName == "YouTube Video")
+        #expect(UserSourceKind.youtube.shortLabel == "YouTube")
+        #expect(UserSourceKind.youtube.iconName == "play.rectangle.fill")
+        #expect(UserSourceKind.pdf.displayName == "PDF Document")
+        #expect(UserSourceKind.pdf.shortLabel == "PDF")
+        #expect(UserSourceKind.pdf.iconName == "doc.richtext.fill")
+        #expect(UserSourceKind.image.displayName == "Document Photo")
+        #expect(UserSourceKind.image.shortLabel == "Image")
+        #expect(UserSourceKind.image.iconName == "photo.fill")
+        #expect(UserSourceKind.text.displayName == "Pasted Text")
+        #expect(UserSourceKind.text.shortLabel == "Text")
+        #expect(UserSourceKind.text.iconName == "doc.text.fill")
+        #expect(UserSourceKind.markdown.displayName == "Markdown")
+        #expect(UserSourceKind.markdown.shortLabel == "Markdown")
+        #expect(UserSourceKind.markdown.iconName == "text.alignleft")
+
+        // UserSourceAttachment full round-trip + resilient fallback for unknown kind / missing fields
+        let fullSourceJSON = Data(#"{"id":"src_pdf_1","kind":"pdf","title":"Q4 Grid Report","fileName":"q4-grid.pdf","mimeType":"application/pdf","summary":"Interconnection queues grew 28%.","keyPoints":["28% YoY queue growth","Battery storage leads"],"extractedExcerpt":"Excerpt body","wordCount":4200,"byteSize":512000,"addedAt":"2026-12-15T07:00:00Z"}"#.utf8)
+        let decodedSource = try JSONDecoder().decode(UserSourceAttachment.self, from: fullSourceJSON)
+        #expect(decodedSource.id == "src_pdf_1")
+        #expect(decodedSource.kind == .pdf)
+        #expect(decodedSource.title == "Q4 Grid Report")
+        #expect(decodedSource.fileName == "q4-grid.pdf")
+        #expect(decodedSource.mimeType == "application/pdf")
+        #expect(decodedSource.keyPoints == ["28% YoY queue growth", "Battery storage leads"])
+        #expect(decodedSource.wordCount == 4200)
+        #expect(decodedSource.byteSize == 512000)
+
+        let unknownKindJSON = Data(#"{"id":"src_future","kind":"podcast_audio_v9","title":"Voice Memo"}"#.utf8)
+        let resilientSource = try JSONDecoder().decode(UserSourceAttachment.self, from: unknownKindJSON)
+        #expect(resilientSource.id == "src_future")
+        #expect(resilientSource.kind == .text)
+        #expect(resilientSource.title == "Voice Memo")
+        #expect(resilientSource.url == nil)
+        #expect(resilientSource.fileName == nil)
+        #expect(resilientSource.keyPoints == nil)
+        #expect(resilientSource.summary == "")
+        #expect(resilientSource.extractedExcerpt == "")
+        #expect(resilientSource.wordCount == 0)
+        #expect(resilientSource.byteSize == nil)
+
+        // VideoChapter resilient decoding & formattedStart
+        let chaptersJSON = Data(#"[{"index":0,"title":"Cold Open","kicker":"HOOK","startSeconds":0.0,"endSeconds":16.4},{"index":1,"title":"Grid Bottlenecks","startSeconds":16.4,"endSeconds":74.0},{"index":2,"title":"Capital Shift","kicker":"DATA","startSeconds":74.0,"endSeconds":125.8}]"#.utf8)
+        let chapters = try JSONDecoder().decode([VideoChapter].self, from: chaptersJSON)
+        #expect(chapters.count == 3)
+        #expect(chapters[0].id == 0)
+        #expect(chapters[0].formattedStart == "0:00")
+        #expect(chapters[0].kicker == "HOOK")
+        #expect(chapters[1].id == 1)
+        #expect(chapters[1].formattedStart == "0:16")
+        #expect(chapters[1].kicker == nil)
+        #expect(chapters[2].formattedStart == "1:14")
+
+        let sparseChapter = try JSONDecoder().decode(VideoChapter.self, from: Data(#"{"index":3,"startSeconds":-4.5}"#.utf8))
+        #expect(sparseChapter.id == 3)
+        #expect(sparseChapter.title == "Chapter 4")
+        #expect(sparseChapter.startSeconds == 0)
+        #expect(sparseChapter.endSeconds == 0)
+        #expect(sparseChapter.formattedStart == "0:00")
+
+        // VideoVariant decodes vttAssetId & chapters, and stays backward-compatible without them
+        let variantWithChaptersJSON = Data(#"{"id":"vv_ch","assetId":"vid_1","thumbnailAssetId":"thumb_1","vttAssetId":"vtt_1","mode":"explainer","aspectRatio":"landscape","narrationFormat":"two_host","burnCaptions":true,"style":"editorial","visualThemeId":"editorial_magazine","visualThemeName":"Editorial Magazine","title":"Grid Shift","durationSeconds":90,"chapters":[{"index":0,"title":"Intro","startSeconds":0,"endSeconds":20}]}"#.utf8)
+        let decodedVariant = try JSONDecoder().decode(VideoVariant.self, from: variantWithChaptersJSON)
+        #expect(decodedVariant.vttAssetId == "vtt_1")
+        #expect(decodedVariant.chapters?.count == 1)
+        #expect(decodedVariant.chapters?.first?.title == "Intro")
+
+        let legacyVariantJSON = Data(#"{"id":"vv_old","assetId":"vid_old","visualThemeId":"eclipse_dark","visualThemeName":"Eclipse Dark","title":"Legacy"}"#.utf8)
+        let legacyVariant = try JSONDecoder().decode(VideoVariant.self, from: legacyVariantJSON)
+        #expect(legacyVariant.vttAssetId == nil)
+        #expect(legacyVariant.chapters == nil)
+
+        // WhitePaperReport.resolvedVideoVariants carries videoVttAssetId & videoChapters into synthesized legacy variant
+        let legacyReport = WhitePaperReport(
+            id: "wp_legacy_v260",
+            actionItemId: "act_legacy_v260",
+            query: "Grid Modernization",
+            title: "Grid Modernization",
+            userSources: [decodedSource],
+            status: .completed,
+            videoStatus: .completed,
+            videoProgress: 100,
+            videoAssetId: "vid_legacy_1",
+            videoThumbnailAssetId: "thumb_legacy_1",
+            videoVttAssetId: "vtt_legacy_1",
+            videoDurationSeconds: 126,
+            videoChapters: chapters
+        )
+        #expect(legacyReport.resolvedVideoVariants.count == 1)
+        #expect(legacyReport.resolvedVideoVariants[0].vttAssetId == "vtt_legacy_1")
+        #expect(legacyReport.resolvedVideoVariants[0].chapters == chapters)
+        #expect(legacyReport.userSources?.count == 1)
+
+        // ReportShareLinkInfo optional includeVideo (present & omitted)
+        let shareWithVideo = try JSONDecoder().decode(
+            ReportShareLinkInfo.self,
+            from: Data(#"{"token":"tok_1","reportId":"wp_1","createdAt":"2026-12-15T07:00:00Z","expiresAt":"2026-12-29T07:00:00Z","revoked":false,"viewCount":3,"includeSlidesLink":true,"includeAudio":true,"includeVideo":true,"shareUrl":"https://meeker.example.run.app/r/tok_1"}"#.utf8)
+        )
+        #expect(shareWithVideo.includeVideo == true)
+
+        let shareLegacy = try JSONDecoder().decode(
+            ReportShareLinkInfo.self,
+            from: Data(#"{"token":"tok_2","reportId":"wp_1","createdAt":"2026-12-15T07:00:00Z","expiresAt":"2026-12-29T07:00:00Z","revoked":false,"viewCount":0,"includeSlidesLink":true,"includeAudio":false}"#.utf8)
+        )
+        #expect(shareLegacy.includeVideo == nil)
+    }
+
+    @Test("v2.6.0 ActionItem mirrors userSourceCount, clears on dismiss, and ActionSyncMerger preserves & filters imported sources")
+    func v260UserSourceCountMirroringSyncAndFilter() {
+        let src1 = UserSourceAttachment(id: "src_1", kind: .pdf, title: "Annual Filing")
+        let src2 = UserSourceAttachment(id: "src_2", kind: .youtube, title: "CEO Keynote")
+        let reportWithSources = WhitePaperReport(
+            id: "wp_byos_1",
+            actionItemId: "act_byos_1",
+            query: "Annual Filing Analysis",
+            title: "Annual Filing Analysis",
+            userSources: [src1, src2],
+            status: .completed
+        )
+
+        var item = ActionItem(
+            id: "act_byos_1",
+            kind: .searchQuery,
+            title: "Annual Filing Analysis",
+            status: .completed,
+            updatedAt: "2026-12-15T07:00:00Z"
+        )
+        item.applyArtifactMetadata(from: reportWithSources, isStandaloneBrief: true)
+        #expect(item.userSourceCount == 2)
+
+        // Applying an artifact-only brief report without userSources does not clobber existing count
+        let briefWithoutSources = WhitePaperReport(
+            id: "wp_vid_act_byos_1",
+            actionItemId: "act_byos_1",
+            query: "Annual Filing Analysis",
+            title: "Annual Filing Analysis",
+            status: .completed,
+            videoStatus: .completed,
+            videoAssetId: "vid_1"
+        )
+        item.applyArtifactMetadata(from: briefWithoutSources, isStandaloneBrief: true)
+        #expect(item.userSourceCount == 2)
+        #expect(item.hasCompletedVideo == true)
+
+        // ActionSyncMerger preserves userSourceCount when remote copy is newer and omits it
+        let remoteNewerWithoutCount = ActionItem(
+            id: "act_byos_1",
+            kind: .searchQuery,
+            title: "Annual Filing Analysis (Updated)",
+            status: .completed,
+            userSourceCount: nil,
+            updatedAt: "2026-12-15T07:10:00Z"
+        )
+        let merged = ActionSyncMerger.mergeActions(local: [item], remote: [remoteNewerWithoutCount])
+        #expect(merged.count == 1)
+        #expect(merged[0].title == "Annual Filing Analysis (Updated)")
+        #expect(merged[0].userSourceCount == 2)
+
+        // ActionSyncMerger.filterActions matches BYOS search keywords only for items with userSourceCount > 0
+        let plainItem = ActionItem(
+            id: "act_plain_1",
+            kind: .searchQuery,
+            title: "Regular Research Topic",
+            status: .completed,
+            userSourceCount: nil,
+            updatedAt: "2026-12-15T07:05:00Z"
+        )
+        let pool = [merged[0], plainItem]
+        for keyword in ["source", "pdf", "url", "youtube", "imported"] {
+            let hits = ActionSyncMerger.filterActions(pool, query: keyword)
+            #expect(hits.map(\.id) == ["act_byos_1"])
+        }
+
+        // clearResearchArtifacts resets userSourceCount to nil
+        item.clearResearchArtifacts()
+        #expect(item.userSourceCount == nil)
+    }
+
+    @Test("v2.6.0 MeekerAPIClient supports BYOS ingest/attach/delete, Video Studio refine, and share link includeVideo")
+    func apiClientV260ByosAndVideoRefineRoutes() async throws {
+        final class V260StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var records: [(method: String, pathAndQuery: String, body: String, timeout: TimeInterval)] = []
+
+            static func reset() {
+                lock.lock()
+                defer { lock.unlock() }
+                records = []
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let method = request.httpMethod ?? "GET"
+                let url = request.url ?? URL(string: "https://meeker.example.run.app")!
+                let pathAndQuery = url.absoluteString.replacingOccurrences(of: "https://meeker.example.run.app", with: "")
+                let timeout = request.timeoutInterval
+                var bodyStr = ""
+                if let body = request.httpBody {
+                    bodyStr = String(data: body, encoding: .utf8) ?? ""
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    bodyStr = String(data: data, encoding: .utf8) ?? ""
+                }
+                Self.lock.lock()
+                Self.records.append((method, pathAndQuery, bodyStr, timeout))
+                Self.lock.unlock()
+
+                let sourceJSON = #"{"id":"src_260","kind":"youtube","title":"Solid-State Batteries Deep Dive","url":"https://youtu.be/abc123","summary":"Key takeaways on sulfide electrolytes.","keyPoints":["Sulfide conductivity","Dry-electrode scaling"],"extractedExcerpt":"Transcript excerpt","wordCount":1850,"addedAt":"2026-12-15T07:00:00Z"}"#
+                let reportJSON = ##"{"id":"wp/260","userId":"u1","actionItemId":"act_260","query":"Solid-State Batteries","title":"Solid-State Batteries","abstract":"Summary","markdown":"# Batteries\nBody","sources":[],"userSources":["## + sourceJSON + ##"],"assets":[],"style":"technical","engine":"byos-ingest","status":"completed","stageLabel":"Complete","progressPercent":100,"wordCount":600,"estimatedReadMinutes":3,"videoStatus":"queued","videoProgress":8,"videoVttAssetId":"vtt_260","videoChapters":[{"index":0,"title":"Intro","startSeconds":0,"endSeconds":16.4},{"index":1,"title":"Scaling","startSeconds":16.4,"endSeconds":74.0}],"createdAt":"2026-12-15T07:00:00Z","updatedAt":"2026-12-15T07:00:00Z"}"##
+
+                let payload: Data
+                if url.path == "/api/sources/ingest" {
+                    let itemJSON = #"{"id":"act_260","userId":"u1","sessionId":"s1","kind":"searchQuery","title":"Solid-State Batteries","notes":"Imported source","status":"completed","whitePaperId":"wp/260","whitePaperStatus":"completed","userSourceCount":1,"uncertain":false,"explicitCommand":true,"createdAt":"2026-12-15T07:00:00Z","updatedAt":"2026-12-15T07:00:00Z"}"#
+                    payload = Data("{\"ok\":true,\"item\":\(itemJSON),\"report\":\(reportJSON),\"source\":\(sourceJSON)}".utf8)
+                } else if url.path.hasSuffix("/sources") && method == "POST" {
+                    payload = Data("{\"ok\":true,\"report\":\(reportJSON),\"source\":\(sourceJSON)}".utf8)
+                } else if url.path.hasSuffix("/share") && method == "POST" {
+                    payload = Data(#"{"ok":true,"shareLink":{"token":"tok_vid_260","reportId":"wp/260","createdAt":"2026-12-15T07:00:00Z","expiresAt":"2026-12-29T07:00:00Z","revoked":false,"viewCount":0,"includeSlidesLink":true,"includeAudio":true,"includeVideo":true,"shareUrl":"https://meeker.example.run.app/r/tok_vid_260"}}"#.utf8)
+                } else {
+                    payload = Data("{\"ok\":true,\"report\":\(reportJSON)}".utf8)
+                }
+
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: payload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        V260StubProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [V260StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", googleAccessToken: "ya29.fake-valid-token", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+
+        func parseJSON(_ raw: String) throws -> [String: Any] {
+            let parsed = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+            return try #require(parsed)
+        }
+
+        // 1. ingestSource
+        let ingested = try await client.ingestSource(
+            kind: .youtube,
+            url: "https://youtu.be/abc123",
+            fileName: nil,
+            mimeType: nil,
+            dataBase64: nil,
+            text: "Optional context",
+            title: "Solid-State Batteries Deep Dive",
+            instructions: "Focus on manufacturing yield"
+        )
+        #expect(ingested.ok == true)
+        #expect(ingested.item.id == "act_260")
+        #expect(ingested.item.userSourceCount == 1)
+        #expect(ingested.report.userSources?.count == 1)
+        #expect(ingested.source.kind == .youtube)
+        #expect(V260StubProtocol.records[0].method == "POST")
+        #expect(V260StubProtocol.records[0].pathAndQuery == "/api/sources/ingest")
+        #expect(V260StubProtocol.records[0].timeout >= 120)
+        let j1 = try parseJSON(V260StubProtocol.records[0].body)
+        #expect(j1["kind"] as? String == "youtube")
+        #expect(j1["url"] as? String == "https://youtu.be/abc123")
+        #expect(j1["text"] as? String == "Optional context")
+        #expect(j1["title"] as? String == "Solid-State Batteries Deep Dive")
+        #expect(j1["instructions"] as? String == "Focus on manufacturing yield")
+
+        // 2. attachSourceToReport
+        let attached = try await client.attachSourceToReport(
+            reportId: "wp/260",
+            kind: .pdf,
+            fileName: "spec.pdf",
+            mimeType: "application/pdf",
+            dataBase64: "JVBERi0xLjQ=",
+            title: "Battery Spec Sheet"
+        )
+        #expect(attached.ok == true)
+        #expect(attached.source.id == "src_260")
+        #expect(V260StubProtocol.records[1].method == "POST")
+        #expect(V260StubProtocol.records[1].pathAndQuery == "/api/research/reports/wp%2F260/sources")
+        #expect(V260StubProtocol.records[1].timeout >= 120)
+        let j2 = try parseJSON(V260StubProtocol.records[1].body)
+        #expect(j2["kind"] as? String == "pdf")
+        #expect(j2["fileName"] as? String == "spec.pdf")
+        #expect(j2["mimeType"] as? String == "application/pdf")
+        #expect(j2["dataBase64"] as? String == "JVBERi0xLjQ=")
+        #expect(j2["title"] as? String == "Battery Spec Sheet")
+
+        // 3. deleteSourceFromReport
+        let afterDelete = try await client.deleteSourceFromReport(reportId: "wp/260", sourceId: "src/260")
+        #expect(afterDelete.id == "wp/260")
+        #expect(V260StubProtocol.records[2].method == "DELETE")
+        #expect(V260StubProtocol.records[2].pathAndQuery == "/api/research/reports/wp%2F260/sources/src%2F260")
+
+        // 4. refineWhitePaperVideo
+        let refined = try await client.refineWhitePaperVideo(
+            reportId: "wp/260",
+            instructions: "Tighten chapter 2 pacing and add cost curve chart",
+            mode: .cinematic,
+            aspectRatio: .portrait,
+            narrationFormat: .twoHost,
+            burnCaptions: true,
+            style: .technical,
+            visualTheme: "eclipse_dark",
+            sourceVariantId: "vv_1",
+            createNewVariant: true
+        )
+        #expect(refined.videoVttAssetId == "vtt_260")
+        #expect(refined.videoChapters?.count == 2)
+        #expect(V260StubProtocol.records[3].method == "POST")
+        #expect(V260StubProtocol.records[3].pathAndQuery == "/api/research/reports/wp%2F260/video/refine")
+        let j4 = try parseJSON(V260StubProtocol.records[3].body)
+        #expect(j4["instructions"] as? String == "Tighten chapter 2 pacing and add cost curve chart")
+        #expect(j4["mode"] as? String == "cinematic")
+        #expect(j4["aspectRatio"] as? String == "portrait")
+        #expect(j4["narrationFormat"] as? String == "two_host")
+        #expect(j4["burnCaptions"] as? Bool == true)
+        #expect(j4["style"] as? String == "technical")
+        #expect(j4["visualTheme"] as? String == "eclipse_dark")
+        #expect(j4["sourceVariantId"] as? String == "vv_1")
+        #expect(j4["createNewVariant"] as? Bool == true)
+        #expect(j4["accessToken"] as? String == "ya29.fake-valid-token")
+
+        // 5. createReportShareLink with includeVideo
+        let shareLink = try await client.createReportShareLink(
+            reportId: "wp/260",
+            ttlDays: 7,
+            includeSlidesLink: true,
+            includeAudio: true,
+            includeVideo: true,
+            regenerate: true
+        )
+        #expect(shareLink.includeVideo == true)
+        #expect(V260StubProtocol.records[4].method == "POST")
+        #expect(V260StubProtocol.records[4].pathAndQuery == "/api/research/reports/wp%2F260/share")
+        let j5 = try parseJSON(V260StubProtocol.records[4].body)
+        #expect(j5["includeVideo"] as? Bool == true)
+        #expect(j5["ttlDays"] as? Int == 7)
+        #expect(j5["regenerate"] as? Bool == true)
+    }
+
+    @Test("v2.6.0 MeekerAPIClient.downloadWhitePaperVideo reassembles multi-chunk HTTP 206 Partial Content Range responses cleanly")
+    func apiClientV260VideoDownload206RangeReassembly() async throws {
+        // 17 MiB + 123 bytes -> forces 3 full 8 MiB chunk requests:
+        //   0-8388607, 8388608-16777215, 16777216-17825914
+        let totalSize = 17 * 1024 * 1024 + 123
+        var syntheticMP4 = Data(count: totalSize)
+        syntheticMP4.withUnsafeMutableBytes { rawBuf in
+            let ptr = rawBuf.bindMemory(to: UInt8.self)
+            for i in 0..<totalSize {
+                ptr[i] = UInt8((i &* 31 &+ 7) & 0xFF)
+            }
+        }
+
+        final class Range206StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var payload = Data()
+            nonisolated(unsafe) static var requestedRanges: [String] = []
+
+            static func configure(payload: Data) {
+                lock.lock()
+                defer { lock.unlock() }
+                self.payload = payload
+                self.requestedRanges = []
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let url = request.url ?? URL(string: "https://meeker.example.run.app/api/research/reports/wp_veo/video/media")!
+                let rangeHeader = request.value(forHTTPHeaderField: "Range") ?? ""
+
+                Self.lock.lock()
+                Self.requestedRanges.append(rangeHeader)
+                let full = Self.payload
+                Self.lock.unlock()
+
+                let trimmed = rangeHeader.replacingOccurrences(of: "bytes=", with: "")
+                let parts = trimmed.split(separator: "-").compactMap { Int($0) }
+                let start = parts.first ?? 0
+                let requestedEnd = parts.count > 1 ? parts[1] : (full.count - 1)
+                let actualEnd = min(requestedEnd, full.count - 1)
+                let slice = full.subdata(in: start..<(actualEnd + 1))
+
+                // Use lowercase "content-range" to verify case-insensitive header parsing.
+                let headers: [String: String] = [
+                    "Content-Type": "video/mp4",
+                    "content-range": "bytes \(start)-\(actualEnd)/\(full.count)",
+                    "Content-Disposition": #"attachment; filename="veo-cinematic-large.mp4""#,
+                ]
+                let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: headers)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: slice)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        Range206StubProtocol.configure(payload: syntheticMP4)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [Range206StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+
+        let downloaded = try await client.downloadWhitePaperVideo(reportId: "wp_veo", assetId: "veo_4k")
+        #expect(downloaded.fileName == "veo-cinematic-large.mp4")
+        #expect(downloaded.data.count == totalSize)
+        #expect(downloaded.data == syntheticMP4)
+        #expect(Range206StubProtocol.requestedRanges == [
+            "bytes=0-8388607",
+            "bytes=8388608-16777215",
+            "bytes=16777216-\(totalSize - 1)",
+        ])
+    }
 }

@@ -48,7 +48,33 @@ export interface ReportShareLink {
   viewCount: number;
   includeSlidesLink: boolean;
   includeAudio: boolean;
+  includeVideo?: boolean;
   shareUrl?: string;
+}
+
+export type UserSourceKind = "url" | "youtube" | "pdf" | "image" | "text" | "markdown";
+
+export interface UserSourceAttachment {
+  id: string;
+  kind: UserSourceKind;
+  title: string;
+  url?: string;
+  fileName?: string;
+  mimeType?: string;
+  summary: string;
+  keyPoints?: string[];
+  extractedExcerpt: string;
+  wordCount: number;
+  byteSize?: number;
+  addedAt: string;
+}
+
+export interface VideoChapter {
+  index: number;
+  title: string;
+  kicker?: string;
+  startSeconds: number;
+  endSeconds: number;
 }
 
 export interface DevicePushRegistration {
@@ -221,6 +247,7 @@ export interface VideoVariant {
   id: string;
   assetId: string;
   thumbnailAssetId?: string;
+  vttAssetId?: string;
   mode: VideoProductionMode;
   aspectRatio: VideoAspectRatio;
   narrationFormat: VideoNarrationFormat;
@@ -232,6 +259,7 @@ export interface VideoVariant {
   durationSeconds?: number;
   byteSize?: number;
   sceneCount?: number;
+  chapters?: VideoChapter[];
   driveUrl?: string;
   createdAt: string;
 }
@@ -247,6 +275,7 @@ export interface WhitePaperReport {
   keyMetrics?: WhitePaperMetric[];
   markdown: string;
   sources: GroundingSource[];
+  userSources?: UserSourceAttachment[];
   assets: WhitePaperAsset[];
   style: ReportStyle;
   editorialVoice?: EditorialVoice;
@@ -318,9 +347,11 @@ export interface WhitePaperReport {
   videoThemeId?: string;
   videoAssetId?: string;
   videoThumbnailAssetId?: string;
+  videoVttAssetId?: string;
   videoTitle?: string;
   videoDurationSeconds?: number;
   videoByteSize?: number;
+  videoChapters?: VideoChapter[];
   videoDriveUrl?: string;
   videoError?: string;
   videoVariants?: VideoVariant[];
@@ -505,6 +536,7 @@ export interface ActionItemRecord {
   videoDurationSeconds?: number;
   videoDriveUrl?: string;
   videoVariantCount?: number;
+  userSourceCount?: number;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;
   requestedInfographicOrientation?: InfographicOrientation;

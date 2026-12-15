@@ -7,9 +7,11 @@
 //     living-motion scenes (animated from Nano Banana Pro keyframes with seamless boomerang timing
 //     and translucent lower-thirds) with 2 razor-sharp themed Scorecard & Frontier SVG data plates.
 // Every render embeds a native soft closed-caption track (mov_text SRT) with clause-aware splitting,
+// generates a sidecar WebVTT (.vtt) caption asset + exact crossfade-adjusted chapter markers,
 // supports optional burned-in frosted-glass caption pills (burnCaptions: true), masters audio to
 // broadcast loudness (-15 LUFS, amix normalize=0 + subtle ambient pad), stores MP4 + JPEG poster
-// thumbnail as a multi-variant history (max 6), and optionally backs up into "Meeker Videos" on Drive.
+// thumbnail + WebVTT sidecar as a multi-variant history (max 6), and optionally backs up into
+// "Meeker Videos" on Drive.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
@@ -26,6 +28,7 @@ import type {
   GroundingSource,
   ReportStyle,
   VideoAspectRatio,
+  VideoChapter,
   VideoNarrationFormat,
   VideoProductionMode,
   VideoVariant,
@@ -630,6 +633,88 @@ export function buildSrtSubtitles(cues: SubtitleCue[]): string {
     );
   }
   return `${blocks.join("\n\n")}\n`;
+}
+
+function formatWebVttTimestamp(sec: number): string {
+  const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const totalMs = Math.round(clamped * 1000);
+  const hours = Math.floor(totalMs / 3_600_000);
+  const minutes = Math.floor((totalMs % 3_600_000) / 60_000);
+  const seconds = Math.floor((totalMs % 60_000) / 1000);
+  const millis = totalMs % 1000;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(millis).padStart(3, "0")}`;
+}
+
+export function buildWebVttSubtitles(cues: SubtitleCue[]): string {
+  const valid = cues
+    .map(c => ({
+      start: Math.max(0, Number(c.start) || 0),
+      end: Math.max(0, Number(c.end) || 0),
+      text: String(c.text || "").replace(/\s+/g, " ").trim(),
+      speaker: c.speaker ? String(c.speaker).trim() : undefined,
+    }))
+    .filter(c => c.text.length > 0 && c.end > c.start + 0.04)
+    .sort((a, b) => a.start - b.start);
+
+  if (valid.length === 0) return "";
+
+  const blocks: string[] = [];
+  for (let i = 0; i < valid.length; i++) {
+    const cue = valid[i];
+    const nextStart = i + 1 < valid.length ? valid[i + 1].start : Infinity;
+    const safeEnd = Math.max(cue.start + 0.15, Math.min(cue.end, nextStart - 0.02));
+    const safeText = cue.text.replace(/-->/g, "→");
+    const lineText = cue.speaker ? `${cue.speaker}: ${safeText}` : safeText;
+    blocks.push(
+      `${formatWebVttTimestamp(cue.start)} --> ${formatWebVttTimestamp(safeEnd)}\n${lineText}`,
+    );
+  }
+  return `WEBVTT\n\n${blocks.join("\n\n")}\n\n`;
+}
+
+export function computeVideoChapters(
+  scenes: Array<{ title: string; kicker?: string; durationSec: number }>,
+  crossfadeSec: number,
+): VideoChapter[] {
+  if (!Array.isArray(scenes) || scenes.length === 0) return [];
+  const safeCrossfade = Math.max(0, Number.isFinite(crossfadeSec) ? crossfadeSec : 0);
+  const durations = scenes.map(s =>
+    Number.isFinite(s.durationSec) && s.durationSec > 0 ? s.durationSec : 0,
+  );
+
+  // Mirror stitchVideoClipsWithXfade's exact xfade offset math so chapter boundaries align
+  // frame-accurately with the stitched video transitions and audio segment starts.
+  const offsets: number[] = [0];
+  let cumulative = durations[0];
+  for (let i = 1; i < scenes.length; i++) {
+    const minPair = Math.min(durations[i - 1], durations[i]);
+    const xfadeDur = safeCrossfade > 0 && minPair > 0
+      ? Math.min(safeCrossfade, Math.max(0.15, minPair * 0.25))
+      : 0;
+    const offset = xfadeDur > 0
+      ? Math.max(0.1, Number((cumulative - xfadeDur).toFixed(3)))
+      : Number(cumulative.toFixed(3));
+    offsets.push(offset);
+    cumulative = offset + durations[i];
+  }
+
+  const round1 = (t: number) => Math.round(Math.max(0, t) * 10) / 10;
+
+  return scenes.map((scene, i) => {
+    const rawStart = offsets[i];
+    const rawEnd = i + 1 < scenes.length ? offsets[i + 1] : cumulative;
+    const startSeconds = round1(rawStart);
+    const endSeconds = Math.max(startSeconds, round1(rawEnd));
+    const title = String(scene.title || "").trim() || `Chapter ${i + 1}`;
+    const kicker = scene.kicker ? String(scene.kicker).trim() : undefined;
+    return {
+      index: i,
+      title,
+      ...(kicker ? { kicker } : {}),
+      startSeconds,
+      endSeconds,
+    };
+  });
 }
 
 // ---- 3. Clean Plain-Text & XML/SVG Helpers ---------------------------------
@@ -3183,14 +3268,17 @@ async function renderCinematicKenBurnsFallbackClip(opts: {
  * Stitches uniform-timebase scene clips via `xfade` using freshly ffprobe-measured durations
  * so xfade NEVER drops or truncates a single scene!
  */
-async function stitchVideoClipsWithXfade(clipPaths: string[], outPath: string): Promise<number> {
+async function stitchVideoClipsWithXfade(
+  clipPaths: string[],
+  outPath: string,
+): Promise<{ durationSec: number; clipDurations: number[] }> {
   if (clipPaths.length === 0) {
     throw new Error("No scene clips available to stitch.");
   }
   const durations = await Promise.all(clipPaths.map(p => probeDurationSec(p)));
   if (clipPaths.length === 1) {
     await fs.copyFile(clipPaths[0], outPath);
-    return durations[0];
+    return { durationSec: durations[0], clipDurations: durations };
   }
 
   const inputArgs: string[] = [];
@@ -3233,7 +3321,7 @@ async function stitchVideoClipsWithXfade(clipPaths: string[], outPath: string): 
     { timeout: 180_000 },
   );
 
-  return await probeDurationSec(outPath);
+  return { durationSec: await probeDurationSec(outPath), clipDurations: durations };
 }
 
 /**
@@ -3391,7 +3479,8 @@ async function compositeBurnedCaptionPills(opts: {
 }
 
 /**
- * Final broadcast MP4 encode (+faststart for instant iOS AVPlayer streaming, libx264 crf 20,
+ * Final broadcast MP4 encode (+faststart for instant iOS AVPlayer streaming, libx264 crf 23
+ * capped at 4500k VBV to stay comfortably under Cloud Run's 32 MiB HTTP/1.1 response limit,
  * broadcast AAC 192k stereo, and ALWAYS embedded native mov_text soft closed-caption track!).
  */
 async function muxFinalMp4(opts: {
@@ -3425,7 +3514,9 @@ async function muxFinalMp4(opts: {
   args.push(
     "-c:v", "libx264",
     "-preset", "medium",
-    "-crf", "20",
+    "-crf", "23",
+    "-maxrate", "4500k",
+    "-bufsize", "9000k",
     "-pix_fmt", "yuv420p",
     "-c:a", "copy",
     "-movflags", "+faststart",
@@ -3467,6 +3558,7 @@ export function synthesizeLegacyVideoVariant(report: WhitePaperReport): VideoVar
     id: "legacy-main",
     assetId: report.videoAssetId,
     ...(report.videoThumbnailAssetId ? { thumbnailAssetId: report.videoThumbnailAssetId } : {}),
+    ...(report.videoVttAssetId ? { vttAssetId: report.videoVttAssetId } : {}),
     mode: legacyMode,
     aspectRatio: normalizeVideoAspectRatio(report.videoAspectRatio),
     narrationFormat: normalizeVideoNarrationFormat(report.videoNarrationFormat, legacyMode),
@@ -3477,6 +3569,7 @@ export function synthesizeLegacyVideoVariant(report: WhitePaperReport): VideoVar
     title: report.videoTitle || report.title || report.query || "Video Brief",
     ...(report.videoDurationSeconds !== undefined ? { durationSeconds: report.videoDurationSeconds } : {}),
     ...(report.videoByteSize !== undefined ? { byteSize: report.videoByteSize } : {}),
+    ...(report.videoChapters && report.videoChapters.length > 0 ? { chapters: report.videoChapters } : {}),
     ...(report.videoDriveUrl ? { driveUrl: report.videoDriveUrl } : {}),
     createdAt: report.exportedVideoAt || report.updatedAt || report.createdAt || new Date().toISOString(),
   };
@@ -3592,6 +3685,7 @@ async function runVideoPipeline(opts: {
   googleAccessToken?: string;
   instructions?: string;
   freshResearchQuery?: string;
+  replaceVariantId?: string;
   jobKey: string;
   runId: string;
 }): Promise<void> {
@@ -3611,6 +3705,7 @@ async function runVideoPipeline(opts: {
     googleAccessToken,
     instructions,
     freshResearchQuery,
+    replaceVariantId,
     jobKey,
     runId,
   } = opts;
@@ -3624,6 +3719,7 @@ async function runVideoPipeline(opts: {
   const variantId = `vid_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
   const assetId = `video-${variantId}`;
   const thumbnailAssetId = `video-thumb-${variantId}`;
+  const candidateVttAssetId = `video-vtt-${variantId}`;
 
   const reg = registerStudioJob({
     kind: "video",
@@ -4123,13 +4219,28 @@ async function runVideoPipeline(opts: {
       const masteredAudioPath = path.join(tmpDir, "mastered_audio.m4a");
       const thumbPath = path.join(tmpDir, "poster.jpg");
 
-      const [, , thumbBytes] = await Promise.all([
+      const chapterMeta: Array<{ title: string; kicker?: string }> = explainerStoryboard
+        ? explainerStoryboard.scenes.map(s => ({ title: s.headline, kicker: s.kicker }))
+        : cinematicStoryboard
+          ? cinematicStoryboard.segments.map(s => ({ title: s.headline, kicker: s.kicker }))
+          : [];
+
+      const [stitchRes, , thumbBytes] = await Promise.all([
         stitchVideoClipsWithXfade(clipPaths, stitchedVideoPath),
         masterBroadcastAudio({ segmentWavs, mode, tmpDir, outM4aPath: masteredAudioPath }),
         extractPosterThumbnail(clipPaths[0], thumbPath, aspectRatio),
       ]);
       if (isSuperseded()) return null;
       reg.touch();
+
+      const chapters = computeVideoChapters(
+        stitchRes.clipDurations.map((durationSec, idx) => ({
+          title: chapterMeta[idx]?.title || `Chapter ${idx + 1}`,
+          kicker: chapterMeta[idx]?.kicker,
+          durationSec,
+        })),
+        XFADE_DURATION_SEC,
+      );
 
       // Optional burned-in frosted-glass caption pills (ONLY when burnCaptions === true)
       let muxVideoSourcePath = stitchedVideoPath;
@@ -4146,8 +4257,9 @@ async function runVideoPipeline(opts: {
         muxVideoSourcePath = burnedPath;
       }
 
-      // ALWAYS write & embed native soft .srt closed-caption track (mov_text)
+      // ALWAYS write & embed native soft .srt closed-caption track (mov_text) + build WebVTT sidecar
       const srtContent = buildSrtSubtitles(globalCues);
+      const vttContent = buildWebVttSubtitles(globalCues);
       let srtPath: string | undefined;
       if (srtContent.trim().length > 0) {
         srtPath = path.join(tmpDir, "captions.srt");
@@ -4167,17 +4279,19 @@ async function runVideoPipeline(opts: {
         fs.readFile(finalMp4Path),
         probeDurationSec(finalMp4Path),
       ]);
-      return { mp4Bytes, thumbBytes, finalDurationSec };
+      return { mp4Bytes, thumbBytes, finalDurationSec, chapters, vttContent };
     });
 
     if (!renderResult || isSuperseded()) return;
-    const { mp4Bytes, thumbBytes, finalDurationSec } = renderResult;
+    const { mp4Bytes, thumbBytes, finalDurationSec, chapters, vttContent } = renderResult;
     const durationSeconds = Math.max(1, Math.round(finalDurationSec));
     const slug = slugifyTitle(videoTitle || current.title || "video").slice(0, 44);
     const mp4FileName = `${slug}-${mode}-${theme.id}-${aspectRatio}.mp4`;
     const thumbFileName = `${slug}-${mode}-${theme.id}-${aspectRatio}-poster.jpg`;
+    const vttFileName = `${slug}-captions.vtt`;
+    const vttAssetId = vttContent.trim().length > 0 ? candidateVttAssetId : undefined;
 
-    // Store BOTH MP4 and JPEG poster thumbnail via store.saveWhitePaperAssetBlob
+    // Store MP4, JPEG poster thumbnail, and WebVTT caption sidecar via store.saveWhitePaperAssetBlob
     await Promise.all([
       store.saveWhitePaperAssetBlob(userId, current.id, {
         assetId,
@@ -4191,6 +4305,16 @@ async function runVideoPipeline(opts: {
         mimeType: "image/jpeg",
         data: thumbBytes,
       }),
+      ...(vttAssetId
+        ? [
+            store.saveWhitePaperAssetBlob(userId, current.id, {
+              assetId: vttAssetId,
+              fileName: vttFileName,
+              mimeType: "text/vtt",
+              data: Buffer.from(vttContent, "utf8"),
+            }),
+          ]
+        : []),
     ]);
 
     // Stage 6: Optional non-fatal Google Drive upload into "Meeker Videos"
@@ -4228,6 +4352,7 @@ async function runVideoPipeline(opts: {
       id: variantId,
       assetId,
       thumbnailAssetId,
+      ...(vttAssetId ? { vttAssetId } : {}),
       mode,
       aspectRatio,
       narrationFormat,
@@ -4239,17 +4364,36 @@ async function runVideoPipeline(opts: {
       durationSeconds,
       byteSize: mp4Bytes.length,
       sceneCount,
+      ...(chapters.length > 0 ? { chapters } : {}),
       ...(driveUrl ? { driveUrl } : {}),
       createdAt: completedAt,
     };
 
-    const { nextVariants, droppedVariants } = appendVideoVariant(latestBeforeComplete, newVariant);
-    if (droppedVariants.length > 0) {
+    let baseReportForAppend = latestBeforeComplete;
+    let replacedVariant: VideoVariant | undefined;
+    if (replaceVariantId) {
+      const seeded = ensureLegacyVideoVariantSeeded(latestBeforeComplete);
+      replacedVariant = seeded.find(v => v.id === replaceVariantId || v.assetId === replaceVariantId);
+      if (replacedVariant) {
+        baseReportForAppend = {
+          ...latestBeforeComplete,
+          videoVariants: seeded.filter(v => v.id !== replacedVariant!.id),
+          ...(latestBeforeComplete.videoAssetId === replacedVariant.assetId ? { videoAssetId: undefined } : {}),
+        };
+      }
+    }
+
+    const { nextVariants, droppedVariants } = appendVideoVariant(baseReportForAppend, newVariant);
+    const variantsToEvict = replacedVariant ? [...droppedVariants, replacedVariant] : droppedVariants;
+    if (variantsToEvict.length > 0) {
       await Promise.all(
-        droppedVariants.flatMap(dropped => [
+        variantsToEvict.flatMap(dropped => [
           store.deleteWhitePaperAssetBlob(userId, current.id, dropped.assetId).catch(() => {}),
           ...(dropped.thumbnailAssetId
             ? [store.deleteWhitePaperAssetBlob(userId, current.id, dropped.thumbnailAssetId).catch(() => {})]
+            : []),
+          ...(dropped.vttAssetId
+            ? [store.deleteWhitePaperAssetBlob(userId, current.id, dropped.vttAssetId).catch(() => {})]
             : []),
         ]),
       );
@@ -4259,6 +4403,7 @@ async function runVideoPipeline(opts: {
     await checkpoint("completed", readyStage, 100, {
       videoAssetId: assetId,
       videoThumbnailAssetId: thumbnailAssetId,
+      videoVttAssetId: vttAssetId,
       videoThemeId: theme.id,
       videoVariants: nextVariants,
       videoTitle,
@@ -4269,6 +4414,7 @@ async function runVideoPipeline(opts: {
       videoStyle: style,
       videoDurationSeconds: durationSeconds,
       videoByteSize: mp4Bytes.length,
+      videoChapters: chapters.length > 0 ? chapters : undefined,
       videoDriveUrl: driveUrl,
       ...(exportedAt ? { exportedVideoAt: exportedAt } : {}),
       videoError: undefined,
@@ -4350,6 +4496,7 @@ export async function startWhitePaperVideo(opts: {
   voiceName?: string;
   cohostVoiceName?: string;
   createNewVariant?: boolean;
+  replaceVariantId?: string;
   googleAccessToken?: string;
   brandKit?: BrandKit;
   force?: boolean;
@@ -4357,7 +4504,7 @@ export async function startWhitePaperVideo(opts: {
   instructions?: string;
 }): Promise<WhitePaperReport> {
   const { store, userId, reportId, force, fallbackReport, googleAccessToken } = opts;
-  const cleanInstructions = opts.instructions?.trim().slice(0, 1500) || undefined;
+  const cleanInstructions = opts.instructions?.trim().slice(0, 2400) || undefined;
 
   const report = await hydrateFallbackWhitePaperReport({
     store,
@@ -4449,6 +4596,7 @@ export async function startWhitePaperVideo(opts: {
           videoStage: `${modeLabel} · ${matchedTheme.shortName} (${aspectLabel}${matched.durationSeconds ? `, ${matched.durationSeconds}s` : ""}) ready`,
           videoAssetId: matched.assetId,
           videoThumbnailAssetId: matched.thumbnailAssetId,
+          videoVttAssetId: matched.vttAssetId,
           videoThemeId: matched.visualThemeId,
           videoMode: matched.mode,
           videoAspectRatio: matched.aspectRatio,
@@ -4458,6 +4606,7 @@ export async function startWhitePaperVideo(opts: {
           videoTitle: matched.title,
           videoDurationSeconds: matched.durationSeconds,
           videoByteSize: matched.byteSize,
+          videoChapters: matched.chapters,
           videoDriveUrl: matched.driveUrl,
           videoVariants: seededVariants.length > 0 ? seededVariants : report.videoVariants,
           videoError: undefined,
@@ -4526,6 +4675,7 @@ export async function startWhitePaperVideo(opts: {
     brandKit,
     googleAccessToken,
     instructions: cleanInstructions,
+    replaceVariantId: opts.replaceVariantId,
     jobKey,
     runId,
   })
@@ -4732,6 +4882,122 @@ export async function startStandaloneVideo(opts: {
   return saved;
 }
 
+export async function refineWhitePaperVideo(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  instructions: string;
+  mode?: VideoProductionMode | string;
+  aspectRatio?: VideoAspectRatio | string;
+  narrationFormat?: VideoNarrationFormat | string;
+  burnCaptions?: boolean;
+  style?: ReportStyle;
+  visualTheme?: string;
+  voiceName?: string;
+  sourceVariantId?: string;
+  createNewVariant?: boolean;
+  googleAccessToken?: string;
+  brandKit?: BrandKit;
+}): Promise<WhitePaperReport> {
+  const { store, userId, reportId, googleAccessToken } = opts;
+  const cleanInstructions = String(opts.instructions || "").trim().slice(0, 1500);
+  if (cleanInstructions.length < 3) {
+    throw new Error("Please specify how you want to refine the video.");
+  }
+
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    throw new Error("White paper report not found");
+  }
+  if (report.status !== "completed") {
+    throw new Error("Wait until the white paper finishes generating before refining a video.");
+  }
+
+  const prefs = await store.getPreferences(userId).catch(() => null);
+  const existingVariants = ensureLegacyVideoVariantSeeded(report);
+  const requestedSourceId = opts.sourceVariantId?.trim();
+  const sourceVariant =
+    (requestedSourceId
+      ? existingVariants.find(v => v.id === requestedSourceId || v.assetId === requestedSourceId)
+      : undefined)
+    || existingVariants.find(v => v.assetId === report.videoAssetId)
+    || existingVariants[existingVariants.length - 1];
+
+  const mode = normalizeVideoProductionMode(
+    opts.mode || sourceVariant?.mode || report.videoMode || prefs?.defaultVideoMode,
+  );
+  const aspectRatio = normalizeVideoAspectRatio(
+    opts.aspectRatio || sourceVariant?.aspectRatio || report.videoAspectRatio || prefs?.defaultVideoAspectRatio,
+  );
+  const narrationFormat = normalizeVideoNarrationFormat(
+    opts.narrationFormat || sourceVariant?.narrationFormat || report.videoNarrationFormat,
+    mode,
+  );
+  const burnCaptions = opts.burnCaptions !== undefined
+    ? Boolean(opts.burnCaptions)
+    : (sourceVariant?.burnCaptions ?? report.videoBurnCaptions ?? prefs?.defaultVideoBurnCaptions ?? false);
+
+  const explicitThemeFromOpt = getVisualThemeById(opts.visualTheme);
+  const style = normalizeReportStyle(
+    opts.style
+      || explicitThemeFromOpt?.baseStyle
+      || sourceVariant?.style
+      || report.videoStyle
+      || report.style
+      || prefs?.reportStyle,
+  );
+  const visualTheme =
+    normalizeVisualThemeId(opts.visualTheme)
+    || normalizeVisualThemeId(sourceVariant?.visualThemeId)
+    || normalizeVisualThemeId(report.videoThemeId)
+    || normalizeVisualThemeId(prefs?.defaultVideoThemeId)
+    || resolveVisualTheme(undefined, style).id;
+
+  const priorChapters = sourceVariant?.chapters || report.videoChapters || [];
+  const priorContextParts: string[] = [];
+  const priorTitle = sourceVariant?.title || report.videoTitle;
+  const priorMode = sourceVariant?.mode || report.videoMode;
+  const priorAspect = sourceVariant?.aspectRatio || report.videoAspectRatio;
+  if (priorTitle || priorMode) {
+    const priorModeDesc = priorMode === "cinematic" ? "Cinematic Veo 3.1" : "Explainer";
+    const priorAspectDesc = priorAspect === "portrait" ? "9:16 portrait" : "16:9 landscape";
+    priorContextParts.push(
+      `PRIOR VIDEO VERSION: "${(priorTitle || report.title).slice(0, 120)}" (${priorModeDesc}, ${priorAspectDesc}${sourceVariant?.durationSeconds ? `, ${sourceVariant.durationSeconds}s` : ""}).`,
+    );
+  }
+  if (priorChapters.length > 0) {
+    const chapterSummary = priorChapters
+      .slice(0, 8)
+      .map(ch => `${ch.index + 1}. ${ch.title.slice(0, 60)} (${Math.round(ch.startSeconds)}s-${Math.round(ch.endSeconds)}s)`)
+      .join("; ");
+    priorContextParts.push(`PRIOR CHAPTERS: ${chapterSummary}.`);
+  }
+  priorContextParts.push(
+    `USER REFINEMENT REQUEST (apply faithfully while keeping grounded accuracy): ${cleanInstructions}`,
+  );
+  const composedInstructions = priorContextParts.join("\n").slice(0, 2400);
+
+  const createNewVariant = opts.createNewVariant ?? true;
+  return await startWhitePaperVideo({
+    store,
+    userId,
+    reportId,
+    mode,
+    aspectRatio,
+    narrationFormat,
+    burnCaptions,
+    style,
+    visualTheme,
+    voiceName: opts.voiceName,
+    createNewVariant,
+    replaceVariantId: !createNewVariant ? sourceVariant?.id : undefined,
+    googleAccessToken,
+    brandKit: opts.brandKit,
+    instructions: composedInstructions,
+    force: true,
+  });
+}
+
 export async function deleteVideoVariant(opts: {
   store: DataStore;
   userId: string;
@@ -4762,6 +5028,9 @@ export async function deleteVideoVariant(opts: {
   if (target.thumbnailAssetId) {
     blobsToDelete.push(target.thumbnailAssetId);
   }
+  if (target.vttAssetId) {
+    blobsToDelete.push(target.vttAssetId);
+  }
   await Promise.all(
     blobsToDelete.map(aid => store.deleteWhitePaperAssetBlob(userId, reportId, aid).catch(() => {})),
   );
@@ -4786,9 +5055,11 @@ export async function deleteVideoVariant(opts: {
       videoThemeId: undefined,
       videoAssetId: undefined,
       videoThumbnailAssetId: undefined,
+      videoVttAssetId: undefined,
       videoTitle: undefined,
       videoDurationSeconds: undefined,
       videoByteSize: undefined,
+      videoChapters: undefined,
       videoDriveUrl: undefined,
       videoError: undefined,
       exportedVideoAt: undefined,
@@ -4811,6 +5082,7 @@ export async function deleteVideoVariant(opts: {
       videoVariants: remaining,
       videoAssetId: fallback.assetId,
       videoThumbnailAssetId: fallback.thumbnailAssetId,
+      videoVttAssetId: fallback.vttAssetId,
       videoThemeId: fallback.visualThemeId,
       videoMode: fallback.mode,
       videoAspectRatio: fallback.aspectRatio,
@@ -4820,6 +5092,7 @@ export async function deleteVideoVariant(opts: {
       videoTitle: fallback.title,
       videoDurationSeconds: fallback.durationSeconds,
       videoByteSize: fallback.byteSize,
+      videoChapters: fallback.chapters,
       videoDriveUrl: fallback.driveUrl,
       ...(report.videoStatus === "completed"
         ? {
@@ -4907,13 +5180,60 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.ok(!forbiddenEnd.has(lastBare), `Run-on chunk ended on dangling word "${lastBare}": "${ch.text}"`);
   }
 
-  // 3. SRT subtitle formatting
-  const srt = buildSrtSubtitles([
+  // 3. SRT & WebVTT subtitle formatting + exact xfade chapter timing math
+  const sampleCues: SubtitleCue[] = [
     { start: 0, end: 3.45, text: "Battery storage surged 68 percent in 2025.", speaker: "Host" },
     { start: 3.5, end: 7.125, text: "Turnkey LFP prices hit record lows.", speaker: "Cohost" },
-  ]);
+  ];
+  const srt = buildSrtSubtitles(sampleCues);
   assert.ok(srt.includes("1\n00:00:00,000 --> 00:00:03,450\nHost: Battery storage surged 68 percent in 2025."));
   assert.ok(srt.includes("2\n00:00:03,500 --> 00:00:07,125\nCohost: Turnkey LFP prices hit record lows."));
+
+  const vtt = buildWebVttSubtitles(sampleCues);
+  assert.ok(vtt.startsWith("WEBVTT\n\n"), "WebVTT must begin with WEBVTT header");
+  assert.ok(vtt.includes("00:00:00.000 --> 00:00:03.450\nHost: Battery storage surged 68 percent in 2025."));
+  assert.ok(vtt.includes("00:00:03.500 --> 00:00:07.125\nCohost: Turnkey LFP prices hit record lows."));
+  assert.ok(!vtt.includes("00:00:00,000"), "WebVTT must use dot milliseconds, never SRT commas");
+  assert.equal(buildWebVttSubtitles([]), "");
+
+  // 3b. computeVideoChapters across 6 clips with xfade overlap (both audio-compensated & uniform durations)
+  const sixClipChapters = computeVideoChapters(
+    [
+      { title: "The Inflection Point", kicker: "OPENING", durationSec: 10.45 },
+      { title: "Cost Curve Collapse", kicker: "DATA", durationSec: 12.45 },
+      { title: "Regional Deployments", kicker: "MARKETS", durationSec: 8.45 },
+      { title: "Grid Resilience", kicker: "OPERATIONS", durationSec: 11.45 },
+      { title: "Supply Chain Shift", kicker: "SUPPLY", durationSec: 9.45 },
+      { title: "Strategic Playbook", kicker: "TAKEAWAY", durationSec: 10.55 },
+    ],
+    XFADE_DURATION_SEC,
+  );
+  assert.equal(sixClipChapters.length, 6);
+  assert.deepEqual(
+    sixClipChapters.map(c => [c.index, c.startSeconds, c.endSeconds]),
+    [
+      [0, 0, 10],
+      [1, 10, 22],
+      [2, 22, 30],
+      [3, 30, 41],
+      [4, 41, 50],
+      [5, 50, 60.6],
+    ],
+  );
+  assert.equal(sixClipChapters[0].kicker, "OPENING");
+  assert.equal(sixClipChapters[5].title, "Strategic Playbook");
+
+  const uniformSix = computeVideoChapters(
+    Array.from({ length: 6 }, (_, i) => ({ title: `Scene ${i + 1}`, durationSec: 10.0 })),
+    XFADE_DURATION_SEC,
+  );
+  assert.equal(uniformSix[0].startSeconds, 0);
+  // 6 * 10.0 - 5 * 0.45 = 57.75 -> rounds cleanly to 57.8
+  assert.equal(uniformSix[5].endSeconds, 57.8);
+  for (let i = 0; i < 5; i++) {
+    assert.equal(uniformSix[i].endSeconds, uniformSix[i + 1].startSeconds, "Chapters must tile contiguously");
+  }
+  assert.deepEqual(computeVideoChapters([], XFADE_DURATION_SEC), []);
 
   // 4. renderVideoSceneSvg across light & dark themes, landscape (1920x1080) & portrait (1080x1920),
   //    artwork cutout window, locked safe margins (88/56/150), and embedded vector chart SVG!
@@ -5097,13 +5417,21 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     };
     await store.upsertWhitePaperReport(report);
 
-    // Append 8 variants -> verify strict MAX_VIDEO_VARIANTS = 6 rolling cap & dropped eviction
+    // Append 8 variants -> verify strict MAX_VIDEO_VARIANTS = 6 rolling cap & dropped eviction (incl. VTT & chapters)
     const allDropped: VideoVariant[] = [];
     for (let i = 1; i <= 8; i++) {
+      const variantChapters: VideoChapter[] = computeVideoChapters(
+        [
+          { title: `Chapter ${i}A`, kicker: "INTRO", durationSec: 12.45 },
+          { title: `Chapter ${i}B`, kicker: "INSIGHT", durationSec: 14.55 },
+        ],
+        XFADE_DURATION_SEC,
+      );
       const v: VideoVariant = {
         id: `vid_${i}`,
         assetId: `video-vid_${i}`,
         thumbnailAssetId: `video-thumb-vid_${i}`,
+        vttAssetId: `video-vtt-vid_${i}`,
         mode: i % 2 === 0 ? "cinematic" : "explainer",
         aspectRatio: i % 3 === 0 ? "portrait" : "landscape",
         narrationFormat: i % 2 === 0 ? "narrator" : "two_host",
@@ -5115,6 +5443,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         durationSeconds: 60 + i,
         byteSize: 1024 * i,
         sceneCount: i % 2 === 0 ? 5 : 6,
+        chapters: variantChapters,
         createdAt: new Date(Date.now() + i * 1000).toISOString(),
       };
       await store.saveWhitePaperAssetBlob(userId, reportId, {
@@ -5129,6 +5458,12 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         mimeType: "image/jpeg",
         data: Buffer.from(`jpg-${i}`),
       });
+      await store.saveWhitePaperAssetBlob(userId, reportId, {
+        assetId: v.vttAssetId!,
+        fileName: `${v.id}-captions.vtt`,
+        mimeType: "text/vtt",
+        data: Buffer.from(`WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nVariant ${i}\n\n`, "utf8"),
+      });
 
       const { nextVariants, droppedVariants } = appendVideoVariant(report, v);
       for (const dropped of droppedVariants) {
@@ -5137,12 +5472,17 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         if (dropped.thumbnailAssetId) {
           await store.deleteWhitePaperAssetBlob(userId, reportId, dropped.thumbnailAssetId);
         }
+        if (dropped.vttAssetId) {
+          await store.deleteWhitePaperAssetBlob(userId, reportId, dropped.vttAssetId);
+        }
       }
       report = await store.upsertWhitePaperReport({
         ...report,
         videoVariants: nextVariants,
         videoAssetId: v.assetId,
         videoThumbnailAssetId: v.thumbnailAssetId,
+        videoVttAssetId: v.vttAssetId,
+        videoChapters: v.chapters,
         videoMode: v.mode,
         videoAspectRatio: v.aspectRatio,
         videoThemeId: v.visualThemeId,
@@ -5159,10 +5499,13 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(report.videoVariants?.[5].id, "vid_8");
     assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vid_1"), null);
     assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-thumb-vid_1"), null);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vtt-vid_1"), null);
     assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vid_2"), null);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vtt-vid_2"), null);
     assert.ok(await store.getWhitePaperAssetBlob(userId, reportId, "video-vid_8"));
+    assert.ok(await store.getWhitePaperAssetBlob(userId, reportId, "video-vtt-vid_8"));
 
-    // Delete active variant vid_8 -> must fall back to vid_7 and evict vid_8 blobs
+    // Delete active variant vid_8 -> must fall back to vid_7 (including VTT + chapters) and evict vid_8 blobs
     const afterDelActive = await deleteVideoVariant({
       store,
       userId,
@@ -5172,14 +5515,18 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(afterDelActive.videoVariants?.length, 5);
     assert.equal(afterDelActive.videoAssetId, "video-vid_7");
     assert.equal(afterDelActive.videoThumbnailAssetId, "video-thumb-vid_7");
+    assert.equal(afterDelActive.videoVttAssetId, "video-vtt-vid_7");
+    assert.equal(afterDelActive.videoChapters?.[0]?.title, "Chapter 7A");
     assert.equal(afterDelActive.videoTitle, "Video Variant 7");
     assert.equal(afterDelActive.videoMode, "explainer");
     assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vid_8"), null);
     assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-thumb-vid_8"), null);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vtt-vid_8"), null);
+    assert.ok(await store.getWhitePaperAssetBlob(userId, reportId, "video-vtt-vid_7"));
     const actAfter5 = await store.getActionItem(userId, actionItemId);
     assert.equal(actAfter5?.videoVariantCount, 5);
 
-    // Delete non-active variant vid_4 -> active vid_7 stays active, count drops to 4
+    // Delete non-active variant vid_4 -> active vid_7 stays active, vid_4 VTT blob deleted, count drops to 4
     const afterDelNonActive = await deleteVideoVariant({
       store,
       userId,
@@ -5188,9 +5535,11 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     });
     assert.equal(afterDelNonActive.videoVariants?.length, 4);
     assert.equal(afterDelNonActive.videoAssetId, "video-vid_7");
+    assert.equal(afterDelNonActive.videoVttAssetId, "video-vtt-vid_7");
     assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vid_4"), null);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vtt-vid_4"), null);
 
-    // Delete all remaining variants -> clears videoStatus, videoAssetId, videoThumbnailAssetId, action count = 0
+    // Delete all remaining variants -> clears videoStatus, videoAssetId, videoThumbnailAssetId, videoVttAssetId, videoChapters
     for (const remId of ["vid_3", "vid_5", "vid_6", "vid_7"]) {
       await deleteVideoVariant({ store, userId, reportId, variantId: remId });
     }
@@ -5199,12 +5548,30 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(cleared?.videoStatus, undefined);
     assert.equal(cleared?.videoAssetId, undefined);
     assert.equal(cleared?.videoThumbnailAssetId, undefined);
+    assert.equal(cleared?.videoVttAssetId, undefined);
+    assert.equal(cleared?.videoChapters, undefined);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, "video-vtt-vid_7"), null);
     const actAfter0 = await store.getActionItem(userId, actionItemId);
     assert.equal(actAfter0?.videoVariantCount, 0);
     assert.equal(actAfter0?.videoStatus, undefined);
 
+    // 6. refineWhitePaperVideo validation guards (404 not found, 409 incomplete report, short instructions)
+    await assert.rejects(
+      () => refineWhitePaperVideo({ store, userId, reportId: "wp_missing", instructions: "Make it punchier" }),
+      /not found/i,
+    );
+    await assert.rejects(
+      () => refineWhitePaperVideo({ store, userId, reportId, instructions: "ok" }),
+      /specify how you want to refine/i,
+    );
+    await store.upsertWhitePaperReport({ ...report, id: "wp_writing", status: "writing" });
+    await assert.rejects(
+      () => refineWhitePaperVideo({ store, userId, reportId: "wp_writing", instructions: "Add stronger closing takeaway" }),
+      /wait until/i,
+    );
+
     console.log(
-      `video-studio self-check ✓ (normalization, clause-aware captions, SRT, light/dark 16:9 & 9:16 scene/chart/plate SVGs, 6-variant rolling cap + blob eviction, deleteVideoVariant verified)`,
+      `video-studio self-check ✓ (normalization, clause-aware captions, SRT & WebVTT, 6-clip xfade chapters, light/dark 16:9 & 9:16 scene/chart/plate SVGs, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant & refineWhitePaperVideo guards verified)`,
     );
   })().catch(err => {
     console.error("[video-studio] self-check FAILED:", err);

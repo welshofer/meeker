@@ -272,6 +272,8 @@ struct ResearchReportSheet: View {
     @State private var selectedVideoThemeId: String?
     @State private var activeVideoVariantId: String?
     @State private var videoPlayerPresentation: VideoPlayerPresentation?
+    @State private var showAttachSourceSheet = false
+    @State private var showRefineVideoSheet = false
     @State private var activeThemePickerTarget: StudioThemePickerTarget?
     @State private var showMultiVariantLightbox = false
     @State private var activeRefineInfographicVariantId: String?
@@ -497,6 +499,9 @@ struct ResearchReportSheet: View {
         hasher.combine(wp.videoThemeId)
         hasher.combine(wp.videoVariants?.count ?? 0)
         hasher.combine(wp.videoVariants?.last?.id)
+        hasher.combine(wp.videoChapters?.count ?? 0)
+        hasher.combine(wp.userSources?.count ?? 0)
+        hasher.combine(wp.userSources?.last?.id)
         hasher.combine(wp.fullAudioStatus?.rawValue)
         hasher.combine(wp.fullAudioProgress)
         hasher.combine(wp.fullAudioStage)
@@ -562,6 +567,7 @@ struct ResearchReportSheet: View {
         hasher.combine(vid.videoDurationSeconds)
         hasher.combine(vid.videoVariants?.count ?? 0)
         hasher.combine(vid.videoVariants?.last?.id)
+        hasher.combine(vid.videoChapters?.count ?? 0)
         let thumbAssetId = vid.videoThumbnailAssetId ?? vid.videoAssetId
         let cacheKey = MeekerAppModel.videoCacheKey(reportId: vid.id, assetId: thumbAssetId)
         return appModel?.videoThumbnailCache[cacheKey]?.count
@@ -600,6 +606,7 @@ struct ResearchReportSheet: View {
         hasher.combine(current.videoDurationSeconds)
         hasher.combine(current.videoDriveUrl)
         hasher.combine(current.videoVariantCount)
+        hasher.combine(current.userSourceCount)
         hasher.combine(current.fullAudioStatus?.rawValue)
         hasher.combine(current.fullAudioProgress)
         hasher.combine(current.fullAudioFormat?.rawValue)
@@ -1184,6 +1191,12 @@ struct ResearchReportSheet: View {
             .fullScreenCover(item: $videoPlayerPresentation) { presentation in
                 MeekerVideoPlayerSheet(presentation: presentation)
             }
+            .sheet(isPresented: $showAttachSourceSheet) {
+                attachSourceSheetContent
+            }
+            .sheet(isPresented: $showRefineVideoSheet) {
+                refineVideoSheetContent
+            }
             .sheet(item: $activeThemePickerTarget) { target in
                 VisualThemePickerSheet(
                     title: target.title,
@@ -1263,6 +1276,8 @@ struct ResearchReportSheet: View {
                 }
 
                 _IsolatedSection { exportActionBar }
+
+                _IsolatedSection { attachedSourcesSection }
 
                 if flags.hasCompletedWhitePaper {
                     _IsolatedSection { googleSlidesStudioCard(wp: resolvedSlidesReport(includePrimary: true)) }
@@ -1407,6 +1422,8 @@ struct ResearchReportSheet: View {
                 }
 
                 _IsolatedSection { exportActionBar }
+
+                _IsolatedSection { attachedSourcesSection }
 
                 if flags.hasCompletedWhitePaper {
                     _IsolatedSection { googleSlidesStudioCard(wp: resolvedSlidesReport(includePrimary: true)) }
@@ -4352,6 +4369,7 @@ struct ResearchReportSheet: View {
         let burnCaptions: Bool
         let activeTheme: VisualThemePreset
         let variants: [VideoVariant]
+        let chapters: [VideoChapter]
         let hasCompleted: Bool
         let isGenerating: Bool
         let durationSeconds: Int?
@@ -4373,6 +4391,7 @@ struct ResearchReportSheet: View {
             burnCaptions = selectedVideoBurnCaptionsOverride ?? defaultBurnCaptions
             activeTheme = resolveVideoTheme(reportThemeId: vid.videoThemeId, reportStyle: vid.videoStyle ?? vid.style)
             variants = vid.resolvedVideoVariants
+            chapters = vid.videoChapters ?? []
             durationSeconds = vid.videoDurationSeconds ?? current.videoDurationSeconds
             driveUrl = vid.videoDriveUrl ?? current.videoDriveUrl
             let rawTitle = vid.videoTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -4392,6 +4411,7 @@ struct ResearchReportSheet: View {
             burnCaptions = selectedVideoBurnCaptionsOverride ?? defaultBurnCaptions
             activeTheme = resolveVideoTheme(reportThemeId: nil, reportStyle: nil)
             variants = []
+            chapters = []
             durationSeconds = current.videoDurationSeconds
             driveUrl = current.videoDriveUrl
             title = current.title
@@ -4409,6 +4429,7 @@ struct ResearchReportSheet: View {
             burnCaptions: burnCaptions,
             activeThemeId: activeTheme.id,
             variants: variants,
+            chapters: chapters,
             selectedVariantId: activeVideoVariantId,
             hasCompletedVideo: hasCompleted,
             isGenerating: isGenerating,
@@ -4454,12 +4475,124 @@ struct ResearchReportSheet: View {
                 await performDeleteVideoVariant(reportId: reportId, variantId: variantId)
             },
             onWatchVideo: { presentation in
-                videoPlayerPresentation = presentation
+                if presentation.chapters.isEmpty && !state.activeChapters.isEmpty {
+                    videoPlayerPresentation = VideoPlayerPresentation(
+                        id: presentation.id,
+                        url: presentation.url,
+                        title: presentation.title,
+                        subtitle: presentation.subtitle,
+                        driveUrl: presentation.driveUrl,
+                        chapters: state.activeChapters
+                    )
+                } else {
+                    videoPlayerPresentation = presentation
+                }
             },
             onShareVideo: { fileURL in
                 shareFileURL = fileURL
+            },
+            onRefineVideo: { variant in
+                if let variantId = variant?.id {
+                    activeVideoVariantId = variantId
+                }
+                showRefineVideoSheet = true
             }
         )
+    }
+
+    @inline(never)
+    @ViewBuilder
+    private var refineVideoSheetContent: some View {
+        let current = liveItem
+        let state = resolveVideoCardState(for: current)
+        if let reportId = state.reportId {
+            let activeVariant = state.activeVariant
+            RefineVideoSheet(
+                videoTitle: activeVariant?.title ?? state.title,
+                currentMode: activeVariant?.mode ?? state.activeMode,
+                currentTheme: activeVariant?.visualTheme ?? state.activeTheme,
+                currentAspectRatio: activeVariant?.aspectRatio ?? state.activeAspectRatio
+            ) { request in
+                try await performVideoRefinement(
+                    for: current,
+                    reportId: reportId,
+                    sourceVariantId: activeVariant?.id,
+                    request: request
+                )
+            }
+            .presentationDetents([.medium, .large])
+        }
+    }
+
+    @inline(never)
+    private func performVideoRefinement(
+        for targetItem: ActionItem,
+        reportId: String,
+        sourceVariantId: String?,
+        request: VideoRefinementRequest
+    ) async throws {
+        guard let appModel else { throw ResearchPDFExporter.ExportError.renderFailed }
+        videoError = nil
+        _ = try await appModel.refineVideo(
+            for: targetItem,
+            reportId: reportId,
+            instructions: request.instructions,
+            mode: request.mode,
+            aspectRatio: nil,
+            narrationFormat: request.narrationFormat,
+            burnCaptions: request.burnCaptions,
+            style: nil,
+            visualTheme: nil,
+            sourceVariantId: sourceVariantId,
+            createNewVariant: request.createNewVariant
+        )
+    }
+
+    // MARK: - Attached User Sources Strip (BYOS v2.6.0)
+
+    @inline(never)
+    private func resolveAttachedSources(for current: ActionItem) -> (reportId: String?, sources: [UserSourceAttachment]) {
+        if let wp = appModel?.whitePaperReport(for: current) {
+            return (wp.id, wp.userSources ?? [])
+        }
+        if let rawId = current.whitePaperId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawId.isEmpty {
+            return (rawId, [])
+        }
+        return (nil, [])
+    }
+
+    @inline(never)
+    private var attachedSourcesSection: some View {
+        let current = liveItem
+        let resolved = resolveAttachedSources(for: current)
+        return AttachedSourcesStripView(
+            sources: resolved.sources,
+            canAddMore: resolved.sources.count < 10,
+            onAddSource: {
+                MeekerHaptics.lightTap()
+                showAttachSourceSheet = true
+            },
+            onDeleteSource: { sourceId in
+                guard let reportId = resolved.reportId, let appModel else { return }
+                Task {
+                    await appModel.deleteUserSource(for: current, reportId: reportId, sourceId: sourceId)
+                }
+            }
+        )
+    }
+
+    @inline(never)
+    @ViewBuilder
+    private var attachSourceSheetContent: some View {
+        if let appModel {
+            let current = liveItem
+            let resolved = resolveAttachedSources(for: current)
+            ImportSourceSheet(
+                model: appModel,
+                targetItem: current,
+                targetReportId: resolved.reportId
+            )
+        }
     }
 
     @inline(never)
