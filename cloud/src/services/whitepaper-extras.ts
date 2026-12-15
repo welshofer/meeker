@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import type { GoogleGenAI } from "@google/genai";
 import type {
   AudioProductionFormat,
+  GoogleDocVariant,
   PodcastStyle,
   ReportStyle,
   WhitePaperAssetBlob,
@@ -26,6 +27,7 @@ import type {
 import { cleanJsonString } from "../utils/server-utils";
 import type { DataStore } from "./firebase";
 import { normalizeReportStyle, renderWhitePaperGoogleDocsHTML } from "./report-html";
+import { normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
 import { ensureWavBuffer, prepareSpokenScript, synthesizeSpeechWav } from "./tts";
 import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-companion";
 import {
@@ -143,24 +145,71 @@ async function optimizeImageForGoogleDocs(
 
 // ---- 1. Export White Paper + Images to Google Drive as Native Google Doc ---
 
+function buildNextGoogleDocVariants(
+  report: Pick<
+    WhitePaperReport,
+    | "title"
+    | "style"
+    | "googleDocId"
+    | "googleDocUrl"
+    | "googleDocThemeId"
+    | "googleDocVariants"
+    | "googleDriveFolderUrl"
+    | "exportedToDriveAt"
+    | "updatedAt"
+  >,
+  nextEntry: Omit<GoogleDocVariant, "id">,
+  maxVariants = 12,
+): GoogleDocVariant[] {
+  const nextVariants: GoogleDocVariant[] = [...(report.googleDocVariants || [])];
+  if (nextVariants.length === 0 && report.googleDocId && report.googleDocUrl) {
+    nextVariants.push({
+      id: "gdoc_legacy",
+      docId: report.googleDocId,
+      docUrl: report.googleDocUrl,
+      folderUrl: report.googleDriveFolderUrl,
+      title: report.title,
+      style: report.style,
+      visualThemeId: report.googleDocThemeId || resolveVisualTheme(undefined, report.style).id,
+      visualThemeName: resolveVisualTheme(report.googleDocThemeId, report.style).name,
+      createdAt: report.exportedToDriveAt || report.updatedAt,
+    });
+  }
+  nextVariants.push({
+    id: `gdoc_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`,
+    ...nextEntry,
+  });
+  return nextVariants.slice(-maxVariants);
+}
+
 export async function exportWhitePaperToGoogleDocs(opts: {
   store: DataStore;
   userId: string;
   reportId: string;
   googleAccessToken: string;
   style?: ReportStyle;
+  visualTheme?: string;
 }): Promise<{
   report: WhitePaperReport;
   googleDocId: string;
   googleDocUrl: string;
   googleDriveFolderUrl: string;
   uploadedAssetsCount: number;
+  visualThemeId: string;
+  visualThemeName: string;
 }> {
   const { store, userId, reportId, googleAccessToken } = opts;
   const report = await store.getWhitePaperReport(userId, reportId);
   if (!report) throw new Error("White paper report not found");
 
   const chosenStyle = normalizeReportStyle(opts.style || report.style);
+  const explicitThemeId = normalizeVisualThemeId(opts.visualTheme);
+  const prefs = explicitThemeId ? null : await store.getPreferences(userId).catch(() => null);
+  const visualThemeId =
+    explicitThemeId
+    || normalizeVisualThemeId(prefs?.defaultDocThemeId)
+    || resolveVisualTheme(undefined, chosenStyle).id;
+  const theme = resolveVisualTheme(visualThemeId, chosenStyle);
 
   // Load all visual blobs from storage
   const rawBlobs: WhitePaperAssetBlob[] = [];
@@ -181,11 +230,19 @@ export async function exportWhitePaperToGoogleDocs(opts: {
     .trim()
     .slice(0, 120);
 
-  const docsHtml = renderWhitePaperGoogleDocsHTML(report, docsBlobs, chosenStyle);
+  const isAdditionalVariant = Boolean(
+    report.googleDocId || (report.googleDocVariants && report.googleDocVariants.length > 0),
+  );
+  const themeSuffix = ` (${theme.shortName})`;
+  const docTitle = isAdditionalVariant || Boolean(explicitThemeId)
+    ? `${safeTitle.slice(0, Math.max(1, 128 - themeSuffix.length)).trimEnd()}${themeSuffix}`.slice(0, 128)
+    : safeTitle;
+
+  const docsHtml = renderWhitePaperGoogleDocsHTML(report, docsBlobs, chosenStyle, theme.id);
 
   // 1. Import the full illustrated white paper as a native Google Doc
   const importedDoc = await gdriveImportHtmlAsGoogleDoc(googleAccessToken, {
-    title: safeTitle,
+    title: docTitle,
     html: docsHtml,
     folderId: rootFolder.id,
   });
@@ -236,10 +293,23 @@ export async function exportWhitePaperToGoogleDocs(opts: {
   }
 
   const now = new Date().toISOString();
+  const nextVariants = buildNextGoogleDocVariants(report, {
+    docId: importedDoc.id,
+    docUrl: importedDoc.webViewLink,
+    folderUrl: assetsFolderUrl,
+    title: docTitle,
+    style: chosenStyle,
+    visualThemeId: theme.id,
+    visualThemeName: theme.name,
+    createdAt: now,
+  });
+
   const updatedReport = await store.upsertWhitePaperReport({
     ...report,
     googleDocId: importedDoc.id,
     googleDocUrl: importedDoc.webViewLink,
+    googleDocThemeId: theme.id,
+    googleDocVariants: nextVariants,
     googleDriveFolderUrl: assetsFolderUrl,
     exportedToDriveAt: now,
     updatedAt: now,
@@ -252,13 +322,14 @@ export async function exportWhitePaperToGoogleDocs(opts: {
     if (linked && linked.status !== "dismissed" && linked.status !== "undone") {
       const updated = await store.updateActionItem(userId, report.actionItemId, {
         googleDocUrl: importedDoc.webViewLink,
+        googleDocVariantCount: nextVariants.length,
       }).catch(() => null);
       if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
     }
   }
 
   console.log(
-    `[whitepaper-extras] Exported "${safeTitle}" to Google Docs (${importedDoc.id}, ${docsBlobs.length} inline visuals, ${uploadedAssetsCount} Drive asset files)`,
+    `[whitepaper-extras] Exported "${docTitle}" to Google Docs [${theme.name}] (${importedDoc.id}, variant #${nextVariants.length}, ${docsBlobs.length} inline visuals, ${uploadedAssetsCount} Drive asset files)`,
   );
 
   return {
@@ -267,6 +338,8 @@ export async function exportWhitePaperToGoogleDocs(opts: {
     googleDocUrl: importedDoc.webViewLink,
     googleDriveFolderUrl: assetsFolderUrl,
     uploadedAssetsCount,
+    visualThemeId: theme.id,
+    visualThemeName: theme.name,
   };
 }
 
@@ -1479,7 +1552,64 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(!chunks.some(c => c.text.includes("assets/fig-1.svg") || c.text.includes("[1]")));
   assert.equal(chunks[chunks.length - 1].label, "Closing");
 
-  // 5. Verify WAV PCM extraction + stitching round-trip cleanly (audiobook & podcast filenames)
+  // 5. Multi-variant Google Docs legacy migration & 12-variant cap
+  const migrated = buildNextGoogleDocVariants(
+    {
+      title: "Autonomous SDLC 2026",
+      style: "consulting",
+      googleDocId: "doc_orig_1",
+      googleDocUrl: "https://docs.google.com/document/d/doc_orig_1/edit",
+      googleDriveFolderUrl: "https://drive.google.com/drive/folders/folder_1",
+      exportedToDriveAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+    },
+    {
+      docId: "doc_vesper_2",
+      docUrl: "https://docs.google.com/document/d/doc_vesper_2/edit",
+      folderUrl: "https://drive.google.com/drive/folders/folder_1",
+      title: "Autonomous SDLC 2026 (Vesper)",
+      style: "editorial",
+      visualThemeId: "vesper_luxe",
+      visualThemeName: "Vesper Plum & Gold",
+      createdAt: "2026-12-15T00:00:00Z",
+    },
+  );
+  assert.equal(migrated.length, 2);
+  assert.equal(migrated[0].id, "gdoc_legacy");
+  assert.equal(migrated[0].docId, "doc_orig_1");
+  assert.equal(migrated[0].visualThemeId, "executive_summary");
+  assert.equal(migrated[0].visualThemeName, "Executive Summary");
+  assert.ok(migrated[1].id.startsWith("gdoc_") && migrated[1].id.length === 13);
+  assert.equal(migrated[1].visualThemeId, "vesper_luxe");
+
+  // Cap at 12 newest variants
+  let rolling: GoogleDocVariant[] = migrated;
+  for (let idx = 3; idx <= 15; idx++) {
+    rolling = buildNextGoogleDocVariants(
+      {
+        title: "Autonomous SDLC 2026",
+        style: "consulting",
+        googleDocId: `doc_${idx - 1}`,
+        googleDocUrl: `https://docs.google.com/document/d/doc_${idx - 1}/edit`,
+        googleDocVariants: rolling,
+        updatedAt: "2026-12-15T00:00:00Z",
+      },
+      {
+        docId: `doc_${idx}`,
+        docUrl: `https://docs.google.com/document/d/doc_${idx}/edit`,
+        title: `Autonomous SDLC 2026 (Variant ${idx})`,
+        style: "technical",
+        visualThemeId: "vintage_blueprint",
+        visualThemeName: "Vintage Blueprint",
+        createdAt: `2026-12-15T00:${String(idx).padStart(2, "0")}:00Z`,
+      },
+    );
+  }
+  assert.equal(rolling.length, 12, "googleDocVariants must be capped at 12 newest");
+  assert.equal(rolling[0].docId, "doc_4");
+  assert.equal(rolling[11].docId, "doc_15");
+
+  // 6. Verify WAV PCM extraction + stitching round-trip cleanly (audiobook & podcast filenames)
   const sampleWav1 = ensureWavBuffer(Buffer.alloc(24_000 * 2, 1), 24_000, 1); // 1 second
   const sampleWav2 = ensureWavBuffer(Buffer.alloc(24_000 * 2, 2), 24_000, 1); // 1 second
   const extracted = extractPcmFromWav(sampleWav1);

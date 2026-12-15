@@ -3,7 +3,21 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import type { BrandKit, ReportStyle, WhitePaperAssetBlob, WhitePaperReport } from "../types";
-import { BRAND_FONT_PRESETS, darkenHex, isValidHexColor, mixWithWhiteHex, sanitizeBrandKit } from "./brand-kit";
+import {
+  BRAND_FONT_PRESETS,
+  contrastRatio,
+  darkenHex,
+  ensureAccessibleColorOnBg,
+  isValidHexColor,
+  mixWithWhiteHex,
+  pickContrastingInkHex,
+  sanitizeBrandKit,
+} from "./brand-kit";
+import {
+  getVisualThemeById,
+  resolveVisualTheme,
+  type VisualThemeDefinition,
+} from "./visual-themes";
 
 export const VALID_REPORT_STYLES: readonly ReportStyle[] = [
   "editorial",
@@ -292,7 +306,23 @@ function renderMarkdownWithAssets(
   return out.join("\n");
 }
 
-function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
+function resolveBannerAccent(
+  theme: VisualThemeDefinition,
+  bannerBg: string,
+  minRatio: number,
+): string {
+  const candidate =
+    theme.accentHex.toUpperCase() === bannerBg.toUpperCase()
+      ? theme.secondaryHex
+      : theme.accentHex;
+  return ensureAccessibleColorOnBg(candidate, bannerBg, minRatio);
+}
+
+function cssForStyle(
+  style: ReportStyle,
+  brandKit?: BrandKit,
+  visualTheme?: VisualThemeDefinition,
+): string {
   const palettes: Record<ReportStyle, {
     accent: string; accentSoft: string; accentBorder: string; ink: string; muted: string;
     headingFont: string; bodyFont: string; headerBg: string; headerInk: string; tableHeaderBg: string; tableHeaderInk: string;
@@ -342,8 +372,9 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
   const baseP = palettes[style];
   const bk = brandKit?.enabled ? sanitizeBrandKit(brandKit) : undefined;
   const fontOverride = bk?.fontPreset ? BRAND_FONT_PRESETS[bk.fontPreset] : undefined;
-  const isLightHeader = style === "academic" || style === "minimalist";
-  const p = bk && isValidHexColor(bk.primaryHex)
+  const isLightHeader = !visualTheme && (style === "academic" || style === "minimalist");
+
+  const styledP = bk && isValidHexColor(bk.primaryHex)
     ? {
         ...baseP,
         accent: bk.primaryHex,
@@ -357,7 +388,75 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
       }
     : baseP;
 
+  let p = {
+    ...styledP,
+    canvasBg: "#FFFFFF",
+    kickerInk: isLightHeader ? styledP.accent : "rgba(255,255,255,0.75)",
+    headerBorderBottom: isLightHeader ? `2.5px solid ${styledP.accent}` : "none",
+    cellBorder: "#E5E7EB",
+    tableRowAltBg: "#FAFAFA",
+    figureBg: "#FFFFFF",
+    codeBg: "#F1F5F9",
+    preBg: "#F8FAFC",
+    preBorder: "#E2E8F0",
+    monoFont: "'SF Mono', Menlo, monospace",
+    sourceUrlInk: "#94A3B8",
+  };
+
+  if (visualTheme) {
+    const canvasBg = visualTheme.canvasBgHex;
+    const accessibleAccent = ensureAccessibleColorOnBg(visualTheme.accentHex, canvasBg, 4.5);
+    const bannerBg = visualTheme.darkBgHex;
+    const bannerInk = pickContrastingInkHex(bannerBg);
+    const accentOnBanner = resolveBannerAccent(visualTheme, bannerBg, 3.0);
+    const kickerOnBanner = resolveBannerAccent(visualTheme, bannerBg, 4.5);
+    const surfaceDiffers = visualTheme.surfaceBgHex.toUpperCase() !== canvasBg.toUpperCase();
+    const accentSoft = visualTheme.isDark
+      ? visualTheme.surfaceBgHex
+      : (surfaceDiffers ? visualTheme.surfaceBgHex : mixWithWhiteHex(accessibleAccent, 0.08));
+    const accentBorder = visualTheme.isDark
+      ? "rgba(255,255,255,0.18)"
+      : mixWithWhiteHex(accessibleAccent, 0.28);
+
+    p = {
+      ...p,
+      accent: accessibleAccent,
+      accentSoft,
+      accentBorder,
+      ink: visualTheme.inkHex,
+      muted: visualTheme.mutedInkHex,
+      headingFont: `'${visualTheme.displayFont}', ${visualTheme.docsFontFamily}`,
+      bodyFont: `'${visualTheme.bodyFont}', -apple-system, BlinkMacSystemFont, ${visualTheme.docsFontFamily}`,
+      monoFont: `'${visualTheme.monoFont}', 'SF Mono', Menlo, monospace`,
+      headerBg: bannerBg,
+      headerInk: bannerInk,
+      kickerInk: kickerOnBanner,
+      headerBorderBottom: `3px solid ${accentOnBanner}`,
+      tableHeaderBg: bannerBg,
+      tableHeaderInk: bannerInk,
+      h2Border: `1.5px solid ${accessibleAccent}`,
+      canvasBg,
+      cellBorder: visualTheme.isDark ? "rgba(255,255,255,0.14)" : "#E5E7EB",
+      tableRowAltBg: visualTheme.isDark ? visualTheme.surfaceBgHex : "#FAFAFA",
+      figureBg: visualTheme.isDark ? visualTheme.surfaceBgHex : "#FFFFFF",
+      codeBg: visualTheme.isDark ? visualTheme.surfaceBgHex : "#F1F5F9",
+      preBg: visualTheme.isDark ? visualTheme.darkBgHex : "#F8FAFC",
+      preBorder: visualTheme.isDark ? "rgba(255,255,255,0.16)" : "#E2E8F0",
+      sourceUrlInk: visualTheme.isDark ? visualTheme.mutedInkHex : "#94A3B8",
+    };
+  }
+
   return `
+    :root {
+      --wp-accent: ${p.accent};
+      --wp-accent-soft: ${p.accentSoft};
+      --wp-accent-border: ${p.accentBorder};
+      --wp-header-bg: ${p.headerBg};
+      --wp-header-ink: ${p.headerInk};
+      --wp-canvas-bg: ${p.canvasBg};
+      --wp-ink: ${p.ink};
+      --wp-muted: ${p.muted};
+    }
     * {
       box-sizing: border-box;
       -webkit-print-color-adjust: exact !important;
@@ -365,8 +464,8 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
     }
     body {
       font-family: ${p.bodyFont};
-      color: ${p.ink};
-      background: #FFFFFF;
+      color: var(--wp-ink);
+      background: var(--wp-canvas-bg);
       font-size: 11pt;
       line-height: 1.62;
       margin: 0 auto;
@@ -377,11 +476,11 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
       body { max-width: none; padding: 0; }
     }
     .cover-band {
-      background: ${p.headerBg};
-      color: ${p.headerInk};
+      background: var(--wp-header-bg);
+      color: var(--wp-header-ink);
       padding: ${isLightHeader ? "16px 0 20px 0" : "28px 28px 24px 28px"};
       border-radius: ${isLightHeader ? "0" : "14px"};
-      border-bottom: ${isLightHeader ? `2.5px solid ${p.accent}` : "none"};
+      border-bottom: ${p.headerBorderBottom};
       text-align: ${p.coverAlign};
       margin-bottom: 22px;
     }
@@ -398,7 +497,7 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
       font-weight: 700;
       letter-spacing: 0.14em;
       text-transform: uppercase;
-      color: ${isLightHeader ? p.accent : "rgba(255,255,255,0.75)"};
+      color: ${p.kickerInk};
       margin-bottom: 8px;
     }
     .doc-title {
@@ -407,6 +506,7 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
       font-weight: 700;
       line-height: 1.2;
       margin: 0 0 8px 0;
+      color: var(--wp-header-ink);
     }
     .doc-subtitle {
       font-size: 11.5pt;
@@ -423,7 +523,7 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
       object-fit: cover;
       border-radius: 12px;
       margin: 0 0 22px 0;
-      border: 1px solid ${p.accentBorder};
+      border: 1px solid var(--wp-accent-border);
       display: block;
     }
     .metrics-grid {
@@ -434,9 +534,9 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
       break-inside: avoid;
     }
     .metric-card {
-      background: ${p.accentSoft};
-      border: 1px solid ${p.accentBorder};
-      border-top: 3px solid ${p.accent};
+      background: var(--wp-accent-soft);
+      border: 1px solid var(--wp-accent-border);
+      border-top: 3px solid var(--wp-accent);
       border-radius: 8px;
       padding: 10px 12px;
     }
@@ -444,20 +544,20 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
       font-family: ${p.headingFont};
       font-size: 15pt;
       font-weight: 700;
-      color: ${p.accent};
+      color: var(--wp-accent);
       line-height: 1.2;
     }
     .metric-label {
       font-size: 8.5pt;
       font-weight: 600;
-      color: ${p.ink};
+      color: var(--wp-ink);
       margin-top: 3px;
     }
-    .metric-note { font-size: 8pt; color: ${p.muted}; margin-top: 2px; }
+    .metric-note { font-size: 8pt; color: var(--wp-muted); margin-top: 2px; }
     .abstract-box {
-      background: ${p.accentSoft};
-      border: 1px solid ${p.accentBorder};
-      border-left: 4px solid ${p.accent};
+      background: var(--wp-accent-soft);
+      border: 1px solid var(--wp-accent-border);
+      border-left: 4px solid var(--wp-accent);
       border-radius: 8px;
       padding: 14px 16px;
       margin: 0 0 24px 0;
@@ -468,17 +568,17 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
       font-weight: 800;
       letter-spacing: 0.12em;
       text-transform: uppercase;
-      color: ${p.accent};
+      color: var(--wp-accent);
       margin-bottom: 5px;
     }
     h1, h2, h3, h4 {
       font-family: ${p.headingFont};
-      color: ${p.ink};
+      color: var(--wp-ink);
       break-after: avoid;
     }
     h2 {
       font-size: 14pt;
-      color: ${p.accent};
+      color: var(--wp-accent);
       margin: 26px 0 10px 0;
       padding-bottom: 5px;
       border-bottom: ${p.h2Border};
@@ -491,8 +591,8 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
     blockquote {
       margin: 16px 0;
       padding: 11px 15px;
-      background: ${p.accentSoft};
-      border-left: 3.5px solid ${p.accent};
+      background: var(--wp-accent-soft);
+      border-left: 3.5px solid var(--wp-accent);
       border-radius: 0 8px 8px 0;
       break-inside: avoid;
       page-break-inside: avoid;
@@ -516,19 +616,19 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
       font-weight: 700;
       text-align: left;
       padding: 8px 10px;
-      border: 1px solid ${p.accentBorder};
+      border: 1px solid var(--wp-accent-border);
     }
     td {
       padding: 7px 10px;
-      border: 1px solid #E5E7EB;
+      border: 1px solid ${p.cellBorder};
       vertical-align: top;
     }
-    tbody tr:nth-child(even) { background: #FAFAFA; }
+    tbody tr:nth-child(even) { background: ${p.tableRowAltBg}; }
     .wp-figure {
       margin: 20px 0 22px 0;
       padding: 12px;
-      background: #FFFFFF;
-      border: 1px solid #E5E7EB;
+      background: ${p.figureBg};
+      border: 1px solid ${p.cellBorder};
       border-radius: 10px;
       break-inside: avoid;
     }
@@ -541,29 +641,29 @@ function cssForStyle(style: ReportStyle, brandKit?: BrandKit): string {
     .wp-figure figcaption {
       margin-top: 9px;
       font-size: 9.2pt;
-      color: ${p.muted};
+      color: var(--wp-muted);
       line-height: 1.45;
     }
     .fig-tag {
       display: inline-block;
       font-weight: 700;
-      color: ${p.accent};
+      color: var(--wp-accent);
       margin-right: 6px;
       text-transform: uppercase;
       font-size: 8.2pt;
       letter-spacing: 0.06em;
     }
-    .fig-src { font-size: 8pt; color: ${p.muted}; margin-top: 3px; }
-    sup.cite { color: ${p.accent}; font-weight: 600; font-size: 7.5pt; }
-    code { font-family: 'SF Mono', Menlo, monospace; font-size: 9.2pt; background: #F1F5F9; padding: 1px 4px; border-radius: 4px; }
-    pre { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 8px; padding: 12px; overflow-x: auto; break-inside: avoid; }
+    .fig-src { font-size: 8pt; color: var(--wp-muted); margin-top: 3px; }
+    sup.cite { color: var(--wp-accent); font-weight: 600; font-size: 7.5pt; }
+    code { font-family: ${p.monoFont}; font-size: 9.2pt; background: ${p.codeBg}; padding: 1px 4px; border-radius: 4px; }
+    pre { background: ${p.preBg}; border: 1px solid ${p.preBorder}; border-radius: 8px; padding: 12px; overflow-x: auto; break-inside: avoid; }
     pre code { background: transparent; padding: 0; }
-    a { color: ${p.accent}; }
-    .sources { margin-top: 28px; padding-top: 14px; border-top: 1.5px solid #E5E7EB; }
+    a { color: var(--wp-accent); }
+    .sources { margin-top: 28px; padding-top: 14px; border-top: 1.5px solid ${p.cellBorder}; }
     .sources h2 { break-after: avoid; page-break-after: avoid; }
-    .sources ol { padding-left: 20px; font-size: 9pt; color: ${p.muted}; }
+    .sources ol { padding-left: 20px; font-size: 9pt; color: var(--wp-muted); }
     .sources li { margin-bottom: 6px; break-inside: avoid; page-break-inside: avoid; overflow-wrap: anywhere; }
-    .source-url { display: block; font-size: 7.8pt; color: #94A3B8; margin-top: 1px; }
+    .source-url { display: block; font-size: 7.8pt; color: ${p.sourceUrlInk}; margin-top: 1px; }
   `;
 }
 
@@ -572,9 +672,11 @@ export function renderWhitePaperStandaloneHTML(
   blobs: WhitePaperAssetBlob[],
   styleOverride?: ReportStyle,
   brandKit?: BrandKit,
+  visualThemeId?: string,
 ): string {
   const style = normalizeReportStyle(styleOverride || report.style);
   const bk = brandKit?.enabled ? sanitizeBrandKit(brandKit) : undefined;
+  const explicitTheme = visualThemeId ? getVisualThemeById(visualThemeId) : undefined;
   const blobMap = new Map<string, { uri: string; svgMarkup?: string }>();
 
   for (const b of blobs) {
@@ -617,6 +719,7 @@ export function renderWhitePaperStandaloneHTML(
     : "";
 
   const mastheadName = bk?.brandName ? bk.brandName.toUpperCase() : "MEEKER RESEARCH WHITE PAPER";
+  const kickerSuffix = explicitTheme ? explicitTheme.docsStyleLabel.toUpperCase() : style.toUpperCase();
   const brandLogoHtml = bk?.logoDataUrl
     ? `<img class="brand-logo-hdr" src="${bk.logoDataUrl}" alt="${escapeHtml(bk.brandName)}" />`
     : "";
@@ -627,12 +730,12 @@ export function renderWhitePaperStandaloneHTML(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${escapeHtml(report.title)}</title>
-  <style>${cssForStyle(style, bk)}</style>
+  <style>${cssForStyle(style, bk, explicitTheme)}</style>
 </head>
 <body>
   <header class="cover-band">
     ${brandLogoHtml}
-    <div class="kicker">${escapeHtml(mastheadName)} · ${escapeHtml(style.toUpperCase())}</div>
+    <div class="kicker">${escapeHtml(mastheadName)} · ${escapeHtml(kickerSuffix)}</div>
     <h1 class="doc-title">${escapeHtml(report.title)}</h1>
     ${report.subtitle ? `<p class="doc-subtitle">${escapeHtml(report.subtitle)}</p>` : ""}
     <div class="doc-meta">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} visual figures · ${report.sources.length} verified sources</div>
@@ -649,21 +752,32 @@ export function renderWhitePaperStandaloneHTML(
 /**
  * Generates clean, Google-Docs-importer-optimized HTML with inline rasterized PNG/JPEG images
  * (no raw SVG or CSS grid/flexbox that Google Docs strips during HTML->Docs conversion).
+ * Supports all 20 curated Visual Themes while keeping the reading surface crisp white paper
+ * (#FFFFFF with #0F172A ink) and showcasing each theme's rich signature colors in the
+ * masthead banner, KPI metric strip, abstract callout box, H2 borders, and table headers.
  */
 export function renderWhitePaperGoogleDocsHTML(
   report: WhitePaperReport,
   rasterizedBlobs: WhitePaperAssetBlob[],
   styleOverride?: ReportStyle,
+  visualThemeId?: string,
 ): string {
   const style = normalizeReportStyle(styleOverride || report.style);
-  const accentMap: Record<ReportStyle, { accent: string; soft: string; headerBg: string; headerInk: string }> = {
-    editorial: { accent: "#B45309", soft: "#FFFBEB", headerBg: "#F5EFE6", headerInk: "#78350F" },
-    consulting: { accent: "#0F2942", soft: "#F0F6FC", headerBg: "#0F2942", headerInk: "#FFFFFF" },
-    academic: { accent: "#1E3A5F", soft: "#F9FAFB", headerBg: "#F3F4F6", headerInk: "#111111" },
-    technical: { accent: "#1D4ED8", soft: "#EFF6FF", headerBg: "#E2E8F0", headerInk: "#0F172A" },
-    minimalist: { accent: "#111111", soft: "#F5F5F5", headerBg: "#111111", headerInk: "#FFFFFF" },
-  };
-  const pal = accentMap[style];
+  const explicitTheme = visualThemeId ? getVisualThemeById(visualThemeId) : undefined;
+  const theme: VisualThemeDefinition = explicitTheme || resolveVisualTheme(undefined, style);
+
+  const accessibleAccent = ensureAccessibleColorOnBg(theme.accentHex, "#FFFFFF", 4.5);
+  const softSurface = mixWithWhiteHex(accessibleAccent, 0.08);
+  const softBorder = mixWithWhiteHex(accessibleAccent, 0.28);
+  const bannerBg = theme.darkBgHex;
+  const bannerInk = pickContrastingInkHex(bannerBg);
+  const accentOnBanner = resolveBannerAccent(theme, bannerBg, 3.0);
+  const kickerOnBanner = resolveBannerAccent(theme, bannerBg, 4.5);
+  const bannerSubInk = bannerInk === "#FFFFFF" ? "#E2E8F0" : "#334155";
+  const bannerMetaInk = bannerInk === "#FFFFFF" ? "#CBD5E1" : "#475569";
+  const tableHeaderBg = theme.darkBgHex;
+  const tableHeaderInk = pickContrastingInkHex(tableHeaderBg);
+  const bodyFont = theme.docsFontFamily;
 
   const blobMap = new Map<string, { uri: string }>();
   for (const b of rasterizedBlobs) {
@@ -684,8 +798,8 @@ export function renderWhitePaperGoogleDocsHTML(
 
   const metricsHtml = report.keyMetrics && report.keyMetrics.length > 0
     ? `<table style="width:100%;border-collapse:collapse;margin:14px 0 18px 0;"><tr>${report.keyMetrics.slice(0, 4).map(m =>
-        `<td style="border:1px solid #CBD5E1;background:${pal.soft};padding:10px;vertical-align:top;width:${Math.floor(100 / Math.min(4, report.keyMetrics!.length))}%;">` +
-        `<div style="font-size:15pt;font-weight:bold;color:${pal.accent};">${escapeHtml(m.value)}</div>` +
+        `<td style="border:1px solid ${softBorder};border-top:3px solid ${accessibleAccent};background:${softSurface};padding:10px;vertical-align:top;width:${Math.floor(100 / Math.min(4, report.keyMetrics!.length))}%;">` +
+        `<div style="font-size:15pt;font-weight:bold;color:${accessibleAccent};">${escapeHtml(m.value)}</div>` +
         `<div style="font-size:9.5pt;font-weight:bold;color:#0F172A;margin-top:3px;">${escapeHtml(m.label)}</div>` +
         (m.note ? `<div style="font-size:8.5pt;color:#475569;margin-top:2px;">${escapeHtml(m.note)}</div>` : "") +
         `</td>`,
@@ -693,19 +807,28 @@ export function renderWhitePaperGoogleDocsHTML(
     : "";
 
   const abstractHtml = report.abstract
-    ? `<table style="width:100%;border-collapse:collapse;margin:12px 0 20px 0;"><tr><td style="border-left:4px solid ${pal.accent};background:${pal.soft};padding:12px 14px;">` +
-      `<p style="margin:0 0 4px 0;font-size:8.5pt;font-weight:bold;color:${pal.accent};text-transform:uppercase;letter-spacing:1px;">EXECUTIVE ABSTRACT</p>` +
+    ? `<table style="width:100%;border-collapse:collapse;margin:12px 0 20px 0;"><tr><td style="border:1px solid ${softBorder};border-left:4px solid ${accessibleAccent};background:${softSurface};padding:12px 14px;">` +
+      `<p style="margin:0 0 4px 0;font-size:8.5pt;font-weight:bold;color:${accessibleAccent};text-transform:uppercase;letter-spacing:1px;">EXECUTIVE ABSTRACT</p>` +
       `<p style="margin:0;font-size:10.5pt;color:#1E293B;">${renderInline(report.abstract)}</p></td></tr></table>`
     : "";
 
   const bodyHtml = renderMarkdownWithAssets(report.markdown, report, blobMap, true);
   const dateLabel = (report.updatedAt || report.createdAt).slice(0, 10);
   const figCount = report.assets.filter(a => a.kind !== "cover").length;
+  const mastheadHtml =
+    `<table style="width:100%;border-collapse:collapse;margin:0 0 14px 0;"><tr>` +
+    `<td style="background:${bannerBg};color:${bannerInk};padding:16px 18px;border-bottom:4px solid ${accentOnBanner};border-top:none;border-left:none;border-right:none;">` +
+    `<p style="font-size:8.5pt;font-weight:bold;color:${kickerOnBanner};letter-spacing:1.2px;text-transform:uppercase;margin:0 0 6px 0;">MEEKER RESEARCH WHITE PAPER · ${escapeHtml(theme.docsStyleLabel.toUpperCase())}</p>` +
+    `<h1 style="font-size:21pt;color:${bannerInk};margin:0 0 6px 0;line-height:1.2;">${escapeHtml(report.title)}</h1>` +
+    (report.subtitle ? `<p style="font-size:12pt;color:${bannerSubInk};margin:0 0 8px 0;"><em>${escapeHtml(report.subtitle)}</em></p>` : "") +
+    `<p style="font-size:9pt;color:${bannerMetaInk};margin:0;">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} visual figures · ${report.sources.length} verified sources</p>` +
+    `</td></tr></table>`;
+
   const sourcesHtml = report.sources.length > 0
-    ? `<h2 style="color:${pal.accent};border-bottom:1px solid #CBD5E1;padding-bottom:4px;margin-top:24px;">References &amp; Grounded Sources</h2><ol>${report.sources.map(s => {
+    ? `<h2 style="color:${accessibleAccent};border-bottom:2px solid ${accessibleAccent};padding-bottom:4px;margin-top:24px;">References &amp; Grounded Sources</h2><ol>${report.sources.map(s => {
         const safe = sanitizeHref(s.uri) || "#";
         const displayUrl = formatSourceDisplayUrl(s.uri);
-        return `<li style="margin-bottom:5px;font-size:9.5pt;"><a href="${escapeHtml(safe)}" style="color:${pal.accent};">${escapeHtml(s.title)}</a>${displayUrl ? ` <span style="color:#64748B;">(${escapeHtml(displayUrl)})</span>` : ""}</li>`;
+        return `<li style="margin-bottom:5px;font-size:9.5pt;"><a href="${escapeHtml(safe)}" style="color:${accessibleAccent};">${escapeHtml(s.title)}</a>${displayUrl ? ` <span style="color:#64748B;">(${escapeHtml(displayUrl)})</span>` : ""}</li>`;
       }).join("")}</ol>`
     : "";
 
@@ -715,24 +838,21 @@ export function renderWhitePaperGoogleDocsHTML(
   <meta charset="utf-8" />
   <title>${escapeHtml(report.title)}</title>
   <style>
-    body { font-family: Arial, Helvetica, sans-serif; color: #0F172A; font-size: 10.5pt; line-height: 1.55; }
-    h1 { font-size: 21pt; color: ${pal.accent}; margin: 0 0 6px 0; }
-    h2 { font-size: 14pt; color: ${pal.accent}; margin: 20px 0 8px 0; border-bottom: 1px solid #CBD5E1; padding-bottom: 3px; }
+    body { font-family: ${bodyFont}; color: #0F172A; background: #FFFFFF; font-size: 10.5pt; line-height: 1.55; }
+    h1 { font-size: 21pt; color: ${accessibleAccent}; margin: 0 0 6px 0; }
+    h2 { font-size: 14pt; color: ${accessibleAccent}; margin: 20px 0 8px 0; border-bottom: 2px solid ${accessibleAccent}; padding-bottom: 3px; }
     h3 { font-size: 11.5pt; color: #0F172A; margin: 14px 0 6px 0; }
     p { margin: 0 0 10px 0; }
-    blockquote { border-left: 3px solid ${pal.accent}; background: ${pal.soft}; padding: 8px 12px; margin: 12px 0; }
+    blockquote { border-left: 3px solid ${accessibleAccent}; background: ${softSurface}; padding: 8px 12px; margin: 12px 0; }
     table { width: 100%; border-collapse: collapse; margin: 12px 0 16px 0; font-size: 9.5pt; }
-    th { background: ${pal.headerBg}; color: ${pal.headerInk}; font-weight: bold; text-align: left; padding: 7px 9px; border: 1px solid #CBD5E1; }
+    th { background: ${tableHeaderBg}; color: ${tableHeaderInk}; font-weight: bold; text-align: left; padding: 7px 9px; border: 1px solid ${softBorder}; }
     td { padding: 6px 9px; border: 1px solid #E2E8F0; vertical-align: top; }
-    a { color: ${pal.accent}; }
-    sup.cite { color: ${pal.accent}; font-weight: bold; font-size: 7.5pt; }
+    a { color: ${accessibleAccent}; }
+    sup.cite { color: ${accessibleAccent}; font-weight: bold; font-size: 7.5pt; }
   </style>
 </head>
 <body>
-  <p style="font-size:8.5pt;font-weight:bold;color:${pal.accent};letter-spacing:1.2px;text-transform:uppercase;margin:0 0 4px 0;">MEEKER RESEARCH WHITE PAPER · ${escapeHtml(style.toUpperCase())}</p>
-  <h1>${escapeHtml(report.title)}</h1>
-  ${report.subtitle ? `<p style="font-size:12pt;color:#475569;margin:0 0 6px 0;"><em>${escapeHtml(report.subtitle)}</em></p>` : ""}
-  <p style="font-size:9pt;color:#64748B;margin:0 0 14px 0;">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} visual figures · ${report.sources.length} verified sources</p>
+  ${mastheadHtml}
   ${coverHtml}
   ${metricsHtml}
   ${abstractHtml}
@@ -804,7 +924,69 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     const html = renderWhitePaperStandaloneHTML(sample, [{ assetId: "fig-1", fileName: "fig-1.svg", mimeType: "image/svg+xml", data: Buffer.from("<svg id=\"ok\"></svg>") }], st);
     assert.ok(html.includes(`<svg id="ok"></svg>`) && html.includes("450 Wh/kg"));
   }
+
+  // Standalone HTML with explicit visualThemeId (dark + light themes)
+  const standaloneDark = renderWhitePaperStandaloneHTML(sample, [], "technical", undefined, "eclipse_dark");
+  assert.ok(standaloneDark.includes("--wp-canvas-bg: #090A0D"), "dark standalone theme should apply obsidian canvas");
+  assert.ok(standaloneDark.includes("--wp-header-bg: #010102"), "dark standalone theme should apply dark header bg");
+  assert.ok(standaloneDark.includes("ECLIPSE BRIEF"), "standalone theme should render theme docsStyleLabel kicker");
+  const standaloneSwiss = renderWhitePaperStandaloneHTML(sample, [], "minimalist", undefined, "swiss_modernism");
+  assert.ok(standaloneSwiss.includes("--wp-accent: #DC2626"), "swiss standalone theme should apply primary red accent");
+  assert.ok(standaloneSwiss.includes("SWISS GRID"));
+
+  // Google Docs HTML backward compatibility (omitted visualThemeId -> resolves default theme for style)
+  const docsDefault = renderWhitePaperGoogleDocsHTML(sample, []);
+  assert.ok(docsDefault.includes("background: #FFFFFF;"), "Google Docs body must stay clean white");
+  assert.ok(docsDefault.includes("MEEKER RESEARCH WHITE PAPER · EXECUTIVE BRIEF"));
+  assert.ok(docsDefault.includes("background:#0F2942;color:#FFFFFF;padding:16px 18px;border-bottom:4px solid "));
+
+  // Google Docs HTML across distinct curated themes (light + dark)
+  const docThemes = ["swiss_modernism", "eclipse_dark", "vesper_luxe", "vintage_blueprint"] as const;
+  const renderedDocs = new Map<string, string>();
+  for (const themeId of docThemes) {
+    const theme = getVisualThemeById(themeId)!;
+    assert.ok(theme, `theme ${themeId} must exist`);
+    const html = renderWhitePaperGoogleDocsHTML(sample, [], sample.style, themeId);
+    renderedDocs.set(themeId, html);
+
+    const expectedAccent = ensureAccessibleColorOnBg(theme.accentHex, "#FFFFFF", 4.5);
+    assert.ok(
+      contrastRatio(expectedAccent, "#FFFFFF") >= 4.5,
+      `${themeId} accessible accent ${expectedAccent} must pass WCAG AA on white paper`,
+    );
+    assert.ok(
+      html.includes(`font-family: ${theme.docsFontFamily};`),
+      `${themeId} must apply theme docsFontFamily`,
+    );
+    assert.ok(
+      html.includes("color: #0F172A; background: #FFFFFF;"),
+      `${themeId} must keep clean white Google Docs body even for dark themes`,
+    );
+    assert.ok(
+      html.includes(`MEEKER RESEARCH WHITE PAPER · ${theme.docsStyleLabel.toUpperCase()}`),
+      `${themeId} must render themed masthead kicker`,
+    );
+    assert.ok(
+      html.includes(`background:${theme.darkBgHex};color:${pickContrastingInkHex(theme.darkBgHex)};padding:16px 18px;border-bottom:4px solid `),
+      `${themeId} must render themed masthead banner table`,
+    );
+    assert.ok(
+      html.includes(`h2 { font-size: 14pt; color: ${expectedAccent};`),
+      `${themeId} must apply accessible accent to H2`,
+    );
+    assert.ok(
+      html.includes(`th { background: ${theme.darkBgHex}; color: ${pickContrastingInkHex(theme.darkBgHex)};`),
+      `${themeId} must style table headers with theme darkBgHex`,
+    );
+    assert.ok(
+      html.includes(`background:${mixWithWhiteHex(expectedAccent, 0.08)};`),
+      `${themeId} must tint soft callout surfaces from accessible accent`,
+    );
+  }
+  // Ensure every tested theme yields distinct masthead/styling output
+  assert.equal(new Set(renderedDocs.values()).size, docThemes.length, "each theme must emit distinct Google Docs HTML");
+
   const md = buildWhitePaperExportMarkdown(sample);
   assert.ok(md.includes("## References & Grounded Sources") && md.includes("assets/fig-1.svg"));
-  console.log("report-html self-check ✓");
+  console.log("report-html self-check ✓ (5 base styles + 4 curated Google Docs/HTML themes verified)");
 }

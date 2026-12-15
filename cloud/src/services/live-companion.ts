@@ -21,6 +21,7 @@ import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import { briefSheetReportIdForItem, briefSlidesReportIdForItem, verifyAuthHeaders, type DataStore } from "./firebase";
 import { ingestTranscriptToMemoryBank, retrieveFromMemoryBank } from "./memory";
 import { normalizeReportStyle } from "./report-html";
+import { normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
 import { notifyUserJobCompletePush } from "./push-notifications";
 import { refineGoogleSheetJob, startGoogleSheetJob } from "./sheets-studio";
 import { normalizeSlideDeckMode, refineGoogleSlidesJob, startGoogleSlidesJob } from "./slides-studio";
@@ -425,7 +426,16 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         style: {
           type: Type.STRING,
-          description: "Optional visual theme: editorial, consulting, academic, technical, or minimalist (defaults to the user's preferred style).",
+          description: "Optional base layout style: editorial, consulting, academic, technical, or minimalist (defaults to the user's preferred style).",
+        },
+        visual_theme: {
+          type: Type.STRING,
+          description:
+            "Optional curated visual theme ID (20 options), e.g. 'executive_summary', 'swiss_modernism', 'editorial_magazine', 'illustrated_editorial', 'mathematical_zen', 'data_dashboard', 'vintage_blueprint', 'isometric_3d', 'compilers_canvas', 'risograph_print', 'cypress_gouache', 'cut_paper_collage', 'terracotta_linocut', 'eclipse_dark', 'cyber_galactic', 'noir_monochrome', 'vesper_luxe', 'aurora_indigo', 'carbon_mono', or 'xsf_blueprint'.",
+        },
+        create_new_variant: {
+          type: Type.BOOLEAN,
+          description: "Set true when the user wants an additional styled deck copy in a different theme while preserving existing Google Slides versions.",
         },
         deck_mode: {
           type: Type.STRING,
@@ -477,6 +487,14 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         target_slide_count: {
           type: Type.INTEGER,
           description: "Optional new target slide count (5 to 30) if the user asked to expand or shorten the deck.",
+        },
+        visual_theme: {
+          type: Type.STRING,
+          description: "Optional curated visual theme ID to restyle the deck (e.g. 'eclipse_dark', 'swiss_modernism', 'vintage_blueprint', 'cypress_gouache', 'risograph_print').",
+        },
+        create_new_variant: {
+          type: Type.BOOLEAN,
+          description: "Set true to save the restyled presentation as a new Google Slides variant instead of overwriting the existing deck.",
         },
       },
       required: ["instructions"],
@@ -540,7 +558,16 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         style: {
           type: Type.STRING,
-          description: "Optional visual theme: editorial, consulting, academic, technical, or minimalist.",
+          description: "Optional base style: editorial, consulting, academic, technical, or minimalist.",
+        },
+        visual_theme: {
+          type: Type.STRING,
+          description:
+            "Optional curated art/visual theme ID (20 options), e.g. 'swiss_modernism', 'isometric_3d', 'vintage_blueprint', 'risograph_print', 'cypress_gouache', 'cut_paper_collage', 'terracotta_linocut', 'eclipse_dark', 'cyber_galactic', 'noir_monochrome', 'vesper_luxe', 'data_dashboard', 'compilers_canvas', 'illustrated_editorial', 'editorial_magazine', 'executive_summary'.",
+        },
+        create_new_variant: {
+          type: Type.BOOLEAN,
+          description: "Set true to add an additional styled infographic variant alongside previously rendered styles (defaults to preserving prior styles).",
         },
         instructions: {
           type: Type.STRING,
@@ -572,7 +599,15 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         style: {
           type: Type.STRING,
-          description: "Optional visual theme override: editorial, consulting, academic, technical, or minimalist.",
+          description: "Optional base style override: editorial, consulting, academic, technical, or minimalist.",
+        },
+        visual_theme: {
+          type: Type.STRING,
+          description: "Optional curated visual theme ID (e.g. 'swiss_modernism', 'isometric_3d', 'vintage_blueprint', 'risograph_print', 'eclipse_dark', 'cyber_galactic', 'vesper_luxe').",
+        },
+        create_new_variant: {
+          type: Type.BOOLEAN,
+          description: "Set true to render as a new styled variant while preserving previous infographic renders.",
         },
       },
       required: ["instructions"],
@@ -1837,6 +1872,12 @@ export async function executeLiveToolCall(
         ? args.style.trim()
         : matchedReport?.style || ctx.prefs.reportStyle,
     );
+    const requestedVisualTheme = normalizeVisualThemeId(
+      typeof args.visual_theme === "string" && args.visual_theme.trim()
+        ? args.visual_theme.trim()
+        : ctx.prefs.defaultSlidesThemeId,
+    );
+    const createNewVariant = args.create_new_variant === true;
     const requestedDeckMode = normalizeSlideDeckMode(
       typeof args.deck_mode === "string" && args.deck_mode.trim()
         ? args.deck_mode.trim()
@@ -1894,6 +1935,8 @@ export async function executeLiveToolCall(
         googleAccessToken: token,
         publicBaseUrl,
         style: requestedStyle,
+        visualTheme: requestedVisualTheme,
+        createNewVariant,
         deckMode: requestedDeckMode,
         targetSlideCount: requestedSlideCount,
         audience: requestedAudience,
@@ -1930,6 +1973,8 @@ export async function executeLiveToolCall(
           googleAccessToken: token,
           publicBaseUrl,
           style: requestedStyle,
+          visualTheme: requestedVisualTheme,
+          createNewVariant,
           deckMode: requestedDeckMode,
           targetSlideCount: requestedSlideCount,
           audience: requestedAudience,
@@ -1951,6 +1996,8 @@ export async function executeLiveToolCall(
             googleAccessToken: token,
             publicBaseUrl,
             style: requestedStyle,
+            visualTheme: requestedVisualTheme,
+            createNewVariant,
             deckMode: requestedDeckMode,
             targetSlideCount: requestedSlideCount ?? item.requestedSlideCount,
             audience: requestedAudience ?? item.deliverableAudience,
@@ -2164,6 +2211,10 @@ export async function executeLiveToolCall(
       const targetSlideCount = Number.isFinite(slideCountRaw) && slideCountRaw >= 5
         ? Math.min(30, Math.round(slideCountRaw))
         : undefined;
+      const visualTheme = normalizeVisualThemeId(
+        typeof args.visual_theme === "string" && args.visual_theme.trim() ? args.visual_theme.trim() : undefined,
+      );
+      const createNewVariant = args.create_new_variant === true;
       const queued = await runner({
         store: ctx.store,
         userId: ctx.userId,
@@ -2171,6 +2222,8 @@ export async function executeLiveToolCall(
         googleAccessToken: token!,
         publicBaseUrl: ctx.publicBaseUrl || process.env.PUBLIC_BASE_URL || "http://127.0.0.1:8080",
         instructions,
+        visualTheme,
+        createNewVariant,
         targetSlideCount,
       });
       return {
@@ -2233,6 +2286,13 @@ export async function executeLiveToolCall(
     const requestedStyle: ReportStyle = normalizeReportStyle(
       typeof args.style === "string" && args.style.trim() ? args.style.trim() : ctx.prefs.reportStyle,
     );
+    const requestedVisualTheme = normalizeVisualThemeId(
+      typeof args.visual_theme === "string" && args.visual_theme.trim()
+        ? args.visual_theme.trim()
+        : ctx.prefs.defaultInfographicThemeId,
+    );
+    const createNewVariant = args.create_new_variant !== false;
+    const resolvedTheme = resolveVisualTheme(requestedVisualTheme, requestedStyle);
     const instructions = typeof args.instructions === "string" && args.instructions.trim()
       ? args.instructions.trim().slice(0, 900)
       : undefined;
@@ -2266,6 +2326,8 @@ export async function executeLiveToolCall(
             reportId: matchedReport.id,
             orientation,
             style: requestedStyle,
+            visualTheme: requestedVisualTheme,
+            createNewVariant,
             googleAccessToken: token,
             brandKit: ctx.prefs.brandKit,
             instructions,
@@ -2277,6 +2339,8 @@ export async function executeLiveToolCall(
             reportId: briefInfographicReportIdForItem(matchedItem!.id),
             orientation,
             style: requestedStyle,
+            visualTheme: requestedVisualTheme,
+            createNewVariant,
             googleAccessToken: token,
             brandKit: ctx.prefs.brandKit,
             instructions,
@@ -2297,9 +2361,10 @@ export async function executeLiveToolCall(
         mode: "existing_report_infographic",
         reportId: queued.id,
         orientation,
+        visualTheme: resolvedTheme.id,
         title: queued.title,
         safeToLeave: true,
-        message: `Queued your ${orientLabel} infographic for "${queued.title}". It's rendering in the background and will appear in Today → Research shortly — safe to leave anytime.`,
+        message: `Queued your ${resolvedTheme.name} ${orientLabel} infographic for "${queued.title}". It's rendering in the background (preserving any earlier styles) and will appear in Today → Research shortly — safe to leave anytime.`,
       };
     }
 
@@ -2336,6 +2401,7 @@ export async function executeLiveToolCall(
       query: rawTopic,
       orientation,
       style: requestedStyle,
+      visualTheme: requestedVisualTheme,
       actionItemId: actionId,
       googleAccessToken: token,
       brandKit: ctx.prefs.brandKit,
@@ -2365,6 +2431,10 @@ export async function executeLiveToolCall(
     const style = typeof args.style === "string" && args.style.trim()
       ? normalizeReportStyle(args.style)
       : undefined;
+    const visualTheme = normalizeVisualThemeId(
+      typeof args.visual_theme === "string" && args.visual_theme.trim() ? args.visual_theme.trim() : undefined,
+    );
+    const createNewVariant = args.create_new_variant === true || Boolean(visualTheme);
     const token = ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined;
 
     const reports = await ctx.store.listWhitePaperReports(ctx.userId, 50);
@@ -2387,6 +2457,8 @@ export async function executeLiveToolCall(
       instructions,
       orientation,
       style,
+      visualTheme,
+      createNewVariant,
       googleAccessToken: token,
       brandKit: ctx.prefs.brandKit,
     });

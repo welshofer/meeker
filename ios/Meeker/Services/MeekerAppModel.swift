@@ -55,7 +55,8 @@ final class MeekerAppModel {
     var whitePaperReports: [String: WhitePaperReport] = [:]
     var whitePaperAssetPayloads: [String: WhitePaperAssetPayload] = [:]
     var whitePaperLoadingAssetKeys: Set<String> = []
-    /// Observed cache of rendered Infographic Studio image bytes (PNG/JPEG) keyed by `reportId`.
+    /// Observed cache of rendered Infographic Studio image bytes (PNG/JPEG),
+    /// keyed by `infographicCacheKey(reportId:assetId:)` and mirrored by `reportId` for the active variant.
     var infographicImageCache: [String: Data] = [:]
     /// Action IDs with an approval or studio-generation start request currently in flight (instant UI feedback).
     var inFlightActionIds: Set<String> = []
@@ -473,6 +474,8 @@ final class MeekerAppModel {
         case .reportUpdate(let report):
             let previousReport = whitePaperReports[report.id]
             let wasCompletedInfographic = previousReport?.hasCompletedInfographic == true
+            let previousInfographicAssetId = previousReport?.infographicAssetId
+            let previousInfographicVariantCount = previousReport?.resolvedInfographicVariants.count ?? 0
             let isBriefSlides = report.id.hasPrefix("slides_")
             let isBriefSheet = report.id.hasPrefix("sheet_")
             let isBriefInfographic = report.id.hasPrefix("wp_info_") || report.id.hasPrefix("info_")
@@ -497,13 +500,22 @@ final class MeekerAppModel {
                 } else {
                     applyFetchedWhitePaper(report, itemId: itemId)
                 }
-                if !wasCompletedInfographic && report.hasCompletedInfographic {
+                let infographicJustCompleted = report.hasCompletedInfographic && (
+                    !wasCompletedInfographic
+                        || (report.infographicAssetId != nil && report.infographicAssetId != previousInfographicAssetId)
+                        || report.resolvedInfographicVariants.count > previousInfographicVariantCount
+                )
+                if infographicJustCompleted {
                     infographicPollTasks[report.id]?.cancel()
                     infographicPollTasks.removeValue(forKey: report.id)
                     let completedReport = report
                     Task { [weak self] in
                         guard let self else { return }
-                        _ = try? await self.loadInfographicImageData(reportId: completedReport.id, forceRefresh: true)
+                        _ = try? await self.loadInfographicImageData(
+                            reportId: completedReport.id,
+                            assetId: completedReport.infographicAssetId,
+                            forceRefresh: true
+                        )
                     }
                     MeekerHaptics.actionApproved()
                     MeekerNotificationManager.shared.notifyInfographicReady(
@@ -540,6 +552,9 @@ final class MeekerAppModel {
             next.reportStyle = remotePrefs.reportStyle
             next.editorialVoice = remotePrefs.editorialVoice
             next.defaultInfographicOrientation = remotePrefs.defaultInfographicOrientation
+            next.defaultInfographicThemeId = remotePrefs.defaultInfographicThemeId
+            next.defaultSlidesThemeId = remotePrefs.defaultSlidesThemeId
+            next.defaultDocThemeId = remotePrefs.defaultDocThemeId
             next.brandKit = remotePrefs.brandKit
             next.morningBriefingEnabled = remotePrefs.morningBriefingEnabled
             next.morningBriefingHour = remotePrefs.morningBriefingHour
@@ -1122,6 +1137,9 @@ final class MeekerAppModel {
         preferences.reportStyle = remote.reportStyle
         preferences.editorialVoice = remote.editorialVoice
         preferences.defaultInfographicOrientation = remote.defaultInfographicOrientation
+        preferences.defaultInfographicThemeId = remote.defaultInfographicThemeId
+        preferences.defaultSlidesThemeId = remote.defaultSlidesThemeId
+        preferences.defaultDocThemeId = remote.defaultDocThemeId
         preferences.updatedAt = remote.updatedAt
         MeekerHaptics.isEnabled = preferences.enableHaptics
     }
@@ -2204,7 +2222,7 @@ final class MeekerAppModel {
             googleSheetPollTasks.removeValue(forKey: wpId)
             infographicPollTasks[wpId]?.cancel()
             infographicPollTasks.removeValue(forKey: wpId)
-            invalidateCachedInfographicImage(reportId: wpId)
+            invalidateAllCachedInfographicImages(for: wpId)
             whitePaperReports.removeValue(forKey: wpId)
             wpCache.removeReport(reportId: wpId)
         }
@@ -2221,7 +2239,7 @@ final class MeekerAppModel {
         let briefInfoId = Self.briefInfographicReportId(for: item.id)
         infographicPollTasks[briefInfoId]?.cancel()
         infographicPollTasks.removeValue(forKey: briefInfoId)
-        invalidateCachedInfographicImage(reportId: briefInfoId)
+        invalidateAllCachedInfographicImages(for: briefInfoId)
         whitePaperReports.removeValue(forKey: briefInfoId)
         wpCache.removeReport(reportId: briefInfoId)
         updated.clearResearchArtifacts()
@@ -2682,8 +2700,54 @@ final class MeekerAppModel {
 
     @inline(never)
     private func applyWarmedCachedReports(_ loaded: [String: WhitePaperReport]) {
+        var infographicTargets: [(reportId: String, assetId: String?)] = []
         for (id, report) in loaded where whitePaperReports.index(forKey: id) == nil {
             whitePaperReports[id] = report
+            if report.hasCompletedInfographic {
+                infographicTargets.append((reportId: id, assetId: report.infographicAssetId))
+            }
+        }
+        if !infographicTargets.isEmpty {
+            warmCachedInfographicImagesFromDisk(infographicTargets)
+        }
+    }
+
+    @inline(never)
+    private func warmCachedInfographicImagesFromDisk(_ targets: [(reportId: String, assetId: String?)]) {
+        let dir = infographicImageDirectoryURL()
+        Task.detached(priority: .utility) { [weak self] in
+            var loadedImages: [(reportId: String, assetId: String?, data: Data)] = []
+            for target in targets {
+                if Task.isCancelled { return }
+                let safeReport = Self.sanitizeInfographicFileToken(target.reportId, fallback: "infographic")
+                let cleanAsset = target.assetId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let candidateNames: [String] = cleanAsset.isEmpty
+                    ? ["infographic-\(safeReport).bin"]
+                    : [
+                        "infographic-\(safeReport)-\(Self.sanitizeInfographicFileToken(cleanAsset, fallback: "variant")).bin",
+                        "infographic-\(safeReport).bin",
+                    ]
+                for fileName in candidateNames {
+                    let url = dir.appendingPathComponent(fileName)
+                    if let data = try? Data(contentsOf: url), data.count > 256 {
+                        loadedImages.append((target.reportId, cleanAsset.isEmpty ? nil : cleanAsset, data))
+                        break
+                    }
+                }
+            }
+            guard !Task.isCancelled, !loadedImages.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                self?.applyWarmedInfographicImages(loadedImages)
+            }
+        }
+    }
+
+    @inline(never)
+    private func applyWarmedInfographicImages(_ images: [(reportId: String, assetId: String?, data: Data)]) {
+        for entry in images {
+            if cachedInfographicImageData(reportId: entry.reportId, assetId: entry.assetId) == nil {
+                storeCachedInfographicImageData(entry.data, reportId: entry.reportId, assetId: entry.assetId)
+            }
         }
     }
 
@@ -2920,9 +2984,11 @@ final class MeekerAppModel {
             applyBriefInfographicReport(cachedInfo, itemId: item.id)
             if cachedInfo.isGeneratingInfographic {
                 startPollingInfographic(reportId: briefInfoId, itemId: item.id, isStandaloneBrief: true)
-            } else if cachedInfo.hasCompletedInfographic && infographicImageCache[briefInfoId] == nil {
+            } else if cachedInfo.hasCompletedInfographic,
+                      cachedInfographicImageData(reportId: briefInfoId, assetId: cachedInfo.infographicAssetId) == nil {
+                let targetAssetId = cachedInfo.infographicAssetId
                 Task { [weak self] in
-                    _ = try? await self?.loadInfographicImageData(reportId: briefInfoId)
+                    _ = try? await self?.loadInfographicImageData(reportId: briefInfoId, assetId: targetAssetId)
                 }
             }
         }
@@ -2961,9 +3027,11 @@ final class MeekerAppModel {
                         applyBriefInfographicReport(remoteInfo, itemId: item.id)
                         if remoteInfo.isGeneratingInfographic {
                             startPollingInfographic(reportId: briefInfoId, itemId: item.id, isStandaloneBrief: true)
-                        } else if remoteInfo.hasCompletedInfographic && infographicImageCache[remoteInfo.id] == nil {
+                        } else if remoteInfo.hasCompletedInfographic,
+                                  cachedInfographicImageData(reportId: remoteInfo.id, assetId: remoteInfo.infographicAssetId) == nil {
+                            let targetAssetId = remoteInfo.infographicAssetId
                             Task { [weak self] in
-                                _ = try? await self?.loadInfographicImageData(reportId: remoteInfo.id)
+                                _ = try? await self?.loadInfographicImageData(reportId: remoteInfo.id, assetId: targetAssetId)
                             }
                         }
                     }
@@ -3003,9 +3071,11 @@ final class MeekerAppModel {
                 }
                 if remote.isGeneratingInfographic {
                     startPollingInfographic(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
-                } else if remote.hasCompletedInfographic && infographicImageCache[remote.id] == nil {
+                } else if remote.hasCompletedInfographic,
+                          cachedInfographicImageData(reportId: remote.id, assetId: remote.infographicAssetId) == nil {
+                    let targetAssetId = remote.infographicAssetId
                     Task { [weak self] in
-                        _ = try? await self?.loadInfographicImageData(reportId: remote.id)
+                        _ = try? await self?.loadInfographicImageData(reportId: remote.id, assetId: targetAssetId)
                     }
                 }
             }
@@ -3037,9 +3107,11 @@ final class MeekerAppModel {
                     applyBriefInfographicReport(remoteInfo, itemId: item.id)
                     if remoteInfo.isGeneratingInfographic {
                         startPollingInfographic(reportId: briefInfoId, itemId: item.id, isStandaloneBrief: true)
-                    } else if remoteInfo.hasCompletedInfographic && infographicImageCache[remoteInfo.id] == nil {
+                    } else if remoteInfo.hasCompletedInfographic,
+                              cachedInfographicImageData(reportId: remoteInfo.id, assetId: remoteInfo.infographicAssetId) == nil {
+                        let targetAssetId = remoteInfo.infographicAssetId
                         Task { [weak self] in
-                            _ = try? await self?.loadInfographicImageData(reportId: remoteInfo.id)
+                            _ = try? await self?.loadInfographicImageData(reportId: remoteInfo.id, assetId: targetAssetId)
                         }
                     }
                 }
@@ -3156,7 +3228,8 @@ final class MeekerAppModel {
     /// directly to the user's Google Drive as a native Google Doc, returning its live URL.
     func exportWhitePaperToGoogleDocs(
         report: WhitePaperReport,
-        style: ReportStyle? = nil
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil
     ) async throws -> WhitePaperGoogleDocExportResponse {
         await ensureFirebaseAuthSession()
         if (cloudSettings.googleAccessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -3167,13 +3240,52 @@ final class MeekerAppModel {
             throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to save white papers to Google Docs.")
         }
         let chosenStyle = style ?? preferences.reportStyle
+        let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenTheme: String? = (trimmedTheme?.isEmpty == false)
+            ? trimmedTheme
+            : preferences.defaultDocThemeId
         let response = try await performAuthedCloudCall {
-            try await self.api.exportWhitePaperToGoogleDocs(reportId: report.id, style: chosenStyle)
+            try await self.api.exportWhitePaperToGoogleDocs(
+                reportId: report.id,
+                style: chosenStyle,
+                visualTheme: chosenTheme
+            )
         }
         applyFetchedWhitePaper(response.report, itemId: report.actionItemId)
         MeekerHaptics.actionApproved()
         showToast("Saved to Google Docs + Drive visuals folder!")
         return response
+    }
+
+    /// Convenience non-throwing overload for exporting a research item's White Paper to Google Docs.
+    func exportWhitePaperToGoogleDocs(
+        for item: ActionItem,
+        reportId: String? = nil,
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil
+    ) async {
+        let trimmedId = reportId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedReport: WhitePaperReport? = {
+            if let id = trimmedId, !id.isEmpty {
+                return whitePaperReports[id] ?? wpCache.loadReport(reportId: id)
+            }
+            return whitePaperReport(for: item)
+        }()
+        guard let targetReport = resolvedReport else {
+            MeekerHaptics.warning()
+            showToast("White paper is not ready to export yet.")
+            return
+        }
+        do {
+            _ = try await exportWhitePaperToGoogleDocs(
+                report: targetReport,
+                style: style,
+                visualTheme: visualTheme
+            )
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Google Docs export: \(error.localizedDescription)")
+        }
     }
 
     static func briefSlidesReportId(for itemId: String) -> String {
@@ -3232,6 +3344,8 @@ final class MeekerAppModel {
         report: WhitePaperReport? = nil,
         orientation: InfographicOrientation? = nil,
         style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        createNewVariant: Bool? = nil,
         instructions: String? = nil,
         force: Bool = false
     ) async throws {
@@ -3243,6 +3357,10 @@ final class MeekerAppModel {
         let resolvedReport = report ?? (whitePaperReport(for: item)?.status == .completed ? whitePaperReport(for: item) : nil)
         let chosenOrientation = orientation ?? item.requestedInfographicOrientation ?? preferences.defaultInfographicOrientation
         let chosenStyle = style ?? resolvedReport?.style ?? preferences.reportStyle
+        let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenTheme: String? = (trimmedTheme?.isEmpty == false)
+            ? trimmedTheme
+            : preferences.defaultInfographicThemeId
         let trimmedInstructions = (instructions ?? item.deliverableInstructions)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveInstructions = (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil
@@ -3310,7 +3428,13 @@ final class MeekerAppModel {
         optimisticReport.infographicProgress = 6
         optimisticReport.infographicOrientation = chosenOrientation
         optimisticReport.infographicStyle = chosenStyle
-        optimisticReport.infographicStage = "Planning \(chosenOrientation.displayName) infographic..."
+        if let chosenTheme, !chosenTheme.isEmpty {
+            optimisticReport.infographicThemeId = chosenTheme
+        }
+        let themeShortName = chosenTheme.flatMap { VisualThemePreset.find($0)?.shortName }
+        optimisticReport.infographicStage = themeShortName.map {
+            "Planning \(chosenOrientation.displayName) \($0) infographic..."
+        } ?? "Planning \(chosenOrientation.displayName) infographic..."
         optimisticReport.infographicError = nil
         whitePaperReports[targetReportId] = optimisticReport
         if var optItem = previousItem {
@@ -3322,8 +3446,16 @@ final class MeekerAppModel {
             replaceItem(optItem)
         }
 
-        if force || previousReport?.infographicOrientation != chosenOrientation {
-            invalidateCachedInfographicImage(reportId: targetReportId)
+        if createNewVariant != true {
+            let sameOrientation = previousReport?.infographicOrientation == chosenOrientation
+            let prevTheme = previousReport?.infographicThemeId
+            let sameTheme = prevTheme == chosenTheme || (prevTheme == nil && chosenTheme == nil)
+            if force && sameOrientation && sameTheme {
+                invalidateCachedInfographicImage(reportId: targetReportId, assetId: previousReport?.infographicAssetId)
+            } else if force || !sameOrientation || !sameTheme {
+                // Only clear legacy reportId alias; NEVER wipe other variant entries in infographicImageCache.
+                infographicImageCache.removeValue(forKey: targetReportId)
+            }
         }
 
         do {
@@ -3336,7 +3468,9 @@ final class MeekerAppModel {
                         style: chosenStyle,
                         instructions: effectiveInstructions,
                         force: force,
-                        fallbackReport: fallbackSeed
+                        fallbackReport: fallbackSeed,
+                        visualTheme: chosenTheme,
+                        createNewVariant: createNewVariant
                     )
                 }
             } else {
@@ -3353,7 +3487,8 @@ final class MeekerAppModel {
                         orientation: chosenOrientation,
                         style: chosenStyle,
                         actionItemId: item.id,
-                        instructions: effectiveInstructions
+                        instructions: effectiveInstructions,
+                        visualTheme: chosenTheme
                     )
                 }
             }
@@ -3366,10 +3501,18 @@ final class MeekerAppModel {
 
             if updated.isGeneratingInfographic {
                 MeekerHaptics.lightTap()
-                showToast("Designing \(chosenOrientation.displayName) infographic...")
+                showToast(
+                    createNewVariant == true
+                        ? "Designing new \(chosenOrientation.shortName) infographic variant..."
+                        : "Designing \(chosenOrientation.displayName) infographic..."
+                )
                 startPollingInfographic(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
             } else if updated.hasCompletedInfographic {
-                _ = try? await loadInfographicImageData(reportId: updated.id, forceRefresh: true)
+                _ = try? await loadInfographicImageData(
+                    reportId: updated.id,
+                    assetId: updated.infographicAssetId,
+                    forceRefresh: true
+                )
                 MeekerHaptics.actionApproved()
                 MeekerNotificationManager.shared.notifyInfographicReady(
                     report: updated,
@@ -3394,6 +3537,7 @@ final class MeekerAppModel {
         query: String,
         orientation: InfographicOrientation? = nil,
         style: ReportStyle? = nil,
+        visualTheme: String? = nil,
         instructions: String? = nil
     ) async throws -> ActionItem {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3407,6 +3551,10 @@ final class MeekerAppModel {
 
         let chosenOrientation = orientation ?? preferences.defaultInfographicOrientation
         let chosenStyle = style ?? preferences.reportStyle
+        let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenTheme: String? = (trimmedTheme?.isEmpty == false)
+            ? trimmedTheme
+            : preferences.defaultInfographicThemeId
         let trimmedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveInstructions = (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil
 
@@ -3445,7 +3593,8 @@ final class MeekerAppModel {
             infographicProgress: 6,
             infographicStage: "Planning \(chosenOrientation.displayName) infographic...",
             infographicOrientation: chosenOrientation,
-            infographicStyle: chosenStyle
+            infographicStyle: chosenStyle,
+            infographicThemeId: chosenTheme
         )
 
         replaceItem(optimisticItem)
@@ -3463,7 +3612,8 @@ final class MeekerAppModel {
                     orientation: chosenOrientation,
                     style: chosenStyle,
                     actionItemId: itemId,
-                    instructions: effectiveInstructions
+                    instructions: effectiveInstructions,
+                    visualTheme: chosenTheme
                 )
             }
             if report.id != targetReportId {
@@ -3475,7 +3625,11 @@ final class MeekerAppModel {
                 showToast("Researching & designing \(chosenOrientation.displayName) infographic...")
                 startPollingInfographic(reportId: report.id, itemId: itemId, isStandaloneBrief: true)
             } else if report.hasCompletedInfographic {
-                _ = try? await loadInfographicImageData(reportId: report.id, forceRefresh: true)
+                _ = try? await loadInfographicImageData(
+                    reportId: report.id,
+                    assetId: report.infographicAssetId,
+                    forceRefresh: true
+                )
                 MeekerNotificationManager.shared.notifyInfographicReady(
                     report: report,
                     enabled: preferences.enableCompletionNotifications
@@ -3492,13 +3646,16 @@ final class MeekerAppModel {
         }
     }
 
-    /// Surgically refines an existing Infographic from voice or text instructions (optionally switching orientation/style).
+    /// Surgically refines an existing Infographic from voice or text instructions (optionally switching orientation, style, or theme).
     func refineInfographic(
         for item: ActionItem,
         report: WhitePaperReport,
         instructions: String,
         orientation: InfographicOrientation? = nil,
-        style: ReportStyle? = nil
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        sourceVariantId: String? = nil,
+        createNewVariant: Bool? = nil
     ) async throws {
         let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 3 else { return }
@@ -3507,6 +3664,8 @@ final class MeekerAppModel {
         }
         await ensureFirebaseAuthSession()
 
+        let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTheme: String? = (trimmedTheme?.isEmpty == false) ? trimmedTheme : nil
         let isStandaloneBrief = report.id == Self.briefInfographicReportId(for: item.id)
             || report.id.hasPrefix("wp_info_")
             || report.id.hasPrefix("info_")
@@ -3518,9 +3677,12 @@ final class MeekerAppModel {
         var optimistic = report
         optimistic.infographicStatus = .planning
         optimistic.infographicProgress = 10
-        optimistic.infographicStage = "Refining infographic..."
+        optimistic.infographicStage = createNewVariant == true
+            ? "Creating new infographic variant..."
+            : "Refining infographic..."
         if let orientation { optimistic.infographicOrientation = orientation }
         if let style { optimistic.infographicStyle = style }
+        if let cleanTheme { optimistic.infographicThemeId = cleanTheme }
         optimistic.infographicError = nil
         whitePaperReports[report.id] = optimistic
         if var optItem = previousItem {
@@ -3536,12 +3698,26 @@ final class MeekerAppModel {
                     reportId: report.id,
                     instructions: trimmed,
                     orientation: orientation,
-                    style: style
+                    style: style,
+                    visualTheme: cleanTheme,
+                    sourceVariantId: sourceVariantId,
+                    createNewVariant: createNewVariant
                 )
             }
-            invalidateCachedInfographicImage(reportId: report.id)
-            if updated.id != report.id {
-                invalidateCachedInfographicImage(reportId: updated.id)
+            if createNewVariant == false {
+                let targetAssetId: String? = {
+                    if let sourceVariantId,
+                       let matched = report.resolvedInfographicVariants.first(where: {
+                           $0.id == sourceVariantId || $0.assetId == sourceVariantId
+                       }) {
+                        return matched.assetId
+                    }
+                    return report.infographicAssetId
+                }()
+                invalidateCachedInfographicImage(reportId: report.id, assetId: targetAssetId)
+                if updated.id != report.id {
+                    invalidateCachedInfographicImage(reportId: updated.id, assetId: updated.infographicAssetId)
+                }
             }
             if isStandaloneBrief {
                 applyBriefInfographicReport(updated, itemId: item.id)
@@ -3549,7 +3725,7 @@ final class MeekerAppModel {
                 applyFetchedWhitePaper(updated, itemId: item.id)
             }
             MeekerHaptics.lightTap()
-            showToast("Refining infographic...")
+            showToast(createNewVariant == true ? "Creating new infographic variant..." : "Refining infographic...")
             startPollingInfographic(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
         } catch {
             if let previousReport { whitePaperReports[report.id] = previousReport }
@@ -3559,43 +3735,260 @@ final class MeekerAppModel {
         }
     }
 
-    private func infographicImageDiskURL(for reportId: String) -> URL {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let cleaned = reportId.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
-        let safeId = cleaned.isEmpty ? "infographic" : cleaned
-        return caches
-            .appendingPathComponent("MeekerInfographics", isDirectory: true)
-            .appendingPathComponent("\(safeId).img")
+    /// Convenience non-throwing `reportId` overload for refining an infographic gallery variant.
+    func refineInfographic(
+        for item: ActionItem,
+        reportId: String,
+        instructions: String,
+        orientation: InfographicOrientation? = nil,
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        sourceVariantId: String? = nil,
+        createNewVariant: Bool? = nil
+    ) async {
+        let resolvedReport = whitePaperReports[reportId]
+            ?? wpCache.loadReport(reportId: reportId)
+            ?? infographicReport(for: item)
+            ?? WhitePaperReport(
+                id: reportId,
+                userId: cloudSettings.userId,
+                actionItemId: item.id,
+                query: item.title,
+                title: item.title,
+                style: style ?? preferences.reportStyle,
+                status: .completed
+            )
+        do {
+            try await refineInfographic(
+                for: item,
+                report: resolvedReport,
+                instructions: instructions,
+                orientation: orientation,
+                style: style,
+                visualTheme: visualTheme,
+                sourceVariantId: sourceVariantId,
+                createNewVariant: createNewVariant
+            )
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Infographic refinement failed: \(error.localizedDescription)")
+        }
     }
 
-    private func invalidateCachedInfographicImage(reportId: String) {
-        infographicImageCache.removeValue(forKey: reportId)
-        let url = infographicImageDiskURL(for: reportId)
-        try? FileManager.default.removeItem(at: url)
+    /// Deletes a specific infographic gallery variant from Cloud Run, purges its local memory & disk cache,
+    /// mirrors updated variant count & status onto the linked `ActionItem`, and persists via `SharedStore`.
+    func deleteInfographicVariant(for item: ActionItem, reportId: String, variantId: String) async {
+        let existingReport = whitePaperReports[reportId] ?? wpCache.loadReport(reportId: reportId)
+        let deletedAssetId = existingReport?.resolvedInfographicVariants
+            .first(where: { $0.id == variantId || $0.assetId == variantId })?.assetId
+            ?? variantId
+
+        await ensureFirebaseAuthSession()
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.deleteInfographicVariant(reportId: reportId, variantId: variantId)
+            }
+            invalidateCachedInfographicImage(reportId: reportId, assetId: deletedAssetId)
+
+            whitePaperReports[reportId] = updated
+            wpCache.saveReport(updated)
+
+            let remainingVariants = updated.resolvedInfographicVariants
+            if let nextActiveAsset = updated.infographicAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !nextActiveAsset.isEmpty {
+                let nextKey = Self.infographicCacheKey(reportId: reportId, assetId: nextActiveAsset)
+                if let existingBytes = infographicImageCache[nextKey], !existingBytes.isEmpty {
+                    infographicImageCache[reportId] = existingBytes
+                } else {
+                    infographicImageCache.removeValue(forKey: reportId)
+                }
+            } else if remainingVariants.isEmpty {
+                infographicImageCache.removeValue(forKey: reportId)
+                try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: nil))
+            }
+
+            if var linked = actionItems.first(where: { $0.id == item.id }),
+               linked.status != .dismissed, linked.status != .undone {
+                let isStandaloneBrief = reportId == Self.briefInfographicReportId(for: item.id)
+                    || reportId.hasPrefix("wp_info_")
+                    || reportId.hasPrefix("info_")
+                linked.applyArtifactMetadata(from: updated, isStandaloneBrief: isStandaloneBrief)
+                linked.infographicVariantCount = remainingVariants.isEmpty ? nil : remainingVariants.count
+                linked.infographicStatus = updated.infographicStatus
+                linked.infographicProgress = updated.infographicProgress
+                linked.infographicOrientation = updated.infographicOrientation
+                linked.infographicDriveUrl = updated.infographicDriveUrl
+                linked.updatedAt = updated.updatedAt
+                replaceItem(linked)
+            }
+
+            persistAndReloadWidgets()
+            MeekerHaptics.lightTap()
+            showToast("Removed infographic variant")
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Could not remove infographic variant: \(error.localizedDescription)")
+        }
     }
 
-    /// Loads rendered Infographic PNG/JPEG bytes from memory cache, disk cache (`Caches/MeekerInfographics`),
-    /// or Cloud Run `/api/research/reports/:id/infographic/image`.
-    func loadInfographicImageData(reportId: String, forceRefresh: Bool = false) async throws -> Data {
-        if !forceRefresh, let cached = infographicImageCache[reportId], !cached.isEmpty {
+    nonisolated static func infographicCacheKey(reportId: String, assetId: String?) -> String {
+        let cleanAssetId = assetId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return cleanAssetId.isEmpty ? reportId : "\(reportId)::\(cleanAssetId)"
+    }
+
+    /// Pure read-only cache lookup for SwiftUI views (checks variant-specific key first, then legacy `reportId` mirror).
+    func cachedInfographicImageData(reportId: String, assetId: String? = nil) -> Data? {
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
+        let key = Self.infographicCacheKey(reportId: reportId, assetId: effectiveAsset)
+        if let cached = infographicImageCache[key], !cached.isEmpty {
             return cached
         }
-        let diskURL = infographicImageDiskURL(for: reportId)
+        let activeAsset = whitePaperReports[reportId]?.infographicAssetId?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if effectiveAsset == nil {
+            if let activeAsset, !activeAsset.isEmpty {
+                let activeKey = Self.infographicCacheKey(reportId: reportId, assetId: activeAsset)
+                if let activeData = infographicImageCache[activeKey], !activeData.isEmpty {
+                    return activeData
+                }
+            }
+            if let fallback = infographicImageCache[reportId], !fallback.isEmpty {
+                return fallback
+            }
+        } else if effectiveAsset == activeAsset || (activeAsset == nil && effectiveAsset == "infographic-main") {
+            if let fallback = infographicImageCache[reportId], !fallback.isEmpty {
+                return fallback
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func sanitizeInfographicFileToken(_ raw: String, fallback: String) -> String {
+        let cleaned = raw.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
+    private func infographicImageDirectoryURL() -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("MeekerInfographics", isDirectory: true)
+    }
+
+    private func infographicImageDiskURL(for reportId: String, assetId: String? = nil) -> URL {
+        let safeReport = Self.sanitizeInfographicFileToken(reportId, fallback: "infographic")
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fileName: String
+        if cleanAsset.isEmpty {
+            fileName = "infographic-\(safeReport).bin"
+        } else {
+            let safeAsset = Self.sanitizeInfographicFileToken(cleanAsset, fallback: "variant")
+            fileName = "infographic-\(safeReport)-\(safeAsset).bin"
+        }
+        return infographicImageDirectoryURL().appendingPathComponent(fileName)
+    }
+
+    @inline(never)
+    private func storeCachedInfographicImageData(_ data: Data, reportId: String, assetId: String?) {
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
+        let key = Self.infographicCacheKey(reportId: reportId, assetId: effectiveAsset)
+        infographicImageCache[key] = data
+
+        let activeAsset = whitePaperReports[reportId]?.infographicAssetId?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if effectiveAsset == nil {
+            if let activeAsset, !activeAsset.isEmpty {
+                infographicImageCache[Self.infographicCacheKey(reportId: reportId, assetId: activeAsset)] = data
+            }
+        } else if effectiveAsset == activeAsset || (activeAsset == nil && effectiveAsset == "infographic-main") {
+            infographicImageCache[reportId] = data
+        }
+    }
+
+    /// Removes ONLY the specified infographic slot (never wipes other gallery variant entries).
+    private func invalidateCachedInfographicImage(reportId: String, assetId: String? = nil) {
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
+        let activeAsset = whitePaperReports[reportId]?.infographicAssetId?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let effectiveAsset {
+            let key = Self.infographicCacheKey(reportId: reportId, assetId: effectiveAsset)
+            infographicImageCache.removeValue(forKey: key)
+            try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: effectiveAsset))
+            if effectiveAsset == activeAsset || (activeAsset == nil && effectiveAsset == "infographic-main") {
+                infographicImageCache.removeValue(forKey: reportId)
+                try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: nil))
+            }
+        } else {
+            infographicImageCache.removeValue(forKey: reportId)
+            try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: nil))
+            if let activeAsset, !activeAsset.isEmpty {
+                let activeKey = Self.infographicCacheKey(reportId: reportId, assetId: activeAsset)
+                infographicImageCache.removeValue(forKey: activeKey)
+                try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: activeAsset))
+            }
+        }
+    }
+
+    /// Purges every infographic variant cache entry and disk file for a report (used when deleting an ActionItem).
+    private func invalidateAllCachedInfographicImages(for reportId: String) {
+        let prefix = "\(reportId)::"
+        let keysToRemove = infographicImageCache.keys.filter { $0 == reportId || $0.hasPrefix(prefix) }
+        for key in keysToRemove {
+            infographicImageCache.removeValue(forKey: key)
+        }
+        let safeReport = Self.sanitizeInfographicFileToken(reportId, fallback: "infographic")
+        let dir = infographicImageDirectoryURL()
+        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for file in files {
+                let name = file.lastPathComponent
+                if name == "infographic-\(safeReport).bin"
+                    || name.hasPrefix("infographic-\(safeReport)-")
+                    || name == "\(safeReport).img" {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+        }
+    }
+
+    /// Loads rendered Infographic PNG/JPEG bytes from memory cache, variant-specific disk cache
+    /// (`Caches/MeekerInfographics`), or Cloud Run `/api/research/reports/:id/infographic/image`.
+    func loadInfographicImageData(
+        reportId: String,
+        assetId: String? = nil,
+        forceRefresh: Bool = false
+    ) async throws -> Data {
+        let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
+        let cacheKey = Self.infographicCacheKey(reportId: reportId, assetId: effectiveAsset)
+
+        if !forceRefresh, let cached = infographicImageCache[cacheKey], !cached.isEmpty {
+            storeCachedInfographicImageData(cached, reportId: reportId, assetId: effectiveAsset)
+            return cached
+        }
+        let diskURL = infographicImageDiskURL(for: reportId, assetId: effectiveAsset)
         if !forceRefresh,
            let diskData = try? Data(contentsOf: diskURL),
            diskData.count > 256 {
-            infographicImageCache[reportId] = diskData
+            storeCachedInfographicImageData(diskData, reportId: reportId, assetId: effectiveAsset)
             return diskData
         }
         await ensureFirebaseAuthSession()
         let fetched = try await performAuthedCloudCall {
-            try await self.api.fetchWhitePaperInfographicImage(reportId: reportId)
+            try await self.api.fetchWhitePaperInfographicImage(reportId: reportId, assetId: effectiveAsset)
         }
         let dir = diskURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? fetched.data.write(to: diskURL, options: [.atomic])
-        infographicImageCache[reportId] = fetched.data
+        if effectiveAsset == nil,
+           let activeAsset = whitePaperReports[reportId]?.infographicAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeAsset.isEmpty {
+            let activeURL = infographicImageDiskURL(for: reportId, assetId: activeAsset)
+            try? fetched.data.write(to: activeURL, options: [.atomic])
+        }
+        storeCachedInfographicImageData(fetched.data, reportId: reportId, assetId: effectiveAsset)
         return fetched.data
     }
 
@@ -3624,7 +4017,11 @@ final class MeekerAppModel {
                         self.applyFetchedWhitePaper(remote, itemId: itemId)
                     }
                     if remote.hasCompletedInfographic {
-                        _ = try? await self.loadInfographicImageData(reportId: remote.id, forceRefresh: true)
+                        _ = try? await self.loadInfographicImageData(
+                            reportId: remote.id,
+                            assetId: remote.infographicAssetId,
+                            forceRefresh: true
+                        )
                         MeekerHaptics.actionApproved()
                         MeekerNotificationManager.shared.notifyInfographicReady(
                             report: remote,
@@ -3912,6 +4309,8 @@ final class MeekerAppModel {
         for item: ActionItem,
         report: WhitePaperReport? = nil,
         style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        createNewVariant: Bool? = nil,
         deckMode: SlideDeckMode? = nil,
         targetSlideCount: Int? = nil,
         audience: String? = nil,
@@ -3931,6 +4330,10 @@ final class MeekerAppModel {
         }
 
         let chosenStyle = style ?? report?.style ?? preferences.reportStyle
+        let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenTheme: String? = (trimmedTheme?.isEmpty == false)
+            ? trimmedTheme
+            : preferences.defaultSlidesThemeId
         let effectiveSlideCount = targetSlideCount ?? item.requestedSlideCount
         let effectiveAudience = audience ?? item.deliverableAudience
         let effectiveInstructions = instructions ?? item.deliverableInstructions
@@ -3990,7 +4393,13 @@ final class MeekerAppModel {
         )
         optimisticReport.googleSlidesStatus = .queued
         optimisticReport.googleSlidesProgress = 5
-        optimisticReport.googleSlidesStage = "Starting \(countPrefix)Google Slides Studio..."
+        if let chosenTheme, !chosenTheme.isEmpty {
+            optimisticReport.googleSlidesThemeId = chosenTheme
+        }
+        let slidesThemeShortName = chosenTheme.flatMap { VisualThemePreset.find($0)?.shortName }
+        optimisticReport.googleSlidesStage = slidesThemeShortName.map {
+            "Starting \(countPrefix)\($0) Google Slides Studio..."
+        } ?? "Starting \(countPrefix)Google Slides Studio..."
         optimisticReport.googleSlidesError = nil
         whitePaperReports[targetReportId] = optimisticReport
         if var optItem = previousItem {
@@ -4012,7 +4421,9 @@ final class MeekerAppModel {
                     instructions: effectiveInstructions,
                     freshTopicQuery: freshTopicQuery,
                     force: force,
-                    fallbackReport: fallbackSeed
+                    fallbackReport: fallbackSeed,
+                    visualTheme: chosenTheme,
+                    createNewVariant: createNewVariant
                 )
             }
             if isStandaloneBrief {
@@ -4023,7 +4434,11 @@ final class MeekerAppModel {
             if updated.isGeneratingGoogleSlides {
                 MeekerHaptics.lightTap()
                 let countLabel = effectiveSlideCount.map { "\($0)-slide " } ?? ""
-                showToast("Building \(countLabel)Google Slides deck with Nano Banana visuals...")
+                showToast(
+                    createNewVariant == true
+                        ? "Building new \(countLabel)Google Slides variant..."
+                        : "Building \(countLabel)Google Slides deck with Nano Banana visuals..."
+                )
                 startPollingGoogleSlides(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
             } else if updated.hasCompletedGoogleSlides {
                 MeekerHaptics.actionApproved()
@@ -4093,12 +4508,14 @@ final class MeekerAppModel {
         }
     }
 
-    /// Surgically refines an existing Google Slides presentation in place (keeping the same Drive link).
+    /// Surgically refines an existing Google Slides presentation in place (or into a new variant deck).
     func refineGoogleSlidesDeck(
         for item: ActionItem,
         report: WhitePaperReport,
         instructions: String,
         style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        createNewVariant: Bool? = nil,
         deckMode: SlideDeckMode? = nil,
         targetSlideCount: Int? = nil
     ) async throws {
@@ -4115,13 +4532,18 @@ final class MeekerAppModel {
         guard let gToken = cloudSettings.googleAccessToken, !gToken.isEmpty else {
             throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to refine Google Slides.")
         }
+        let trimmedTheme = visualTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTheme: String? = (trimmedTheme?.isEmpty == false) ? trimmedTheme : nil
         let isStandaloneBrief = report.id == Self.briefSlidesReportId(for: item.id)
         let previousReport = whitePaperReports[report.id]
         let previousItem = actionItems.first(where: { $0.id == item.id })
         var optimistic = report
         optimistic.googleSlidesStatus = .planning
         optimistic.googleSlidesProgress = 8
-        optimistic.googleSlidesStage = "Refining Google Slides deck..."
+        if let cleanTheme { optimistic.googleSlidesThemeId = cleanTheme }
+        optimistic.googleSlidesStage = createNewVariant == true
+            ? "Creating new Google Slides variant..."
+            : "Refining Google Slides deck..."
         optimistic.googleSlidesError = nil
         whitePaperReports[report.id] = optimistic
         if var optItem = previousItem {
@@ -4136,7 +4558,9 @@ final class MeekerAppModel {
                     instructions: trimmed,
                     style: style,
                     deckMode: deckMode,
-                    targetSlideCount: targetSlideCount
+                    targetSlideCount: targetSlideCount,
+                    visualTheme: cleanTheme,
+                    createNewVariant: createNewVariant
                 )
             }
             if isStandaloneBrief {
@@ -4145,12 +4569,56 @@ final class MeekerAppModel {
                 applyFetchedWhitePaper(updated, itemId: item.id)
             }
             MeekerHaptics.lightTap()
-            showToast("Refining Google Slides deck in place...")
+            showToast(
+                createNewVariant == true
+                    ? "Creating new Google Slides variant..."
+                    : "Refining Google Slides deck in place..."
+            )
             startPollingGoogleSlides(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
         } catch {
             if let previousReport { whitePaperReports[report.id] = previousReport }
             if let previousItem { replaceItem(previousItem) }
             throw error
+        }
+    }
+
+    /// Convenience non-throwing `reportId` overload for refining a Google Slides deck.
+    func refineGoogleSlidesDeck(
+        for item: ActionItem,
+        reportId: String,
+        instructions: String,
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        createNewVariant: Bool? = nil,
+        deckMode: SlideDeckMode? = nil,
+        targetSlideCount: Int? = nil
+    ) async {
+        let resolvedReport = whitePaperReports[reportId]
+            ?? wpCache.loadReport(reportId: reportId)
+            ?? googleSlidesReport(for: item)
+            ?? WhitePaperReport(
+                id: reportId,
+                userId: cloudSettings.userId,
+                actionItemId: item.id,
+                query: item.title,
+                title: item.title,
+                style: style ?? preferences.reportStyle,
+                status: .completed
+            )
+        do {
+            try await refineGoogleSlidesDeck(
+                for: item,
+                report: resolvedReport,
+                instructions: instructions,
+                style: style,
+                visualTheme: visualTheme,
+                createNewVariant: createNewVariant,
+                deckMode: deckMode,
+                targetSlideCount: targetSlideCount
+            )
+        } catch {
+            MeekerHaptics.warning()
+            showToast("Google Slides refinement failed: \(error.localizedDescription)")
         }
     }
 
@@ -6218,8 +6686,13 @@ final class MeekerAppModel {
             await signInWithGoogle()
             await ensureFirebaseAuthSession()
         }
+        let chosenTheme = preferences.defaultDocThemeId
         return try await performAuthedCloudCall {
-            try await self.api.exportWhitePaperToGoogleDocs(reportId: report.id, style: report.style)
+            try await self.api.exportWhitePaperToGoogleDocs(
+                reportId: report.id,
+                style: report.style,
+                visualTheme: chosenTheme
+            )
         }
     }
 
@@ -6230,13 +6703,15 @@ final class MeekerAppModel {
             await ensureFirebaseAuthSession()
         }
         let deckMode = preferences.brandKit?.defaultDeckMode ?? .executive
+        let chosenTheme = preferences.defaultSlidesThemeId
         let updated = try await performAuthedCloudCall {
             try await self.api.startWhitePaperGoogleSlides(
                 reportId: report.id,
                 style: report.style,
                 deckMode: deckMode,
                 force: true,
-                fallbackReport: report
+                fallbackReport: report,
+                visualTheme: chosenTheme
             )
         }
         whitePaperReports[updated.id] = updated

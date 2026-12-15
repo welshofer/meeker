@@ -16,6 +16,7 @@ import type {
   BrandKit,
   GroundingSource,
   InfographicOrientation,
+  InfographicVariant,
   ReportStyle,
   WhitePaperInfographicStatus,
   WhitePaperMetric,
@@ -39,6 +40,12 @@ import { notifyUserJobCompletePush } from "./push-notifications";
 import { normalizeReportStyle } from "./report-html";
 import { emitUserSyncEvent } from "./sync-events";
 import {
+  getVisualThemeById,
+  normalizeVisualThemeId,
+  resolveVisualTheme,
+  type VisualThemeDefinition,
+} from "./visual-themes";
+import {
   WHITEPAPER_AUTHOR_MODEL,
   WHITEPAPER_DIAGRAM_MODEL,
   WHITEPAPER_FAST_MODEL,
@@ -55,6 +62,7 @@ import { gdriveEnsureFolder, gdriveUploadBinaryFile } from "./workspace-tools";
 
 export const INFOGRAPHIC_ASSET_ID = "infographic-main";
 export const INFOGRAPHIC_PLAN_ASSET_ID = "infographic-plan";
+export const MAX_INFOGRAPHIC_VARIANTS = 12;
 
 export interface InfographicSection {
   heading: string;
@@ -69,6 +77,7 @@ export interface InfographicPlan {
   subtitle: string;
   orientation: InfographicOrientation;
   visualTheme: string;
+  visualThemeId?: string;
   sections: InfographicSection[];
   footerSourceLine: string;
   imagePrompt: string;
@@ -103,13 +112,16 @@ export function briefInfographicReportIdForItem(actionItemId: string): string {
   return `wp_info_${safeSeg(actionItemId, "item")}`.slice(0, 64);
 }
 
-interface InfographicPalette {
+export interface InfographicPalette {
   styleName: string;
+  visualThemeId: string;
+  isDark: boolean;
   primaryHex: string;
   secondaryHex: string;
   accentHex: string;
   canvasHex: string;
   cardBgHex: string;
+  darkBgHex: string;
   inkHex: string;
   mutedInkHex: string;
   headerInkHex: string;
@@ -119,7 +131,41 @@ interface InfographicPalette {
   brandName?: string;
 }
 
-function resolveInfographicPalette(style: ReportStyle, brandKit?: BrandKit): InfographicPalette {
+function paletteFromVisualTheme(theme: VisualThemeDefinition): InfographicPalette {
+  const headerInkHex = pickContrastingInkHex(
+    theme.darkBgHex,
+    theme.isDark ? theme.inkHex : "#FFFFFF",
+    "#0F172A",
+  );
+  return {
+    styleName: theme.name,
+    visualThemeId: theme.id,
+    isDark: theme.isDark,
+    primaryHex: theme.darkBgHex,
+    secondaryHex: theme.secondaryHex,
+    accentHex: theme.accentHex,
+    canvasHex: theme.canvasBgHex,
+    cardBgHex: theme.surfaceBgHex,
+    darkBgHex: theme.darkBgHex,
+    inkHex: theme.inkHex,
+    mutedInkHex: theme.mutedInkHex,
+    headerInkHex,
+    displayFont: theme.displayFont,
+    bodyFont: theme.bodyFont,
+    aestheticNotes: theme.infographicDirection,
+  };
+}
+
+export function resolveInfographicPalette(
+  style: ReportStyle,
+  brandKit?: BrandKit,
+  visualThemeId?: string,
+): InfographicPalette {
+  const explicitTheme = getVisualThemeById(visualThemeId);
+  if (explicitTheme) {
+    return paletteFromVisualTheme(explicitTheme);
+  }
+
   const cleanKit = sanitizeBrandKit(brandKit);
   if (cleanKit?.enabled) {
     const primaryHex = cleanKit.primaryHex;
@@ -128,16 +174,20 @@ function resolveInfographicPalette(style: ReportStyle, brandKit?: BrandKit): Inf
     const cardBgHex = mixWithWhiteHex(primaryHex, 0.08);
     const headerInkHex = pickContrastingInkHex(primaryHex);
     const inkHex = pickContrastingInkHex(canvasHex);
+    const isDark = inkHex === "#FFFFFF";
     const fontPair = BRAND_FONT_PRESETS[cleanKit.fontPreset || "editorial"] || BRAND_FONT_PRESETS.editorial;
     return {
       styleName: `${cleanKit.brandName} Brand System`,
+      visualThemeId: "brand_kit",
+      isDark,
       primaryHex,
       secondaryHex,
       accentHex: secondaryHex,
       canvasHex,
       cardBgHex,
+      darkBgHex: primaryHex,
       inkHex,
-      mutedInkHex: inkHex === "#FFFFFF" ? "#CBD5E1" : "#475569",
+      mutedInkHex: isDark ? "#CBD5E1" : "#475569",
       headerInkHex,
       displayFont: fontPair.displayFont,
       bodyFont: fontPair.bodyFont,
@@ -146,84 +196,15 @@ function resolveInfographicPalette(style: ReportStyle, brandKit?: BrandKit): Inf
     };
   }
 
-  switch (style) {
-    case "consulting":
-      return {
-        styleName: "Executive Strategy Consulting",
-        primaryHex: "#0F2942",
-        secondaryHex: "#0284C7",
-        accentHex: "#1D4ED8",
-        canvasHex: "#FFFFFF",
-        cardBgHex: "#F1F5F9",
-        inkHex: "#0F172A",
-        mutedInkHex: "#475569",
-        headerInkHex: "#FFFFFF",
-        displayFont: "Plus Jakarta Sans",
-        bodyFont: "Inter",
-        aestheticNotes: "McKinsey/BCG boardroom infographic aesthetic: deep navy authority, crisp ice-blue highlights, pure white canvas, razor-sharp geometric cards, zero decorative clutter.",
-      };
-    case "academic":
-      return {
-        styleName: "Scientific Journal Editorial",
-        primaryHex: "#1E3A5F",
-        secondaryHex: "#881337",
-        accentHex: "#3B82F6",
-        canvasHex: "#FFFFFF",
-        cardBgHex: "#F8FAFC",
-        inkHex: "#0F172A",
-        mutedInkHex: "#475569",
-        headerInkHex: "#FFFFFF",
-        displayFont: "Merriweather",
-        bodyFont: "Source Sans 3",
-        aestheticNotes: "Nature/IEEE publication infographic aesthetic: understated slate navy and burgundy accents on crisp white paper, scholarly precision, clean structured figure panels.",
-      };
-    case "technical":
-      return {
-        styleName: "Systems Engineering Blueprint",
-        primaryHex: "#111827",
-        secondaryHex: "#1D4ED8",
-        accentHex: "#0891B2",
-        canvasHex: "#FFFFFF",
-        cardBgHex: "#F3F4F6",
-        inkHex: "#111827",
-        mutedInkHex: "#4B5563",
-        headerInkHex: "#FFFFFF",
-        displayFont: "Space Grotesk",
-        bodyFont: "Inter",
-        aestheticNotes: "Modern systems architecture infographic: charcoal header, cobalt blue and cyan signal accents, crisp modular diagram panels, clean hairline rules.",
-      };
-    case "minimalist":
-      return {
-        styleName: "Swiss Modernist Gallery",
-        primaryHex: "#18181B",
-        secondaryHex: "#52525B",
-        accentHex: "#B45309",
-        canvasHex: "#FFFFFF",
-        cardBgHex: "#FAFAFA",
-        inkHex: "#18181B",
-        mutedInkHex: "#52525B",
-        headerInkHex: "#FFFFFF",
-        displayFont: "Inter",
-        bodyFont: "Inter",
-        aestheticNotes: "Swiss modernist poster aesthetic: monochrome charcoal and pure white with a single warm amber accent, high negative space, bold typographic hierarchy.",
-      };
-    case "editorial":
-    default:
-      return {
-        styleName: "Magazine Editorial",
-        primaryHex: "#292524",
-        secondaryHex: "#B45309",
-        accentHex: "#0F766E",
-        canvasHex: "#FAF7F2",
-        cardBgHex: "#FFFFFF",
-        inkHex: "#1C1917",
-        mutedInkHex: "#57534E",
-        headerInkHex: "#FAF7F2",
-        displayFont: "Playfair Display",
-        bodyFont: "DM Sans",
-        aestheticNotes: "The Economist / Financial Times Weekend editorial infographic: warm cream paper canvas, charcoal masthead, burnished amber gold and muted teal accents, crisp serif headline paired with clean sans data labels.",
-      };
-  }
+  return paletteFromVisualTheme(resolveVisualTheme(undefined, style));
+}
+
+const LIGHT_CANVAS_PHRASE_RE =
+  /\b(?:pure\s+|crisp\s+|bright\s+|warm\s+|off-)?(?:white|cream|ivory|light|paper|newsprint)\s+(?:background|canvas|backdrop|paper|stock|surface)\b/gi;
+
+function enforceDarkCanvasText(raw: string, palette: InfographicPalette): string {
+  if (!palette.isDark) return raw;
+  return raw.replace(LIGHT_CANVAS_PHRASE_RE, `rich dark ${palette.canvasHex} canvas`);
 }
 
 const INTERNAL_TOOL_ONLY_RE = /\b(?:nano\s*banana(?:\s+pro|\s+\d+)?|google\s+genai|vertex\s*ai|imagen(?:\s*\d+)?|veo(?:\s*\d+)?|meeker\s+internal|adk\s+agent)\b/gi;
@@ -406,10 +387,16 @@ function defaultCompositionPrompt(
   orientation: InfographicOrientation,
   palette: InfographicPalette,
 ): string {
-  if (orientation === "landscape") {
-    return `Executive 16:9 widescreen one-pager infographic titled "${title}". Horizontal 3-zone panoramic structure: crisp top masthead bar in ${palette.primaryHex}, left-to-right 3-column flow of quantified data callouts around a central clean flat vector diagram, and compact bottom takeaway & source footer on ${palette.canvasHex} canvas with ${palette.secondaryHex} highlights.`;
+  if (palette.isDark) {
+    if (orientation === "landscape") {
+      return `Dark-canvas ${palette.styleName} 16:9 widescreen one-pager infographic titled "${title}". Edge-to-edge rich dark canvas in ${palette.canvasHex} with elevated dark cards in ${palette.cardBgHex}, deep masthead bar in ${palette.darkBgHex}, crisp high-contrast ${palette.inkHex} typography, luminous ${palette.accentHex} and ${palette.secondaryHex} data highlights, horizontal 3-column flow around a central clean vector diagram, and compact bottom takeaway & source footer.`;
+    }
+    return `Dark-canvas ${palette.styleName} 3:4 vertical poster infographic titled "${title}". Edge-to-edge rich dark canvas in ${palette.canvasHex} with elevated dark cards in ${palette.cardBgHex}, deep header banner in ${palette.darkBgHex}, oversized hero stat strip in luminous ${palette.accentHex} and ${palette.secondaryHex}, crisp high-contrast ${palette.inkHex} typography, alternating visual and structured callout bands, and clean bottom takeaway & source footer.`;
   }
-  return `Editorial 3:4 vertical poster infographic titled "${title}". Top-to-bottom visual hierarchy: bold header banner in ${palette.primaryHex}, oversized hero stat strip accented in ${palette.secondaryHex}, alternating visual and structured callout bands with flat vector icons on ${palette.canvasHex} canvas, and clean bottom takeaway & source footer.`;
+  if (orientation === "landscape") {
+    return `${palette.styleName} 16:9 widescreen one-pager infographic titled "${title}". Horizontal 3-zone panoramic structure: crisp top masthead bar in ${palette.primaryHex}, left-to-right 3-column flow of quantified data callouts on ${palette.cardBgHex} cards around a central clean vector diagram, and compact bottom takeaway & source footer on ${palette.canvasHex} canvas with ${palette.accentHex} and ${palette.secondaryHex} highlights.`;
+  }
+  return `${palette.styleName} 3:4 vertical poster infographic titled "${title}". Top-to-bottom visual hierarchy: bold header banner in ${palette.primaryHex}, oversized hero stat strip accented in ${palette.accentHex} and ${palette.secondaryHex}, alternating visual and structured callout bands on ${palette.cardBgHex} panels over ${palette.canvasHex} canvas, and clean bottom takeaway & source footer.`;
 }
 
 export function normalizeInfographicPlan(
@@ -424,11 +411,13 @@ export function normalizeInfographicPlan(
     orientation: InfographicOrientation;
     style: ReportStyle;
     brandKit?: BrandKit;
+    visualThemeId?: string;
   },
 ): InfographicPlan {
   const orientation = normalizeInfographicOrientation(ctx.orientation);
   const style = normalizeReportStyle(ctx.style);
-  const palette = resolveInfographicPalette(style, ctx.brandKit);
+  const explicitTheme = getVisualThemeById(ctx.visualThemeId);
+  const palette = resolveInfographicPalette(style, ctx.brandKit, explicitTheme?.id);
   const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
 
   const title = cleanPlainLine(
@@ -444,10 +433,11 @@ export function normalizeInfographicPlan(
     120,
   ) || cleanPlainLine(fallbackSubtitle, 120);
 
-  const defaultTheme = `${palette.styleName} — Primary ${palette.primaryHex}, Secondary ${palette.secondaryHex}, Canvas ${palette.canvasHex}; ${palette.displayFont} display headline paired with ${palette.bodyFont} labels.`;
+  const defaultTheme = `${palette.styleName} (${palette.isDark ? "dark canvas" : "light canvas"}) — Canvas ${palette.canvasHex}, Surface ${palette.cardBgHex}, Accent ${palette.accentHex}, Secondary ${palette.secondaryHex}, Ink ${palette.inkHex}; ${palette.displayFont} display headline paired with ${palette.bodyFont} labels.`;
+  const rawTheme = typeof obj.visualTheme === "string" && obj.visualTheme.trim() ? obj.visualTheme : defaultTheme;
   const visualTheme = cleanPlainLine(
-    stripInternalToolMentions(typeof obj.visualTheme === "string" && obj.visualTheme.trim() ? obj.visualTheme : defaultTheme),
-    220,
+    enforceDarkCanvasText(stripInternalToolMentions(rawTheme), palette),
+    240,
   ) || defaultTheme;
 
   const parsedSections: InfographicSection[] = [];
@@ -466,9 +456,12 @@ export function normalizeInfographicPlan(
             .slice(0, 3)
         : [];
       const visualCue = cleanPlainLine(
-        stripInternalToolMentions(String(rec.visualCue || "Clean flat vector icon and structured data callout")),
+        enforceDarkCanvasText(
+          stripInternalToolMentions(String(rec.visualCue || "Clean vector icon and structured data callout")),
+          palette,
+        ),
         110,
-      ) || "Clean flat vector icon and structured data callout";
+      ) || "Clean vector icon and structured data callout";
       parsedSections.push({
         heading,
         ...(stat ? { stat } : {}),
@@ -499,7 +492,9 @@ export function normalizeInfographicPlan(
     ctx.brandKit,
   );
 
-  const rawPrompt = typeof obj.imagePrompt === "string" ? stripInternalToolMentions(obj.imagePrompt) : "";
+  const rawPrompt = typeof obj.imagePrompt === "string"
+    ? enforceDarkCanvasText(stripInternalToolMentions(obj.imagePrompt), palette)
+    : "";
   const imagePrompt = cleanPlainLine(
     rawPrompt.length >= 40 ? rawPrompt : defaultCompositionPrompt(title, orientation, palette),
     1_100,
@@ -510,6 +505,7 @@ export function normalizeInfographicPlan(
     subtitle,
     orientation,
     visualTheme,
+    ...(explicitTheme ? { visualThemeId: explicitTheme.id } : {}),
     sections,
     footerSourceLine,
     imagePrompt,
@@ -522,50 +518,77 @@ export function buildInfographicRenderPrompt(
   plan: InfographicPlan,
   style: ReportStyle,
   brandKit?: BrandKit,
+  visualThemeId?: string,
 ): string {
   const orientation = normalizeInfographicOrientation(plan.orientation);
   const resolvedStyle = normalizeReportStyle(style);
-  const palette = resolveInfographicPalette(resolvedStyle, brandKit);
+  const effectiveThemeId = visualThemeId ?? plan.visualThemeId;
+  const palette = resolveInfographicPalette(resolvedStyle, brandKit, effectiveThemeId);
   const aspectLabel = orientation === "portrait" ? "3:4 vertical portrait" : "16:9 widescreen landscape";
 
   const layoutArchitecture = orientation === "portrait"
-    ? [
-        "PORTRAIT POSTER LAYOUT (3:4 VERTICAL FLOW — TOP TO BOTTOM):",
-        "1. HEADER BANNER: Clean full-width top masthead in primary color with bold headline and concise 1-sentence subtitle.",
-        "2. HERO STAT STRIP: High-impact horizontal strip right below the header highlighting 2–3 oversized verified figures in accent color.",
-        "3. ALTERNATING VISUAL & CALLOUT BANDS: 3–4 cleanly separated horizontal sections down the poster combining flat vector icons, mini-charts/diagrams, and crisp 1-line data callouts.",
-        "4. BOTTOM TAKEAWAY & SOURCE FOOTER: Grounded executive takeaway ribbon above a compact subtle footer citing only the verified sources.",
-      ].join("\n")
-    : [
-        "LANDSCAPE EXECUTIVE ONE-PAGER LAYOUT (16:9 HORIZONTAL PANORAMA — 3 ZONES):",
-        "1. TOP MASTHEAD: Sleek full-width horizontal title bar with crisp headline, 1-sentence thesis, and top-right headline KPI badge.",
-        "2. PANORAMIC 3-COLUMN BODY: Balanced left-to-right flow of quantified data callout cards anchored around a central hero visual diagram or comparison chart.",
-        "3. BOTTOM ACTION STRIP & SOURCE FOOTER: Concise horizontal takeaway strip spanning the bottom edge with a clean single-line verified source attribution.",
-      ].join("\n");
+    ? (palette.isDark
+        ? [
+            "PORTRAIT POSTER LAYOUT (3:4 VERTICAL FLOW — TOP TO BOTTOM):",
+            `1. HEADER BANNER: Clean full-width top masthead in ${palette.darkBgHex} with crisp ${palette.headerInkHex} headline and concise 1-sentence subtitle.`,
+            `2. HERO STAT STRIP: High-impact horizontal strip right below the header highlighting 2–3 oversized verified figures in luminous ${palette.accentHex} and ${palette.secondaryHex}.`,
+            `3. ALTERNATING VISUAL & CALLOUT BANDS: 3–4 cleanly separated elevated dark modules (${palette.cardBgHex}) over the ${palette.canvasHex} canvas combining crisp vector icons, mini-charts/diagrams, and high-contrast ${palette.inkHex} 1-line data callouts.`,
+            `4. BOTTOM TAKEAWAY & SOURCE FOOTER: Grounded executive takeaway ribbon above a compact subtle ${palette.mutedInkHex} footer citing only the verified sources.`,
+          ].join("\n")
+        : [
+            "PORTRAIT POSTER LAYOUT (3:4 VERTICAL FLOW — TOP TO BOTTOM):",
+            `1. HEADER BANNER: Clean full-width top masthead in ${palette.primaryHex} with crisp ${palette.headerInkHex} headline and concise 1-sentence subtitle.`,
+            `2. HERO STAT STRIP: High-impact horizontal strip right below the header highlighting 2–3 oversized verified figures in ${palette.accentHex} and ${palette.secondaryHex}.`,
+            `3. ALTERNATING VISUAL & CALLOUT BANDS: 3–4 cleanly separated horizontal sections on ${palette.cardBgHex} cards over ${palette.canvasHex} combining editorial vector icons, mini-charts/diagrams, and crisp 1-line data callouts.`,
+            "4. BOTTOM TAKEAWAY & SOURCE FOOTER: Grounded executive takeaway ribbon above a compact subtle footer citing only the verified sources.",
+          ].join("\n"))
+    : (palette.isDark
+        ? [
+            "LANDSCAPE EXECUTIVE ONE-PAGER LAYOUT (16:9 HORIZONTAL PANORAMA — 3 ZONES):",
+            `1. TOP MASTHEAD: Sleek full-width horizontal title bar in ${palette.darkBgHex} with crisp ${palette.headerInkHex} headline, 1-sentence thesis, and top-right headline KPI badge in ${palette.accentHex}.`,
+            `2. PANORAMIC 3-COLUMN BODY: Balanced left-to-right flow of elevated dark data cards (${palette.cardBgHex}) over the ${palette.canvasHex} canvas anchored around a central hero visual diagram or comparison chart.`,
+            `3. BOTTOM ACTION STRIP & SOURCE FOOTER: Concise horizontal takeaway strip spanning the bottom edge in crisp ${palette.inkHex} with a subtle ${palette.mutedInkHex} single-line verified source attribution.`,
+          ].join("\n")
+        : [
+            "LANDSCAPE EXECUTIVE ONE-PAGER LAYOUT (16:9 HORIZONTAL PANORAMA — 3 ZONES):",
+            `1. TOP MASTHEAD: Sleek full-width horizontal title bar in ${palette.primaryHex} with crisp ${palette.headerInkHex} headline, 1-sentence thesis, and top-right headline KPI badge in ${palette.accentHex}.`,
+            `2. PANORAMIC 3-COLUMN BODY: Balanced left-to-right flow of quantified data callout cards (${palette.cardBgHex}) over ${palette.canvasHex} anchored around a central hero visual diagram or comparison chart.`,
+            "3. BOTTOM ACTION STRIP & SOURCE FOOTER: Concise horizontal takeaway strip spanning the bottom edge with a clean single-line verified source attribution.",
+          ].join("\n"));
 
   const sectionLines = plan.sections.map((sec, idx) => {
     const statPart = sec.stat
       ? ` | HERO STAT: "${sec.stat}"${sec.statLabel ? ` (${sec.statLabel})` : ""}`
       : "";
     const bulletPart = sec.bullets.slice(0, 3).map(b => `• ${stripInternalToolMentions(b)}`).join("  ");
-    const cue = stripInternalToolMentions(sec.visualCue);
+    const cue = enforceDarkCanvasText(stripInternalToolMentions(sec.visualCue), palette);
     return `Section ${idx + 1} — ${stripInternalToolMentions(sec.heading)}${statPart}\n  Copy: ${bulletPart}\n  Visual cue: ${cue}`;
   }).join("\n");
 
   const brandHeader = palette.brandName
-    ? `BRAND IDENTITY: Styled for "${palette.brandName}" using exact brand colors Primary ${palette.primaryHex}, Secondary ${palette.secondaryHex}, Canvas ${palette.canvasHex}.`
-    : `STYLE PALETTE (${palette.styleName}): Primary ${palette.primaryHex}, Secondary ${palette.secondaryHex}, Accent ${palette.accentHex}, Canvas ${palette.canvasHex}, Card Surface ${palette.cardBgHex}, Body Ink ${palette.inkHex}, Header Text ${palette.headerInkHex}.`;
+    ? `BRAND IDENTITY: Styled for "${palette.brandName}" using exact brand colors Primary ${palette.primaryHex}, Secondary ${palette.secondaryHex}, Canvas ${palette.canvasHex}, Body Ink ${palette.inkHex}.`
+    : `VISUAL THEME (${palette.styleName} — ${palette.isDark ? "DARK CANVAS" : "LIGHT CANVAS"}): Canvas ${palette.canvasHex}, Card Surface ${palette.cardBgHex}, Masthead/Dark ${palette.darkBgHex}, Primary Accent ${palette.accentHex}, Secondary ${palette.secondaryHex}, Body Ink ${palette.inkHex}, Muted Ink ${palette.mutedInkHex}, Header Text ${palette.headerInkHex}.`;
+
+  const canvasDirective = palette.isDark
+    ? [
+        `DARK-CANVAS RENDERING REQUIREMENT (${palette.styleName}):`,
+        `- Fill the entire edge-to-edge poster canvas in rich dark ${palette.canvasHex}, with lifted dark cards/modules in ${palette.cardBgHex} and deep masthead band in ${palette.darkBgHex}.`,
+        `- Render all headlines, hero metrics, and labels in crisp high-contrast light ink (${palette.inkHex} primary, ${palette.mutedInkHex} secondary) illuminated by ${palette.accentHex} and ${palette.secondaryHex} data highlights.`,
+        `- Maintain deep dark atmospheric contrast across 100% of the frame with zero pale or paper-colored backdrop fills.`,
+      ].join("\n")
+    : `CANVAS SURFACE (${palette.styleName}): Render edge-to-edge on ${palette.canvasHex} canvas with ${palette.cardBgHex} panels, ${palette.inkHex} body ink, ${palette.mutedInkHex} captions, and ${palette.accentHex} / ${palette.secondaryHex} accents.`;
 
   const safeTitle = stripInternalToolMentions(plan.title);
   const safeSubtitle = stripInternalToolMentions(plan.subtitle);
   const safeFooter = sanitizeInfographicSourceLine(plan.footerSourceLine, undefined, brandKit);
-  const safeTheme = stripInternalToolMentions(plan.visualTheme);
-  const safeArtDirection = stripInternalToolMentions(plan.imagePrompt);
+  const safeTheme = enforceDarkCanvasText(stripInternalToolMentions(plan.visualTheme), palette);
+  const safeArtDirection = enforceDarkCanvasText(stripInternalToolMentions(plan.imagePrompt), palette);
 
   return [
     `Create a single, ultra-crisp, publication-grade ${aspectLabel} editorial infographic.`,
     "",
     brandHeader,
+    canvasDirective,
     `TYPOGRAPHY & ART DIRECTION: ${palette.displayFont} display headers paired with ${palette.bodyFont} body labels. ${palette.aestheticNotes}`,
     `THEME BRIEF: ${safeTheme}`,
     "",
@@ -580,9 +603,9 @@ export function buildInfographicRenderPrompt(
     `COMPOSITION NOTES: ${safeArtDirection}`,
     "",
     "STRICT LEGIBILITY & DESIGN CRAFT RULES:",
-    "- Crystal-clear high-contrast typography with strong visual hierarchy (oversized numbers, bold short section titles, ultra-concise 3–10 word labels).",
+    `- Crystal-clear high-contrast typography (${palette.inkHex} on ${palette.canvasHex}/${palette.cardBgHex}) with strong visual hierarchy (oversized numbers, bold short section titles, ultra-concise 3–10 word labels).`,
     "- ZERO walls of tiny illegible paragraph text, ZERO overlapping labels, ZERO clipped edges, ZERO gibberish or misspelled words.",
-    "- Crisp flat editorial vector icons, subtle hairline dividers, clean alignment grid, and generous whitespace/padding around every module.",
+    "- Crisp editorial vector icons, subtle hairline dividers, clean alignment grid, and generous negative space and padding around every module.",
     "- Flat 2D editorial graphic poster filling the entire frame edge-to-edge (no 3D mockups, no tilted paper frames, no hands holding posters).",
     "- Strictly NO stock watermarks, NO AI generator logos, NO internal software credits in the artwork or footer.",
   ].join("\n");
@@ -600,13 +623,14 @@ export async function planInfographic(
     orientation: InfographicOrientation;
     style: ReportStyle;
     brandKit?: BrandKit;
+    visualThemeId?: string;
     instructions?: string;
     existingPlan?: InfographicPlan;
   },
 ): Promise<InfographicPlan> {
   const orientation = normalizeInfographicOrientation(opts.orientation);
   const style = normalizeReportStyle(opts.style);
-  const palette = resolveInfographicPalette(style, opts.brandKit);
+  const palette = resolveInfographicPalette(style, opts.brandKit, opts.visualThemeId);
   const dateCtx = getCurrentDateContext();
   const sourceHints = extractSourceDisplayNames(opts.report.sources);
 
@@ -619,6 +643,10 @@ export async function planInfographic(
     ? "Portrait (3:4 vertical editorial poster — Header Banner -> Hero Stat Strip -> 3–4 alternating visual/callout bands -> Bottom Takeaway & Source Footer)."
     : "Landscape (16:9 widescreen executive 1-pager — Top Masthead -> 3-column panoramic flow of quantified blocks + central hero diagram -> Bottom Action Strip & Source Footer).";
 
+  const darkThemeDirective = palette.isDark
+    ? `DARK CANVAS REQUIREMENT (${palette.styleName}): Render strictly on rich dark ${palette.canvasHex} canvas with elevated dark cards (${palette.cardBgHex}), masthead (${palette.darkBgHex}), crisp high-contrast ${palette.inkHex} typography, and luminous ${palette.accentHex} / ${palette.secondaryHex} highlights. Never request a pale, cream, or light-paper backdrop in visualTheme or imagePrompt.`
+    : "";
+
   const refinementSection = opts.existingPlan
     ? [
         "",
@@ -629,6 +657,7 @@ export async function planInfographic(
         `"${opts.instructions || `Re-compose cleanly in ${orientation} orientation.`}"`,
         "- Preserve all verified statistics and accurate content the user did NOT ask to remove.",
         `- Ensure the updated plan strictly targets "${orientation}" (${orientation === "portrait" ? "3:4" : "16:9"}) layout hierarchy.`,
+        `- Update visualTheme and imagePrompt so they faithfully follow the active theme "${palette.styleName}" (${palette.isDark ? `DARK CANVAS ${palette.canvasHex}` : `LIGHT CANVAS ${palette.canvasHex}`}).`,
       ].join("\n")
     : opts.instructions
       ? `\nUSER FOCUS / DIRECTION:\n"${opts.instructions}"\n`
@@ -638,7 +667,9 @@ export async function planInfographic(
     `You are an elite Information Designer at The Economist & McKinsey creating a structured JSON Infographic Plan (${dateCtx.fullDate}).`,
     "",
     `TARGET ORIENTATION: ${orientationSpec}`,
-    `VISUAL STYLE: ${palette.styleName} (Primary ${palette.primaryHex}, Secondary ${palette.secondaryHex}, Canvas ${palette.canvasHex}; Fonts: ${palette.displayFont} + ${palette.bodyFont}).`,
+    `VISUAL STYLE: ${palette.styleName} (Theme ID: ${palette.visualThemeId}, Mode: ${palette.isDark ? "DARK CANVAS" : "LIGHT CANVAS"}; Canvas ${palette.canvasHex}, Surface ${palette.cardBgHex}, Masthead ${palette.darkBgHex}, Accent ${palette.accentHex}, Secondary ${palette.secondaryHex}, Ink ${palette.inkHex}; Fonts: ${palette.displayFont} + ${palette.bodyFont}).`,
+    `ART DIRECTION: ${palette.aestheticNotes}`,
+    darkThemeDirective,
     palette.brandName ? `ACTIVE BRAND KIT: ${palette.brandName} (MUST use Primary ${palette.primaryHex} & Secondary ${palette.secondaryHex}).` : "",
     "",
     `TOPIC / TITLE: ${opts.report.title || opts.report.query}`,
@@ -656,18 +687,18 @@ export async function planInfographic(
   "title": "Punchy headline <= 64 chars (no trailing period)",
   "subtitle": "Crisp 1-sentence thesis <= 120 chars",
   "orientation": "${orientation}",
-  "visualTheme": "Concise palette & typography brief matching ${palette.primaryHex} / ${palette.secondaryHex} / ${palette.canvasHex}",
+  "visualTheme": "Concise palette & typography brief matching Canvas ${palette.canvasHex} / Surface ${palette.cardBgHex} / Accent ${palette.accentHex} / Secondary ${palette.secondaryHex} / Ink ${palette.inkHex}",
   "sections": [
     {
       "heading": "Short 2-5 word block heading",
       "stat": "Optional exact verified stat from the text above (e.g. '91%' or '$4.2B' — omit if no exact number)",
       "statLabel": "Optional crisp 2-5 word label for stat",
       "bullets": ["Ultra-concise bullet <= 10 words", "Second crisp bullet <= 10 words"],
-      "visualCue": "Concrete flat-vector visual/icon/mini-chart cue for this block"
+      "visualCue": "Concrete vector visual/icon/mini-chart cue suited to ${palette.styleName}"
     }
   ],
   "footerSourceLine": "Compact verified source attribution (e.g. 'Sources: IEA · Reuters · Nature')",
-  "imagePrompt": "One cohesive composition art-direction prompt tailored for ${orientation === "portrait" ? "3:4 vertical poster" : "16:9 widescreen panoramic 1-pager"} with generous whitespace, high-contrast typography, short legible labels, and zero clutter."
+  "imagePrompt": "One cohesive composition art-direction prompt tailored for ${orientation === "portrait" ? "3:4 vertical poster" : "16:9 widescreen panoramic 1-pager"} on ${palette.isDark ? `a rich dark ${palette.canvasHex} canvas with crisp ${palette.inkHex} typography` : `a ${palette.canvasHex} canvas`} with generous negative space, high-contrast typography, short legible labels, and zero clutter."
 }`,
     "",
     "NON-NEGOTIABLE RULES:",
@@ -701,6 +732,7 @@ export async function planInfographic(
         orientation,
         style,
         brandKit: opts.brandKit,
+        visualThemeId: opts.visualThemeId,
       });
     } catch (err: any) {
       console.warn(`[infographic-studio] Plan model ${model} failed:`, String(err?.message || err).slice(0, 180));
@@ -717,6 +749,7 @@ export async function planInfographic(
     orientation,
     style,
     brandKit: opts.brandKit,
+    visualThemeId: opts.visualThemeId,
   });
 }
 
@@ -727,6 +760,7 @@ export async function renderInfographicImage(
   plan: InfographicPlan,
   style: ReportStyle,
   brandKit?: BrandKit,
+  visualThemeId?: string,
 ): Promise<{
   data: Buffer;
   mimeType: string;
@@ -735,7 +769,7 @@ export async function renderInfographicImage(
   aspectRatio: "3:4" | "16:9";
 }> {
   const aspectRatio: "3:4" | "16:9" = plan.orientation === "portrait" ? "3:4" : "16:9";
-  const fullPrompt = buildInfographicRenderPrompt(plan, style, brandKit);
+  const fullPrompt = buildInfographicRenderPrompt(plan, style, brandKit, visualThemeId);
 
   // Primary: Nano Banana Pro (WHITEPAPER_DIAGRAM_MODEL = gemini-3-pro-image) excels at crisp text & layouts.
   // Automatic fallback chain: WHITEPAPER_DIAGRAM_MODEL -> WHITEPAPER_IMAGE_MODEL -> WHITEPAPER_IMAGE_FALLBACK_MODEL.
@@ -753,6 +787,81 @@ export async function renderInfographicImage(
 }
 
 // ---- 5. Action Item Mirroring & Background Pipeline ------------------------
+
+// ---- 5. Multi-Variant History, Action Item Mirroring & Pipeline ------------
+
+export function synthesizeLegacyInfographicVariant(report: WhitePaperReport): InfographicVariant | null {
+  if (!report.infographicAssetId) return null;
+  const legacyStyle = normalizeReportStyle(report.infographicStyle || report.style);
+  const legacyTheme = resolveVisualTheme(report.infographicThemeId, legacyStyle);
+  return {
+    id: "legacy-main",
+    assetId: report.infographicAssetId,
+    orientation: normalizeInfographicOrientation(report.infographicOrientation),
+    style: legacyStyle,
+    visualThemeId: normalizeVisualThemeId(report.infographicThemeId) || report.infographicThemeId || legacyTheme.id,
+    visualThemeName: legacyTheme.name,
+    title: report.infographicTitle || report.title || report.query || "Infographic",
+    ...(report.infographicCaption ? { caption: report.infographicCaption } : {}),
+    ...(report.infographicDriveUrl ? { driveUrl: report.infographicDriveUrl } : {}),
+    createdAt: report.exportedInfographicAt || report.updatedAt || report.createdAt || new Date().toISOString(),
+  };
+}
+
+function ensureLegacyVariantSeeded(report: WhitePaperReport): InfographicVariant[] {
+  if (report.infographicVariants && report.infographicVariants.length > 0) {
+    return [...report.infographicVariants];
+  }
+  const legacy = synthesizeLegacyInfographicVariant(report);
+  return legacy ? [legacy] : [];
+}
+
+export function appendInfographicVariant(
+  report: WhitePaperReport,
+  newVariant: InfographicVariant,
+  maxVariants = MAX_INFOGRAPHIC_VARIANTS,
+): { nextVariants: InfographicVariant[]; droppedVariants: InfographicVariant[] } {
+  const existing: InfographicVariant[] = [...(report.infographicVariants || [])];
+
+  // Legacy migration: preserve an existing single-asset infographic when creating the first variant list
+  if (
+    existing.length === 0
+    && report.infographicAssetId
+    && report.infographicAssetId !== newVariant.assetId
+  ) {
+    const legacy = synthesizeLegacyInfographicVariant(report);
+    if (legacy) existing.push(legacy);
+  }
+
+  const deduped = existing.filter(v => v.id !== newVariant.id && v.assetId !== newVariant.assetId);
+  const combined = [...deduped, newVariant];
+  if (combined.length <= maxVariants) {
+    return { nextVariants: combined, droppedVariants: [] };
+  }
+
+  const dropCount = combined.length - maxVariants;
+  return {
+    nextVariants: combined.slice(dropCount),
+    droppedVariants: combined.slice(0, dropCount),
+  };
+}
+
+function findMatchingInfographicVariant(
+  report: WhitePaperReport,
+  orientation: InfographicOrientation,
+  visualThemeId: string,
+): InfographicVariant | null {
+  const normalizedTarget = normalizeVisualThemeId(visualThemeId) || visualThemeId;
+  const variants = ensureLegacyVariantSeeded(report);
+  for (let i = variants.length - 1; i >= 0; i--) {
+    const v = variants[i];
+    const vThemeId = normalizeVisualThemeId(v.visualThemeId) || v.visualThemeId;
+    if (v.orientation === orientation && vThemeId === normalizedTarget) {
+      return v;
+    }
+  }
+  return null;
+}
 
 async function mirrorInfographicStateToActionItem(
   store: DataStore,
@@ -778,6 +887,10 @@ async function runInfographicPipeline(opts: {
   report: WhitePaperReport;
   orientation: InfographicOrientation;
   style: ReportStyle;
+  visualTheme?: string;
+  paletteVisualThemeId?: string;
+  createNewVariant?: boolean;
+  sourceVariantId?: string;
   brandKit?: BrandKit;
   googleAccessToken?: string;
   instructions?: string;
@@ -791,6 +904,9 @@ async function runInfographicPipeline(opts: {
     userId,
     orientation,
     style,
+    visualTheme,
+    paletteVisualThemeId,
+    sourceVariantId,
     brandKit,
     googleAccessToken,
     instructions,
@@ -800,6 +916,14 @@ async function runInfographicPipeline(opts: {
     runId,
   } = opts;
   let current = { ...opts.report };
+  const theme = resolveVisualTheme(visualTheme, style);
+  const effectivePaletteThemeId = paletteVisualThemeId !== undefined
+    ? paletteVisualThemeId
+    : (normalizeVisualThemeId(visualTheme) || (!brandKit?.enabled ? theme.id : undefined));
+
+  const variantId = `var_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+  const assetId = `infographic-${variantId}`;
+  const planAssetId = `infographic-plan-${variantId}`;
 
   const isSuperseded = () => {
     const active = activeInfographicJobs.get(jobKey);
@@ -832,7 +956,8 @@ async function runInfographicPipeline(opts: {
       infographicStatus: status,
       infographicProgress: progress,
       infographicOrientation: orientation,
-      ...(extra.infographicDriveUrl ? { infographicDriveUrl: extra.infographicDriveUrl } : {}),
+      ...(extra.infographicDriveUrl !== undefined ? { infographicDriveUrl: extra.infographicDriveUrl } : {}),
+      ...(extra.infographicVariants !== undefined ? { infographicVariantCount: extra.infographicVariants.length } : {}),
     });
     return true;
   };
@@ -909,16 +1034,24 @@ async function runInfographicPipeline(opts: {
     // Stage 1: Load existing plan when refining (+ optional quick search if refinement asks for fresh stats)
     let existingPlan: InfographicPlan | undefined;
     if (isRefinement) {
-      try {
-        const planBlob = await store.getWhitePaperAssetBlob(userId, current.id, INFOGRAPHIC_PLAN_ASSET_ID);
-        if (planBlob?.data) {
-          const parsed = JSON.parse(planBlob.data.toString("utf8"));
-          if (parsed && typeof parsed === "object" && Array.isArray(parsed.sections)) {
-            existingPlan = parsed as InfographicPlan;
+      const planCandidates: string[] = [];
+      if (sourceVariantId) {
+        planCandidates.push(`infographic-plan-${sourceVariantId}`);
+      }
+      planCandidates.push(INFOGRAPHIC_PLAN_ASSET_ID);
+      for (const candidateAssetId of planCandidates) {
+        try {
+          const planBlob = await store.getWhitePaperAssetBlob(userId, current.id, candidateAssetId);
+          if (planBlob?.data) {
+            const parsed = JSON.parse(planBlob.data.toString("utf8"));
+            if (parsed && typeof parsed === "object" && Array.isArray(parsed.sections)) {
+              existingPlan = parsed as InfographicPlan;
+              break;
+            }
           }
+        } catch {
+          // Try next candidate
         }
-      } catch {
-        existingPlan = undefined;
       }
 
       if (instructions && instructions.length >= 6) {
@@ -958,7 +1091,13 @@ async function runInfographicPipeline(opts: {
     }
 
     const orientationLabel = orientation === "landscape" ? "16:9 widescreen" : "3:4 poster";
-    if (!(await checkpoint("planning", isRefinement ? `Refining ${orientationLabel} infographic layout...` : `Designing ${orientationLabel} infographic blueprint...`, 38))) {
+    if (!(await checkpoint(
+      "planning",
+      isRefinement
+        ? `Refining ${theme.shortName} ${orientationLabel} infographic layout...`
+        : `Designing ${theme.shortName} ${orientationLabel} infographic blueprint...`,
+      38,
+    ))) {
       return;
     }
 
@@ -967,29 +1106,48 @@ async function runInfographicPipeline(opts: {
       orientation,
       style,
       brandKit,
+      visualThemeId: effectivePaletteThemeId,
       instructions,
       existingPlan,
     });
 
-    // Save structured JSON plan blob so future iterative refinements edit cleanly
-    await store.saveWhitePaperAssetBlob(userId, current.id, {
-      assetId: INFOGRAPHIC_PLAN_ASSET_ID,
-      fileName: "infographic-plan.json",
-      mimeType: "application/json",
-      data: Buffer.from(JSON.stringify(plan, null, 2), "utf8"),
-    }).catch(err => {
-      console.warn("[infographic-studio] Could not persist plan JSON blob:", err?.message || err);
-    });
+    // Save structured JSON plan blob under both variant-specific planAssetId and latest INFOGRAPHIC_PLAN_ASSET_ID
+    const planBuffer = Buffer.from(JSON.stringify(plan, null, 2), "utf8");
+    await Promise.all([
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: planAssetId,
+        fileName: `${planAssetId}.json`,
+        mimeType: "application/json",
+        data: planBuffer,
+      }).catch(err => {
+        console.warn("[infographic-studio] Could not persist variant plan JSON blob:", err?.message || err);
+      }),
+      store.saveWhitePaperAssetBlob(userId, current.id, {
+        assetId: INFOGRAPHIC_PLAN_ASSET_ID,
+        fileName: "infographic-plan.json",
+        mimeType: "application/json",
+        data: planBuffer,
+      }).catch(err => {
+        console.warn("[infographic-studio] Could not persist latest plan JSON blob:", err?.message || err);
+      }),
+    ]);
 
     // Stage 2: High-res infographic rendering (Nano Banana Pro -> Nano Banana 3 -> Flash Image)
-    if (!(await checkpoint("rendering", `Rendering high-res ${orientationLabel} infographic...`, 66, {
-      infographicTitle: plan.title,
-      infographicCaption: plan.subtitle,
-    }))) {
+    if (!(await checkpoint(
+      "rendering",
+      `Rendering high-res ${theme.shortName} ${orientationLabel} infographic...`,
+      66,
+      current.infographicAssetId
+        ? {}
+        : {
+            infographicTitle: plan.title,
+            infographicCaption: plan.subtitle,
+          },
+    ))) {
       return;
     }
 
-    const rendered = await renderInfographicImage(ai, plan, style, brandKit);
+    const rendered = await renderInfographicImage(ai, plan, style, brandKit, effectivePaletteThemeId);
     if (isSuperseded()) return;
 
     const ext = rendered.mimeType.includes("jpeg") || rendered.mimeType.includes("jpg")
@@ -998,10 +1156,10 @@ async function runInfographicPipeline(opts: {
         ? "webp"
         : "png";
     const slug = slugifyTitle(plan.title || current.title || "infographic").slice(0, 44);
-    const fileName = `${slug}-infographic-${orientation}.${ext}`;
+    const fileName = `${slug}-infographic-${theme.id}-${orientation}.${ext}`;
 
     await store.saveWhitePaperAssetBlob(userId, current.id, {
-      assetId: INFOGRAPHIC_ASSET_ID,
+      assetId,
       fileName,
       mimeType: rendered.mimeType,
       data: rendered.data,
@@ -1029,22 +1187,48 @@ async function runInfographicPipeline(opts: {
       }
     }
 
-    const readyStage = orientation === "landscape"
-      ? "16:9 widescreen infographic ready"
-      : "3:4 poster infographic ready";
+    if (isSuperseded()) return;
+    const latestBeforeComplete = (await store.getWhitePaperReport(userId, current.id)) || current;
+    const completedAt = exportedAt || new Date().toISOString();
+    const newVariant: InfographicVariant = {
+      id: variantId,
+      assetId,
+      orientation,
+      style,
+      visualThemeId: theme.id,
+      visualThemeName: theme.name,
+      title: plan.title,
+      ...(plan.subtitle ? { caption: plan.subtitle } : {}),
+      ...(driveUrl ? { driveUrl } : {}),
+      createdAt: completedAt,
+    };
+    const { nextVariants, droppedVariants } = appendInfographicVariant(latestBeforeComplete, newVariant);
+    if (droppedVariants.length > 0) {
+      await Promise.all(
+        droppedVariants.flatMap(dropped => [
+          store.deleteWhitePaperAssetBlob(userId, current.id, dropped.assetId).catch(() => {}),
+          store.deleteWhitePaperAssetBlob(userId, current.id, `infographic-plan-${dropped.id}`).catch(() => {}),
+        ]),
+      );
+    }
+
+    const readyStage = `${theme.shortName} ${orientationLabel} infographic ready`;
 
     await checkpoint("completed", readyStage, 100, {
-      infographicAssetId: INFOGRAPHIC_ASSET_ID,
+      infographicAssetId: assetId,
+      infographicThemeId: theme.id,
+      infographicVariants: nextVariants,
       infographicTitle: plan.title,
       infographicCaption: plan.subtitle,
       infographicOrientation: orientation,
       infographicStyle: style,
-      ...(driveUrl ? { infographicDriveUrl: driveUrl, exportedInfographicAt: exportedAt } : {}),
+      infographicDriveUrl: driveUrl,
+      ...(exportedAt ? { exportedInfographicAt: exportedAt } : {}),
       infographicError: undefined,
     });
 
     console.log(
-      `[infographic-studio] Completed ${orientation} (${rendered.aspectRatio}) infographic for ${current.id}: ${(rendered.data.length / 1024).toFixed(0)} KB (${rendered.mimeType}, model=${rendered.model}${driveUrl ? ", Drive synced" : ""})`,
+      `[infographic-studio] Completed ${orientation} (${rendered.aspectRatio}, theme=${theme.id}, variant=${variantId}, total=${nextVariants.length}) infographic for ${current.id}: ${(rendered.data.length / 1024).toFixed(0)} KB (${rendered.mimeType}, model=${rendered.model}${driveUrl ? ", Drive synced" : ""})`,
     );
 
     emitAdkEvent(
@@ -1054,14 +1238,18 @@ async function runInfographicPipeline(opts: {
         content: {
           role: "model",
           parts: [{
-            text: `${isRefinement ? "Refined" : "Created"} ${orientationLabel} infographic "${plan.title}" (${plan.sections.length} visual blocks)`,
+            text: `${isRefinement ? "Refined" : "Created"} ${theme.name} ${orientationLabel} infographic "${plan.title}" (${plan.sections.length} visual blocks)`,
           }],
         },
         actions: createEventActions({
           stateDelta: {
             reportId: current.id,
+            variantId,
+            variantCount: nextVariants.length,
             orientation,
             style,
+            visualThemeId: theme.id,
+            visualThemeName: theme.name,
             aspectRatio: rendered.aspectRatio,
             model: rendered.model,
             byteSize: rendered.data.length,
@@ -1076,7 +1264,7 @@ async function runInfographicPipeline(opts: {
     void notifyUserJobCompletePush(store, userId, {
       title: isRefinement ? "Infographic Updated" : "Infographic Ready",
       subtitle: plan.title.slice(0, 100),
-      body: `${orientation === "landscape" ? "16:9 Widescreen" : "3:4 Poster"} infographic (${plan.sections.length} visual callouts) is ready to view or share.`,
+      body: `${theme.name} · ${orientation === "landscape" ? "16:9 Widescreen" : "3:4 Poster"} infographic (${plan.sections.length} visual callouts) is ready to view or share.`,
       deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
       threadId: "meeker-infographic",
       category: "MEEKER_INFOGRAPHIC",
@@ -1098,6 +1286,9 @@ export async function startWhitePaperInfographic(opts: {
   reportId: string;
   orientation?: InfographicOrientation;
   style?: ReportStyle;
+  visualTheme?: string;
+  createNewVariant?: boolean;
+  sourceVariantId?: string;
   googleAccessToken?: string;
   brandKit?: BrandKit;
   force?: boolean;
@@ -1123,28 +1314,84 @@ export async function startWhitePaperInfographic(opts: {
   const orientation = normalizeInfographicOrientation(
     opts.orientation || report.infographicOrientation || prefs?.defaultInfographicOrientation,
   );
+  const explicitThemeFromOpt = getVisualThemeById(opts.visualTheme);
   const style = normalizeReportStyle(
-    opts.style || report.infographicStyle || report.style || prefs?.reportStyle,
+    opts.style || explicitThemeFromOpt?.baseStyle || report.infographicStyle || report.style || prefs?.reportStyle,
   );
   const brandKit = opts.brandKit !== undefined
     ? (opts.brandKit.enabled ? sanitizeBrandKit(opts.brandKit) : undefined)
     : (prefs?.brandKit?.enabled ? sanitizeBrandKit(prefs.brandKit) : undefined);
 
-  // Return immediately if already completed for the same orientation & style (unless forced or instructed)
-  if (
-    !force
-    && !cleanInstructions
-    && report.infographicStatus === "completed"
-    && report.infographicAssetId
-    && report.infographicOrientation === orientation
-    && (report.infographicStyle || report.style) === style
-  ) {
-    const existingBlob = await store.getWhitePaperAssetBlob(userId, reportId, report.infographicAssetId).catch(() => null);
-    if (existingBlob) return report;
+  const visualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || (opts.createNewVariant ? undefined : normalizeVisualThemeId(report.infographicThemeId))
+    || normalizeVisualThemeId(prefs?.defaultInfographicThemeId)
+    || resolveVisualTheme(undefined, style).id;
+  const theme = resolveVisualTheme(visualThemeId, style);
+
+  const defaultStyleThemeId = resolveVisualTheme(undefined, style).id;
+  const priorNonDefaultThemeId = !opts.createNewVariant
+    ? (() => {
+        const id = normalizeVisualThemeId(report.infographicThemeId);
+        return id && id !== defaultStyleThemeId ? id : undefined;
+      })()
+    : undefined;
+  const paletteVisualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || priorNonDefaultThemeId
+    || normalizeVisualThemeId(prefs?.defaultInfographicThemeId)
+    || (!brandKit?.enabled ? visualThemeId : undefined);
+
+  // Return immediately if an existing variant already matches BOTH orientation AND visualThemeId
+  // (unless forced, instructed, or explicitly asked to create a new variant)
+  if (!force && !cleanInstructions && !opts.createNewVariant) {
+    const matched = findMatchingInfographicVariant(report, orientation, visualThemeId);
+    if (matched) {
+      const existingBlob = await store.getWhitePaperAssetBlob(userId, reportId, matched.assetId).catch(() => null);
+      if (existingBlob) {
+        const currentThemeId = normalizeVisualThemeId(report.infographicThemeId) || report.infographicThemeId;
+        if (
+          report.infographicStatus === "completed"
+          && report.infographicAssetId === matched.assetId
+          && report.infographicOrientation === matched.orientation
+          && currentThemeId === matched.visualThemeId
+        ) {
+          return report;
+        }
+        const matchedTheme = resolveVisualTheme(matched.visualThemeId, matched.style);
+        const matchedOrientLabel = matched.orientation === "landscape" ? "16:9 widescreen" : "3:4 poster";
+        const seededVariants = ensureLegacyVariantSeeded(report);
+        const switched = await store.upsertWhitePaperReport({
+          ...report,
+          infographicStatus: "completed",
+          infographicProgress: 100,
+          infographicStage: `${matchedTheme.shortName} ${matchedOrientLabel} infographic ready`,
+          infographicAssetId: matched.assetId,
+          infographicThemeId: matched.visualThemeId,
+          infographicOrientation: matched.orientation,
+          infographicStyle: matched.style,
+          infographicTitle: matched.title,
+          infographicCaption: matched.caption,
+          infographicDriveUrl: matched.driveUrl,
+          infographicVariants: seededVariants.length > 0 ? seededVariants : report.infographicVariants,
+          infographicError: undefined,
+          updatedAt: new Date().toISOString(),
+        });
+        emitUserSyncEvent(userId, { type: "report_update", report: switched });
+        await mirrorInfographicStateToActionItem(store, userId, switched.actionItemId, {
+          infographicStatus: "completed",
+          infographicProgress: 100,
+          infographicOrientation: matched.orientation,
+          infographicDriveUrl: matched.driveUrl,
+          infographicVariantCount: (switched.infographicVariants || []).length,
+        });
+        return switched;
+      }
+    }
   }
 
   const jobKey = `${userId}::${reportId}::infographic`;
-  const signature = `${orientation}|${style}|${cleanInstructions || ""}`;
+  const signature = `${orientation}|${style}|${visualThemeId}|${opts.createNewVariant ? "new" : "reuse"}|${cleanInstructions || ""}`;
   const active = activeInfographicJobs.get(jobKey);
   if (!force && active && active.signature === signature) {
     return report;
@@ -1152,13 +1399,16 @@ export async function startWhitePaperInfographic(opts: {
 
   const now = new Date().toISOString();
   const orientationLabel = orientation === "landscape" ? "16:9 widescreen" : "3:4 poster";
+  // Preserve any pre-existing legacy single-asset render before overwriting orientation/style/theme while queued
+  const preservedVariants = ensureLegacyVariantSeeded(report);
   const queued = await store.upsertWhitePaperReport({
     ...report,
+    ...(preservedVariants.length > 0 ? { infographicVariants: preservedVariants } : {}),
     infographicStatus: "queued",
     infographicProgress: 5,
     infographicStage: cleanInstructions
-      ? `Designing ${orientationLabel} infographic...`
-      : `Queued ${orientationLabel} infographic...`,
+      ? `Designing ${theme.shortName} ${orientationLabel} infographic...`
+      : `Queued ${theme.shortName} ${orientationLabel} infographic...`,
     infographicOrientation: orientation,
     infographicStyle: style,
     infographicError: undefined,
@@ -1179,6 +1429,10 @@ export async function startWhitePaperInfographic(opts: {
     report: queued,
     orientation,
     style,
+    visualTheme: visualThemeId,
+    paletteVisualThemeId,
+    createNewVariant: opts.createNewVariant,
+    sourceVariantId: opts.sourceVariantId,
     brandKit,
     googleAccessToken,
     instructions: cleanInstructions,
@@ -1201,6 +1455,9 @@ export async function startStandaloneInfographic(opts: {
   query: string;
   orientation?: InfographicOrientation;
   style?: ReportStyle;
+  visualTheme?: string;
+  createNewVariant?: boolean;
+  sourceVariantId?: string;
   actionItemId?: string;
   googleAccessToken?: string;
   brandKit?: BrandKit;
@@ -1226,12 +1483,32 @@ export async function startStandaloneInfographic(opts: {
   const orientation = normalizeInfographicOrientation(
     opts.orientation || existing?.infographicOrientation || linkedItem?.requestedInfographicOrientation || prefs?.defaultInfographicOrientation,
   );
+  const explicitThemeFromOpt = getVisualThemeById(opts.visualTheme);
   const style = normalizeReportStyle(
-    opts.style || existing?.infographicStyle || existing?.style || prefs?.reportStyle,
+    opts.style || explicitThemeFromOpt?.baseStyle || existing?.infographicStyle || existing?.style || prefs?.reportStyle,
   );
   const brandKit = opts.brandKit !== undefined
     ? (opts.brandKit.enabled ? sanitizeBrandKit(opts.brandKit) : undefined)
     : (prefs?.brandKit?.enabled ? sanitizeBrandKit(prefs.brandKit) : undefined);
+
+  const visualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || (opts.createNewVariant ? undefined : normalizeVisualThemeId(existing?.infographicThemeId))
+    || normalizeVisualThemeId(prefs?.defaultInfographicThemeId)
+    || resolveVisualTheme(undefined, style).id;
+  const theme = resolveVisualTheme(visualThemeId, style);
+  const defaultStyleThemeId = resolveVisualTheme(undefined, style).id;
+  const priorNonDefaultThemeId = !opts.createNewVariant
+    ? (() => {
+        const id = normalizeVisualThemeId(existing?.infographicThemeId);
+        return id && id !== defaultStyleThemeId ? id : undefined;
+      })()
+    : undefined;
+  const paletteVisualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || priorNonDefaultThemeId
+    || normalizeVisualThemeId(prefs?.defaultInfographicThemeId)
+    || (!brandKit?.enabled ? visualThemeId : undefined);
 
   const seedMarkdown = (existing?.markdown && existing.markdown.trim().length >= 180)
     ? existing.markdown
@@ -1243,7 +1520,7 @@ export async function startStandaloneInfographic(opts: {
   const needsResearch = seedMarkdown.trim().length < 180;
 
   const jobKey = `${userId}::${reportId}::infographic`;
-  const signature = `standalone|${orientation}|${style}|${cleanQuery}|${cleanInstructions || ""}`;
+  const signature = `standalone|${orientation}|${style}|${visualThemeId}|${cleanQuery}|${cleanInstructions || ""}`;
   const active = activeInfographicJobs.get(jobKey);
   if (active && active.signature === signature && existing) {
     return existing;
@@ -1255,11 +1532,13 @@ export async function startStandaloneInfographic(opts: {
   const orientationLabel = orientation === "landscape" ? "16:9 widescreen" : "3:4 poster";
   const initialStage = needsResearch
     ? "Researching verified facts & statistics..."
-    : `Queued ${orientationLabel} infographic...`;
+    : `Queued ${theme.shortName} ${orientationLabel} infographic...`;
 
+  const preservedVariants = existing ? ensureLegacyVariantSeeded(existing) : [];
   const shell: WhitePaperReport = existing
     ? {
         ...existing,
+        ...(preservedVariants.length > 0 ? { infographicVariants: preservedVariants } : {}),
         query: existing.query || cleanQuery,
         abstract: seedAbstract || existing.abstract,
         markdown: seedMarkdown || existing.markdown,
@@ -1294,6 +1573,7 @@ export async function startStandaloneInfographic(opts: {
         infographicStage: initialStage,
         infographicOrientation: orientation,
         infographicStyle: style,
+        infographicThemeId: visualThemeId,
         createdAt: now,
         updatedAt: now,
       };
@@ -1314,6 +1594,10 @@ export async function startStandaloneInfographic(opts: {
     report: saved,
     orientation,
     style,
+    visualTheme: visualThemeId,
+    paletteVisualThemeId,
+    createNewVariant: opts.createNewVariant,
+    sourceVariantId: opts.sourceVariantId,
     brandKit,
     googleAccessToken,
     instructions: cleanInstructions,
@@ -1338,6 +1622,9 @@ export async function refineWhitePaperInfographic(opts: {
   instructions: string;
   orientation?: InfographicOrientation;
   style?: ReportStyle;
+  visualTheme?: string;
+  createNewVariant?: boolean;
+  sourceVariantId?: string;
   googleAccessToken?: string;
   brandKit?: BrandKit;
 }): Promise<WhitePaperReport> {
@@ -1353,19 +1640,40 @@ export async function refineWhitePaperInfographic(opts: {
   }
 
   const prefs = await store.getPreferences(userId).catch(() => null);
+  const existingVariants = ensureLegacyVariantSeeded(report);
+  const requestedSourceId = opts.sourceVariantId?.trim();
+  const sourceVariant = requestedSourceId
+    ? existingVariants.find(v => v.id === requestedSourceId || v.assetId === requestedSourceId)
+    : existingVariants.find(v => v.assetId === report.infographicAssetId);
+  const resolvedSourceVariantId = sourceVariant?.id || requestedSourceId;
+
   const orientation = normalizeInfographicOrientation(
-    opts.orientation || report.infographicOrientation || prefs?.defaultInfographicOrientation,
+    opts.orientation || sourceVariant?.orientation || report.infographicOrientation || prefs?.defaultInfographicOrientation,
   );
+  const explicitThemeFromOpt = getVisualThemeById(opts.visualTheme);
   const style = normalizeReportStyle(
-    opts.style || report.infographicStyle || report.style || prefs?.reportStyle,
+    opts.style || explicitThemeFromOpt?.baseStyle || sourceVariant?.style || report.infographicStyle || report.style || prefs?.reportStyle,
   );
   const brandKit = opts.brandKit !== undefined
     ? (opts.brandKit.enabled ? sanitizeBrandKit(opts.brandKit) : undefined)
     : (prefs?.brandKit?.enabled ? sanitizeBrandKit(prefs.brandKit) : undefined);
 
+  const visualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || normalizeVisualThemeId(sourceVariant?.visualThemeId)
+    || normalizeVisualThemeId(report.infographicThemeId)
+    || normalizeVisualThemeId(prefs?.defaultInfographicThemeId)
+    || resolveVisualTheme(undefined, style).id;
+  const paletteVisualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || normalizeVisualThemeId(sourceVariant?.visualThemeId)
+    || normalizeVisualThemeId(prefs?.defaultInfographicThemeId)
+    || (!brandKit?.enabled ? visualThemeId : undefined);
+
   const now = new Date().toISOString();
   const queued = await store.upsertWhitePaperReport({
     ...report,
+    ...(existingVariants.length > 0 ? { infographicVariants: existingVariants } : {}),
     infographicStatus: "planning",
     infographicProgress: 8,
     infographicStage: `Refining infographic: "${cleanInstructions.slice(0, 48)}"...`,
@@ -1384,7 +1692,7 @@ export async function refineWhitePaperInfographic(opts: {
 
   const jobKey = `${userId}::${reportId}::infographic`;
   const runId = crypto.randomBytes(6).toString("hex");
-  const signature = `refine|${orientation}|${style}|${cleanInstructions}`;
+  const signature = `refine|${orientation}|${style}|${visualThemeId}|${resolvedSourceVariantId || ""}|${cleanInstructions}`;
 
   const promise = runInfographicPipeline({
     store,
@@ -1392,6 +1700,10 @@ export async function refineWhitePaperInfographic(opts: {
     report: queued,
     orientation,
     style,
+    visualTheme: visualThemeId,
+    paletteVisualThemeId,
+    createNewVariant: opts.createNewVariant ?? true,
+    sourceVariantId: resolvedSourceVariantId,
     brandKit,
     googleAccessToken,
     instructions: cleanInstructions,
@@ -1407,6 +1719,114 @@ export async function refineWhitePaperInfographic(opts: {
 
   activeInfographicJobs.set(jobKey, { promise, signature, runId });
   return queued;
+}
+
+export async function deleteInfographicVariant(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  variantId: string;
+}): Promise<WhitePaperReport> {
+  const { store, userId, reportId } = opts;
+  const cleanVariantId = String(opts.variantId || "").trim();
+  if (!cleanVariantId) {
+    throw new Error("Infographic variant ID is required");
+  }
+
+  const report = await store.getWhitePaperReport(userId, reportId);
+  if (!report) {
+    throw new Error("White paper report not found");
+  }
+
+  const currentVariants = ensureLegacyVariantSeeded(report);
+  const targetIndex = currentVariants.findIndex(
+    v => v.id === cleanVariantId || v.assetId === cleanVariantId,
+  );
+  if (targetIndex === -1) {
+    throw new Error("Infographic variant not found");
+  }
+
+  const target = currentVariants[targetIndex];
+  const blobsToDelete = [target.assetId, `infographic-plan-${target.id}`];
+  if (
+    currentVariants.length === 1
+    && (target.id === "legacy-main" || target.assetId === INFOGRAPHIC_ASSET_ID)
+  ) {
+    blobsToDelete.push(INFOGRAPHIC_PLAN_ASSET_ID);
+  }
+  await Promise.all(
+    blobsToDelete.map(aid => store.deleteWhitePaperAssetBlob(userId, reportId, aid).catch(() => {})),
+  );
+
+  const remaining = currentVariants.filter((_, i) => i !== targetIndex);
+  const now = new Date().toISOString();
+  let updatedReport: WhitePaperReport;
+  let actionPatch: Partial<ActionItemRecord>;
+
+  if (remaining.length === 0) {
+    updatedReport = {
+      ...report,
+      infographicVariants: [],
+      infographicStatus: undefined,
+      infographicProgress: undefined,
+      infographicStage: undefined,
+      infographicAssetId: undefined,
+      infographicThemeId: undefined,
+      infographicOrientation: undefined,
+      infographicStyle: undefined,
+      infographicTitle: undefined,
+      infographicCaption: undefined,
+      infographicDriveUrl: undefined,
+      infographicError: undefined,
+      exportedInfographicAt: undefined,
+      updatedAt: now,
+    };
+    actionPatch = {
+      infographicStatus: undefined,
+      infographicProgress: undefined,
+      infographicOrientation: undefined,
+      infographicDriveUrl: undefined,
+      infographicVariantCount: 0,
+    };
+  } else if (report.infographicAssetId === target.assetId) {
+    const fallback = remaining[remaining.length - 1];
+    const fallbackTheme = resolveVisualTheme(fallback.visualThemeId, fallback.style);
+    const fallbackOrientLabel = fallback.orientation === "landscape" ? "16:9 widescreen" : "3:4 poster";
+    updatedReport = {
+      ...report,
+      infographicVariants: remaining,
+      infographicAssetId: fallback.assetId,
+      infographicThemeId: fallback.visualThemeId,
+      infographicOrientation: fallback.orientation,
+      infographicStyle: fallback.style,
+      infographicTitle: fallback.title,
+      infographicCaption: fallback.caption,
+      infographicDriveUrl: fallback.driveUrl,
+      ...(report.infographicStatus === "completed"
+        ? { infographicStage: `${fallbackTheme.shortName} ${fallbackOrientLabel} infographic ready` }
+        : {}),
+      updatedAt: now,
+    };
+    actionPatch = {
+      infographicOrientation: fallback.orientation,
+      infographicDriveUrl: fallback.driveUrl,
+      infographicVariantCount: remaining.length,
+    };
+  } else {
+    updatedReport = {
+      ...report,
+      infographicVariants: remaining,
+      updatedAt: now,
+    };
+    actionPatch = {
+      infographicVariantCount: remaining.length,
+    };
+  }
+
+  const saved = await store.upsertWhitePaperReport(updatedReport);
+  emitUserSyncEvent(userId, { type: "report_update", report: saved });
+  await mirrorInfographicStateToActionItem(store, userId, saved.actionItemId, actionPatch);
+  return saved;
 }
 
 // ---- 7. Built-in Self-Tests (`tsx src/services/infographic-studio.ts`) -----
@@ -1553,7 +1973,332 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(!topicPlan.footerSourceLine.toLowerCase().includes("gemini"), "footer must never mention Gemini");
   assert.ok(!topicPlan.footerSourceLine.toLowerCase().includes("nano banana"), "footer must never mention Nano Banana");
 
-  console.log(
-    `infographic-studio self-check ✓ (portrait 3:4 & landscape 16:9 prompts, BrandKit, plan normalization & zero internal branding verified)`,
+  // 6. Visual Themes (light & dark) — distinct palettes, BrandKit override, and dark-canvas prompts
+  const swissPalette = resolveInfographicPalette("editorial", customBrandKit, "swiss_modernism");
+  const blueprintPalette = resolveInfographicPalette("technical", customBrandKit, "vintage_blueprint");
+  const eclipsePalette = resolveInfographicPalette("technical", customBrandKit, "eclipse_dark");
+  const risoPalette = resolveInfographicPalette("editorial", customBrandKit, "risograph_print");
+
+  // Explicit visualThemeId overrides enabled BrandKit so picking any theme visibly transforms the infographic
+  assert.equal(swissPalette.visualThemeId, "swiss_modernism");
+  assert.equal(swissPalette.isDark, false);
+  assert.equal(swissPalette.accentHex, "#DC2626");
+  assert.equal(swissPalette.brandName, undefined);
+
+  assert.equal(blueprintPalette.visualThemeId, "vintage_blueprint");
+  assert.equal(blueprintPalette.isDark, true);
+  assert.equal(blueprintPalette.canvasHex, "#0B2545");
+  assert.equal(blueprintPalette.inkHex, "#F0F9FF");
+  assert.equal(blueprintPalette.accentHex, "#38BDF8");
+
+  assert.equal(eclipsePalette.visualThemeId, "eclipse_dark");
+  assert.equal(eclipsePalette.isDark, true);
+  assert.equal(eclipsePalette.canvasHex, "#090A0D");
+  assert.equal(eclipsePalette.inkHex, "#F7F8F8");
+  assert.equal(eclipsePalette.accentHex, "#5E6AD2");
+
+  assert.equal(risoPalette.visualThemeId, "risograph_print");
+  assert.equal(risoPalette.isDark, false);
+  assert.equal(risoPalette.canvasHex, "#F7F5EE");
+  assert.equal(risoPalette.accentHex, "#E11D48");
+
+  // Distinct palettes across all four themes
+  assert.equal(
+    new Set([swissPalette.accentHex, blueprintPalette.accentHex, eclipsePalette.accentHex, risoPalette.accentHex]).size,
+    4,
   );
+  assert.equal(
+    new Set([swissPalette.canvasHex, blueprintPalette.canvasHex, eclipsePalette.canvasHex, risoPalette.canvasHex]).size,
+    4,
+  );
+
+  // BrandKit still applies when no explicit visualThemeId is passed
+  const brandOnlyPalette = resolveInfographicPalette("consulting", customBrandKit);
+  assert.equal(brandOnlyPalette.visualThemeId, "brand_kit");
+  assert.equal(brandOnlyPalette.brandName, "Helios Energy Ventures");
+  assert.equal(brandOnlyPalette.primaryHex, "#0B3D2E");
+
+  // Dark themes explicitly render on rich dark canvasHex + inkHex and NEVER instruct a white background
+  const lightContaminatedPlan = normalizeInfographicPlan(
+    {
+      ...dirtyRawPlan,
+      visualTheme: "Minimal graphic on pure white background with dark labels",
+      imagePrompt: "Executive infographic laid out on a crisp white background with clean cards and bold headers.",
+    },
+    {
+      title: "Global Grid Storage Surge 2026",
+      orientation: "portrait",
+      style: "technical",
+      visualThemeId: "vintage_blueprint",
+    },
+  );
+  assert.equal(lightContaminatedPlan.visualThemeId, "vintage_blueprint");
+  assert.ok(!/white\s+(?:background|canvas|paper)/i.test(lightContaminatedPlan.visualTheme));
+  assert.ok(!/white\s+(?:background|canvas|paper)/i.test(lightContaminatedPlan.imagePrompt));
+
+  for (const darkId of [
+    "vintage_blueprint",
+    "compilers_canvas",
+    "eclipse_dark",
+    "cyber_galactic",
+    "noir_monochrome",
+    "vesper_luxe",
+  ]) {
+    const p = resolveInfographicPalette("technical", customBrandKit, darkId);
+    assert.equal(p.isDark, true, `${darkId} must be dark`);
+    const darkPrompt = buildInfographicRenderPrompt(lightContaminatedPlan, "technical", customBrandKit, darkId);
+    assert.ok(darkPrompt.includes("DARK-CANVAS RENDERING REQUIREMENT"), `${darkId} must include dark-canvas directive`);
+    assert.ok(darkPrompt.includes(p.canvasHex), `${darkId} prompt must include dark canvasHex ${p.canvasHex}`);
+    assert.ok(darkPrompt.includes(p.inkHex), `${darkId} prompt must include high-contrast inkHex ${p.inkHex}`);
+    assert.ok(!/white\s+(?:background|canvas|paper|backdrop)/i.test(darkPrompt), `${darkId} must never instruct a white background`);
+    assert.ok(!/\bwhitespace\b/i.test(darkPrompt), `${darkId} should avoid 'whitespace' wording`);
+  }
+
+  const swissPrompt = buildInfographicRenderPrompt(portraitPlan, "minimalist", customBrandKit, "swiss_modernism");
+  assert.ok(swissPrompt.includes("Swiss Modernism"));
+  assert.ok(swissPrompt.includes("#DC2626"));
+  assert.ok(!swissPrompt.includes("Helios Energy Ventures"), "explicit visual theme must override BrandKit");
+
+  const risoPrompt = buildInfographicRenderPrompt(portraitPlan, "editorial", undefined, "risograph_print");
+  assert.ok(risoPrompt.includes("Risograph Print"));
+  assert.ok(risoPrompt.includes("#E11D48"));
+  assert.ok(risoPrompt.includes("#F7F5EE"));
+
+  // 7. Multi-variant preservation, legacy migration, cache-hit switching & deleteInfographicVariant
+  void (async () => {
+    const { InMemoryStore } = await import("./firebase");
+    const store = new InMemoryStore();
+    const userId = "test-user-variants";
+    const actionItemId = "act_var_1";
+    const reportId = "wp_var_1";
+    const now = new Date().toISOString();
+
+    await store.upsertActionItem({
+      id: actionItemId,
+      userId,
+      sessionId: "sess_1",
+      kind: "searchQuery",
+      title: "Grid Storage Outlook",
+      notes: "Infographic test",
+      status: "completed",
+      uncertain: false,
+      explicitCommand: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    // Seed a legacy single-asset completed report (no infographicVariants array yet)
+    const legacyReport: WhitePaperReport = {
+      id: reportId,
+      userId,
+      actionItemId,
+      query: "Grid Storage Outlook",
+      title: "Grid Storage Outlook 2026",
+      abstract: "Battery deployments surged 68%.",
+      markdown: "## Storage\nUtility storage grew 68% in 2025 with 178 GWh added globally across key power markets.",
+      sources: [],
+      assets: [],
+      style: "editorial",
+      engine: "whitepaper",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 20,
+      estimatedReadMinutes: 1,
+      infographicStatus: "completed",
+      infographicProgress: 100,
+      infographicOrientation: "portrait",
+      infographicStyle: "editorial",
+      infographicAssetId: INFOGRAPHIC_ASSET_ID,
+      infographicTitle: "Legacy Editorial Poster",
+      infographicCaption: "First legacy render",
+      infographicDriveUrl: "https://drive.google.com/file/d/legacy/view",
+      createdAt: now,
+      updatedAt: now,
+    };
+    await store.upsertWhitePaperReport(legacyReport);
+    await store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: INFOGRAPHIC_ASSET_ID,
+      fileName: "legacy.png",
+      mimeType: "image/png",
+      data: Buffer.from("legacy-png-bytes"),
+    });
+
+    // Legacy migration: appending a 2nd variant preserves "legacy-main" chronologically as variant 1
+    const v2: InfographicVariant = {
+      id: "var_blueprint2",
+      assetId: "infographic-var_blueprint2",
+      orientation: "landscape",
+      style: "technical",
+      visualThemeId: "vintage_blueprint",
+      visualThemeName: "Vintage Blueprint",
+      title: "Blueprint Storage Architecture",
+      caption: "Cyanotype 16:9 variant",
+      driveUrl: "https://drive.google.com/file/d/blueprint/view",
+      createdAt: new Date(Date.now() + 1000).toISOString(),
+    };
+    const { nextVariants: twoVariants, droppedVariants: noneDropped } = appendInfographicVariant(legacyReport, v2);
+    assert.equal(twoVariants.length, 2);
+    assert.equal(noneDropped.length, 0);
+    assert.equal(twoVariants[0].id, "legacy-main");
+    assert.equal(twoVariants[0].assetId, INFOGRAPHIC_ASSET_ID);
+    assert.equal(twoVariants[0].visualThemeId, "editorial_magazine");
+    assert.equal(twoVariants[1].id, "var_blueprint2");
+    assert.equal(twoVariants[1].visualThemeId, "vintage_blueprint");
+
+    // Save 3 variants (legacy-main, var_blueprint2, var_eclipse3) and blobs
+    const v3: InfographicVariant = {
+      id: "var_eclipse3",
+      assetId: "infographic-var_eclipse3",
+      orientation: "portrait",
+      style: "technical",
+      visualThemeId: "eclipse_dark",
+      visualThemeName: "Eclipse Dark",
+      title: "Eclipse Dark Storage Poster",
+      caption: "Obsidian dark variant",
+      createdAt: new Date(Date.now() + 2000).toISOString(),
+    };
+    await store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: v2.assetId,
+      fileName: "blueprint.png",
+      mimeType: "image/png",
+      data: Buffer.from("blueprint-png"),
+    });
+    await store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: v3.assetId,
+      fileName: "eclipse.png",
+      mimeType: "image/png",
+      data: Buffer.from("eclipse-png"),
+    });
+    await store.saveWhitePaperAssetBlob(userId, reportId, {
+      assetId: `infographic-plan-${v3.id}`,
+      fileName: `infographic-plan-${v3.id}.json`,
+      mimeType: "application/json",
+      data: Buffer.from("{}"),
+    });
+
+    const threeVariantReport = await store.upsertWhitePaperReport({
+      ...legacyReport,
+      infographicAssetId: v3.assetId,
+      infographicThemeId: v3.visualThemeId,
+      infographicOrientation: v3.orientation,
+      infographicStyle: v3.style,
+      infographicTitle: v3.title,
+      infographicCaption: v3.caption,
+      infographicDriveUrl: undefined,
+      infographicVariants: [...twoVariants, v3],
+    });
+
+    // Verify 12-variant cap drops oldest variants
+    let cappedReport: WhitePaperReport = { ...threeVariantReport };
+    for (let i = 4; i <= 14; i++) {
+      const { nextVariants } = appendInfographicVariant(cappedReport, {
+        id: `var_extra_${i}`,
+        assetId: `infographic-var_extra_${i}`,
+        orientation: "portrait",
+        style: "editorial",
+        visualThemeId: "swiss_modernism",
+        visualThemeName: "Swiss Modernism",
+        title: `Variant ${i}`,
+        createdAt: now,
+      });
+      cappedReport = { ...cappedReport, infographicVariants: nextVariants };
+    }
+    assert.equal(cappedReport.infographicVariants?.length, MAX_INFOGRAPHIC_VARIANTS);
+    assert.equal(cappedReport.infographicVariants?.[0].id, "var_eclipse3");
+    assert.equal(cappedReport.infographicVariants?.[11].id, "var_extra_14");
+
+    // Switching to an existing matching variant via startWhitePaperInfographic returns immediately without re-rendering
+    const switchedToBlueprint = await startWhitePaperInfographic({
+      store,
+      userId,
+      reportId,
+      orientation: "landscape",
+      visualTheme: "vintage_blueprint",
+    });
+    assert.equal(switchedToBlueprint.infographicStatus, "completed");
+    assert.equal(switchedToBlueprint.infographicAssetId, v2.assetId);
+    assert.equal(switchedToBlueprint.infographicThemeId, "vintage_blueprint");
+    assert.equal(switchedToBlueprint.infographicDriveUrl, v2.driveUrl);
+    assert.equal(switchedToBlueprint.infographicVariants?.length, 3);
+
+    // Switch back to v3 so v3 is active, then delete active v3 -> should switch active to v2!
+    await store.upsertWhitePaperReport({
+      ...switchedToBlueprint,
+      infographicAssetId: v3.assetId,
+      infographicThemeId: v3.visualThemeId,
+      infographicOrientation: v3.orientation,
+      infographicTitle: v3.title,
+    });
+    const afterDeleteActive = await deleteInfographicVariant({
+      store,
+      userId,
+      reportId,
+      variantId: v3.id,
+    });
+    assert.equal(afterDeleteActive.infographicVariants?.length, 2);
+    assert.equal(afterDeleteActive.infographicAssetId, v2.assetId);
+    assert.equal(afterDeleteActive.infographicThemeId, "vintage_blueprint");
+    assert.equal(afterDeleteActive.infographicOrientation, "landscape");
+    assert.equal(afterDeleteActive.infographicTitle, v2.title);
+    assert.equal(afterDeleteActive.infographicDriveUrl, v2.driveUrl);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, v3.assetId), null);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, `infographic-plan-${v3.id}`), null);
+    const actionAfter2 = await store.getActionItem(userId, actionItemId);
+    assert.equal(actionAfter2?.infographicVariantCount, 2);
+
+    // Delete non-active legacy-main -> v2 stays active, count drops to 1
+    const afterDeleteLegacy = await deleteInfographicVariant({
+      store,
+      userId,
+      reportId,
+      variantId: "legacy-main",
+    });
+    assert.equal(afterDeleteLegacy.infographicVariants?.length, 1);
+    assert.equal(afterDeleteLegacy.infographicAssetId, v2.assetId);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, reportId, INFOGRAPHIC_ASSET_ID), null);
+    const actionAfter1 = await store.getActionItem(userId, actionItemId);
+    assert.equal(actionAfter1?.infographicVariantCount, 1);
+
+    // Delete final remaining variant v2 -> clears infographicStatus & infographicAssetId, count drops to 0
+    const afterDeleteAll = await deleteInfographicVariant({
+      store,
+      userId,
+      reportId,
+      variantId: v2.id,
+    });
+    assert.equal(afterDeleteAll.infographicVariants?.length, 0);
+    assert.equal(afterDeleteAll.infographicAssetId, undefined);
+    assert.equal(afterDeleteAll.infographicStatus, undefined);
+    assert.equal(afterDeleteAll.infographicThemeId, undefined);
+    const actionAfter0 = await store.getActionItem(userId, actionItemId);
+    assert.equal(actionAfter0?.infographicVariantCount, 0);
+
+    // Direct delete of "legacy-main" on an unmigrated legacy report clears active fields & blobs
+    const unmigratedId = "wp_legacy_direct_del";
+    await store.upsertWhitePaperReport({ ...legacyReport, id: unmigratedId, infographicVariants: undefined });
+    await store.saveWhitePaperAssetBlob(userId, unmigratedId, {
+      assetId: INFOGRAPHIC_ASSET_ID,
+      fileName: "legacy-direct.png",
+      mimeType: "image/png",
+      data: Buffer.from("legacy-direct"),
+    });
+    const afterDirectLegacyDel = await deleteInfographicVariant({
+      store,
+      userId,
+      reportId: unmigratedId,
+      variantId: "legacy-main",
+    });
+    assert.equal(afterDirectLegacyDel.infographicVariants?.length, 0);
+    assert.equal(afterDirectLegacyDel.infographicAssetId, undefined);
+    assert.equal(afterDirectLegacyDel.infographicStatus, undefined);
+    assert.equal(await store.getWhitePaperAssetBlob(userId, unmigratedId, INFOGRAPHIC_ASSET_ID), null);
+
+    console.log(
+      `infographic-studio self-check ✓ (portrait 3:4 & landscape 16:9 prompts, BrandKit, 20 Visual Themes light/dark canvas, multi-variant history, legacy migration & deleteInfographicVariant verified)`,
+    );
+  })().catch(err => {
+    console.error("[infographic-studio] self-check FAILED:", err);
+    process.exit(1);
+  });
 }

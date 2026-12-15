@@ -24,6 +24,7 @@ struct SettingsView: View {
     @State private var selectedLogoItem: PhotosPickerItem?
     @State private var brandPrimaryColor: Color = MeekerTheme.amber
     @State private var brandSecondaryColor: Color = MeekerTheme.sage
+    @State private var activeThemeSettingTarget: DefaultThemeTarget?
 
     private var accountInitials: String {
         let base = (model.cloudSettings.userDisplayName ?? model.cloudSettings.userEmail ?? "M")
@@ -369,6 +370,10 @@ struct SettingsView: View {
                         }
                     }
 
+                    defaultThemeRow(for: .infographic)
+                    defaultThemeRow(for: .slides)
+                    defaultThemeRow(for: .googleDocs)
+
                     Toggle(isOn: Binding(
                         get: { model.preferences.enableCompletionNotifications },
                         set: { enabled in
@@ -634,6 +639,16 @@ struct SettingsView: View {
                     onClear: { Task { await model.clearAdkEvents() } }
                 )
             }
+            .sheet(item: $activeThemeSettingTarget) { target in
+                let currentTheme = resolvedDefaultTheme(for: target)
+                VisualThemePickerSheet(
+                    title: target.sheetTitle,
+                    subtitle: target.sheetSubtitle,
+                    selectedThemeId: currentTheme.id
+                ) { chosen in
+                    applyDefaultTheme(chosen, for: target)
+                }
+            }
             .confirmationDialog(
                 "Sign Out of Meeker?",
                 isPresented: $showSignOutConfirm,
@@ -650,6 +665,105 @@ struct SettingsView: View {
                 Text("Your conversations, tasks, and memory stay safely stored in your cloud account. Signing out all devices also clears iCloud Keychain auto-sync.")
             }
         }
+    }
+
+    private enum DefaultThemeTarget: String, Identifiable {
+        case infographic
+        case slides
+        case googleDocs
+
+        var id: String { rawValue }
+
+        var rowTitle: String {
+            switch self {
+            case .infographic: return "Infographic Theme"
+            case .slides: return "Google Slides Theme"
+            case .googleDocs: return "Google Docs Theme"
+            }
+        }
+
+        var iconName: String {
+            switch self {
+            case .infographic: return "rectangle.3.group.fill"
+            case .slides: return "rectangle.on.rectangle.angled"
+            case .googleDocs: return "doc.richtext.fill"
+            }
+        }
+
+        var iconColor: Color {
+            switch self {
+            case .infographic: return MeekerTheme.amber
+            case .slides: return MeekerTheme.slidesGold
+            case .googleDocs: return MeekerTheme.cobalt
+            }
+        }
+
+        var sheetTitle: String {
+            switch self {
+            case .infographic: return "Infographic Theme"
+            case .slides: return "Google Slides Theme"
+            case .googleDocs: return "Google Docs Theme"
+            }
+        }
+
+        var sheetSubtitle: String {
+            switch self {
+            case .infographic: return "Default curated palette and visual treatment for new research infographics."
+            case .slides: return "Default curated theme applied to new Google Slides decks."
+            case .googleDocs: return "Default curated palette and typography applied to exported Google Docs."
+            }
+        }
+    }
+
+    private func resolvedDefaultTheme(for target: DefaultThemeTarget) -> VisualThemePreset {
+        let rawId: String?
+        switch target {
+        case .infographic: rawId = model.preferences.defaultInfographicThemeId
+        case .slides: rawId = model.preferences.defaultSlidesThemeId
+        case .googleDocs: rawId = model.preferences.defaultDocThemeId
+        }
+        return VisualThemePreset.resolve(rawId, fallbackStyle: model.preferences.reportStyle)
+    }
+
+    private func applyDefaultTheme(_ theme: VisualThemePreset, for target: DefaultThemeTarget) {
+        model.updatePreferences { prefs in
+            switch target {
+            case .infographic:
+                prefs.defaultInfographicThemeId = theme.id
+            case .slides:
+                prefs.defaultSlidesThemeId = theme.id
+            case .googleDocs:
+                prefs.defaultDocThemeId = theme.id
+            }
+        }
+        MeekerHaptics.lightTap()
+    }
+
+    private func defaultThemeRow(for target: DefaultThemeTarget) -> some View {
+        let theme = resolvedDefaultTheme(for: target)
+        return HStack(spacing: 10) {
+            Label {
+                Text(target.rowTitle)
+                    .lineLimit(1)
+            } icon: {
+                Image(systemName: target.iconName)
+                    .foregroundStyle(target.iconColor)
+            }
+            Spacer(minLength: 8)
+            VisualThemeSwatchChip(theme: theme, compact: true) {
+                activeThemeSettingTarget = target
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            MeekerHaptics.lightTap()
+            activeThemeSettingTarget = target
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(target.rowTitle): \(theme.name)")
+        .accessibilityHint("Opens the visual theme gallery")
+        .accessibilityAddTraits(.isButton)
     }
 
     private enum PermissionBadgeState {

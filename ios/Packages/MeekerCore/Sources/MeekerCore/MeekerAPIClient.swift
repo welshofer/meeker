@@ -128,6 +128,18 @@ public struct MeekerAPIClient: Sendable {
         return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
 
+    private func encodeQueryValue(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    private func cleanOptionalString(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     /// Returns a usable Google Workspace OAuth access token when present (omits empty or `"sandbox"` placeholders).
     private var sanitizedGoogleAccessToken: String? {
         guard let raw = settings.googleAccessToken?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -415,13 +427,21 @@ public struct MeekerAPIClient: Sendable {
     /// as a native Google Doc (plus a Drive visual assets subfolder) and returns the live Google Docs URL.
     public func exportWhitePaperToGoogleDocs(
         reportId: String,
-        style: ReportStyle? = nil
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil
     ) async throws -> WhitePaperGoogleDocExportResponse {
         struct Req: Encodable {
             let style: String?
+            let visualTheme: String?
             let accessToken: String?
         }
-        let body = try JSONEncoder().encode(Req(style: style?.rawValue, accessToken: settings.googleAccessToken))
+        let body = try JSONEncoder().encode(
+            Req(
+                style: style?.rawValue,
+                visualTheme: cleanOptionalString(visualTheme),
+                accessToken: settings.googleAccessToken
+            )
+        )
         let req = try makeRequest(
             path: "/api/research/reports/\(encodePathSegment(reportId))/google-doc",
             method: "POST",
@@ -475,10 +495,14 @@ public struct MeekerAPIClient: Sendable {
         instructions: String? = nil,
         freshTopicQuery: String? = nil,
         force: Bool = false,
-        fallbackReport: WhitePaperReport? = nil
+        fallbackReport: WhitePaperReport? = nil,
+        visualTheme: String? = nil,
+        createNewVariant: Bool? = nil
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let style: String?
+            let visualTheme: String?
+            let createNewVariant: Bool?
             let deckMode: String?
             let targetSlideCount: Int?
             let audience: String?
@@ -492,6 +516,8 @@ public struct MeekerAPIClient: Sendable {
         let body = try JSONEncoder().encode(
             Req(
                 style: style?.rawValue,
+                visualTheme: cleanOptionalString(visualTheme),
+                createNewVariant: createNewVariant,
                 deckMode: deckMode?.rawValue,
                 targetSlideCount: targetSlideCount,
                 audience: audience,
@@ -593,11 +619,15 @@ public struct MeekerAPIClient: Sendable {
         instructions: String,
         style: ReportStyle? = nil,
         deckMode: SlideDeckMode? = nil,
-        targetSlideCount: Int? = nil
+        targetSlideCount: Int? = nil,
+        visualTheme: String? = nil,
+        createNewVariant: Bool? = nil
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let instructions: String
             let style: String?
+            let visualTheme: String?
+            let createNewVariant: Bool?
             let deckMode: String?
             let targetSlideCount: Int?
             let accessToken: String?
@@ -607,6 +637,8 @@ public struct MeekerAPIClient: Sendable {
             Req(
                 instructions: instructions,
                 style: style?.rawValue,
+                visualTheme: cleanOptionalString(visualTheme),
+                createNewVariant: createNewVariant,
                 deckMode: deckMode?.rawValue,
                 targetSlideCount: targetSlideCount,
                 accessToken: settings.googleAccessToken
@@ -672,23 +704,28 @@ public struct MeekerAPIClient: Sendable {
         style: ReportStyle? = nil,
         instructions: String? = nil,
         force: Bool = false,
-        fallbackReport: WhitePaperReport? = nil
+        fallbackReport: WhitePaperReport? = nil,
+        visualTheme: String? = nil,
+        createNewVariant: Bool? = nil
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let orientation: String
             let style: String?
+            let visualTheme: String?
+            let createNewVariant: Bool?
             let instructions: String?
             let accessToken: String?
             let force: Bool
             let fallbackReport: FallbackWhitePaperPayload?
         }
         struct Res: Decodable { let report: WhitePaperReport }
-        let trimmedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = try JSONEncoder().encode(
             Req(
                 orientation: orientation.rawValue,
                 style: style?.rawValue,
-                instructions: (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil,
+                visualTheme: cleanOptionalString(visualTheme),
+                createNewVariant: createNewVariant,
+                instructions: cleanOptionalString(instructions),
                 accessToken: sanitizedGoogleAccessToken,
                 force: force,
                 fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)
@@ -709,25 +746,27 @@ public struct MeekerAPIClient: Sendable {
         orientation: InfographicOrientation = .portrait,
         style: ReportStyle? = nil,
         actionItemId: String? = nil,
-        instructions: String? = nil
+        instructions: String? = nil,
+        visualTheme: String? = nil
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let query: String
             let orientation: String
             let style: String?
+            let visualTheme: String?
             let actionItemId: String?
             let instructions: String?
             let accessToken: String?
         }
         struct Res: Decodable { let report: WhitePaperReport }
-        let trimmedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = try JSONEncoder().encode(
             Req(
                 query: query,
                 orientation: orientation.rawValue,
                 style: style?.rawValue,
+                visualTheme: cleanOptionalString(visualTheme),
                 actionItemId: actionItemId,
-                instructions: (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil,
+                instructions: cleanOptionalString(instructions),
                 accessToken: sanitizedGoogleAccessToken
             )
         )
@@ -740,17 +779,23 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: Res.self).report
     }
 
-    /// Surgically refines an existing Infographic in-place from voice/text instructions.
+    /// Surgically refines an existing Infographic in-place (or into a new gallery variant) from voice/text instructions.
     public func refineWhitePaperInfographic(
         reportId: String,
         instructions: String,
         orientation: InfographicOrientation? = nil,
-        style: ReportStyle? = nil
+        style: ReportStyle? = nil,
+        visualTheme: String? = nil,
+        sourceVariantId: String? = nil,
+        createNewVariant: Bool? = nil
     ) async throws -> WhitePaperReport {
         struct Req: Encodable {
             let instructions: String
             let orientation: String?
             let style: String?
+            let visualTheme: String?
+            let sourceVariantId: String?
+            let createNewVariant: Bool?
             let accessToken: String?
         }
         struct Res: Decodable { let report: WhitePaperReport }
@@ -759,6 +804,9 @@ public struct MeekerAPIClient: Sendable {
                 instructions: instructions,
                 orientation: orientation?.rawValue,
                 style: style?.rawValue,
+                visualTheme: cleanOptionalString(visualTheme),
+                sourceVariantId: cleanOptionalString(sourceVariantId),
+                createNewVariant: createNewVariant,
                 accessToken: sanitizedGoogleAccessToken
             )
         )
@@ -771,12 +819,35 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: Res.self).report
     }
 
+    /// Deletes a specific infographic gallery variant from a report and returns the updated `WhitePaperReport`.
+    public func deleteInfographicVariant(
+        reportId: String,
+        variantId: String
+    ) async throws -> WhitePaperReport {
+        struct Res: Decodable {
+            let ok: Bool?
+            let report: WhitePaperReport
+        }
+        let req = try makeRequest(
+            path: "/api/research/reports/\(encodePathSegment(reportId))/infographic/variants/\(encodePathSegment(variantId))",
+            method: "DELETE",
+            timeout: 30
+        )
+        return try await perform(req, as: Res.self).report
+    }
+
     /// Fetches the rendered infographic image binary (PNG/JPEG/WebP) with standard authenticated headers.
+    /// Pass `assetId` to retrieve a specific multi-variant infographic image from the gallery.
     public func fetchWhitePaperInfographicImage(
-        reportId: String
+        reportId: String,
+        assetId: String? = nil
     ) async throws -> (data: Data, mimeType: String) {
+        var path = "/api/research/reports/\(encodePathSegment(reportId))/infographic/image"
+        if let cleanAssetId = cleanOptionalString(assetId) {
+            path += "?assetId=\(encodeQueryValue(cleanAssetId))"
+        }
         var req = try makeRequest(
-            path: "/api/research/reports/\(encodePathSegment(reportId))/infographic/image",
+            path: path,
             timeout: 60
         )
         req.setValue("image/*, application/json", forHTTPHeaderField: "Accept")
@@ -800,6 +871,14 @@ public struct MeekerAPIClient: Sendable {
             .first
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "image/png"
         return (data: data, mimeType: mime.isEmpty ? "image/png" : mime)
+    }
+
+    /// Convenience alias for `fetchWhitePaperInfographicImage(reportId:assetId:)`.
+    public func fetchInfographicImageData(
+        reportId: String,
+        assetId: String? = nil
+    ) async throws -> (data: Data, mimeType: String) {
+        try await fetchWhitePaperInfographicImage(reportId: reportId, assetId: assetId)
     }
 
     /// Surgically refines an existing Google Sheet in-place from voice/text instructions.

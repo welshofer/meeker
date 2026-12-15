@@ -126,6 +126,499 @@ public enum ReportStyle: String, Codable, CaseIterable, Sendable, Identifiable {
     }
 }
 
+// MARK: - Curated Visual Themes (v2.4.0)
+
+public enum VisualThemeCategory: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case executive
+    case editorial
+    case technical
+    case illustrated
+    case dark
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .executive: return "Executive"
+        case .editorial: return "Editorial"
+        case .technical: return "Data & Tech"
+        case .illustrated: return "Illustrated"
+        case .dark: return "Dark & Bold"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .executive: return "briefcase.fill"
+        case .editorial: return "newspaper.fill"
+        case .technical: return "chart.xyaxis.line"
+        case .illustrated: return "paintpalette.fill"
+        case .dark: return "moon.stars.fill"
+        }
+    }
+}
+
+public struct VisualThemePreset: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var shortName: String
+    public var category: VisualThemeCategory
+    public var tagline: String
+    public var isDark: Bool
+    public var baseStyle: ReportStyle
+    public var canvasBgHex: String
+    public var surfaceBgHex: String
+    public var darkBgHex: String
+    public var accentHex: String
+    public var secondaryHex: String
+    public var iconName: String
+
+    public init(
+        id: String,
+        name: String,
+        shortName: String,
+        category: VisualThemeCategory,
+        tagline: String,
+        isDark: Bool,
+        baseStyle: ReportStyle,
+        canvasBgHex: String,
+        surfaceBgHex: String,
+        darkBgHex: String,
+        accentHex: String,
+        secondaryHex: String,
+        iconName: String
+    ) {
+        self.id = id
+        self.name = name
+        self.shortName = shortName
+        self.category = category
+        self.tagline = tagline
+        self.isDark = isDark
+        self.baseStyle = baseStyle
+        self.canvasBgHex = canvasBgHex
+        self.surfaceBgHex = surfaceBgHex
+        self.darkBgHex = darkBgHex
+        self.accentHex = accentHex
+        self.secondaryHex = secondaryHex
+        self.iconName = iconName
+    }
+
+    public static let all: [VisualThemePreset] = [
+        // 1. Executive & Boardroom
+        VisualThemePreset(
+            id: "executive_summary",
+            name: "Executive Summary",
+            shortName: "Executive",
+            category: .executive,
+            tagline: "Crisp boardroom hierarchy with deep navy authority and ice-blue KPI highlights.",
+            isDark: false,
+            baseStyle: .consulting,
+            canvasBgHex: "#FFFFFF",
+            surfaceBgHex: "#F1F5F9",
+            darkBgHex: "#0F2942",
+            accentHex: "#0F2942",
+            secondaryHex: "#0284C7",
+            iconName: "briefcase.fill"
+        ),
+        VisualThemePreset(
+            id: "xsf_blueprint",
+            name: "Architectural White",
+            shortName: "Architectural",
+            category: .executive,
+            tagline: "Luxury off-white paper, expansive negative space, and architectural precision.",
+            isDark: false,
+            baseStyle: .minimalist,
+            canvasBgHex: "#FAF9F6",
+            surfaceBgHex: "#F2EFE9",
+            darkBgHex: "#18181B",
+            accentHex: "#1E3A5F",
+            secondaryHex: "#B45309",
+            iconName: "square.grid.3x3.topleft.filled"
+        ),
+        VisualThemePreset(
+            id: "aurora_indigo",
+            name: "Aurora Indigo",
+            shortName: "Aurora",
+            category: .executive,
+            tagline: "Fintech clarity with deep navy ink and electric violet signal accents.",
+            isDark: false,
+            baseStyle: .consulting,
+            canvasBgHex: "#FFFFFF",
+            surfaceBgHex: "#F5F3FF",
+            darkBgHex: "#1C1E54",
+            accentHex: "#533AFD",
+            secondaryHex: "#0D253D",
+            iconName: "sparkles"
+        ),
+        VisualThemePreset(
+            id: "carbon_mono",
+            name: "Carbon Mono",
+            shortName: "Carbon",
+            category: .executive,
+            tagline: "Stark monochrome developer polish with a single electric-blue signal.",
+            isDark: false,
+            baseStyle: .minimalist,
+            canvasBgHex: "#FAFAFA",
+            surfaceBgHex: "#F4F4F5",
+            darkBgHex: "#171717",
+            accentHex: "#171717",
+            secondaryHex: "#0070F3",
+            iconName: "square.stack.3d.up.fill"
+        ),
+
+        // 2. Editorial & Print
+        VisualThemePreset(
+            id: "editorial_magazine",
+            name: "Editorial Magazine",
+            shortName: "Editorial",
+            category: .editorial,
+            tagline: "Warm cream newsprint, classic serif authority, burnished amber and teal.",
+            isDark: false,
+            baseStyle: .editorial,
+            canvasBgHex: "#FAF7F2",
+            surfaceBgHex: "#F3EDE2",
+            darkBgHex: "#292524",
+            accentHex: "#B45309",
+            secondaryHex: "#0F766E",
+            iconName: "newspaper.fill"
+        ),
+        VisualThemePreset(
+            id: "swiss_modernism",
+            name: "Swiss Modernism",
+            shortName: "Swiss",
+            category: .editorial,
+            tagline: "International Typographic Style: stark grids, bold grotesque type, primary red.",
+            isDark: false,
+            baseStyle: .minimalist,
+            canvasBgHex: "#FFFFFF",
+            surfaceBgHex: "#F5F5F5",
+            darkBgHex: "#111111",
+            accentHex: "#DC2626",
+            secondaryHex: "#1D4ED8",
+            iconName: "rectangle.split.3x3"
+        ),
+        VisualThemePreset(
+            id: "illustrated_editorial",
+            name: "Illustrated Editorial",
+            shortName: "Illustrated",
+            category: .editorial,
+            tagline: "Story-driven magazine spread blending custom spot illustration with crisp copy.",
+            isDark: false,
+            baseStyle: .editorial,
+            canvasBgHex: "#FBF8F3",
+            surfaceBgHex: "#F4ECE1",
+            darkBgHex: "#1F2937",
+            accentHex: "#C2410C",
+            secondaryHex: "#0D9488",
+            iconName: "book.pages.fill"
+        ),
+        VisualThemePreset(
+            id: "mathematical_zen",
+            name: "Mathematical Zen",
+            shortName: "Zen Grid",
+            category: .editorial,
+            tagline: "Ultra-sparse golden-ratio geometry, calm organic olive, museum-catalogue poise.",
+            isDark: false,
+            baseStyle: .academic,
+            canvasBgHex: "#F8F6F1",
+            surfaceBgHex: "#EFECE4",
+            darkBgHex: "#1C1917",
+            accentHex: "#3F6212",
+            secondaryHex: "#78716C",
+            iconName: "circle.grid.cross"
+        ),
+
+        // 3. Data, Systems & Technical
+        VisualThemePreset(
+            id: "data_dashboard",
+            name: "Data Dashboard",
+            shortName: "Dashboard",
+            category: .technical,
+            tagline: "Multi-panel analytical telemetry with crisp KPI tiles, sparklines, and charts.",
+            isDark: false,
+            baseStyle: .technical,
+            canvasBgHex: "#F8FAFC",
+            surfaceBgHex: "#FFFFFF",
+            darkBgHex: "#0F172A",
+            accentHex: "#1D4ED8",
+            secondaryHex: "#0891B2",
+            iconName: "chart.xyaxis.line"
+        ),
+        VisualThemePreset(
+            id: "vintage_blueprint",
+            name: "Vintage Blueprint",
+            shortName: "Blueprint",
+            category: .technical,
+            tagline: "Cyanotype engineering drafting sheet with crisp white technical callouts.",
+            isDark: true,
+            baseStyle: .technical,
+            canvasBgHex: "#0B2545",
+            surfaceBgHex: "#13315C",
+            darkBgHex: "#061529",
+            accentHex: "#38BDF8",
+            secondaryHex: "#FDE047",
+            iconName: "ruler.fill"
+        ),
+        VisualThemePreset(
+            id: "isometric_3d",
+            name: "Isometric 3D",
+            shortName: "Isometric",
+            category: .technical,
+            tagline: "Crisp 30-degree isometric modular blocks, connected flows, and vibrant cobalt.",
+            isDark: false,
+            baseStyle: .technical,
+            canvasBgHex: "#F6F8FC",
+            surfaceBgHex: "#FFFFFF",
+            darkBgHex: "#1E1B4B",
+            accentHex: "#4F46E5",
+            secondaryHex: "#06B6D4",
+            iconName: "cube.transparent.fill"
+        ),
+        VisualThemePreset(
+            id: "compilers_canvas",
+            name: "Compiler's Canvas",
+            shortName: "IDE Dark",
+            category: .technical,
+            tagline: "Dark-mode IDE aesthetic with matte midnight panels and syntax-highlighted data.",
+            isDark: true,
+            baseStyle: .technical,
+            canvasBgHex: "#0D1117",
+            surfaceBgHex: "#161B22",
+            darkBgHex: "#010409",
+            accentHex: "#58A6FF",
+            secondaryHex: "#3FB950",
+            iconName: "chevron.left.forwardslash.chevron.right"
+        ),
+
+        // 4. Illustrated, Tactile & Artisanal
+        VisualThemePreset(
+            id: "risograph_print",
+            name: "Risograph Print",
+            shortName: "Risograph",
+            category: .illustrated,
+            tagline: "Tactile two-to-three-color spot-ink print with halftone grain and zine charm.",
+            isDark: false,
+            baseStyle: .editorial,
+            canvasBgHex: "#F7F5EE",
+            surfaceBgHex: "#EFECE1",
+            darkBgHex: "#1E293B",
+            accentHex: "#E11D48",
+            secondaryHex: "#1658B3",
+            iconName: "paintpalette.fill"
+        ),
+        VisualThemePreset(
+            id: "cypress_gouache",
+            name: "Cypress Gouache",
+            shortName: "Gouache",
+            category: .illustrated,
+            tagline: "Heritage botanical matte gouache in deep forest pine, warm cream, and gold.",
+            isDark: false,
+            baseStyle: .editorial,
+            canvasBgHex: "#F8F2DE",
+            surfaceBgHex: "#EFE7CE",
+            darkBgHex: "#143930",
+            accentHex: "#1B5E3B",
+            secondaryHex: "#B08D57",
+            iconName: "leaf.fill"
+        ),
+        VisualThemePreset(
+            id: "cut_paper_collage",
+            name: "Cut-Paper Collage",
+            shortName: "Collage",
+            category: .illustrated,
+            tagline: "Playful layered construction-paper shapes with soft shadows and bold craft.",
+            isDark: false,
+            baseStyle: .editorial,
+            canvasBgHex: "#FFFDF7",
+            surfaceBgHex: "#F5F2EA",
+            darkBgHex: "#0A1530",
+            accentHex: "#5645D4",
+            secondaryHex: "#DD5B00",
+            iconName: "scissors"
+        ),
+        VisualThemePreset(
+            id: "terracotta_linocut",
+            name: "Terracotta Linocut",
+            shortName: "Linocut",
+            category: .illustrated,
+            tagline: "Bold hand-carved relief block print with fiery terracotta and rich ink.",
+            isDark: false,
+            baseStyle: .editorial,
+            canvasBgHex: "#F9F4EC",
+            surfaceBgHex: "#EFE6D8",
+            darkBgHex: "#1C1410",
+            accentHex: "#C2410C",
+            secondaryHex: "#7C2D12",
+            iconName: "flame.fill"
+        ),
+
+        // 5. Dark, Cinematic & Bold
+        VisualThemePreset(
+            id: "eclipse_dark",
+            name: "Eclipse Dark",
+            shortName: "Eclipse",
+            category: .dark,
+            tagline: "Obsidian dark surfaces, hairline borders, and a luminous lavender-blue accent.",
+            isDark: true,
+            baseStyle: .technical,
+            canvasBgHex: "#090A0D",
+            surfaceBgHex: "#14161B",
+            darkBgHex: "#010102",
+            accentHex: "#5E6AD2",
+            secondaryHex: "#828FFF",
+            iconName: "moon.stars.fill"
+        ),
+        VisualThemePreset(
+            id: "cyber_galactic",
+            name: "Cyber-Galactic",
+            shortName: "Cyber HUD",
+            category: .dark,
+            tagline: "Futuristic glass HUD telemetry over deep indigo space with cyan-violet glow.",
+            isDark: true,
+            baseStyle: .technical,
+            canvasBgHex: "#060B19",
+            surfaceBgHex: "#0F172A",
+            darkBgHex: "#020617",
+            accentHex: "#00E5FF",
+            secondaryHex: "#A855F7",
+            iconName: "rays"
+        ),
+        VisualThemePreset(
+            id: "noir_monochrome",
+            name: "Noir Editorial",
+            shortName: "Noir",
+            category: .dark,
+            tagline: "High-contrast monochrome studio drama punctuated by one vermilion slash.",
+            isDark: true,
+            baseStyle: .minimalist,
+            canvasBgHex: "#0E0E10",
+            surfaceBgHex: "#1A1A1E",
+            darkBgHex: "#000000",
+            accentHex: "#DA291C",
+            secondaryHex: "#E5E5E5",
+            iconName: "camera.aperture"
+        ),
+        VisualThemePreset(
+            id: "vesper_luxe",
+            name: "Vesper Plum & Gold",
+            shortName: "Vesper",
+            category: .dark,
+            tagline: "Velvet aubergine dark canvas illuminated by antique gold leaf and soft lilac.",
+            isDark: true,
+            baseStyle: .editorial,
+            canvasBgHex: "#1A102B",
+            surfaceBgHex: "#26183D",
+            darkBgHex: "#110A1E",
+            accentHex: "#D4AF37",
+            secondaryHex: "#C4B5FD",
+            iconName: "crown.fill"
+        ),
+    ]
+
+    private static let byId: [String: VisualThemePreset] = Dictionary(
+        uniqueKeysWithValues: all.map { ($0.id, $0) }
+    )
+
+    private static let aliasMap: [String: String] = [
+        "executive-summary": "executive_summary",
+        "executive": "executive_summary",
+        "xsf-collective-blueprint": "xsf_blueprint",
+        "xsf": "xsf_blueprint",
+        "architectural": "xsf_blueprint",
+        "architectural-white": "xsf_blueprint",
+        "aurora": "aurora_indigo",
+        "stripe": "aurora_indigo",
+        "carbon": "carbon_mono",
+        "vercel": "carbon_mono",
+        "editorial": "editorial_magazine",
+        "magazine": "editorial_magazine",
+        "swiss-modernism": "swiss_modernism",
+        "swiss": "swiss_modernism",
+        "illustrated-editorial": "illustrated_editorial",
+        "illustrated": "illustrated_editorial",
+        "mathematical-zen": "mathematical_zen",
+        "zen": "mathematical_zen",
+        "data-dashboard": "data_dashboard",
+        "dashboard": "data_dashboard",
+        "vintage-blueprint": "vintage_blueprint",
+        "blueprint": "vintage_blueprint",
+        "isometric-3d": "isometric_3d",
+        "isometric": "isometric_3d",
+        "compilers-canvas": "compilers_canvas",
+        "compiler": "compilers_canvas",
+        "ide": "compilers_canvas",
+        "risograph": "risograph_print",
+        "riso": "risograph_print",
+        "collage": "cut_paper_collage",
+        "cut-paper-collage": "cut_paper_collage",
+        "confetti": "cut_paper_collage",
+        "cypress": "cypress_gouache",
+        "gouache": "cypress_gouache",
+        "botanical": "cypress_gouache",
+        "terracotta": "terracotta_linocut",
+        "linocut": "terracotta_linocut",
+        "woodcut": "terracotta_linocut",
+        "eclipse": "eclipse_dark",
+        "linear": "eclipse_dark",
+        "dark": "eclipse_dark",
+        "cyber-galactic": "cyber_galactic",
+        "cyber": "cyber_galactic",
+        "hud": "cyber_galactic",
+        "neon": "cyber_galactic",
+        "noir": "noir_monochrome",
+        "monochrome": "noir_monochrome",
+        "vesper": "vesper_luxe",
+        "plum": "vesper_luxe",
+        "luxe": "vesper_luxe",
+    ]
+
+    public static func themes(in category: VisualThemeCategory) -> [VisualThemePreset] {
+        all.filter { $0.category == category }
+    }
+
+    public static func find(_ id: String?) -> VisualThemePreset? {
+        guard let raw = id?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let clean = raw.lowercased()
+        if let direct = byId[clean] { return direct }
+
+        let underscored = clean.replacingOccurrences(of: #"[\s-]+"#, with: "_", options: .regularExpression)
+        if let match = byId[underscored] { return match }
+
+        let dashed = clean.replacingOccurrences(of: #"[\s_]+"#, with: "-", options: .regularExpression)
+        if let aliased = aliasMap[clean], let preset = byId[aliased] { return preset }
+        if let aliased = aliasMap[dashed], let preset = byId[aliased] { return preset }
+        if let aliased = aliasMap[underscored], let preset = byId[aliased] { return preset }
+
+        for theme in all {
+            let tName = theme.name.lowercased()
+            let tShort = theme.shortName.lowercased()
+            let tSpacedId = theme.id.replacingOccurrences(of: "_", with: " ")
+            if clean.contains(tName) || clean.contains(tShort) || clean.contains(tSpacedId) {
+                return theme
+            }
+        }
+        return nil
+    }
+
+    public static func defaultTheme(for style: ReportStyle) -> VisualThemePreset {
+        let targetId: String
+        switch style {
+        case .editorial: targetId = "editorial_magazine"
+        case .consulting: targetId = "executive_summary"
+        case .academic: targetId = "mathematical_zen"
+        case .technical: targetId = "data_dashboard"
+        case .minimalist: targetId = "swiss_modernism"
+        }
+        return byId[targetId] ?? all[0]
+    }
+
+    public static func resolve(_ id: String?, fallbackStyle: ReportStyle = .editorial) -> VisualThemePreset {
+        find(id) ?? defaultTheme(for: fallbackStyle)
+    }
+}
+
 public enum WhitePaperAssetKind: String, Codable, Hashable, Sendable {
     case cover
     case chart
@@ -556,6 +1049,224 @@ public struct WhitePaperAsset: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public struct InfographicVariant: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var assetId: String
+    public var orientation: InfographicOrientation
+    public var style: ReportStyle
+    public var visualThemeId: String
+    public var visualThemeName: String
+    public var title: String
+    public var caption: String?
+    public var driveUrl: String?
+    public var createdAt: String
+
+    public init(
+        id: String,
+        assetId: String,
+        orientation: InfographicOrientation = .portrait,
+        style: ReportStyle = .editorial,
+        visualThemeId: String,
+        visualThemeName: String,
+        title: String,
+        caption: String? = nil,
+        driveUrl: String? = nil,
+        createdAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.assetId = assetId
+        self.orientation = orientation
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.title = title
+        self.caption = caption
+        self.driveUrl = driveUrl
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, assetId, orientation, style, visualThemeId, visualThemeName, title, caption, driveUrl, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedAssetId = (try? c.decodeIfPresent(String.self, forKey: .assetId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedAssetId = (decodedAssetId?.isEmpty == false) ? decodedAssetId! : "infographic-main"
+        let decodedId = (try? c.decodeIfPresent(String.self, forKey: .id))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = (decodedId?.isEmpty == false) ? decodedId! : resolvedAssetId
+        self.assetId = resolvedAssetId
+        self.orientation = (try? c.decodeIfPresent(InfographicOrientation.self, forKey: .orientation)) ?? .portrait
+        let resolvedStyle = (try? c.decodeIfPresent(ReportStyle.self, forKey: .style)) ?? .editorial
+        self.style = resolvedStyle
+        let rawThemeId = (try? c.decodeIfPresent(String.self, forKey: .visualThemeId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTheme = VisualThemePreset.resolve(rawThemeId, fallbackStyle: resolvedStyle)
+        self.visualThemeId = (rawThemeId?.isEmpty == false) ? rawThemeId! : resolvedTheme.id
+        let rawThemeName = (try? c.decodeIfPresent(String.self, forKey: .visualThemeName))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.visualThemeName = (rawThemeName?.isEmpty == false) ? rawThemeName! : resolvedTheme.name
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = (rawTitle?.isEmpty == false) ? rawTitle! : "Infographic"
+        self.caption = try? c.decodeIfPresent(String.self, forKey: .caption)
+        self.driveUrl = try? c.decodeIfPresent(String.self, forKey: .driveUrl)
+        self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
+    }
+
+    public var visualTheme: VisualThemePreset {
+        VisualThemePreset.resolve(visualThemeId, fallbackStyle: style)
+    }
+}
+
+public struct SlidesVariant: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var slidesId: String
+    public var slidesUrl: String
+    public var folderUrl: String?
+    public var title: String
+    public var style: ReportStyle
+    public var visualThemeId: String
+    public var visualThemeName: String
+    public var deckMode: SlideDeckMode
+    public var slideCount: Int?
+    public var narrativeArcName: String?
+    public var createdAt: String
+
+    public init(
+        id: String,
+        slidesId: String,
+        slidesUrl: String,
+        folderUrl: String? = nil,
+        title: String,
+        style: ReportStyle = .editorial,
+        visualThemeId: String,
+        visualThemeName: String,
+        deckMode: SlideDeckMode = .strategy,
+        slideCount: Int? = nil,
+        narrativeArcName: String? = nil,
+        createdAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.slidesId = slidesId
+        self.slidesUrl = slidesUrl
+        self.folderUrl = folderUrl
+        self.title = title
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.deckMode = deckMode
+        self.slideCount = slideCount
+        self.narrativeArcName = narrativeArcName
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, slidesId, slidesUrl, folderUrl, title, style, visualThemeId, visualThemeName, deckMode, slideCount, narrativeArcName, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedSlidesId = (try? c.decodeIfPresent(String.self, forKey: .slidesId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let decodedId = (try? c.decodeIfPresent(String.self, forKey: .id))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = (decodedId?.isEmpty == false) ? decodedId! : (decodedSlidesId.isEmpty ? UUID().uuidString : decodedSlidesId)
+        self.slidesId = decodedSlidesId
+        self.slidesUrl = (try? c.decodeIfPresent(String.self, forKey: .slidesUrl)) ?? ""
+        self.folderUrl = try? c.decodeIfPresent(String.self, forKey: .folderUrl)
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = (rawTitle?.isEmpty == false) ? rawTitle! : "Presentation"
+        let resolvedStyle = (try? c.decodeIfPresent(ReportStyle.self, forKey: .style)) ?? .editorial
+        self.style = resolvedStyle
+        let rawThemeId = (try? c.decodeIfPresent(String.self, forKey: .visualThemeId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTheme = VisualThemePreset.resolve(rawThemeId, fallbackStyle: resolvedStyle)
+        self.visualThemeId = (rawThemeId?.isEmpty == false) ? rawThemeId! : resolvedTheme.id
+        let rawThemeName = (try? c.decodeIfPresent(String.self, forKey: .visualThemeName))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.visualThemeName = (rawThemeName?.isEmpty == false) ? rawThemeName! : resolvedTheme.name
+        self.deckMode = (try? c.decodeIfPresent(SlideDeckMode.self, forKey: .deckMode)) ?? .strategy
+        self.slideCount = try? c.decodeIfPresent(Int.self, forKey: .slideCount)
+        self.narrativeArcName = try? c.decodeIfPresent(String.self, forKey: .narrativeArcName)
+        self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
+    }
+
+    public var visualTheme: VisualThemePreset {
+        VisualThemePreset.resolve(visualThemeId, fallbackStyle: style)
+    }
+}
+
+public struct GoogleDocVariant: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var docId: String
+    public var docUrl: String
+    public var folderUrl: String?
+    public var title: String
+    public var style: ReportStyle
+    public var visualThemeId: String
+    public var visualThemeName: String
+    public var createdAt: String
+
+    public init(
+        id: String,
+        docId: String,
+        docUrl: String,
+        folderUrl: String? = nil,
+        title: String,
+        style: ReportStyle = .editorial,
+        visualThemeId: String,
+        visualThemeName: String,
+        createdAt: String = DateFormatting.isoString()
+    ) {
+        self.id = id
+        self.docId = docId
+        self.docUrl = docUrl
+        self.folderUrl = folderUrl
+        self.title = title
+        self.style = style
+        self.visualThemeId = visualThemeId
+        self.visualThemeName = visualThemeName
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, docId, docUrl, folderUrl, title, style, visualThemeId, visualThemeName, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedDocId = (try? c.decodeIfPresent(String.self, forKey: .docId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let decodedId = (try? c.decodeIfPresent(String.self, forKey: .id))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = (decodedId?.isEmpty == false) ? decodedId! : (decodedDocId.isEmpty ? UUID().uuidString : decodedDocId)
+        self.docId = decodedDocId
+        self.docUrl = (try? c.decodeIfPresent(String.self, forKey: .docUrl)) ?? ""
+        self.folderUrl = try? c.decodeIfPresent(String.self, forKey: .folderUrl)
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = (rawTitle?.isEmpty == false) ? rawTitle! : "Google Doc"
+        let resolvedStyle = (try? c.decodeIfPresent(ReportStyle.self, forKey: .style)) ?? .editorial
+        self.style = resolvedStyle
+        let rawThemeId = (try? c.decodeIfPresent(String.self, forKey: .visualThemeId))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTheme = VisualThemePreset.resolve(rawThemeId, fallbackStyle: resolvedStyle)
+        self.visualThemeId = (rawThemeId?.isEmpty == false) ? rawThemeId! : resolvedTheme.id
+        let rawThemeName = (try? c.decodeIfPresent(String.self, forKey: .visualThemeName))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.visualThemeName = (rawThemeName?.isEmpty == false) ? rawThemeName! : resolvedTheme.name
+        self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? DateFormatting.isoString()
+    }
+
+    public var visualTheme: VisualThemePreset {
+        VisualThemePreset.resolve(visualThemeId, fallbackStyle: style)
+    }
+}
+
 public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var userId: String
@@ -580,6 +1291,8 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var estimatedReadMinutes: Int
     public var googleDocId: String?
     public var googleDocUrl: String?
+    public var googleDocThemeId: String?
+    public var googleDocVariants: [GoogleDocVariant]?
     public var googleDriveFolderUrl: String?
     public var exportedToDriveAt: String?
     public var googleSlidesId: String?
@@ -587,6 +1300,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var googleSlidesFolderUrl: String?
     public var googleSlidesTitle: String?
     public var googleSlidesStyle: ReportStyle?
+    public var googleSlidesThemeId: String?
     public var googleSlidesMode: SlideDeckMode?
     public var googleSlidesCount: Int?
     public var googleSlidesVisualCount: Int?
@@ -595,6 +1309,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var googleSlidesProgress: Int?
     public var googleSlidesStage: String?
     public var googleSlidesError: String?
+    public var slidesVariants: [SlidesVariant]?
     public var narrativeArcName: String?
     public var narrativeArcReasoning: String?
     public var editorialScoreSummary: String?
@@ -615,11 +1330,13 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var infographicStage: String?
     public var infographicOrientation: InfographicOrientation?
     public var infographicStyle: ReportStyle?
+    public var infographicThemeId: String?
     public var infographicAssetId: String?
     public var infographicTitle: String?
     public var infographicCaption: String?
     public var infographicDriveUrl: String?
     public var infographicError: String?
+    public var infographicVariants: [InfographicVariant]?
     public var exportedInfographicAt: String?
     public var shareToken: String?
     public var shareUrl: String?
@@ -665,6 +1382,8 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         estimatedReadMinutes: Int = 1,
         googleDocId: String? = nil,
         googleDocUrl: String? = nil,
+        googleDocThemeId: String? = nil,
+        googleDocVariants: [GoogleDocVariant]? = nil,
         googleDriveFolderUrl: String? = nil,
         exportedToDriveAt: String? = nil,
         googleSlidesId: String? = nil,
@@ -672,6 +1391,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         googleSlidesFolderUrl: String? = nil,
         googleSlidesTitle: String? = nil,
         googleSlidesStyle: ReportStyle? = nil,
+        googleSlidesThemeId: String? = nil,
         googleSlidesMode: SlideDeckMode? = nil,
         googleSlidesCount: Int? = nil,
         googleSlidesVisualCount: Int? = nil,
@@ -680,6 +1400,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         googleSlidesProgress: Int? = nil,
         googleSlidesStage: String? = nil,
         googleSlidesError: String? = nil,
+        slidesVariants: [SlidesVariant]? = nil,
         narrativeArcName: String? = nil,
         narrativeArcReasoning: String? = nil,
         editorialScoreSummary: String? = nil,
@@ -700,11 +1421,13 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         infographicStage: String? = nil,
         infographicOrientation: InfographicOrientation? = nil,
         infographicStyle: ReportStyle? = nil,
+        infographicThemeId: String? = nil,
         infographicAssetId: String? = nil,
         infographicTitle: String? = nil,
         infographicCaption: String? = nil,
         infographicDriveUrl: String? = nil,
         infographicError: String? = nil,
+        infographicVariants: [InfographicVariant]? = nil,
         exportedInfographicAt: String? = nil,
         shareToken: String? = nil,
         shareUrl: String? = nil,
@@ -749,6 +1472,8 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.estimatedReadMinutes = estimatedReadMinutes
         self.googleDocId = googleDocId
         self.googleDocUrl = googleDocUrl
+        self.googleDocThemeId = googleDocThemeId
+        self.googleDocVariants = googleDocVariants
         self.googleDriveFolderUrl = googleDriveFolderUrl
         self.exportedToDriveAt = exportedToDriveAt
         self.googleSlidesId = googleSlidesId
@@ -756,6 +1481,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.googleSlidesFolderUrl = googleSlidesFolderUrl
         self.googleSlidesTitle = googleSlidesTitle
         self.googleSlidesStyle = googleSlidesStyle
+        self.googleSlidesThemeId = googleSlidesThemeId
         self.googleSlidesMode = googleSlidesMode
         self.googleSlidesCount = googleSlidesCount
         self.googleSlidesVisualCount = googleSlidesVisualCount
@@ -764,6 +1490,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.googleSlidesProgress = googleSlidesProgress
         self.googleSlidesStage = googleSlidesStage
         self.googleSlidesError = googleSlidesError
+        self.slidesVariants = slidesVariants
         self.narrativeArcName = narrativeArcName
         self.narrativeArcReasoning = narrativeArcReasoning
         self.editorialScoreSummary = editorialScoreSummary
@@ -784,11 +1511,13 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.infographicStage = infographicStage
         self.infographicOrientation = infographicOrientation
         self.infographicStyle = infographicStyle
+        self.infographicThemeId = infographicThemeId
         self.infographicAssetId = infographicAssetId
         self.infographicTitle = infographicTitle
         self.infographicCaption = infographicCaption
         self.infographicDriveUrl = infographicDriveUrl
         self.infographicError = infographicError
+        self.infographicVariants = infographicVariants
         self.exportedInfographicAt = exportedInfographicAt
         self.shareToken = shareToken
         self.shareUrl = shareUrl
@@ -828,7 +1557,10 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var hasCompletedGoogleSlides: Bool {
-        googleSlidesStatus == .completed && (googleSlidesUrl?.isEmpty == false)
+        guard googleSlidesStatus == .completed else { return false }
+        if let url = googleSlidesUrl, !url.isEmpty { return true }
+        if let variants = slidesVariants, !variants.isEmpty { return true }
+        return false
     }
 
     public var isGeneratingGoogleSlides: Bool {
@@ -836,7 +1568,9 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var hasCompletedGoogleSheet: Bool {
-        googleSheetStatus == .completed && (googleSheetUrl?.isEmpty == false)
+        guard googleSheetStatus == .completed else { return false }
+        if let url = googleSheetUrl, !url.isEmpty { return true }
+        return false
     }
 
     public var isGeneratingGoogleSheet: Bool {
@@ -844,11 +1578,92 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var hasCompletedInfographic: Bool {
-        infographicStatus == .completed && (infographicAssetId?.isEmpty == false)
+        guard infographicStatus == .completed else { return false }
+        if let assetId = infographicAssetId, !assetId.isEmpty { return true }
+        if let variants = infographicVariants, !variants.isEmpty { return true }
+        return false
     }
 
     public var isGeneratingInfographic: Bool {
         infographicStatus?.isInProgress == true
+    }
+
+    public var resolvedInfographicVariants: [InfographicVariant] {
+        if let variants = infographicVariants, !variants.isEmpty {
+            return variants
+        }
+        guard infographicStatus == .completed else { return [] }
+        let assetId = (infographicAssetId?.isEmpty == false) ? infographicAssetId! : "infographic-main"
+        let resolvedStyle = infographicStyle ?? style
+        let theme = VisualThemePreset.resolve(infographicThemeId, fallbackStyle: resolvedStyle)
+        let resolvedTitle = (infographicTitle?.isEmpty == false) ? infographicTitle! : title
+        return [
+            InfographicVariant(
+                id: assetId,
+                assetId: assetId,
+                orientation: infographicOrientation ?? .portrait,
+                style: resolvedStyle,
+                visualThemeId: theme.id,
+                visualThemeName: theme.name,
+                title: resolvedTitle,
+                caption: infographicCaption,
+                driveUrl: infographicDriveUrl,
+                createdAt: exportedInfographicAt ?? updatedAt
+            )
+        ]
+    }
+
+    public var resolvedSlidesVariants: [SlidesVariant] {
+        if let variants = slidesVariants, !variants.isEmpty {
+            return variants
+        }
+        guard let url = googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty else {
+            return []
+        }
+        let slidesId = (googleSlidesId?.isEmpty == false) ? googleSlidesId! : "slides-legacy"
+        let resolvedStyle = googleSlidesStyle ?? style
+        let theme = VisualThemePreset.resolve(googleSlidesThemeId, fallbackStyle: resolvedStyle)
+        let resolvedTitle = (googleSlidesTitle?.isEmpty == false) ? googleSlidesTitle! : title
+        return [
+            SlidesVariant(
+                id: slidesId,
+                slidesId: slidesId,
+                slidesUrl: url,
+                folderUrl: googleSlidesFolderUrl,
+                title: resolvedTitle,
+                style: resolvedStyle,
+                visualThemeId: theme.id,
+                visualThemeName: theme.name,
+                deckMode: googleSlidesMode ?? .strategy,
+                slideCount: googleSlidesCount,
+                narrativeArcName: narrativeArcName,
+                createdAt: exportedToSlidesAt ?? updatedAt
+            )
+        ]
+    }
+
+    public var resolvedGoogleDocVariants: [GoogleDocVariant] {
+        if let variants = googleDocVariants, !variants.isEmpty {
+            return variants
+        }
+        guard let url = googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty else {
+            return []
+        }
+        let docId = (googleDocId?.isEmpty == false) ? googleDocId! : "doc-legacy"
+        let theme = VisualThemePreset.resolve(googleDocThemeId, fallbackStyle: style)
+        return [
+            GoogleDocVariant(
+                id: docId,
+                docId: docId,
+                docUrl: url,
+                folderUrl: googleDriveFolderUrl,
+                title: title,
+                style: style,
+                visualThemeId: theme.id,
+                visualThemeName: theme.name,
+                createdAt: exportedToDriveAt ?? updatedAt
+            )
+        ]
     }
 
     public var formattedFullAudioDuration: String? {
@@ -1116,6 +1931,9 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
     public var infographicProgress: Int?
     public var infographicOrientation: InfographicOrientation?
     public var infographicDriveUrl: String?
+    public var infographicVariantCount: Int?
+    public var slidesVariantCount: Int?
+    public var googleDocVariantCount: Int?
     public var requestedArtifact: RequestedArtifactKind?
     public var requestedSlideCount: Int?
     public var requestedInfographicOrientation: InfographicOrientation?
@@ -1180,6 +1998,9 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         infographicProgress: Int? = nil,
         infographicOrientation: InfographicOrientation? = nil,
         infographicDriveUrl: String? = nil,
+        infographicVariantCount: Int? = nil,
+        slidesVariantCount: Int? = nil,
+        googleDocVariantCount: Int? = nil,
         requestedArtifact: RequestedArtifactKind? = nil,
         requestedSlideCount: Int? = nil,
         requestedInfographicOrientation: InfographicOrientation? = nil,
@@ -1243,6 +2064,9 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         self.infographicProgress = infographicProgress
         self.infographicOrientation = infographicOrientation
         self.infographicDriveUrl = infographicDriveUrl
+        self.infographicVariantCount = infographicVariantCount
+        self.slidesVariantCount = slidesVariantCount
+        self.googleDocVariantCount = googleDocVariantCount
         self.requestedArtifact = requestedArtifact
         self.requestedSlideCount = requestedSlideCount
         self.requestedInfographicOrientation = requestedInfographicOrientation
@@ -1374,6 +2198,10 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
                 self.googleSlidesCount = count
             }
         }
+        let slidesVarCount = report.resolvedSlidesVariants.count
+        if slidesVarCount > 0 {
+            self.slidesVariantCount = slidesVarCount
+        }
 
         if let sheetStatus = report.googleSheetStatus {
             self.googleSheetStatus = sheetStatus
@@ -1402,11 +2230,19 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
                 self.infographicDriveUrl = driveUrl
             }
         }
+        let infoVarCount = report.resolvedInfographicVariants.count
+        if infoVarCount > 0 {
+            self.infographicVariantCount = infoVarCount
+        }
 
         guard !isStandaloneBrief else { return }
 
         if let docUrl = report.googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !docUrl.isEmpty {
             self.googleDocUrl = docUrl
+        }
+        let docVarCount = report.resolvedGoogleDocVariants.count
+        if docVarCount > 0 {
+            self.googleDocVariantCount = docVarCount
         }
         if let audioStatus = report.fullAudioStatus {
             self.fullAudioStatus = audioStatus
@@ -1441,6 +2277,9 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         infographicProgress = nil
         infographicOrientation = nil
         infographicDriveUrl = nil
+        infographicVariantCount = nil
+        slidesVariantCount = nil
+        googleDocVariantCount = nil
         fullAudioStatus = nil
         fullAudioProgress = nil
         fullAudioDurationSeconds = nil
@@ -1469,6 +2308,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var googleSlidesStatus: WhitePaperSlidesStatus?
     public var googleSlidesProgress: Int?
     public var googleSlidesCount: Int?
+    public var slidesVariantCount: Int?
     public var googleSheetUrl: String?
     public var googleSheetStatus: WhitePaperSheetStatus?
     public var googleSheetProgress: Int?
@@ -1478,7 +2318,9 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
     public var infographicOrientation: InfographicOrientation?
     public var infographicDriveUrl: String?
     public var infographicReportId: String?
+    public var infographicVariantCount: Int?
     public var googleDocUrl: String?
+    public var googleDocVariantCount: Int?
     public var fullAudioStatus: WhitePaperAudioStatus?
     public var fullAudioProgress: Int?
     public var fullAudioDurationSeconds: Int?
@@ -1490,6 +2332,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         googleSlidesStatus: WhitePaperSlidesStatus? = nil,
         googleSlidesProgress: Int? = nil,
         googleSlidesCount: Int? = nil,
+        slidesVariantCount: Int? = nil,
         googleSheetUrl: String? = nil,
         googleSheetStatus: WhitePaperSheetStatus? = nil,
         googleSheetProgress: Int? = nil,
@@ -1499,7 +2342,9 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         infographicOrientation: InfographicOrientation? = nil,
         infographicDriveUrl: String? = nil,
         infographicReportId: String? = nil,
+        infographicVariantCount: Int? = nil,
         googleDocUrl: String? = nil,
+        googleDocVariantCount: Int? = nil,
         fullAudioStatus: WhitePaperAudioStatus? = nil,
         fullAudioProgress: Int? = nil,
         fullAudioDurationSeconds: Int? = nil,
@@ -1510,6 +2355,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.googleSlidesStatus = googleSlidesStatus
         self.googleSlidesProgress = googleSlidesProgress
         self.googleSlidesCount = googleSlidesCount
+        self.slidesVariantCount = slidesVariantCount
         self.googleSheetUrl = googleSheetUrl
         self.googleSheetStatus = googleSheetStatus
         self.googleSheetProgress = googleSheetProgress
@@ -1519,7 +2365,9 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         self.infographicOrientation = infographicOrientation
         self.infographicDriveUrl = infographicDriveUrl
         self.infographicReportId = infographicReportId
+        self.infographicVariantCount = infographicVariantCount
         self.googleDocUrl = googleDocUrl
+        self.googleDocVariantCount = googleDocVariantCount
         self.fullAudioStatus = fullAudioStatus
         self.fullAudioProgress = fullAudioProgress
         self.fullAudioDurationSeconds = fullAudioDurationSeconds
@@ -1612,16 +2460,20 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         let slidesStatus: WhitePaperSlidesStatus?
         let slidesProgress: Int?
         let slidesCount: Int?
+        let slidesVarCount: Int?
         if let src = slidesSourceReport {
             slidesUrl = src.googleSlidesUrl
             slidesStatus = src.googleSlidesStatus
             slidesProgress = src.googleSlidesProgress
             slidesCount = src.googleSlidesCount
+            let resolvedCount = src.resolvedSlidesVariants.count
+            slidesVarCount = resolvedCount > 0 ? resolvedCount : item.slidesVariantCount
         } else {
             slidesUrl = item.googleSlidesUrl
             slidesStatus = item.googleSlidesStatus
             slidesProgress = item.googleSlidesProgress
             slidesCount = item.googleSlidesCount
+            slidesVarCount = item.slidesVariantCount
         }
 
         let sheetSourceReport: WhitePaperReport? = {
@@ -1673,29 +2525,40 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         let infoOrientation: InfographicOrientation?
         let infoDriveUrl: String?
         let infoReportId: String?
+        let infoVarCount: Int?
         if let src = infographicSourceReport {
             infoStatus = src.infographicStatus
             infoProgress = src.infographicProgress
             infoOrientation = src.infographicOrientation
             infoDriveUrl = src.infographicDriveUrl
             infoReportId = src.id
+            let resolvedCount = src.resolvedInfographicVariants.count
+            infoVarCount = resolvedCount > 0 ? resolvedCount : item.infographicVariantCount
         } else if item.isGeneratingInfographic || item.hasCompletedInfographic {
             infoStatus = item.infographicStatus
             infoProgress = item.infographicProgress
             infoOrientation = item.infographicOrientation
             infoDriveUrl = item.infographicDriveUrl
             infoReportId = primaryReport?.id ?? briefInfographicReport?.id ?? item.whitePaperId
+            infoVarCount = item.infographicVariantCount
         } else {
             infoStatus = nil
             infoProgress = nil
             infoOrientation = nil
             infoDriveUrl = nil
             infoReportId = nil
+            infoVarCount = nil
         }
 
         let docUrl = [primaryReport?.googleDocUrl, briefSlidesReport?.googleDocUrl, item.googleDocUrl]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
+
+        let docVarCount: Int? = {
+            if let c = primaryReport?.resolvedGoogleDocVariants.count, c > 0 { return c }
+            if let c = briefSlidesReport?.resolvedGoogleDocVariants.count, c > 0 { return c }
+            return item.googleDocVariantCount
+        }()
 
         let audioStatus: WhitePaperAudioStatus?
         let audioProgress: Int?
@@ -1728,6 +2591,7 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             googleSlidesStatus: slidesStatus,
             googleSlidesProgress: slidesProgress,
             googleSlidesCount: slidesCount,
+            slidesVariantCount: slidesVarCount,
             googleSheetUrl: sheetUrl,
             googleSheetStatus: sheetStatus,
             googleSheetProgress: sheetProgress,
@@ -1737,7 +2601,9 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
             infographicOrientation: infoOrientation,
             infographicDriveUrl: infoDriveUrl,
             infographicReportId: infoReportId,
+            infographicVariantCount: infoVarCount,
             googleDocUrl: docUrl,
+            googleDocVariantCount: docVarCount,
             fullAudioStatus: audioStatus,
             fullAudioProgress: audioProgress,
             fullAudioDurationSeconds: audioDuration,
@@ -2120,6 +2986,9 @@ public struct UserPreferences: Codable, Hashable, Sendable {
     public var reportStyle: ReportStyle
     public var editorialVoice: EditorialVoice
     public var defaultInfographicOrientation: InfographicOrientation
+    public var defaultInfographicThemeId: String?
+    public var defaultSlidesThemeId: String?
+    public var defaultDocThemeId: String?
     public var timeZone: String
     public var updatedAt: String
 
@@ -2143,6 +3012,9 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         reportStyle: ReportStyle = .editorial,
         editorialVoice: EditorialVoice = .briefer,
         defaultInfographicOrientation: InfographicOrientation = .portrait,
+        defaultInfographicThemeId: String? = nil,
+        defaultSlidesThemeId: String? = nil,
+        defaultDocThemeId: String? = nil,
         timeZone: String = TimeZone.current.identifier,
         updatedAt: String = ISO8601DateFormatter().string(from: Date())
     ) {
@@ -2165,12 +3037,15 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.reportStyle = reportStyle
         self.editorialVoice = editorialVoice
         self.defaultInfographicOrientation = defaultInfographicOrientation
+        self.defaultInfographicThemeId = defaultInfographicThemeId
+        self.defaultSlidesThemeId = defaultSlidesThemeId
+        self.defaultDocThemeId = defaultDocThemeId
         self.timeZone = timeZone
         self.updatedAt = updatedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, morningBriefingEnabled, morningBriefingHour, morningBriefingMinute, brandKit, voiceName, liveThinkingLevel, reportStyle, editorialVoice, defaultInfographicOrientation, timeZone, updatedAt
+        case autonomyMode, allowUncertain, enableDiarization, maxSpeakers, syncAppleCalendar, syncAppleReminders, appleRemindersDefaultListId, showAppleRemindersInToday, enableHaptics, enableCompletionNotifications, morningBriefingEnabled, morningBriefingHour, morningBriefingMinute, brandKit, voiceName, liveThinkingLevel, reportStyle, editorialVoice, defaultInfographicOrientation, defaultInfographicThemeId, defaultSlidesThemeId, defaultDocThemeId, timeZone, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -2194,6 +3069,9 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.reportStyle = try c.decodeIfPresent(ReportStyle.self, forKey: .reportStyle) ?? .editorial
         self.editorialVoice = try c.decodeIfPresent(EditorialVoice.self, forKey: .editorialVoice) ?? .briefer
         self.defaultInfographicOrientation = try c.decodeIfPresent(InfographicOrientation.self, forKey: .defaultInfographicOrientation) ?? .portrait
+        self.defaultInfographicThemeId = try c.decodeIfPresent(String.self, forKey: .defaultInfographicThemeId)
+        self.defaultSlidesThemeId = try c.decodeIfPresent(String.self, forKey: .defaultSlidesThemeId)
+        self.defaultDocThemeId = try c.decodeIfPresent(String.self, forKey: .defaultDocThemeId)
         self.timeZone = try c.decodeIfPresent(String.self, forKey: .timeZone) ?? TimeZone.current.identifier
         self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ISO8601DateFormatter().string(from: Date())
     }

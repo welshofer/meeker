@@ -7,6 +7,7 @@ export type EditorialVoice = "briefer" | "operator" | "analyst" | "scholar" | "n
 export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
 export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic";
 export type InfographicOrientation = "portrait" | "landscape";
+export type VisualThemeCategory = "executive" | "editorial" | "technical" | "illustrated" | "dark";
 export type AudioProductionFormat = "audiobook" | "podcast";
 export type PodcastStyle =
   | "educational"
@@ -163,6 +164,46 @@ export interface WhitePaperAsset {
   createdAt: string;
 }
 
+export interface InfographicVariant {
+  id: string;
+  assetId: string;
+  orientation: InfographicOrientation;
+  style: ReportStyle;
+  visualThemeId: string;
+  visualThemeName: string;
+  title: string;
+  caption?: string;
+  driveUrl?: string;
+  createdAt: string;
+}
+
+export interface SlidesVariant {
+  id: string;
+  slidesId: string;
+  slidesUrl: string;
+  folderUrl?: string;
+  title: string;
+  style: ReportStyle;
+  visualThemeId: string;
+  visualThemeName: string;
+  deckMode: SlideDeckMode;
+  slideCount?: number;
+  narrativeArcName?: string;
+  createdAt: string;
+}
+
+export interface GoogleDocVariant {
+  id: string;
+  docId: string;
+  docUrl: string;
+  folderUrl?: string;
+  title: string;
+  style: ReportStyle;
+  visualThemeId: string;
+  visualThemeName: string;
+  createdAt: string;
+}
+
 export interface WhitePaperReport {
   id: string;
   userId: string;
@@ -187,6 +228,8 @@ export interface WhitePaperReport {
   estimatedReadMinutes: number;
   googleDocId?: string;
   googleDocUrl?: string;
+  googleDocThemeId?: string;
+  googleDocVariants?: GoogleDocVariant[];
   googleDriveFolderUrl?: string;
   exportedToDriveAt?: string;
   googleSlidesId?: string;
@@ -194,6 +237,7 @@ export interface WhitePaperReport {
   googleSlidesFolderUrl?: string;
   googleSlidesTitle?: string;
   googleSlidesStyle?: ReportStyle;
+  googleSlidesThemeId?: string;
   googleSlidesMode?: SlideDeckMode;
   googleSlidesCount?: number;
   googleSlidesVisualCount?: number;
@@ -202,6 +246,7 @@ export interface WhitePaperReport {
   googleSlidesProgress?: number;
   googleSlidesStage?: string;
   googleSlidesError?: string;
+  slidesVariants?: SlidesVariant[];
   narrativeArcName?: string;
   narrativeArcReasoning?: string;
   editorialScoreSummary?: string;
@@ -222,11 +267,13 @@ export interface WhitePaperReport {
   infographicStage?: string;
   infographicOrientation?: InfographicOrientation;
   infographicStyle?: ReportStyle;
+  infographicThemeId?: string;
   infographicAssetId?: string;
   infographicTitle?: string;
   infographicCaption?: string;
   infographicDriveUrl?: string;
   infographicError?: string;
+  infographicVariants?: InfographicVariant[];
   exportedInfographicAt?: string;
   shareToken?: string;
   shareUrl?: string;
@@ -399,6 +446,9 @@ export interface ActionItemRecord {
   infographicProgress?: number;
   infographicOrientation?: InfographicOrientation;
   infographicDriveUrl?: string;
+  infographicVariantCount?: number;
+  slidesVariantCount?: number;
+  googleDocVariantCount?: number;
   requestedArtifact?: RequestedArtifactKind;
   requestedSlideCount?: number;
   requestedInfographicOrientation?: InfographicOrientation;
@@ -454,6 +504,9 @@ export interface UserPreferences {
   reportStyle?: ReportStyle;
   editorialVoice?: EditorialVoice;
   defaultInfographicOrientation?: InfographicOrientation;
+  defaultInfographicThemeId?: string;
+  defaultSlidesThemeId?: string;
+  defaultDocThemeId?: string;
   timeZone: string;
   updatedAt: string;
 }

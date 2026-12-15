@@ -3414,4 +3414,466 @@ struct MeekerCoreTests {
         #expect(runningInfographic.isAnyBackgroundJobActive)
         #expect(runningWhitePaper.isAnyBackgroundJobActive)
     }
+
+    @Test("v2.4.0 VisualThemePreset catalog exposes all 20 curated themes across 5 categories with alias resolution")
+    func v240VisualThemeCatalogAndResolution() {
+        #expect(VisualThemePreset.all.count == 20)
+        #expect(Set(VisualThemePreset.all.map(\.id)).count == 20)
+
+        // All 5 categories represented with exact display names & 4 themes each
+        #expect(VisualThemeCategory.allCases.count == 5)
+        #expect(VisualThemeCategory.executive.displayName == "Executive")
+        #expect(VisualThemeCategory.editorial.displayName == "Editorial")
+        #expect(VisualThemeCategory.technical.displayName == "Data & Tech")
+        #expect(VisualThemeCategory.illustrated.displayName == "Illustrated")
+        #expect(VisualThemeCategory.dark.displayName == "Dark & Bold")
+
+        for category in VisualThemeCategory.allCases {
+            let group = VisualThemePreset.themes(in: category)
+            #expect(group.count == 4)
+        }
+
+        // Every preset has valid #RRGGBB hexes and non-empty metadata
+        for theme in VisualThemePreset.all {
+            #expect(!theme.name.isEmpty)
+            #expect(!theme.shortName.isEmpty)
+            #expect(!theme.tagline.isEmpty)
+            #expect(!theme.iconName.isEmpty)
+            #expect(BrandKit.isValidHex(theme.canvasBgHex))
+            #expect(BrandKit.isValidHex(theme.surfaceBgHex))
+            #expect(BrandKit.isValidHex(theme.darkBgHex))
+            #expect(BrandKit.isValidHex(theme.accentHex))
+            #expect(BrandKit.isValidHex(theme.secondaryHex))
+        }
+
+        // Case-insensitive, kebab-case, space-separated, and alias lookups
+        #expect(VisualThemePreset.find("swiss_modernism")?.id == "swiss_modernism")
+        #expect(VisualThemePreset.find("SWISS-MODERNISM")?.id == "swiss_modernism")
+        #expect(VisualThemePreset.find("Isometric 3D")?.id == "isometric_3d")
+        #expect(VisualThemePreset.find("vintage blueprint")?.id == "vintage_blueprint")
+        #expect(VisualThemePreset.find("eclipse")?.id == "eclipse_dark")
+        #expect(VisualThemePreset.find("riso")?.id == "risograph_print")
+        #expect(VisualThemePreset.find("xsf-collective-blueprint")?.id == "xsf_blueprint")
+        #expect(VisualThemePreset.find("stripe")?.id == "aurora_indigo")
+        #expect(VisualThemePreset.find("unknown_nonsense") == nil)
+        #expect(VisualThemePreset.find("   ") == nil)
+        #expect(VisualThemePreset.find(nil) == nil)
+
+        // Default theme mapping for every ReportStyle
+        #expect(VisualThemePreset.defaultTheme(for: .editorial).id == "editorial_magazine")
+        #expect(VisualThemePreset.defaultTheme(for: .consulting).id == "executive_summary")
+        #expect(VisualThemePreset.defaultTheme(for: .academic).id == "mathematical_zen")
+        #expect(VisualThemePreset.defaultTheme(for: .technical).id == "data_dashboard")
+        #expect(VisualThemePreset.defaultTheme(for: .minimalist).id == "swiss_modernism")
+
+        // resolve(_:fallbackStyle:)
+        #expect(VisualThemePreset.resolve(nil, fallbackStyle: .consulting).id == "executive_summary")
+        #expect(VisualThemePreset.resolve("nonexistent", fallbackStyle: .technical).id == "data_dashboard")
+        let cyber = VisualThemePreset.resolve("cyber-galactic", fallbackStyle: .editorial)
+        #expect(cyber.id == "cyber_galactic")
+        #expect(cyber.isDark == true)
+    }
+
+    @Test("v2.4.0 Legacy WhitePaperReport JSON decodes cleanly and synthesizes single variants across Infographic, Slides, and Docs")
+    func v240LegacyReportVariantSynthesisAndPartialResilience() throws {
+        let legacyJSON = Data(#"""
+        {
+          "id": "wp_legacy_240",
+          "userId": "u1",
+          "actionItemId": "act_legacy_240",
+          "query": "Solid-State Batteries 2026",
+          "title": "Solid-State Battery Outlook",
+          "abstract": "Summary",
+          "markdown": "# Outlook\nBody text.",
+          "sources": [],
+          "assets": [],
+          "style": "consulting",
+          "engine": "vertex-adk-multi-agent",
+          "status": "completed",
+          "stageLabel": "Complete",
+          "progressPercent": 100,
+          "wordCount": 1800,
+          "estimatedReadMinutes": 7,
+          "googleDocId": "gdoc_legacy_1",
+          "googleDocUrl": "https://docs.google.com/document/d/gdoc_legacy_1/edit",
+          "googleDriveFolderUrl": "https://drive.google.com/drive/folders/fld_1",
+          "exportedToDriveAt": "2026-12-14T10:00:00Z",
+          "googleSlidesId": "gslides_legacy_1",
+          "googleSlidesUrl": "https://docs.google.com/presentation/d/gslides_legacy_1/edit",
+          "googleSlidesTitle": "Solid-State Board Deck",
+          "googleSlidesStyle": "technical",
+          "googleSlidesMode": "executive",
+          "googleSlidesCount": 10,
+          "googleSlidesStatus": "completed",
+          "narrativeArcName": "SCQA",
+          "exportedToSlidesAt": "2026-12-14T11:00:00Z",
+          "infographicStatus": "completed",
+          "infographicProgress": 100,
+          "infographicOrientation": "landscape",
+          "infographicStyle": "minimalist",
+          "infographicTitle": "Battery Density Map",
+          "infographicCaption": "Wh/kg trajectory 2024–2030",
+          "infographicDriveUrl": "https://drive.google.com/file/d/info_1/view",
+          "exportedInfographicAt": "2026-12-14T12:00:00Z",
+          "createdAt": "2026-12-14T09:00:00Z",
+          "updatedAt": "2026-12-14T12:05:00Z"
+        }
+        """#.utf8)
+
+        let report = try JSONDecoder().decode(WhitePaperReport.self, from: legacyJSON)
+        #expect(report.infographicVariants == nil)
+        #expect(report.slidesVariants == nil)
+        #expect(report.googleDocVariants == nil)
+
+        // Legacy Infographic variant synthesized cleanly
+        #expect(report.resolvedInfographicVariants.count == 1)
+        let infoVar = try #require(report.resolvedInfographicVariants.first)
+        #expect(infoVar.assetId == "infographic-main")
+        #expect(infoVar.orientation == .landscape)
+        #expect(infoVar.style == .minimalist)
+        #expect(infoVar.visualThemeId == "swiss_modernism")
+        #expect(infoVar.visualThemeName == "Swiss Modernism")
+        #expect(infoVar.title == "Battery Density Map")
+        #expect(infoVar.caption == "Wh/kg trajectory 2024–2030")
+        #expect(infoVar.driveUrl == "https://drive.google.com/file/d/info_1/view")
+        #expect(infoVar.createdAt == "2026-12-14T12:00:00Z")
+
+        // Legacy Slides variant synthesized cleanly
+        #expect(report.resolvedSlidesVariants.count == 1)
+        let slidesVar = try #require(report.resolvedSlidesVariants.first)
+        #expect(slidesVar.slidesId == "gslides_legacy_1")
+        #expect(slidesVar.slidesUrl == "https://docs.google.com/presentation/d/gslides_legacy_1/edit")
+        #expect(slidesVar.style == .technical)
+        #expect(slidesVar.visualThemeId == "data_dashboard")
+        #expect(slidesVar.visualThemeName == "Data Dashboard")
+        #expect(slidesVar.deckMode == .executive)
+        #expect(slidesVar.slideCount == 10)
+        #expect(slidesVar.narrativeArcName == "SCQA")
+
+        // Legacy Google Doc variant synthesized cleanly
+        #expect(report.resolvedGoogleDocVariants.count == 1)
+        let docVar = try #require(report.resolvedGoogleDocVariants.first)
+        #expect(docVar.docId == "gdoc_legacy_1")
+        #expect(docVar.docUrl == "https://docs.google.com/document/d/gdoc_legacy_1/edit")
+        #expect(docVar.style == .consulting)
+        #expect(docVar.visualThemeId == "executive_summary")
+        #expect(docVar.visualThemeName == "Executive Summary")
+
+        // Partial backend variant payload with unknown enums / omitted fields decodes resiliently
+        let partialInfoJSON = Data(#"{"id":"var_partial","assetId":"infographic-var-9","orientation":"square_future","style":"unknown_style","visualThemeId":"vintage_blueprint","title":"Draft"}"#.utf8)
+        let partialInfo = try JSONDecoder().decode(InfographicVariant.self, from: partialInfoJSON)
+        #expect(partialInfo.id == "var_partial")
+        #expect(partialInfo.assetId == "infographic-var-9")
+        #expect(partialInfo.orientation == .portrait)
+        #expect(partialInfo.style == .editorial)
+        #expect(partialInfo.visualThemeId == "vintage_blueprint")
+        #expect(partialInfo.visualThemeName == "Vintage Blueprint")
+
+        // Incomplete infographic without variants yields empty resolved list
+        var inProgress = report
+        inProgress.infographicStatus = .rendering
+        #expect(inProgress.resolvedInfographicVariants.isEmpty)
+    }
+
+    @Test("v2.4.0 Multi-variant WhitePaperReport JSON, ActionItem counts, ResearchArtifactSummary, and UserPreferences theme defaults")
+    func v240MultiVariantDecodingAndPreferences() throws {
+        let multiJSON = Data(#"""
+        {
+          "id": "wp_multi_240",
+          "userId": "u1",
+          "actionItemId": "act_multi_240",
+          "query": "AI Infrastructure CapEx 2026",
+          "title": "AI Infrastructure CapEx",
+          "abstract": "Multi-variant report",
+          "markdown": "# CapEx\nDetails.",
+          "sources": [],
+          "assets": [],
+          "style": "editorial",
+          "engine": "vertex-adk-multi-agent",
+          "status": "completed",
+          "stageLabel": "Complete",
+          "progressPercent": 100,
+          "wordCount": 2400,
+          "estimatedReadMinutes": 9,
+          "googleDocId": "doc_2",
+          "googleDocUrl": "https://docs.google.com/document/d/doc_2/edit",
+          "googleDocThemeId": "xsf_blueprint",
+          "googleDocVariants": [
+            {"id":"dv_1","docId":"doc_1","docUrl":"https://docs.google.com/document/d/doc_1/edit","title":"CapEx — Editorial","style":"editorial","visualThemeId":"editorial_magazine","visualThemeName":"Editorial Magazine","createdAt":"2026-12-14T10:00:00Z"},
+            {"id":"dv_2","docId":"doc_2","docUrl":"https://docs.google.com/document/d/doc_2/edit","title":"CapEx — Architectural","style":"minimalist","visualThemeId":"xsf_blueprint","visualThemeName":"Architectural White","createdAt":"2026-12-14T11:00:00Z"}
+          ],
+          "googleSlidesId": "sl_2",
+          "googleSlidesUrl": "https://docs.google.com/presentation/d/sl_2/edit",
+          "googleSlidesStatus": "completed",
+          "googleSlidesThemeId": "eclipse_dark",
+          "googleSlidesCount": 12,
+          "slidesVariants": [
+            {"id":"sv_1","slidesId":"sl_1","slidesUrl":"https://docs.google.com/presentation/d/sl_1/edit","title":"Board Deck","style":"consulting","visualThemeId":"executive_summary","visualThemeName":"Executive Summary","deckMode":"executive","slideCount":10,"createdAt":"2026-12-14T10:15:00Z"},
+            {"id":"sv_2","slidesId":"sl_2","slidesUrl":"https://docs.google.com/presentation/d/sl_2/edit","title":"Keynote Dark","style":"technical","visualThemeId":"eclipse_dark","visualThemeName":"Eclipse Dark","deckMode":"keynote","slideCount":12,"narrativeArcName":"Sparkline","createdAt":"2026-12-14T11:15:00Z"}
+          ],
+          "infographicStatus": "completed",
+          "infographicProgress": 100,
+          "infographicOrientation": "landscape",
+          "infographicThemeId": "cyber_galactic",
+          "infographicAssetId": "infographic-var-3",
+          "infographicVariants": [
+            {"id":"iv_1","assetId":"infographic-var-1","orientation":"portrait","style":"editorial","visualThemeId":"risograph_print","visualThemeName":"Risograph Print","title":"CapEx Poster","createdAt":"2026-12-14T10:30:00Z"},
+            {"id":"iv_2","assetId":"infographic-var-2","orientation":"landscape","style":"technical","visualThemeId":"vintage_blueprint","visualThemeName":"Vintage Blueprint","title":"CapEx Blueprint","createdAt":"2026-12-14T11:30:00Z"},
+            {"id":"iv_3","assetId":"infographic-var-3","orientation":"landscape","style":"technical","visualThemeId":"cyber_galactic","visualThemeName":"Cyber-Galactic","title":"CapEx HUD","driveUrl":"https://drive.google.com/file/d/hud/view","createdAt":"2026-12-14T12:30:00Z"}
+          ],
+          "createdAt": "2026-12-14T09:00:00Z",
+          "updatedAt": "2026-12-14T12:30:00Z"
+        }
+        """#.utf8)
+
+        let report = try JSONDecoder().decode(WhitePaperReport.self, from: multiJSON)
+        #expect(report.googleDocThemeId == "xsf_blueprint")
+        #expect(report.googleSlidesThemeId == "eclipse_dark")
+        #expect(report.infographicThemeId == "cyber_galactic")
+        #expect(report.resolvedInfographicVariants.count == 3)
+        #expect(report.resolvedSlidesVariants.count == 2)
+        #expect(report.resolvedGoogleDocVariants.count == 2)
+        #expect(report.resolvedInfographicVariants[2].visualTheme.id == "cyber_galactic")
+        #expect(report.resolvedSlidesVariants[1].narrativeArcName == "Sparkline")
+        #expect(report.resolvedGoogleDocVariants[1].visualThemeName == "Architectural White")
+
+        // ActionItem mirrors variant counts & ResearchArtifactSummary surfaces them online & offline
+        var item = ActionItem(
+            id: "act_multi_240",
+            kind: .searchQuery,
+            title: report.query,
+            status: .completed,
+            whitePaperId: report.id,
+            whitePaperStatus: .completed
+        )
+        item.applyArtifactMetadata(from: report, isStandaloneBrief: false)
+        #expect(item.infographicVariantCount == 3)
+        #expect(item.slidesVariantCount == 2)
+        #expect(item.googleDocVariantCount == 2)
+
+        let onlineSummary = ResearchArtifactSummary.resolve(item: item, primaryReport: report)
+        #expect(onlineSummary.infographicVariantCount == 3)
+        #expect(onlineSummary.slidesVariantCount == 2)
+        #expect(onlineSummary.googleDocVariantCount == 2)
+
+        let offlineSummary = ResearchArtifactSummary.resolve(item: item)
+        #expect(offlineSummary.infographicVariantCount == 3)
+        #expect(offlineSummary.slidesVariantCount == 2)
+        #expect(offlineSummary.googleDocVariantCount == 2)
+
+        item.clearResearchArtifacts()
+        #expect(item.infographicVariantCount == nil)
+        #expect(item.slidesVariantCount == nil)
+        #expect(item.googleDocVariantCount == nil)
+
+        // Legacy UserPreferences decoding without new v2.4.0 theme defaults
+        let legacyPrefsJSON = Data(#"{"autonomyMode":"consent","reportStyle":"technical","timeZone":"UTC"}"#.utf8)
+        let legacyPrefs = try JSONDecoder().decode(UserPreferences.self, from: legacyPrefsJSON)
+        #expect(legacyPrefs.defaultInfographicThemeId == nil)
+        #expect(legacyPrefs.defaultSlidesThemeId == nil)
+        #expect(legacyPrefs.defaultDocThemeId == nil)
+
+        // Round-trip UserPreferences with new default theme IDs
+        let themedPrefs = UserPreferences(
+            defaultInfographicThemeId: "risograph_print",
+            defaultSlidesThemeId: "eclipse_dark",
+            defaultDocThemeId: "xsf_blueprint"
+        )
+        let roundTrippedPrefs = try JSONDecoder().decode(UserPreferences.self, from: JSONEncoder().encode(themedPrefs))
+        #expect(roundTrippedPrefs.defaultInfographicThemeId == "risograph_print")
+        #expect(roundTrippedPrefs.defaultSlidesThemeId == "eclipse_dark")
+        #expect(roundTrippedPrefs.defaultDocThemeId == "xsf_blueprint")
+    }
+
+    @Test("v2.4.0 MeekerAPIClient sends visualTheme, createNewVariant, sourceVariantId, ?assetId, and DELETE variant requests")
+    func apiClientV240VisualThemesAndVariants() async throws {
+        final class V240StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var records: [(method: String, pathAndQuery: String, body: String)] = []
+
+            static func reset() {
+                lock.lock()
+                defer { lock.unlock() }
+                records = []
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let method = request.httpMethod ?? "GET"
+                let url = request.url ?? URL(string: "https://meeker.example.run.app")!
+                let pathAndQuery = url.absoluteString.replacingOccurrences(of: "https://meeker.example.run.app", with: "")
+                var bodyStr = ""
+                if let body = request.httpBody {
+                    bodyStr = String(data: body, encoding: .utf8) ?? ""
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    bodyStr = String(data: data, encoding: .utf8) ?? ""
+                }
+                Self.lock.lock()
+                Self.records.append((method, pathAndQuery, bodyStr))
+                Self.lock.unlock()
+
+                if url.path.hasSuffix("/infographic/image") {
+                    let pngStub = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: pngStub)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if url.path.hasSuffix("/google-doc") {
+                    let docPayload = Data(#"{"ok":true,"googleDocId":"doc_99","googleDocUrl":"https://docs.google.com/document/d/doc_99/edit","report":{"id":"wp_240","userId":"u1","actionItemId":"a1","query":"Themes","title":"Themes","abstract":"A","markdown":"M","sources":[],"assets":[],"style":"editorial","engine":"vertex-adk","status":"completed","stageLabel":"Complete","progressPercent":100,"wordCount":100,"estimatedReadMinutes":1,"googleDocId":"doc_99","googleDocUrl":"https://docs.google.com/document/d/doc_99/edit","googleDocThemeId":"xsf_blueprint","createdAt":"2026-12-15T00:00:00Z","updatedAt":"2026-12-15T00:00:00Z"}}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: docPayload)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if url.path == "/api/preferences" && method == "PUT" {
+                    let prefsPayload = Data(#"{"ok":true,"preferences":{"autonomyMode":"consent","defaultInfographicThemeId":"risograph_print","defaultSlidesThemeId":"eclipse_dark","defaultDocThemeId":"xsf_blueprint","timeZone":"UTC","updatedAt":"2026-12-15T00:00:00Z"}}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: prefsPayload)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                let reportPayload = Data(#"{"ok":true,"report":{"id":"wp_240","userId":"u1","actionItemId":"a1","query":"Themes","title":"Themes","abstract":"A","markdown":"M","sources":[],"assets":[],"style":"technical","engine":"vertex-adk","status":"completed","stageLabel":"Complete","progressPercent":100,"wordCount":100,"estimatedReadMinutes":1,"infographicStatus":"queued","infographicThemeId":"vintage_blueprint","googleSlidesStatus":"queued","googleSlidesThemeId":"eclipse_dark","createdAt":"2026-12-15T00:00:00Z","updatedAt":"2026-12-15T00:00:00Z"}}"#.utf8)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: reportPayload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        V240StubProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [V240StubProtocol.self]
+        let client = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok", googleAccessToken: "ya29.fake-valid-token", sandboxMode: false),
+            session: URLSession(configuration: cfg)
+        )
+
+        func parseJSON(_ raw: String) throws -> [String: Any] {
+            let parsed = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+            return try #require(parsed)
+        }
+
+        // 1. startWhitePaperInfographic with visualTheme + createNewVariant
+        _ = try await client.startWhitePaperInfographic(
+            reportId: "wp_240",
+            orientation: .landscape,
+            style: .technical,
+            visualTheme: "vintage_blueprint",
+            createNewVariant: true
+        )
+        let json1 = try parseJSON(V240StubProtocol.records[0].body)
+        #expect(V240StubProtocol.records[0].pathAndQuery == "/api/research/reports/wp_240/infographic")
+        #expect(json1["visualTheme"] as? String == "vintage_blueprint")
+        #expect(json1["createNewVariant"] as? Bool == true)
+
+        // 2. startStandaloneInfographic with visualTheme
+        _ = try await client.startStandaloneInfographic(
+            query: "Quantum Computing Roadmap",
+            orientation: .portrait,
+            visualTheme: "isometric_3d"
+        )
+        let json2 = try parseJSON(V240StubProtocol.records[1].body)
+        #expect(V240StubProtocol.records[1].pathAndQuery == "/api/research/infographic")
+        #expect(json2["visualTheme"] as? String == "isometric_3d")
+
+        // 3. refineWhitePaperInfographic with visualTheme + sourceVariantId + createNewVariant
+        _ = try await client.refineWhitePaperInfographic(
+            reportId: "wp_240",
+            instructions: "Make KPIs larger",
+            visualTheme: "cyber_galactic",
+            sourceVariantId: "iv_1",
+            createNewVariant: true
+        )
+        let json3 = try parseJSON(V240StubProtocol.records[2].body)
+        #expect(V240StubProtocol.records[2].pathAndQuery == "/api/research/reports/wp_240/infographic/refine")
+        #expect(json3["visualTheme"] as? String == "cyber_galactic")
+        #expect(json3["sourceVariantId"] as? String == "iv_1")
+        #expect(json3["createNewVariant"] as? Bool == true)
+
+        // 4. fetchInfographicImageData with assetId (percent-encoded) and without assetId
+        let imgWithAsset = try await client.fetchInfographicImageData(reportId: "wp_240", assetId: "info var&1=2")
+        #expect(imgWithAsset.data.count == 8)
+        #expect(V240StubProtocol.records[3].pathAndQuery == "/api/research/reports/wp_240/infographic/image?assetId=info%20var%261%3D2")
+
+        let imgDefault = try await client.fetchWhitePaperInfographicImage(reportId: "wp_240")
+        #expect(imgDefault.mimeType == "image/png")
+        #expect(V240StubProtocol.records[4].pathAndQuery == "/api/research/reports/wp_240/infographic/image")
+
+        // 5. deleteInfographicVariant sends DELETE with encoded segments
+        let afterDelete = try await client.deleteInfographicVariant(reportId: "wp_240", variantId: "iv/1")
+        #expect(afterDelete.id == "wp_240")
+        #expect(V240StubProtocol.records[5].method == "DELETE")
+        #expect(V240StubProtocol.records[5].pathAndQuery == "/api/research/reports/wp_240/infographic/variants/iv%2F1")
+
+        // 6. startWhitePaperGoogleSlides with visualTheme + createNewVariant
+        _ = try await client.startWhitePaperGoogleSlides(
+            reportId: "wp_240",
+            style: .technical,
+            deckMode: .keynote,
+            visualTheme: "eclipse_dark",
+            createNewVariant: true
+        )
+        let json6 = try parseJSON(V240StubProtocol.records[6].body)
+        #expect(V240StubProtocol.records[6].pathAndQuery == "/api/research/reports/wp_240/google-slides")
+        #expect(json6["visualTheme"] as? String == "eclipse_dark")
+        #expect(json6["createNewVariant"] as? Bool == true)
+
+        // 7. refineWhitePaperGoogleSlides with visualTheme + createNewVariant
+        _ = try await client.refineWhitePaperGoogleSlides(
+            reportId: "wp_240",
+            instructions: "Add closing roadmap slide",
+            visualTheme: "vesper_luxe",
+            createNewVariant: false
+        )
+        let json7 = try parseJSON(V240StubProtocol.records[7].body)
+        #expect(V240StubProtocol.records[7].pathAndQuery == "/api/research/reports/wp_240/google-slides/refine")
+        #expect(json7["visualTheme"] as? String == "vesper_luxe")
+        #expect(json7["createNewVariant"] as? Bool == false)
+
+        // 8. exportWhitePaperToGoogleDocs with visualTheme
+        let docExport = try await client.exportWhitePaperToGoogleDocs(
+            reportId: "wp_240",
+            style: .minimalist,
+            visualTheme: "xsf_blueprint"
+        )
+        #expect(docExport.googleDocId == "doc_99")
+        let json8 = try parseJSON(V240StubProtocol.records[8].body)
+        #expect(V240StubProtocol.records[8].pathAndQuery == "/api/research/reports/wp_240/google-doc")
+        #expect(json8["visualTheme"] as? String == "xsf_blueprint")
+
+        // 9. updatePreferences transmits default visual theme IDs
+        let updatedPrefs = try await client.updatePreferences(
+            UserPreferences(
+                defaultInfographicThemeId: "risograph_print",
+                defaultSlidesThemeId: "eclipse_dark",
+                defaultDocThemeId: "xsf_blueprint"
+            )
+        )
+        #expect(updatedPrefs.defaultInfographicThemeId == "risograph_print")
+        #expect(updatedPrefs.defaultSlidesThemeId == "eclipse_dark")
+        #expect(updatedPrefs.defaultDocThemeId == "xsf_blueprint")
+        let json9 = try parseJSON(V240StubProtocol.records[9].body)
+        #expect(json9["defaultInfographicThemeId"] as? String == "risograph_print")
+        #expect(json9["defaultSlidesThemeId"] as? String == "eclipse_dark")
+        #expect(json9["defaultDocThemeId"] as? String == "xsf_blueprint")
+    }
 }

@@ -18,24 +18,39 @@ import type {
   ReportStyle,
   SlideCritiquePreset,
   SlideDeckMode,
+  SlidesVariant,
   WhitePaperAssetBlob,
   WhitePaperReport,
   WhitePaperSlidesStatus,
 } from "../types";
 import {
   BRAND_FONT_PRESETS,
+  contrastRatio,
   darkenHex,
   ensureAccessibleColorOnBg,
   isValidHexColor,
   mixWithWhiteHex,
   pickContrastingInkHex,
+  relativeLuminance,
   sanitizeBrandKit,
 } from "./brand-kit";
 import { askAgent, groundedSearcher } from "../agents/agents";
 import type { DataStore } from "./firebase";
 import { buildResearchPrompt, cleanJsonString, splitTiers } from "../utils/server-utils";
 import { normalizeReportStyle } from "./report-html";
-import { renderPublicationChartSVG, type ChartKind, type PublicationChartSpec } from "./chart-svg";
+import {
+  REPORT_STYLE_PALETTES,
+  renderPublicationChartSVG,
+  type ChartKind,
+  type PublicationChartSpec,
+} from "./chart-svg";
+import {
+  getVisualThemeById,
+  normalizeVisualThemeId,
+  resolveVisualTheme,
+  VISUAL_THEMES,
+  type VisualThemeDefinition,
+} from "./visual-themes";
 import {
   createGenAIClient,
   extractUniqueGroundingSources,
@@ -179,6 +194,8 @@ export interface RgbColor {
 export interface SlideTheme {
   style: ReportStyle;
   name: string;
+  visualThemeId?: string;
+  isDark?: boolean;
   canvasBgHex: string;
   darkBgHex: string;
   accentHex: string;
@@ -218,7 +235,104 @@ export function hexToRgb(hex: string): RgbColor {
   };
 }
 
-export function getSlideTheme(style: ReportStyle, brandKit?: BrandKit): SlideTheme {
+function rgbToHex(c: RgbColor): string {
+  const ch = (v: number) => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, "0").toUpperCase();
+  return `#${ch(c.red)}${ch(c.green)}${ch(c.blue)}`;
+}
+
+function contrastingInkForRgb(bg: RgbColor): RgbColor {
+  return hexToRgb(pickContrastingInkHex(rgbToHex(bg), "#FFFFFF", "#0F172A"));
+}
+
+function buildSlideThemeFromVisualTheme(style: ReportStyle, theme: VisualThemeDefinition): SlideTheme {
+  const canvasBgHex = theme.canvasBgHex;
+  const darkBgHex = theme.darkBgHex;
+  const accentHex = ensureAccessibleColorOnBg(theme.accentHex, canvasBgHex, 4.5);
+  const secondaryHex = ensureAccessibleColorOnBg(theme.secondaryHex, canvasBgHex, 3.8);
+  const inkOnAccentHex = pickContrastingInkHex(accentHex, "#FFFFFF", "#0F172A");
+
+  if (theme.isDark) {
+    // mixWithWhiteHex(hex, tintRatio) blends tintRatio of hex + (1 - tintRatio) of white;
+    // tintRatio=0.86 lifts dark surface by 14% white for crisp dark-mode hairline borders.
+    const darkBorderHex = mixWithWhiteHex(theme.surfaceBgHex, 0.86);
+    const accentOnDarkHex = ensureAccessibleColorOnBg(theme.accentHex, darkBgHex, 4.5);
+    return {
+      style,
+      name: theme.name,
+      visualThemeId: theme.id,
+      isDark: true,
+      canvasBgHex,
+      darkBgHex,
+      accentHex,
+      canvasBg: hexToRgb(canvasBgHex),
+      darkBg: hexToRgb(darkBgHex),
+      darkSurface: hexToRgb(theme.surfaceBgHex),
+      cardBg: hexToRgb(theme.surfaceBgHex),
+      cardShadow: hexToRgb(darkBgHex),
+      cardBorder: hexToRgb(darkBorderHex),
+      accent: hexToRgb(accentHex),
+      accentSecondary: hexToRgb(secondaryHex),
+      accentOnDark: hexToRgb(accentOnDarkHex),
+      accentSoft: hexToRgb(theme.surfaceBgHex),
+      ink: hexToRgb(theme.inkHex),
+      inkMuted: hexToRgb(theme.mutedInkHex),
+      inkOnDark: hexToRgb(theme.inkHex),
+      inkMutedOnDark: hexToRgb(theme.mutedInkHex),
+      inkOnAccent: hexToRgb(inkOnAccentHex),
+      tableHeaderBg: hexToRgb(darkBgHex),
+      tableHeaderInk: hexToRgb(theme.inkHex),
+      tableStripeBg: hexToRgb(theme.surfaceBgHex),
+      displayFont: theme.displayFont,
+      bodyFont: theme.bodyFont,
+      monoFont: theme.monoFont,
+    };
+  }
+
+  const lightCardHex = theme.surfaceBgHex.toUpperCase() === canvasBgHex.toUpperCase() ? "#FFFFFF" : theme.surfaceBgHex;
+  const lightBorderHex = darkenHex(canvasBgHex, 0.90);
+  const lightShadowHex = darkenHex(canvasBgHex, 0.92);
+  const darkSurfaceHex = mixWithWhiteHex(darkBgHex, 0.92);
+  const accentOnDarkHex = ensureAccessibleColorOnBg(theme.secondaryHex, darkBgHex, 4.5);
+  return {
+    style,
+    name: theme.name,
+    visualThemeId: theme.id,
+    isDark: false,
+    canvasBgHex,
+    darkBgHex,
+    accentHex,
+    canvasBg: hexToRgb(canvasBgHex),
+    darkBg: hexToRgb(darkBgHex),
+    darkSurface: hexToRgb(darkSurfaceHex),
+    cardBg: hexToRgb(lightCardHex),
+    cardShadow: hexToRgb(lightShadowHex),
+    cardBorder: hexToRgb(lightBorderHex),
+    accent: hexToRgb(accentHex),
+    accentSecondary: hexToRgb(secondaryHex),
+    accentOnDark: hexToRgb(accentOnDarkHex),
+    accentSoft: hexToRgb(mixWithWhiteHex(theme.accentHex, 0.10)),
+    ink: hexToRgb(theme.inkHex),
+    inkMuted: hexToRgb(theme.mutedInkHex),
+    inkOnDark: hexToRgb("#FFFFFF"),
+    inkMutedOnDark: hexToRgb("#CBD5E1"),
+    inkOnAccent: hexToRgb(inkOnAccentHex),
+    tableHeaderBg: hexToRgb(darkBgHex),
+    tableHeaderInk: hexToRgb("#FFFFFF"),
+    tableStripeBg: hexToRgb(mixWithWhiteHex(theme.accentHex, 0.05)),
+    displayFont: theme.displayFont,
+    bodyFont: theme.bodyFont,
+    monoFont: theme.monoFont,
+  };
+}
+
+export function getSlideTheme(style: ReportStyle, brandKit?: BrandKit, visualThemeId?: string): SlideTheme {
+  // Explicit visualThemeId always takes precedence (even over an enabled Brand Kit)
+  // so re-rendering a deck in any of the 20 curated themes renders that exact visual identity.
+  const visualTheme = visualThemeId ? getVisualThemeById(visualThemeId) : undefined;
+  if (visualTheme) {
+    return buildSlideThemeFromVisualTheme(style, visualTheme);
+  }
+
   const base = getBaseSlideTheme(style);
   const bk = brandKit?.enabled ? sanitizeBrandKit(brandKit) : undefined;
   if (!bk) return base;
@@ -1294,6 +1408,29 @@ function extractMarkdownSectionHeadings(markdown: string): string[] {
     .slice(0, 12);
 }
 
+export function buildVisualArtBible(
+  theme: SlideTheme,
+  visualTheme?: VisualThemeDefinition,
+  rawArtBible?: string,
+): string {
+  const cleanedRaw = stripMd(rawArtBible || "").trim();
+  if (visualTheme) {
+    const medium = stripMd(visualTheme.slidesArtDirection).trim();
+    if (!cleanedRaw) {
+      return `${medium} Cohesive ${theme.name} palette (canvas ${theme.canvasBgHex}, dark ${theme.darkBgHex}, accent ${theme.accentHex}), generous negative space, zero watermarks.`.slice(0, 520);
+    }
+    const probe = medium.slice(0, 40).toLowerCase();
+    if (probe && cleanedRaw.toLowerCase().includes(probe)) {
+      return cleanedRaw.slice(0, 520);
+    }
+    return `${medium} ${cleanedRaw}`.slice(0, 520);
+  }
+  return (
+    cleanedRaw
+    || `Cohesive ${theme.name} architectural editorial aesthetic; crisp studio lighting, refined ${theme.accentHex} accents, calm generous negative space, museum-grade finish.`
+  ).slice(0, 420);
+}
+
 export function normalizeDeckStoryboard(
   raw: any,
   report: WhitePaperReport,
@@ -1301,10 +1438,11 @@ export function normalizeDeckStoryboard(
   deckMode: SlideDeckMode = "strategy",
   targetSlideCount?: number,
   audienceTone?: PresentationTone,
+  visualTheme?: VisualThemeDefinition,
 ): DeckStoryboard {
   const dateCtx = getCurrentDateContext();
   const modeMeta = SLIDE_DECK_MODE_META[deckMode] || SLIDE_DECK_MODE_META.strategy;
-  const theme = getSlideTheme(style);
+  const theme = getSlideTheme(style, undefined, visualTheme?.id);
   const effectiveTarget = clampTargetSlideCount(targetSlideCount);
   const resolvedTone: PresentationTone = audienceTone
     || (raw?.audienceTone === "educational" || raw?.audienceTone === "general" || raw?.audienceTone === "executive"
@@ -1314,10 +1452,7 @@ export function normalizeDeckStoryboard(
   const deckSubtitle = stripMd(
     raw?.deckSubtitle || report.subtitle || report.abstract.slice(0, 140) || `Research Briefing · ${dateCtx.monthYear}`,
   ).slice(0, 180);
-  const visualArtBible = stripMd(
-    raw?.visualArtBible
-      || `Cohesive ${theme.name} architectural editorial aesthetic; crisp studio lighting, refined ${theme.accentHex} accents, calm generous negative space, museum-grade finish.`,
-  ).slice(0, 420);
+  const visualArtBible = buildVisualArtBible(theme, visualTheme, raw?.visualArtBible);
   const narrativeArcId = typeof raw?.narrativeArcId === "string" && raw.narrativeArcId.trim()
     ? raw.narrativeArcId.trim().slice(0, 60)
     : undefined;
@@ -1729,6 +1864,8 @@ interface StoryboardCustomization {
   targetSlideCount?: number;
   audience?: string;
   instructions?: string;
+  visualTheme?: VisualThemeDefinition;
+  brandKit?: BrandKit;
 }
 
 async function planPresentationStoryboard(
@@ -1738,8 +1875,9 @@ async function planPresentationStoryboard(
   deckMode: SlideDeckMode,
   custom: StoryboardCustomization = {},
 ): Promise<DeckStoryboard> {
-  const artDir = styleArtDirection(style);
-  const theme = getSlideTheme(style);
+  const visualTheme = custom.visualTheme;
+  const artDir = visualTheme ? visualTheme.slidesArtDirection : styleArtDirection(style);
+  const theme = getSlideTheme(style, custom.brandKit, visualTheme?.id);
   const modeMeta = SLIDE_DECK_MODE_META[deckMode];
   const dateCtx = getCurrentDateContext();
   const targetCount = clampTargetSlideCount(custom.targetSlideCount);
@@ -1814,7 +1952,8 @@ Transform this research material into a GORGEOUS, PUBLICATION-GRADE **${slideTar
 
 DATE: ${dateCtx.fullDate} (ALWAYS use the latest ${dateCtx.currentYear}/${dateCtx.priorYear} verified measurements from the research content below — NEVER default to outdated 2021–2023 figures!)
 DECK MODE: ${modeMeta.name} (${deckMode})${tone === "executive" ? ` — ${modeMeta.guidance}` : ""}${audienceBlock}${instructionsBlock}
-STYLE THEME: ${theme.name} (${style}) — light canvas ${theme.canvasBgHex}, dark slides ${theme.darkBgHex}, accent ${theme.accentHex}. ${artDir}
+STYLE THEME: ${theme.name} (${visualTheme ? visualTheme.id : style}${theme.isDark ? " · DARK MODE" : ""}) — content slide canvas ${theme.canvasBgHex}, dark cover/divider canvas ${theme.darkBgHex}, accent ${theme.accentHex}.
+THEME ART DIRECTION MEDIUM (MANDATORY FOR ALL SUPPORTING VISUALS): ${artDir}
 TOPIC TITLE: ${report.title}
 SUBTITLE: ${report.subtitle || ""}
 ABSTRACT: ${report.abstract}
@@ -1885,9 +2024,9 @@ DESIGN & STORYTELLING RULES (STRICT — FOLLOW EVERY ONE):
    - NEVER repeat the same headline statistic on two different slides.
    - NEVER put "Nano Banana", meta-commentary ("this slide shows", "in this deck"), or internal tool names in visible slide fields! Only put real external data citations (e.g., "Source: NOAA Global Monitoring Lab, 2026") in \`sourceNote\`.
 4. **UNIFIED VISUAL ART BIBLE + ACCURATE DATA CHARTS**:
-   - Author ONE \`visualArtBible\` (1–2 sentences) defining illustration medium, palette harmony, and lighting style. Do NOT lock \`visualArtBible\` to a white/cream background because dark cover/divider slides need rich dark ${theme.darkBgHex} backdrops while light slides use ${theme.canvasBgHex}!
+   - Author ONE \`visualArtBible\` (1–2 sentences) anchored in the theme art medium ("${artDir}"), palette harmony, and lighting style. ${theme.isDark ? `CRITICAL DARK-MODE THEME: ALL slides use deep dark surfaces (${theme.canvasBgHex} / ${theme.darkBgHex}) — NEVER request white, cream, or light paper backgrounds on ANY visual!` : `Do NOT lock \`visualArtBible\` to a white/cream background because dark cover/divider slides need rich dark ${theme.darkBgHex} backdrops while light slides use ${theme.canvasBgHex}!`}
    - Commission **${nanoTargetLabel}** (\`source: "generate_nano_banana"\`):
-     * \`nano_banana_3\` for pure editorial/conceptual art ("zero text, zero letters, zero numbers, zero watermarks"). Use \`"3:4"\` on \`cover\` & \`section_divider\` (explicitly on a deep dark ${theme.darkBgHex} background!), \`"4:3"\` on split slides (subject filling 80–85% of frame on clean ${theme.canvasBgHex}).
+     * \`nano_banana_3\` for pure editorial/conceptual art ("zero text, zero letters, zero numbers, zero watermarks") matching the theme art medium. Use \`"3:4"\` on \`cover\` & \`section_divider\` (explicitly on a deep dark ${theme.darkBgHex} background!), \`"4:3"\` on split slides (subject filling 80–85% of frame on clean ${theme.canvasBgHex}).
      * \`nano_banana_pro\` for crisp conceptual diagrams (\`"16:9"\` on \`full_visual_showcase\`).
    - Include **${chartTargetLabel}** via \`source: "render_chart"\` + exact \`chartSpec\` (\`bar | horizontalBar | line | donut | waterfall\`, using ONLY verified numbers from the research content!):
      * For \`donut\` with \`unit: "%"\`, values MUST be whole percentages summing to ~100 (e.g., 60, 20, 10, 10 — NEVER 0.6, 0.2!).
@@ -2000,6 +2139,7 @@ Return ONLY valid JSON matching this schema:
     deckMode,
     targetCount,
     tone,
+    visualTheme,
   );
 
   // Backfill any missing per-slide beat metadata deterministically from the allocated arc beats
@@ -2393,6 +2533,7 @@ Return ONLY valid JSON:
     draft.deckMode,
     targetCount ?? draft.slides.length,
     tone,
+    custom.visualTheme,
   );
 }
 
@@ -2452,6 +2593,10 @@ async function refinePresentationStoryboardWithGemini(
     slides: existing.slides.map((s, idx) => ({ slideNumber: idx + 1, ...s })),
   };
 
+  const themeArtNote = custom.visualTheme
+    ? `\n6. **Visual Theme Art Direction (${custom.visualTheme.name})**: Ensure \`visualArtBible\` and any new/updated Nano Banana image prompts follow this medium: ${custom.visualTheme.slidesArtDirection}${custom.visualTheme.isDark ? ` (DARK MODE canvas ${custom.visualTheme.canvasBgHex} / ${custom.visualTheme.darkBgHex} — never request white/cream backgrounds).` : ""}`
+    : "";
+
   const prompt = `You are a Principal Presentation Editor applying SURGICAL ITERATIVE REFINEMENTS to an existing Google Slides storyboard (${dateCtx.fullDate}).
 
 USER'S REFINEMENT REQUEST (EXECUTE EVERY SINGLE CHANGE ACCURATELY):
@@ -2462,7 +2607,7 @@ RULES:
 2. **Slide Count**: ${explicitTarget ? `Target EXACTLY ${explicitTarget} slides.` : "Keep the deck length natural for the requested additions/removals (within 5–30 slides, keeping Slide 1 as `cover` and final slide as `closing_takeaways`)."}
 3. **15-Layout Toolkit & Zero Broken Charts**: Follow the exact same JSON schema and rules — zero consecutive duplicate layouts, <= 3 \`section_divider\` slides, pill tags <= 14 chars, 4–5 rows on \`comparison_table\` with a bottom \`callout\`, dark background prompts on \`cover\`/\`section_divider\`, whole percentages on \`donut\`, non-zero values on every \`render_chart\`, and ZERO "Nano Banana" branding or meta-commentary ("this slide shows") in visible copy.
 4. **Audience Voice (${tone})**: ${tone === "educational" ? "Keep clear, factual, engaging university-lecture tone with ZERO corporate jargon." : "Keep sharp executive publication tone."}
-5. **Fresh Grounded Evidence**: Incorporate ONLY verified facts and numbers from the research context below wherever the user asked for new topics, comparisons, or updated metrics.
+5. **Fresh Grounded Evidence**: Incorporate ONLY verified facts and numbers from the research context below wherever the user asked for new topics, comparisons, or updated metrics.${themeArtNote}
 
 EXISTING STORYBOARD JSON (1-based \`slideNumber\` matches what the user sees in Google Slides):
 ${JSON.stringify(indexedExisting).slice(0, 32_000)}
@@ -2497,6 +2642,7 @@ Return ONLY the complete updated storyboard as valid JSON matching the exact sam
           existing.deckMode,
           nextCount,
           tone,
+          custom.visualTheme,
         );
       }
     } catch (err: any) {
@@ -2508,6 +2654,26 @@ Return ONLY the complete updated storyboard as valid JSON matching the exact sam
 
 // ---- 5. Stage 2: Parallel Nano Banana Visual Studio + 2400px SVG Charts ----
 
+function adaptChartSvgForDarkTheme(svgStr: string, visualTheme: VisualThemeDefinition): string {
+  const basePal = REPORT_STYLE_PALETTES.technical;
+  const darkGridHex = mixWithWhiteHex(visualTheme.surfaceBgHex, 0.86);
+  const replacements: Array<[string, string]> = [
+    [basePal.title, visualTheme.inkHex],
+    [basePal.axis, visualTheme.inkHex],
+    [basePal.subtitle, visualTheme.mutedInkHex],
+    [basePal.muted, visualTheme.mutedInkHex],
+    [basePal.grid, darkGridHex],
+    [basePal.border, darkGridHex],
+    ["#B91C1C", "#F87171"],
+    ["#991B1B", "#F87171"],
+  ];
+  let out = svgStr;
+  for (const [from, to] of replacements) {
+    out = out.split(`"${from}"`).join(`"${to}"`);
+  }
+  return out;
+}
+
 async function materializeSlideImages(opts: {
   ai: GoogleGenAI;
   store: DataStore;
@@ -2516,17 +2682,29 @@ async function materializeSlideImages(opts: {
   storyboard: DeckStoryboard;
   style: ReportStyle;
   brandKit?: BrandKit;
+  visualTheme?: VisualThemeDefinition;
+  theme?: SlideTheme;
   publicBaseUrl: string;
   onVisualProgress?: (done: number, total: number, label: string) => Promise<void>;
 }): Promise<{ imagesBySlideId: Map<string, MaterializedSlideImage>; createdTokens: string[] }> {
-  const { ai, store, userId, report, storyboard, style, brandKit, publicBaseUrl, onVisualProgress } = opts;
+  const { ai, store, userId, report, storyboard, style, brandKit, visualTheme, publicBaseUrl, onVisualProgress } = opts;
   const visualSlides = storyboard.slides.filter(s => Boolean(s.visual));
   const imagesBySlideId = new Map<string, MaterializedSlideImage>();
   const createdTokens: string[] = [];
   if (!visualSlides.length) return { imagesBySlideId, createdTokens };
 
-  const theme = getSlideTheme(style, brandKit);
-  const artDir = styleArtDirection(style);
+  const theme = opts.theme || getSlideTheme(style, brandKit, visualTheme?.id);
+  const activeVisualTheme = theme.visualThemeId ? (visualTheme || getVisualThemeById(theme.visualThemeId)) : undefined;
+  const artDir = activeVisualTheme ? activeVisualTheme.slidesArtDirection : styleArtDirection(style);
+  const chartBrandKit: BrandKit | undefined = activeVisualTheme
+    ? {
+        enabled: true,
+        brandName: activeVisualTheme.name,
+        primaryHex: theme.accentHex,
+        secondaryHex: ensureAccessibleColorOnBg(activeVisualTheme.secondaryHex, theme.canvasBgHex, 3.8),
+        canvasHex: theme.canvasBgHex,
+      }
+    : brandKit;
   let completed = 0;
   const expiresAt = Date.now() + 15 * 60 * 1000;
 
@@ -2545,12 +2723,19 @@ async function materializeSlideImages(opts: {
         // Path A: On-demand bespoke vector SVG chart -> 2400px theme-matched borderless PNG
         // Omit redundant Google Slides caption/source band because the SVG chart already renders its own title, subtitle, and source footer!
         if (directive.source === "render_chart" && directive.chartSpec) {
-          const svgStr = renderPublicationChartSVG(directive.chartSpec, style, {
-            canvasBgHex: theme.canvasBgHex,
-            borderless: true,
-            showTopRule: false,
-            brandKit,
-          });
+          const rawSvgStr = renderPublicationChartSVG(
+            directive.chartSpec,
+            theme.isDark ? "technical" : style,
+            {
+              canvasBgHex: theme.canvasBgHex,
+              borderless: true,
+              showTopRule: false,
+              brandKit: chartBrandKit,
+            },
+          );
+          const svgStr = theme.isDark && activeVisualTheme
+            ? adaptChartSvgForDarkTheme(rawSvgStr, activeVisualTheme)
+            : rawSvgStr;
           const png = await rasterizeSvgToPng(Buffer.from(svgStr, "utf8"), 2400);
           if (png && png.length > 500) {
             finalData = png;
@@ -2589,7 +2774,9 @@ async function materializeSlideImages(opts: {
 
         // Path C: Generate fresh bespoke visual via Nano Banana 3 / Nano Banana Pro using the Visual Art Bible
         if (!finalData) {
-          const isDarkSlide = slide.layout === "cover" || slide.layout === "section_divider" || slide.layout === "quote_insight";
+          const isDarkFeatureLayout = slide.layout === "cover" || slide.layout === "section_divider" || slide.layout === "quote_insight";
+          const isDarkCanvas = Boolean(theme.isDark) || isDarkFeatureLayout;
+          const targetBgHex = isDarkFeatureLayout ? theme.darkBgHex : theme.canvasBgHex;
           const preferredModel = directive.modelTier === "nano_banana_pro"
             ? WHITEPAPER_DIAGRAM_MODEL
             : WHITEPAPER_IMAGE_MODEL;
@@ -2599,20 +2786,27 @@ async function materializeSlideImages(opts: {
               : slide.layout === "full_visual_showcase"
                 ? "16:9"
                 : "4:3");
-          // Put canvas background rule FIRST so it overrides any light-paper cues in the visual art bible!
-          const bgMatchHint = isDarkSlide
-            ? `CRITICAL BACKGROUND REQUIREMENT: Full-bleed dark editorial artwork on a DEEP SOLID DARK ${theme.darkBgHex} background edge-to-edge — NEVER use a white, cream, beige, or light paper background, and NO borders or frames. Luminous ${theme.accentHex} accents emerging from deep dark atmospheric studio space.`
+          // Put canvas background rule FIRST so it overrides any conflicting paper cues in prompts!
+          const bgMatchHint = isDarkCanvas
+            ? `CRITICAL BACKGROUND REQUIREMENT: Seamless dark-mode editorial artwork on a DEEP SOLID DARK ${targetBgHex} background edge-to-edge — NEVER use a white, cream, beige, or light paper background, and NO borders or frames. Luminous ${theme.accentHex} accents emerging from deep dark atmospheric space.`
             : preferredModel === WHITEPAPER_DIAGRAM_MODEL
-              ? `Clean publication-grade conceptual diagram on a flat solid ${theme.canvasBgHex} background filling 85% of the frame boldly (no tiny floating icon, no outer card frame); crisp minimal labels (1-3 words max per node), high contrast.`
-              : `Bold seamless editorial illustration filling 80–85% of the frame on a clean solid ${theme.canvasBgHex} background with refined ${theme.accentHex} accents; NO outer box or border, ZERO text, ZERO letters, ZERO numbers, ZERO watermarks.`;
+              ? `Clean publication-grade conceptual diagram on a flat solid ${targetBgHex} background filling 85% of the frame boldly (no tiny floating icon, no outer card frame); crisp minimal labels (1-3 words max per node), high contrast.`
+              : `Bold seamless editorial illustration filling 80–85% of the frame on a clean solid ${targetBgHex} background with refined ${theme.accentHex} accents; NO outer box or border, ZERO text, ZERO letters, ZERO numbers, ZERO watermarks.`;
 
           const basePrompt = directive.prompt
             || `Presentation visual illustrating "${slide.title}" in the context of "${storyboard.deckTitle}".`;
+          const themeArtCue = activeVisualTheme
+            ? isDarkFeatureLayout && !activeVisualTheme.isDark
+              ? `THEME ART MEDIUM (ADAPTED TO SOLID DARK ${theme.darkBgHex} BACKGROUND): ${activeVisualTheme.slidesArtDirection}`
+              : `THEME ART MEDIUM: ${activeVisualTheme.slidesArtDirection}`
+            : isDarkCanvas
+              ? ""
+              : artDir;
           const visualPrompt = [
             bgMatchHint,
             basePrompt,
             `UNIFIED VISUAL ART BIBLE: ${storyboard.visualArtBible}`,
-            isDarkSlide ? "" : artDir,
+            themeArtCue,
           ].filter(Boolean).join(" ");
 
           let gen: { data: Buffer; mimeType: string };
@@ -2639,7 +2833,7 @@ async function materializeSlideImages(opts: {
             finalMime = optimized.mimeType;
             finalFileName = optimized.fileName;
             generatedByNanoBanana = true;
-            borderless = !isDarkSlide;
+            borderless = !isDarkFeatureLayout;
             // Never leak internal tool/model names ("Visual: Nano Banana Studio") into slide captions
             if (sourceNote && /nano\s*banana/i.test(sourceNote)) {
               sourceNote = undefined;
@@ -2885,10 +3079,11 @@ export function buildSlidesApiRequests(opts: {
         fill: theme.cardShadow,
       });
     }
+    const resolvedBorder = opts?.borderColor ?? (theme.isDark ? theme.cardBorder : undefined);
     addShape(slideId, "ROUND_RECTANGLE", x, y, w, h, {
       fill: opts?.fill || theme.cardBg,
-      borderColor: opts?.borderColor,
-      borderWeight: opts?.borderColor ? 0.65 : undefined,
+      borderColor: resolvedBorder,
+      borderWeight: resolvedBorder ? 0.65 : undefined,
     });
     if (opts?.accentTop) {
       addShape(slideId, "ROUND_RECTANGLE", x + 14, y + 10, Math.min(42, Math.max(24, w * 0.2)), 3.5, {
@@ -3965,13 +4160,18 @@ export function buildSlidesApiRequests(opts: {
           const cx = MARGIN_X + sIdx * (colW + gap);
           const isFinal = sIdx === count - 1;
           const chevFill = isFinal ? theme.accent : sIdx % 2 === 0 ? theme.darkBg : theme.accentSecondary;
+          const chevInk = isFinal
+            ? theme.inkOnAccent
+            : sIdx % 2 === 0
+              ? theme.inkOnDark
+              : contrastingInkForRgb(theme.accentSecondary);
 
           // Native Google Slides CHEVRON header shape!
           addText(slideId, `${st.step || `0${sIdx + 1}`}  ${st.title}`, cx, chevY, colW, chevH, {
             fontFamily: theme.displayFont,
             weight: 700,
             fontSize: count >= 5 ? 9.8 : 11,
-            color: theme.inkOnDark,
+            color: chevInk,
             fill: chevFill,
             shapeType: "CHEVRON",
             align: "CENTER",
@@ -4320,12 +4520,13 @@ export function buildSlidesApiRequests(opts: {
         pillars.forEach((p, pIdx) => {
           const cx = MARGIN_X + pIdx * (cardW + gap);
           const capColor = pIdx === 1 ? theme.accentSecondary : theme.accent;
+          const capInk = pIdx === 1 ? contrastingInkForRgb(theme.accentSecondary) : theme.inkOnAccent;
           addElevatedCard(slideId, cx, topY, cardW, cardH, { accentTop: capColor });
 
           addOverlayBadge(slideId, p.number || `0${pIdx + 1}`, cx + 16, topY + 22, 36, 24, {
             shapeType: "ROUND_RECTANGLE",
             fill: capColor,
-            color: theme.inkOnAccent,
+            color: capInk,
             fontSize: 11,
           });
 
@@ -4600,6 +4801,7 @@ export function buildSlidesApiRequests(opts: {
         steps.forEach((step, sIdx) => {
           const cx = MARGIN_X + sIdx * (cardW + gap);
           const pillColor = sIdx % 2 === 0 ? theme.accent : theme.accentSecondary;
+          const pillInk = sIdx % 2 === 0 ? theme.inkOnAccent : contrastingInkForRgb(theme.accentSecondary);
 
           const pillLabel = step.horizon ? `${step.phase} · ${step.horizon}` : step.phase;
           addText(slideId, pillLabel, cx, 103, cardW, 24, {
@@ -4607,7 +4809,7 @@ export function buildSlidesApiRequests(opts: {
             weight: 700,
             fontSize: 8.4,
             minFontSize: 7.0,
-            color: theme.inkOnAccent,
+            color: pillInk,
             fill: pillColor,
             shapeType: "ROUND_RECTANGLE",
             align: "CENTER",
@@ -4675,13 +4877,15 @@ export function buildSlidesApiRequests(opts: {
           addShape(slideId, "ROUND_RECTANGLE", MARGIN_X, ty, 392, 74, {
             fill: theme.darkSurface,
           });
+          const badgeFill = tIdx === 1 ? theme.accentSecondary : theme.accent;
+          const badgeInk = tIdx === 1 ? contrastingInkForRgb(theme.accentSecondary) : theme.inkOnAccent;
           addShape(slideId, "ROUND_RECTANGLE", MARGIN_X + 8, ty + 12, 3, 50, {
-            fill: tIdx === 1 ? theme.accentSecondary : theme.accent,
+            fill: badgeFill,
           });
           addOverlayBadge(slideId, `0${tIdx + 1}`, MARGIN_X + 20, ty + 14, 36, 24, {
             shapeType: "ROUND_RECTANGLE",
-            fill: tIdx === 1 ? theme.accentSecondary : theme.accent,
-            color: theme.inkOnAccent,
+            fill: badgeFill,
+            color: badgeInk,
             fontSize: 10.5,
           });
           addText(slideId, tk.lead || `Takeaway ${tIdx + 1}`, MARGIN_X + 64, ty + 10, 316, 18, {
@@ -5106,6 +5310,99 @@ async function runVisualQaAndPatch(opts: {
 
 const SLIDES_STORYBOARD_BLOB_ID = "slides-storyboard-json";
 
+export interface PriorSlidesDeckMeta {
+  slidesId?: string;
+  style?: ReportStyle;
+  deckMode?: SlideDeckMode;
+  themeId?: string;
+  narrativeArcName?: string;
+}
+
+export function buildNextSlidesVariants(opts: {
+  latest: Pick<
+    WhitePaperReport,
+    | "slidesVariants"
+    | "googleSlidesId"
+    | "googleSlidesUrl"
+    | "googleSlidesFolderUrl"
+    | "googleSlidesTitle"
+    | "title"
+    | "googleSlidesStyle"
+    | "style"
+    | "googleSlidesThemeId"
+    | "googleSlidesMode"
+    | "googleSlidesCount"
+    | "narrativeArcName"
+    | "exportedToSlidesAt"
+    | "updatedAt"
+  >;
+  priorMeta?: PriorSlidesDeckMeta;
+  presentationId: string;
+  presentationUrl: string;
+  folderUrl?: string;
+  title: string;
+  style: ReportStyle;
+  visualTheme: VisualThemeDefinition;
+  deckMode: SlideDeckMode;
+  slideCount?: number;
+  narrativeArcName?: string;
+  createdAt: string;
+}): SlidesVariant[] {
+  const { latest, priorMeta } = opts;
+  const nextVariants: SlidesVariant[] = [...(latest.slidesVariants || [])];
+
+  // Legacy migration: preserve an existing single-deck presentation as variant #0 before appending a new variant.
+  if (
+    nextVariants.length === 0
+    && latest.googleSlidesId
+    && latest.googleSlidesUrl
+    && latest.googleSlidesId !== opts.presentationId
+  ) {
+    const legacyStyle = priorMeta?.style || latest.googleSlidesStyle || latest.style;
+    const legacyThemeId = priorMeta?.themeId ?? latest.googleSlidesThemeId;
+    const legacyTheme = resolveVisualTheme(legacyThemeId, legacyStyle);
+    const legacyArcName = priorMeta?.narrativeArcName ?? latest.narrativeArcName;
+    nextVariants.push({
+      id: "sl_legacy",
+      slidesId: latest.googleSlidesId,
+      slidesUrl: latest.googleSlidesUrl,
+      ...(latest.googleSlidesFolderUrl ? { folderUrl: latest.googleSlidesFolderUrl } : {}),
+      title: latest.googleSlidesTitle || latest.title,
+      style: legacyStyle,
+      visualThemeId: legacyThemeId || legacyTheme.id,
+      visualThemeName: legacyTheme.name,
+      deckMode: priorMeta?.deckMode || latest.googleSlidesMode || "strategy",
+      ...(latest.googleSlidesCount !== undefined ? { slideCount: latest.googleSlidesCount } : {}),
+      ...(legacyArcName ? { narrativeArcName: legacyArcName } : {}),
+      createdAt: latest.exportedToSlidesAt || latest.updatedAt,
+    });
+  }
+
+  const existingIdx = nextVariants.findIndex(v => v.slidesId === opts.presentationId);
+  const variant: SlidesVariant = {
+    id: existingIdx >= 0 ? nextVariants[existingIdx].id : `sl_${crypto.randomBytes(5).toString("hex")}`,
+    slidesId: opts.presentationId,
+    slidesUrl: opts.presentationUrl,
+    ...(opts.folderUrl ? { folderUrl: opts.folderUrl } : {}),
+    title: opts.title,
+    style: opts.style,
+    visualThemeId: opts.visualTheme.id,
+    visualThemeName: opts.visualTheme.name,
+    deckMode: opts.deckMode,
+    ...(opts.slideCount !== undefined ? { slideCount: opts.slideCount } : {}),
+    ...(opts.narrativeArcName ? { narrativeArcName: opts.narrativeArcName } : {}),
+    createdAt: opts.createdAt,
+  };
+
+  if (existingIdx >= 0) {
+    nextVariants[existingIdx] = variant;
+  } else {
+    nextVariants.push(variant);
+  }
+
+  return nextVariants.length > 12 ? nextVariants.slice(-12) : nextVariants;
+}
+
 export async function startGoogleSlidesJob(opts: {
   store: DataStore;
   userId: string;
@@ -5114,6 +5411,8 @@ export async function startGoogleSlidesJob(opts: {
   publicBaseUrl: string;
   style?: ReportStyle;
   deckMode?: SlideDeckMode;
+  visualTheme?: string;
+  createNewVariant?: boolean;
   targetSlideCount?: number;
   audience?: string;
   instructions?: string;
@@ -5176,6 +5475,30 @@ export async function startGoogleSlidesJob(opts: {
   const brandKit = prefs?.brandKit?.enabled ? sanitizeBrandKit(prefs.brandKit) : undefined;
   const chosenStyle = normalizeReportStyle(opts.style || report.style);
   const chosenMode = normalizeSlideDeckMode(opts.deckMode || report.googleSlidesMode || brandKit?.defaultDeckMode);
+  const visualThemeId =
+    normalizeVisualThemeId(opts.visualTheme)
+    || (!opts.createNewVariant ? normalizeVisualThemeId(report.googleSlidesThemeId) : undefined)
+    || normalizeVisualThemeId(prefs?.defaultSlidesThemeId)
+    || resolveVisualTheme(undefined, chosenStyle).id;
+  const resolvedVisualTheme = resolveVisualTheme(visualThemeId, chosenStyle);
+  const defaultStyleThemeId = resolveVisualTheme(undefined, chosenStyle).id;
+  const hasExplicitThemeSelection = Boolean(
+    normalizeVisualThemeId(opts.visualTheme)
+    || normalizeVisualThemeId(prefs?.defaultSlidesThemeId)
+    || (!opts.createNewVariant
+      && normalizeVisualThemeId(report.googleSlidesThemeId)
+      && normalizeVisualThemeId(report.googleSlidesThemeId) !== defaultStyleThemeId),
+  );
+  const slideThemeVisualId = !brandKit || hasExplicitThemeSelection ? resolvedVisualTheme.id : undefined;
+
+  const priorDeckMeta: PriorSlidesDeckMeta = {
+    slidesId: report.googleSlidesId,
+    style: report.googleSlidesStyle || report.style,
+    deckMode: report.googleSlidesMode || "strategy",
+    themeId: report.googleSlidesThemeId,
+    narrativeArcName: report.narrativeArcName,
+  };
+
   const jobKey = `${userId}::${reportId}::slides`;
   if (!force && activeSlidesJobs.has(jobKey)) {
     return report;
@@ -5193,7 +5516,7 @@ export async function startGoogleSlidesJob(opts: {
       ? `Refining Google Slides deck: "${refinementInstructions.slice(0, 56)}"...`
       : freshTopicQuery
         ? `Researching topic & planning ${countPrefix}deck...`
-        : `Starting ${countPrefix}${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle, brandKit).name})...`,
+        : `Starting ${countPrefix}${SLIDE_DECK_MODE_META[chosenMode].name} (${getSlideTheme(chosenStyle, brandKit, slideThemeVisualId).name})...`,
     googleSlidesError: undefined,
     updatedAt: now,
   });
@@ -5219,6 +5542,11 @@ export async function startGoogleSlidesJob(opts: {
     publicBaseUrl,
     style: chosenStyle,
     deckMode: chosenMode,
+    visualTheme: opts.visualTheme,
+    createNewVariant: opts.createNewVariant,
+    resolvedVisualTheme,
+    slideThemeVisualId,
+    priorDeckMeta,
     brandKit,
     targetSlideCount,
     audience,
@@ -5246,6 +5574,8 @@ export async function refineGoogleSlidesJob(opts: {
   instructions: string;
   style?: ReportStyle;
   deckMode?: SlideDeckMode;
+  visualTheme?: string;
+  createNewVariant?: boolean;
   targetSlideCount?: number;
 }): Promise<WhitePaperReport> {
   const cleanInstructions = opts.instructions.trim();
@@ -5260,6 +5590,8 @@ export async function refineGoogleSlidesJob(opts: {
     publicBaseUrl: opts.publicBaseUrl,
     style: opts.style,
     deckMode: opts.deckMode,
+    visualTheme: opts.visualTheme,
+    createNewVariant: opts.createNewVariant,
     targetSlideCount: opts.targetSlideCount,
     refinementInstructions: cleanInstructions,
     force: true,
@@ -5274,6 +5606,11 @@ async function runGoogleSlidesPipeline(opts: {
   publicBaseUrl: string;
   style: ReportStyle;
   deckMode: SlideDeckMode;
+  visualTheme?: string;
+  createNewVariant?: boolean;
+  resolvedVisualTheme?: VisualThemeDefinition;
+  slideThemeVisualId?: string;
+  priorDeckMeta?: PriorSlidesDeckMeta;
   brandKit?: BrandKit;
   targetSlideCount?: number;
   audience?: string;
@@ -5297,6 +5634,20 @@ async function runGoogleSlidesPipeline(opts: {
   } = opts;
   let current = { ...opts.report };
   const tokensToClean: string[] = [];
+  const priorSlidesId = opts.priorDeckMeta?.slidesId ?? current.googleSlidesId;
+  const priorThemeId = opts.priorDeckMeta?.themeId ?? current.googleSlidesThemeId;
+  const resolvedVisualTheme =
+    opts.resolvedVisualTheme
+    || resolveVisualTheme(
+      normalizeVisualThemeId(opts.visualTheme)
+        || (!opts.createNewVariant ? normalizeVisualThemeId(priorThemeId) : undefined),
+      style,
+    );
+  const activeVisualThemeForSlide = opts.slideThemeVisualId !== undefined
+    ? getVisualThemeById(opts.slideThemeVisualId)
+    : !brandKit || Boolean(normalizeVisualThemeId(opts.visualTheme))
+      ? resolvedVisualTheme
+      : undefined;
 
   const checkpoint = async (
     status: WhitePaperSlidesStatus,
@@ -5326,6 +5677,7 @@ async function runGoogleSlidesPipeline(opts: {
           googleSlidesProgress: progress,
           ...(extra.googleSlidesUrl !== undefined ? { googleSlidesUrl: extra.googleSlidesUrl } : {}),
           ...(extra.googleSlidesCount !== undefined ? { googleSlidesCount: extra.googleSlidesCount } : {}),
+          ...(extra.slidesVariants !== undefined ? { slidesVariantCount: extra.slidesVariants.length } : {}),
         }).catch(() => null);
         if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
       }
@@ -5335,7 +5687,7 @@ async function runGoogleSlidesPipeline(opts: {
 
   try {
     const ai = createGenAIClient();
-    const theme = getSlideTheme(style, brandKit);
+    const theme = getSlideTheme(style, brandKit, activeVisualThemeForSlide?.id);
     const modeMeta = SLIDE_DECK_MODE_META[deckMode];
     const dateCtx = getCurrentDateContext();
 
@@ -5350,6 +5702,7 @@ async function runGoogleSlidesPipeline(opts: {
             reportId: current.id,
             style,
             deckMode,
+            visualThemeId: resolvedVisualTheme.id,
           },
         }),
       }),
@@ -5566,27 +5919,39 @@ async function runGoogleSlidesPipeline(opts: {
           current,
           style,
           refinementInstructions,
-          { targetSlideCount, audience, instructions: refinementInstructions },
+          {
+            targetSlideCount,
+            audience,
+            instructions: refinementInstructions,
+            visualTheme: activeVisualThemeForSlide,
+            brandKit,
+          },
         );
       } else {
         const draftStoryboard = await planPresentationStoryboard(ai, current, style, deckMode, {
           targetSlideCount: targetSlideCount || current.googleSlidesCount,
           audience,
           instructions: [instructions, refinementInstructions].filter(Boolean).join(" "),
+          visualTheme: activeVisualThemeForSlide,
+          brandKit,
         });
         storyboard = await critiqueAndRefineStoryboard(ai, draftStoryboard, current, style, {
           targetSlideCount: targetSlideCount || current.googleSlidesCount,
           audience,
           instructions: refinementInstructions,
+          visualTheme: activeVisualThemeForSlide,
+          brandKit,
         });
       }
     } else {
       const deckLabel = targetSlideCount ? `${targetSlideCount}-slide ${modeMeta.name}` : modeMeta.name;
-      if (!(await checkpoint("planning", `Architecting ${deckLabel} story arc...`, 14))) return;
+      if (!(await checkpoint("planning", `Architecting ${deckLabel} (${theme.name}) story arc...`, 14))) return;
       const draftStoryboard = await planPresentationStoryboard(ai, current, style, deckMode, {
         targetSlideCount,
         audience,
         instructions,
+        visualTheme: activeVisualThemeForSlide,
+        brandKit,
       });
 
       // Stage 1B: Editorial Critic Pass (horizontal logic, word diet, layout rhythm)
@@ -5595,6 +5960,8 @@ async function runGoogleSlidesPipeline(opts: {
         targetSlideCount,
         audience,
         instructions,
+        visualTheme: activeVisualThemeForSlide,
+        brandKit,
       });
     }
 
@@ -5632,6 +5999,8 @@ async function runGoogleSlidesPipeline(opts: {
       storyboard,
       style,
       brandKit,
+      visualTheme: activeVisualThemeForSlide,
+      theme,
       publicBaseUrl,
       onVisualProgress: async (done, total, label) => {
         const pct = 28 + Math.round((done / Math.max(1, total)) * 38);
@@ -5640,14 +6009,24 @@ async function runGoogleSlidesPipeline(opts: {
     });
     tokensToClean.push(...createdTokens);
 
-    // Stage 3: Native Google Slides API v1 15-Layout Renderer (In-Place Swap on Refine!)
-    const isRefiningExisting = Boolean(refinementInstructions && current.googleSlidesId);
-    if (!(await checkpoint("building", `${isRefiningExisting ? "Updating" : "Rendering"} ${totalSlides}-slide ${modeMeta.shortName} deck in Google Slides...`, 70))) return;
+    // Stage 3: Native Google Slides API v1 15-Layout Renderer (In-Place Swap on Refine OR Fresh Themed Variant!)
+    const shouldCreateFreshDeck =
+      !priorSlidesId
+      || opts.createNewVariant === true
+      || (Boolean(opts.visualTheme) && resolvedVisualTheme.id !== priorThemeId && !refinementInstructions);
+    const isRefiningExisting = Boolean(refinementInstructions && current.googleSlidesId && !shouldCreateFreshDeck);
+    if (!(await checkpoint("building", `${isRefiningExisting ? "Updating" : "Rendering"} ${totalSlides}-slide ${modeMeta.shortName} deck (${theme.name}) in Google Slides...`, 70))) return;
     const safeDeckTitle = (storyboard.deckTitle || current.title || "Meeker Research Presentation")
       .replace(/[\\/:*?"<>|]/g, " ")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 140);
+    const hadPriorDeck = Boolean(priorSlidesId || (current.slidesVariants?.length || 0) > 0);
+    const themeTitleSuffix = ` — ${resolvedVisualTheme.shortName}`;
+    const presentationTitle =
+      shouldCreateFreshDeck && hadPriorDeck && !safeDeckTitle.endsWith(themeTitleSuffix)
+        ? `${safeDeckTitle.slice(0, Math.max(1, 140 - themeTitleSuffix.length))}${themeTitleSuffix}`
+        : safeDeckTitle;
 
     let presentationId = "";
     let presentationUrl = "";
@@ -5683,7 +6062,7 @@ async function runGoogleSlidesPipeline(opts: {
     }
 
     if (!presentationId) {
-      const created = await gslidesCreatePresentation(googleAccessToken, safeDeckTitle);
+      const created = await gslidesCreatePresentation(googleAccessToken, presentationTitle);
       presentationId = created.presentationId;
       presentationUrl = created.webViewLink;
       initialSlideIdToDelete = created.initialSlideId;
@@ -5824,6 +6203,22 @@ async function runGoogleSlidesPipeline(opts: {
 
     const now = new Date().toISOString();
     const qaSuffix = qaFixes > 0 ? ` · ${qaFixes} QA polish${qaFixes === 1 ? "" : "es"}` : "";
+    const latestForVariants = (await store.getWhitePaperReport(userId, current.id)) || current;
+    const finalDeckTitle = updatedInPlace ? safeDeckTitle : presentationTitle;
+    const nextVariants = buildNextSlidesVariants({
+      latest: latestForVariants,
+      priorMeta: opts.priorDeckMeta,
+      presentationId,
+      presentationUrl,
+      folderUrl,
+      title: finalDeckTitle,
+      style,
+      visualTheme: resolvedVisualTheme,
+      deckMode,
+      slideCount: totalSlides,
+      narrativeArcName: storyboard.narrativeArcName,
+      createdAt: now,
+    });
     await checkpoint(
       "completed",
       `${totalSlides} slides · ${embeddedVisualCount} visuals${qaSuffix} ${updatedInPlace ? "updated in Google Slides" : "saved to Google Slides"}`,
@@ -5832,12 +6227,14 @@ async function runGoogleSlidesPipeline(opts: {
         googleSlidesId: presentationId,
         googleSlidesUrl: presentationUrl,
         googleSlidesFolderUrl: folderUrl,
-        googleSlidesTitle: safeDeckTitle,
+        googleSlidesTitle: finalDeckTitle,
         googleSlidesStyle: style,
+        googleSlidesThemeId: resolvedVisualTheme.id,
         googleSlidesMode: deckMode,
         googleSlidesCount: totalSlides,
         googleSlidesVisualCount: embeddedVisualCount,
         googleSlidesQaFixes: qaFixes,
+        slidesVariants: nextVariants,
         narrativeArcName: storyboard.narrativeArcName,
         narrativeArcReasoning: storyboard.narrativeArcReasoning,
         editorialScoreSummary: storyboard.editorialScoreSummary,
@@ -5847,11 +6244,11 @@ async function runGoogleSlidesPipeline(opts: {
     );
 
     console.log(
-      `[slides-studio] ${updatedInPlace ? "Refined in-place" : "Created"} Google Slides "${safeDeckTitle}" (${presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, mode=${deckMode}, style=${style}, qaFixes=${qaFixes}, arc="${storyboard.narrativeArcName || "default"}")`,
+      `[slides-studio] ${updatedInPlace ? "Refined in-place" : "Created"} Google Slides "${finalDeckTitle}" (${presentationId}, ${totalSlides} slides, ${embeddedVisualCount} visuals, mode=${deckMode}, style=${style}, theme=${resolvedVisualTheme.id}, variants=${nextVariants.length}, qaFixes=${qaFixes}, arc="${storyboard.narrativeArcName || "default"}")`,
     );
     notifyUserJobCompletePush(store, userId, {
       title: updatedInPlace ? "Google Slides Updated" : "Google Slides Deck Ready",
-      body: `${safeDeckTitle} · ${totalSlides} slides ${updatedInPlace ? "refined in Google Slides." : "saved to Google Slides."}`,
+      body: `${finalDeckTitle} · ${totalSlides} slides ${updatedInPlace ? "refined in Google Slides." : "saved to Google Slides."}`,
       deepLink: `meeker://research?id=${encodeURIComponent(current.actionItemId || current.id)}`,
       threadId: "meeker-slides",
     }).catch(() => {});
@@ -6728,7 +7125,191 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const synthBoard = synthesizeLightweightStoryboardFromReport(sampleReport);
   assert.ok(synthBoard.slides.length >= 3 && synthBoard.slides[0].layout === "cover");
 
+  // 4. Verify v2.4.0 20 Curated Visual Themes (light + dark WCAG contrast, Brand Kit override, Art Bible injection, & multi-variant tracking)
+  const eclipseTheme = getSlideTheme("editorial", undefined, "eclipse_dark");
+  assert.equal(eclipseTheme.name, "Eclipse Dark");
+  assert.equal(eclipseTheme.isDark, true);
+  assert.equal(eclipseTheme.canvasBgHex, "#090A0D");
+  assert.ok(relativeLuminance(eclipseTheme.canvasBgHex) < 0.05, "eclipse_dark must produce a dark canvas");
+  assert.ok(
+    contrastRatio(rgbToHex(eclipseTheme.ink), eclipseTheme.canvasBgHex) >= 12,
+    "eclipse_dark must pair dark canvas with high-contrast light ink",
+  );
+  assert.ok(
+    contrastRatio(eclipseTheme.accentHex, eclipseTheme.canvasBgHex) >= 4.5,
+    "eclipse_dark accent must meet WCAG AA contrast on dark canvas",
+  );
+  // Explicit visualThemeId must take precedence even when Brand Kit is enabled
+  const eclipseOverBrand = getSlideTheme(
+    "editorial",
+    {
+      enabled: true,
+      brandName: "Acme Brand",
+      primaryHex: "#1D4ED8",
+      secondaryHex: "#0F766E",
+      canvasHex: "#FFFFFF",
+    },
+    "eclipse_dark",
+  );
+  assert.equal(eclipseOverBrand.name, "Eclipse Dark");
+  assert.equal(eclipseOverBrand.canvasBgHex, "#090A0D");
+
+  // Distinct palettes & font pairings for swiss_modernism and cypress_gouache
+  const swissTheme = getSlideTheme("consulting", undefined, "swiss_modernism");
+  assert.equal(swissTheme.name, "Swiss Modernism");
+  assert.equal(swissTheme.isDark, false);
+  assert.equal(swissTheme.canvasBgHex, "#FFFFFF");
+  assert.equal(swissTheme.displayFont, "Inter");
+  assert.equal(swissTheme.bodyFont, "Inter");
+  assert.ok(contrastRatio(swissTheme.accentHex, swissTheme.canvasBgHex) >= 4.5);
+
+  const gouacheTheme = getSlideTheme("consulting", undefined, "cypress_gouache");
+  assert.equal(gouacheTheme.name, "Cypress Gouache");
+  assert.equal(gouacheTheme.isDark, false);
+  assert.equal(gouacheTheme.canvasBgHex, "#F8F2DE");
+  assert.equal(gouacheTheme.displayFont, "Playfair Display");
+  assert.equal(gouacheTheme.bodyFont, "Source Sans 3");
+  assert.notEqual(swissTheme.canvasBgHex, gouacheTheme.canvasBgHex);
+  assert.notEqual(swissTheme.accentHex, gouacheTheme.accentHex);
+  assert.notEqual(swissTheme.displayFont, gouacheTheme.displayFont);
+
+  // Verify ALL 20 Visual Themes produce valid WCAG-accessible SlideThemes
+  for (const vt of VISUAL_THEMES) {
+    const resolved = getSlideTheme(vt.baseStyle, undefined, vt.id);
+    assert.equal(resolved.name, vt.name);
+    assert.equal(resolved.displayFont, vt.displayFont);
+    assert.equal(resolved.bodyFont, vt.bodyFont);
+    assert.equal(resolved.monoFont, vt.monoFont);
+    assert.ok(
+      contrastRatio(resolved.accentHex, resolved.canvasBgHex) >= 4.5,
+      `Theme ${vt.id} accent ${resolved.accentHex} failed WCAG AA on ${resolved.canvasBgHex}`,
+    );
+    assert.ok(
+      contrastRatio(rgbToHex(resolved.ink), resolved.canvasBgHex) >= 7,
+      `Theme ${vt.id} ink contrast failed on ${resolved.canvasBgHex}`,
+    );
+  }
+
+  // Verify dark-theme native 15-layout rendering produces valid zero-empty Google Slides API requests
+  const builtDark = buildSlidesApiRequests({
+    storyboard,
+    theme: eclipseTheme,
+    imagesBySlideId: images,
+    sources: sampleReport.sources,
+    dateLabel: "December 15, 2026",
+  });
+  assert.ok(builtDark.structureRequests.length > 250);
+  for (const req of builtDark.structureRequests) {
+    if (req.insertText) {
+      assert.ok(String((req.insertText as any).text || "").length > 0, "Dark theme insertText must never be empty");
+    }
+  }
+
+  // Verify buildVisualArtBible injects slidesArtDirection cleanly & idempotently
+  const risoDef = getVisualThemeById("risograph_print")!;
+  const risoTheme = getSlideTheme("editorial", undefined, "risograph_print");
+  const risoBible = buildVisualArtBible(risoTheme, risoDef, "Clean editorial visual metaphor.");
+  assert.ok(risoBible.toLowerCase().includes("risograph"), "Expected risograph art medium in Visual Art Bible");
+  assert.equal(buildVisualArtBible(risoTheme, risoDef, risoBible), risoBible, "buildVisualArtBible must be idempotent");
+
+  // Verify dark-theme 2400px SVG chart adaptation converts dark text/gridlines to light dark-mode ink
+  const eclipseDef = getVisualThemeById("eclipse_dark")!;
+  const darkChartSvg = adaptChartSvgForDarkTheme(
+    renderPublicationChartSVG(
+      {
+        kind: "bar",
+        title: "Latency Benchmark",
+        unit: "ms",
+        points: [
+          { label: "Baseline", value: 420 },
+          { label: "Optimized", value: 140, highlight: true },
+        ],
+      },
+      "technical",
+      {
+        canvasBgHex: eclipseTheme.canvasBgHex,
+        borderless: true,
+        showTopRule: false,
+        brandKit: {
+          enabled: true,
+          brandName: eclipseDef.name,
+          primaryHex: eclipseTheme.accentHex,
+          secondaryHex: eclipseDef.secondaryHex,
+        },
+      },
+    ),
+    eclipseDef,
+  );
+  assert.ok(darkChartSvg.includes(eclipseDef.inkHex), "Dark-theme SVG chart must use light theme ink");
+  assert.ok(!darkChartSvg.includes(`fill="${REPORT_STYLE_PALETTES.technical.title}"`), "Dark-theme SVG chart must not keep dark title ink");
+
+  // Verify multi-variant tracking: legacy migration (sl_legacy), append new themed variant, in-place replace, and 12-item cap
+  const migratedVariants = buildNextSlidesVariants({
+    latest: {
+      ...sampleReport,
+      googleSlidesId: "pres_old_1",
+      googleSlidesUrl: "https://docs.google.com/presentation/d/pres_old_1/edit",
+      googleSlidesTitle: "Original Deck",
+      googleSlidesStyle: "editorial",
+      googleSlidesMode: "strategy",
+      googleSlidesCount: 12,
+      exportedToSlidesAt: "2026-12-10T10:00:00.000Z",
+    },
+    presentationId: "pres_new_eclipse",
+    presentationUrl: "https://docs.google.com/presentation/d/pres_new_eclipse/edit",
+    title: "Architecting Enterprise AI Agent Platforms — Eclipse",
+    style: "editorial",
+    visualTheme: eclipseDef,
+    deckMode: "strategy",
+    slideCount: 15,
+    narrativeArcName: "SCQA Executive",
+    createdAt: "2026-12-15T02:00:00.000Z",
+  });
+  assert.equal(migratedVariants.length, 2);
+  assert.equal(migratedVariants[0].id, "sl_legacy");
+  assert.equal(migratedVariants[0].slidesId, "pres_old_1");
+  assert.equal(migratedVariants[0].visualThemeId, "editorial_magazine");
+  assert.equal(migratedVariants[1].slidesId, "pres_new_eclipse");
+  assert.equal(migratedVariants[1].visualThemeId, "eclipse_dark");
+
+  // In-place update replaces existing matching slidesId without duplicating
+  const refinedVariants = buildNextSlidesVariants({
+    latest: {
+      ...sampleReport,
+      slidesVariants: migratedVariants,
+    },
+    presentationId: "pres_new_eclipse",
+    presentationUrl: "https://docs.google.com/presentation/d/pres_new_eclipse/edit",
+    title: "Architecting Enterprise AI Agent Platforms — Eclipse",
+    style: "editorial",
+    visualTheme: eclipseDef,
+    deckMode: "strategy",
+    slideCount: 16,
+    createdAt: "2026-12-15T03:00:00.000Z",
+  });
+  assert.equal(refinedVariants.length, 2);
+  assert.equal(refinedVariants[1].id, migratedVariants[1].id);
+  assert.equal(refinedVariants[1].slideCount, 16);
+
+  // Cap at 12 newest variants
+  let cappedVariants = refinedVariants;
+  for (let i = 0; i < 15; i++) {
+    cappedVariants = buildNextSlidesVariants({
+      latest: { ...sampleReport, slidesVariants: cappedVariants },
+      presentationId: `pres_cap_${i}`,
+      presentationUrl: `https://docs.google.com/presentation/d/pres_cap_${i}/edit`,
+      title: `Deck ${i}`,
+      style: "consulting",
+      visualTheme: getVisualThemeById("swiss_modernism")!,
+      deckMode: "executive",
+      slideCount: 10,
+      createdAt: `2026-12-15T04:${String(i).padStart(2, "0")}:00.000Z`,
+    });
+  }
+  assert.equal(cappedVariants.length, 12);
+  assert.equal(cappedVariants[cappedVariants.length - 1].slidesId, "pres_cap_14");
+
   console.log(
-    `slides-studio self-check ✓ (${storyboard.slides.length} layouts, ${built.structureRequests.length} Slides API ops, ${built.imageRequests.length} visuals, ${qaOps.length} QA patch ops, 25-slide educational deck, grounding & Wave 1 narrative engine verified)`,
+    `slides-studio self-check ✓ (${storyboard.slides.length} layouts, ${built.structureRequests.length} Slides API ops, ${built.imageRequests.length} visuals, ${qaOps.length} QA patch ops, ${VISUAL_THEMES.length} curated themes, multi-variant tracking, 25-slide educational deck, grounding & Wave 1 narrative engine verified)`,
   );
 }

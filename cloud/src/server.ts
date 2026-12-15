@@ -104,11 +104,13 @@ import { critiqueWhitePaperSlides, refineGoogleSlidesJob, startGoogleSlidesJob }
 import { refineGoogleSheetJob, startGoogleSheetJob } from "./services/sheets-studio";
 import {
   INFOGRAPHIC_ASSET_ID,
+  deleteInfographicVariant,
   normalizeInfographicOrientation,
   refineWhitePaperInfographic,
   startStandaloneInfographic,
   startWhitePaperInfographic,
 } from "./services/infographic-studio";
+import { listVisualThemeSummaries, normalizeVisualThemeId } from "./services/visual-themes";
 import { emitUserSyncEvent, subscribeToUserSyncEvents } from "./services/sync-events";
 import { sanitizeBrandKit } from "./services/brand-kit";
 import {
@@ -236,7 +238,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.3.1",
+  version: "2.4.0",
   store: store.backend,
   firebaseReady,
   decisionsApiEnabled: isDecisionsApiEnabled(),
@@ -252,11 +254,14 @@ const healthPayload = () => ({
 app.get("/healthz", (_req, res) => { res.json(healthPayload()); });
 app.get("/api/health", (_req, res) => { res.json(healthPayload()); });
 app.get("/api/openapi.json", (_req, res) => { res.json(buildOpenApiSpec(MODEL)); });
+app.get("/api/visual-themes", (_req, res) => {
+  res.json({ ok: true, themes: listVisualThemeSummaries() });
+});
 
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.3.1",
+    version: "2.4.0",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -1031,12 +1036,15 @@ api.get("/research/reports/:reportId/html", async (req, res) => {
     return;
   }
   const style = normalizeReportStyle(typeof req.query.style === "string" ? req.query.style : report.style);
+  const visualTheme = normalizeVisualThemeId(
+    typeof req.query.visualTheme === "string" ? req.query.visualTheme : report.googleDocThemeId,
+  );
   const [blobsRaw, prefs] = await Promise.all([
     Promise.all(report.assets.map(a => store.getWhitePaperAssetBlob(userId, reportId, a.id).catch(() => null))),
     store.getPreferences(userId).catch(() => null),
   ]);
   const blobs = blobsRaw.filter((b): b is NonNullable<typeof b> => Boolean(b));
-  const html = renderWhitePaperStandaloneHTML(report, blobs, style, prefs?.brandKit);
+  const html = renderWhitePaperStandaloneHTML(report, blobs, style, prefs?.brandKit, visualTheme);
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.status(200).send(html);
 });
@@ -1290,6 +1298,7 @@ api.get("/research/reports/:reportId/bundle.zip", async (req, res) => {
 
 const ExportGoogleDocSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  visualTheme: z.string().max(64).optional(),
   accessToken: z.string().min(10).optional(),
 });
 
@@ -1313,6 +1322,7 @@ api.post("/research/reports/:reportId/google-doc", aiRateLimit, async (req, res)
       reportId,
       googleAccessToken: token,
       style: data.style,
+      visualTheme: data.visualTheme,
     });
     res.status(200).json({ ok: true, ...result });
   } catch (error: any) {
@@ -1366,6 +1376,8 @@ const FullAudioSchema = z.object({
 
 const GoogleSlidesSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  visualTheme: z.string().max(64).optional(),
+  createNewVariant: z.boolean().optional(),
   deckMode: z.enum(["executive", "strategy", "keynote", "technical"]).optional(),
   targetSlideCount: z.number().int().min(5).max(30).optional(),
   audience: z.string().max(120).optional(),
@@ -1399,6 +1411,8 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, async (req, r
       googleAccessToken: token,
       publicBaseUrl,
       style: data.style,
+      visualTheme: data.visualTheme,
+      createNewVariant: data.createNewVariant,
       deckMode: data.deckMode,
       targetSlideCount: data.targetSlideCount,
       audience: data.audience,
@@ -1419,6 +1433,8 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, async (req, r
 const RefineSlidesSchema = z.object({
   instructions: z.string().min(3).max(1500),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  visualTheme: z.string().max(64).optional(),
+  createNewVariant: z.boolean().optional(),
   deckMode: z.enum(["executive", "strategy", "keynote", "technical"]).optional(),
   targetSlideCount: z.number().int().min(5).max(30).optional(),
   accessToken: z.string().min(10).optional(),
@@ -1447,6 +1463,8 @@ api.post("/research/reports/:reportId/google-slides/refine", aiRateLimit, async 
       publicBaseUrl,
       instructions: data.instructions,
       style: data.style,
+      visualTheme: data.visualTheme,
+      createNewVariant: data.createNewVariant,
       deckMode: data.deckMode,
       targetSlideCount: data.targetSlideCount,
     });
@@ -1489,6 +1507,8 @@ api.post("/research/reports/:reportId/google-slides/critique", aiRateLimit, asyn
 const InfographicJobSchema = z.object({
   orientation: z.enum(["portrait", "landscape"]).optional(),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  visualTheme: z.string().max(64).optional(),
+  createNewVariant: z.boolean().optional(),
   instructions: z.string().max(1500).optional(),
   force: z.boolean().optional(),
   accessToken: z.string().min(10).optional(),
@@ -1499,6 +1519,7 @@ const StandaloneInfographicSchema = z.object({
   query: z.string().min(2).max(MAX_QUERY_CHARS),
   orientation: z.enum(["portrait", "landscape"]).optional(),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  visualTheme: z.string().max(64).optional(),
   actionItemId: z.string().max(120).optional(),
   instructions: z.string().max(1500).optional(),
   accessToken: z.string().min(10).optional(),
@@ -1508,6 +1529,9 @@ const RefineInfographicSchema = z.object({
   instructions: z.string().min(3).max(1500),
   orientation: z.enum(["portrait", "landscape"]).optional(),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  visualTheme: z.string().max(64).optional(),
+  sourceVariantId: z.string().max(64).optional(),
+  createNewVariant: z.boolean().optional(),
   accessToken: z.string().min(10).optional(),
 });
 
@@ -1526,6 +1550,8 @@ api.post("/research/reports/:reportId/infographic", aiRateLimit, async (req, res
       reportId,
       orientation: data.orientation ?? prefs?.defaultInfographicOrientation,
       style: data.style ?? prefs?.reportStyle,
+      visualTheme: data.visualTheme ?? prefs?.defaultInfographicThemeId,
+      createNewVariant: data.createNewVariant,
       instructions: data.instructions,
       force: data.force,
       googleAccessToken: token,
@@ -1590,6 +1616,7 @@ api.post("/research/infographic", aiRateLimit, async (req, res) => {
       query: data.query.trim(),
       orientation,
       style: data.style ?? prefs?.reportStyle,
+      visualTheme: data.visualTheme ?? prefs?.defaultInfographicThemeId,
       actionItemId,
       instructions: data.instructions,
       googleAccessToken: token,
@@ -1619,6 +1646,9 @@ api.post("/research/reports/:reportId/infographic/refine", aiRateLimit, async (r
       instructions: data.instructions,
       orientation: data.orientation,
       style: data.style,
+      visualTheme: data.visualTheme,
+      sourceVariantId: data.sourceVariantId,
+      createNewVariant: data.createNewVariant,
       googleAccessToken: token,
       brandKit: prefs?.brandKit,
     });
@@ -1626,6 +1656,24 @@ api.post("/research/reports/:reportId/infographic/refine", aiRateLimit, async (r
   } catch (error: any) {
     const msg = String(error?.message || "Could not refine infographic");
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+api.delete("/research/reports/:reportId/infographic/variants/:variantId", async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const reportId = safeSeg(req.params.reportId, "wp");
+  const variantId = safeSeg(req.params.variantId, "");
+  if (!variantId) {
+    res.status(400).json({ error: "Invalid variantId" });
+    return;
+  }
+  try {
+    const report = await deleteInfographicVariant({ store, userId, reportId, variantId });
+    res.status(200).json({ ok: true, report });
+  } catch (error: any) {
+    const msg = String(error?.message || "Could not delete infographic variant");
+    const status = /not found/i.test(msg) ? 404 : 500;
     res.status(status).json({ error: msg });
   }
 });
@@ -1638,7 +1686,22 @@ api.get("/research/reports/:reportId/infographic/image", async (req, res) => {
     res.status(404).json({ error: "Infographic report not found" });
     return;
   }
-  const assetId = report.infographicAssetId || INFOGRAPHIC_ASSET_ID;
+  const requestedAssetId = typeof req.query.assetId === "string" && req.query.assetId.trim()
+    ? safeSeg(req.query.assetId.trim(), "")
+    : "";
+  let assetId = report.infographicAssetId || INFOGRAPHIC_ASSET_ID;
+  if (requestedAssetId) {
+    const allowedAssets = new Set<string>([
+      INFOGRAPHIC_ASSET_ID,
+      ...(report.infographicAssetId ? [report.infographicAssetId] : []),
+      ...((report.infographicVariants || []).map(v => v.assetId)),
+    ]);
+    if (!allowedAssets.has(requestedAssetId)) {
+      res.status(404).json({ error: "Requested infographic variant asset not found" });
+      return;
+    }
+    assetId = requestedAssetId;
+  }
   const blob = await store.getWhitePaperAssetBlob(userId, reportId, assetId);
   if (!blob) {
     res.status(404).json({ error: "Infographic image has not been generated yet" });
@@ -2943,6 +3006,9 @@ const PreferencesPatchSchema = z.object({
   reportStyle: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
   editorialVoice: z.enum(["briefer", "operator", "analyst", "scholar", "narrator"]).optional(),
   defaultInfographicOrientation: z.enum(["portrait", "landscape"]).optional(),
+  defaultInfographicThemeId: z.string().max(64).nullable().optional(),
+  defaultSlidesThemeId: z.string().max(64).nullable().optional(),
+  defaultDocThemeId: z.string().max(64).nullable().optional(),
   timeZone: z.string().optional(),
 });
 
@@ -2950,10 +3016,19 @@ api.put("/preferences", async (req, res) => {
   const data = parseOr400(PreferencesPatchSchema, req.body, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
-  const { brandKit: rawBrandKit, ...rest } = data;
+  const {
+    brandKit: rawBrandKit,
+    defaultInfographicThemeId: rawInfoTheme,
+    defaultSlidesThemeId: rawSlidesTheme,
+    defaultDocThemeId: rawDocTheme,
+    ...rest
+  } = data;
   const sanitizedPatch = {
     ...rest,
     ...(rawBrandKit !== undefined ? { brandKit: rawBrandKit ? sanitizeBrandKit(rawBrandKit) : undefined } : {}),
+    ...(rawInfoTheme !== undefined ? { defaultInfographicThemeId: rawInfoTheme ? normalizeVisualThemeId(rawInfoTheme) : undefined } : {}),
+    ...(rawSlidesTheme !== undefined ? { defaultSlidesThemeId: rawSlidesTheme ? normalizeVisualThemeId(rawSlidesTheme) : undefined } : {}),
+    ...(rawDocTheme !== undefined ? { defaultDocThemeId: rawDocTheme ? normalizeVisualThemeId(rawDocTheme) : undefined } : {}),
   };
   const updated = await store.updatePreferences(userId, sanitizedPatch);
   // Propagate morning briefing schedule updates to all registered user push devices

@@ -81,6 +81,7 @@ export interface DataStore {
   deleteWhitePaperReport(userId: string, reportId: string): Promise<void>;
   saveWhitePaperAssetBlob(userId: string, reportId: string, blob: WhitePaperAssetBlob): Promise<void>;
   getWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<WhitePaperAssetBlob | null>;
+  deleteWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<void>;
 
   saveEphemeralSlideMediaToken(entry: EphemeralSlideMediaToken): Promise<void>;
   getEphemeralSlideMediaToken(token: string): Promise<EphemeralSlideMediaToken | null>;
@@ -632,6 +633,10 @@ export class InMemoryStore implements DataStore {
 
   async getWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<WhitePaperAssetBlob | null> {
     return this.reportAssets.get(this.ak(userId, reportId, assetId)) ?? null;
+  }
+
+  async deleteWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<void> {
+    this.reportAssets.delete(this.ak(userId, reportId, assetId));
   }
 
   async saveEphemeralSlideMediaToken(entry: EphemeralSlideMediaToken): Promise<void> {
@@ -1340,6 +1345,23 @@ export class FirestoreStore implements DataStore {
       mimeType: String(meta.mimeType || "application/octet-stream"),
       data: Buffer.isBuffer(raw) ? raw : Buffer.from(raw),
     };
+  }
+
+  async deleteWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<void> {
+    const cleanAssetId = safeSeg(assetId, "asset");
+    const assetDocRef = this.reportRef(userId, reportId).collection("assets").doc(cleanAssetId);
+    const doc = await assetDocRef.get().catch(() => null);
+    if (doc?.exists) {
+      const meta = doc.data() as Record<string, any>;
+      if (meta.storageBackend === "gcs" && meta.gcsBucket && meta.gcsPath) {
+        await admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath)).delete().catch(() => {});
+      }
+      const chunksSnap = await assetDocRef.collection("chunks").get().catch(() => null);
+      if (chunksSnap) {
+        for (const c of chunksSnap.docs) await c.ref.delete().catch(() => {});
+      }
+      await assetDocRef.delete().catch(() => {});
+    }
   }
 
   async saveEphemeralSlideMediaToken(entry: EphemeralSlideMediaToken): Promise<void> {

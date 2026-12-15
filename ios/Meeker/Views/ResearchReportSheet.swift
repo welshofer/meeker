@@ -256,10 +256,16 @@ struct ResearchReportSheet: View {
     @State private var googleSlidesError: String?
     @State private var googleSheetError: String?
     @State private var infographicError: String?
-    @State private var selectedSlidesStyleOverride: ReportStyle?
     @State private var selectedSlidesDeckModeOverride: SlideDeckMode?
     @State private var selectedSlideCountOverride: Int?
     @State private var selectedInfographicOrientationOverride: InfographicOrientation?
+    @State private var selectedInfographicThemeId: String?
+    @State private var selectedSlidesThemeId: String?
+    @State private var selectedDocThemeId: String?
+    @State private var activeInfographicVariantId: String?
+    @State private var activeThemePickerTarget: StudioThemePickerTarget?
+    @State private var showMultiVariantLightbox = false
+    @State private var activeRefineInfographicVariantId: String?
     @State private var selectedEditorialVoiceOverride: EditorialVoice?
     @State private var selectedAudioFormatOverride: AudioProductionFormat?
     @State private var selectedPodcastStyleOverride: PodcastStyle?
@@ -275,7 +281,6 @@ struct ResearchReportSheet: View {
     @State private var styleChooserTriggersExport = false
     @State private var pendingStyleExportQuickLook = true
     @State private var lightboxAsset: WhitePaperAsset?
-    @State private var activeInfographicLightbox: InfographicLightboxContext?
     @State private var activeRefineTarget: StudioRefineTarget?
     @State private var refineInitialInstructions: String = ""
     @State private var isRunningSlideCritique = false
@@ -439,9 +444,16 @@ struct ResearchReportSheet: View {
         hasher.combine(wp.editorialVoice?.rawValue)
         hasher.combine(wp.qualityScore)
         hasher.combine(wp.narrativeArcName)
+        hasher.combine(wp.googleDocUrl)
+        hasher.combine(wp.googleDocThemeId)
+        hasher.combine(wp.googleDocVariants?.count ?? 0)
+        hasher.combine(wp.googleDocVariants?.last?.id)
         hasher.combine(wp.googleSlidesStatus?.rawValue)
         hasher.combine(wp.googleSlidesProgress)
         hasher.combine(wp.googleSlidesStage)
+        hasher.combine(wp.googleSlidesThemeId)
+        hasher.combine(wp.slidesVariants?.count ?? 0)
+        hasher.combine(wp.slidesVariants?.last?.id)
         hasher.combine(wp.googleSheetStatus?.rawValue)
         hasher.combine(wp.googleSheetProgress)
         hasher.combine(wp.googleSheetStage)
@@ -449,12 +461,17 @@ struct ResearchReportSheet: View {
         hasher.combine(wp.infographicProgress)
         hasher.combine(wp.infographicStage)
         hasher.combine(wp.infographicAssetId)
+        hasher.combine(wp.infographicThemeId)
+        hasher.combine(wp.infographicVariants?.count ?? 0)
+        hasher.combine(wp.infographicVariants?.last?.id)
         hasher.combine(wp.fullAudioStatus?.rawValue)
         hasher.combine(wp.fullAudioProgress)
         hasher.combine(wp.fullAudioStage)
         hasher.combine(wp.fullAudioFormat?.rawValue)
         hasher.combine(wp.fullAudioPodcastStyle?.rawValue)
-        return appModel?.infographicImageCache[wp.id]?.count
+        let cacheKey = MeekerAppModel.infographicCacheKey(reportId: wp.id, assetId: wp.infographicAssetId)
+        return appModel?.infographicImageCache[cacheKey]?.count
+            ?? appModel?.infographicImageCache[wp.id]?.count
     }
 
     @inline(never)
@@ -464,6 +481,9 @@ struct ResearchReportSheet: View {
         hasher.combine(sl.googleSlidesStatus?.rawValue)
         hasher.combine(sl.googleSlidesProgress)
         hasher.combine(sl.googleSlidesStage)
+        hasher.combine(sl.googleSlidesThemeId)
+        hasher.combine(sl.slidesVariants?.count ?? 0)
+        hasher.combine(sl.slidesVariants?.last?.id)
         hasher.combine(sl.narrativeArcName)
     }
 
@@ -484,7 +504,12 @@ struct ResearchReportSheet: View {
         hasher.combine(inf.infographicProgress)
         hasher.combine(inf.infographicStage)
         hasher.combine(inf.infographicAssetId)
-        return appModel?.infographicImageCache[inf.id]?.count
+        hasher.combine(inf.infographicThemeId)
+        hasher.combine(inf.infographicVariants?.count ?? 0)
+        hasher.combine(inf.infographicVariants?.last?.id)
+        let cacheKey = MeekerAppModel.infographicCacheKey(reportId: inf.id, assetId: inf.infographicAssetId)
+        return appModel?.infographicImageCache[cacheKey]?.count
+            ?? appModel?.infographicImageCache[inf.id]?.count
     }
 
     /// Touches every reactive live-progress field directly inside `body` so SwiftUI's `@Observable`
@@ -499,9 +524,12 @@ struct ResearchReportSheet: View {
         hasher.combine(current.whitePaperStatus?.rawValue)
         hasher.combine(current.whitePaperProgress)
         hasher.combine(current.whitePaperStage)
+        hasher.combine(current.googleDocUrl)
+        hasher.combine(current.googleDocVariantCount)
         hasher.combine(current.googleSlidesStatus?.rawValue)
         hasher.combine(current.googleSlidesProgress)
         hasher.combine(current.googleSlidesUrl)
+        hasher.combine(current.slidesVariantCount)
         hasher.combine(current.googleSheetStatus?.rawValue)
         hasher.combine(current.googleSheetProgress)
         hasher.combine(current.googleSheetUrl)
@@ -509,6 +537,7 @@ struct ResearchReportSheet: View {
         hasher.combine(current.infographicProgress)
         hasher.combine(current.infographicOrientation?.rawValue)
         hasher.combine(current.infographicDriveUrl)
+        hasher.combine(current.infographicVariantCount)
         hasher.combine(current.fullAudioStatus?.rawValue)
         hasher.combine(current.fullAudioProgress)
         hasher.combine(current.fullAudioFormat?.rawValue)
@@ -517,6 +546,7 @@ struct ResearchReportSheet: View {
         combineSlidesObservation(for: current, into: &hasher)
         combineSheetObservation(for: current, into: &hasher)
         let infCacheBytes = combineInfographicObservation(for: current, into: &hasher)
+        hasher.combine(appModel?.infographicImageCache.count ?? 0)
         hasher.combine(infCacheBytes ?? wpCacheBytes ?? -1)
         return hasher.finalize()
     }
@@ -561,24 +591,178 @@ struct ResearchReportSheet: View {
         return resolveInfographicOrientation(for: current)
     }
 
-    private var chosenSlidesStyle: ReportStyle {
-        if let override = selectedSlidesStyleOverride { return override }
-        if let sl = slidesReport, let style = sl.googleSlidesStyle { return style }
-        return activeStyle
-    }
-
-    private var chosenSlidesDeckMode: SlideDeckMode {
-        if let override = selectedSlidesDeckModeOverride { return override }
-        if let sl = slidesReport, let mode = sl.googleSlidesMode { return mode }
-        if let mode = appModel?.preferences.brandKit?.defaultDeckMode { return mode }
-        return .strategy
-    }
-
     private var chosenSlideCount: Int? {
         if let override = selectedSlideCountOverride {
             return override > 0 ? override : nil
         }
         return liveItem.requestedSlideCount
+    }
+
+    @inline(never)
+    private func resolveInfographicTheme(reportThemeId: String?, reportStyle: ReportStyle?) -> VisualThemePreset {
+        if let override = selectedInfographicThemeId, let preset = VisualThemePreset.find(override) {
+            return preset
+        }
+        if let pref = appModel?.preferences.defaultInfographicThemeId, let preset = VisualThemePreset.find(pref) {
+            return preset
+        }
+        if let rTheme = reportThemeId, let preset = VisualThemePreset.find(rTheme) {
+            return preset
+        }
+        return VisualThemePreset.defaultTheme(for: reportStyle ?? activeStyle)
+    }
+
+    @inline(never)
+    private func resolveSlidesTheme(reportThemeId: String?, reportStyle: ReportStyle?) -> VisualThemePreset {
+        if let override = selectedSlidesThemeId, let preset = VisualThemePreset.find(override) {
+            return preset
+        }
+        if let pref = appModel?.preferences.defaultSlidesThemeId, let preset = VisualThemePreset.find(pref) {
+            return preset
+        }
+        if let rTheme = reportThemeId, let preset = VisualThemePreset.find(rTheme) {
+            return preset
+        }
+        return VisualThemePreset.defaultTheme(for: reportStyle ?? activeStyle)
+    }
+
+    @inline(never)
+    private func resolveDocTheme(reportThemeId: String?, reportStyle: ReportStyle?) -> VisualThemePreset {
+        if let override = selectedDocThemeId, let preset = VisualThemePreset.find(override) {
+            return preset
+        }
+        if let pref = appModel?.preferences.defaultDocThemeId, let preset = VisualThemePreset.find(pref) {
+            return preset
+        }
+        if let rTheme = reportThemeId, let preset = VisualThemePreset.find(rTheme) {
+            return preset
+        }
+        return VisualThemePreset.defaultTheme(for: reportStyle ?? activeStyle)
+    }
+
+    @inline(never)
+    private func briefInfographicThemeMeta(for current: ActionItem) -> (themeId: String?, style: ReportStyle?)? {
+        guard let inf = appModel?.infographicReport(for: current) else { return nil }
+        return (inf.infographicThemeId, inf.infographicStyle ?? inf.style)
+    }
+
+    @inline(never)
+    private func primaryInfographicThemeMeta(for current: ActionItem) -> (themeId: String?, style: ReportStyle?)? {
+        guard let wp = appModel?.whitePaperReport(for: current) else { return nil }
+        return (wp.infographicThemeId, wp.infographicStyle ?? wp.style)
+    }
+
+    @inline(never)
+    private func reportInfographicThemeMeta(for current: ActionItem) -> (themeId: String?, style: ReportStyle?) {
+        if let meta = briefInfographicThemeMeta(for: current) { return meta }
+        if let meta = primaryInfographicThemeMeta(for: current) { return meta }
+        return (nil, nil)
+    }
+
+    @inline(never)
+    private func briefSlidesThemeMeta(for current: ActionItem) -> (themeId: String?, style: ReportStyle?)? {
+        guard let sl = appModel?.googleSlidesReport(for: current) else { return nil }
+        return (sl.googleSlidesThemeId, sl.googleSlidesStyle ?? sl.style)
+    }
+
+    @inline(never)
+    private func primarySlidesThemeMeta(for current: ActionItem) -> (themeId: String?, style: ReportStyle?)? {
+        guard let wp = appModel?.whitePaperReport(for: current) else { return nil }
+        return (wp.googleSlidesThemeId, wp.googleSlidesStyle ?? wp.style)
+    }
+
+    @inline(never)
+    private func reportSlidesThemeMeta(for current: ActionItem) -> (themeId: String?, style: ReportStyle?) {
+        if let meta = briefSlidesThemeMeta(for: current) { return meta }
+        if let meta = primarySlidesThemeMeta(for: current) { return meta }
+        return (nil, nil)
+    }
+
+    @inline(never)
+    private func reportDocThemeMeta(for current: ActionItem) -> (themeId: String?, style: ReportStyle?) {
+        if let wp = appModel?.whitePaperReport(for: current) {
+            return (wp.googleDocThemeId, wp.style)
+        }
+        return (nil, nil)
+    }
+
+    @inline(never)
+    private func resolvePickerSelectedThemeId(for target: StudioThemePickerTarget) -> String {
+        let current = liveItem
+        switch target {
+        case .infographic:
+            let meta = reportInfographicThemeMeta(for: current)
+            return resolveInfographicTheme(reportThemeId: meta.themeId, reportStyle: meta.style).id
+        case .slides:
+            let meta = reportSlidesThemeMeta(for: current)
+            return resolveSlidesTheme(reportThemeId: meta.themeId, reportStyle: meta.style).id
+        case .docs:
+            let meta = reportDocThemeMeta(for: current)
+            return resolveDocTheme(reportThemeId: meta.themeId, reportStyle: meta.style).id
+        }
+    }
+
+    private struct InfographicLightboxPayload {
+        let reportId: String
+        let variants: [InfographicVariant]
+        let fallbackDriveUrl: String?
+    }
+
+    @inline(never)
+    private func briefInfographicLightboxPayload(for current: ActionItem) -> InfographicLightboxPayload? {
+        guard let inf = appModel?.infographicReport(for: current) else { return nil }
+        let variants = inf.resolvedInfographicVariants
+        guard !variants.isEmpty else { return nil }
+        return InfographicLightboxPayload(
+            reportId: inf.id,
+            variants: variants,
+            fallbackDriveUrl: inf.infographicDriveUrl ?? current.infographicDriveUrl
+        )
+    }
+
+    @inline(never)
+    private func primaryInfographicLightboxPayload(for current: ActionItem) -> InfographicLightboxPayload? {
+        guard let wp = appModel?.whitePaperReport(for: current) else { return nil }
+        let variants = wp.resolvedInfographicVariants
+        guard !variants.isEmpty else { return nil }
+        return InfographicLightboxPayload(
+            reportId: wp.id,
+            variants: variants,
+            fallbackDriveUrl: wp.infographicDriveUrl ?? current.infographicDriveUrl
+        )
+    }
+
+    @inline(never)
+    private func resolveInfographicLightboxPayload() -> InfographicLightboxPayload? {
+        let current = liveItem
+        if let payload = briefInfographicLightboxPayload(for: current) { return payload }
+        return primaryInfographicLightboxPayload(for: current)
+    }
+
+    private func handleVisualThemeSelected(_ theme: VisualThemePreset, for target: StudioThemePickerTarget) {
+        switch target {
+        case .infographic(let renderImmediately):
+            selectedInfographicThemeId = theme.id
+            if renderImmediately {
+                triggerInfographicBuild(
+                    force: true,
+                    visualThemeId: theme.id,
+                    orientationOverride: chosenInfographicOrientation,
+                    createNewVariant: true
+                )
+            }
+        case .slides(let renderImmediately):
+            selectedSlidesThemeId = theme.id
+            if renderImmediately {
+                triggerGoogleSlidesBuild(
+                    force: true,
+                    visualThemeId: theme.id,
+                    createNewVariant: true
+                )
+            }
+        case .docs:
+            selectedDocThemeId = theme.id
+        }
     }
 
     private var isWhitePaperCompleted: Bool {
@@ -880,22 +1064,31 @@ struct ResearchReportSheet: View {
                     )
                 }
             }
-            .sheet(item: $activeInfographicLightbox) { ctx in
-                InfographicLightboxSheet(
-                    context: ctx,
-                    imageData: appModel?.infographicImageCache[ctx.report.id] ?? ctx.initialImageData,
-                    onReload: {
-                        try await appModel?.loadInfographicImageData(reportId: ctx.report.id, forceRefresh: true)
-                    },
-                    onRefine: {
-                        activeInfographicLightbox = nil
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(260))
-                            refineInitialInstructions = ""
-                            activeRefineTarget = .infographic(ctx.report)
+            .fullScreenCover(isPresented: $showMultiVariantLightbox) {
+                if let payload = resolveInfographicLightboxPayload() {
+                    MultiVariantInfographicLightbox(
+                        reportId: payload.reportId,
+                        variants: payload.variants,
+                        initialVariantId: activeInfographicVariantId,
+                        fallbackDriveUrl: payload.fallbackDriveUrl,
+                        accent: Self.infographicAccent,
+                        onRenderAnotherStyle: {
+                            activeThemePickerTarget = .infographic(renderImmediately: true)
+                        },
+                        onDeleteVariant: { variant in
+                            await performDeleteInfographicVariant(reportId: payload.reportId, variant: variant)
                         }
-                    }
-                )
+                    )
+                }
+            }
+            .sheet(item: $activeThemePickerTarget) { target in
+                VisualThemePickerSheet(
+                    title: target.title,
+                    subtitle: target.subtitle,
+                    selectedThemeId: resolvePickerSelectedThemeId(for: target)
+                ) { chosen in
+                    handleVisualThemeSelected(chosen, for: target)
+                }
             }
             .sheet(item: $activeSlideCritique) { ctx in
                 SlideCritiqueResultSheet(
@@ -916,6 +1109,7 @@ struct ResearchReportSheet: View {
             }
             .sheet(item: $activeRefineTarget, onDismiss: {
                 refineInitialInstructions = ""
+                activeRefineInfographicVariantId = nil
             }) { target in
                 StudioRefinementSheet(
                     target: target,
@@ -2071,7 +2265,8 @@ struct ResearchReportSheet: View {
                 if hasCompletedWP {
                     Button {
                         if let wp = whitePaper {
-                            exportToGoogleDocs(wp)
+                            let docTheme = resolveDocTheme(reportThemeId: wp.googleDocThemeId, reportStyle: wp.style)
+                            exportToGoogleDocs(reportId: wp.id, visualThemeId: docTheme.id)
                         }
                     } label: {
                         Label("Save as Google Doc (with Visuals)", systemImage: "doc.badge.arrow.up")
@@ -2469,7 +2664,8 @@ struct ResearchReportSheet: View {
         let folderURL: URL?
         let chosenDeckMode: SlideDeckMode
         let chosenCount: Int?
-        let chosenStyle: ReportStyle
+        let chosenTheme: VisualThemePreset
+        let variants: [SlidesVariant]
         let errorText: String?
         let arcName: String
         let scoreSummary: String
@@ -2489,8 +2685,9 @@ struct ResearchReportSheet: View {
 
         let isRunning: Bool
         let hasCompleted: Bool
-        let chosenStyle: ReportStyle
         let chosenDeckMode: SlideDeckMode
+        let chosenTheme: VisualThemePreset
+        let variants: [SlidesVariant]
         let slideCount: Int
         let visualCount: Int
         let currentStatus: WhitePaperSlidesStatus
@@ -2498,7 +2695,7 @@ struct ResearchReportSheet: View {
         let folderURL: URL?
         let pct: Int
         let stageText: String
-        let styleLabel: String
+        let themeLabel: String
         let modeLabel: String
         let qaCount: Int
         let errorText: String?
@@ -2508,8 +2705,9 @@ struct ResearchReportSheet: View {
         if let wp {
             isRunning = isStartingGoogleSlides || wp.isGeneratingGoogleSlides || current.isGeneratingGoogleSlides
             hasCompleted = !isRunning && (wp.hasCompletedGoogleSlides || current.hasCompletedGoogleSlides)
-            chosenStyle = selectedSlidesStyleOverride ?? wp.googleSlidesStyle ?? fallbackStyle
             chosenDeckMode = selectedSlidesDeckModeOverride ?? wp.googleSlidesMode ?? defaultDeckMode
+            chosenTheme = resolveSlidesTheme(reportThemeId: wp.googleSlidesThemeId, reportStyle: wp.googleSlidesStyle ?? wp.style)
+            variants = wp.resolvedSlidesVariants
             slideCount = wp.googleSlidesCount ?? current.googleSlidesCount ?? chosenCount ?? 10
             visualCount = wp.googleSlidesVisualCount ?? 0
             currentStatus = wp.googleSlidesStatus ?? current.googleSlidesStatus ?? .queued
@@ -2517,7 +2715,7 @@ struct ResearchReportSheet: View {
             folderURL = wp.googleSlidesFolderUrl.flatMap(URL.init(string:))
             pct = max(5, min(99, wp.googleSlidesProgress ?? current.googleSlidesProgress ?? 8))
             stageText = wp.googleSlidesStage ?? Self.fallbackSlidesStage(for: currentStatus)
-            styleLabel = (wp.googleSlidesStyle ?? chosenStyle).shortName
+            themeLabel = variants.last?.visualTheme.shortName ?? chosenTheme.shortName
             modeLabel = (wp.googleSlidesMode ?? chosenDeckMode).shortName
             qaCount = wp.googleSlidesQaFixes ?? 0
             errorText = googleSlidesError ?? wp.googleSlidesError
@@ -2526,8 +2724,9 @@ struct ResearchReportSheet: View {
         } else {
             isRunning = isStartingGoogleSlides || current.isGeneratingGoogleSlides
             hasCompleted = !isRunning && current.hasCompletedGoogleSlides
-            chosenStyle = selectedSlidesStyleOverride ?? fallbackStyle
             chosenDeckMode = selectedSlidesDeckModeOverride ?? defaultDeckMode
+            chosenTheme = resolveSlidesTheme(reportThemeId: nil, reportStyle: fallbackStyle)
+            variants = []
             slideCount = current.googleSlidesCount ?? chosenCount ?? 10
             visualCount = 0
             currentStatus = current.googleSlidesStatus ?? .queued
@@ -2535,7 +2734,7 @@ struct ResearchReportSheet: View {
             folderURL = nil
             pct = max(5, min(99, current.googleSlidesProgress ?? 8))
             stageText = Self.fallbackSlidesStage(for: currentStatus)
-            styleLabel = chosenStyle.shortName
+            themeLabel = chosenTheme.shortName
             modeLabel = chosenDeckMode.shortName
             qaCount = 0
             errorText = googleSlidesError
@@ -2544,10 +2743,11 @@ struct ResearchReportSheet: View {
         }
 
         let visualSuffix = visualCount > 0 ? " · \(visualCount) visuals" : ""
+        let variantSuffix = variants.count > 1 ? " · \(variants.count) styles" : ""
         let qaSuffix = qaCount > 0 ? " · Vision QA" : ""
         let subtitleText = hasCompleted
-            ? "\(slideCount) slides\(visualSuffix) · \(modeLabel) · \(styleLabel)\(qaSuffix)"
-            : "15 executive layouts, 2-pass SCQA critic, Nano Banana Art Bible, on-demand charts & Multimodal Vision QA."
+            ? "\(slideCount) slides\(visualSuffix) · \(modeLabel) · \(themeLabel)\(variantSuffix)\(qaSuffix)"
+            : "15 executive layouts, 20 visual themes, 2-pass SCQA critic, Nano Banana Art Bible & Vision QA."
 
         return SlidesCardState(
             isRunning: isRunning,
@@ -2560,7 +2760,8 @@ struct ResearchReportSheet: View {
             folderURL: folderURL,
             chosenDeckMode: chosenDeckMode,
             chosenCount: chosenCount,
-            chosenStyle: chosenStyle,
+            chosenTheme: chosenTheme,
+            variants: variants,
             errorText: errorText,
             arcName: arcName,
             scoreSummary: scoreSummary
@@ -2599,13 +2800,12 @@ struct ResearchReportSheet: View {
 
                 Spacer(minLength: 4)
 
-                // Quick Deck Mode & Theme switcher pills for slides deck
+                // Quick Deck Mode & Slide Count switcher pills for slides deck
                 if !state.isRunning {
                     _IsolatedSection {
                         slidesHeaderOptionsMenus(
                             deckMode: state.chosenDeckMode,
                             slideCount: state.chosenCount,
-                            style: state.chosenStyle,
                             accent: slidesGold
                         )
                     }
@@ -2613,7 +2813,7 @@ struct ResearchReportSheet: View {
 
                 if state.hasCompleted && !state.isRunning {
                     Button {
-                        triggerGoogleSlidesBuild(force: true)
+                        triggerGoogleSlidesBuild(force: true, visualThemeId: state.chosenTheme.id, createNewVariant: false)
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
@@ -2646,10 +2846,41 @@ struct ResearchReportSheet: View {
                         accent: slidesGold
                     )
                 }
+                Divider()
+                    .opacity(0.4)
+                _IsolatedSection {
+                    SlidesThemeAndVariantsBar(
+                        selectedTheme: state.chosenTheme,
+                        variants: state.variants,
+                        isGenerating: state.isRunning,
+                        accent: slidesGold,
+                        onOpenThemePicker: {
+                            activeThemePickerTarget = .slides(renderImmediately: false)
+                        },
+                        onRenderNewStyledDeck: { themeId in
+                            triggerGoogleSlidesBuild(force: true, visualThemeId: themeId, createNewVariant: true)
+                        }
+                    )
+                }
             } else {
+                _IsolatedSection {
+                    SlidesThemeAndVariantsBar(
+                        selectedTheme: state.chosenTheme,
+                        variants: [],
+                        isGenerating: state.isRunning,
+                        accent: slidesGold,
+                        onOpenThemePicker: {
+                            activeThemePickerTarget = .slides(renderImmediately: false)
+                        },
+                        onRenderNewStyledDeck: { themeId in
+                            triggerGoogleSlidesBuild(force: false, visualThemeId: themeId, createNewVariant: false)
+                        }
+                    )
+                }
                 _IsolatedSection {
                     slidesIdleBody(
                         isRunning: state.isRunning,
+                        chosenTheme: state.chosenTheme,
                         errorText: state.errorText,
                         accent: slidesGold
                     )
@@ -2669,7 +2900,6 @@ struct ResearchReportSheet: View {
     private func slidesHeaderOptionsMenus(
         deckMode: SlideDeckMode,
         slideCount: Int?,
-        style: ReportStyle,
         accent: Color
     ) -> some View {
         HStack(spacing: 5) {
@@ -2736,33 +2966,6 @@ struct ResearchReportSheet: View {
                 .foregroundStyle(.secondary)
             }
             .accessibilityLabel("Choose target slide count")
-
-            Menu {
-                ForEach(ReportStyle.allCases, id: \.self) { st in
-                    Button {
-                        MeekerHaptics.lightTap()
-                        selectedSlidesStyleOverride = st
-                    } label: {
-                        if st == style {
-                            Label(st.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(st.displayName)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "paintbrush.pointed.fill")
-                        .font(.system(size: 9))
-                    Text(style.shortName)
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Color.primary.opacity(0.06), in: Capsule())
-                .foregroundStyle(.secondary)
-            }
-            .accessibilityLabel("Choose Google Slides theme")
         }
     }
 
@@ -2902,16 +3105,19 @@ struct ResearchReportSheet: View {
     @inline(never)
     private func slidesIdleBody(
         isRunning: Bool,
+        chosenTheme: VisualThemePreset,
         errorText: String?,
         accent: Color
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                triggerGoogleSlidesBuild(force: false)
+                triggerGoogleSlidesBuild(force: false, visualThemeId: chosenTheme.id, createNewVariant: false)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "sparkles.rectangle.stack.fill")
-                    Text("Create Google Slides Deck")
+                    Text("Create \(chosenTheme.shortName) Slides Deck")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .font(.caption.weight(.bold))
                 .frame(maxWidth: .infinity)
@@ -3152,14 +3358,12 @@ struct ResearchReportSheet: View {
     }
 
     @inline(never)
-    private func resolveSlidesLaunchOptions(for current: ActionItem) -> (style: ReportStyle, deckMode: SlideDeckMode) {
+    private func resolveSlidesDeckMode(for current: ActionItem) -> SlideDeckMode {
         let defaultDeckMode = appModel?.preferences.brandKit?.defaultDeckMode ?? .strategy
         if let sl = appModel?.googleSlidesReport(for: current) {
-            let style = selectedSlidesStyleOverride ?? sl.googleSlidesStyle ?? activeStyle
-            let deckMode = selectedSlidesDeckModeOverride ?? sl.googleSlidesMode ?? defaultDeckMode
-            return (style, deckMode)
+            return selectedSlidesDeckModeOverride ?? sl.googleSlidesMode ?? defaultDeckMode
         }
-        return (selectedSlidesStyleOverride ?? activeStyle, selectedSlidesDeckModeOverride ?? defaultDeckMode)
+        return selectedSlidesDeckModeOverride ?? defaultDeckMode
     }
 
     @inline(never)
@@ -3168,14 +3372,23 @@ struct ResearchReportSheet: View {
         return (wp.status == .completed || current.hasCompletedWhitePaper) ? wp : nil
     }
 
-    private func triggerGoogleSlidesBuild(force: Bool) {
+    private func triggerGoogleSlidesBuild(
+        force: Bool,
+        visualThemeId: String? = nil,
+        createNewVariant: Bool? = nil
+    ) {
         guard !isStartingGoogleSlides else { return }
         googleSlidesError = nil
         exportError = nil
         isStartingGoogleSlides = true
         let targetItem = liveItem
         let targetWP = resolveCompletedWhitePaper(for: targetItem)
-        let options = resolveSlidesLaunchOptions(for: targetItem)
+        let deckMode = resolveSlidesDeckMode(for: targetItem)
+        let resolvedTheme: VisualThemePreset = {
+            if let visualThemeId, let found = VisualThemePreset.find(visualThemeId) { return found }
+            let meta = reportSlidesThemeMeta(for: targetItem)
+            return resolveSlidesTheme(reportThemeId: meta.themeId, reportStyle: meta.style)
+        }()
         let targetCount: Int? = {
             if let override = selectedSlideCountOverride {
                 return override > 0 ? override : nil
@@ -3189,8 +3402,10 @@ struct ResearchReportSheet: View {
                 try await appModel.startGoogleSlidesDeck(
                     for: targetItem,
                     report: targetWP,
-                    style: options.style,
-                    deckMode: options.deckMode,
+                    style: resolvedTheme.baseStyle,
+                    visualTheme: resolvedTheme.id,
+                    createNewVariant: createNewVariant,
+                    deckMode: deckMode,
                     targetSlideCount: targetCount,
                     audience: targetItem.deliverableAudience,
                     instructions: targetItem.deliverableInstructions,
@@ -3503,9 +3718,11 @@ struct ResearchReportSheet: View {
         }
     }
 
-    // MARK: - Infographic Studio Card (Portrait 3:4 & Landscape 16:9)
+    // MARK: - Infographic Studio Card (Portrait 3:4 & Landscape 16:9 · Multi-Style Gallery)
 
     private struct InfographicCardState {
+        let reportId: String?
+        let currentAssetId: String?
         let isRunning: Bool
         let hasCompleted: Bool
         let subtitleText: String
@@ -3513,7 +3730,8 @@ struct ResearchReportSheet: View {
         let renderedOrientation: InfographicOrientation
         let chosenOrientation: InfographicOrientation
         let activeOrientation: InfographicOrientation
-        let orientationChanged: Bool
+        let chosenTheme: VisualThemePreset
+        let variants: [InfographicVariant]
         let driveURLString: String?
         let pct: Int
         let stageText: String
@@ -3524,10 +3742,14 @@ struct ResearchReportSheet: View {
     private func resolveInfographicCardState(wp: WhitePaperReport?) -> InfographicCardState {
         let current = liveItem
         let chosenOrientation = resolveInfographicOrientation(for: current)
+        let reportId: String?
+        let currentAssetId: String?
         let isRunning: Bool
         let hasCompleted: Bool
         let currentStatus: WhitePaperInfographicStatus
         let renderedOrientation: InfographicOrientation
+        let chosenTheme: VisualThemePreset
+        let variants: [InfographicVariant]
         let driveURLString: String?
         let pct: Int
         let stageText: String
@@ -3535,10 +3757,14 @@ struct ResearchReportSheet: View {
         let errorText: String?
 
         if let wp {
+            reportId = wp.id
+            currentAssetId = wp.infographicAssetId
             isRunning = isStartingInfographic || wp.isGeneratingInfographic || current.isGeneratingInfographic
             hasCompleted = !isRunning && (wp.hasCompletedInfographic || current.hasCompletedInfographic)
             currentStatus = wp.infographicStatus ?? current.infographicStatus ?? .queued
             renderedOrientation = wp.infographicOrientation ?? current.infographicOrientation ?? chosenOrientation
+            chosenTheme = resolveInfographicTheme(reportThemeId: wp.infographicThemeId, reportStyle: wp.infographicStyle ?? wp.style)
+            variants = wp.resolvedInfographicVariants
             driveURLString = wp.infographicDriveUrl ?? current.infographicDriveUrl
             pct = max(6, min(99, wp.infographicProgress ?? current.infographicProgress ?? 10))
             stageText = wp.infographicStage ?? Self.fallbackInfographicStage(for: currentStatus)
@@ -3546,10 +3772,14 @@ struct ResearchReportSheet: View {
             captionText = rawCap.isEmpty ? nil : rawCap
             errorText = infographicError ?? wp.infographicError
         } else {
+            reportId = nil
+            currentAssetId = nil
             isRunning = isStartingInfographic || current.isGeneratingInfographic
             hasCompleted = !isRunning && current.hasCompletedInfographic
             currentStatus = current.infographicStatus ?? .queued
             renderedOrientation = current.infographicOrientation ?? chosenOrientation
+            chosenTheme = resolveInfographicTheme(reportThemeId: nil, reportStyle: nil)
+            variants = []
             driveURLString = current.infographicDriveUrl
             pct = max(6, min(99, current.infographicProgress ?? 10))
             stageText = Self.fallbackInfographicStage(for: currentStatus)
@@ -3558,16 +3788,20 @@ struct ResearchReportSheet: View {
         }
 
         let activeOrientation = isRunning ? renderedOrientation : chosenOrientation
-        let orientationChanged = hasCompleted && chosenOrientation != renderedOrientation
         let subtitleText: String = {
             if hasCompleted {
+                if variants.count > 1 {
+                    return "\(variants.count) styled posters · flip themes, zoom fullscreen, or render another style"
+                }
                 if let captionText { return captionText }
-                return "\(renderedOrientation.displayName) publication graphic · tap to zoom or refine"
+                return "\(renderedOrientation.displayName) · \(chosenTheme.shortName) · tap to zoom or add more styles"
             }
-            return "Publication-grade Nano Banana infographic in Portrait (3:4) or Landscape (16:9) with verified key metrics."
+            return "Publication-grade Nano Banana infographic in 20 curated visual styles — Portrait (3:4) or Landscape (16:9)."
         }()
 
         return InfographicCardState(
+            reportId: reportId,
+            currentAssetId: currentAssetId,
             isRunning: isRunning,
             hasCompleted: hasCompleted,
             subtitleText: subtitleText,
@@ -3575,7 +3809,8 @@ struct ResearchReportSheet: View {
             renderedOrientation: renderedOrientation,
             chosenOrientation: chosenOrientation,
             activeOrientation: activeOrientation,
-            orientationChanged: orientationChanged,
+            chosenTheme: chosenTheme,
+            variants: variants,
             driveURLString: driveURLString,
             pct: pct,
             stageText: stageText,
@@ -3587,14 +3822,6 @@ struct ResearchReportSheet: View {
         let accent = Self.infographicAccent
         let state = resolveInfographicCardState(wp: wp)
 
-        let orientationBinding = Binding<InfographicOrientation>(
-            get: { chosenInfographicOrientation },
-            set: { newValue in
-                MeekerHaptics.lightTap()
-                selectedInfographicOrientationOverride = newValue
-            }
-        )
-
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "rectangle.3.group.fill")
@@ -3604,7 +3831,11 @@ struct ResearchReportSheet: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(state.hasCompleted ? "Infographic Ready" : "Infographic Studio")
+                        Text(
+                            state.hasCompleted
+                                ? (state.variants.count > 1 ? "Infographic Gallery (\(state.variants.count))" : "Infographic Ready")
+                                : "Infographic Studio"
+                        )
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.primary)
                         Text("Nano Banana")
@@ -3626,25 +3857,20 @@ struct ResearchReportSheet: View {
 
                 if state.hasCompleted && !state.isRunning {
                     Button {
-                        triggerInfographicBuild(force: true)
+                        triggerInfographicBuild(
+                            force: true,
+                            visualThemeId: state.chosenTheme.id,
+                            orientationOverride: state.chosenOrientation,
+                            createNewVariant: true
+                        )
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Regenerate infographic")
+                    .accessibilityLabel("Render fresh infographic in \(state.chosenTheme.name)")
                 }
-            }
-
-            if !state.isRunning {
-                Picker("Infographic Orientation", selection: orientationBinding) {
-                    ForEach(InfographicOrientation.allCases) { orientation in
-                        Text(orientation.displayName).tag(orientation)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityLabel("Choose infographic orientation")
             }
 
             if state.isRunning {
@@ -3653,18 +3879,20 @@ struct ResearchReportSheet: View {
                         pct: state.pct,
                         stageText: state.stageText,
                         activeOrientation: state.activeOrientation,
+                        chosenTheme: state.chosenTheme,
                         currentStatus: state.currentStatus,
                         accent: accent
                     )
                 }
-            } else if state.hasCompleted {
+            } else if state.hasCompleted, let reportId = state.reportId, !state.variants.isEmpty {
                 _IsolatedSection {
-                    infographicCompletedBody(
-                        wp: wp,
-                        renderedOrientation: state.renderedOrientation,
-                        chosenOrientation: state.chosenOrientation,
-                        orientationChanged: state.orientationChanged,
+                    infographicGallerySection(
+                        reportId: reportId,
+                        variants: state.variants,
+                        currentAssetId: state.currentAssetId,
                         driveURLString: state.driveURLString,
+                        chosenTheme: state.chosenTheme,
+                        isRunning: state.isRunning,
                         accent: accent
                     )
                 }
@@ -3673,10 +3901,18 @@ struct ResearchReportSheet: View {
                     infographicIdleBody(
                         isRunning: state.isRunning,
                         chosenOrientation: state.chosenOrientation,
+                        chosenTheme: state.chosenTheme,
                         errorText: state.errorText,
                         accent: accent
                     )
                 }
+            }
+
+            if state.hasCompleted, let err = state.errorText, !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(MeekerTheme.coral)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(12)
@@ -3693,6 +3929,7 @@ struct ResearchReportSheet: View {
         pct: Int,
         stageText: String,
         activeOrientation: InfographicOrientation,
+        chosenTheme: VisualThemePreset,
         currentStatus: WhitePaperInfographicStatus,
         accent: Color
     ) -> some View {
@@ -3704,6 +3941,7 @@ struct ResearchReportSheet: View {
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 PillBadge(activeOrientation.displayName, systemImage: activeOrientation.iconName, color: accent)
+                PillBadge(chosenTheme.shortName, systemImage: "paintpalette.fill", color: Color(meekerHex: chosenTheme.accentHex))
                 Spacer()
                 Text("\(pct)%")
                     .font(.caption2.monospacedDigit().weight(.bold))
@@ -3737,80 +3975,105 @@ struct ResearchReportSheet: View {
     }
 
     @inline(never)
-    private func infographicCompletedBody(
-        wp: WhitePaperReport?,
-        renderedOrientation: InfographicOrientation,
-        chosenOrientation: InfographicOrientation,
-        orientationChanged: Bool,
+    private func infographicGallerySection(
+        reportId: String,
+        variants: [InfographicVariant],
+        currentAssetId: String?,
         driveURLString: String?,
+        chosenTheme: VisualThemePreset,
+        isRunning: Bool,
         accent: Color
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let wp {
-                InfographicInlinePreview(
-                    report: wp,
-                    orientation: renderedOrientation,
-                    accent: accent,
-                    cachedData: appModel?.infographicImageCache[wp.id],
-                    loadData: { forceRefresh in
-                        guard let appModel else { throw ResearchPDFExporter.ExportError.renderFailed }
-                        return try await appModel.loadInfographicImageData(
-                            reportId: wp.id,
-                            forceRefresh: forceRefresh
-                        )
-                    },
-                    onOpenLightbox: { data in
-                        MeekerHaptics.lightTap()
-                        activeInfographicLightbox = InfographicLightboxContext(
-                            report: wp,
-                            orientation: renderedOrientation,
-                            initialImageData: data,
-                            driveUrl: driveURLString
-                        )
-                    }
+        let orientationBinding = Binding<InfographicOrientation>(
+            get: { chosenInfographicOrientation },
+            set: { selectedInfographicOrientationOverride = $0 }
+        )
+
+        return InfographicVariantGalleryView(
+            reportId: reportId,
+            variants: variants,
+            activeVariantId: $activeInfographicVariantId,
+            currentAssetId: currentAssetId,
+            fallbackDriveUrl: driveURLString,
+            nextTheme: chosenTheme,
+            selectedOrientation: orientationBinding,
+            isGenerating: isRunning,
+            accent: accent,
+            onOpenThemePicker: { renderImmediately in
+                activeThemePickerTarget = .infographic(renderImmediately: renderImmediately)
+            },
+            onRenderVariant: { themeId, orientation in
+                selectedInfographicThemeId = themeId
+                selectedInfographicOrientationOverride = orientation
+                triggerInfographicBuild(
+                    force: true,
+                    visualThemeId: themeId,
+                    orientationOverride: orientation,
+                    createNewVariant: true
                 )
+            },
+            onOpenLightbox: { variantId in
+                activeInfographicVariantId = variantId
+                showMultiVariantLightbox = true
+            },
+            onRefine: { variant in
+                openInfographicRefine(for: variant)
+            },
+            onShare: { variant, cachedData in
+                shareInfographicVariant(reportId: reportId, variant: variant, cachedData: cachedData)
+            },
+            onDeleteVariant: { variant in
+                await performDeleteInfographicVariant(reportId: reportId, variant: variant)
             }
-
-            if orientationChanged {
-                Button {
-                    triggerInfographicBuild(force: true)
-                } label: {
-                    Label(
-                        "Switch to \(chosenOrientation.displayName)",
-                        systemImage: chosenOrientation.iconName
-                    )
-                    .font(.caption.weight(.bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .foregroundStyle(accent)
-                }
-                .buttonStyle(.plain)
-            }
-
-            infographicActionRow(
-                wp: wp,
-                renderedOrientation: renderedOrientation,
-                driveURLString: driveURLString,
-                accent: accent
-            )
-        }
+        )
     }
 
     @inline(never)
     private func infographicIdleBody(
         isRunning: Bool,
         chosenOrientation: InfographicOrientation,
+        chosenTheme: VisualThemePreset,
         errorText: String?,
         accent: Color
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let orientationBinding = Binding<InfographicOrientation>(
+            get: { chosenInfographicOrientation },
+            set: { newValue in
+                MeekerHaptics.lightTap()
+                selectedInfographicOrientationOverride = newValue
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 9) {
+            VisualThemeSwatchChip(
+                theme: chosenTheme,
+                labelPrefix: "Theme",
+                compact: false
+            ) {
+                activeThemePickerTarget = .infographic(renderImmediately: false)
+            }
+
+            Picker("Infographic Orientation", selection: orientationBinding) {
+                ForEach(InfographicOrientation.allCases) { orientation in
+                    Text(orientation.displayName).tag(orientation)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("Choose infographic orientation")
+
             Button {
-                triggerInfographicBuild(force: false)
+                triggerInfographicBuild(
+                    force: false,
+                    visualThemeId: chosenTheme.id,
+                    orientationOverride: chosenOrientation,
+                    createNewVariant: false
+                )
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: chosenOrientation.iconName)
-                    Text("Create \(chosenOrientation.shortName) Infographic")
+                    Text("Create \(chosenTheme.shortName) Infographic")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .font(.caption.weight(.bold))
                 .frame(maxWidth: .infinity)
@@ -3830,91 +4093,50 @@ struct ResearchReportSheet: View {
         }
     }
 
-    @ViewBuilder
-    private func infographicActionRow(
-        wp: WhitePaperReport?,
-        renderedOrientation: InfographicOrientation,
-        driveURLString: String?,
-        accent: Color
-    ) -> some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                if let wp {
-                    Button {
-                        MeekerHaptics.lightTap()
-                        activeInfographicLightbox = InfographicLightboxContext(
-                            report: wp,
-                            orientation: renderedOrientation,
-                            initialImageData: appModel?.infographicImageCache[wp.id],
-                            driveUrl: driveURLString
-                        )
-                    } label: {
-                        Label("Preview", systemImage: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption.weight(.bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Preview zoomable infographic")
+    @inline(never)
+    private func setInfographicRefineFromBrief(for current: ActionItem) -> Bool {
+        guard let inf = appModel?.infographicReport(for: current) else { return false }
+        activeRefineTarget = .infographic(inf)
+        return true
+    }
 
-                    Button {
-                        shareInfographicImage(report: wp)
-                    } label: {
-                        Label("Share / Save", systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(accent)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Share or save infographic image")
-                }
-            }
+    @inline(never)
+    private func setInfographicRefineFromPrimary(for current: ActionItem) -> Bool {
+        guard let wp = appModel?.whitePaperReport(for: current) else { return false }
+        activeRefineTarget = .infographic(wp)
+        return true
+    }
 
-            HStack(spacing: 8) {
-                if let wp {
-                    Button {
-                        refineInitialInstructions = ""
-                        activeRefineTarget = .infographic(wp)
-                    } label: {
-                        Label("Refine", systemImage: "sparkles")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(accent)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Refine infographic layout or orientation")
-                }
-
-                if let driveURLString, let driveURL = URL(string: driveURLString) {
-                    Link(destination: driveURL) {
-                        Label("Drive", systemImage: "folder.fill")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(accent)
-                    }
-                    .accessibilityLabel("Open infographic in Google Drive")
-                }
-            }
+    @inline(never)
+    private func openInfographicRefine(for variant: InfographicVariant) {
+        let current = liveItem
+        selectedInfographicOrientationOverride = variant.orientation
+        selectedInfographicThemeId = variant.visualThemeId
+        activeRefineInfographicVariantId = variant.id
+        refineInitialInstructions = ""
+        if !setInfographicRefineFromBrief(for: current) {
+            _ = setInfographicRefineFromPrimary(for: current)
         }
     }
 
-    private func triggerInfographicBuild(force: Bool) {
+    private func triggerInfographicBuild(
+        force: Bool,
+        visualThemeId: String? = nil,
+        orientationOverride: InfographicOrientation? = nil,
+        createNewVariant: Bool? = nil
+    ) {
         guard !isStartingInfographic else { return }
         infographicError = nil
         exportError = nil
         isStartingInfographic = true
         let targetItem = liveItem
         let targetWP = resolveCompletedWhitePaper(for: targetItem)
-        let orientation = resolveInfographicOrientation(for: targetItem)
-        let style = activeStyle
+        let orientation = orientationOverride ?? resolveInfographicOrientation(for: targetItem)
+        let resolvedTheme: VisualThemePreset = {
+            if let visualThemeId, let found = VisualThemePreset.find(visualThemeId) { return found }
+            let meta = reportInfographicThemeMeta(for: targetItem)
+            return resolveInfographicTheme(reportThemeId: meta.themeId, reportStyle: meta.style)
+        }()
         Task {
             defer { isStartingInfographic = false }
             do {
@@ -3923,7 +4145,9 @@ struct ResearchReportSheet: View {
                     for: targetItem,
                     report: targetWP,
                     orientation: orientation,
-                    style: style,
+                    style: resolvedTheme.baseStyle,
+                    visualTheme: resolvedTheme.id,
+                    createNewVariant: createNewVariant,
                     instructions: targetItem.deliverableInstructions,
                     force: force
                 )
@@ -3934,11 +4158,15 @@ struct ResearchReportSheet: View {
         }
     }
 
-    private func shareInfographicImage(report: WhitePaperReport) {
+    private func shareInfographicVariant(reportId: String, variant: InfographicVariant, cachedData: Data?) {
         infographicError = nil
-        let title = report.infographicTitle ?? report.title
-        if let cached = appModel?.infographicImageCache[report.id],
-           let url = Self.writeTempInfographicFile(data: cached, title: title) {
+        if let cachedData,
+           !cachedData.isEmpty,
+           let url = InfographicPhotoSaver.writeTempFile(
+               data: cachedData,
+               title: variant.title,
+               themeShortName: variant.visualTheme.shortName
+           ) {
             MeekerHaptics.lightTap()
             shareFileURL = url
             return
@@ -3946,8 +4174,16 @@ struct ResearchReportSheet: View {
         Task {
             do {
                 guard let appModel else { throw ResearchPDFExporter.ExportError.renderFailed }
-                let data = try await appModel.loadInfographicImageData(reportId: report.id, forceRefresh: false)
-                if let url = Self.writeTempInfographicFile(data: data, title: title) {
+                let data = try await appModel.loadInfographicImageData(
+                    reportId: reportId,
+                    assetId: variant.assetId,
+                    forceRefresh: false
+                )
+                if let url = InfographicPhotoSaver.writeTempFile(
+                    data: data,
+                    title: variant.title,
+                    themeShortName: variant.visualTheme.shortName
+                ) {
                     MeekerHaptics.actionApproved()
                     shareFileURL = url
                 }
@@ -3958,55 +4194,63 @@ struct ResearchReportSheet: View {
         }
     }
 
-    fileprivate static func writeTempInfographicFile(data: Data, title: String) -> URL? {
-        let ext: String = {
-            if data.count >= 3, data[0] == 0xFF, data[1] == 0xD8, data[2] == 0xFF { return "jpg" }
-            if data.count >= 12,
-               String(data: data.prefix(4), encoding: .ascii) == "RIFF",
-               String(data: data.subdata(in: 8..<12), encoding: .ascii) == "WEBP" { return "webp" }
-            return "png"
-        }()
-        let rawSlug = title
-            .lowercased()
-            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        let slug = rawSlug.isEmpty ? "meeker-infographic" : String(rawSlug.prefix(48))
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-exports", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent("\(slug)-infographic.\(ext)")
-        do {
-            try data.write(to: url, options: [.atomic])
-            return url
-        } catch {
-            return nil
+    private func performDeleteInfographicVariant(reportId: String, variant: InfographicVariant) async {
+        guard let appModel else { return }
+        let targetItem = liveItem
+        await appModel.deleteInfographicVariant(for: targetItem, reportId: reportId, variantId: variant.id)
+        if activeInfographicVariantId == variant.id {
+            activeInfographicVariantId = nil
         }
     }
 
     // MARK: - Google Docs & Drive Export Card
 
+    private struct GoogleDocsCardState {
+        let reportId: String
+        let variants: [GoogleDocVariant]
+        let latestDocURL: URL?
+        let folderURL: URL?
+        let chosenTheme: VisualThemePreset
+    }
+
+    @inline(never)
+    private func resolveGoogleDocsCardState(wp: WhitePaperReport) -> GoogleDocsCardState {
+        GoogleDocsCardState(
+            reportId: wp.id,
+            variants: wp.resolvedGoogleDocVariants,
+            latestDocURL: wp.googleDocUrl.flatMap(URL.init(string:)),
+            folderURL: wp.googleDriveFolderUrl.flatMap(URL.init(string:)),
+            chosenTheme: resolveDocTheme(reportThemeId: wp.googleDocThemeId, reportStyle: wp.style)
+        )
+    }
+
     private func googleDocsCard(_ wp: WhitePaperReport) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let state = resolveGoogleDocsCardState(wp: wp)
+        let hasDocs = !state.variants.isEmpty || state.latestDocURL != nil
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "doc.richtext.fill")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(MeekerTheme.cobalt)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(wp.googleDocUrl != nil ? "Saved to Google Docs" : "Google Docs & Drive")
+                    Text(hasDocs ? "Saved to Google Docs" : "Google Docs & Drive")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.primary)
                     Text(
-                        wp.googleDocUrl != nil
-                            ? "Full white paper with embedded charts & visuals in Drive"
-                            : "Save as a native Google Doc with charts & images in Drive"
+                        state.variants.count > 1
+                            ? "\(state.variants.count) styled Google Docs with embedded charts & visuals in Drive"
+                            : (hasDocs
+                                ? "Full white paper with embedded charts & visuals in Drive"
+                                : "Save as a native Google Doc in any of 20 curated visual themes")
                     )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 }
                 Spacer()
-                if wp.googleDocUrl != nil {
+                if hasDocs {
                     Button {
-                        exportToGoogleDocs(wp)
+                        exportToGoogleDocs(reportId: state.reportId, visualThemeId: state.chosenTheme.id)
                     } label: {
                         if isExportingGoogleDoc {
                             ProgressView().controlSize(.mini)
@@ -4018,55 +4262,25 @@ struct ResearchReportSheet: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isExportingGoogleDoc)
-                    .accessibilityLabel("Re-export fresh copy to Google Docs")
+                    .accessibilityLabel("Export fresh styled copy to Google Docs")
                 }
             }
 
-            if let docURLString = wp.googleDocUrl, let docURL = URL(string: docURLString) {
-                HStack(spacing: 8) {
-                    Link(destination: docURL) {
-                        Label("Open in Google Docs", systemImage: "arrow.up.right.square.fill")
-                            .font(.caption.weight(.bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(MeekerTheme.cobalt, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(.white)
+            _IsolatedSection {
+                GoogleDocsThemeAndVariantsSection(
+                    selectedTheme: state.chosenTheme,
+                    variants: state.variants,
+                    latestDocURL: state.latestDocURL,
+                    folderURL: state.folderURL,
+                    isExporting: isExportingGoogleDoc,
+                    accent: MeekerTheme.cobalt,
+                    onOpenThemePicker: {
+                        activeThemePickerTarget = .docs
+                    },
+                    onExportDoc: { themeId in
+                        exportToGoogleDocs(reportId: state.reportId, visualThemeId: themeId)
                     }
-
-                    if let folderString = wp.googleDriveFolderUrl, let folderURL = URL(string: folderString) {
-                        Link(destination: folderURL) {
-                            Label("Assets", systemImage: "folder.fill")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(MeekerTheme.cobalt.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                .foregroundStyle(MeekerTheme.cobalt)
-                        }
-                    }
-                }
-            } else {
-                Button {
-                    exportToGoogleDocs(wp)
-                } label: {
-                    HStack(spacing: 6) {
-                        if isExportingGoogleDoc {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                            Text("Saving Doc & Visuals to Drive...")
-                        } else {
-                            Image(systemName: "doc.badge.arrow.up.fill")
-                            Text("Save to Google Docs")
-                        }
-                    }
-                    .font(.caption.weight(.bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(MeekerTheme.cobalt, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-                .disabled(isExportingGoogleDoc)
+                )
             }
         }
         .padding(12)
@@ -4078,20 +4292,29 @@ struct ResearchReportSheet: View {
         )
     }
 
-    private func exportToGoogleDocs(_ wp: WhitePaperReport) {
+    private func exportToGoogleDocs(reportId: String, visualThemeId: String? = nil) {
         guard !isExportingGoogleDoc else { return }
         exportError = nil
         isExportingGoogleDoc = true
-        let chosenStyle = activeStyle
+        let targetItem = liveItem
+        let resolvedTheme: VisualThemePreset = {
+            if let visualThemeId, let found = VisualThemePreset.find(visualThemeId) { return found }
+            let meta = reportDocThemeMeta(for: targetItem)
+            return resolveDocTheme(reportThemeId: meta.themeId, reportStyle: meta.style)
+        }()
         Task {
             defer { isExportingGoogleDoc = false }
-            do {
-                guard let appModel else { throw ResearchPDFExporter.ExportError.renderFailed }
-                _ = try await appModel.exportWhitePaperToGoogleDocs(report: wp, style: chosenStyle)
-            } catch {
+            guard let appModel else {
                 MeekerHaptics.warning()
-                exportError = "Google Docs export: \(error.localizedDescription)"
+                exportError = "Google Docs export unavailable."
+                return
             }
+            await appModel.exportWhitePaperToGoogleDocs(
+                for: targetItem,
+                reportId: reportId,
+                style: resolvedTheme.baseStyle,
+                visualTheme: resolvedTheme.id
+            )
         }
     }
 
@@ -4598,7 +4821,11 @@ struct ResearchReportSheet: View {
         switch target {
         case .slides(let report):
             googleSlidesError = nil
-            let options = resolveSlidesLaunchOptions(for: current)
+            let deckMode = resolveSlidesDeckMode(for: current)
+            let slidesTheme = resolveSlidesTheme(
+                reportThemeId: report.googleSlidesThemeId,
+                reportStyle: report.googleSlidesStyle ?? report.style
+            )
             let targetCount: Int? = {
                 if let override = selectedSlideCountOverride {
                     return override > 0 ? override : nil
@@ -4609,8 +4836,10 @@ struct ResearchReportSheet: View {
                 for: current,
                 report: report,
                 instructions: instructions,
-                style: options.style,
-                deckMode: options.deckMode,
+                style: slidesTheme.baseStyle,
+                visualTheme: slidesTheme.id,
+                createNewVariant: false,
+                deckMode: deckMode,
                 targetSlideCount: targetCount
             )
         case .sheet(let report):
@@ -4634,12 +4863,19 @@ struct ResearchReportSheet: View {
                 return resolveInfographicOrientation(for: current)
             }()
             selectedInfographicOrientationOverride = targetOrientation
+            let infoTheme = resolveInfographicTheme(
+                reportThemeId: report.infographicThemeId,
+                reportStyle: report.infographicStyle ?? report.style
+            )
             try await appModel.refineInfographic(
                 for: current,
                 report: report,
                 instructions: instructions,
                 orientation: targetOrientation,
-                style: activeStyle
+                style: infoTheme.baseStyle,
+                visualTheme: infoTheme.id,
+                sourceVariantId: activeRefineInfographicVariantId,
+                createNewVariant: false
             )
         case .whitePaper(let report):
             exportError = nil
@@ -4972,398 +5208,6 @@ private struct StudioRefinementSheet: View {
                 errorMessage = error.localizedDescription
                 isSubmitting = false
             }
-        }
-    }
-}
-
-// MARK: - Infographic Inline Preview & Fullscreen Zoomable Lightbox
-
-private struct InfographicInlinePreview: View {
-    let report: WhitePaperReport
-    let orientation: InfographicOrientation
-    let accent: Color
-    let cachedData: Data?
-    let loadData: (Bool) async throws -> Data
-    let onOpenLightbox: (Data?) -> Void
-
-    @State private var localImageData: Data?
-    @State private var loadedAssetKey: String?
-    @State private var isLoading = false
-    @State private var loadError: String?
-
-    private var activeData: Data? {
-        cachedData ?? localImageData
-    }
-
-    private var assetKey: String {
-        "\(report.id)|\(report.infographicAssetId ?? report.updatedAt)"
-    }
-
-    var body: some View {
-        Group {
-            if let data = activeData, let uiImage = UIImage(data: data) {
-                Button {
-                    onOpenLightbox(data)
-                } label: {
-                    ZStack(alignment: .bottomTrailing) {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity)
-                            .frame(maxHeight: orientation == .portrait ? 340 : 230)
-                            .background(Color.black.opacity(0.04))
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(accent.opacity(0.24), lineWidth: 1)
-                            )
-
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text(orientation.displayName)
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .foregroundStyle(.primary)
-                        .padding(8)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open fullscreen zoomable infographic")
-            } else if isLoading {
-                VStack(spacing: 8) {
-                    ProgressView()
-                        .tint(accent)
-                    Text("Loading high-res infographic...")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: orientation == .portrait ? 200 : 140)
-                .background(accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: orientation.iconName)
-                        .font(.title3)
-                        .foregroundStyle(accent)
-                    Text(loadError ?? "Tap to load infographic preview")
-                        .font(.caption2)
-                        .foregroundStyle(loadError == nil ? Color.secondary : MeekerTheme.coral)
-                        .multilineTextAlignment(.center)
-                    Button {
-                        Task { await fetchImage(forceRefresh: true) }
-                    } label: {
-                        Label("Load Image", systemImage: "arrow.clockwise")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(accent.opacity(0.14), in: Capsule())
-                            .foregroundStyle(accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 130)
-                .background(accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-        }
-        .task(id: assetKey) {
-            let needsRefresh = loadedAssetKey != nil && loadedAssetKey != assetKey
-            if activeData == nil || needsRefresh {
-                await fetchImage(forceRefresh: needsRefresh)
-            } else {
-                loadedAssetKey = assetKey
-            }
-        }
-    }
-
-    @MainActor
-    private func fetchImage(forceRefresh: Bool) async {
-        guard !isLoading else { return }
-        isLoading = true
-        loadError = nil
-        defer { isLoading = false }
-        do {
-            let data = try await loadData(forceRefresh)
-            localImageData = data
-            loadedAssetKey = assetKey
-        } catch {
-            loadError = error.localizedDescription
-        }
-    }
-}
-
-private struct InfographicLightboxContext: Identifiable {
-    let id = UUID()
-    let report: WhitePaperReport
-    let orientation: InfographicOrientation
-    let initialImageData: Data?
-    let driveUrl: String?
-}
-
-private struct InfographicLightboxSheet: View {
-    let context: InfographicLightboxContext
-    let imageData: Data?
-    let onReload: () async throws -> Data?
-    let onRefine: () -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var loadedData: Data?
-    @State private var isLoading = false
-    @State private var loadError: String?
-    @State private var scale: CGFloat = 1.0
-    @State private var lastScale: CGFloat = 1.0
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
-    @State private var shareFileURL: URL?
-    @State private var copiedImage = false
-
-    private var activeData: Data? {
-        imageData ?? loadedData
-    }
-
-    private var titleText: String {
-        let raw = context.report.infographicTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return raw.isEmpty ? context.report.title : raw
-    }
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                zoomCanvas
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                footerControls
-            }
-            .background(MeekerTheme.groupedBackground)
-            .navigationTitle("Infographic")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if scale > 1.05 {
-                        Button("Reset \(Int((scale * 100).rounded()))%") {
-                            withAnimation(.snappy) {
-                                scale = 1.0
-                                lastScale = 1.0
-                                offset = .zero
-                                lastOffset = .zero
-                            }
-                        }
-                        .font(.caption.weight(.semibold))
-                    }
-                }
-
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                        .fontWeight(.semibold)
-                }
-            }
-            .task {
-                if activeData == nil {
-                    await reloadImage()
-                }
-            }
-            .sheet(item: Binding(
-                get: { shareFileURL.map { IdentifiableURL(url: $0) } },
-                set: { if $0 == nil { shareFileURL = nil } }
-            )) { wrapped in
-                PDFActivityShareSheet(url: wrapped.url)
-                    .presentationDetents([.medium, .large])
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var zoomCanvas: some View {
-        ZStack {
-            Color.black.opacity(0.92)
-
-            if let data = activeData, let uiImage = UIImage(data: data) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFit()
-                    .scaleEffect(scale)
-                    .offset(offset)
-                    .gesture(
-                        MagnificationGesture()
-                            .onChanged { value in
-                                scale = max(1.0, min(4.0, lastScale * value))
-                            }
-                            .onEnded { _ in
-                                lastScale = scale
-                                if scale <= 1.02 {
-                                    withAnimation(.snappy) {
-                                        scale = 1.0
-                                        lastScale = 1.0
-                                        offset = .zero
-                                        lastOffset = .zero
-                                    }
-                                }
-                            }
-                    )
-                    .simultaneousGesture(
-                        DragGesture()
-                            .onChanged { value in
-                                guard scale > 1.02 else { return }
-                                offset = CGSize(
-                                    width: lastOffset.width + value.translation.width,
-                                    height: lastOffset.height + value.translation.height
-                                )
-                            }
-                            .onEnded { _ in
-                                guard scale > 1.02 else { return }
-                                lastOffset = offset
-                            }
-                    )
-                    .onTapGesture(count: 2) {
-                        withAnimation(.snappy) {
-                            if scale > 1.1 {
-                                scale = 1.0
-                                lastScale = 1.0
-                                offset = .zero
-                                lastOffset = .zero
-                            } else {
-                                scale = 2.25
-                                lastScale = 2.25
-                            }
-                        }
-                    }
-            } else if isLoading {
-                VStack(spacing: 10) {
-                    ProgressView()
-                        .tint(.white)
-                    Text("Loading infographic...")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-            } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "photo.badge.exclamationmark")
-                        .font(.title2)
-                        .foregroundStyle(.white.opacity(0.7))
-                    Text(loadError ?? "Could not display infographic")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
-                        .multilineTextAlignment(.center)
-                    Button("Retry") {
-                        Task { await reloadImage() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ResearchReportSheet.infographicAccent)
-                }
-                .padding(20)
-            }
-        }
-        .clipped()
-    }
-
-    private var footerControls: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                PillBadge(
-                    context.orientation.displayName,
-                    systemImage: context.orientation.iconName,
-                    color: ResearchReportSheet.infographicAccent
-                )
-                Text("Pinch or double-tap to zoom")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-
-            Text(titleText)
-                .font(.subheadline.weight(.bold))
-                .lineLimit(2)
-
-            if let caption = context.report.infographicCaption?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !caption.isEmpty {
-                Text(caption)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
-            }
-
-            HStack(spacing: 8) {
-                if let data = activeData {
-                    Button {
-                        if let url = ResearchReportSheet.writeTempInfographicFile(data: data, title: titleText) {
-                            MeekerHaptics.lightTap()
-                            shareFileURL = url
-                        }
-                    } label: {
-                        Label("Share / Save", systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(ResearchReportSheet.infographicAccent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-
-                    if let uiImage = UIImage(data: data) {
-                        Button {
-                            UIPasteboard.general.image = uiImage
-                            MeekerHaptics.lightTap()
-                            copiedImage = true
-                            Task {
-                                try? await Task.sleep(for: .seconds(2))
-                                copiedImage = false
-                            }
-                        } label: {
-                            Label(copiedImage ? "Copied" : "Copy", systemImage: copiedImage ? "checkmark" : "doc.on.doc")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                .foregroundStyle(copiedImage ? MeekerTheme.sage : .primary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if let driveStr = context.driveUrl, let driveURL = URL(string: driveStr) {
-                    Link(destination: driveURL) {
-                        Image(systemName: "folder.fill")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(ResearchReportSheet.infographicAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(ResearchReportSheet.infographicAccent)
-                    }
-                    .accessibilityLabel("Open infographic in Drive")
-                }
-
-                Button {
-                    onRefine()
-                } label: {
-                    Label("Refine", systemImage: "sparkles")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(ResearchReportSheet.infographicAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .foregroundStyle(ResearchReportSheet.infographicAccent)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(16)
-        .background(MeekerTheme.cardBackground)
-    }
-
-    @MainActor
-    private func reloadImage() async {
-        guard !isLoading else { return }
-        isLoading = true
-        loadError = nil
-        defer { isLoading = false }
-        do {
-            loadedData = try await onReload()
-        } catch {
-            loadError = error.localizedDescription
         }
     }
 }
