@@ -175,6 +175,16 @@ function didRefinableFieldsChange(before: ActionItemRecord, after: ActionItemRec
   );
 }
 
+const JUNK_AUDIENCE_RX = /^(?:hey|hi|hello|um|uh|so|well|like|ok|okay|please|and|the|a|an|to|for|of|that|this|it|going|forward|me|us|you)$/i;
+
+function sanitizeDeliverableAudience(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(/^[\s,.:;!?-]+|[\s,.:;!?-]+$/g, "").trim().slice(0, 80);
+  if (cleaned.length < 3) return undefined;
+  if (JUNK_AUDIENCE_RX.test(cleaned) || /^(?:hey|hi|hello)\b/i.test(cleaned)) return undefined;
+  return cleaned;
+}
+
 // Merge newly extracted plan items into existing durable ActionItemRecords without duplicating settled items.
 function mergePlanIntoActionItems(
   userId: string,
@@ -224,9 +234,9 @@ function mergePlanIntoActionItems(
                 requestedBy: candidate.requestedBy ?? match.requestedBy,
                 ...(kind === "searchQuery"
                   ? {
-                      requestedArtifact: candidate.requestedArtifact ?? match.requestedArtifact,
+                      requestedArtifact: candidate.requestedArtifact ?? (candidate.whitePaper ? "whitepaper" : undefined) ?? match.requestedArtifact,
                       requestedSlideCount: candidate.requestedSlideCount ?? match.requestedSlideCount,
-                      deliverableAudience: candidate.audience ?? candidate.deliverableAudience ?? match.deliverableAudience,
+                      deliverableAudience: sanitizeDeliverableAudience(candidate.audience ?? candidate.deliverableAudience) ?? sanitizeDeliverableAudience(match.deliverableAudience),
                       deliverableInstructions: candidate.instructions ?? candidate.deliverableInstructions ?? match.deliverableInstructions,
                     }
                   : {}),
@@ -256,7 +266,7 @@ function mergePlanIntoActionItems(
             ? {
                 requestedArtifact: candidate.requestedArtifact ?? (candidate.whitePaper ? "whitepaper" : undefined),
                 requestedSlideCount: typeof candidate.requestedSlideCount === "number" ? candidate.requestedSlideCount : undefined,
-                deliverableAudience: candidate.audience || candidate.deliverableAudience || undefined,
+                deliverableAudience: sanitizeDeliverableAudience(candidate.audience || candidate.deliverableAudience),
                 deliverableInstructions: candidate.instructions || candidate.deliverableInstructions || undefined,
               }
             : {}),
@@ -286,7 +296,8 @@ function mergePlanIntoActionItems(
       } else if (q.requestedArtifact === "whitepaper" || q.whitePaper) {
         briefParts.push("Full illustrated White Paper");
       }
-      if (q.audience) briefParts.push(`Audience: ${q.audience}`);
+      const cleanAud = sanitizeDeliverableAudience(q.audience);
+      if (cleanAud) briefParts.push(`Audience: ${cleanAud}`);
       if (q.notes?.trim()) briefParts.push(q.notes.trim());
       else if (q.instructions?.trim() && briefParts.length > 0) briefParts.push(q.instructions.trim().slice(0, 260));
       upsertFrom(

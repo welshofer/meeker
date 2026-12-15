@@ -95,7 +95,23 @@ export interface DetectedDeliverableMeta {
 
 const SLIDES_INTENT_RX = /\b(google\s+slides?|slide\s+deck|slides?\s+deck|presentation\s+deck|powerpoint|keynote\s+deck|\d{1,2}\s*[- ]?slides?\b|create\s+(?:a|an|me\s+a)?\s*(?:\d{1,2}\s*[- ]?slide\s+)?(?:google\s+)?(?:slide|presentation))/i;
 const SHEET_INTENT_RX = /\b(google\s+sheets?|spreadsheet|make\s+(?:a|me\s+a)?\s*sheet\b|create\s+(?:a|me\s+a)?\s*(?:google\s+)?sheet\b)/i;
-const WHITEPAPER_INTENT_RX = /\b(white\s*paper|formal\s+research\s+paper|full\s+research\s+report)\b/i;
+const WHITEPAPER_INTENT_RX = /\b(white\s*paper|formal\s+research\s+paper|full\s+research\s+report|(?:thorough|comprehensive|full|deep|detailed)\s+research\s+(?:document|paper|report)|illustrated\s+(?:research\s+)?report)\b/i;
+
+const FILLER_AUDIENCE_RX = /^(?:hey|hi|hello|um|uh|so|well|like|ok|okay|please|and|the|a|an|to|for|of|that|this|it|going|forward|me|us|you)$/i;
+
+export function sanitizeAudience(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw
+    .replace(/\s+\band\s+(?:we|it|make|keep|remain|should|include)\b.*$/i, "")
+    .replace(/^[\s,.:;!?-]+|[\s,.:;!?-]+$/g, "")
+    .trim()
+    .slice(0, 80);
+  if (cleaned.length < 3) return undefined;
+  if (FILLER_AUDIENCE_RX.test(cleaned)) return undefined;
+  // Reject fragments that are just a greeting followed by filler ("hey i'd like...")
+  if (/^(?:hey|hi|hello)\b/i.test(cleaned)) return undefined;
+  return cleaned;
+}
 
 export function detectDeliverableMetadata(text: string): DetectedDeliverableMeta | null {
   const combined = text.trim();
@@ -125,16 +141,13 @@ export function detectDeliverableMetadata(text: string): DetectedDeliverableMeta
     combined.match(/\baudience\s+(?:is|are|should\s+be)\s+([^.,;!\n]{2,60})/i)
     || combined.match(/\bfor\s+(college\s+freshm[ae]n|high\s+school\w*|students?|executives?|the\s+board|engineers?|developers?|beginners?|customers?|investors?|leadership)\b/i);
   if (audMatch?.[1]) {
-    audience = audMatch[1]
-      .replace(/\s+\band\s+(?:we|it|make|keep|remain|should|include)\b.*$/i, "")
-      .trim()
-      .slice(0, 80);
+    audience = sanitizeAudience(audMatch[1]);
   }
 
   return {
     artifact,
     slideCount,
-    audience: audience || undefined,
+    audience,
     instructions: combined.slice(0, 900),
   };
 }
@@ -168,18 +181,23 @@ export function reclassifyStudioDeliverables(plan: Record<string, any>, transcri
   // 1. Enrich any searchQueries already extracted by the LLM
   for (const q of searchQueries) {
     if (!q || typeof q !== "object") continue;
-    const probe = `${q.query || ""} ${q.sourceText || ""} ${q.instructions || ""} ${transcript}`;
+    // Join with newlines so regexes NEVER bleed across truncated field boundaries (e.g. "...the audience is\nHey, I'd like...")
+    const probe = [q.query, q.sourceText, q.instructions, transcript]
+      .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+      .join("\n");
     const detected = detectDeliverableMetadata(probe);
+    const cleanExistingAudience = sanitizeAudience(q.audience);
+    q.audience = cleanExistingAudience;
     if (!q.requestedArtifact) {
       if (q.whitePaper) q.requestedArtifact = "whitepaper";
       else if (detected) q.requestedArtifact = detected.artifact;
     }
     if (q.requestedArtifact === "whitepaper") q.whitePaper = true;
-    if (q.requestedArtifact === "slides" && !q.requestedSlideCount && detected?.slideCount) {
-      q.requestedSlideCount = detected.slideCount;
+    if (q.requestedArtifact === "slides" && !q.requestedSlideCount && (detected?.slideCount || transcriptMeta?.slideCount)) {
+      q.requestedSlideCount = detected?.slideCount ?? transcriptMeta?.slideCount;
     }
-    if (!q.audience && detected?.audience) {
-      q.audience = detected.audience;
+    if (!q.audience) {
+      q.audience = transcriptMeta?.audience ?? detected?.audience;
     }
     if (!q.instructions && q.requestedArtifact && q.requestedArtifact !== "research" && transcript.trim()) {
       q.instructions = transcript.trim().slice(0, 900);
@@ -193,7 +211,9 @@ export function reclassifyStudioDeliverables(plan: Record<string, any>, transcri
   const remainingTasks: any[] = [];
   for (const t of tasks) {
     if (!t || typeof t !== "object") continue;
-    const itemText = `${t.title || ""} ${t.notes || ""} ${t.sourceText || ""}`;
+    const itemText = [t.title, t.notes, t.sourceText]
+      .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+      .join("\n");
     const itemDetected = detectDeliverableMetadata(itemText);
     const detected = itemDetected
       ? {
@@ -433,6 +453,39 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(deckRescued.plan.searchQueries[0].requestedSlideCount, 25);
     assert.ok(/college freshman/i.test(deckRescued.plan.searchQueries[0].audience || ""));
     assert.equal(deckRescued.plan.searchQueries[0].explicitCommand, true);
+
+    // Regression: truncated sourceText ending in "...the audience is" + transcript starting with "Hey, ..."
+    // MUST NEVER bleed across fields and extract "Hey" as the audience!
+    const noBleed = await drive(planResolver(), {
+      refISO: "2026-12-14T15:40:00",
+      rawText: "Hey, I'd like you to create a 25 slide Google slide presentation on climate change and its impacts going forward the audience is",
+      planRaw: JSON.stringify({
+        ideasSummary: "25-slide climate deck",
+        calendarEvents: [],
+        tasks: [],
+        searchQueries: [{
+          query: "Climate Change Causes, Societal Impacts, and Mitigations",
+          requestedArtifact: "slides",
+          requestedSlideCount: 25,
+          sourceText: "create a 25 slide Google slide presentation on climate change going forward the audience is",
+        }],
+      }),
+    });
+    assert.equal(noBleed.plan.searchQueries[0].audience, undefined);
+
+    // Regression: "thorough research document" classifies cleanly as a whitepaper deliverable
+    const wpDoc = await drive(planResolver(), {
+      refISO: "2026-12-14T15:40:00",
+      rawText: "Perform deep research to find out what the remaining millennium problems are and make it a thorough research document",
+      planRaw: JSON.stringify({
+        ideasSummary: "Millennium Prize Problems research document",
+        calendarEvents: [],
+        tasks: [],
+        searchQueries: [{ query: "Remaining Millennium Prize Problems" }],
+      }),
+    });
+    assert.equal(wpDoc.plan.searchQueries[0].requestedArtifact, "whitepaper");
+    assert.equal(wpDoc.plan.searchQueries[0].whitePaper, true);
 
     // withTimeout resolves fast work and rejects hung promises
     assert.equal(await withTimeout(Promise.resolve(42), 200, "fast"), 42);

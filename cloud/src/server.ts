@@ -228,7 +228,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.2.0",
+  version: "2.2.1",
   store: store.backend,
   firebaseReady,
   decisionsApiEnabled: isDecisionsApiEnabled(),
@@ -248,7 +248,7 @@ app.get("/api/openapi.json", (_req, res) => { res.json(buildOpenApiSpec(MODEL));
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.2.0",
+    version: "2.2.1",
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -1963,8 +1963,12 @@ async function executeActionItemRecord(
     }
     if (item.kind === "searchQuery") {
       // Honor explicit AI Studio deliverables (Google Slides deck, Google Sheet, or White Paper)
-      // when approving or auto-executing a Capture-extracted deliverable item!
-      if (item.requestedArtifact === "slides" && !item.googleSlidesUrl) {
+      // when approving or retrying a failed Capture-extracted deliverable item!
+      const isRetry = item.status === "failed";
+      const effectiveArtifact = item.requestedArtifact
+        || (item.notes?.startsWith("Full illustrated White Paper") ? "whitepaper" : undefined);
+
+      if (effectiveArtifact === "slides" && (!item.googleSlidesUrl || isRetry)) {
         if (isSandbox) {
           return await store.updateActionItem(item.userId, item.id, {
             status: "failed",
@@ -1984,6 +1988,7 @@ async function executeActionItemRecord(
           audience: item.deliverableAudience,
           instructions: item.deliverableInstructions || item.notes || undefined,
           freshTopicQuery: item.title,
+          force: isRetry || Boolean(item.googleSlidesUrl),
           fallbackReport: {
             actionItemId: item.id,
             query: item.title,
@@ -1997,7 +2002,7 @@ async function executeActionItemRecord(
         return await store.getActionItem(item.userId, item.id);
       }
 
-      if (item.requestedArtifact === "sheet" && !item.googleSheetUrl) {
+      if (effectiveArtifact === "sheet" && (!item.googleSheetUrl || isRetry)) {
         if (isSandbox) {
           return await store.updateActionItem(item.userId, item.id, {
             status: "failed",
@@ -2012,6 +2017,7 @@ async function executeActionItemRecord(
           googleAccessToken: googleAccessToken!,
           style: prefs?.reportStyle,
           freshDataQuery: item.title,
+          force: isRetry || Boolean(item.googleSheetUrl),
           fallbackReport: {
             actionItemId: item.id,
             query: item.title,
@@ -2024,7 +2030,7 @@ async function executeActionItemRecord(
         return await store.getActionItem(item.userId, item.id);
       }
 
-      if (item.requestedArtifact === "whitepaper" && !item.whitePaperId) {
+      if (effectiveArtifact === "whitepaper" && (!item.whitePaperId || isRetry)) {
         const prefs = await store.getPreferences(item.userId).catch(() => null);
         const started = await startWhitePaperJob({
           store,

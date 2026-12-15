@@ -3038,4 +3038,31 @@ struct MeekerCoreTests {
             "/api/research/reports/wp_r1/refine",
         ])
     }
+
+    @Test("ResearchArtifactSummary resolves live in-progress Slides, Sheets, and Audio directly from ActionItem before report hydration")
+    func artifactSummaryMirrorsLiveItemProgressWithoutReport() {
+        let item = ActionItem(
+            id: "act_live_progress",
+            kind: .searchQuery,
+            title: "Global Warming 25-Slide Deck",
+            status: .pending,
+            googleSlidesStatus: .illustrating,
+            googleSlidesProgress: 56,
+            googleSheetStatus: .structuring,
+            googleSheetProgress: 42,
+            requestedArtifact: .slides,
+            requestedSlideCount: 25,
+            fullAudioStatus: .synthesizing,
+            fullAudioProgress: 30
+        )
+        let summary = ResearchArtifactSummary.resolve(item: item)
+        #expect(summary.isGeneratingSlides)
+        #expect(summary.googleSlidesProgress == 56)
+        #expect(summary.isGeneratingSheet)
+        #expect(summary.googleSheetProgress == 42)
+        #expect(summary.isGeneratingAudio)
+        #expect(summary.fullAudioProgress == 30)
+        #expect(summary.hasAnyArtifacts)
+        #expect(item.isAnyBackgroundJobActive)
+    }
 }

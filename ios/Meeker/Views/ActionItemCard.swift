@@ -28,6 +28,25 @@ struct ActionItemCard: View {
     @State private var isExportingQuickPDF = false
     @State private var shareICSURL: URL?
 
+    private var isActionInFlight: Bool {
+        appModel?.inFlightActionIds.contains(item.id) == true
+    }
+
+    private var effectiveRequestedArtifact: RequestedArtifactKind? {
+        item.requestedArtifact ?? (item.notes.hasPrefix("Full illustrated White Paper") ? .whitepaper : nil)
+    }
+
+    private var sanitizedAudience: String? {
+        guard let raw = item.deliverableAudience?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.count >= 3 else { return nil }
+        let junk: Set<String> = [
+            "hey", "hi", "hello", "um", "uh", "so", "well", "like", "ok", "okay",
+            "please", "and", "the", "that", "this", "going", "forward",
+        ]
+        if junk.contains(raw.lowercased()) { return nil }
+        return raw
+    }
+
     private var accentColor: Color {
         switch item.kind {
         case .calendarEvent: return MeekerTheme.cobalt
@@ -91,33 +110,8 @@ struct ActionItemCard: View {
                 }
             }
 
-            if item.kind == .searchQuery, (item.isBackgroundResearching || item.isWhitePaperGenerating) {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(MeekerTheme.cobalt)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.whitePaperStage ?? (item.isWhitePaperGenerating ? "Writing white paper..." : "Researching with Google Search..."))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        Text("Running in the cloud — safe to leave. Updates live when ready.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 4)
-                    if let pct = item.whitePaperProgress, item.isWhitePaperGenerating {
-                        Text("\(pct)%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(MeekerTheme.cobalt)
-                    }
-                }
-                .padding(11)
-                .background(MeekerTheme.cobalt.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(MeekerTheme.cobalt.opacity(0.22), lineWidth: 1)
-                )
+            if item.kind == .searchQuery {
+                liveStudioProgressBanner
             }
 
             if item.kind == .searchQuery, let condensed = item.condensedAnswer, !condensed.isEmpty {
@@ -158,6 +152,7 @@ struct ActionItemCard: View {
         }
         .sheet(isPresented: $showResearchReport) {
             ResearchReportSheet(item: item, onRerunResearch: onRerunResearch)
+                .environment(appModel)
         }
         .sheet(item: Binding(
             get: { shareICSURL.map { IdentifiableURL(url: $0) } },
@@ -189,8 +184,127 @@ struct ActionItemCard: View {
     }
 
     @ViewBuilder
+    private var liveStudioProgressBanner: some View {
+        let summary = artifactSummary
+        if item.isBackgroundResearching || item.isWhitePaperGenerating {
+            Button {
+                MeekerHaptics.lightTap()
+                showResearchReport = true
+            } label: {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(MeekerTheme.cobalt)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.whitePaperStage ?? (item.isWhitePaperGenerating ? "Writing white paper..." : "Researching with Google Search..."))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text("Running in the cloud — tap to view live progress.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if let pct = item.whitePaperProgress, item.isWhitePaperGenerating {
+                        Text("\(pct)%")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(MeekerTheme.cobalt)
+                    }
+                }
+                .padding(11)
+                .background(MeekerTheme.cobalt.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(MeekerTheme.cobalt.opacity(0.22), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+        } else if summary.isGeneratingSlides {
+            let slidesStage = appModel?.googleSlidesReport(for: item)?.googleSlidesStage ?? "Designing Google Slides deck..."
+            Button {
+                MeekerHaptics.lightTap()
+                showResearchReport = true
+            } label: {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(MeekerTheme.slidesGold)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(slidesStage)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text("Building in Google Slides Studio — tap to view live progress.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if let pct = summary.googleSlidesProgress {
+                        Text("\(pct)%")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(MeekerTheme.slidesGold)
+                    }
+                }
+                .padding(11)
+                .background(MeekerTheme.slidesGold.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(MeekerTheme.slidesGold.opacity(0.28), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+        } else if summary.isGeneratingSheet {
+            let sheetStage = appModel?.googleSheetReport(for: item)?.googleSheetStage ?? "Building Google Sheet workbook..."
+            Button {
+                MeekerHaptics.lightTap()
+                showResearchReport = true
+            } label: {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(MeekerTheme.sheetsGreen)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(sheetStage)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text("Building in Google Sheets Studio — tap to view live progress.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if let pct = summary.googleSheetProgress {
+                        Text("\(pct)%")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(MeekerTheme.sheetsGreen)
+                    }
+                }
+                .padding(11)
+                .background(MeekerTheme.sheetsGreen.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(MeekerTheme.sheetsGreen.opacity(0.28), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
     private var statusPill: some View {
-        if item.isBackgroundResearching {
+        if isActionInFlight && !item.isWhitePaperGenerating && !item.isGeneratingGoogleSlides && !item.isGeneratingGoogleSheet {
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(MeekerTheme.cobalt)
+                Text(item.kind == .searchQuery ? "Starting" : "Saving")
+            }
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(MeekerTheme.cobalt.opacity(0.14), in: Capsule())
+            .foregroundStyle(MeekerTheme.cobalt)
+        } else if item.isBackgroundResearching {
             HStack(spacing: 4) {
                 ProgressView()
                     .controlSize(.mini)
@@ -273,18 +387,18 @@ struct ActionItemCard: View {
                 PillBadge(listName, systemImage: "list.bullet.indent", color: MeekerTheme.sage)
             }
             if item.kind == .searchQuery {
-                if item.requestedArtifact == .slides && !item.hasCompletedGoogleSlides && !item.isGeneratingGoogleSlides {
+                if effectiveRequestedArtifact == .slides && !item.hasCompletedGoogleSlides && !item.isGeneratingGoogleSlides {
                     PillBadge(
                         item.requestedSlideCount.map { "\($0) Slides" } ?? "Google Slides",
                         systemImage: "play.rectangle.on.rectangle.fill",
                         color: MeekerTheme.slidesGold
                     )
-                } else if item.requestedArtifact == .sheet && !item.hasCompletedGoogleSheet && !item.isGeneratingGoogleSheet {
+                } else if effectiveRequestedArtifact == .sheet && !item.hasCompletedGoogleSheet && !item.isGeneratingGoogleSheet {
                     PillBadge("Google Sheet", systemImage: "tablecells.fill", color: MeekerTheme.sheetsGreen)
-                } else if item.requestedArtifact == .whitepaper && !item.hasCompletedWhitePaper && !item.isWhitePaperGenerating {
+                } else if effectiveRequestedArtifact == .whitepaper && !item.hasCompletedWhitePaper && !item.isWhitePaperGenerating {
                     PillBadge("White Paper", systemImage: "book.pages.fill", color: MeekerTheme.amber)
                 }
-                if let aud = item.deliverableAudience, !aud.isEmpty {
+                if let aud = sanitizedAudience {
                     PillBadge(aud, systemImage: "person.2.fill", color: MeekerTheme.cobalt)
                 }
             }
@@ -616,14 +730,14 @@ struct ActionItemCard: View {
         case .calendarEvent: return "Schedule"
         case .task: return "Approve Task"
         case .searchQuery:
-            if item.requestedArtifact == .slides {
+            if effectiveRequestedArtifact == .slides {
                 if let n = item.requestedSlideCount { return item.status == .failed ? "Retry \(n)-Slide Deck" : "Build \(n)-Slide Deck" }
                 return item.status == .failed ? "Retry Slides Deck" : "Build Slides Deck"
             }
-            if item.requestedArtifact == .sheet {
+            if effectiveRequestedArtifact == .sheet {
                 return item.status == .failed ? "Retry Google Sheet" : "Build Google Sheet"
             }
-            if item.requestedArtifact == .whitepaper {
+            if effectiveRequestedArtifact == .whitepaper {
                 return item.status == .failed ? "Retry White Paper" : "Write White Paper"
             }
             return item.status == .failed ? "Retry Search" : "Run Search"
@@ -633,7 +747,7 @@ struct ActionItemCard: View {
     private var primaryApproveIcon: String {
         guard item.kind == .searchQuery else { return "checkmark" }
         if item.status == .failed { return "arrow.clockwise" }
-        switch item.requestedArtifact {
+        switch effectiveRequestedArtifact {
         case .slides: return "play.rectangle.on.rectangle.fill"
         case .sheet: return "tablecells.fill"
         case .whitepaper: return "book.pages.fill"
@@ -643,7 +757,7 @@ struct ActionItemCard: View {
 
     private var primaryApproveTint: Color {
         guard item.kind == .searchQuery else { return accentColor }
-        switch item.requestedArtifact {
+        switch effectiveRequestedArtifact {
         case .slides: return MeekerTheme.slidesGold
         case .sheet: return MeekerTheme.sheetsGreen
         default: return accentColor
@@ -653,7 +767,23 @@ struct ActionItemCard: View {
     @ViewBuilder
     private var actionButtonsRow: some View {
         HStack(spacing: 8) {
-            if (item.status == .pending || item.status == .undone || item.status == .failed)
+            if isActionInFlight
+                && !item.isBackgroundResearching
+                && !item.isWhitePaperGenerating
+                && !item.isGeneratingGoogleSlides
+                && !item.isGeneratingGoogleSheet {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white)
+                    Text(item.kind == .searchQuery ? "Starting…" : "Working…")
+                }
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(primaryApproveTint.opacity(0.85), in: Capsule())
+                .foregroundStyle(.white)
+            } else if (item.status == .pending || item.status == .undone || item.status == .failed)
                 && !item.isBackgroundResearching
                 && !item.isWhitePaperGenerating
                 && !item.isGeneratingGoogleSlides

@@ -282,6 +282,90 @@ struct ResearchReportSheet: View {
         appModel?.googleSheetReport(for: liveItem)
     }
 
+    private var artifactSummary: ResearchArtifactSummary {
+        appModel?.renderedArtifactSummary(for: liveItem) ?? ResearchArtifactSummary.resolve(
+            item: liveItem,
+            primaryReport: whitePaper,
+            briefSlidesReport: slidesReport,
+            briefSheetReport: sheetReport
+        )
+    }
+
+    private var showStandaloneStudioCards: Bool {
+        if isWhitePaperRunning {
+            return slidesReport != nil
+                || sheetReport != nil
+                || liveItem.isGeneratingGoogleSlides
+                || liveItem.hasCompletedGoogleSlides
+                || liveItem.isGeneratingGoogleSheet
+                || liveItem.hasCompletedGoogleSheet
+        }
+        return wordCount >= 40
+            || slidesReport != nil
+            || sheetReport != nil
+            || liveItem.isGeneratingGoogleSlides
+            || liveItem.hasCompletedGoogleSlides
+            || liveItem.isGeneratingGoogleSheet
+            || liveItem.hasCompletedGoogleSheet
+            || liveItem.requestedArtifact == .slides
+            || liveItem.requestedArtifact == .sheet
+    }
+
+    /// Composite phase token for `.task(id:)` so starting or finishing any cloud artifact
+    /// immediately hydrates its report & attaches polling without re-fetching on every % tick.
+    private var hydrationTaskId: String {
+        let wpPhase = liveItem.isWhitePaperGenerating ? "run" : (liveItem.hasCompletedWhitePaper ? "done" : "none")
+        let slidesPhase = liveItem.isGeneratingGoogleSlides ? "run" : (liveItem.hasCompletedGoogleSlides ? "done" : "none")
+        let sheetPhase = liveItem.isGeneratingGoogleSheet ? "run" : (liveItem.hasCompletedGoogleSheet ? "done" : "none")
+        let audioPhase = liveItem.isGeneratingFullAudio ? "run" : (liveItem.hasCompletedFullAudio ? "done" : "none")
+        return "\(liveItem.id)|\(liveItem.whitePaperId ?? "")|\(wpPhase)|\(slidesPhase)|\(sheetPhase)|\(audioPhase)"
+    }
+
+    /// Touches every reactive live-progress field directly inside `body` so SwiftUI's `@Observable`
+    /// tracking always invalidates `ResearchReportSheet` on every progress tick even across
+    /// `DuoSplitContainer`'s `@escaping` `GeometryReader` view builders.
+    private var liveObservationFingerprint: String {
+        let wp = whitePaper
+        let sl = slidesReport
+        let sh = sheetReport
+        return [
+            liveItem.updatedAt,
+            liveItem.status.rawValue,
+            liveItem.whitePaperStatus?.rawValue ?? "",
+            "\(liveItem.whitePaperProgress ?? -1)",
+            liveItem.whitePaperStage ?? "",
+            liveItem.googleSlidesStatus?.rawValue ?? "",
+            "\(liveItem.googleSlidesProgress ?? -1)",
+            liveItem.googleSlidesUrl ?? "",
+            liveItem.googleSheetStatus?.rawValue ?? "",
+            "\(liveItem.googleSheetProgress ?? -1)",
+            liveItem.googleSheetUrl ?? "",
+            liveItem.fullAudioStatus?.rawValue ?? "",
+            "\(liveItem.fullAudioProgress ?? -1)",
+            wp?.updatedAt ?? "",
+            wp?.status.rawValue ?? "",
+            "\(wp?.progressPercent ?? -1)",
+            wp?.stageLabel ?? "",
+            wp?.googleSlidesStatus?.rawValue ?? "",
+            "\(wp?.googleSlidesProgress ?? -1)",
+            wp?.googleSlidesStage ?? "",
+            wp?.googleSheetStatus?.rawValue ?? "",
+            "\(wp?.googleSheetProgress ?? -1)",
+            wp?.googleSheetStage ?? "",
+            wp?.fullAudioStatus?.rawValue ?? "",
+            "\(wp?.fullAudioProgress ?? -1)",
+            wp?.fullAudioStage ?? "",
+            sl?.updatedAt ?? "",
+            sl?.googleSlidesStatus?.rawValue ?? "",
+            "\(sl?.googleSlidesProgress ?? -1)",
+            sl?.googleSlidesStage ?? "",
+            sh?.updatedAt ?? "",
+            sh?.googleSheetStatus?.rawValue ?? "",
+            "\(sh?.googleSheetProgress ?? -1)",
+            sh?.googleSheetStage ?? "",
+        ].joined(separator: "|")
+    }
+
     private var activeStyle: ReportStyle {
         appModel?.preferences.reportStyle ?? .editorial
     }
@@ -368,6 +452,9 @@ struct ResearchReportSheet: View {
     }
 
     var body: some View {
+        // Subscribe `body` directly to all live action + studio report progress changes
+        // before entering `DuoSplitContainer`'s escaping closures.
+        let _ = liveObservationFingerprint
         NavigationStack {
             ScrollViewReader { proxy in
                 DuoSplitContainer(primaryRatio: 0.38, minSplitWidth: 640) {
@@ -394,7 +481,7 @@ struct ResearchReportSheet: View {
                                 googleDocsCard(wp)
                                 fullAudioStudioCard(wp)
                                 shareableReaderCard(wp)
-                            } else if !isWhitePaperRunning && (wordCount >= 40 || sheetReport?.isGeneratingGoogleSheet == true || sheetReport?.hasCompletedGoogleSheet == true) {
+                            } else if showStandaloneStudioCards {
                                 googleSlidesStudioCard(wp: slidesReport)
                                 googleSheetsStudioCard(wp: sheetReport)
                             }
@@ -434,6 +521,8 @@ struct ResearchReportSheet: View {
 
                             if !sections.isEmpty {
                                 reportSectionsCard(padding: 22)
+                            } else if isWhitePaperRunning || liveItem.isBackgroundResearching || artifactSummary.isGeneratingSlides || artifactSummary.isGeneratingSheet {
+                                duoGeneratingReaderPlaceholder
                             } else if displaySources.isEmpty {
                                 ContentUnavailableView(
                                     "Research Pending",
@@ -485,7 +574,7 @@ struct ResearchReportSheet: View {
                                 googleDocsCard(wp)
                                 fullAudioStudioCard(wp)
                                 shareableReaderCard(wp)
-                            } else if !isWhitePaperRunning && (wordCount >= 40 || sheetReport?.isGeneratingGoogleSheet == true || sheetReport?.hasCompletedGoogleSheet == true) {
+                            } else if showStandaloneStudioCards {
                                 googleSlidesStudioCard(wp: slidesReport)
                                 googleSheetsStudioCard(wp: sheetReport)
                             }
@@ -565,7 +654,7 @@ struct ResearchReportSheet: View {
                         .fontWeight(.semibold)
                 }
             }
-            .task(id: liveItem.whitePaperId ?? liveItem.id) {
+            .task(id: hydrationTaskId) {
                 await appModel?.loadWhitePaperReport(for: liveItem)
                 let wp = appModel?.whitePaperReport(for: liveItem)
                 appModel?.prefetchResearchAudio(for: liveItem, whitePaper: wp)
@@ -1425,15 +1514,101 @@ struct ResearchReportSheet: View {
         }
     }
 
+    private var duoGeneratingReaderPlaceholder: some View {
+        let isSlides = artifactSummary.isGeneratingSlides && !isWhitePaperRunning
+        let isSheet = artifactSummary.isGeneratingSheet && !isWhitePaperRunning && !isSlides
+        let accent: Color = isSlides ? MeekerTheme.slidesGold : (isSheet ? MeekerTheme.sheetsGreen : MeekerTheme.amber)
+        let title: String = {
+            if isWhitePaperRunning { return "Writing Publication White Paper" }
+            if isSlides { return "Building Google Slides Deck" }
+            if isSheet { return "Building Google Sheet Workbook" }
+            return "Researching with Gemini & Google Search"
+        }()
+        let pct: Int? = {
+            if isWhitePaperRunning { return whitePaper?.progressPercent ?? liveItem.whitePaperProgress }
+            if isSlides { return slidesReport?.googleSlidesProgress ?? liveItem.googleSlidesProgress }
+            if isSheet { return sheetReport?.googleSheetProgress ?? liveItem.googleSheetProgress }
+            return nil
+        }()
+        let stage: String = {
+            if isWhitePaperRunning {
+                return whitePaper?.stageLabel ?? liveItem.whitePaperStage ?? "Authoring sections, charts & citations..."
+            }
+            if isSlides {
+                return slidesReport?.googleSlidesStage ?? Self.fallbackSlidesStage(for: slidesReport?.googleSlidesStatus ?? liveItem.googleSlidesStatus ?? .queued)
+            }
+            if isSheet {
+                return sheetReport?.googleSheetStage ?? Self.fallbackSheetStage(for: sheetReport?.googleSheetStatus ?? liveItem.googleSheetStatus ?? .queued)
+            }
+            return "Gathering verified live web sources..."
+        }()
+        return VStack(spacing: 14) {
+            ProgressView()
+                .controlSize(.large)
+                .tint(accent)
+            Text(title)
+                .font(.headline.weight(.bold))
+                .foregroundStyle(.primary)
+            Text(stage)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if let pct {
+                VStack(spacing: 6) {
+                    ProgressView(value: Double(max(5, min(99, pct))), total: 100)
+                        .tint(accent)
+                        .frame(maxWidth: 280)
+                    Text("\(max(5, min(99, pct)))%")
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(accent)
+                }
+            }
+            Text("Updating live in the cloud — safe to browse or close while it completes.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(accent.opacity(0.24), lineWidth: 1)
+        )
+    }
+
+    private static func fallbackSlidesStage(for status: WhitePaperSlidesStatus) -> String {
+        switch status {
+        case .queued: return "Starting Google Slides Studio..."
+        case .planning: return "Planning SCQA storyboard & layout arc..."
+        case .illustrating: return "Generating Nano Banana artwork & charts..."
+        case .building: return "Assembling Google Slides & running Vision QA..."
+        case .completed: return "Google Slides deck ready"
+        case .failed: return "Google Slides generation failed"
+        }
+    }
+
+    private static func fallbackSheetStage(for status: WhitePaperSheetStatus) -> String {
+        switch status {
+        case .queued: return "Starting Google Sheets Studio..."
+        case .researching: return "Gathering verified data via Google Search..."
+        case .structuring: return "Designing multi-tab schema & live formulas..."
+        case .building: return "Writing formatted workbook to Google Sheets..."
+        case .completed: return "Google Sheet ready"
+        case .failed: return "Google Sheet generation failed"
+        }
+    }
+
     // MARK: - Google Slides Studio Card (Nano Banana Visual Deck)
 
     private func googleSlidesStudioCard(wp: WhitePaperReport?) -> some View {
         let slidesGold = MeekerTheme.slidesGold
-        let isRunning = isStartingGoogleSlides || wp?.isGeneratingGoogleSlides == true
-        let hasCompleted = wp?.hasCompletedGoogleSlides == true
-        let slideCount = wp?.googleSlidesCount ?? 10
+        let isRunning = isStartingGoogleSlides || wp?.isGeneratingGoogleSlides == true || liveItem.isGeneratingGoogleSlides
+        let hasCompleted = !isRunning && (wp?.hasCompletedGoogleSlides == true || liveItem.hasCompletedGoogleSlides)
+        let slideCount = wp?.googleSlidesCount ?? liveItem.googleSlidesCount ?? chosenSlideCount ?? 10
         let visualCount = wp?.googleSlidesVisualCount ?? 0
-        let currentStatus = wp?.googleSlidesStatus ?? .queued
+        let currentStatus = wp?.googleSlidesStatus ?? liveItem.googleSlidesStatus ?? .queued
+        let slidesURLString = wp?.googleSlidesUrl ?? liveItem.googleSlidesUrl
         let stages: [(String, WhitePaperSlidesStatus)] = [
             ("SCQA & Critic", .planning),
             ("Art & Charts", .illustrating),
@@ -1587,13 +1762,14 @@ struct ResearchReportSheet: View {
             }
 
             if isRunning {
-                let pct = max(5, min(99, wp?.googleSlidesProgress ?? 8))
+                let pct = max(5, min(99, wp?.googleSlidesProgress ?? liveItem.googleSlidesProgress ?? 8))
+                let stageText = wp?.googleSlidesStage ?? Self.fallbackSlidesStage(for: currentStatus)
                 VStack(alignment: .leading, spacing: 7) {
                     ProgressView(value: Double(pct), total: 100)
                         .tint(slidesGold)
 
                     HStack {
-                        Text(wp?.googleSlidesStage ?? "Designing storyboard & Nano Banana visuals...")
+                        Text(stageText)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
@@ -1619,7 +1795,7 @@ struct ResearchReportSheet: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-            } else if let slidesURLString = wp?.googleSlidesUrl, let slidesURL = URL(string: slidesURLString), hasCompleted {
+            } else if let slidesURLString, let slidesURL = URL(string: slidesURLString), hasCompleted {
                 HStack(spacing: 8) {
                     Link(destination: slidesURL) {
                         Label("Open in Google Slides", systemImage: "arrow.up.right.square.fill")
@@ -1891,11 +2067,12 @@ struct ResearchReportSheet: View {
 
     private func googleSheetsStudioCard(wp: WhitePaperReport?) -> some View {
         let sheetsGreen = MeekerTheme.sheetsGreen
-        let isRunning = isStartingGoogleSheet || wp?.isGeneratingGoogleSheet == true
-        let hasCompleted = wp?.hasCompletedGoogleSheet == true
-        let tabCount = wp?.googleSheetTabCount ?? 2
+        let isRunning = isStartingGoogleSheet || wp?.isGeneratingGoogleSheet == true || liveItem.isGeneratingGoogleSheet
+        let hasCompleted = !isRunning && (wp?.hasCompletedGoogleSheet == true || liveItem.hasCompletedGoogleSheet)
+        let tabCount = wp?.googleSheetTabCount ?? liveItem.googleSheetTabCount ?? 2
         let rowCount = wp?.googleSheetRowCount ?? 0
-        let currentStatus = wp?.googleSheetStatus ?? .queued
+        let currentStatus = wp?.googleSheetStatus ?? liveItem.googleSheetStatus ?? .queued
+        let sheetURLString = wp?.googleSheetUrl ?? liveItem.googleSheetUrl
         let stages: [(String, WhitePaperSheetStatus)] = [
             ("Data", .researching),
             ("Schema & Formulas", .structuring),
@@ -1949,13 +2126,14 @@ struct ResearchReportSheet: View {
             }
 
             if isRunning {
-                let pct = max(6, min(99, wp?.googleSheetProgress ?? 12))
+                let pct = max(6, min(99, wp?.googleSheetProgress ?? liveItem.googleSheetProgress ?? 12))
+                let stageText = wp?.googleSheetStage ?? Self.fallbackSheetStage(for: currentStatus)
                 VStack(alignment: .leading, spacing: 7) {
                     ProgressView(value: Double(pct), total: 100)
                         .tint(sheetsGreen)
 
                     HStack {
-                        Text(wp?.googleSheetStage ?? "Structuring multi-tab workbook & formulas...")
+                        Text(stageText)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
@@ -1981,7 +2159,7 @@ struct ResearchReportSheet: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-            } else if let sheetURLString = wp?.googleSheetUrl, let sheetURL = URL(string: sheetURLString), hasCompleted {
+            } else if let sheetURLString, let sheetURL = URL(string: sheetURLString), hasCompleted {
                 HStack(spacing: 8) {
                     Link(destination: sheetURL) {
                         Label("Open in Google Sheets", systemImage: "arrow.up.right.square.fill")
@@ -2234,8 +2412,8 @@ struct ResearchReportSheet: View {
                 }
             }
 
-            if wp.isGeneratingFullAudio || isStartingFullAudio {
-                let pct = max(4, min(99, wp.fullAudioProgress ?? 6))
+            if wp.isGeneratingFullAudio || liveItem.isGeneratingFullAudio || isStartingFullAudio {
+                let pct = max(4, min(99, wp.fullAudioProgress ?? liveItem.fullAudioProgress ?? 6))
                 VStack(alignment: .leading, spacing: 6) {
                     ProgressView(value: Double(pct), total: 100)
                         .tint(MeekerTheme.amber)
@@ -2250,7 +2428,7 @@ struct ResearchReportSheet: View {
                             .foregroundStyle(MeekerTheme.amber)
                     }
                 }
-            } else if wp.hasCompletedFullAudio {
+            } else if wp.hasCompletedFullAudio || liveItem.hasCompletedFullAudio {
                 if isThisActive && player.duration > 0 {
                     VStack(spacing: 4) {
                         Slider(

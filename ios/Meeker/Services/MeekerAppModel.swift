@@ -55,6 +55,8 @@ final class MeekerAppModel {
     var whitePaperReports: [String: WhitePaperReport] = [:]
     var whitePaperAssetPayloads: [String: WhitePaperAssetPayload] = [:]
     var whitePaperLoadingAssetKeys: Set<String> = []
+    /// Action IDs with an approval or studio-generation start request currently in flight (instant UI feedback).
+    var inFlightActionIds: Set<String> = []
 
     // Native Apple Reminders (EventKit-authoritative live state)
     var appleReminders: [AppleReminderItem] = []
@@ -388,16 +390,24 @@ final class MeekerAppModel {
             refreshLocalConflicts()
             syncLocalBriefingWithCurrentActions()
             persistAndReloadWidgets()
+            if merged.isWhitePaperGenerating, let wpId = merged.whitePaperId, whitePaperPollTasks[wpId] == nil {
+                startPollingWhitePaper(reportId: wpId, itemId: merged.id)
+            }
+            if merged.isGeneratingFullAudio, let wpId = merged.whitePaperId, fullAudioPollTasks[wpId] == nil {
+                startPollingFullAudio(reportId: wpId, itemId: merged.id)
+            }
             if merged.isGeneratingGoogleSheet {
-                let targetId = merged.whitePaperId ?? Self.briefSheetReportId(for: merged.id)
+                let isStandalone = !merged.hasCompletedWhitePaper
+                let targetId = isStandalone ? Self.briefSheetReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefSheetReportId(for: merged.id))
                 if googleSheetPollTasks[targetId] == nil {
-                    startPollingGoogleSheet(reportId: targetId, itemId: merged.id, isStandaloneBrief: merged.whitePaperId == nil)
+                    startPollingGoogleSheet(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
             if merged.isGeneratingGoogleSlides {
-                let targetId = merged.whitePaperId ?? Self.briefSlidesReportId(for: merged.id)
+                let isStandalone = !merged.hasCompletedWhitePaper
+                let targetId = isStandalone ? Self.briefSlidesReportId(for: merged.id) : (merged.whitePaperId ?? Self.briefSlidesReportId(for: merged.id))
                 if googleSlidesPollTasks[targetId] == nil {
-                    startPollingGoogleSlides(reportId: targetId, itemId: merged.id, isStandaloneBrief: merged.whitePaperId == nil)
+                    startPollingGoogleSlides(reportId: targetId, itemId: merged.id, isStandaloneBrief: isStandalone)
                 }
             }
 
@@ -1649,6 +1659,14 @@ final class MeekerAppModel {
     }
 
     func approveAction(_ item: ActionItem) async {
+        guard !inFlightActionIds.contains(item.id) else { return }
+        inFlightActionIds.insert(item.id)
+        defer { inFlightActionIds.remove(item.id) }
+
+        if item.status == .failed, let idx = actionItems.firstIndex(where: { $0.id == item.id }) {
+            actionItems[idx].error = nil
+        }
+
         // 1. Optional native Apple Calendar / Reminders sync
         var appleId = item.appleEventId
         if item.kind == .calendarEvent && preferences.syncAppleCalendar {
@@ -1669,38 +1687,43 @@ final class MeekerAppModel {
             await ensureFirebaseAuthSession()
 
             // For Research queries: honor explicit Studio deliverables (Google Slides deck, Google Sheet,
-            // or White Paper) directly so approving/auto-running a Capture deliverable builds the exact artifact!
+            // or White Paper) directly — including retrying failed deliverables instead of falling back
+            // to a quick text search!
             if item.kind == .searchQuery {
                 guard !isDismissedOrUndoneLocally(id: item.id) else { return }
                 if preferences.enableCompletionNotifications {
                     Task { await MeekerNotificationManager.shared.requestAuthorizationIfNeeded() }
                 }
-                if item.requestedArtifact == .slides && !item.hasCompletedGoogleSlides && !item.isGeneratingGoogleSlides {
+                let effectiveArtifact: RequestedArtifactKind? = item.requestedArtifact
+                    ?? (item.notes.hasPrefix("Full illustrated White Paper") ? .whitepaper : nil)
+
+                if effectiveArtifact == .slides && (!item.hasCompletedGoogleSlides || item.status == .failed) && !item.isGeneratingGoogleSlides {
                     do {
                         try await startGoogleSlidesDeck(
                             for: item,
                             targetSlideCount: item.requestedSlideCount,
                             audience: item.deliverableAudience,
-                            instructions: item.deliverableInstructions
+                            instructions: item.deliverableInstructions,
+                            force: item.status == .failed || item.hasCompletedGoogleSlides
                         )
                     } catch {
                         showToast("Google Slides: \(error.localizedDescription)")
                     }
                     return
                 }
-                if item.requestedArtifact == .sheet && !item.hasCompletedGoogleSheet && !item.isGeneratingGoogleSheet {
+                if effectiveArtifact == .sheet && (!item.hasCompletedGoogleSheet || item.status == .failed) && !item.isGeneratingGoogleSheet {
                     do {
-                        if (item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                        if (item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && !item.hasCompletedGoogleSheet {
                             _ = try await startStandaloneGoogleSheet(query: item.title)
                         } else {
-                            try await startGoogleSheet(for: item)
+                            try await startGoogleSheet(for: item, force: item.status == .failed || item.hasCompletedGoogleSheet)
                         }
                     } catch {
                         showToast("Google Sheet: \(error.localizedDescription)")
                     }
                     return
                 }
-                if item.requestedArtifact == .whitepaper && !item.hasCompletedWhitePaper && !item.isWhitePaperGenerating {
+                if effectiveArtifact == .whitepaper && (!item.hasCompletedWhitePaper || item.status == .failed) && !item.isWhitePaperGenerating {
                     await upgradeToWhitePaper(item)
                     return
                 }
@@ -1778,7 +1801,10 @@ final class MeekerAppModel {
                 failed.status = .failed
                 failed.condensedAnswer = nil
                 failed.detailedAnswer = nil
-                failed.error = "Live search failed: \(lastCloudError?.localizedDescription ?? "Unable to reach Meeker Cloud"). Tap Run Search to retry."
+                let rawReason = (lastCloudError?.localizedDescription ?? "Unable to reach Meeker Cloud")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                failed.error = "Live search failed: \(rawReason). Tap Retry Search to try again."
                 failed.updatedAt = ISO8601DateFormatter().string(from: Date())
                 replaceItem(failed)
                 persistAndReloadWidgets()
@@ -2594,21 +2620,16 @@ final class MeekerAppModel {
         }
     }
 
+    /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
     func whitePaperReport(for item: ActionItem) -> WhitePaperReport? {
         guard let reportId = item.whitePaperId else { return nil }
-        if let inMem = whitePaperReports[reportId] { return inMem }
-        if let cached = wpCache.loadReport(reportId: reportId) {
-            whitePaperReports[reportId] = cached
-            return cached
-        }
-        return nil
+        return whitePaperReports[reportId] ?? wpCache.memoryReport(reportId: reportId)
     }
 
     func whitePaperAssetPayload(reportId: String, asset: WhitePaperAsset) -> WhitePaperAssetPayload? {
         let key = "\(reportId)::\(asset.id)"
         if let mem = whitePaperAssetPayloads[key] { return mem }
         if let disk = wpCache.loadAsset(reportId: reportId, asset: asset) {
-            whitePaperAssetPayloads[key] = disk
             return disk
         }
         return nil
@@ -2631,6 +2652,40 @@ final class MeekerAppModel {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         let chosenStyle = style ?? preferences.reportStyle
+        let safeId = item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        let optimisticReportId = item.whitePaperId ?? String("wp_\(safeId)".prefix(64))
+        let previousItem = actionItems.first(where: { $0.id == item.id })
+        let previousReport = whitePaperReports[optimisticReportId]
+
+        // Immediate optimistic in-progress state so BOTH ResearchReportSheet and ActionItemCard update in <16ms
+        var optimisticItem = previousItem ?? item
+        optimisticItem.whitePaperId = optimisticReportId
+        optimisticItem.whitePaperStatus = .queued
+        optimisticItem.whitePaperStage = "Starting White Paper Studio..."
+        optimisticItem.whitePaperProgress = 4
+        optimisticItem.error = nil
+        if optimisticItem.status == .failed { optimisticItem.status = .pending }
+        replaceItem(optimisticItem)
+        var optimisticReport = previousReport ?? WhitePaperReport(
+            id: optimisticReportId,
+            userId: cloudSettings.userId,
+            actionItemId: item.id,
+            query: item.title,
+            title: item.title,
+            abstract: item.condensedAnswer ?? "",
+            markdown: item.detailedAnswer ?? "",
+            sources: item.sources ?? [],
+            style: chosenStyle,
+            status: .queued,
+            stageLabel: "Starting White Paper Studio...",
+            progressPercent: 4
+        )
+        optimisticReport.status = .queued
+        optimisticReport.stageLabel = "Starting White Paper Studio..."
+        optimisticReport.progressPercent = 4
+        optimisticReport.error = nil
+        whitePaperReports[optimisticReportId] = optimisticReport
+
         await ensureFirebaseAuthSession()
 
         do {
@@ -2645,6 +2700,9 @@ final class MeekerAppModel {
             cloudReachable = true
 
             let report = response.report
+            if report.id != optimisticReportId {
+                whitePaperReports.removeValue(forKey: optimisticReportId)
+            }
             whitePaperReports[report.id] = report
             wpCache.saveReport(report)
 
@@ -2672,6 +2730,12 @@ final class MeekerAppModel {
             showToast("White Paper Studio started — crafting charts & visuals...")
             startPollingWhitePaper(reportId: report.id, itemId: item.id)
         } catch {
+            if let previousItem { replaceItem(previousItem) }
+            if let previousReport {
+                whitePaperReports[optimisticReportId] = previousReport
+            } else {
+                whitePaperReports.removeValue(forKey: optimisticReportId)
+            }
             MeekerHaptics.warning()
             showToast("Could not start white paper: \(error.localizedDescription)")
         }
@@ -2679,19 +2743,48 @@ final class MeekerAppModel {
 
     func loadWhitePaperReport(for item: ActionItem) async {
         guard !isDismissedOrUndoneLocally(id: item.id) else { return }
-        guard let reportId = item.whitePaperId else {
-            let briefSlidesId = Self.briefSlidesReportId(for: item.id)
-            if let cached = wpCache.loadReport(reportId: briefSlidesId) {
-                applyBriefSlidesReport(cached, itemId: item.id)
-                if cached.isGeneratingGoogleSlides {
-                    startPollingGoogleSlides(reportId: briefSlidesId, itemId: item.id, isStandaloneBrief: true)
-                }
+        let briefSlidesId = Self.briefSlidesReportId(for: item.id)
+        let briefSheetId = Self.briefSheetReportId(for: item.id)
+
+        // Hydrate any locally cached standalone Slides / Sheet reports into memory (outside View.body).
+        if whitePaperReports[briefSlidesId] == nil, let cachedSlides = wpCache.loadReport(reportId: briefSlidesId) {
+            applyBriefSlidesReport(cachedSlides, itemId: item.id)
+            if cachedSlides.isGeneratingGoogleSlides {
+                startPollingGoogleSlides(reportId: briefSlidesId, itemId: item.id, isStandaloneBrief: true)
             }
-            let briefSheetId = Self.briefSheetReportId(for: item.id)
-            if let cachedSheet = wpCache.loadReport(reportId: briefSheetId) {
-                applyBriefSheetReport(cachedSheet, itemId: item.id)
-                if cachedSheet.isGeneratingGoogleSheet {
-                    startPollingGoogleSheet(reportId: briefSheetId, itemId: item.id, isStandaloneBrief: true)
+        }
+        if whitePaperReports[briefSheetId] == nil, let cachedSheet = wpCache.loadReport(reportId: briefSheetId) {
+            applyBriefSheetReport(cachedSheet, itemId: item.id)
+            if cachedSheet.isGeneratingGoogleSheet {
+                startPollingGoogleSheet(reportId: briefSheetId, itemId: item.id, isStandaloneBrief: true)
+            }
+        }
+
+        let shouldFetchBriefSlides = item.isGeneratingGoogleSlides || item.hasCompletedGoogleSlides || item.requestedArtifact == .slides
+        let shouldFetchBriefSheet = item.isGeneratingGoogleSheet || item.hasCompletedGoogleSheet || item.requestedArtifact == .sheet
+
+        guard let reportId = item.whitePaperId else {
+            if shouldFetchBriefSlides || shouldFetchBriefSheet {
+                await ensureFirebaseAuthSession()
+                if shouldFetchBriefSlides {
+                    if let remoteSlides = try? await performAuthedCloudCall({
+                        try await self.api.fetchWhitePaperReport(reportId: briefSlidesId)
+                    }), !isDismissedOrUndoneLocally(id: item.id) {
+                        applyBriefSlidesReport(remoteSlides, itemId: item.id)
+                        if remoteSlides.isGeneratingGoogleSlides {
+                            startPollingGoogleSlides(reportId: briefSlidesId, itemId: item.id, isStandaloneBrief: true)
+                        }
+                    }
+                }
+                if shouldFetchBriefSheet {
+                    if let remoteSheet = try? await performAuthedCloudCall({
+                        try await self.api.fetchWhitePaperReport(reportId: briefSheetId)
+                    }), !isDismissedOrUndoneLocally(id: item.id) {
+                        applyBriefSheetReport(remoteSheet, itemId: item.id)
+                        if remoteSheet.isGeneratingGoogleSheet {
+                            startPollingGoogleSheet(reportId: briefSheetId, itemId: item.id, isStandaloneBrief: true)
+                        }
+                    }
                 }
             }
             return
@@ -2725,6 +2818,27 @@ final class MeekerAppModel {
                 }
                 if remote.isGeneratingGoogleSheet {
                     startPollingGoogleSheet(reportId: remote.id, itemId: item.id, isStandaloneBrief: false)
+                }
+            }
+            // If standalone Slides/Sheets exist alongside a White Paper, fetch them too when active.
+            if shouldFetchBriefSlides && !remote.isGeneratingGoogleSlides && !remote.hasCompletedGoogleSlides {
+                if let remoteSlides = try? await performAuthedCloudCall({
+                    try await self.api.fetchWhitePaperReport(reportId: briefSlidesId)
+                }), !isDismissedOrUndoneLocally(id: item.id) {
+                    applyBriefSlidesReport(remoteSlides, itemId: item.id)
+                    if remoteSlides.isGeneratingGoogleSlides {
+                        startPollingGoogleSlides(reportId: briefSlidesId, itemId: item.id, isStandaloneBrief: true)
+                    }
+                }
+            }
+            if shouldFetchBriefSheet && !remote.isGeneratingGoogleSheet && !remote.hasCompletedGoogleSheet {
+                if let remoteSheet = try? await performAuthedCloudCall({
+                    try await self.api.fetchWhitePaperReport(reportId: briefSheetId)
+                }), !isDismissedOrUndoneLocally(id: item.id) {
+                    applyBriefSheetReport(remoteSheet, itemId: item.id)
+                    if remoteSheet.isGeneratingGoogleSheet {
+                        startPollingGoogleSheet(reportId: briefSheetId, itemId: item.id, isStandaloneBrief: true)
+                    }
                 }
             }
         } catch {
@@ -2869,26 +2983,21 @@ final class MeekerAppModel {
         return String("sheet_\(safe)".prefix(64))
     }
 
-    /// Returns the report carrying Google Sheet status/URL for either a full White Paper or Research Brief.
+    /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
     func googleSheetReport(for item: ActionItem) -> WhitePaperReport? {
         if let wp = whitePaperReport(for: item), wp.status == .completed {
             if wp.hasCompletedGoogleSheet || wp.isGeneratingGoogleSheet {
                 return wp
             }
             let briefId = Self.briefSheetReportId(for: item.id)
-            if let brief = whitePaperReports[briefId] ?? wpCache.loadReport(reportId: briefId),
+            if let brief = whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId),
                brief.hasCompletedGoogleSheet || brief.isGeneratingGoogleSheet {
                 return brief
             }
             return wp
         }
         let briefId = Self.briefSheetReportId(for: item.id)
-        if let mem = whitePaperReports[briefId] { return mem }
-        if let disk = wpCache.loadReport(reportId: briefId) {
-            whitePaperReports[briefId] = disk
-            return disk
-        }
-        return nil
+        return whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId)
     }
 
     /// Generates an executive multi-tab Google Sheet from a White Paper or Research Brief (with live formulas).
@@ -2945,6 +3054,23 @@ final class MeekerAppModel {
             )
         }()
 
+        // Immediate optimistic in-progress update so BOTH ResearchReportSheet and ActionItemCard flip instantaneously
+        let previousReport = whitePaperReports[targetReportId]
+        let previousItem = actionItems.first(where: { $0.id == item.id })
+        var optimisticReport = previousReport ?? fallbackSeed
+        optimisticReport.googleSheetStatus = .queued
+        optimisticReport.googleSheetProgress = 6
+        optimisticReport.googleSheetStage = "Starting Google Sheets Studio..."
+        optimisticReport.googleSheetError = nil
+        whitePaperReports[targetReportId] = optimisticReport
+        if var optItem = previousItem {
+            optItem.googleSheetStatus = .queued
+            optItem.googleSheetProgress = 6
+            optItem.error = nil
+            if optItem.status == .failed { optItem.status = .pending }
+            replaceItem(optItem)
+        }
+
         do {
             let updated = try await performAuthedCloudCall {
                 try await self.api.startWhitePaperGoogleSheet(
@@ -2968,6 +3094,12 @@ final class MeekerAppModel {
                 showToast("Google Sheet saved to Meeker Sheets!")
             }
         } catch {
+            if let previousReport {
+                whitePaperReports[targetReportId] = previousReport
+            } else {
+                whitePaperReports.removeValue(forKey: targetReportId)
+            }
+            if let previousItem { replaceItem(previousItem) }
             MeekerHaptics.warning()
             throw error
         }
@@ -3054,26 +3186,21 @@ final class MeekerAppModel {
         }
     }
 
-    /// Returns the report carrying Google Slides status/URL for either a full White Paper or a Research Brief.
+    /// Pure read-only lookup for SwiftUI views (never mutates `@Observable` state or hits disk in `View.body`).
     func googleSlidesReport(for item: ActionItem) -> WhitePaperReport? {
         if let wp = whitePaperReport(for: item), wp.status == .completed {
             if wp.hasCompletedGoogleSlides || wp.isGeneratingGoogleSlides {
                 return wp
             }
             let briefId = Self.briefSlidesReportId(for: item.id)
-            if let brief = whitePaperReports[briefId] ?? wpCache.loadReport(reportId: briefId),
+            if let brief = whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId),
                brief.hasCompletedGoogleSlides || brief.isGeneratingGoogleSlides {
                 return brief
             }
             return wp
         }
         let briefId = Self.briefSlidesReportId(for: item.id)
-        if let mem = whitePaperReports[briefId] { return mem }
-        if let disk = wpCache.loadReport(reportId: briefId) {
-            whitePaperReports[briefId] = disk
-            return disk
-        }
-        return nil
+        return whitePaperReports[briefId] ?? wpCache.memoryReport(reportId: briefId)
     }
 
     /// Generates an executive Google Slides Studio v2 deck (15 curated 16:9 layouts, 2-pass SCQA critic,
@@ -3140,6 +3267,37 @@ final class MeekerAppModel {
             )
         }()
 
+        // Immediate optimistic in-progress update so BOTH ResearchReportSheet and ActionItemCard flip instantaneously
+        let previousReport = whitePaperReports[targetReportId]
+        let previousItem = actionItems.first(where: { $0.id == item.id })
+        let countPrefix = effectiveSlideCount.map { "\($0)-slide " } ?? ""
+        var optimisticReport = previousReport ?? fallbackSeed ?? WhitePaperReport(
+            id: targetReportId,
+            userId: cloudSettings.userId,
+            actionItemId: item.id,
+            query: item.title,
+            title: item.title,
+            abstract: item.condensedAnswer ?? "",
+            markdown: item.detailedAnswer ?? "",
+            sources: item.sources ?? [],
+            style: chosenStyle,
+            status: .completed,
+            stageLabel: "Complete",
+            progressPercent: 100
+        )
+        optimisticReport.googleSlidesStatus = .queued
+        optimisticReport.googleSlidesProgress = 5
+        optimisticReport.googleSlidesStage = "Starting \(countPrefix)Google Slides Studio..."
+        optimisticReport.googleSlidesError = nil
+        whitePaperReports[targetReportId] = optimisticReport
+        if var optItem = previousItem {
+            optItem.googleSlidesStatus = .queued
+            optItem.googleSlidesProgress = 5
+            optItem.error = nil
+            if optItem.status == .failed { optItem.status = .pending }
+            replaceItem(optItem)
+        }
+
         do {
             let updated = try await performAuthedCloudCall {
                 try await self.api.startWhitePaperGoogleSlides(
@@ -3169,6 +3327,12 @@ final class MeekerAppModel {
                 showToast("Google Slides deck saved!")
             }
         } catch {
+            if let previousReport {
+                whitePaperReports[targetReportId] = previousReport
+            } else {
+                whitePaperReports.removeValue(forKey: targetReportId)
+            }
+            if let previousItem { replaceItem(previousItem) }
             MeekerHaptics.warning()
             throw error
         }
@@ -3249,23 +3413,42 @@ final class MeekerAppModel {
             throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to refine Google Slides.")
         }
         let isStandaloneBrief = report.id == Self.briefSlidesReportId(for: item.id)
-        let updated = try await performAuthedCloudCall {
-            try await self.api.refineWhitePaperGoogleSlides(
-                reportId: report.id,
-                instructions: trimmed,
-                style: style,
-                deckMode: deckMode,
-                targetSlideCount: targetSlideCount
-            )
+        let previousReport = whitePaperReports[report.id]
+        let previousItem = actionItems.first(where: { $0.id == item.id })
+        var optimistic = report
+        optimistic.googleSlidesStatus = .planning
+        optimistic.googleSlidesProgress = 8
+        optimistic.googleSlidesStage = "Refining Google Slides deck..."
+        optimistic.googleSlidesError = nil
+        whitePaperReports[report.id] = optimistic
+        if var optItem = previousItem {
+            optItem.googleSlidesStatus = .planning
+            optItem.googleSlidesProgress = 8
+            replaceItem(optItem)
         }
-        if isStandaloneBrief {
-            applyBriefSlidesReport(updated, itemId: item.id)
-        } else {
-            applyFetchedWhitePaper(updated, itemId: item.id)
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.refineWhitePaperGoogleSlides(
+                    reportId: report.id,
+                    instructions: trimmed,
+                    style: style,
+                    deckMode: deckMode,
+                    targetSlideCount: targetSlideCount
+                )
+            }
+            if isStandaloneBrief {
+                applyBriefSlidesReport(updated, itemId: item.id)
+            } else {
+                applyFetchedWhitePaper(updated, itemId: item.id)
+            }
+            MeekerHaptics.lightTap()
+            showToast("Refining Google Slides deck in place...")
+            startPollingGoogleSlides(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
+        } catch {
+            if let previousReport { whitePaperReports[report.id] = previousReport }
+            if let previousItem { replaceItem(previousItem) }
+            throw error
         }
-        MeekerHaptics.lightTap()
-        showToast("Refining Google Slides deck in place...")
-        startPollingGoogleSlides(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
     }
 
     /// Surgically refines an existing Google Sheet in place (keeping the same Drive link).
@@ -3289,21 +3472,40 @@ final class MeekerAppModel {
             throw MeekerAPIError.httpError(401, "Connect your Google account in Settings to refine Google Sheets.")
         }
         let isStandaloneBrief = report.id == Self.briefSheetReportId(for: item.id)
-        let updated = try await performAuthedCloudCall {
-            try await self.api.refineWhitePaperGoogleSheet(
-                reportId: report.id,
-                instructions: trimmed,
-                style: style
-            )
+        let previousReport = whitePaperReports[report.id]
+        let previousItem = actionItems.first(where: { $0.id == item.id })
+        var optimistic = report
+        optimistic.googleSheetStatus = .structuring
+        optimistic.googleSheetProgress = 8
+        optimistic.googleSheetStage = "Refining Google Sheet..."
+        optimistic.googleSheetError = nil
+        whitePaperReports[report.id] = optimistic
+        if var optItem = previousItem {
+            optItem.googleSheetStatus = .structuring
+            optItem.googleSheetProgress = 8
+            replaceItem(optItem)
         }
-        if isStandaloneBrief {
-            applyBriefSheetReport(updated, itemId: item.id)
-        } else {
-            applyFetchedWhitePaper(updated, itemId: item.id)
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.refineWhitePaperGoogleSheet(
+                    reportId: report.id,
+                    instructions: trimmed,
+                    style: style
+                )
+            }
+            if isStandaloneBrief {
+                applyBriefSheetReport(updated, itemId: item.id)
+            } else {
+                applyFetchedWhitePaper(updated, itemId: item.id)
+            }
+            MeekerHaptics.lightTap()
+            showToast("Updating Google Sheet in place...")
+            startPollingGoogleSheet(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
+        } catch {
+            if let previousReport { whitePaperReports[report.id] = previousReport }
+            if let previousItem { replaceItem(previousItem) }
+            throw error
         }
-        MeekerHaptics.lightTap()
-        showToast("Updating Google Sheet in place...")
-        startPollingGoogleSheet(reportId: updated.id, itemId: item.id, isStandaloneBrief: isStandaloneBrief)
     }
 
     /// Surgically refines an existing completed White Paper from voice or text instructions.
@@ -3319,18 +3521,38 @@ final class MeekerAppModel {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         await ensureFirebaseAuthSession()
-        let updated = try await performAuthedCloudCall {
-            try await self.api.refineWhitePaper(
-                reportId: report.id,
-                instructions: trimmed,
-                style: style
-            )
+        let previousReport = whitePaperReports[report.id]
+        let previousItem = actionItems.first(where: { $0.id == item.id })
+        var optimistic = report
+        optimistic.status = .writing
+        optimistic.progressPercent = 12
+        optimistic.stageLabel = "Refining white paper..."
+        optimistic.error = nil
+        whitePaperReports[report.id] = optimistic
+        if var optItem = previousItem {
+            optItem.whitePaperStatus = .writing
+            optItem.whitePaperProgress = 12
+            optItem.whitePaperStage = "Refining white paper..."
+            replaceItem(optItem)
         }
-        applyFetchedWhitePaper(updated, itemId: item.id)
-        invalidateCachedFullAudio(for: updated)
-        MeekerHaptics.lightTap()
-        showToast("Refining white paper...")
-        startPollingWhitePaper(reportId: updated.id, itemId: item.id)
+        do {
+            let updated = try await performAuthedCloudCall {
+                try await self.api.refineWhitePaper(
+                    reportId: report.id,
+                    instructions: trimmed,
+                    style: style
+                )
+            }
+            applyFetchedWhitePaper(updated, itemId: item.id)
+            invalidateCachedFullAudio(for: updated)
+            MeekerHaptics.lightTap()
+            showToast("Refining white paper...")
+            startPollingWhitePaper(reportId: updated.id, itemId: item.id)
+        } catch {
+            if let previousReport { whitePaperReports[report.id] = previousReport }
+            if let previousItem { replaceItem(previousItem) }
+            throw error
+        }
     }
 
     /// Starts (or refreshes) full-length audiobook narration of the entire white paper.
@@ -3339,6 +3561,19 @@ final class MeekerAppModel {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         await ensureFirebaseAuthSession()
+        let previousReport = whitePaperReports[report.id]
+        let previousItem = actionItems.first(where: { $0.id == report.actionItemId })
+        var optimistic = report
+        optimistic.fullAudioStatus = .queued
+        optimistic.fullAudioProgress = 4
+        optimistic.fullAudioStage = "Preparing full-paper narration (\(preferences.voiceName))..."
+        optimistic.fullAudioError = nil
+        whitePaperReports[report.id] = optimistic
+        if var optItem = previousItem {
+            optItem.fullAudioStatus = .queued
+            optItem.fullAudioProgress = 4
+            replaceItem(optItem)
+        }
         do {
             let updated = try await performAuthedCloudCall {
                 try await self.api.startWhitePaperFullAudio(
@@ -3361,6 +3596,8 @@ final class MeekerAppModel {
                 MeekerHaptics.actionApproved()
             }
         } catch {
+            if let previousReport { whitePaperReports[report.id] = previousReport }
+            if let previousItem { replaceItem(previousItem) }
             MeekerHaptics.warning()
             throw error
         }
