@@ -100,6 +100,47 @@ import { gdriveEnsureFolder, gdriveUploadBinaryFile } from "./workspace-tools";
 
 const execFileAsync = promisify(execFile);
 
+const UNIFORM_COLOR_FLAGS = [
+  "-color_range", "tv",
+  "-colorspace", "bt709",
+  "-color_primaries", "bt709",
+  "-color_trc", "bt709",
+] as const;
+
+export function formatFfmpegFailure(label: string, err: any): string {
+  const stderr = typeof err?.stderr === "string"
+    ? err.stderr
+    : Buffer.isBuffer(err?.stderr)
+      ? err.stderr.toString("utf8")
+      : "";
+  const tailLines = stderr
+    .split(/\r?\n/)
+    .map((l: string) => l.trim())
+    .filter((l: string) => l.length > 0 && !l.startsWith("ffmpeg version") && !l.startsWith("built with") && !l.startsWith("configuration:"))
+    .slice(-4);
+  const sigPart = err?.signal ? ` signal=${err.signal}` : "";
+  const killedPart = err?.killed && !err?.signal ? " killed=timeout" : "";
+  const codePart = typeof err?.code === "number" ? ` exit=${err.code}` : "";
+  const detail = tailLines.join(" | ") || String(err?.shortMessage || err?.message || "unknown ffmpeg error").replace(/^Command failed:.*?\n/, "").slice(0, 220);
+  return `FFmpeg ${label} failed${codePart}${sigPart}${killedPart}: ${detail}`.slice(0, 320);
+}
+
+async function runFfmpeg(label: string, args: string[], timeoutMs = 180_000): Promise<void> {
+  const fullArgs = args.includes("-loglevel")
+    ? args
+    : ["-hide_banner", "-loglevel", "error", ...args];
+  try {
+    await execFileAsync("ffmpeg", fullArgs, {
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch (err: any) {
+    const formatted = formatFfmpegFailure(label, err);
+    console.warn(`[video-studio] ${formatted}`);
+    throw new Error(formatted);
+  }
+}
+
 export const VIDEO_ASSET_ID = "video-main";
 export const MAX_VIDEO_VARIANTS = 6;
 export const VEO_PRIMARY_MODEL = process.env.GEMINI_VEO_MODEL || "veo-3.1-fast-generate-001";
@@ -3369,11 +3410,11 @@ async function renderExplainerArtworkClip(opts: {
   const filterComplex = [
     `[1:v]scale=${art.w * 2}:${art.h * 2}:force_original_aspect_ratio=increase,crop=${art.w * 2}:${art.h * 2},zoompan=z='1+0.07*(on/${totalFrames})':x='${panX}':y='${panY}':d=${totalFrames}:s=${art.w}x${art.h}:fps=${VIDEO_FPS},format=rgba[art]`,
     `[0:v][art]overlay=x=${art.x}:y=${art.y}:shortest=1[base]`,
-    `[base][2:v]overlay=0:0:shortest=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE}[vout]`,
+    `[base][2:v]overlay=0:0:shortest=1,setsar=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE},setpts=PTS-STARTPTS[vout]`,
   ].join(";");
 
-  await execFileAsync(
-    "ffmpeg",
+  await runFfmpeg(
+    "explainer-artwork",
     [
       "-y",
       "-threads", "2",
@@ -3386,13 +3427,14 @@ async function renderExplainerArtworkClip(opts: {
       "-r", String(VIDEO_FPS),
       "-video_track_timescale", String(VIDEO_TIMESCALE),
       "-c:v", "libx264",
-      "-preset", "fast",
-      "-crf", "18",
+      "-preset", "superfast",
+      "-crf", "17",
       "-pix_fmt", "yuv420p",
+      ...UNIFORM_COLOR_FLAGS,
       "-an",
       outPath,
     ],
-    { timeout: 120_000 },
+    180_000,
   );
 }
 
@@ -3548,8 +3590,8 @@ export async function renderParallaxCoverClip(opts: {
     inputArgs.push("-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", nearPath);
   }
 
-  await execFileAsync(
-    "ffmpeg",
+  await runFfmpeg(
+    "parallax-cover",
     [
       "-y",
       "-threads", "2",
@@ -3560,13 +3602,14 @@ export async function renderParallaxCoverClip(opts: {
       "-r", String(VIDEO_FPS),
       "-video_track_timescale", String(VIDEO_TIMESCALE),
       "-c:v", "libx264",
-      "-preset", "fast",
-      "-crf", "18",
+      "-preset", "superfast",
+      "-crf", "17",
       "-pix_fmt", "yuv420p",
+      ...UNIFORM_COLOR_FLAGS,
       "-an",
       outPath,
     ],
-    { timeout: 150_000 },
+    180_000,
   );
 }
 
@@ -3710,8 +3753,8 @@ export async function renderExplainerParallaxClip(opts: {
     inputArgs.push("-loop", "1", "-framerate", String(VIDEO_FPS), "-t", durStr, "-i", nearPath);
   }
 
-  await execFileAsync(
-    "ffmpeg",
+  await runFfmpeg(
+    "explainer-parallax",
     [
       "-y",
       "-threads", "2",
@@ -3722,13 +3765,14 @@ export async function renderExplainerParallaxClip(opts: {
       "-r", String(VIDEO_FPS),
       "-video_track_timescale", String(VIDEO_TIMESCALE),
       "-c:v", "libx264",
-      "-preset", "fast",
-      "-crf", "18",
+      "-preset", "superfast",
+      "-crf", "17",
       "-pix_fmt", "yuv420p",
+      ...UNIFORM_COLOR_FLAGS,
       "-an",
       outPath,
     ],
-    { timeout: 150_000 },
+    180_000,
   );
 }
 
@@ -3741,26 +3785,28 @@ async function renderLockedPlateClip(opts: {
   durationSec: number;
 }): Promise<void> {
   const { platePngPath, outPath, durationSec } = opts;
-  await execFileAsync(
-    "ffmpeg",
+  await runFfmpeg(
+    "locked-plate",
     [
       "-y",
       "-threads", "2",
       "-loop", "1",
+      "-framerate", String(VIDEO_FPS),
       "-t", durationSec.toFixed(3),
       "-i", platePngPath,
-      "-vf", `fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE}`,
+      "-vf", `setsar=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE},setpts=PTS-STARTPTS`,
       "-t", durationSec.toFixed(3),
       "-r", String(VIDEO_FPS),
       "-video_track_timescale", String(VIDEO_TIMESCALE),
       "-c:v", "libx264",
-      "-preset", "fast",
-      "-crf", "18",
+      "-preset", "superfast",
+      "-crf", "17",
       "-pix_fmt", "yuv420p",
+      ...UNIFORM_COLOR_FLAGS,
       "-an",
       outPath,
     ],
-    { timeout: 90_000 },
+    120_000,
   );
 }
 
@@ -3819,11 +3865,11 @@ async function renderCinematicVeoClip(opts: {
   const filterComplex = [
     videoChain,
     ltChain,
-    `[vid][lt]overlay=0:0:shortest=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE}[vout]`,
+    `[vid][lt]overlay=0:0:shortest=1,setsar=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE},setpts=PTS-STARTPTS[vout]`,
   ].join(";");
 
-  await execFileAsync(
-    "ffmpeg",
+  await runFfmpeg(
+    "cinematic-veo",
     [
       "-y",
       "-threads", "2",
@@ -3835,13 +3881,14 @@ async function renderCinematicVeoClip(opts: {
       "-r", String(VIDEO_FPS),
       "-video_track_timescale", String(VIDEO_TIMESCALE),
       "-c:v", "libx264",
-      "-preset", "fast",
-      "-crf", "18",
+      "-preset", "superfast",
+      "-crf", "17",
       "-pix_fmt", "yuv420p",
+      ...UNIFORM_COLOR_FLAGS,
       "-an",
       outPath,
     ],
-    { timeout: 150_000 },
+    180_000,
   );
 }
 
@@ -3866,11 +3913,11 @@ async function renderCinematicKenBurnsFallbackClip(opts: {
   const filterComplex = [
     `[0:v]scale=${width * 2}:${height * 2}:force_original_aspect_ratio=increase,crop=${width * 2}:${height * 2},zoompan=z='1+0.07*(on/${totalFrames})':x='${panX}':y='${panY}':d=${totalFrames}:s=${width}x${height}:fps=${VIDEO_FPS},format=yuv420p[vid]`,
     `[1:v]fps=${VIDEO_FPS},format=rgba,fade=t=in:st=0.35:d=0.45:alpha=1,fade=t=out:st=${ltFadeOutStart}:d=0.45:alpha=1[lt]`,
-    `[vid][lt]overlay=0:0:shortest=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE}[vout]`,
+    `[vid][lt]overlay=0:0:shortest=1,setsar=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE},setpts=PTS-STARTPTS[vout]`,
   ].join(";");
 
-  await execFileAsync(
-    "ffmpeg",
+  await runFfmpeg(
+    "cinematic-fallback",
     [
       "-y",
       "-threads", "2",
@@ -3882,44 +3929,64 @@ async function renderCinematicKenBurnsFallbackClip(opts: {
       "-r", String(VIDEO_FPS),
       "-video_track_timescale", String(VIDEO_TIMESCALE),
       "-c:v", "libx264",
-      "-preset", "fast",
-      "-crf", "18",
+      "-preset", "superfast",
+      "-crf", "17",
       "-pix_fmt", "yuv420p",
+      ...UNIFORM_COLOR_FLAGS,
       "-an",
       outPath,
     ],
-    { timeout: 120_000 },
+    180_000,
   );
 }
 
-/**
- * Stitches uniform-timebase scene clips via `xfade` using freshly ffprobe-measured durations
- * so xfade NEVER drops or truncates a single scene!
- */
-async function stitchVideoClipsWithXfade(
-  clipPaths: string[],
-  outPath: string,
-): Promise<{ durationSec: number; clipDurations: number[] }> {
-  if (clipPaths.length === 0) {
-    throw new Error("No scene clips available to stitch.");
-  }
-  const durations = await Promise.all(clipPaths.map(p => probeDurationSec(p)));
+async function probeVideoDimensions(filePath: string): Promise<{ width: number; height: number }> {
+  try {
+    const { stdout } = await execFileAsync(
+      "ffprobe",
+      ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", filePath],
+      { timeout: 15_000 },
+    );
+    const m = stdout.trim().match(/^(\d+)x(\d+)$/);
+    if (m) {
+      const w = Number(m[1]);
+      const h = Number(m[2]);
+      if (w >= 64 && h >= 64) return { width: w, height: h };
+    }
+  } catch {}
+  return { width: 1920, height: 1080 };
+}
+
+async function runXfadeBatch(opts: {
+  clipPaths: string[];
+  durations: number[];
+  xfadeDurations: number[];
+  width: number;
+  height: number;
+  outPath: string;
+  label: string;
+}): Promise<number> {
+  const { clipPaths, durations, xfadeDurations, width, height, outPath, label } = opts;
   if (clipPaths.length === 1) {
     await fs.copyFile(clipPaths[0], outPath);
-    return { durationSec: durations[0], clipDurations: durations };
+    return durations[0];
   }
 
   const inputArgs: string[] = [];
   const filterParts: string[] = [];
   for (let i = 0; i < clipPaths.length; i++) {
     inputArgs.push("-i", clipPaths[i]);
-    filterParts.push(`[${i}:v]settb=1/${VIDEO_TIMESCALE},fps=${VIDEO_FPS},format=yuv420p[v${i}]`);
+    // Normalize dimensions, SAR=1:1, fps=30, yuv420p, and timebase (AFTER fps!) so Debian FFmpeg
+    // xfade NEVER rejects mismatched SAR (1:1 vs 0:1), timebase, or color ranges across mixed scene types!
+    filterParts.push(
+      `[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${VIDEO_FPS},format=yuv420p,settb=1/${VIDEO_TIMESCALE},setpts=PTS-STARTPTS[v${i}]`,
+    );
   }
 
   let prevLabel = "v0";
   let cumulative = durations[0];
   for (let i = 1; i < clipPaths.length; i++) {
-    const xfadeDur = Math.min(XFADE_DURATION_SEC, Math.max(0.15, Math.min(durations[i - 1], durations[i]) * 0.25));
+    const xfadeDur = xfadeDurations[i - 1];
     const offset = Math.max(0.1, Number((cumulative - xfadeDur).toFixed(3)));
     const nextLabel = i === clipPaths.length - 1 ? "vout" : `x${i}`;
     filterParts.push(
@@ -3929,8 +3996,8 @@ async function stitchVideoClipsWithXfade(
     cumulative = offset + durations[i];
   }
 
-  await execFileAsync(
-    "ffmpeg",
+  await runFfmpeg(
+    label,
     [
       "-y",
       "-threads", "2",
@@ -3940,16 +4007,124 @@ async function stitchVideoClipsWithXfade(
       "-r", String(VIDEO_FPS),
       "-video_track_timescale", String(VIDEO_TIMESCALE),
       "-c:v", "libx264",
-      "-preset", "fast",
-      "-crf", "18",
+      "-preset", "superfast",
+      "-crf", "17",
       "-pix_fmt", "yuv420p",
+      ...UNIFORM_COLOR_FLAGS,
       "-an",
       outPath,
     ],
-    { timeout: 180_000 },
+    300_000,
   );
 
-  return { durationSec: await probeDurationSec(outPath), clipDurations: durations };
+  return await probeDurationSec(outPath);
+}
+
+/**
+ * Stitches uniform-timebase scene clips via bounded-memory chunked `xfade` (<= 4 decoders per pass)
+ * with full SAR/timebase/color normalization, plus an automatic lossless concat fallback so
+ * long multi-scene videos never hit Cloud Run timeouts, OOM, or Debian FFmpeg xfade mismatches!
+ */
+export async function stitchVideoClipsWithXfade(
+  clipPaths: string[],
+  outPath: string,
+): Promise<{ durationSec: number; clipDurations: number[]; usedXfade: boolean }> {
+  if (clipPaths.length === 0) {
+    throw new Error("No scene clips available to stitch.");
+  }
+  const durations = await Promise.all(clipPaths.map(p => probeDurationSec(p)));
+  if (clipPaths.length === 1) {
+    await fs.copyFile(clipPaths[0], outPath);
+    return { durationSec: durations[0], clipDurations: durations, usedXfade: true };
+  }
+
+  const { width, height } = await probeVideoDimensions(clipPaths[0]);
+  const seamXfades: number[] = [];
+  for (let i = 1; i < durations.length; i++) {
+    seamXfades.push(Math.min(XFADE_DURATION_SEC, Math.max(0.15, Math.min(durations[i - 1], durations[i]) * 0.25)));
+  }
+
+  const chunkDir = path.dirname(outPath);
+  const tempChunks: string[] = [];
+
+  try {
+    if (clipPaths.length <= 4) {
+      const totalDur = await runXfadeBatch({
+        clipPaths,
+        durations,
+        xfadeDurations: seamXfades,
+        width,
+        height,
+        outPath,
+        label: "stitch-xfade",
+      });
+      return { durationSec: totalDur, clipDurations: durations, usedXfade: true };
+    }
+
+    // Balanced chunks of <= 4 clips keep peak simultaneous H.264 decoders & RAM low on 2-vCPU Cloud Run
+    const maxPerChunk = 4;
+    const chunkPaths: string[] = [];
+    const chunkDurations: number[] = [];
+    const interChunkXfades: number[] = [];
+
+    for (let start = 0, cIdx = 0; start < clipPaths.length; start += maxPerChunk, cIdx++) {
+      const end = Math.min(clipPaths.length, start + maxPerChunk);
+      const subPaths = clipPaths.slice(start, end);
+      const subDurs = durations.slice(start, end);
+      const subXfades = seamXfades.slice(start, Math.max(start, end - 1));
+      const chunkOut = path.join(chunkDir, `xfade_chunk_${cIdx}.mp4`);
+      tempChunks.push(chunkOut);
+
+      const cDur = await runXfadeBatch({
+        clipPaths: subPaths,
+        durations: subDurs,
+        xfadeDurations: subXfades,
+        width,
+        height,
+        outPath: chunkOut,
+        label: `stitch-xfade-chunk-${cIdx}`,
+      });
+      chunkPaths.push(chunkOut);
+      chunkDurations.push(cDur);
+      if (end < clipPaths.length) {
+        interChunkXfades.push(seamXfades[end - 1]);
+      }
+    }
+
+    const totalDur = await runXfadeBatch({
+      clipPaths: chunkPaths,
+      durations: chunkDurations,
+      xfadeDurations: interChunkXfades,
+      width,
+      height,
+      outPath,
+      label: "stitch-xfade-merge",
+    });
+    return { durationSec: totalDur, clipDurations: durations, usedXfade: true };
+  } catch (xfadeErr: any) {
+    console.warn("[video-studio] xfade stitch failed, falling back to lossless concat demuxer:", xfadeErr?.message || xfadeErr);
+    const listPath = path.join(chunkDir, "concat_fallback.txt");
+    tempChunks.push(listPath);
+    const listText = clipPaths
+      .map(p => `file '${p.replace(/'/g, "'\\''")}'`)
+      .join("\n") + "\n";
+    await fs.writeFile(listPath, listText, "utf8");
+    await runFfmpeg(
+      "stitch-concat-fallback",
+      [
+        "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", listPath,
+        "-c", "copy",
+        outPath,
+      ],
+      120_000,
+    );
+    return { durationSec: await probeDurationSec(outPath), clipDurations: durations, usedXfade: false };
+  } finally {
+    await Promise.all(tempChunks.map(p => fs.rm(p, { force: true }).catch(() => {})));
+  }
 }
 
 /**
@@ -3998,8 +4173,8 @@ async function masterBroadcastAudio(opts: {
     `[vo][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.92[aout]`,
   ].join(";");
 
-  await execFileAsync(
-    "ffmpeg",
+  await runFfmpeg(
+    "master-audio",
     [
       "-y",
       "-threads", "2",
@@ -4013,7 +4188,7 @@ async function masterBroadcastAudio(opts: {
       "-ac", "2",
       outM4aPath,
     ],
-    { timeout: 120_000 },
+    180_000,
   );
 
   return await probeDurationSec(outM4aPath);
@@ -4082,8 +4257,8 @@ async function compositeBurnedCaptionPills(opts: {
       prev = next;
     });
 
-    await execFileAsync(
-      "ffmpeg",
+    await runFfmpeg(
+      `burn-captions-${g}`,
       [
         "-y",
         "-threads", "2",
@@ -4093,13 +4268,14 @@ async function compositeBurnedCaptionPills(opts: {
         "-r", String(VIDEO_FPS),
         "-video_track_timescale", String(VIDEO_TIMESCALE),
         "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "18",
+        "-preset", "superfast",
+        "-crf", "17",
         "-pix_fmt", "yuv420p",
+        ...UNIFORM_COLOR_FLAGS,
         "-an",
         passOut,
       ],
-      { timeout: 180_000 },
+      240_000,
     );
 
     currentIn = passOut;
@@ -4141,16 +4317,17 @@ async function muxFinalMp4(opts: {
   }
   args.push(
     "-c:v", "libx264",
-    "-preset", "medium",
+    "-preset", "veryfast",
     "-crf", "23",
     "-maxrate", "4500k",
     "-bufsize", "9000k",
     "-pix_fmt", "yuv420p",
+    ...UNIFORM_COLOR_FLAGS,
     "-c:a", "copy",
     "-movflags", "+faststart",
     outMp4Path,
   );
-  await execFileAsync("ffmpeg", args, { timeout: 240_000 });
+  await runFfmpeg("mux-final-mp4", args, 300_000);
 }
 
 async function extractPosterThumbnail(
@@ -5012,11 +5189,15 @@ async function runVideoPipeline(opts: {
           ? cinematicStoryboard.segments.map(s => ({ title: s.headline, kicker: s.kicker }))
           : [];
 
-      const [stitchRes, , thumbBytes] = await Promise.all([
-        stitchVideoClipsWithXfade(clipPaths, stitchedVideoPath),
+      // Master audio + extract poster first (~3s), then give chunked xfade stitch 100% uncontested CPU & RAM
+      const [, thumbBytes] = await Promise.all([
         masterBroadcastAudio({ segmentWavs, mode, tmpDir, outM4aPath: masteredAudioPath }),
         extractPosterThumbnail(clipPaths[0], thumbPath, aspectRatio),
       ]);
+      if (isSuperseded()) return null;
+      reg.touch();
+
+      const stitchRes = await stitchVideoClipsWithXfade(clipPaths, stitchedVideoPath);
       if (isSuperseded()) return null;
       reg.touch();
 
@@ -5026,7 +5207,7 @@ async function runVideoPipeline(opts: {
           kicker: chapterMeta[idx]?.kicker,
           durationSec,
         })),
-        XFADE_DURATION_SEC,
+        stitchRes.usedXfade ? XFADE_DURATION_SEC : 0,
       );
 
       // Optional burned-in frosted-glass caption pills (ONLY when burnCaptions === true)
@@ -6435,8 +6616,40 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       /wait until/i,
     );
 
+    // 7. formatFfmpegFailure & real 6-clip mixed-SAR chunked stitchVideoClipsWithXfade E2E verification
+    const formattedErr = formatFfmpegFailure("stitch-xfade", {
+      code: 1,
+      stderr: "ffmpeg version 6.1\n[Parsed_xfade_0] First input link main timebase 1/30000 do not match\nError reinitializing filters!",
+    });
+    assert.ok(formattedErr.includes("First input link main timebase") && !formattedErr.includes("ffmpeg version"), "formatFfmpegFailure must surface actual stderr tail");
+
+    const stitchTmp = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-vid-stitch-check-"));
+    try {
+      const mixedClips: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        const clipPath = path.join(stitchTmp, `s_${i}.mp4`);
+        // Alternate SAR=1:1 lavfi clips with SAR=0:1 / different-size clips to prove normalization + >4 chunking!
+        const vf = i % 2 === 0
+          ? "setsar=1,format=yuv420p,settb=1/30000"
+          : "scale=640:360,setsar=0,format=yuv420p";
+        await runFfmpeg(`selfcheck-gen-${i}`, [
+          "-y", "-f", "lavfi", "-i", `color=c=0x${i % 2 === 0 ? "112233" : "334455"}:s=640x360:r=30:d=1.2`,
+          "-vf", vf, "-r", "30", "-c:v", "libx264", "-preset", "ultrafast", "-an", clipPath,
+        ], 30_000);
+        mixedClips.push(clipPath);
+      }
+      const stitchedOut = path.join(stitchTmp, "stitched.mp4");
+      const stitchCheck = await stitchVideoClipsWithXfade(mixedClips, stitchedOut);
+      assert.equal(stitchCheck.usedXfade, true, "Chunked 6-clip mixed-SAR stitch must succeed via xfade");
+      assert.equal(stitchCheck.clipDurations.length, 6);
+      // 6 clips * 1.2s = 7.2s minus 5 seams * 0.30s (25% of 1.2s) = 5.7s
+      assert.ok(stitchCheck.durationSec >= 5.2 && stitchCheck.durationSec <= 6.2, `Unexpected stitched duration: ${stitchCheck.durationSec}`);
+    } finally {
+      await fs.rm(stitchTmp, { recursive: true, force: true }).catch(() => {});
+    }
+
     console.log(
-      `video-studio self-check ✓ (normalization + parallax aliases, clause-aware captions, SRT & WebVTT, 6-clip xfade chapters, light/dark 16:9 & 9:16 scene/chart/plate/parallax-cover SVGs, 2.5D cover & window FFmpeg filter graphs, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant & refineWhitePaperVideo guards verified)`,
+      `video-studio self-check ✓ (normalization + parallax aliases, clause-aware captions, SRT & WebVTT, 6-clip chunked mixed-SAR xfade stitch, light/dark 16:9 & 9:16 scene/chart/plate/parallax-cover SVGs, 2.5D cover & window FFmpeg filter graphs, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant & refineWhitePaperVideo guards verified)`,
     );
   })().catch(err => {
     console.error("[video-studio] self-check FAILED:", err);
