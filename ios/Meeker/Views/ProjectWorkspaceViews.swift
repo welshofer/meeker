@@ -7,17 +7,10 @@ import UIKit
 private enum PeerArtifactPalette {
     static let infographicAccent = Color(red: 0.48, green: 0.32, blue: 0.82)
     static let audioAccent = Color(red: 0.88, green: 0.50, blue: 0.12)
-    static let shareTeal = Color(red: 0.11, green: 0.54, blue: 0.58)
 
     static let orderedKinds: [PeerArtifactKind] = [
-        .whitePaper,
-        .parallaxStory,
-        .video,
-        .infographic,
-        .slides,
-        .audio,
-        .googleDoc,
-        .googleSheet,
+        .whitePaper, .slides, .googleDoc, .googleSheet,
+        .infographic, .audio, .video, .parallaxStory
     ]
 
     static func accent(for kind: PeerArtifactKind) -> Color {
@@ -59,17 +52,6 @@ private enum PeerArtifactPalette {
             return [Color(red: 0.08, green: 0.15, blue: 0.27), Color(red: 0.14, green: 0.34, blue: 0.62)]
         case .googleSheet:
             return [Color(red: 0.06, green: 0.20, blue: 0.13), Color(red: 0.09, green: 0.42, blue: 0.24)]
-        }
-    }
-
-    static func originBadge(for origin: ProjectOriginKind) -> (text: String, icon: String, color: Color) {
-        switch origin {
-        case .webResearch:
-            return ("WEB RESEARCH", "globe", MeekerTheme.cobalt)
-        case .userSources:
-            return ("USER SOURCES ONLY · NO WEB RESEARCH", "lock.doc.fill", MeekerTheme.sage)
-        case .hybrid:
-            return ("RESEARCH + SOURCES", "sparkles", MeekerTheme.amber)
         }
     }
 
@@ -505,6 +487,16 @@ private struct WorkspaceProjectSnapshot: Sendable {
     let fullAudioFormat: AudioProductionFormat
     let fullAudioReportId: String?
 
+    var sourceSummary: String {
+        let origin: String
+        switch originKind {
+        case .userSources: origin = "Your sources only"
+        case .hybrid: origin = "Your sources + web"
+        case .webResearch: origin = "Web research"
+        }
+        return "\(origin) · \(totalSourcesCount) \(totalSourcesCount == 1 ? "source" : "sources")"
+    }
+
     var totalSourcesCount: Int {
         userSources.count + webSources.count
     }
@@ -548,6 +540,7 @@ private struct ArtifactCreatorPresentation: Identifiable {
     let id = UUID()
     let report: WhitePaperReport
     let initialKind: PeerArtifactKind
+    let instructions: String
 }
 
 private struct WhitePaperReaderPresentation: Identifiable {
@@ -1407,6 +1400,11 @@ struct ProjectWorkspaceSheet: View {
     var onRerunResearch: ((ResearchDepth) async -> Void)? = nil
 
     @State private var selectedTab: ProjectWorkspaceTab = .brief
+    @State private var showFormats = false
+    @State private var chosenFormat: PeerArtifactKind?
+    @State private var confirmWeb = false
+    @State private var showingChat = false
+    @State private var startWithVoice = false
     @State private var didApplyInitialLaunch = false
     @State private var pendingCreateKind: PeerArtifactKind?
     @State private var pendingOpenArtifact: UnifiedArtifactDescriptor?
@@ -1470,29 +1468,56 @@ struct ProjectWorkspaceSheet: View {
 
         NavigationStack {
             VStack(spacing: 0) {
-                WorkspaceSegmentedTabBar(
-                    selectedTab: $selectedTab,
-                    studioCount: artifacts.count,
-                    sourcesCount: snapshot.totalSourcesCount,
-                    hasRunningJobs: !snapshot.runningJobs.isEmpty
-                )
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-                .background(MeekerTheme.groupedBackground)
-
-                Divider()
-                    .opacity(0.45)
-
-                workspaceTabBody(snapshot: snapshot, artifacts: artifacts)
+                if showingChat, let appModel {
+                    ProjectConversationView(
+                        session: appModel.projectChats.session(for: current.id, userID: appModel.cloudSettings.userId),
+                        model: appModel, item: current,
+                        title: snapshot.title, scope: snapshot.sourceSummary,
+                        userSources: snapshot.userSources, webSources: snapshot.webSources,
+                        startWithVoice: startWithVoice,
+                        onAttach: { showImportSourceSheet = true },
+                        onNavigate: { tab in
+                            selectedTab = tab
+                            selectedStudioFilter = nil
+                            showingChat = false
+                        },
+                        onCreate: { kind, prompt in
+                            presentArtifactCreator(initialKind: kind, instructions: prompt)
+                        }
+                    )
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(snapshot.title).font(.title.bold()).lineLimit(2)
+                            .accessibilityAddTraits(.isHeader)
+                        Button { selectedTab = .sources } label: {
+                            Label(snapshot.sourceSummary, systemImage: snapshot.originKind == .userSources ? "lock" : "globe")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    WorkspaceSegmentedTabBar(selectedTab: $selectedTab, hasRunningJobs: !snapshot.runningJobs.isEmpty)
+                        .padding(.horizontal, 18).padding(.bottom, 6)
+                    workspaceTabBody(snapshot: snapshot, artifacts: artifacts)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    projectActions
+                }
             }
             .background(MeekerTheme.groupedBackground)
-            .navigationTitle(snapshot.title)
+            .tint(MeekerTheme.amber)
+            .navigationTitle(showingChat ? "Project chat" : "")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Done") { dismiss() }
-                        .fontWeight(.semibold)
+                    Button {
+                        if showingChat { showingChat = false } else { dismiss() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left").fontWeight(.semibold)
+                            Text(showingChat ? "Project" : "Projects")
+                        }
+                    }
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -1524,9 +1549,13 @@ struct ProjectWorkspaceSheet: View {
                         if onRerunResearch != nil {
                             Button {
                                 MeekerHaptics.lightTap()
-                                rerunWebResearch()
+                                if snapshot.originKind == .userSources {
+                                    confirmWeb = true
+                                } else {
+                                    rerunWebResearch()
+                                }
                             } label: {
-                                Label("Re-run Web Research", systemImage: "globe")
+                                Label(snapshot.originKind == .userSources ? "Add web research" : "Run web research again", systemImage: "globe")
                             }
                             .disabled(isRefreshing)
                         }
@@ -1536,6 +1565,24 @@ struct ProjectWorkspaceSheet: View {
                     }
                     .accessibilityLabel("More project options")
                 }
+            }
+            .sheet(isPresented: $showFormats, onDismiss: {
+                guard let kind = chosenFormat else { return }
+                chosenFormat = nil
+                presentArtifactCreator(initialKind: kind)
+            }) {
+                ProjectFormatPicker(title: snapshot.title, scope: snapshot.sourceSummary) { kind in
+                    chosenFormat = kind
+                    showFormats = false
+                }
+            }
+            .alert("Add web research?", isPresented: $confirmWeb) {
+                Button("Cancel", role: .cancel) {}
+                Button("Add web research") {
+                    triggerEnrichWebResearch(reportId: snapshot.reportId)
+                }
+            } message: {
+                Text("Meeker will search the web for this topic and add citations to the project. Your original sources stay attached. Future work can use both.")
             }
             .task(id: hydrationTaskId) {
                 await hydrateWorkspace()
@@ -1572,7 +1619,12 @@ struct ProjectWorkspaceSheet: View {
                     pendingDeleteArtifact: $pendingDeleteArtifact,
                     onPresentCreator: { kind in presentArtifactCreator(initialKind: kind) },
                     onPerformVideoRefinement: { target, req in try await performVideoRefinement(target: target, request: req) },
-                    onConfirmDelete: { artifact in confirmDeleteArtifact(artifact) }
+                    onConfirmDelete: { artifact in confirmDeleteArtifact(artifact) },
+                    onOpenStudio: {
+                        selectedStudioFilter = nil
+                        selectedTab = .studio
+                        showingChat = false
+                    }
                 )
             )
             .modifier(
@@ -1592,6 +1644,39 @@ struct ProjectWorkspaceSheet: View {
         }
     }
 
+    private var projectActions: some View {
+        HStack(spacing: 12) {
+            if selectedTab != .studio {
+                HStack(spacing: 0) {
+                    Button { startWithVoice = false; showingChat = true } label: {
+                        Text("Ask this project").foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                            .padding(.leading, 16)
+                    }
+                    Button { startWithVoice = true; showingChat = true } label: {
+                        Image(systemName: "mic").frame(width: 44, height: 48)
+                    }
+                    .accessibilityLabel("Dictate a project question")
+                }
+                .background(Color.primary.opacity(0.055), in: Capsule())
+            }
+            Button { showFormats = true } label: {
+                if selectedTab == .studio {
+                    Label("Create", systemImage: "plus")
+                        .font(.headline).frame(maxWidth: .infinity, minHeight: 50)
+                } else {
+                    Image(systemName: "plus").font(.title3.bold()).frame(width: 48, height: 48)
+                }
+            }
+            .foregroundStyle(.white)
+            .background(MeekerTheme.amber, in: Capsule())
+            .accessibilityLabel("Create")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
     @ViewBuilder
     private func workspaceTabBody(
         snapshot: WorkspaceProjectSnapshot,
@@ -1605,18 +1690,15 @@ struct ProjectWorkspaceSheet: View {
                 firstWhitePaperArtifact: artifacts.first(where: { $0.kind == .whitePaper }),
                 isStartingEnrich: isStartingEnrich,
                 errorBanner: workspaceError,
-                onTapQuickCreate: { kind in
-                    presentArtifactCreator(initialKind: kind)
-                },
-                onTapEnrichWebResearch: {
-                    triggerEnrichWebResearch(reportId: snapshot.reportId)
-                },
+                onOpenSources: { selectedTab = .sources },
+                onTapEnrichWebResearch: { confirmWeb = true },
                 onTapOpenWhitePaper: { wpArtifact in
                     openArtifact(wpArtifact)
                 }
             )
         case .studio:
             WorkspaceStudioTabView(
+                item: liveItem,
                 snapshot: snapshot,
                 artifacts: artifacts,
                 selectedFilter: $selectedStudioFilter,
@@ -1658,9 +1740,7 @@ struct ProjectWorkspaceSheet: View {
                 onDeleteUserSource: { sourceId in
                     deleteUserSource(sourceId: sourceId, reportId: snapshot.reportId)
                 },
-                onTapEnrichWebResearch: {
-                    triggerEnrichWebResearch(reportId: snapshot.reportId)
-                }
+                onTapEnrichWebResearch: { confirmWeb = true }
             )
         }
     }
@@ -1679,6 +1759,9 @@ struct ProjectWorkspaceSheet: View {
         switch initialLaunch {
         case .tab(let tab):
             selectedTab = tab
+        case .chooseFormat:
+            selectedTab = .studio
+            showFormats = true
         case .createArtifact(let kind):
             selectedTab = .studio
             if appModel != nil {
@@ -1742,11 +1825,12 @@ struct ProjectWorkspaceSheet: View {
     // MARK: - Actions & Launchers
 
     @inline(never)
-    private func presentArtifactCreator(initialKind: PeerArtifactKind) {
+    private func presentArtifactCreator(initialKind: PeerArtifactKind, instructions: String = "") {
         guard let appModel else { return }
         MeekerHaptics.lightTap()
-        let report = WorkspaceReportResolver.resolveOrSynthesizeReport(for: liveItem, in: appModel)
-        creatorPresentation = ArtifactCreatorPresentation(report: report, initialKind: initialKind)
+        let preferredId = initialKind == .googleSheet ? WorkspaceReportResolver.sheetReportId(for: liveItem, in: appModel) : nil
+        let report = WorkspaceReportResolver.resolveOrSynthesizeReport(for: liveItem, preferredReportId: preferredId, in: appModel)
+        creatorPresentation = ArtifactCreatorPresentation(report: report, initialKind: initialKind, instructions: instructions)
     }
 
     @inline(never)
@@ -1983,6 +2067,7 @@ struct ProjectWorkspaceSheet: View {
             in: appModel
         )
         if let existing = report.shareUrl,
+           report.shareExpiresAt.flatMap(DateFormatting.parseISO).map({ $0 > Date() }) ?? true,
            let storyURL = WorkspaceFormatters.storyShareURL(from: existing) {
             UIPasteboard.general.string = storyURL.absoluteString
             MeekerHaptics.actionApproved()
@@ -2030,6 +2115,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
     let onPresentCreator: (PeerArtifactKind) -> Void
     let onPerformVideoRefinement: (VideoRefinePresentation, VideoRefinementRequest) async throws -> Void
     let onConfirmDelete: (UnifiedArtifactDescriptor) -> Void
+    let onOpenStudio: () -> Void
 
     func body(content: Content) -> some View {
         content
@@ -2037,6 +2123,8 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                 ArtifactCreatorSheet(
                     report: presentation.report,
                     initialKind: presentation.initialKind,
+                    instructions: presentation.instructions,
+                    onSubmitted: onOpenStudio,
                     onDismiss: { creatorPresentation = nil }
                 )
                 .environment(appModel)
@@ -2104,11 +2192,17 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
             .sheet(isPresented: $showImportSourceSheet) {
                 if let appModel {
                     let resolvedId = WorkspaceReportResolver.resolveWorkspaceReportId(for: liveItem, in: appModel)
-                    ImportSourceSheet(
-                        model: appModel,
-                        targetItem: liveItem,
-                        targetReportId: resolvedId
-                    )
+                    if let resolvedId {
+                        ImportSourceSheet(model: appModel, targetItem: liveItem, targetReportId: resolvedId)
+                    } else {
+                        ContentUnavailableView {
+                            Label("No saved report yet", systemImage: "doc")
+                        } description: {
+                            Text("Attach sources after this project has a saved report. You can create a white paper from the current brief.")
+                        } actions: {
+                            Button("Back to project") { showImportSourceSheet = false }
+                        }
+                    }
                 }
             }
             .sheet(isPresented: $showShareWebReaderSheet) {
@@ -2143,6 +2237,10 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                             )
                             try await appModel.revokeShareLink(for: target)
                         },
+                        onOpenStudio: {
+                            showShareWebReaderSheet = false
+                            onOpenStudio()
+                        },
                         onPresentSystemShare: { url in
                             showShareWebReaderSheet = false
                             Task { @MainActor in
@@ -2152,7 +2250,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                         }
                     )
                     .environment(appModel)
-                    .presentationDetents([.medium])
+                    .presentationDetents([.medium, .large])
                 }
             }
             .sheet(item: Binding(
@@ -2163,7 +2261,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                     .presentationDetents([.medium, .large])
             }
             .confirmationDialog(
-                "Delete Artifact Variant?",
+                "Delete this version?",
                 isPresented: Binding(
                     get: { pendingDeleteArtifact != nil },
                     set: { if !$0 { pendingDeleteArtifact = nil } }
@@ -2179,7 +2277,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                     pendingDeleteArtifact = nil
                 }
             } message: {
-                Text("This permanently removes the selected variant from this project's Studio.")
+                Text("Only this version will be removed. Your other versions will stay in Studio.")
             }
     }
 }
@@ -2195,6 +2293,7 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
     let onPresentCreator: (PeerArtifactKind) -> Void
     let onPresentVideoRefine: (UnifiedArtifactDescriptor) -> Void
     let onShareParallaxStory: (String) -> Void
+    @State private var confirmStoryShare = false
 
     func body(content: Content) -> some View {
         content
@@ -2227,9 +2326,15 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
                             )
                         },
                         onShare: {
-                            onShareParallaxStory(presentation.reportId)
+                            confirmStoryShare = true
                         }
                     )
+                    .alert("Share the project link?", isPresented: $confirmStoryShare) {
+                        Button("Cancel", role: .cancel) {}
+                        Button("Share project") { onShareParallaxStory(presentation.reportId) }
+                    } message: {
+                        Text("Anyone with the link can read the project and play shared media, including the interactive story. New links expire after 14 days.")
+                    }
                     .sheet(item: Binding(
                         get: { parallaxPlayerShareURL.map { IdentifiableURL(url: $0) } },
                         set: { if $0 == nil { parallaxPlayerShareURL = nil } }
@@ -2266,75 +2371,113 @@ private struct WorkspaceMediaCoversModifier: ViewModifier {
     }
 }
 
-// MARK: - Pinned 3-Tab Segmented Bar ([Brief] · [Studio (N)] · [Sources (M)])
+// MARK: - Project navigation
 
-private struct WorkspaceSegmentedTabBar: View {
-    @Binding var selectedTab: ProjectWorkspaceTab
-    let studioCount: Int
-    let sourcesCount: Int
-    let hasRunningJobs: Bool
-
-    private static let exactTabOrder: [ProjectWorkspaceTab] = [.brief, .studio, .sources]
-
-    private func label(for tab: ProjectWorkspaceTab) -> String {
-        switch tab {
-        case .brief:
-            return "Brief"
-        case .studio:
-            return studioCount > 0 ? "Studio (\(studioCount))" : "Studio"
-        case .sources:
-            return sourcesCount > 0 ? "Sources (\(sourcesCount))" : "Sources"
+extension PeerArtifactKind {
+    var projectLabel: String {
+        switch self {
+        case .whitePaper: "White paper"
+        case .slides: "Slides"
+        case .googleDoc: "Document"
+        case .googleSheet: "Spreadsheet"
+        case .infographic: "Infographic"
+        case .audio: "Audio"
+        case .video: "Video"
+        case .parallaxStory: "Interactive story"
         }
     }
 
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(Self.exactTabOrder, id: \.self) { tab in
-                let isSelected = selectedTab == tab
-                Button {
-                    guard selectedTab != tab else { return }
-                    MeekerHaptics.lightTap()
-                    withAnimation(.snappy(duration: 0.22)) {
-                        selectedTab = tab
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(label(for: tab))
-                            .font(.caption.weight(isSelected ? .bold : .semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
-
-                        if tab == .studio && hasRunningJobs {
-                            Circle()
-                                .fill(isSelected ? MeekerTheme.amber : MeekerTheme.amber.opacity(0.85))
-                                .frame(width: 6, height: 6)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(isSelected ? MeekerTheme.cardBackground : Color.clear)
-                            .shadow(
-                                color: isSelected ? Color.black.opacity(0.08) : .clear,
-                                radius: 2,
-                                y: 1
-                            )
-                    )
-                    .foregroundStyle(isSelected ? .primary : .secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-                .accessibilityLabel(label(for: tab))
-            }
+    var projectDescription: String {
+        switch self {
+        case .whitePaper: "Illustrated report with citations and PDF export"
+        case .slides: "Google Slides deck with speaker notes"
+        case .googleDoc: "Editable document in Google Docs"
+        case .googleSheet: "Workbook with formulas in Google Sheets"
+        case .infographic: "High-resolution poster for sharing"
+        case .audio: "Audiobook or two-host podcast"
+        case .video: "Narrated film with captions and chapters"
+        case .parallaxStory: "Scroll through layered illustrations"
         }
-        .padding(3)
-        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 
-// MARK: - Tab 1: Brief (Grounded Knowledge Layer)
+private struct ProjectFormatPicker: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let scope: String
+    let select: (PeerArtifactKind) -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(title).font(.title2.bold())
+                    Text(scope).font(.subheadline).foregroundStyle(.secondary).padding(.bottom, 14)
+                    ForEach(PeerArtifactPalette.orderedKinds) { kind in
+                        Divider()
+                        Button { select(kind) } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: kind.iconName)
+                                    .font(.title3).foregroundStyle(MeekerTheme.amber)
+                                    .frame(width: 38, height: 38)
+                                    .background(MeekerTheme.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(kind.projectLabel).font(.headline)
+                                    Text(kind.projectDescription).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                            }
+                            .multilineTextAlignment(.leading)
+                            .padding(.vertical, 14)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(20)
+            }
+            .background(MeekerTheme.groupedBackground)
+            .navigationTitle("Create")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            }
+        }
+        .tint(MeekerTheme.amber)
+    }
+}
+
+private struct WorkspaceSegmentedTabBar: View {
+    @Binding var selectedTab: ProjectWorkspaceTab
+    let hasRunningJobs: Bool
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach([ProjectWorkspaceTab.brief, .sources, .studio]) { tab in
+                let selected = selectedTab == tab
+                Button { selectedTab = tab } label: {
+                    HStack(spacing: 5) {
+                        Text(tab.rawValue.capitalized)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                        if tab == .studio && hasRunningJobs {
+                            Circle().frame(width: 6, height: 6)
+                        }
+                    }
+                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .background(selected ? MeekerTheme.amber : .clear, in: RoundedRectangle(cornerRadius: 10))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+        }
+        .padding(3)
+        .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 13))
+    }
+}
 
 private struct WorkspaceBriefTabView: View {
     let itemId: String
@@ -2342,7 +2485,7 @@ private struct WorkspaceBriefTabView: View {
     let firstWhitePaperArtifact: UnifiedArtifactDescriptor?
     let isStartingEnrich: Bool
     let errorBanner: String?
-    let onTapQuickCreate: (PeerArtifactKind) -> Void
+    let onOpenSources: () -> Void
     let onTapEnrichWebResearch: () -> Void
     let onTapOpenWhitePaper: (UnifiedArtifactDescriptor) -> Void
 
@@ -2351,7 +2494,8 @@ private struct WorkspaceBriefTabView: View {
             VStack(alignment: .leading, spacing: 14) {
                 WorkspaceBriefHeroCard(
                     itemId: itemId,
-                    snapshot: snapshot
+                    snapshot: snapshot,
+                    paper: firstWhitePaperArtifact
                 )
 
                 if snapshot.isResearchRunning || snapshot.isEnrichingResearch || isStartingEnrich {
@@ -2377,32 +2521,46 @@ private struct WorkspaceBriefTabView: View {
                     WorkspaceInlineErrorBanner(message: enrichErr)
                 }
 
-                if snapshot.originKind == .userSources {
-                    WorkspaceBYOSActionCard(
-                        isEnriching: snapshot.isEnrichingResearch || isStartingEnrich,
-                        onWriteWhitePaper: { onTapQuickCreate(.whitePaper) },
-                        onEnrichWebResearch: onTapEnrichWebResearch
-                    )
+                ForEach(snapshot.takeaways) { point in
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let heading = point.heading, !heading.isEmpty {
+                            Text(heading).font(.headline)
+                        }
+                        Text(point.detail).lineSpacing(4).textSelection(.enabled)
+                    }
                 }
 
                 if !snapshot.keyMetrics.isEmpty {
                     WorkspaceKeyMetricsGrid(metrics: snapshot.keyMetrics)
                 }
-
-                if !snapshot.takeaways.isEmpty {
-                    WorkspaceKeyTakeawaysCard(
-                        takeaways: snapshot.takeaways,
-                        firstWhitePaperArtifact: firstWhitePaperArtifact,
-                        onTapOpenWhitePaper: onTapOpenWhitePaper
-                    )
-                } else if !snapshot.isResearchRunning && snapshot.abstract.isEmpty {
-                    WorkspaceBriefEmptyStateCard(
-                        originKind: snapshot.originKind,
-                        onTapQuickCreate: onTapQuickCreate
-                    )
+                if let paper = firstWhitePaperArtifact {
+                    Button { onTapOpenWhitePaper(paper) } label: {
+                        Label("Read white paper", systemImage: "doc.richtext")
+                    }
+                    .font(.headline)
                 }
-
-                WorkspaceQuickCreateStrip(onTapCreate: onTapQuickCreate)
+                Divider()
+                Button(action: onOpenSources) {
+                    HStack {
+                        Label("Sources (\(snapshot.totalSourcesCount))", systemImage: "books.vertical")
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                    }
+                    .font(.headline)
+                }
+                if snapshot.originKind == .userSources {
+                    Text("This project uses only the sources you added. You can include web research at any time.")
+                        .foregroundStyle(.secondary)
+                    Button(action: onTapEnrichWebResearch) {
+                        Label("Add web research", systemImage: "globe")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(snapshot.isEnrichingResearch || isStartingEnrich)
+                }
+                if !snapshot.updatedDateLabel.isEmpty {
+                    Text(snapshot.updatedDateLabel).font(.footnote).foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -2417,9 +2575,8 @@ private struct WorkspaceBriefHeroCard: View {
     let itemId: String
     let snapshot: WorkspaceProjectSnapshot
 
-    private var originMeta: (text: String, icon: String, color: Color) {
-        PeerArtifactPalette.originBadge(for: snapshot.originKind)
-    }
+    let paper: UnifiedArtifactDescriptor?
+    @State private var image: UIImage?
 
     private var listenId: String { "research-\(itemId)" }
 
@@ -2430,23 +2587,16 @@ private struct WorkspaceBriefHeroCard: View {
         let activeVoice = appModel?.preferences.voiceName ?? SharedStore.shared.load().preferences.voiceName
 
         VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 8) {
-                HStack(spacing: 5) {
-                    Image(systemName: originMeta.icon)
-                        .font(.system(size: 9.5, weight: .bold))
-                    Text(originMeta.text)
-                        .font(.system(size: 9.5, weight: .bold))
-                        .tracking(0.6)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                .padding(.horizontal, 8.5)
-                .padding(.vertical, 4)
-                .background(originMeta.color.opacity(0.14), in: Capsule())
-                .foregroundStyle(originMeta.color)
-
-                Spacer(minLength: 4)
-
+            if let image {
+                Color.clear.frame(height: 155)
+                    .overlay { Image(uiImage: image).resizable().scaledToFill() }
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .accessibilityHidden(true)
+            }
+            HStack {
+                Text(snapshot.abstract.isEmpty && snapshot.takeaways.isEmpty ? "Project brief" : "Key findings")
+                    .font(.title2.bold())
+                Spacer()
                 if !snapshot.listenScript.isEmpty {
                     Button {
                         MeekerHaptics.lightTap()
@@ -2478,65 +2628,29 @@ private struct WorkspaceBriefHeroCard: View {
                                 Image(systemName: isSpeaking ? "stop.fill" : "speaker.wave.2.fill")
                                     .font(.system(size: 10, weight: .bold))
                             }
-                            Text(isSpeaking ? "Stop" : "Listen")
-                                .font(.caption2.weight(.bold))
+                            Text(isSpeaking ? "Stop" : "Listen").font(.subheadline.weight(.semibold))
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            isSpeaking ? MeekerTheme.amber : MeekerTheme.amber.opacity(0.13),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(isSpeaking ? .white : MeekerTheme.amber)
+                        .frame(minHeight: 40)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(isSpeaking ? "Stop executive summary audio" : "Listen to executive summary")
                 }
             }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(snapshot.title)
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let subtitle = snapshot.subtitle {
-                    Text(subtitle)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
             if !snapshot.abstract.isEmpty {
-                Text(snapshot.abstract)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary.opacity(0.88))
-                    .lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(snapshot.abstract).lineSpacing(4).textSelection(.enabled)
+            } else if snapshot.takeaways.isEmpty && !snapshot.isResearchRunning {
+                Text(snapshot.originKind == .userSources
+                     ? "Your sources are ready. Ask a question or choose a format to create something from them."
+                     : "Ask about the project, add sources or choose a format in Studio.")
+                    .foregroundStyle(.secondary)
             }
-
-            HStack(spacing: 10) {
-                Label("Knowledge Brief", systemImage: "brain.head.profile")
-                if snapshot.totalSourcesCount > 0 {
-                    Text("·")
-                    Text("\(snapshot.totalSourcesCount) \(snapshot.totalSourcesCount == 1 ? "source" : "sources")")
-                }
-                if !snapshot.updatedDateLabel.isEmpty {
-                    Text("·")
-                    Text(snapshot.updatedDateLabel)
-                }
+            if let subtitle = snapshot.subtitle, subtitle != snapshot.abstract {
+                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
             }
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
         }
-        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(originMeta.color.opacity(0.24), lineWidth: 1)
-        )
+        .task(id: paper?.thumbnailAssetId) {
+            guard let appModel, let paper, let asset = paper.thumbnailAssetId else { return }
+            image = await WorkspaceReportResolver.loadThumbnail(kind: .whitePaper, reportId: paper.reportId, assetId: asset, in: appModel)
+        }
     }
 }
 
@@ -2583,94 +2697,6 @@ private struct WorkspaceResearchProgressCard: View {
         .overlay(
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .stroke(MeekerTheme.amber.opacity(0.32), lineWidth: 1)
-        )
-    }
-}
-
-private struct WorkspaceBYOSActionCard: View {
-    let isEnriching: Bool
-    let onWriteWhitePaper: () -> Void
-    let onEnrichWebResearch: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(alignment: .top, spacing: 9) {
-                Image(systemName: "lock.doc.fill")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(MeekerTheme.sage)
-                    .frame(width: 28, height: 28)
-                    .background(MeekerTheme.sage.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 2.5) {
-                    Text("Private Sources Only")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.primary)
-                    Text("Private Sources Only — grounded strictly in your uploaded files (zero web search).")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            HStack(spacing: 9) {
-                Button {
-                    MeekerHaptics.lightTap()
-                    onWriteWhitePaper()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "doc.richtext.fill")
-                            .font(.caption2.weight(.bold))
-                        Text("Write White Paper")
-                            .font(.caption.weight(.bold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.84)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 10)
-                    .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    MeekerHaptics.lightTap()
-                    onEnrichWebResearch()
-                } label: {
-                    HStack(spacing: 5) {
-                        if isEnriching {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(MeekerTheme.cobalt)
-                        } else {
-                            Image(systemName: "globe")
-                                .font(.caption2.weight(.bold))
-                        }
-                        Text(isEnriching ? "Enriching..." : "+ Web Research")
-                            .font(.caption.weight(.bold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.84)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 10)
-                    .background(MeekerTheme.cobalt.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .stroke(MeekerTheme.cobalt.opacity(0.32), lineWidth: 1)
-                    )
-                    .foregroundStyle(MeekerTheme.cobalt)
-                }
-                .buttonStyle(.plain)
-                .disabled(isEnriching)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(MeekerTheme.sage.opacity(0.30), lineWidth: 1)
         )
     }
 }
@@ -2725,156 +2751,11 @@ private struct WorkspaceKeyMetricsGrid: View {
     }
 }
 
-private struct WorkspaceKeyTakeawaysCard: View {
-    let takeaways: [WorkspaceTakeaway]
-    let firstWhitePaperArtifact: UnifiedArtifactDescriptor?
-    let onTapOpenWhitePaper: (UnifiedArtifactDescriptor) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("KEY TAKEAWAYS", systemImage: "list.bullet.rectangle.portrait")
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("\(takeaways.count) findings")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(takeaways) { point in
-                    HStack(alignment: .top, spacing: 9) {
-                        Circle()
-                            .fill(MeekerTheme.amber)
-                            .frame(width: 6, height: 6)
-                            .padding(.top, 6)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            if let heading = point.heading, !heading.isEmpty {
-                                Text(heading)
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(.primary)
-                            }
-                            Text(point.detail)
-                                .font(.footnote)
-                                .foregroundStyle(.primary.opacity(0.84))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-            }
-
-            if let wpArtifact = firstWhitePaperArtifact {
-                Divider().opacity(0.45)
-
-                Button {
-                    MeekerHaptics.lightTap()
-                    onTapOpenWhitePaper(wpArtifact)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "doc.richtext.fill")
-                            .font(.caption.weight(.bold))
-                        Text("Read Full White Paper")
-                            .font(.caption.weight(.bold))
-                        Spacer()
-                        Image(systemName: "arrow.right")
-                            .font(.caption2.weight(.bold))
-                    }
-                    .foregroundStyle(MeekerTheme.amber)
-                    .padding(.top, 2)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-        )
-    }
-}
-
-private struct WorkspaceBriefEmptyStateCard: View {
-    let originKind: ProjectOriginKind
-    let onTapQuickCreate: (PeerArtifactKind) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Grounded Knowledge Ready", systemImage: "sparkles")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(MeekerTheme.amber)
-
-            Text(
-                originKind == .userSources
-                    ? "Your sources are indexed and ready. Pick any format below to create a White Paper, Video, 2.5D Story, 4K Poster, Slides, or Audio."
-                    : "Choose any format below to turn this project into a White Paper, Video, 2.5D Story, 4K Poster, Slides, Audio, Doc, or Sheet."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-    }
-}
-
-private struct WorkspaceQuickCreateStrip: View {
-    let onTapCreate: (PeerArtifactKind) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Text("Turn this knowledge into any artifact →")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.primary)
-                Spacer()
-            }
-            .padding(.horizontal, 2)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(PeerArtifactPalette.orderedKinds) { kind in
-                        let accent = PeerArtifactPalette.accent(for: kind)
-                        Button {
-                            MeekerHaptics.lightTap()
-                            onTapCreate(kind)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: kind.iconName)
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(accent)
-                                Text(kind.displayName)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(MeekerTheme.cardBackground, in: Capsule())
-                            .overlay(
-                                Capsule()
-                                    .stroke(accent.opacity(0.32), lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Create \(kind.displayName)")
-                    }
-                }
-                .padding(.vertical, 2)
-                .padding(.horizontal, 1)
-            }
-        }
-    }
-}
-
-// MARK: - Tab 2: Studio (All 8 Peer Artifact Types)
+// MARK: - Studio
 
 private struct WorkspaceStudioTabView: View {
+    @Environment(MeekerAppModel.self) private var model: MeekerAppModel?
+    let item: ActionItem
     let snapshot: WorkspaceProjectSnapshot
     let artifacts: [UnifiedArtifactDescriptor]
     @Binding var selectedFilter: PeerArtifactKind?
@@ -2897,9 +2778,19 @@ private struct WorkspaceStudioTabView: View {
         return PeerArtifactPalette.orderedKinds.filter { present.contains($0) }
     }
 
-    private var missingKinds: [PeerArtifactKind] {
-        let present = Set(artifacts.map(\.kind))
-        return PeerArtifactPalette.orderedKinds.filter { !present.contains($0) }
+    @inline(never)
+    private var failedKinds: [PeerArtifactKind] {
+        var failed: [PeerArtifactKind] = []
+        if item.whitePaperStatus == .failed || model?.whitePaperReport(for: item)?.whitePaperVariantStatus == "failed" {
+            failed.append(.whitePaper)
+        }
+        if item.googleSlidesStatus == .failed { failed.append(.slides) }
+        if item.googleSheetStatus == .failed { failed.append(.googleSheet) }
+        if item.videoStatus == .failed { failed.append(.video) }
+        if item.infographicStatus == .failed { failed.append(.infographic) }
+        if item.parallaxStoryStatus == "failed" { failed.append(.parallaxStory) }
+        if item.fullAudioStatus == .failed { failed.append(.audio) }
+        return failed.filter { kind in !snapshot.runningJobs.contains { $0.kind == kind } }
     }
 
     private var filteredArtifacts: [UnifiedArtifactDescriptor] {
@@ -2928,6 +2819,18 @@ private struct WorkspaceStudioTabView: View {
                     WorkspaceInlineErrorBanner(message: errorBanner)
                 }
 
+                ForEach(failedKinds) { kind in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("\(kind.projectLabel) couldn’t finish", systemImage: "exclamationmark.circle")
+                            .font(.headline)
+                        Text("Review the settings and try again. You can still open your finished work.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                        Button("Retry") { onCreateArtifact(kind) }.buttonStyle(.bordered)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(MeekerTheme.amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                }
                 if !artifacts.isEmpty {
                     StudioFilterChipBar(
                         artifacts: artifacts,
@@ -2954,39 +2857,12 @@ private struct WorkspaceStudioTabView: View {
                     }
                 }
 
-                if selectedFilter == nil && !missingKinds.isEmpty {
-                    WorkspaceEmptyFormatsSection(
-                        missingKinds: missingKinds,
-                        hasExistingArtifacts: !artifacts.isEmpty,
-                        onSelectKind: onCreateArtifact
-                    )
+                if artifacts.isEmpty && snapshot.runningJobs.isEmpty && failedKinds.isEmpty {
+                    ContentUnavailableView("Create from your project", systemImage: "rectangle.stack",
+                        description: Text("Choose a format below. Your finished work and earlier versions will appear here."))
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 92)
-        }
-        .overlay(alignment: .bottomTrailing) {
-            Button {
-                MeekerHaptics.lightTap()
-                onCreateArtifact(selectedFilter ?? .whitePaper)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "plus")
-                        .font(.subheadline.weight(.bold))
-                    Text("Create Artifact")
-                        .font(.subheadline.weight(.bold))
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(MeekerTheme.amber, in: Capsule())
-                .foregroundStyle(.white)
-                .shadow(color: MeekerTheme.amber.opacity(0.38), radius: 10, y: 4)
-            }
-            .buttonStyle(.plain)
-            .padding(.trailing, 18)
-            .padding(.bottom, 18)
-            .accessibilityLabel("Create Artifact")
+            .padding(18)
         }
         .onChange(of: presentKinds) { _, newKinds in
             if let currentFilter = selectedFilter, !newKinds.contains(currentFilter) {
@@ -3005,7 +2881,7 @@ private struct StudioLiveProgressStrip: View {
                 ProgressView()
                     .controlSize(.mini)
                     .tint(MeekerTheme.amber)
-                Text("LIVE CLOUD JOBS (\(jobs.count))")
+                Text("In progress (\(jobs.count))")
                     .font(.system(size: 10, weight: .bold))
                     .tracking(0.8)
                     .foregroundStyle(.secondary)
@@ -3117,66 +2993,22 @@ private struct StudioFilterChipBar: View {
     @Binding var selectedFilter: PeerArtifactKind?
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                filterChip(
-                    title: "All (\(artifacts.count))",
-                    icon: nil,
-                    accent: MeekerTheme.amber,
-                    isSelected: selectedFilter == nil
-                ) {
-                    MeekerHaptics.lightTap()
-                    withAnimation(.snappy(duration: 0.2)) {
-                        selectedFilter = nil
+        HStack {
+            Text("Your work").font(.title2.bold())
+            Spacer()
+            Menu {
+                Picker("Format", selection: $selectedFilter) {
+                    Text("All formats (\(artifacts.count))").tag(PeerArtifactKind?.none)
+                    ForEach(presentKinds) { kind in
+                        let count = artifacts.filter { $0.kind == kind }.count
+                        Text("\(kind.projectLabel) (\(count))").tag(Optional(kind))
                     }
                 }
-
-                ForEach(presentKinds) { kind in
-                    let count = artifacts.filter { $0.kind == kind }.count
-                    filterChip(
-                        title: "\(kind.shortLabel) (\(count))",
-                        icon: kind.iconName,
-                        accent: PeerArtifactPalette.accent(for: kind),
-                        isSelected: selectedFilter == kind
-                    ) {
-                        MeekerHaptics.lightTap()
-                        withAnimation(.snappy(duration: 0.2)) {
-                            selectedFilter = (selectedFilter == kind) ? nil : kind
-                        }
-                    }
-                }
+            } label: {
+                Label(selectedFilter?.projectLabel ?? "All formats", systemImage: "line.3.horizontal.decrease.circle")
+                    .font(.subheadline.weight(.medium))
             }
-            .padding(.vertical, 2)
         }
-    }
-
-    private func filterChip(
-        title: String,
-        icon: String?,
-        accent: Color,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4.5) {
-                if let icon {
-                    Image(systemName: icon)
-                        .font(.system(size: 10, weight: .bold))
-                }
-                Text(title)
-                    .font(.caption2.weight(.bold))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6.5)
-            .background(isSelected ? accent : MeekerTheme.cardBackground, in: Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(isSelected ? accent : Color.primary.opacity(0.11), lineWidth: 1)
-            )
-            .foregroundStyle(isSelected ? .white : .primary)
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -3243,34 +3075,20 @@ private struct StudioArtifactCardHeader: View {
             }
 
             VStack {
-                HStack(spacing: 4) {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: kind.iconName)
-                            .font(.system(size: 8.5, weight: .bold))
-                        Text(kind.shortLabel)
-                            .font(.system(size: 9.5, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 3)
-                    .background(accent.opacity(0.90), in: Capsule())
-                    .foregroundStyle(.white)
-
-                    Spacer(minLength: 2)
-
+                Spacer()
+                HStack(spacing: 6) {
+                    Text(kind.projectLabel)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 0)
                     if showDistinctBadge {
-                        Text(badge)
-                            .font(.system(size: 9, weight: .bold))
-                            .lineLimit(1)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.56), in: Capsule())
-                            .foregroundStyle(.white)
+                        Text(badge).font(.caption2).lineLimit(1)
                     }
                 }
-                Spacer()
+                .foregroundStyle(.white)
+                .padding(9)
             }
-            .padding(8)
         }
         .frame(maxWidth: .infinity)
         .frame(height: 108)
@@ -3300,13 +3118,13 @@ private struct StudioArtifactCardSurface: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(artifact.title)
-                    .font(.caption.weight(.bold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
 
-                Text(artifact.subtitle.isEmpty ? artifact.kind.displayName : artifact.subtitle)
-                    .font(.caption2)
+                Text(artifact.subtitle.isEmpty ? artifact.kind.projectLabel : artifact.subtitle)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -3359,26 +3177,17 @@ private struct StudioArtifactGridCard: View {
             )
         }
         .buttonStyle(.plain)
-        .contextMenu {
-            Button(action: onTap) {
-                Label("Open \(artifact.kind.displayName)", systemImage: artifact.kind.iconName)
+        .contextMenu { versionActions }
+        .accessibilityLabel("\(artifact.kind.projectLabel). \(artifact.title). \(artifact.subtitle)")
+        .overlay(alignment: .topTrailing) {
+            Menu { versionActions } label: {
+                Image(systemName: "ellipsis").font(.headline).foregroundStyle(.primary)
+                    .frame(width: 32, height: 32)
+                    .background(.regularMaterial, in: Circle())
+                    .frame(width: 46, height: 46)
             }
-            Button(action: onCreateAnother) {
-                Label("Create Another \(artifact.kind.displayName) Variant", systemImage: "plus.square.on.square")
-            }
-            if let onRefineVideo {
-                Button(action: onRefineVideo) {
-                    Label("Refine Video", systemImage: "wand.and.stars")
-                }
-            }
-            if let onDeleteVariant {
-                Divider()
-                Button(role: .destructive, action: onDeleteVariant) {
-                    Label("Delete Variant", systemImage: "trash")
-                }
-            }
+            .accessibilityLabel("Options for \(artifact.title)")
         }
-        .accessibilityLabel("\(artifact.kind.displayName): \(artifact.title). \(artifact.subtitle)")
         .task(id: "\(artifact.id)|\(artifact.thumbnailAssetId ?? "")") {
             guard let assetId = artifact.thumbnailAssetId, !assetId.isEmpty else {
                 thumbnail = nil
@@ -3387,96 +3196,27 @@ private struct StudioArtifactGridCard: View {
             thumbnail = await loadThumbnail()
         }
     }
-}
 
-private struct WorkspaceEmptyFormatsSection: View {
-    let missingKinds: [PeerArtifactKind]
-    let hasExistingArtifacts: Bool
-    let onSelectKind: (PeerArtifactKind) -> Void
-
-    private let columns = [
-        GridItem(.flexible(), spacing: 11),
-        GridItem(.flexible(), spacing: 11),
-    ]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Available Formats — Create from This Project")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.primary)
-
-                if !hasExistingArtifacts {
-                    Text("Every format is a first-class peer — create any artifact directly from your project's grounded knowledge.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder
+    private var versionActions: some View {
+            Button(action: onTap) {
+                Label("Open \(artifact.kind.displayName)", systemImage: artifact.kind.iconName)
+            }
+            Button(action: onCreateAnother) {
+                Label(artifact.kind == .audio ? "Replace audio" : artifact.kind == .googleSheet ? "Update spreadsheet" : "Create another version",
+                      systemImage: "plus.square.on.square")
+            }
+            if let onRefineVideo {
+                Button(action: onRefineVideo) {
+                    Label("Refine video", systemImage: "wand.and.stars")
                 }
             }
-            .padding(.horizontal, 2)
-
-            LazyVGrid(columns: columns, spacing: 11) {
-                ForEach(missingKinds) { kind in
-                    WorkspaceEmptyFormatTile(kind: kind) {
-                        MeekerHaptics.lightTap()
-                        onSelectKind(kind)
-                    }
+            if let onDeleteVariant {
+                Divider()
+                Button(role: .destructive, action: onDeleteVariant) {
+                    Label("Delete version", systemImage: "trash")
                 }
             }
-        }
-    }
-}
-
-private struct WorkspaceEmptyFormatTile: View {
-    let kind: PeerArtifactKind
-    let onTap: () -> Void
-
-    private var accent: Color {
-        PeerArtifactPalette.accent(for: kind)
-    }
-
-    var body: some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
-                    Image(systemName: kind.iconName)
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(accent)
-                        .frame(width: 26, height: 26)
-                        .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-
-                    Spacer(minLength: 2)
-
-                    Image(systemName: "plus.circle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(accent.opacity(0.85))
-                }
-
-                Text("+ \(kind.displayName)")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                Text(kind.summaryDescription)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(11)
-            .frame(maxWidth: .infinity, minHeight: 100, alignment: .topLeading)
-            .background(MeekerTheme.cardBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        accent.opacity(0.36),
-                        style: StrokeStyle(lineWidth: 1.2, dash: [5, 4])
-                    )
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Create \(kind.displayName): \(kind.summaryDescription)")
     }
 }
 
@@ -3522,10 +3262,7 @@ private struct WorkspaceUserSourcesSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Label("USER-ATTACHED SOURCES (\(sources.count))", systemImage: "doc.on.doc.fill")
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(.secondary)
+                Text("Your sources (\(sources.count))").font(.headline)
 
                 Spacer()
 
@@ -3560,7 +3297,7 @@ private struct WorkspaceUserSourcesSection: View {
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.primary)
                                 .multilineTextAlignment(.leading)
-                            Text("Every Studio artifact on this project will ground directly against your sources.")
+                            Text("Add material for project questions and new work.")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.leading)
@@ -3803,10 +3540,7 @@ private struct WorkspaceWebCitationsSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("WEB RESEARCH CITATIONS (\(webSources.count))", systemImage: "safari.fill")
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(.secondary)
+                Text("Web citations (\(webSources.count))").font(.headline)
 
                 Spacer()
 
@@ -3837,7 +3571,7 @@ private struct WorkspaceWebCitationsSection: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.primary)
 
-                    Text("Enrich this project with live Google Search citations to supplement your sources with up-to-date benchmarks, figures, and web references.")
+                    Text("Add research from the web alongside your own sources.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -3852,12 +3586,12 @@ private struct WorkspaceWebCitationsSection: View {
                                 Image(systemName: "globe")
                                     .font(.caption.weight(.bold))
                             }
-                            Text(isEnriching ? "Enriching with Web Research..." : "+ Enrich with Web Research")
+                            Text(isEnriching ? "Enriching with Web Research..." : "Add web research")
                                 .font(.caption.weight(.bold))
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(MeekerTheme.cobalt, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                         .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
@@ -4192,7 +3926,9 @@ private struct WorkspaceShareSheet: View {
     let fallbackExpiresAt: String?
     let onCreateLink: () async throws -> ReportShareLinkInfo
     let onRevokeLink: () async throws -> Void
+    let onOpenStudio: () -> Void
     let onPresentSystemShare: (URL) -> Void
+    @State private var confirmRevoke = false
 
     @State private var isCreating = false
     @State private var isRevoking = false
@@ -4210,27 +3946,23 @@ private struct WorkspaceShareSheet: View {
     var body: some View {
         let meta = resolveShareMeta()
         let shareURLString = meta.urlString?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shareURL = shareURLString.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+        let expired = meta.expiresAt.flatMap(DateFormatting.parseISO).map { $0 <= Date() } ?? false
+        let shareURL: URL? = expired ? nil : shareURLString.flatMap { $0.isEmpty ? nil : URL(string: $0) }
 
         NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Image(systemName: "globe")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(PeerArtifactPalette.shareTeal)
-                        .frame(width: 40, height: 40)
-                        .background(PeerArtifactPalette.shareTeal.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Shareable Web Reader")
-                            .font(.subheadline.weight(.bold))
-                        Text("Creates a private 256-bit `/r/:token` link to read this project, 2.5D Story, and artifacts in any browser.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+            ScrollView {
+              VStack(alignment: .leading, spacing: 18) {
+                Label("Anyone with the link", systemImage: "globe").font(.title2.bold())
+                Text("Anyone who receives this link can read the project in a web browser. They can also forward it to others.")
+                Divider()
+                Text("What’s included").font(.headline)
+                Text("The report, citations and illustrations, plus available audio, video, interactive story and linked presentations. Google Drive permissions still apply to linked files.")
+                    .foregroundStyle(.secondary)
+                Divider()
+                if shareURL == nil {
+                    Label(expired ? "Link expired. New links last 14 days." : "Expires in 14 days", systemImage: "clock")
+                    Text("You can revoke the link at any time.").font(.subheadline).foregroundStyle(.secondary)
                 }
-
                 if let shareURL {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(shareURL.absoluteString)
@@ -4262,7 +3994,7 @@ private struct WorkspaceShareSheet: View {
                                     .font(.caption.weight(.bold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 10)
-                                    .background(PeerArtifactPalette.shareTeal, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                    .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                     .foregroundStyle(.white)
                             }
                             .buttonStyle(.plain)
@@ -4291,7 +4023,7 @@ private struct WorkspaceShareSheet: View {
                         }
 
                         Button(role: .destructive) {
-                            revokeLink()
+                            confirmRevoke = true
                         } label: {
                             HStack(spacing: 6) {
                                 if isRevoking {
@@ -4322,12 +4054,12 @@ private struct WorkspaceShareSheet: View {
                             } else {
                                 Image(systemName: "link.badge.plus")
                             }
-                            Text(isCreating ? "Generating 256-bit Link..." : "Create Shareable Web Link")
+                            Text(isCreating ? "Creating link…" : "Create and copy link")
                         }
                         .font(.subheadline.weight(.bold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                        .background(PeerArtifactPalette.shareTeal, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
@@ -4338,11 +4070,21 @@ private struct WorkspaceShareSheet: View {
                     WorkspaceInlineErrorBanner(message: errorMessage)
                 }
 
-                Spacer(minLength: 0)
+                Button(action: onOpenStudio) {
+                    Label("Share a file from Studio instead", systemImage: "doc")
+                        .frame(maxWidth: .infinity)
+                }
+              }
+              .padding(20)
             }
-            .padding(18)
+            .alert("Revoke this link?", isPresented: $confirmRevoke) {
+                Button("Cancel", role: .cancel) {}
+                Button("Revoke link", role: .destructive) { revokeLink() }
+            } message: {
+                Text("Everyone with the link will lose access. Files they already saved will remain available to them.")
+            }
             .background(MeekerTheme.groupedBackground)
-            .navigationTitle("Share Project")
+            .navigationTitle("Share project")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

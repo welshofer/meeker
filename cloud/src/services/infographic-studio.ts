@@ -22,7 +22,7 @@ import type {
   WhitePaperMetric,
   WhitePaperReport,
 } from "../types";
-import { buildResearchPrompt, cleanJsonString, safeSeg, splitTiers } from "../utils/server-utils";
+import { buildResearchPrompt, cleanJsonString, safeSeg, splitTiers, usesOnlyProjectSources } from "../utils/server-utils";
 import { registerStudioJob, STUDIO_RENDER_SEMAPHORE } from "../utils/resilience";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import {
@@ -977,7 +977,7 @@ async function runInfographicPipeline(opts: {
     const dateCtx = getCurrentDateContext();
 
     // Stage 0: Standalone grounded Google Search synthesis when no existing research exists
-    if (freshResearchQuery && (current.markdown || "").trim().length < 180) {
+    if (!usesOnlyProjectSources(current) && freshResearchQuery && (current.markdown || "").trim().length < 180) {
       if (!(await checkpoint("researching", "Researching verified facts & figures via Google Search...", 16))) {
         return;
       }
@@ -1064,7 +1064,7 @@ async function runInfographicPipeline(opts: {
         }
       }
 
-      if (instructions && instructions.length >= 6) {
+      if (!usesOnlyProjectSources(current) && instructions && instructions.length >= 6) {
         try {
           const supRes = await ai.models.generateContent({
             model: WHITEPAPER_FAST_MODEL,
@@ -1538,7 +1538,7 @@ export async function startStandaloneInfographic(opts: {
   const seedSources = (existing?.sources && existing.sources.length > 0)
     ? existing.sources
     : (linkedItem?.sources || []);
-  const needsResearch = seedMarkdown.trim().length < 180;
+  const needsResearch = !usesOnlyProjectSources(existing) && seedMarkdown.trim().length < 180;
 
   const jobKey = `${userId}::${reportId}::infographic`;
   const signature = `standalone|${orientation}|${style}|${visualThemeId}|${cleanQuery}|${cleanInstructions || ""}`;

@@ -7,7 +7,8 @@ import type { ResearchDepth } from "./server-utils";
 export const MEEKER_CAPABILITIES_SUMMARY = `
 Meeker is an open-source (Apache 2.0) native iOS 18+ voice-to-action assistant and AI Research & Artifact Studio powered by Google Cloud Run, Google ADK, Gemini 3.8 Flash / Gemini 3.1 Pro, Gemini Live, Nano Banana (image generation with native 4K & RGBA transparency), Veo 3.1, Vertex AI Memory Bank, and Firebase/Firestore.
 
-Memory lets you search, ask questions, open the source of an answer and continue a conversation. Open a saved conversation and tap Edit to correct the transcript, title, takeaway or notes. Find and replace fixes repeated whole words in that conversation. Tap Save to apply corrections. Linked actions and original imported documents are unchanged.
+NAVIGATION:
+Open Capture to speak or type. Approve, edit or dismiss each proposed action directly in that conversation. Unfinished suggestions remain in their original conversations in Memory. The account avatar at the top right of Capture opens Settings. Today holds reminders, calendar items and the morning brief. Projects holds research, sources and Studio outputs. Memory lets you search, ask questions, open the source of an answer and continue a conversation. Open a saved conversation and tap Edit to correct the transcript, title, takeaway or notes. Find and replace fixes repeated whole words in that conversation. Tap Save to apply corrections. Linked actions and original imported documents are unchanged.
 
 CORE CAPABILITIES:
 1. Voice Capture & Real-Time Action Extraction (Capture Tab)
@@ -24,7 +25,7 @@ CORE CAPABILITIES:
 3. Unified Calendar, Tasks & Reminders Sync
    - Two-way sync with Apple Calendar & Apple Reminders on iOS (multi-list support, batch reminder creation, completion sync) and Google Calendar & Google Tasks.
    - Automatic calendar conflict detection with free-slot suggestions and one-tap undo.
-   - Today Inbox with priority ranking (urgent/high/normal/low + pinning), #tags, and AI-synthesized Daily Focus Briefings (readable or spoken via Gemini TTS) plus timezone-aware Proactive Morning Briefing push notifications.
+   - Today shows confirmed reminders and calendar events with priority ranking (urgent/high/normal/low + pinning), #tags, and AI-synthesized Daily Focus Briefings (readable or spoken via Gemini TTS) plus timezone-aware Proactive Morning Briefing push notifications.
    - Interactive iOS Home Screen & Lock Screen Widgets (WidgetKit) and Siri / App Intents quick capture.
 
 4. Grounded Research & Bring-Your-Own-Sources (BYOS) Projects
@@ -60,6 +61,7 @@ CORE CAPABILITIES:
     - Records long-form meetings in bounded audio chunks, tracks speaker identities (with custom speaker renaming), extracts live decisions and action items, and synthesizes structured executive Meeting Minutes ready for Docs/Slides export and Memory Bank indexing.
 
 13. Persistent Second-Brain Memory & Multi-Device Sync
+    - Ask Memory searches saved captures and Siri thoughts, both sides of Live Companion calls including spoken camera observations, finalized meetings, new source excerpts, project messages and manual entries. Unsent drafts and raw camera frames are excluded. Personal facts require supporting evidence.
     - Vertex AI Memory Bank + Firestore mirror enabling semantic cross-session recall ("What did we decide last week?"), automatic compaction stats, and real-time multi-device Server-Sent Events (SSE) sync tied to Firebase / Google identity.
 `.trim();
 

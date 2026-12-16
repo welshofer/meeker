@@ -2,11 +2,27 @@ import MeekerCore
 import SwiftUI
 import WidgetKit
 
+extension ActionItem {
+    var todayWidgetLink: URL {
+        URL(string: "meeker://today")!.appending(queryItems: [URLQueryItem(name: "id", value: id)])
+    }
+}
+
 struct MeekerWidgetEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetSnapshot
     let filter: WidgetFilterMode
     let allItems: [ActionItem]
+    let suggestionCount: Int
+
+    init(state: SharedStore.PersistedState, date: Date = Date()) {
+        self.date = date
+        snapshot = state.agendaSnapshot(at: date)
+        // Older installations may have saved the retired review filter.
+        filter = state.widgetFilter == .all ? .all : .today
+        allItems = state.agendaItems
+        suggestionCount = state.actionItems.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }.count
+    }
 
     static var placeholder: MeekerWidgetEntry {
         let seeded = SharedStore.PersistedState(
@@ -15,7 +31,7 @@ struct MeekerWidgetEntry: TimelineEntry {
                     id: "ph_1",
                     kind: .calendarEvent,
                     title: "Sync with Alex",
-                    status: .pending,
+                    status: .scheduled,
                     start: DateFormatting.localISOString(Date().addingTimeInterval(3600)),
                     explicitCommand: true
                 ),
@@ -36,12 +52,7 @@ struct MeekerWidgetEntry: TimelineEntry {
                 ),
             ]
         )
-        return MeekerWidgetEntry(
-            date: Date(),
-            snapshot: SharedStore.makeWidgetSnapshot(from: seeded),
-            filter: .pending,
-            allItems: seeded.actionItems
-        )
+        return MeekerWidgetEntry(state: seeded)
     }
 }
 
@@ -69,13 +80,7 @@ struct MeekerTimelineProvider: TimelineProvider {
 
     private static func loadEntry() -> MeekerWidgetEntry {
         let state = SharedStore.shared.seedStarterDataIfNeeded()
-        let snapshot = SharedStore.makeWidgetSnapshot(from: state)
-        return MeekerWidgetEntry(
-            date: Date(),
-            snapshot: snapshot,
-            filter: state.widgetFilter,
-            allItems: state.actionItems.filter { $0.status != .dismissed && $0.status != .undone }
-        )
+        return MeekerWidgetEntry(state: state)
     }
 
     /// Schedules the next WidgetKit reload right after an imminent calendar event starts (within 15 min)
@@ -267,7 +272,7 @@ struct MeekerTimelineProvider: TimelineProvider {
 }
 
 enum WidgetPalette {
-    static let amber = Color(red: 0.88, green: 0.49, blue: 0.10)
+    static let amber = Color(red: 0.79, green: 0.27, blue: 0.04)
     static let sage = Color(red: 0.16, green: 0.58, blue: 0.43)
     static let cobalt = Color(red: 0.20, green: 0.46, blue: 0.82)
     static let darkSurface = LinearGradient(

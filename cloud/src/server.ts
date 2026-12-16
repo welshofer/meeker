@@ -49,6 +49,8 @@ import {
   getAuthContext,
   hydrateResearchArtifacts,
   initFirebaseAndStore,
+  isActionBackgroundJobActive,
+  isOpenProposal,
   verifyAnonymousFirebaseToken,
   verifyFirebaseAuth,
   type WhitePaperAssetStreamDescriptor,
@@ -392,7 +394,7 @@ const startedAtMs = Date.now();
 const healthPayload = () => ({
   ok: true,
   service: "meeker-cloud",
-  version: "2.8.0",
+  version: "2.9.0",
   instanceId: SYNC_INSTANCE_ID,
   store: store.backend,
   assetStorageBackend: (process.env.RESEARCH_STORAGE_BUCKET || "").trim() ? "gcs" : "firestore_chunked",
@@ -418,7 +420,8 @@ app.get("/api/visual-themes", (_req, res) => {
 app.get("/api/config", (_req, res) => {
   res.json({
     service: "meeker-cloud",
-    version: "2.8.0",
+    version: "2.9.0",
+    conversationV1: true,
     model: MODEL,
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
@@ -846,6 +849,7 @@ const LiveSchema = z.object({
   liveSummary: z.string().max(MAX_TRANSCRIPT_CHARS).optional(),
   withPlan: z.boolean().optional(),
   withProof: z.boolean().optional(),
+  conversation: z.boolean().optional(),
   reconcileEdits: z.boolean().optional(),
   sessionId: z.string().max(64).optional(),
   reminderLists: z.array(ReminderListDescriptorSchema).max(50).optional(),
@@ -856,13 +860,14 @@ async function annotateSuggestedReminderLists(
   items: ActionItemRecord[],
   transcript: string,
   reminderLists?: Array<{ id: string; title: string }>,
+  preservedIds?: ReadonlySet<string>,
 ): Promise<ActionItemRecord[]> {
   if (!isDecisionsApiEnabled() || !reminderLists || reminderLists.length < 2) return items;
   const availableTitles = reminderLists.map(l => l.title.trim()).filter(Boolean);
   if (availableTitles.length < 2) return items;
   const titleToList = new Map(reminderLists.map(l => [l.title.trim().toLowerCase(), l]));
   const targets = items
-    .filter(i => i.kind === "task" && i.status === "pending" && !i.suggestedReminderListId)
+    .filter(i => i.kind === "task" && i.status === "pending" && !i.suggestedReminderListId && !preservedIds?.has(i.id))
     .slice(0, 6);
   if (targets.length === 0) return items;
 
@@ -984,7 +989,7 @@ api.post("/live", aiRateLimit, async (req, res) => {
     let latestPlan: PlanPayload | undefined;
     let latestCorrected: string | undefined;
 
-    await runOrchestrator({
+    const { errors } = await runOrchestrator({
       stages,
       text: data.text,
       refISO: data.currentLocalTime || new Date().toISOString(),
@@ -1011,7 +1016,9 @@ api.post("/live", aiRateLimit, async (req, res) => {
         searchQueries: [],
       };
       const syncRes = await store.syncPlanActionItemsDetailed(userId, sessionId, planToSync, {
-        reconcileEdits: Boolean(data.reconcileEdits),
+        conversation: data.conversation === true,
+        // A failed planning stage is not an instruction to clear all open proposals.
+        reconcileEdits: Boolean(data.reconcileEdits && (!data.conversation || (latestPlan && !errors.plan))),
         transcriptText: effectiveTranscript,
       });
       syncedItems = await annotateSuggestedReminderLists(
@@ -1019,11 +1026,14 @@ api.post("/live", aiRateLimit, async (req, res) => {
         syncRes.items,
         effectiveTranscript,
         data.reminderLists,
+        syncRes.preservedIds,
       );
-      await Promise.all([
-        ...syncRes.prunedExternal.map(item => cleanupExternalWorkspaceItem(item, googleAccessToken)),
-        ...syncRes.refinedExternal.map(item => updateExternalWorkspaceItem(item, googleAccessToken)),
-      ]);
+      if (!data.conversation) {
+        await Promise.all([
+          ...syncRes.prunedExternal.map(item => cleanupExternalWorkspaceItem(item, googleAccessToken)),
+          ...syncRes.refinedExternal.map(item => updateExternalWorkspaceItem(item, googleAccessToken)),
+        ]);
+      }
     } else {
       syncedItems = await store.listActionItems(userId, { sessionId });
     }
@@ -1067,6 +1077,7 @@ const AnalyzeSchema = z.object({
   liveSummary: z.string().max(MAX_TRANSCRIPT_CHARS).optional(),
   sessionId: z.string().max(64).optional(),
   includeSummary: z.boolean().optional(),
+  conversation: z.boolean().optional(),
   reconcileEdits: z.boolean().optional(),
   reminderLists: z.array(ReminderListDescriptorSchema).max(50).optional(),
 });
@@ -1119,18 +1130,22 @@ api.post("/analyze", aiRateLimit, async (req, res) => {
     }
 
     const syncRes = await store.syncPlanActionItemsDetailed(userId, sessionId, parsed, {
-      reconcileEdits: Boolean(data.reconcileEdits),
+      conversation: data.conversation === true,
+      reconcileEdits: Boolean(data.reconcileEdits && (!data.conversation || plan)),
       transcriptText: data.text,
     });
-    await Promise.all([
-      ...syncRes.prunedExternal.map(item => cleanupExternalWorkspaceItem(item, googleAccessToken)),
-      ...syncRes.refinedExternal.map(item => updateExternalWorkspaceItem(item, googleAccessToken)),
-    ]);
+    if (!data.conversation) {
+      await Promise.all([
+        ...syncRes.prunedExternal.map(item => cleanupExternalWorkspaceItem(item, googleAccessToken)),
+        ...syncRes.refinedExternal.map(item => updateExternalWorkspaceItem(item, googleAccessToken)),
+      ]);
+    }
     const actionItems = await annotateSuggestedReminderLists(
       userId,
       syncRes.items,
       data.text,
       data.reminderLists,
+      syncRes.preservedIds,
     );
     const liveSum = summary || data.liveSummary || "";
     const compaction = computeCompaction(data.text, liveSum);
@@ -1138,8 +1153,8 @@ api.post("/analyze", aiRateLimit, async (req, res) => {
     const session = await store.upsertSession({
       id: sessionId,
       userId,
-      title: deriveSessionTitle(data.text, parsed.ideasSummary),
       memoryEditedAt: previousSession?.memoryEditedAt,
+      title: deriveSessionTitle(data.text, parsed.ideasSummary),
       rawText: data.text,
       liveSummary: liveSum,
       ideasSummary: parsed.ideasSummary,
@@ -3698,6 +3713,10 @@ api.get("/actions/:id", async (req, res) => {
   res.json({ item });
 });
 
+const RequestedArtifactSchema = z.enum([
+  "research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story",
+]);
+
 // Manual entries and Siri Quick Add bypass the Capture pipeline. Give them a
 // separate memory so correcting its wording cannot mutate a task or calendar.
 async function syncManualMemory(item: ActionItemRecord, operation: "create" | "update" | "remove") {
@@ -3733,6 +3752,8 @@ const CreateActionSchema = z.object({
   allDay: z.boolean().optional(),
   timeZone: z.string().max(64).optional(),
   dueDate: z.string().max(32).optional(),
+  conflictWarning: z.string().max(500).optional(),
+  requestedArtifact: RequestedArtifactSchema.optional(),
   sessionId: z.string().max(64).optional(),
   priority: z.enum(["low", "normal", "high", "urgent"]).optional(),
   tags: z.array(z.string().min(1).max(32)).max(12).optional(),
@@ -3756,7 +3777,9 @@ api.post("/actions", async (req, res) => {
     end: data.end,
     allDay: data.allDay,
     timeZone: data.timeZone,
-    dueDate: data.dueDate,
+    dueDate: data.dueDate || undefined,
+    conflictWarning: data.conflictWarning || undefined,
+    requestedArtifact: data.kind === "searchQuery" ? data.requestedArtifact : undefined,
     priority: data.priority,
     tags: data.tags,
     uncertain: false,
@@ -3778,6 +3801,7 @@ const PatchActionSchema = z.object({
   allDay: z.boolean().optional(),
   timeZone: z.string().max(64).optional(),
   dueDate: z.string().max(32).optional(),
+  requestedArtifact: RequestedArtifactSchema.optional(),
   pinned: z.boolean().optional(),
   priority: z.enum(["low", "normal", "high", "urgent"]).optional(),
   tags: z.array(z.string().min(1).max(32)).max(12).optional(),
@@ -3791,6 +3815,10 @@ api.patch("/actions/:id", async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
   const existing = await store.getActionItem(userId, req.params.id);
   if (!existing) { res.status(404).json({ error: "Action item not found" }); return; }
+  if (data.requestedArtifact !== undefined && existing.kind !== "searchQuery") {
+    res.status(400).json({ error: "Only research actions can request an output format." });
+    return;
+  }
 
   let workspaceWarning: string | undefined;
   const isRemoving = data.status === "dismissed" || data.status === "undone";
@@ -3842,7 +3870,11 @@ api.patch("/actions/:id", async (req, res) => {
             }
           : {}),
       }
-    : data;
+    : { ...data };
+
+  // Empty strings explicitly clear optional values. Omitted keys leave them alone.
+  if (data.dueDate === "") patchToApply.dueDate = undefined;
+  if (data.conflictWarning === "") patchToApply.conflictWarning = undefined;
 
   if (data.status === "dismissed") {
     if (existing.whitePaperId) {
@@ -3859,11 +3891,10 @@ api.patch("/actions/:id", async (req, res) => {
 
   const updated = await store.updateActionItem(userId, req.params.id, patchToApply);
   if (!updated) { res.status(404).json({ error: "Action item not found" }); return; }
-  await syncManualMemory(updated, isRemoving ? "remove" : "update");
 
+  await syncManualMemory(updated, isRemoving ? "remove" : "update");
   if (data.status === "dismissed") {
-    // Also clean up any active same-session duplicates with matching kind + title and prune session.actionItemIds
-    // so split-brain duplicates can never linger in Firestore or Memory sessions.
+    // Dismissing a duplicate suggestion must not cancel an independently saved action or running job.
     const removedIds = new Set<string>([updated.id]);
     if (existing.sessionId) {
       const siblings = await store.listActionItems(userId, { sessionId: existing.sessionId }).catch(() => []);
@@ -3872,10 +3903,9 @@ api.patch("/actions/:id", async (req, res) => {
         if (
           sib.id !== updated.id &&
           sib.kind === existing.kind &&
-          sib.status !== "dismissed" &&
+          isOpenProposal(sib) &&
           sib.title.trim().toLowerCase() === normTitle
         ) {
-          await cleanupExternalWorkspaceItem(sib, googleAccessToken);
           await store.updateActionItem(userId, sib.id, { status: "dismissed", externalId: undefined });
           removedIds.add(sib.id);
         }
@@ -3900,7 +3930,9 @@ api.patch("/actions/:id", async (req, res) => {
     data.timeZone !== undefined ||
     data.dueDate !== undefined;
   if (!isRemoving && fieldsChanged && (updated.status === "scheduled" || updated.status === "created")) {
-    workspaceWarning = await updateExternalWorkspaceItem(updated, googleAccessToken);
+    // Keep the explicit clear signal for the Google Tasks PATCH only.
+    const remote = data.dueDate === "" ? { ...updated, dueDate: "" } : updated;
+    workspaceWarning = await updateExternalWorkspaceItem(remote, googleAccessToken);
   }
 
   emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
@@ -4050,34 +4082,6 @@ api.post("/execute", async (req, res) => {
     res.status(500).json({ error: error?.message || "Workspace execution failed" });
   }
 });
-
-const IN_PROGRESS_STUDIO_STATUSES = new Set([
-  "queued",
-  "planning",
-  "researching",
-  "scripting",
-  "writing",
-  "illustrating",
-  "narrating",
-  "packaging",
-  "structuring",
-  "building",
-  "rendering",
-  "synthesizing",
-  "encoding",
-]);
-
-function isActionBackgroundJobActive(item: ActionItemRecord): boolean {
-  return (
-    (item.whitePaperStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.whitePaperStatus)) ||
-    (item.googleSlidesStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.googleSlidesStatus)) ||
-    (item.googleSheetStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.googleSheetStatus)) ||
-    (item.infographicStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.infographicStatus)) ||
-    (item.videoStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.videoStatus)) ||
-    (item.parallaxStoryStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.parallaxStoryStatus)) ||
-    (item.fullAudioStatus !== undefined && IN_PROGRESS_STUDIO_STATUSES.has(item.fullAudioStatus))
-  );
-}
 
 // Daily Briefing (synthesizes schedule, tasks, conflicts, and pending approvals)
 api.get("/daily-briefing", aiRateLimit, async (req, res) => {

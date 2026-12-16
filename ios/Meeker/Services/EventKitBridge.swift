@@ -113,7 +113,8 @@ final class EventKitBridge: @unchecked Sendable {
                     let end = item.end.flatMap(DateFormatting.parseISO) ?? start.addingTimeInterval(1800)
                     event.isAllDay = item.allDay ?? false
                     event.startDate = start
-                    event.endDate = max(end, start.addingTimeInterval(event.isAllDay ? 0 : 900))
+                    let nextDay = Calendar.current.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
+                    event.endDate = max(end, event.isAllDay ? nextDay : start.addingTimeInterval(900))
 
                     try store.save(event, span: .thisEvent)
                     continuation.resume(returning: event.eventIdentifier)
@@ -137,6 +138,44 @@ final class EventKitBridge: @unchecked Sendable {
         }
     }
 
+    private static func isVisible(_ event: EKEvent) -> Bool {
+        event.status != .canceled && event.attendees?.contains {
+            $0.isCurrentUser && $0.participantStatus == .declined
+        } != true
+    }
+
+    private static func blocksTime(_ event: EKEvent) -> Bool {
+        guard let start = event.startDate, let end = event.endDate else { return false }
+        return !event.isAllDay && event.availability != .free && end > start
+    }
+
+    /// Reads the selected window from every authorized calendar, including expanded recurring
+    /// occurrences. Browsing never requests access or adds calendar records to Meeker's store.
+    func calendarEvents(in interval: DateInterval) async -> [CalendarAgendaEvent] {
+        guard interval.duration > 0, Self.hasCalendarAuthorization, !Task.isCancelled else { return [] }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let store = self.storeOnQueue()
+                let predicate = store.predicateForEvents(withStart: interval.start, end: interval.end, calendars: nil)
+                let rows = store.events(matching: predicate).compactMap { event -> CalendarAgendaEvent? in
+                    guard Self.isVisible(event), let start = event.startDate, let end = event.endDate else { return nil }
+                    let title = (event.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let row = CalendarAgendaEvent(
+                        eventIdentifier: event.eventIdentifier ?? event.calendarItemIdentifier,
+                        title: title.isEmpty ? "Untitled event" : title,
+                        start: start, end: end, allDay: event.isAllDay,
+                        calendarName: event.calendar?.title ?? "Apple Calendar",
+                        colorHex: Self.hexString(from: event.calendar?.cgColor),
+                        location: event.location, notes: event.notes ?? "", isBusy: Self.blocksTime(event),
+                        occurrenceDate: event.hasRecurrenceRules || event.isDetached ? event.occurrenceDate : nil
+                    )
+                    return row.overlaps(interval) ? row : nil
+                }
+                continuation.resume(returning: rows)
+            }
+        }
+    }
+
     /// Deterministic local Apple Calendar conflict detector (off-MainActor).
     func detectLocalConflict(startISO: String?, endISO: String?, allDay: Bool?) async -> String? {
         guard allDay != true,
@@ -147,7 +186,7 @@ final class EventKitBridge: @unchecked Sendable {
             queue.async {
                 let store = self.storeOnQueue()
                 let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-                let overlapping = store.events(matching: predicate).filter { !$0.isAllDay }
+                let overlapping = store.events(matching: predicate).filter { Self.blocksTime($0) && Self.isVisible($0) }
                 if let first = overlapping.first {
                     continuation.resume(returning: "Overlaps with \"\(first.title ?? "Calendar event")\"")
                 } else {
@@ -165,7 +204,7 @@ final class EventKitBridge: @unchecked Sendable {
                 let store = self.storeOnQueue()
                 let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
                 let blocks = store.events(matching: predicate)
-                    .filter { !$0.isAllDay && $0.eventIdentifier != excludingIdentifier }
+                    .filter { $0.eventIdentifier != excludingIdentifier && Self.blocksTime($0) && Self.isVisible($0) }
                     .map { BusyBlock(title: $0.title ?? "Calendar event", start: $0.startDate, end: $0.endDate) }
                 continuation.resume(returning: blocks)
             }
@@ -240,6 +279,9 @@ final class EventKitBridge: @unchecked Sendable {
         let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else {
             throw NSError(domain: "MeekerEventKit", code: 3, userInfo: [NSLocalizedDescriptionKey: "List name cannot be empty."])
+        }
+        guard !Self.isTodayList(title) else {
+            throw NSError(domain: "MeekerEventKit", code: 3, userInfo: [NSLocalizedDescriptionKey: "Today already includes reminders due today or earlier across your lists."])
         }
         return try await withCheckedThrowingContinuation { continuation in
             queue.async {
@@ -374,12 +416,7 @@ final class EventKitBridge: @unchecked Sendable {
         promptIfNeeded: Bool = true
     ) async -> (reminders: [[String: Any]], lists: [[String: Any]], defaultListName: String?) {
         let (items, lists) = await fetchAllReminders(includeCompleted: false, promptIfNeeded: promptIfNeeded)
-        let defaultName: String? = {
-            if let defaultListId, let match = lists.first(where: { $0.id == defaultListId }) {
-                return match.title
-            }
-            return lists.first(where: { $0.isDefault })?.title ?? lists.first?.title
-        }()
+        let defaultName = lists.first { $0.id == defaultListId }?.title ?? (lists.isEmpty ? nil : "Today")
 
         let serializedReminders: [[String: Any]] = items.prefix(150).map { Self.serializeReminder($0) }
         let serializedLists: [[String: Any]] = lists.map { list in
@@ -408,6 +445,11 @@ final class EventKitBridge: @unchecked Sendable {
                     let reminder: EKReminder
                     if let existingId = item.appleEventId, let found = store.calendarItem(withIdentifier: existingId) as? EKReminder {
                         reminder = found
+                        if let listID = item.suggestedReminderListId,
+                           let list = store.calendar(withIdentifier: listID),
+                           list.allowedEntityTypes.contains(.reminder), list.allowsContentModifications {
+                            reminder.calendar = list
+                        }
                     } else {
                         reminder = EKReminder(eventStore: store)
                         reminder.calendar = self.resolveReminderCalendarOnQueue(
@@ -423,7 +465,9 @@ final class EventKitBridge: @unchecked Sendable {
                     reminder.isCompleted = item.status == .completed
                     reminder.priority = Self.ekPriority(from: item.effectivePriority)
                     if let dueStr = item.dueDate, let dueDate = DateFormatting.parseISO(dueStr) {
-                        reminder.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day], from: dueDate)
+                        let components: Set<Calendar.Component> = dueStr.contains("T")
+                            ? [.year, .month, .day, .hour, .minute] : [.year, .month, .day]
+                        reminder.dueDateComponents = Calendar.current.dateComponents(components, from: dueDate)
                     } else {
                         reminder.dueDateComponents = nil
                     }
@@ -472,7 +516,8 @@ final class EventKitBridge: @unchecked Sendable {
                     let cleanNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
                     reminder.notes = cleanNotes.isEmpty ? nil : cleanNotes
                     reminder.priority = Self.ekPriority(from: priority)
-                    Self.applyDue(dueDate: dueDate, dueTime: dueTime, to: reminder)
+                    let day = dueDate ?? (Self.isTodayList(listName) ? DateFormatting.ymdString() : nil)
+                    Self.applyDue(dueDate: day, dueTime: dueTime, to: reminder)
 
                     try store.save(reminder, commit: true)
                     continuation.resume(returning: Self.mapReminder(reminder))
@@ -511,6 +556,7 @@ final class EventKitBridge: @unchecked Sendable {
                         createIfMissing: createListIfMissing
                     )
                     var createdReminders: [EKReminder] = []
+                    let defaultDay = Self.isTodayList(listName) ? DateFormatting.ymdString() : nil
                     for entry in cleanItems.prefix(40) {
                         let reminder = EKReminder(eventStore: store)
                         reminder.calendar = targetCalendar
@@ -518,7 +564,7 @@ final class EventKitBridge: @unchecked Sendable {
                         let cleanNotes = entry.notes.trimmingCharacters(in: .whitespacesAndNewlines)
                         reminder.notes = cleanNotes.isEmpty ? nil : cleanNotes
                         reminder.priority = Self.ekPriority(from: entry.priority)
-                        Self.applyDue(dueDate: entry.dueDate, dueTime: entry.dueTime, to: reminder)
+                        Self.applyDue(dueDate: entry.dueDate ?? defaultDay, dueTime: entry.dueTime, to: reminder)
                         try store.save(reminder, commit: false)
                         createdReminders.append(reminder)
                     }
@@ -572,7 +618,8 @@ final class EventKitBridge: @unchecked Sendable {
                     if let isCompleted {
                         reminder.isCompleted = isCompleted
                     }
-                    if let listName, !listName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let moveToToday = Self.isTodayList(listName)
+                    if let listName, !moveToToday, !listName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         if let cal = self.resolveReminderCalendarOnQueue(
                             store: store,
                             preferredListId: nil,
@@ -586,12 +633,16 @@ final class EventKitBridge: @unchecked Sendable {
                             reminder.calendar = cal
                         }
                     }
-                    if let dueDateOpt = dueDate {
-                        let timeVal: String? = dueTime ?? Self.extractDueTime(from: reminder.dueDateComponents)
-                        Self.applyDue(dueDate: dueDateOpt, dueTime: timeVal, to: reminder)
-                    } else if let dueTimeOpt = dueTime {
-                        let dateVal = Self.extractDueYMD(from: reminder.dueDateComponents)
-                        Self.applyDue(dueDate: dateVal, dueTime: dueTimeOpt, to: reminder)
+                    // A move to Today changes the date and keeps the physical list.
+                    // Keep the original time and alarms on unrelated edits.
+                    if dueDate != nil || dueTime != nil || moveToToday {
+                        let currentDay = Self.extractDueYMD(from: reminder.dueDateComponents)
+                        let currentTime = Self.extractDueTime(from: reminder.dueDateComponents)
+                        let day = dueDate ?? (moveToToday ? DateFormatting.ymdString() : currentDay)
+                        let time = dueTime ?? currentTime
+                        if day != currentDay || time != currentTime {
+                            Self.applyDue(dueDate: day, dueTime: time, to: reminder)
+                        }
                     }
 
                     try store.save(reminder, commit: true)
@@ -675,7 +726,10 @@ final class EventKitBridge: @unchecked Sendable {
             let (all, lists) = await fetchAllReminders(includeCompleted: includeCompleted, promptIfNeeded: false)
 
             var filtered = all
-            if !listFilter.isEmpty {
+            let todayYMD = DateFormatting.ymdString()
+            if Self.isTodayList(listFilter) {
+                filtered = filtered.filter { ReminderDay.isToday($0.dueDate, todayYMD: todayYMD) }
+            } else if !listFilter.isEmpty {
                 let normFilter = Self.normalizeListName(listFilter)
                 let matchedListId = lists
                     .map { (id: $0.id, score: Self.listNameScore(candidate: $0.title, query: normFilter)) }
@@ -688,14 +742,9 @@ final class EventKitBridge: @unchecked Sendable {
                     filtered = filtered.filter { Self.listNameScore(candidate: $0.listName, query: normFilter) > 0 }
                 }
             }
-            let todayYMD = DateFormatting.ymdString()
             switch filterDue {
             case "today":
-                filtered = filtered.filter { item in
-                    if Self.normalizeListName(item.listName) == "today" { return true }
-                    guard let d = item.dueDate, !d.isEmpty else { return false }
-                    return String(d.prefix(10)) <= todayYMD
-                }
+                filtered = filtered.filter { ReminderDay.isToday($0.dueDate, todayYMD: todayYMD) }
             case "overdue":
                 filtered = filtered.filter { item in
                     guard let d = item.dueDate, !d.isEmpty else { return false }
@@ -908,7 +957,7 @@ final class EventKitBridge: @unchecked Sendable {
         createIfMissing: Bool
     ) -> EKCalendar? {
         let calendars = store.calendars(for: .reminder)
-        if let rawName = listName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+        if let rawName = listName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty, !Self.isTodayList(rawName) {
             let normQuery = Self.normalizeListName(rawName)
             let scored = calendars
                 .map { (cal: $0, score: Self.listNameScore(candidate: $0.title, query: normQuery)) }
@@ -941,6 +990,11 @@ final class EventKitBridge: @unchecked Sendable {
             return match
         }
         return store.defaultCalendarForNewReminders() ?? calendars.first
+    }
+
+    private static func isTodayList(_ name: String?) -> Bool {
+        guard let name, !name.isEmpty else { return false }
+        return normalizeListName(name) == ReminderDay.todayScope
     }
 
     /// Normalizes Apple Reminders list names so curly apostrophes (`Trader Joe’s`), straight apostrophes
@@ -995,7 +1049,10 @@ final class EventKitBridge: @unchecked Sendable {
         guard !q.isEmpty else { return nil }
 
         var pool = items
-        if let listName, !listName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if isTodayList(listName) {
+            let today = DateFormatting.ymdString()
+            pool = items.filter { ReminderDay.isToday($0.dueDate, todayYMD: today) }
+        } else if let listName, !listName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let lf = listName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let scoped = items.filter {
                 let t = $0.listName.lowercased()

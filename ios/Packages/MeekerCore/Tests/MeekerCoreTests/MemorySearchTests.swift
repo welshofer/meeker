@@ -5,7 +5,7 @@ import Testing
 struct MemorySearchTests {
     @Test func naturalPersonalQuestionsRouteToRecall() {
         for question in [
-            "What kind of kitchen mugs do I have?", "What's my wife's name?", "Who’s my doctor?",
+            "What kind of kitchen knives do I have?", "What's my wife's name?", "Who’s my doctor?",
             "What is the name of my mentor?", "Where did I put the folder?", "Do you remember my bike?"
         ] {
             #expect(CaptureIntent.isRecall(question))
@@ -62,8 +62,10 @@ struct MemorySearchTests {
         #expect(MemorySearch.matches(query: "Pat", sessions: [MeekerSession(rawText: "Patrick")]).isEmpty)
     }
 
-    @Test func excludesQuestionsAndGeneratedSummaries() {
-        let pending = MeekerSession(id: "summary", title: "Jazz", rawText: "", liveSummary: "Jazz")
+    @Test func excludesQuestionsDraftsAndCachedAnswers() {
+        var pending = MeekerSession(id: "draft", title: "Jazz", rawText: "")
+        pending.composerDraft = "I love jazz."
+        pending.captureAnswers = ["What music do I like?": "Jazz"]
         let question = MeekerSession(id: "asked", rawText: "You: Do I like jazz?\n\nWhat jazz records do I own")
         let sessions = [pending, question]
         #expect(MemorySearch.matches(query: "jazz", sessions: sessions).isEmpty)

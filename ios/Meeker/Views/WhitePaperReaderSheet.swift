@@ -332,6 +332,14 @@ struct WhitePaperReaderSheet: View {
                                 qualityScore: snapshot.qualityScore
                             )
 
+                            if let model, !display.isLoadingVariant {
+                                WhitePaperListenButton(
+                                    model: model, reportId: snapshot.reportId,
+                                    editionId: display.activeVariantId, title: display.title,
+                                    summary: display.abstract.isEmpty ? String(display.markdown.prefix(900)) : display.abstract
+                                )
+                            }
+
                             if let cover = snapshot.coverAsset {
                                 WhitePaperReaderCoverBanner(
                                     reportId: snapshot.reportId,
@@ -663,6 +671,41 @@ struct WhitePaperReaderSheet: View {
 }
 
 // MARK: - Style Variant Switcher Strip
+
+private struct WhitePaperListenButton: View {
+    let model: MeekerAppModel
+    let reportId: String
+    let editionId: String?
+    let title: String
+    let summary: String
+
+    var body: some View {
+        let player = AudioBriefPlayer.shared
+        let id = "paper-summary-\(reportId)-\(editionId ?? "current")"
+        let active = player.isActive(id: id)
+        Button {
+            player.togglePlay(id: id, script: "\(title). \(summary)", style: "research",
+                              voiceName: model.preferences.voiceName) { text, voice, style in
+                try await model.synthesizeResearchSpeech(text: text, voiceName: voice, style: style)
+            }
+        } label: {
+            if active && player.isLoading {
+                ProgressView("Preparing audio…")
+            } else {
+                Label(active ? "Stop listening" : "Listen to summary",
+                      systemImage: active ? "stop.fill" : "speaker.wave.2")
+            }
+        }
+        .buttonStyle(.bordered)
+        .tint(MeekerTheme.amber)
+        .onChange(of: id) { previous, _ in
+            if player.isActive(id: previous) { player.stop() }
+        }
+        .onDisappear {
+            if player.isActive(id: id) { player.stop() }
+        }
+    }
+}
 
 private struct WhitePaperVariantSwitcherStrip: View {
     let variants: [WhitePaperVariant]

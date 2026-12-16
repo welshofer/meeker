@@ -1465,7 +1465,7 @@ export type EditorialDimension = (typeof EDITORIAL_DIMENSIONS)[number];
 
 export const AUDIENCE_COPY_STANDARD = `AUDIENCE-COPY DISCIPLINE:
 Keep audience-visible slide text strictly separate from internal production notes.
-- Slide titles, subtitles, eyebrows, bullets, callouts, metrics, pillars, table cells, and captions are projected directly to the live audience.
+- Slide titles, subtitles, bullets, callouts, metrics, pillars, table cells, and captions are projected directly to the live audience.
 - NEVER put meta-commentary ("this slide shows", "in this deck", "key takeaway here", "as requested by the user"), placeholders ("TBD", "TODO", "insert chart"), internal tool names ("Nano Banana"), or source-verification workflow notes ("citation needed", "the draft claims", "no supporting source provided") in projected slide fields.
 - Put source nuances, citations, and methodological caveats in speakerNotes after the spoken talking points.
 - Give bullets distinct jobs (evidence, mechanism, contrast, or consequence) — never restate the title verbatim in the subtitle and again in the first bullet.
@@ -2025,7 +2025,7 @@ const INTERIOR_PROTECTED_LAYOUTS = new Set<SlideLayoutKind>([
 /**
  * Deterministic post-model layout & content shaper:
  *  1. Salvages malformed `two_by_two_matrix` (`quadrants.length !== 4`) into `three_pillars` or `split_visual_right`
- *  2. Auto-promotes 2–4 numeric-leading bullets on plain bullet slides into KPI cards (`executive_summary` or `big_stat_spotlight`)
+ *  2. Auto-promotes 2–4 numeric-leading bullets on plain bullet slides into metrics (`executive_summary` or `big_stat_spotlight`)
  *  3. Trims overlong bullet arrays (> `maxBullets`, default 5) cleanly into `speakerNotes`
  *  4. Caps `section_divider` at <= 3 (converting extras to `three_pillars` or `split_visual_right`)
  *  5. Eliminates consecutive duplicate layouts (and 3+ runs) via content-compatible swaps
@@ -2081,7 +2081,7 @@ export function enforceLayoutVarietyAndNormalize(
     }
   }
 
-  // Pass 2: Auto-promote 2–4 numeric-leading bullets on plain bullet slides into KPI cards
+  // Pass 2: Auto-promote 2–4 numeric-leading bullets on plain bullet slides into metrics
   let hasExecSummary = slides.some(s => s.layout === "executive_summary");
   for (let i = 1; i < slides.length - 1; i++) {
     const s = slides[i];
@@ -2108,7 +2108,7 @@ export function enforceLayoutVarietyAndNormalize(
         from: s.layout,
         to: "executive_summary",
         reason: "numeric-bullets-promoted",
-        detail: `Promoted ${parsedMetrics.length} numeric-leading bullets into KPI cards`,
+        detail: `Promoted ${parsedMetrics.length} numeric-leading bullets into metrics`,
       });
     } else {
       const [hero, ...rest] = parsedMetrics;
@@ -2674,7 +2674,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(shaped.slides.length, messySlides.length);
   assert.equal(shaped.slides[0].layout, "cover");
   assert.equal(shaped.slides[10].layout, "closing_takeaways");
-  assert.equal(shaped.slides[2].layout, "executive_summary", "Numeric-leading bullets should auto-promote to KPI cards");
+  assert.equal(shaped.slides[2].layout, "executive_summary", "Numeric-leading bullets should auto-promote to metrics");
   assert.equal(shaped.slides[2].metrics?.length, 3);
   assert.equal(shaped.slides[3].layout, "three_pillars", "3-quadrant matrix should salvage to three_pillars");
   assert.equal(shaped.slides[4].bullets?.length, 5, "Overlong bullets (>5) must trim to 5");

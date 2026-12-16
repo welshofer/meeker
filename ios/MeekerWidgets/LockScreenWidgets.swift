@@ -66,12 +66,12 @@ private struct LockScreenWidgetView: View {
                         .font(.caption.weight(.semibold))
                         .lineLimit(2)
                 } else {
-                    Text("Tap to capture a thought")
+                    Text("Tap to speak")
                         .font(.caption)
                 }
             }
             .accessibilityElement(children: .combine)
-            .widgetURL(URL(string: entry.snapshot.overdueTasksCount > 0 ? "meeker://today?bucket=tasks" : "meeker://today"))
+            .widgetURL((entry.snapshot.nextEvent ?? entry.snapshot.topTasks.first)?.todayWidgetLink ?? URL(string: "meeker://capture?autostart=true"))
 
         default:
             if entry.snapshot.overdueTasksCount > 0 {
@@ -81,13 +81,9 @@ private struct LockScreenWidgetView: View {
             } else if let evt = entry.snapshot.nextEvent {
                 Label("\(evt.title) · \(entry.snapshot.openTasksCount) tasks", systemImage: "sparkles")
                     .accessibilityLabel("Next event: \(evt.title), \(entry.snapshot.openTasksCount) open tasks")
-                    .widgetURL(URL(string: "meeker://today?bucket=events"))
-            } else if entry.snapshot.pendingApprovalsCount > 0 {
-                Label("Meeker · \(entry.snapshot.pendingApprovalsCount) to review", systemImage: "checklist")
-                    .accessibilityLabel("Meeker: \(entry.snapshot.pendingApprovalsCount) pending items to review")
-                    .widgetURL(URL(string: "meeker://today?bucket=review"))
+                    .widgetURL(evt.todayWidgetLink)
             } else {
-                Label("Meeker · Tap to capture", systemImage: "mic.fill")
+                Label("Meeker · Tap to speak", systemImage: "mic.fill")
                     .accessibilityLabel("Start Meeker voice capture")
                     .widgetURL(URL(string: "meeker://capture?autostart=true"))
             }

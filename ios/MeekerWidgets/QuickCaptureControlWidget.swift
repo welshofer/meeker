@@ -2,15 +2,15 @@ import AppIntents
 import SwiftUI
 import WidgetKit
 
-/// iOS 18+ Control Center / Lock Screen / Action Button widget for 1-tap voice capture.
+/// iOS 18+ Control Center / Lock Screen / Action Button widget to open the app.
 struct QuickCaptureControlWidget: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "com.meeker.control.quickcapture") {
             ControlWidgetButton(action: OpenCaptureIntent()) {
-                Label("Voice Dump", systemImage: "mic.fill")
+                Label("Open Meeker", systemImage: "waveform")
             }
         }
-        .displayName("Meeker Voice Capture")
-        .description("Launch an instant Meeker brain dump from Control Center, Lock Screen, or the Action Button.")
+        .displayName("Open Meeker")
+        .description("Open Meeker from Control Center, the Lock Screen or the Action Button.")
     }
 }

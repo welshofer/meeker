@@ -34,6 +34,7 @@ export interface MemoryMirrorEntry {
 }
 
 export interface SyncPlanOptions {
+  conversation?: boolean;
   reconcileEdits?: boolean;
   transcriptText?: string;
 }
@@ -42,6 +43,8 @@ export interface SyncPlanResult {
   items: ActionItemRecord[];
   prunedExternal: ActionItemRecord[];
   refinedExternal: ActionItemRecord[];
+  /** Existing records returned unchanged, including any manual edits. */
+  preservedIds?: ReadonlySet<string>;
 }
 
 export interface AccountMergeResult {
@@ -140,7 +143,7 @@ export interface DataStore {
 }
 
 export const defaultPreferences = (): UserPreferences => ({
-  autonomyMode: "consent",
+  autonomyMode: "manual",
   allowUncertain: false,
   enableDiarization: false,
   maxSpeakers: 2,
@@ -219,6 +222,23 @@ function sanitizeDeliverableAudience(raw: unknown): string | undefined {
   return cleaned;
 }
 
+export function isActionBackgroundJobActive(item: ActionItemRecord): boolean {
+  return [
+    item.whitePaperStatus, item.googleSlidesStatus, item.googleSheetStatus, item.infographicStatus,
+    item.videoStatus, item.parallaxStoryStatus, item.fullAudioStatus,
+  ].some(status => status && status !== "completed" && status !== "failed");
+}
+
+export function isOpenProposal(item: ActionItemRecord): boolean {
+  return item.status === "pending" && !item.externalId && !isActionBackgroundJobActive(item);
+}
+
+// Prefer an exact original phrase or title over a fuzzy hit on another proposal.
+// An edited title can differ completely from the words in the transcript.
+function conversationKey(text?: string): string {
+  return (text ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
 // Merge newly extracted plan items into existing durable ActionItemRecords without duplicating settled items.
 function mergePlanIntoActionItems(
   userId: string,
@@ -232,6 +252,14 @@ function mergePlanIntoActionItems(
   const claimed = new Set<string>();
   const prunedExternal: ActionItemRecord[] = [];
   const refinedExternal: ActionItemRecord[] = [];
+  const conversation = options?.conversation === true;
+  const shouldReconcileEdits = Boolean(options?.reconcileEdits && typeof options.transcriptText === "string");
+  const preservedIds = new Set<string>();
+  if (conversation) {
+    for (const item of existingForSession) {
+      if (!shouldReconcileEdits || !isOpenProposal(item)) preservedIds.add(item.id);
+    }
+  }
 
   const upsertFrom = (
     kind: ActionItemRecord["kind"],
@@ -240,10 +268,17 @@ function mergePlanIntoActionItems(
     title: string,
     notes: string,
   ) => {
-    const match = existingForSession.find(
-      ex => ex.kind === kind && !claimed.has(ex.id) && isSameItem(listKey, ex, candidate),
-    );
+    const available = existingForSession.filter(ex => ex.kind === kind && !claimed.has(ex.id));
+    const sourceKey = conversation ? conversationKey(candidate.sourceText) : "";
+    const titleKey = conversation ? conversationKey(title) : "";
+    const match = (sourceKey ? available.find(ex => conversationKey(ex.sourceText) === sourceKey) : undefined)
+      ?? (titleKey ? available.find(ex => conversationKey(ex.title) === titleKey) : undefined)
+      ?? available.find(ex => isSameItem(listKey, ex, candidate));
     if (match) claimed.add(match.id);
+    if (match && preservedIds.has(match.id)) {
+      out.push(match);
+      return;
+    }
     const settled = match && match.status !== "pending";
     const refinable = match && (match.status === "scheduled" || match.status === "created");
 
@@ -279,7 +314,8 @@ function mergePlanIntoActionItems(
           updatedAt: now,
         }
       : {
-          id: candidate.id || `act_${crypto.randomUUID().slice(0, 12)}`,
+          // A model-supplied ID must never overwrite an item here or in another conversation.
+          id: (!conversation && candidate.id) || `act_${crypto.randomUUID().slice(0, 12)}`,
           userId,
           sessionId,
           kind,
@@ -351,13 +387,15 @@ function mergePlanIntoActionItems(
     }
   }
 
-  // Carry settled items that fell out of the classifier window so Undo/History stay intact —
-  // EXCEPT during explicit transcript edit reconciliation (`reconcileEdits: true`), where any
-  // uncompleted created/scheduled item whose words were edited out of the transcript is dismissed
-  // and queued for Google Calendar/Tasks cleanup.
-  const shouldReconcileEdits = Boolean(options?.reconcileEdits && typeof options.transcriptText === "string");
+  // Conversations retain prior decisions even if the classifier omitted them.
+  // Legacy clients also reconcile previously scheduled or created items.
   for (const ex of existingForSession) {
-    if (ex.status === "pending" || claimed.has(ex.id)) continue;
+    if (claimed.has(ex.id)) continue;
+    if (conversation) {
+      if (preservedIds.has(ex.id)) out.push(ex);
+      continue;
+    }
+    if (ex.status === "pending") continue;
     if (
       shouldReconcileEdits &&
       (ex.status === "created" || ex.status === "scheduled") &&
@@ -374,7 +412,7 @@ function mergePlanIntoActionItems(
     }
     out.push(ex);
   }
-  return { items: out, prunedExternal, refinedExternal };
+  return { items: out, prunedExternal, refinedExternal, ...(conversation ? { preservedIds } : {}) };
 }
 
 export function localIsoMinuteForTimeZone(date: Date, timeZone?: string): string {
@@ -412,12 +450,8 @@ function assembleWidgetSnapshot(
   const todayYmd = localYmdForTimeZone(now, prefs.timeZone);
 
   const active = items.filter(i => i.status !== "dismissed" && i.status !== "undone");
-  const isInProgressJob = (i: ActionItemRecord): boolean => {
-    const inProg = (s?: string) => Boolean(s && s !== "completed" && s !== "failed");
-    return inProg(i.whitePaperStatus) || inProg(i.googleSlidesStatus) || inProg(i.googleSheetStatus) || inProg(i.infographicStatus) || inProg(i.videoStatus) || inProg(i.parallaxStoryStatus) || inProg(i.fullAudioStatus);
-  };
   const pendingApprovals = active
-    .filter(i => i.status === "pending" && !isInProgressJob(i))
+    .filter(i => i.status === "pending" && !isActionBackgroundJobActive(i))
     .sort((a, b) => Number(b.explicitCommand) - Number(a.explicitCommand) || b.updatedAt.localeCompare(a.updatedAt));
 
   const openTasks = active
@@ -1343,6 +1377,23 @@ export class FirestoreStore implements DataStore {
 
   async syncPlanActionItemsDetailed(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<SyncPlanResult> {
     const col = this.userRef(userId).collection("actionItems");
+    if (options?.conversation === true) {
+      // A proposal may have been approved or started a job while the model was
+      // working. Recheck it atomically before applying an edited transcript.
+      return this.db.runTransaction(async transaction => {
+        const snap = await transaction.get(col.where("sessionId", "==", sessionId));
+        const existing = snap.docs.map(d => d.data() as ActionItemRecord);
+        const result = mergePlanIntoActionItems(userId, sessionId, plan, existing, options);
+        const keepIds = new Set(result.items.map(item => item.id));
+        for (const item of existing) {
+          if (!keepIds.has(item.id) && isOpenProposal(item)) transaction.delete(col.doc(item.id));
+        }
+        for (const item of result.items) {
+          if (!result.preservedIds?.has(item.id)) transaction.set(col.doc(item.id), item);
+        }
+        return result;
+      });
+    }
     const snap = await col.where("sessionId", "==", sessionId).get();
     const existing = snap.docs.map(d => d.data() as ActionItemRecord);
     const result = mergePlanIntoActionItems(userId, sessionId, plan, existing, options);
@@ -2363,6 +2414,73 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(researchAfter.length, 1);
     assert.equal(researchAfter[0].id, resItem.id);
     assert.equal(researchAfter[0].status, "dismissed");
+
+    // Conversational turns keep decisions, jobs and unreviewed proposals, including
+    // edits made after extraction. Only a transcript correction may revise open work.
+    {
+      const thread = new InMemoryStore();
+      const sync = (plan: Partial<PlanPayload>, edits = false) =>
+        thread.syncPlanActionItemsDetailed("u1", "conversation", {
+          ideasSummary: "", calendarEvents: [], tasks: [], searchQueries: [], ...plan,
+        }, { conversation: true, reconcileEdits: edits, transcriptText: "Call Maya on Monday" });
+      const initial = await sync({
+        calendarEvents: [{
+          title: "Dive", description: "", status: "pending",
+          start: "2099-07-03T14:00:00", end: "2099-07-03T15:00:00",
+        }],
+        tasks: [
+          { title: "Call Maya", notes: "", sourceText: "Call Maya tomorrow", status: "pending" },
+          { title: "Buy milk", notes: "", status: "pending" },
+          { title: "Return keys", notes: "", status: "pending" },
+        ],
+        searchQueries: [
+          { query: "Kelp recovery", status: "pending" },
+          { query: "Tide charts", status: "pending" },
+        ],
+      });
+      const [dive, call, milk, keys, kelp, tide] = initial.items;
+      const scheduled = await thread.updateActionItem("u1", dive.id, { status: "scheduled", externalId: "calendar-dive" });
+      const created = await thread.updateActionItem("u1", keys.id, { status: "created", externalId: "task-keys" });
+      const edited = await thread.updateActionItem("u1", call.id, {
+        title: "Phone the field lead", dueDate: "2099-07-04", notes: "Bring notes", tags: ["Team"],
+      });
+      const running = await thread.updateActionItem("u1", kelp.id, { googleSlidesStatus: "building" });
+      const finished = await thread.updateActionItem("u1", tide.id, { status: "completed", condensedAnswer: "High at noon" });
+      const followUp = await sync({
+        tasks: [
+          { title: "Call Maya", notes: "", sourceText: "Call Maya tomorrow!", status: "pending" },
+          { id: keys.id, title: "Pack lunch", notes: "", status: "created" },
+        ],
+        searchQueries: [{ query: "Kelp recovery", requestedArtifact: "sheet", status: "pending" }],
+      });
+      assert.equal(followUp.items.length, 7);
+      for (const saved of [scheduled, created, edited, running, finished, milk]) {
+        assert.deepEqual(followUp.items.find(item => item.id === saved!.id), saved);
+      }
+      const lunch = followUp.items.find(item => item.title === "Pack lunch")!;
+      assert.notEqual(lunch.id, keys.id);
+      assert.equal(lunch.status, "pending");
+      assert.ok(!followUp.preservedIds?.has(lunch.id));
+      assert.deepEqual((await sync({})).items.map(item => item.id).sort(), followUp.items.map(item => item.id).sort());
+
+      const correction = await sync({
+        calendarEvents: [{
+          title: "Dive", description: "Move it", status: "pending",
+          start: "2099-07-03T17:00:00", end: "2099-07-03T18:00:00",
+        }],
+        tasks: [{ title: "Phone the field lead", notes: "Monday", dueDate: "2099-07-06", status: "pending" }],
+      }, true);
+      assert.equal(correction.items.length, 5);
+      assert.deepEqual(correction.prunedExternal, []);
+      assert.deepEqual(correction.refinedExternal, []);
+      for (const saved of [scheduled, created, running, finished]) {
+        assert.deepEqual(correction.items.find(item => item.id === saved!.id), saved);
+        assert.deepEqual(await thread.getActionItem("u1", saved!.id), saved);
+      }
+      assert.equal((await thread.getActionItem("u1", call.id))?.dueDate, "2099-07-06");
+      assert.equal(await thread.getActionItem("u1", milk.id), null);
+      assert.equal(await thread.getActionItem("u1", lunch.id), null);
+    }
 
     // Memory mirror overwrites on edit and deletes cleanly
     await store.saveMemoryMirror({ id: "sess-edit", userId: "u1", sessionId: "sess-edit", text: "Call frog", author: "user", timestamp: new Date().toISOString() });

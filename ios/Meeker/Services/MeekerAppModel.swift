@@ -1,3 +1,4 @@
+import EventKit
 import Foundation
 import MeekerCore
 import Observation
@@ -8,18 +9,19 @@ enum AppTab: Hashable {
     case capture
     case today
     case memory
-    case settings
+    case projects
 }
 
 enum ProjectWorkspaceTab: String, CaseIterable, Identifiable, Sendable {
     case brief
-    case studio
     case sources
+    case studio
     var id: String { rawValue }
 }
 
 enum ProjectWorkspaceInitialLaunch: Sendable, Hashable {
     case defaultTab
+    case chooseFormat
     case tab(ProjectWorkspaceTab)
     case createArtifact(PeerArtifactKind)
     case openArtifact(UnifiedArtifactDescriptor)
@@ -54,6 +56,7 @@ final class MeekerAppModel {
     var requestedTodayBucket: String?
     var deepLinkedResearchItem: ActionItem?
     let speech = SpeechCaptureEngine()
+    @ObservationIgnored let projectChats = ProjectChatStore()
 
     // Persisted domain state (mirrored in SharedStore App Group)
     var sessions: [MeekerSession] = []
@@ -63,7 +66,7 @@ final class MeekerAppModel {
     var dailyBriefing: DailyBriefing?
 
     // Active brain-dump studio state
-    var activeSessionId: String = "sess_\(Int(Date().timeIntervalSince1970))"
+    var activeSessionId: String = "sess_\(UUID().uuidString.lowercased())"
     var transcript: String = ""
     var liveSummary: String = ""
     var ideasSummary: String = ""
@@ -96,6 +99,7 @@ final class MeekerAppModel {
     var videoThumbnailCache: [String: Data] = [:]
     /// Action IDs with an approval or studio-generation start request currently in flight (instant UI feedback).
     var inFlightActionIds: Set<String> = []
+    @ObservationIgnored private var pendingActionWrites: [String: (id: String, task: Task<Void, Never>)] = [:]
     /// Most recently opened peer-artifact IDs (newest first, capped at 16, persisted to UserDefaults).
     private(set) var recentOpenedArtifactIds: [String] = []
 
@@ -118,7 +122,12 @@ final class MeekerAppModel {
     var dismissedGuestSyncBanner = false
     var iCloudIdentityRestored = false
 
-    private let store = SharedStore.shared
+    #if DEBUG
+    let isUITest = ProcessInfo.processInfo.arguments.contains("--ui-testing")
+    #else
+    let isUITest = false
+    #endif
+    private let store: SharedStore
     private let wpCache = WhitePaperAssetCache.shared
     private let persistQueue = DispatchQueue(label: "com.meeker.persist", qos: .utility)
     private let initializedAt = Date()
@@ -162,7 +171,7 @@ final class MeekerAppModel {
     private var isSyncingCloud = false
     private var pendingResyncRequested = false
     private var lastCloudSyncAt: Date?
-    private var isRefreshingAppleReminders = false
+    private var activeReminderRefresh: UUID?
     private var lastAppleRemindersRefreshAt: Date?
     private var lastMirroredICloudFingerprint: String?
     private var pipelineGeneration: Int = 0
@@ -171,7 +180,7 @@ final class MeekerAppModel {
     private var lastPlannedText = ""
     private var lastSyncedTranscript = ""
     private var transcriptAtRecordingStart = ""
-    private var isFinalizingRecording = false
+    private(set) var isFinalizingRecording = false
     private var autoExecutingIds = Set<String>()
 
     /// Reads the optional default Cloud Run URL injected at build time from `ios/Config/Local.xcconfig`
@@ -185,6 +194,16 @@ final class MeekerAppModel {
     }
 
     init() {
+        #if DEBUG
+        if isUITest {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            store = SharedStore(directoryURL: dir, tokenStore: InMemoryTokenBackend())
+        } else {
+            store = .shared
+        }
+        #else
+        store = .shared
+        #endif
         if let storedRecent = UserDefaults.standard.stringArray(forKey: Self.recentOpenedArtifactIdsKey) {
             var seen = Set<String>()
             var cleaned: [String] = []
@@ -197,10 +216,26 @@ final class MeekerAppModel {
             }
             self.recentOpenedArtifactIds = cleaned
         }
-        let seeded = store.seedStarterDataIfNeeded()
-        applyState(seeded)
-        migrateLocalhostServerURLIfNeeded()
-        loadBundledFirebasePlistDefaults()
+        if isUITest {
+            applyState(store.mutate { state in
+                if ProcessInfo.processInfo.arguments.contains("--project-fixture") {
+                    state.actionItems = [ActionItem(
+                        id: "fixture-kelp", sessionId: "fixture", kind: .searchQuery,
+                        title: "Kelp recovery", status: .completed,
+                        condensedAnswer: "The north site recovered first.",
+                        sources: [GroundingSource(uri: "https://example.org/kelp", title: "Site survey")]
+                    )]
+                }
+                state.preferences.syncAppleCalendar = false
+                state.preferences.syncAppleReminders = false
+                state.cloudSettings.serverURL = ""
+                state.hasSeededDemo = true
+            })
+        } else {
+            applyState(store.seedStarterDataIfNeeded())
+            migrateLocalhostServerURLIfNeeded()
+            loadBundledFirebasePlistDefaults()
+        }
         speech.onTranscriptUpdate = { [weak self] updatedText in
             self?.onTranscriptChanged(updatedText)
         }
@@ -306,6 +341,17 @@ final class MeekerAppModel {
         return false
     }
 
+    // The 2.8 studio can search the web even when an imported project is source-only.
+    private func requireSourceScope(_ item: ActionItem? = nil, origin: ProjectOriginKind? = nil, reportId: String? = nil) throws {
+        guard cloudConfig?.conversationV1 != true else { return }
+        let id = reportId ?? item?.whitePaperId
+        let scope = origin ?? id.flatMap { (whitePaperReports[$0] ?? wpCache.loadReport(reportId: $0))?.effectiveOriginKind }
+        let imported = scope == .userSources || (scope == nil && (item?.userSourceCount ?? 0) > 0)
+        if imported {
+            throw MeekerAPIError.httpError(409, "Meeker needs a server update to create this using only your sources. Your imported material is still available.")
+        }
+    }
+
     private func makeUpdatePatch(for item: ActionItem) -> ActionItemPatch {
         ActionItemPatch(
             title: item.title,
@@ -314,11 +360,12 @@ final class MeekerAppModel {
             end: item.end,
             allDay: item.allDay,
             timeZone: item.timeZone,
-            dueDate: item.dueDate,
+            dueDate: item.kind == .task ? item.dueDate ?? "" : nil,
             pinned: item.pinned,
-            conflictWarning: item.conflictWarning,
-            priority: item.priority,
-            tags: item.tags
+            conflictWarning: item.kind == .calendarEvent ? item.conflictWarning ?? "" : nil,
+            priority: item.kind == .task ? item.effectivePriority : item.priority,
+            tags: item.tags ?? [],
+            requestedArtifact: cloudConfig?.conversationV1 == true ? item.requestedArtifact : nil
         )
     }
 
@@ -339,7 +386,9 @@ final class MeekerAppModel {
         let awaitingReview = pendingCount
         briefing.pendingApprovalsCount = awaitingReview
         let lower = briefing.headline.lowercased()
-        if awaitingReview == 0 && (lower.contains("ready to approve") || lower.contains("waiting for review") || lower.contains("ready to review")) {
+        briefing.priorityTasks.removeAll { $0.status != .created }
+        briefing.upcomingEvents.removeAll { $0.status != .scheduled }
+        if (lower.contains("ready to approve") || lower.contains("waiting for review") || lower.contains("ready to review")) {
             if let nextEvent = briefing.upcomingEvents.first {
                 briefing.headline = "Up next: \(nextEvent.title)"
             } else if !briefing.priorityTasks.isEmpty {
@@ -367,7 +416,8 @@ final class MeekerAppModel {
     }
 
     var activeSessionItems: [ActionItem] {
-        actionItems.filter { $0.sessionId == activeSessionId && $0.status != .dismissed }
+        let ids = Set(sessions.first { $0.id == activeSessionId }?.actionItemIds ?? [])
+        return actionItems.filter { ($0.sessionId == activeSessionId || ids.contains($0.id)) && $0.status != .dismissed }
     }
 
     var pendingCount: Int {
@@ -780,8 +830,10 @@ final class MeekerAppModel {
 
     /// Persists an in-progress transcript into SharedStore before iOS suspends the app so unsaved drafts survive jetsam.
     func checkpointActiveDraft() {
+        guard !speech.isRecording else { return }
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let draft = captureDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !draft.isEmpty else { return }
         upsertActiveSessionRecord(rawText: trimmed)
         persistAndReloadWidgets(reloadWidgets: false, synchronous: true)
     }
@@ -818,6 +870,8 @@ final class MeekerAppModel {
         let storeRef = store
 
         if synchronous {
+            // Finish queued snapshots before the final background checkpoint.
+            persistQueue.sync {}
             let persisted = storeRef.mutate { state in
                 state.sessions = sessionsSnap
                 state.actionItems = actionsSnap
@@ -939,6 +993,8 @@ final class MeekerAppModel {
     }
 
     func checkCloudHealthAndSync(forceIfInFlight: Bool = false) async {
+        guard !isUITest else { return }
+        defer { resolveProjectLink() }
         if isSyncingCloud {
             if forceIfInFlight {
                 pendingResyncRequested = true
@@ -1007,7 +1063,9 @@ final class MeekerAppModel {
             }
 
             let trimmedDraft = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-            var protectedSessionIds = Set(sessions.filter { $0.pendingMemorySync == true }.map(\.id))
+            var protectedSessionIds = Set(sessions.filter {
+                $0.composerDraft != nil || $0.captureAnswers != nil || $0.pendingMemorySync == true
+            }.map(\.id))
             if !trimmedDraft.isEmpty && (busyPlan || busySummary || trimmedDraft != lastSyncedTranscript) {
                 protectedSessionIds.insert(activeSessionId)
             }
@@ -1185,6 +1243,7 @@ final class MeekerAppModel {
     }
 
     private func ensureFirebaseAuthSession(forceRefresh: Bool = false) async {
+        guard !isUITest else { return }
         // Transparently refresh Google Workspace access token when near expiry.
         if (forceRefresh || cloudSettings.needsGoogleTokenRefresh()),
            let gRefresh = cloudSettings.googleRefreshToken, !gRefresh.isEmpty,
@@ -1391,37 +1450,182 @@ final class MeekerAppModel {
 
     func handleDeepLink(_ url: URL) {
         guard url.scheme == "meeker" else { return }
-        let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        func value(_ name: String) -> String? { query?.first { $0.name == name }?.value }
+        let bucket = value("bucket")?.lowercased()
+        let id = value("id")
+        showSettings = false
+        deepLinkedResearchItem = nil
+        requestedProjectID = nil
         switch url.host {
-        case "capture":
+        case "capture" where id == nil && bucket != "review":
             selectedTab = .capture
-            if queryItems?.first(where: { $0.name == "action" })?.value == "stop", speech.isRecording {
+            if value("action") == "stop", speech.isRecording {
                 Task { await toggleRecording() }
-            } else if queryItems?.first(where: { $0.name == "autostart" })?.value == "true", !speech.isRecording {
+            } else if value("autostart") == "true", !speech.isRecording, pendingRetryAudioURL == nil {
                 Task { await toggleRecording() }
             }
-        case "today", "inbox":
-            selectedTab = .today
-            if let bucket = queryItems?.first(where: { $0.name == "bucket" })?.value {
-                requestedTodayBucket = bucket.lowercased()
-            }
-        case "research":
-            selectedTab = .today
-            requestedTodayBucket = "research"
-            if let itemId = queryItems?.first(where: { $0.name == "id" })?.value,
-               let match = actionItems.first(where: { $0.id == itemId }) {
-                deepLinkedResearchItem = match
+        case "today", "inbox", "capture", "research", "projects", "review":
+            if bucket == "research" || url.host == "projects" || url.host == "research" {
+                selectedTab = .projects
+                requestedProjectID = id
+                resolveProjectLink()
+            } else if bucket == "review" || url.host == "review" || url.host == "capture" {
+                if let target = actionItems.first(where: { item in
+                    if let id { return item.id == id }
+                    return item.status == .pending && !item.isAnyBackgroundJobActive
+                }) {
+                    reviewInCapture(target)
+                } else {
+                    selectedTab = .memory
+                }
+            } else {
+                requestedTodayBucket = id.map { "item:\($0)" } ?? bucket ?? "today"
+                selectedTab = .today
             }
         case "memory":
             selectedTab = .memory
         case "settings":
-            selectedTab = .settings
+            showSettings = true
         default:
             break
         }
     }
 
     // MARK: - Voice Capture & Debounced Live ADK Pipeline
+
+    // The composer stays separate from the committed transcript until Send.
+    var captureAnswers: [String: String] = [:]
+
+    func submitCaptureMessage(_ message: String) async {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        dismissUndoClearBanner()
+        let existing = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        transcript = existing.isEmpty ? text : existing + "\n\n" + text
+        proofResult = nil
+        await processCaptureTurn(text)
+    }
+
+    private func processCaptureTurn(_ text: String) async {
+        let id = activeSessionId
+        if let question = dayQuestion(for: text) {
+            await answerDayQuestion(question, text: text)
+        } else if let updated = CaptureIntent.retimedEvent(text, among: activeSessionItems) {
+            if let old = activeSessionItems.first(where: { $0.id == updated.id }),
+               let previous = CaptureExchange.group(text: transcript, actions: [old]).first(where: { !$0.items.isEmpty }) {
+                captureAnswers[previous.text] = "Time updated below."
+            }
+            saveEditedAction(updated)
+            lastPlannedText = transcript
+            checkpointActiveDraft()
+        } else if CaptureIntent.isRecall(text) {
+            busySummary = true
+            let revision = memoryRevision
+            let result = await recallAnswer(for: text)
+            guard id == activeSessionId else { return }
+            busySummary = false
+            guard revision == memoryRevision else { return }
+            captureAnswers[text] = result
+            lastPlannedText = transcript
+            liveSummary = result
+            checkpointActiveDraft()
+        } else if text.count < 4 {
+            checkpointActiveDraft()
+        } else {
+            await runPipelineNow(forcePlan: true)
+        }
+    }
+
+    private func dayQuestion(for text: String) -> CaptureDayQuestion? {
+        if let question = CaptureDayQuestion.parse(text) { return question }
+        // A bare "What about Friday?" only refers to the calendar after another day question.
+        let turns = transcript.components(separatedBy: "\n\n")
+        for prior in turns.dropLast().reversed() {
+            guard captureAnswers[prior] != nil else { break }
+            if let question = CaptureDayQuestion.parse(prior) {
+                return CaptureDayQuestion.parse(text, following: question.scope)
+            }
+            if CaptureDayQuestion.parse(prior, following: .day) == nil { break }
+        }
+        return nil
+    }
+
+    private func answerDayQuestion(_ question: CaptureDayQuestion, text: String) async {
+        debounceTask?.cancel()
+        pendingSince = nil
+        activePipelineTask?.cancel()
+        pipelineGeneration += 1
+        let generation = pipelineGeneration
+        let session = activeSessionId
+        let input = transcript
+        busyPlan = false
+        busySummary = true
+        defer { if pipelineGeneration == generation && activeSessionId == session { busySummary = false } }
+
+        let bridge = EventKitBridge.shared
+        let includeCalendar = question.scope != .reminders && preferences.syncAppleCalendar
+        let includeReminders = question.scope != .calendar && preferences.syncAppleReminders
+        let calendarStatus = EKEventStore.authorizationStatus(for: .event)
+        if includeCalendar && (calendarStatus == .notDetermined || calendarStatus == .writeOnly) {
+            _ = await bridge.ensureCalendarAccess()
+        }
+        if includeReminders && question.scope == .reminders && EKEventStore.authorizationStatus(for: .reminder) == .notDetermined {
+            _ = await bridge.ensureRemindersAccess()
+        }
+
+        let calendarAllowed = includeCalendar && bridge.hasCalendarAuthorization
+        let remindersAllowed = includeReminders && bridge.hasRemindersAuthorization
+        let events = calendarAllowed ? await bridge.calendarEvents(in: question.interval) : []
+        let reminders = remindersAllowed
+            ? await bridge.fetchAllReminders(includeCompleted: false, promptIfNeeded: false).reminders : []
+        guard !Task.isCancelled, generation == pipelineGeneration, session == activeSessionId, input == transcript else { return }
+
+        // Only the local reply cache holds device data. The transcript and liveSummary
+        // are reused as input for future cloud requests and must not contain this answer.
+        captureAnswers[text] = question.answer(
+            actions: actionItems, events: events, reminders: reminders,
+            calendarAccess: !preferences.syncAppleCalendar ? .disabled :
+                (calendarAllowed && bridge.hasCalendarAuthorization ? .available : .needsPermission),
+            reminderAccess: !preferences.syncAppleReminders ? .disabled :
+                (remindersAllowed && bridge.hasRemindersAuthorization ? .available : .needsPermission)
+        )
+        lastPlannedText = transcript
+        lastSentText = transcript
+        checkpointActiveDraft()
+    }
+
+    private func recallAnswer(for question: String) async -> String {
+        if let answer = await recall(question).answer { return answer }
+        let words = CaptureIntent.keywords(in: question)
+        if let item = actionItems.first(where: { item in
+            item.status.isDone && words.contains { item.title.localizedCaseInsensitiveContains($0) }
+        }) {
+            if let date = (item.start ?? item.dueDate).flatMap(DateFormatting.parseISO) {
+                return "\(item.title) · \(date.formatted(date: .abbreviated, time: .shortened))"
+            }
+            return item.condensedAnswer ?? item.title
+        }
+        return "I couldn’t find a matching conversation on this device."
+    }
+
+    func cancelCurrentRecording() {
+        guard speech.isRecording else { return }
+        if let url = speech.stopRecording() { try? FileManager.default.removeItem(at: url) }
+        LiveActivityManager.shared.end()
+        transcript = transcriptAtRecordingStart
+        MeekerHaptics.recordingStopped()
+    }
+
+    func scheduleConflict(for item: ActionItem) async -> ConflictAssessment? {
+        guard item.kind == .calendarEvent, let start = item.start.flatMap(DateFormatting.parseISO) else { return nil }
+        let blocks = await EventKitBridge.shared.busyBlocks(
+            from: start.addingTimeInterval(-3600), to: start.addingTimeInterval(8 * 86400),
+            excludingIdentifier: item.appleEventId
+        )
+        let local = ScheduleConflictEngine.busyBlocks(from: actionItems.filter { $0.status == .scheduled }, excludingId: item.id)
+        return ScheduleConflictEngine.detectConflict(for: item, against: local + blocks)
+    }
 
     func toggleRecording() async {
         if speech.isRecording {
@@ -1435,13 +1639,14 @@ final class MeekerAppModel {
             discardPendingRetryAudio()
             transcriptAtRecordingStart = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             if transcriptAtRecordingStart.isEmpty {
-                activeSessionId = "sess_\(Int(Date().timeIntervalSince1970))"
+                activeSessionId = "sess_\(UUID().uuidString.lowercased())"
                 proofResult = nil
                 lastPlannedText = ""
                 lastSyncedTranscript = ""
             }
             LiveActivityManager.shared.start(sessionId: activeSessionId)
             await speech.startRecording(appendingTo: transcript)
+            if !speech.isRecording { LiveActivityManager.shared.end() }
         }
     }
 
@@ -1464,10 +1669,8 @@ final class MeekerAppModel {
             try? FileManager.default.removeItem(at: wavURL)
         }
 
-        if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await proofreadOnStop()
-            isFinalizingRecording = false
-            await runPipelineNow(forcePlan: true)
+        if transcript != transcriptAtRecordingStart {
+            await finishVoiceTurn()
         } else if pendingRetryAudioURL == nil {
             showToast("No speech detected — check microphone permission or speak closer.")
         }
@@ -1476,10 +1679,21 @@ final class MeekerAppModel {
     func retryPendingAudioTranscription() async {
         guard let url = pendingRetryAudioURL else { return }
         await transcribeCapturedAudioInCloud(fileURL: url)
-        if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if transcript != transcriptAtRecordingStart { await finishVoiceTurn() }
+    }
+
+    private func finishVoiceTurn() async {
+        // A recognized day question can go straight to the local read path. Never
+        // rewrite earlier chat turns during voice proofreading.
+        if transcriptAtRecordingStart.isEmpty && CaptureDayQuestion.parse(transcript) == nil {
             await proofreadOnStop()
-            await runPipelineNow(forcePlan: true)
+        } else {
+            proofResult = nil
         }
+        let prefix = transcriptAtRecordingStart + "\n\n"
+        let text = transcript.hasPrefix(prefix) ? String(transcript.dropFirst(prefix.count)) : transcript
+        isFinalizingRecording = false
+        await processCaptureTurn(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     func discardPendingRetryAudio() {
@@ -1524,7 +1738,7 @@ final class MeekerAppModel {
             if !transcribed.isEmpty {
                 cloudReachable = true
                 let existing = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                transcript = existing.isEmpty ? transcribed : "\(existing) \(transcribed)"
+                transcript = existing.isEmpty ? transcribed : existing + "\n\n" + transcribed
                 speech.statusMessage = "Transcribed via Cloud Gemini."
             } else {
                 speech.statusMessage = "No speech found in recording."
@@ -1554,6 +1768,8 @@ final class MeekerAppModel {
                 isAnalyzing: busyPlan || busySummary,
                 audioLevel: speech.audioLevel
             )
+            // A recording remains provisional until Stop, so Cancel cannot alter saved work.
+            return
         }
 
         if trimmed.isEmpty {
@@ -1575,7 +1791,7 @@ final class MeekerAppModel {
             var prunedIds: [String] = []
             var queuedMutations: [PendingCloudMutation] = []
             for idx in actionItems.indices {
-                if actionItems[idx].sessionId == activeSessionId && actionItems[idx].status == .pending {
+                if actionItems[idx].sessionId == activeSessionId && actionItems[idx].status == .pending && !actionItems[idx].isAnyBackgroundJobActive {
                     actionItems[idx].status = .dismissed
                     actionItems[idx].externalId = nil
                     actionItems[idx].updatedAt = nowISO
@@ -1639,6 +1855,11 @@ final class MeekerAppModel {
     func runPipelineNow(forcePlan: Bool = false) async {
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 4 else { return }
+        // Transcript corrections also arrive directly here, outside processCaptureTurn.
+        if let question = CaptureDayQuestion.parse(trimmed) {
+            await answerDayQuestion(question, text: trimmed)
+            return
+        }
 
         debounceTask?.cancel()
         pendingSince = nil
@@ -1656,7 +1877,8 @@ final class MeekerAppModel {
                 && trimmed.hasPrefix(self.lastPlannedText)
                 && (trimmed.count - self.lastPlannedText.count) < 15
             let withPlan = forcePlan || self.activeSessionItems.isEmpty || (trimmed != self.lastPlannedText && !isPureAppendWhileRecording)
-            let reconcileEdits = !startedWhileRecording && !self.lastPlannedText.isEmpty && trimmed != self.lastPlannedText
+            let reconcileEdits = !startedWhileRecording && !self.lastPlannedText.isEmpty &&
+                trimmed != self.lastPlannedText && !trimmed.hasPrefix(self.lastPlannedText + "\n\n")
 
             self.busySummary = true
             self.busyPlan = withPlan
@@ -1664,7 +1886,10 @@ final class MeekerAppModel {
             await self.ensureFirebaseAuthSession()
             guard !Task.isCancelled, self.pipelineGeneration == gen, self.activeSessionId == targetSessionId else { return }
 
-            if self.hasCloudURL() {
+            // Older servers reconcile the entire session, including already approved calendar events.
+            let legacyReplan = self.hasCloudURL() && self.cloudConfig?.conversationV1 != true
+                && self.actionItems.contains { $0.sessionId == targetSessionId }
+            if self.hasCloudURL() && !legacyReplan {
                 for attempt in 0..<2 {
                     do {
                         let reminderListDescriptors = self.appleReminderLists.map {
@@ -1682,7 +1907,7 @@ final class MeekerAppModel {
                         for try await frame in stream {
                             guard !Task.isCancelled, self.pipelineGeneration == gen, self.activeSessionId == targetSessionId else { return }
                             self.cloudReachable = true
-                            self.handleLiveFrame(frame, sourceText: trimmed)
+                            self.handleLiveFrame(frame, sourceText: trimmed, editing: reconcileEdits)
                         }
                         guard !Task.isCancelled, self.pipelineGeneration == gen else { return }
                         self.busySummary = false
@@ -1733,21 +1958,38 @@ final class MeekerAppModel {
             }
 
             guard !Task.isCancelled, self.pipelineGeneration == gen, self.activeSessionId == targetSessionId else { return }
-            let local = LocalFallbackParser.analyze(text: trimmed, sessionId: targetSessionId, userId: self.cloudSettings.userId)
+            let previous = legacyReplan ? self.actionItems.filter { $0.sessionId == targetSessionId } : []
+            let appendOnly = legacyReplan && !self.lastPlannedText.isEmpty && trimmed.hasPrefix(self.lastPlannedText + "\n\n")
+            let input = appendOnly ? String(trimmed.dropFirst(self.lastPlannedText.count)) : trimmed
+            let local = LocalFallbackParser.analyze(text: input, sessionId: targetSessionId, userId: self.cloudSettings.userId)
             self.liveSummary = local.liveSummary
             self.ideasSummary = local.ideasSummary
             self.compaction = TokenMetrics.computeCompaction(rawText: trimmed, summaryText: self.liveSummary)
-            if reconcileEdits {
-                await self.reconcileOfflineEdits(incoming: local.items, editedText: trimmed, sessionId: targetSessionId)
-            } else {
-                self.mergeSessionActionItems(incoming: local.items)
+            self.mergeSessionActionItems(incoming: local.items, editing: reconcileEdits)
+            if legacyReplan {
+                for item in self.actionItems where item.sessionId == targetSessionId && item.status == .pending && !item.isAnyBackgroundJobActive {
+                    if let existing = previous.first(where: { $0.id == item.id }) {
+                        if existing != item { self.queueOfflineMutation(itemId: item.id, kind: .update) }
+                    } else {
+                        self.queueOfflineMutation(itemId: item.id, kind: .create)
+                    }
+                }
             }
             self.lastPlannedText = trimmed
             self.busySummary = false
             self.busyPlan = false
             self.upsertActiveSessionRecord(rawText: trimmed)
-            if self.hasCloudURL(), let index = self.sessions.firstIndex(where: { $0.id == targetSessionId }) {
+            if self.hasCloudURL(), !legacyReplan, let index = self.sessions.firstIndex(where: { $0.id == targetSessionId }) {
                 self.sessions[index].pendingMemorySync = true
+            }
+            if legacyReplan {
+                self.persistAndReloadWidgets(markLocalMutation: true, reloadWidgets: false)
+                await self.flushPendingCloudMutations()
+                guard !Task.isCancelled, self.pipelineGeneration == gen, self.activeSessionId == targetSessionId else { return }
+                _ = try? await self.performAuthedCloudCall {
+                    try await self.api.patchSession(id: targetSessionId, patch: SessionPatch(rawText: trimmed))
+                }
+                guard !Task.isCancelled, self.pipelineGeneration == gen, self.activeSessionId == targetSessionId else { return }
             }
             if !startedWhileRecording && !self.speech.isRecording && !self.isFinalizingRecording {
                 await self.runAutonomyPassIfNeeded()
@@ -1760,7 +2002,7 @@ final class MeekerAppModel {
         await task.value
     }
 
-    private func handleLiveFrame(_ frame: LiveStreamFrame, sourceText: String) {
+    private func handleLiveFrame(_ frame: LiveStreamFrame, sourceText: String, editing: Bool) {
         if let err = frame.error {
             showToast("Pipeline \(frame.stage): \(err)")
             return
@@ -1776,7 +2018,7 @@ final class MeekerAppModel {
             if let plan = frame.plan {
                 if let ideas = plan.ideasSummary, !ideas.isEmpty { ideasSummary = ideas }
                 let incoming = convertPlanToItems(plan, sessionId: activeSessionId)
-                mergeSessionActionItems(incoming: incoming)
+                mergeSessionActionItems(incoming: incoming, editing: editing)
                 lastPlannedText = sourceText
             }
             busyPlan = false
@@ -1905,51 +2147,6 @@ final class MeekerAppModel {
         }
     }
 
-    private func reconcileOfflineEdits(incoming: [ActionItem], editedText: String, sessionId: String) async {
-        let otherSessions = actionItems.filter { $0.sessionId != sessionId }
-        let currentSession = actionItems.filter { $0.sessionId == sessionId }
-        var merged = PlanMerger.merge(incoming: incoming, previous: currentSession)
-
-        let stopWords: Set<String> = [
-            "the", "and", "for", "with", "about", "from", "into", "this", "that", "your", "have", "will", "task", "event", "remind", "schedule",
-        ]
-        let editedLower = editedText.lowercased()
-        let nowISO = ISO8601DateFormatter().string(from: Date())
-        var removedAppleItems: [ActionItem] = []
-
-        for idx in merged.indices {
-            let item = merged[idx]
-            guard item.status == .created || item.status == .scheduled else { continue }
-            guard !incoming.contains(where: { PlanMerger.isSameItem($0, item) }) else { continue }
-            let cleanedTitle = String(item.title.lowercased().map { ($0.isLetter || $0.isNumber || $0.isWhitespace) ? $0 : Character(" ") })
-            let contentWords = cleanedTitle
-                .split(whereSeparator: \.isWhitespace)
-                .map(String.init)
-                .filter { $0.count >= 3 && !stopWords.contains($0) }
-            guard !contentWords.isEmpty else { continue }
-            let surviving = contentWords.filter { editedLower.contains($0) }
-            if surviving.isEmpty {
-                if item.appleEventId != nil {
-                    removedAppleItems.append(item)
-                }
-                merged[idx].status = .dismissed
-                merged[idx].appleEventId = nil
-                merged[idx].externalId = nil
-                merged[idx].updatedAt = nowISO
-                queueOfflineMutation(itemId: item.id, kind: .dismiss)
-                if activeFocusSession?.itemId == item.id {
-                    activeFocusSession = nil
-                }
-            }
-        }
-
-        actionItems = merged + otherSessions
-        lastActionsETag = nil
-        for removed in removedAppleItems {
-            await removeAppleCalendarOrReminder(for: removed)
-        }
-    }
-
     func proofreadOnStop() async {
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 15, cloudReachable else { return }
@@ -2026,6 +2223,23 @@ final class MeekerAppModel {
         guard !inFlightActionIds.contains(item.id) else { return }
         inFlightActionIds.insert(item.id)
         defer { inFlightActionIds.remove(item.id) }
+        // A conflict resolution or edit can be followed immediately by approval.
+        // Finish its PATCH before the server reads the action for execution.
+        await pendingActionWrites[item.id]?.task.value
+        guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+        if item.kind == .calendarEvent {
+            guard !item.needsStartTime else {
+                showToast("Choose a start time before scheduling.")
+                return
+            }
+            if let overlap = await scheduleConflict(for: item) {
+                if let index = actionItems.firstIndex(where: { $0.id == item.id }) {
+                    actionItems[index].conflictWarning = overlap.warning
+                }
+                showToast("This time overlaps \(overlap.conflictingTitle). Choose another time.")
+                return
+            }
+        }
 
         if item.status == .failed, let idx = actionItems.firstIndex(where: { $0.id == item.id }) {
             actionItems[idx].error = nil
@@ -2047,7 +2261,8 @@ final class MeekerAppModel {
         let hasCloudURL = cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("http")
         var lastCloudError: Error?
 
-        if hasCloudURL {
+        let hasUnsyncedEdit = pendingMutations.contains { $0.itemId == item.id && ($0.kind == .update || $0.kind == .create) }
+        if hasCloudURL && !hasUnsyncedEdit {
             await ensureFirebaseAuthSession()
 
             // For Research queries: honor explicit Studio deliverables (Google Slides deck, Google Sheet,
@@ -2265,17 +2480,17 @@ final class MeekerAppModel {
             updated.externalId = updated.externalId ?? "local-task-\(Int(Date().timeIntervalSince1970))"
         case .searchQuery:
             updated.status = .failed
-            updated.error = "No Meeker Cloud Run URL configured in Settings."
+            updated.error = hasCloudURL ? "Sync the edited proposal and retry research." : "Connect Meeker in Settings to start research."
         }
         updated.updatedAt = ISO8601DateFormatter().string(from: Date())
         replaceItem(updated)
-        if !cloudReachable && item.kind != .searchQuery {
+        if (hasUnsyncedEdit || !cloudReachable) && item.kind != .searchQuery {
             queueOfflineMutation(itemId: item.id, kind: .approve)
         }
         syncLocalBriefingWithCurrentActions()
         persistAndReloadWidgets()
         MeekerHaptics.actionApproved()
-        showToast(approvalToast(for: updated))
+        showToast(updated.error ?? approvalToast(for: updated))
     }
 
     func toggleTaskCompleted(_ item: ActionItem) async {
@@ -2406,7 +2621,11 @@ final class MeekerAppModel {
         guard hasCloudURL(), !pendingMutations.isEmpty else { return 0 }
         let snapshot = pendingMutations
         var flushed = 0
+        var blockedItems = Set<String>()
         for mutation in snapshot {
+            guard pendingActionWrites[mutation.itemId] == nil,
+                  !inFlightActionIds.contains(mutation.itemId), !blockedItems.contains(mutation.itemId),
+                  pendingMutations.contains(where: { $0.id == mutation.id }) else { continue }
             do {
                 switch mutation.kind {
                 case .create:
@@ -2456,6 +2675,7 @@ final class MeekerAppModel {
                 pendingMutations.removeAll { $0.id == mutation.id }
                 flushed += 1
             } catch {
+                blockedItems.insert(mutation.itemId)
                 // Drop 404/400 mutations for items absent from Firestore; if it was a dismiss, also drop the phantom locally.
                 if isClientDropError(error) {
                     pendingMutations.removeAll { $0.id == mutation.id }
@@ -2692,7 +2912,8 @@ final class MeekerAppModel {
     func snoozeTaskToNextMonday(_ item: ActionItem) {
         let cal = Calendar.current
         let today = cal.startOfDay(for: Date())
-        let weekday = cal.component(.weekday, from: today) // 1 = Sun, 2 = Mon, ...
+        let due = item.dueDate.flatMap(DateFormatting.parseISO) ?? today
+        let weekday = cal.component(.weekday, from: max(today, due))
         let daysUntilMonday = ((9 - weekday) % 7 == 0) ? 7 : ((9 - weekday) % 7)
         snoozeTask(item, byDays: daysUntilMonday)
     }
@@ -2718,6 +2939,13 @@ final class MeekerAppModel {
             speaker: item.speaker,
             assignee: item.assignee,
             requestedBy: item.requestedBy,
+            requestedArtifact: item.requestedArtifact,
+            requestedSlideCount: item.requestedSlideCount,
+            requestedInfographicOrientation: item.requestedInfographicOrientation,
+            deliverableAudience: item.deliverableAudience,
+            deliverableInstructions: item.deliverableInstructions,
+            suggestedReminderListId: item.suggestedReminderListId,
+            suggestedReminderListName: item.suggestedReminderListName,
             pinned: false,
             priority: item.priority,
             tags: item.tags,
@@ -2748,7 +2976,7 @@ final class MeekerAppModel {
         }
     }
 
-    func convertActionKind(_ item: ActionItem) {
+    func convertActionKind(_ item: ActionItem, startingAt: Date? = nil, endingAt: Date? = nil) {
         guard item.kind == .task || item.kind == .calendarEvent else { return }
         if activeFocusSession?.itemId == item.id {
             activeFocusSession = nil
@@ -2765,13 +2993,15 @@ final class MeekerAppModel {
         if item.kind == .task {
             converted.kind = .calendarEvent
             let baseStart: Date
-            if let due = item.dueDate, let parsed = DateFormatting.parseISO(due) {
-                baseStart = cal.date(bySettingHour: 9, minute: 0, second: 0, of: parsed) ?? parsed
+            if let startingAt {
+                baseStart = startingAt
+            } else if let due = item.dueDate, let parsed = DateFormatting.parseISO(due) {
+                baseStart = due.contains("T") ? parsed : (cal.date(bySettingHour: 9, minute: 0, second: 0, of: parsed) ?? parsed)
             } else {
                 let nextHour = cal.date(byAdding: .hour, value: 1, to: now) ?? now.addingTimeInterval(3600)
                 baseStart = cal.date(bySetting: .minute, value: 0, of: nextHour) ?? nextHour
             }
-            let baseEnd = baseStart.addingTimeInterval(1800)
+            let baseEnd = max(endingAt ?? baseStart.addingTimeInterval(1800), baseStart.addingTimeInterval(900))
             converted.start = DateFormatting.localISOString(baseStart)
             converted.end = DateFormatting.localISOString(baseEnd)
             converted.allDay = false
@@ -2783,7 +3013,7 @@ final class MeekerAppModel {
         } else {
             converted.kind = .task
             if let startStr = item.start, startStr.count >= 10 {
-                converted.dueDate = String(startStr.prefix(10))
+                converted.dueDate = item.allDay == true ? String(startStr.prefix(10)) : startStr
             } else {
                 converted.dueDate = DateFormatting.ymdString(now)
             }
@@ -2865,7 +3095,15 @@ final class MeekerAppModel {
         let itemId = next.id
         let mutationId = mutation.id
         let editedSnapshot = next
-        Task {
+        let prior = pendingActionWrites[itemId]?.task
+        let task = Task {
+            defer {
+                if self.pendingActionWrites[itemId]?.id == mutationId {
+                    self.pendingActionWrites[itemId] = nil
+                }
+            }
+            await prior?.value
+            guard !Task.isCancelled, self.actionItems.contains(where: { $0.id == itemId }) else { return }
             if editedSnapshot.kind == .calendarEvent
                 && (editedSnapshot.appleEventId != nil || (editedSnapshot.status == .scheduled && self.preferences.syncAppleCalendar)) {
                 if let appleId = try? await EventKitBridge.shared.createOrUpdateCalendarEvent(for: editedSnapshot),
@@ -2903,6 +3141,7 @@ final class MeekerAppModel {
                 }
             }
         }
+        pendingActionWrites[itemId] = (mutationId, task)
     }
 
     func rerunResearch(_ item: ActionItem, depth: ResearchDepth = .brief) async {
@@ -3576,6 +3815,8 @@ final class MeekerAppModel {
         style: ReportStyle? = nil,
         editorialVoice: EditorialVoice? = nil
     ) async {
+        do { try requireSourceScope(item) }
+        catch { showToast(error.localizedDescription); return }
         guard item.kind == .searchQuery, !isDismissedOrUndoneLocally(id: item.id) else { return }
         if preferences.enableCompletionNotifications {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
@@ -4120,6 +4361,7 @@ final class MeekerAppModel {
         instructions: String? = nil,
         force: Bool = false
     ) async throws {
+        try requireSourceScope(item, origin: report?.effectiveOriginKind)
         if preferences.enableCompletionNotifications {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
@@ -4429,6 +4671,7 @@ final class MeekerAppModel {
         sourceVariantId: String? = nil,
         createNewVariant: Bool? = nil
     ) async throws {
+        try requireSourceScope(item, origin: report.effectiveOriginKind)
         let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 3 else { return }
         if preferences.enableCompletionNotifications {
@@ -5301,6 +5544,7 @@ final class MeekerAppModel {
         instructions: String? = nil,
         force: Bool = false
     ) async throws -> WhitePaperReport {
+        try requireSourceScope(item)
         if preferences.enableCompletionNotifications {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
@@ -5660,6 +5904,7 @@ final class MeekerAppModel {
         sourceVariantId: String? = nil,
         createNewVariant: Bool? = nil
     ) async throws -> WhitePaperReport {
+        try requireSourceScope(item, reportId: reportId)
         let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 3 else {
             throw MeekerAPIError.httpError(400, "Enter at least 3 characters of refinement instructions.")
@@ -6751,6 +6996,8 @@ final class MeekerAppModel {
         instructions: String? = nil,
         forceRegenerate: Bool = false
     ) async {
+        do { try requireSourceScope(reportId: reportId) }
+        catch { showToast(error.localizedDescription); return }
         if preferences.enableCompletionNotifications {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
@@ -7692,6 +7939,7 @@ final class MeekerAppModel {
         freshDataQuery: String? = nil,
         force: Bool = false
     ) async throws {
+        try requireSourceScope(item, origin: report?.effectiveOriginKind)
         if preferences.enableCompletionNotifications {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
@@ -7936,6 +8184,7 @@ final class MeekerAppModel {
         instructions: String? = nil,
         force: Bool = false
     ) async throws {
+        try requireSourceScope(item, origin: report?.effectiveOriginKind)
         if preferences.enableCompletionNotifications {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
@@ -8139,6 +8388,7 @@ final class MeekerAppModel {
         deckMode: SlideDeckMode? = nil,
         targetSlideCount: Int? = nil
     ) async throws {
+        try requireSourceScope(item, origin: report.effectiveOriginKind)
         let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 3 else { return }
         if preferences.enableCompletionNotifications {
@@ -8267,6 +8517,7 @@ final class MeekerAppModel {
         instructions: String,
         style: ReportStyle? = nil
     ) async throws {
+        try requireSourceScope(item, origin: report.effectiveOriginKind)
         let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 3 else { return }
         if preferences.enableCompletionNotifications {
@@ -8324,6 +8575,7 @@ final class MeekerAppModel {
         instructions: String,
         style: ReportStyle? = nil
     ) async throws {
+        try requireSourceScope(item, origin: report.effectiveOriginKind)
         let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 3 else { return }
         if preferences.enableCompletionNotifications {
@@ -8767,7 +9019,7 @@ final class MeekerAppModel {
             for idx in itemsSnapshot.indices {
                 let item = itemsSnapshot[idx]
                 guard item.kind == .calendarEvent, item.status != .dismissed, item.status != .undone else { continue }
-                let localBlocks = ScheduleConflictEngine.busyBlocks(from: itemsSnapshot, excludingId: item.id)
+                let localBlocks = ScheduleConflictEngine.busyBlocks(from: itemsSnapshot.filter { $0.status == .scheduled }, excludingId: item.id)
                 let filteredApple = appleBlocks.filter { block in
                     guard let appleId = item.appleEventId, !appleId.isEmpty else { return true }
                     if let start = item.start.flatMap(DateFormatting.parseISO),
@@ -8799,7 +9051,7 @@ final class MeekerAppModel {
 
         Task { [weak self] in
             guard let self else { return }
-            let localBlocks = ScheduleConflictEngine.busyBlocks(from: self.actionItems, excludingId: item.id)
+            let localBlocks = ScheduleConflictEngine.busyBlocks(from: self.actionItems.filter { $0.status == .scheduled }, excludingId: item.id)
             let appleBlocks = await EventKitBridge.shared.busyBlocks(
                 from: start.addingTimeInterval(-3600),
                 to: horizon,
@@ -8996,6 +9248,7 @@ final class MeekerAppModel {
         return queued.count
     }
 
+    @discardableResult
     func addManualAction(
         kind: ActionItemKind,
         title: String,
@@ -9007,9 +9260,9 @@ final class MeekerAppModel {
         approveImmediately: Bool,
         priority: ActionPriority? = nil,
         tags: [String]? = nil
-    ) async {
+    ) async -> ActionItem? {
         let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanedTitle.isEmpty else { return }
+        guard !cleanedTitle.isEmpty else { return nil }
         let cleanedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let nowISO = ISO8601DateFormatter().string(from: Date())
         let inferredPriority: ActionPriority? = kind == .task
@@ -9021,7 +9274,7 @@ final class MeekerAppModel {
         var item = ActionItem(
             id: "act_manual_\(UUID().uuidString.prefix(8))",
             userId: cloudSettings.userId,
-            sessionId: activeSessionId,
+            sessionId: "sess_manual_\(UUID().uuidString.lowercased())",
             kind: kind,
             title: cleanedTitle,
             notes: cleanedNotes,
@@ -9060,9 +9313,9 @@ final class MeekerAppModel {
         if approveImmediately {
             await approveAction(item)
         } else {
-            showToast("Added \"\(cleanedTitle)\" to Review")
             scheduleBriefingRefresh()
         }
+        return actionItems.first { $0.id == item.id }
     }
 
     // MARK: - Google Drive Export, Memory Bank & Daily Briefing
@@ -9096,7 +9349,6 @@ final class MeekerAppModel {
         showToast("Saved locally (connect Cloud Run + Google to upload to Drive).")
     }
 
-    var memoryAnswerIsLocal = false
     private var memoryRevision = 0
     private var syncingMemories = Set<String>()
 
@@ -9142,6 +9394,16 @@ final class MeekerAppModel {
         memoryAnswer = nil
         memoryMatches = []
         if undoableCapture?.activeSessionId == id { dismissUndoClearBanner() }
+        // A question in a different Capture conversation can quote this memory.
+        for index in sessions.indices {
+            guard let answers = sessions[index].captureAnswers else { continue }
+            let keep = answers.filter { !CaptureIntent.isRecall($0.key) }
+            if keep.count == answers.count { continue }
+            if answers.values.contains(sessions[index].liveSummary) { sessions[index].liveSummary = "" }
+            sessions[index].captureAnswers = keep.isEmpty ? nil : keep
+        }
+        if captureAnswers.values.contains(liveSummary) { liveSummary = "" }
+        captureAnswers = captureAnswers.filter { !CaptureIntent.isRecall($0.key) }
     }
 
     private func applyCorrection(_ record: MeekerSession) {
@@ -9159,6 +9421,7 @@ final class MeekerAppModel {
         lastSentText = transcript
         lastPlannedText = transcript
         lastSyncedTranscript = transcript
+        captureAnswers = [:]
         liveSummary = record.liveSummary
         ideasSummary = record.ideasSummary
         compaction = TokenMetrics.computeCompaction(rawText: transcript, summaryText: liveSummary)
@@ -9218,6 +9481,8 @@ final class MeekerAppModel {
         }
         guard cloudSettings.userId == userId, revised.userId == userId,
               let index = sessions.firstIndex(where: { $0.id == session.id }) else { throw MemoryEditError.changed }
+        revised.composerDraft = sessions[index].composerDraft
+        revised.captureAnswers = nil
         sessions[index] = revised
         sessions.sort { $0.updatedAt > $1.updatedAt }
         applyCorrection(revised)
@@ -9225,6 +9490,17 @@ final class MeekerAppModel {
         persistAndReloadWidgets(markLocalMutation: true, synchronous: true)
         MeekerHaptics.actionApproved()
         showToast(revised.pendingMemorySync == true ? "Memory updated on this device." : "Memory updated.")
+    }
+
+    /// Archive submitted project input without feeding project searches through
+    /// the action planner or saving assistant suggestions as personal facts.
+    func rememberProjectMessage(_ prompt: String, title: String) {
+        var record = MeekerSession(id: "project_" + UUID().uuidString.lowercased(), userId: cloudSettings.userId,
+                                   title: String(title.prefix(100)), rawText: prompt)
+        record.pendingMemorySync = hasCloudURL() ? true : nil
+        sessions.insert(record, at: 0)
+        persistAndReloadWidgets(reloadWidgets: false)
+        if cloudReachable { Task { await syncPendingMemories() } }
     }
 
     private func syncPendingMemories() async {
@@ -9330,6 +9606,7 @@ final class MeekerAppModel {
             }
             cloudSettings.userEmail = tokens.email
             cloudSettings.userDisplayName = tokens.displayName
+            cloudSettings.userPicture = tokens.picture
             cloudSettings.sandboxMode = false
             cloudSettings.suppressAutoCloudIdentityRestore = false
             dismissedGuestSyncBanner = false
@@ -9356,6 +9633,9 @@ final class MeekerAppModel {
     }
 
     func signOutGoogle(clearICloudSync: Bool = false) {
+        projectChats.reset()
+        for write in pendingActionWrites.values { write.task.cancel() }
+        pendingActionWrites.removeAll()
         if clearICloudSync {
             ICloudKeychainIdentitySync.shared.delete()
         }
@@ -9368,15 +9648,18 @@ final class MeekerAppModel {
         cloudSettings.userId = "sandbox_user"
         cloudSettings.userEmail = nil
         cloudSettings.userDisplayName = nil
+        cloudSettings.userPicture = nil
         clearCurrentCapture()
         dismissUndoClearBanner()
+        captureDraft = ""
+        captureAnswers = [:]
         memoryRevision += 1
         isSearchingMemory = false
         memoryAnswer = nil
         memoryMatches = []
         memoryQuery = ""
-        memoryAnswerIsLocal = false
-        memoryStats = nil
+        deepLinkedResearchItem = nil
+        requestedProjectID = nil
         cloudSettings.sandboxMode = true
         cloudSettings.suppressAutoCloudIdentityRestore = true
         iCloudIdentityRestored = false
@@ -9454,8 +9737,10 @@ final class MeekerAppModel {
         lastSentText = ""
         lastPlannedText = ""
         lastSyncedTranscript = ""
-        activeSessionId = "sess_\(Int(Date().timeIntervalSince1970))"
+        activeSessionId = "sess_\(UUID().uuidString.lowercased())"
 
+        captureAnswers = [:]
+        captureDraft = ""
         if snapshot.hasContent {
             undoableCapture = snapshot
             undoExpiryTask?.cancel()
@@ -9480,6 +9765,8 @@ final class MeekerAppModel {
         dismissUndoClearBanner()
         activeSessionId = snap.activeSessionId
         transcript = snap.transcript
+        captureAnswers = sessions.first { $0.id == snap.activeSessionId }?.captureAnswers ?? [:]
+        captureDraft = sessions.first { $0.id == snap.activeSessionId }?.composerDraft ?? ""
         liveSummary = snap.liveSummary
         ideasSummary = snap.ideasSummary
         proofResult = snap.proofResult
@@ -9518,11 +9805,10 @@ final class MeekerAppModel {
     }
 
     func archiveAndStartNewSession() {
-        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            upsertActiveSessionRecord(rawText: trimmed)
-            persistAndReloadWidgets()
-        }
+        checkpointActiveDraft()
+        captureDraft = ""
+        captureAnswers = [:]
+        dismissUndoClearBanner()
         speech.stopRecording()
         LiveActivityManager.shared.end()
         debounceTask?.cancel()
@@ -9540,8 +9826,8 @@ final class MeekerAppModel {
         lastSentText = ""
         lastPlannedText = ""
         lastSyncedTranscript = ""
-        activeSessionId = "sess_\(Int(Date().timeIntervalSince1970))"
-        showToast("Session saved to Memory — ready for a fresh capture.")
+        activeSessionId = "sess_\(UUID().uuidString.lowercased())"
+        dismissToast()
     }
 
     var effectiveMemoryStats: MemoryStatsResponse {
@@ -9604,6 +9890,8 @@ final class MeekerAppModel {
         sessions.removeAll { $0.id == session.id }
 
         if activeSessionId == session.id {
+            captureDraft = ""
+            captureAnswers = [:]
             speech.stopRecording()
             LiveActivityManager.shared.end()
             debounceTask?.cancel()
@@ -9622,7 +9910,7 @@ final class MeekerAppModel {
             lastSentText = ""
             lastPlannedText = ""
             lastSyncedTranscript = ""
-            activeSessionId = "sess_\(Int(Date().timeIntervalSince1970))"
+            activeSessionId = "sess_\(UUID().uuidString.lowercased())"
         }
 
         memoryStats = ActionSyncMerger.computeLocalMemoryStats(
@@ -9659,6 +9947,16 @@ final class MeekerAppModel {
     }
 
     func loadSessionIntoCapture(_ session: MeekerSession) {
+        guard !speech.isRecording, !isFinalizingRecording, pendingRetryAudioURL == nil else {
+            showToast("Finish the recording before switching conversations.")
+            return
+        }
+        if activeSessionId != session.id {
+            checkpointActiveDraft()
+            captureDraft = session.composerDraft ?? ""
+            captureAnswers = session.captureAnswers ?? [:]
+        }
+        dismissUndoClearBanner()
         speech.stopRecording()
         LiveActivityManager.shared.end()
         debounceTask?.cancel()
@@ -9679,7 +9977,7 @@ final class MeekerAppModel {
         lastPlannedText = transcript
         lastSyncedTranscript = transcript
         selectedTab = .capture
-        showToast("Resumed \"\(session.title)\" in Capture.")
+        dismissToast()
     }
 
     // MARK: - Gemini 4 Live Companion Integration
@@ -9713,20 +10011,73 @@ final class MeekerAppModel {
         }
     }
 
-    func navigateToTodayBucket(for item: ActionItem) {
-        switch item.kind {
-        case .searchQuery:
-            requestedTodayBucket = "research"
-        case .calendarEvent:
-            requestedTodayBucket = "events"
-        case .task:
-            requestedTodayBucket = "tasks"
+    var showSettings = false
+    var memoryAnswerIsLocal = false
+    var captureDraft = ""
+    var requestedCaptureItemID: String?
+    private var requestedProjectID: String?
+    var accountPictureURL: URL? {
+        guard cloudSettings.isGoogleConnected, let raw = cloudSettings.userPicture,
+              let url = URL(string: raw), url.scheme == "https" else { return nil }
+        return url
+    }
+
+    // A direct link can arrive before the first action sync has completed.
+    func resolveProjectLink() {
+        guard selectedTab == .projects, let id = requestedProjectID,
+              let item = actionItems.first(where: { $0.id == id && $0.kind == .searchQuery && $0.status != .dismissed }) else { return }
+        requestedProjectID = nil
+        if item.status == .pending && !item.isAnyBackgroundJobActive {
+            reviewInCapture(item)
+        } else {
+            deepLinkedResearchItem = item
         }
-        selectedTab = .today
+    }
+
+    func reviewInCapture(_ item: ActionItem) {
+        guard !speech.isRecording, !isFinalizingRecording, pendingRetryAudioURL == nil else {
+            selectedTab = .capture
+            showToast("Finish the current recording to switch conversations.")
+            return
+        }
+        if item.sessionId != activeSessionId || transcript.isEmpty {
+            checkpointActiveDraft()
+            if let session = sessions.first(where: { $0.id == item.sessionId || $0.actionItemIds.contains(item.id) }) {
+                loadSessionIntoCapture(session)
+            } else {
+                // Shortcuts and older Quick Add items can arrive without a session record.
+                let text = item.sourceText.flatMap { $0.isEmpty || $0 == "Manually added" ? nil : $0 } ?? item.title
+                loadSessionIntoCapture(MeekerSession(
+                    id: item.sessionId, userId: item.userId, title: item.title, rawText: text,
+                    liveSummary: "", ideasSummary: "", actionItemIds: [item.id],
+                    createdAt: item.createdAt, updatedAt: item.updatedAt
+                ))
+                checkpointActiveDraft()
+            }
+        }
+        requestedCaptureItemID = item.id
+        selectedTab = .capture
+    }
+
+    func openProject(_ item: ActionItem) {
+        selectedTab = .projects
+        requestedProjectID = nil
+        deepLinkedResearchItem = item
+    }
+
+    func navigateToTodayBucket(for item: ActionItem) {
+        if item.status == .pending && !item.isAnyBackgroundJobActive {
+            reviewInCapture(item)
+        } else if item.kind == .searchQuery {
+            openProject(item)
+        } else {
+            requestedTodayBucket = "item:\(item.id)"
+            selectedTab = .today
+        }
     }
 
     /// Called immediately when `LiveCompanionSheet` closes so any queued live research, white paper,
-    /// slides, task, or event is guaranteed visible in Today/Research immediately — plus performs a
+    /// slides, task, or event is guaranteed visible in Projects immediately — plus performs a
     /// fast background follow-up sync in case the user tapped End right as a tool finished server-side.
     func handleLiveSessionClosed(liveActions: [ActionItem], hadConversation: Bool) {
         var queuedBackgroundTitles: [String] = []
@@ -9751,9 +10102,9 @@ final class MeekerAppModel {
         if let firstTitle = queuedBackgroundTitles.first {
             let shortTitle = firstTitle.count > 44 ? String(firstTitle.prefix(44)) + "…" : firstTitle
             if queuedBackgroundTitles.count == 1 {
-                showToast("Running \"\(shortTitle)\" in background — live in Today → Research")
+                showToast("Running \"\(shortTitle)\" in background — live in Projects")
             } else {
-                showToast("Running \(queuedBackgroundTitles.count) research jobs in background — live in Today → Research")
+                showToast("Running \(queuedBackgroundTitles.count) research jobs in background — live in Projects")
             }
         }
 
@@ -10023,39 +10374,12 @@ final class MeekerAppModel {
 
     // MARK: - Native Apple Reminders (EventKit-Authoritative Read/Write & Two-Way Sync)
 
-    private static func normalizedTaskDedupeKey(_ title: String) -> String {
-        let cleaned = title.lowercased().map { ($0.isLetter || $0.isNumber || $0.isWhitespace) ? $0 : Character(" ") }
-        return String(cleaned).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    var defaultReminderScope: String {
+        preferences.defaultReminderScope(in: appleReminderLists)
     }
 
-    /// Apple Reminders not already mirrored by an active Meeker cloud task (prevents duplicate cards
-    /// both by exact EventKit ID and by normalized title across iCloud-synced Apple devices).
-    var unlinkedAppleReminders: [AppleReminderItem] {
-        let activeTasks = actionItems.filter {
-            $0.kind == .task && $0.status != .dismissed && $0.status != .undone
-        }
-        let linkedIds = Set(activeTasks.compactMap(\.appleEventId))
-        let openMeekerTaskTitles = Set(
-            activeTasks
-                .filter { $0.status != .completed }
-                .map { Self.normalizedTaskDedupeKey($0.title) }
-                .filter { !$0.isEmpty }
-        )
-        return appleReminders.filter { reminder in
-            guard !reminder.isCompleted, !linkedIds.contains(reminder.id) else { return false }
-            let key = Self.normalizedTaskDedupeKey(reminder.title)
-            return key.isEmpty || !openMeekerTaskTitles.contains(key)
-        }
-    }
-
-    /// Returns true if a reminder belongs in the default "Today" day-to-day focus view
-    /// (due today, overdue, or inside an Apple Reminders list named "Today").
-    static func isTodayAppleReminder(_ reminder: AppleReminderItem, todayYMD: String = DateFormatting.ymdString()) -> Bool {
-        if reminder.listName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "today" {
-            return true
-        }
-        guard let due = reminder.dueDate, due.count >= 10 else { return false }
-        return String(due.prefix(10)) <= todayYMD
+    var defaultAppleReminderList: AppleReminderList? {
+        preferences.defaultAppleReminderList(in: appleReminderLists)
     }
 
     func requestAppleRemindersAccess() async {
@@ -10071,14 +10395,17 @@ final class MeekerAppModel {
     }
 
     func refreshAppleReminders(promptIfNeeded: Bool = false, force: Bool = false) async {
-        if !force && !promptIfNeeded {
-            if isRefreshingAppleReminders { return }
+        if !force && !promptIfNeeded && appleRemindersAuthorized == EventKitBridge.hasRemindersAuthorization {
+            if activeReminderRefresh != nil { return }
             if let last = lastAppleRemindersRefreshAt, Date().timeIntervalSince(last) < 3.0 {
                 return
             }
         }
-        isRefreshingAppleReminders = true
-        defer { isRefreshingAppleReminders = false }
+        // EventKit fetch callbacks may finish out of order after edits or a change
+        // in authorization. Only the latest request may update the displayed lists.
+        let refresh = UUID()
+        activeReminderRefresh = refresh
+        defer { if activeReminderRefresh == refresh { activeReminderRefresh = nil } }
 
         let authorized: Bool
         if promptIfNeeded {
@@ -10086,6 +10413,7 @@ final class MeekerAppModel {
         } else {
             authorized = EventKitBridge.hasRemindersAuthorization
         }
+        guard activeReminderRefresh == refresh else { return }
         if appleRemindersAuthorized != authorized {
             appleRemindersAuthorized = authorized
         }
@@ -10097,6 +10425,7 @@ final class MeekerAppModel {
         }
 
         let snapshot = await EventKitBridge.shared.fetchAllReminders(includeCompleted: false, promptIfNeeded: false)
+        guard activeReminderRefresh == refresh else { return }
         if appleReminders != snapshot.reminders {
             appleReminders = snapshot.reminders
         }
@@ -10106,26 +10435,28 @@ final class MeekerAppModel {
         lastAppleRemindersRefreshAt = Date()
 
         // Two-way sync: batch-check linked Apple Reminders off the main thread in one EventKit pass.
+        guard preferences.syncAppleReminders else { return }
         let linkedOpenTasks = actionItems.filter {
-            $0.kind == .task && $0.status != .completed && $0.status != .dismissed && $0.status != .undone && $0.appleEventId != nil
+            $0.kind == .task && $0.status == .created && $0.appleEventId != nil
         }
         let linkedIds = linkedOpenTasks.compactMap(\.appleEventId)
         guard !linkedIds.isEmpty else { return }
         let completedAppleIds = await EventKitBridge.shared.completedLinkedReminderIds(identifiers: linkedIds)
         for item in linkedOpenTasks {
-            if let appleId = item.appleEventId, completedAppleIds.contains(appleId) {
-                await toggleTaskCompleted(item)
+            guard activeReminderRefresh == refresh, preferences.syncAppleReminders else { return }
+            if let appleId = item.appleEventId, completedAppleIds.contains(appleId),
+               let current = actionItems.first(where: { $0.id == item.id && $0.appleEventId == appleId && $0.status == .created }) {
+                await toggleTaskCompleted(current)
             }
         }
     }
 
     func createMeekerReminderList() async {
         do {
-            let list = try await EventKitBridge.shared.createReminderList(named: "Meeker")
-            updatePreferences { $0.appleRemindersDefaultListId = list.id }
+            _ = try await EventKitBridge.shared.createReminderList(named: "Meeker")
             await refreshAppleReminders(promptIfNeeded: false, force: true)
             MeekerHaptics.actionApproved()
-            showToast("Created \"Meeker\" list in Apple Reminders & set as default.")
+            showToast("Created the Meeker list in Apple Reminders.")
         } catch {
             MeekerHaptics.warning()
             showToast("Could not create list: \(error.localizedDescription)")
@@ -10183,6 +10514,7 @@ final class MeekerAppModel {
         title: String,
         notes: String,
         dueDate: String?,
+        dueTime: String?? = nil,
         priority: ActionPriority,
         listId: String?
     ) async {
@@ -10191,9 +10523,10 @@ final class MeekerAppModel {
                 id: reminder.id,
                 title: title,
                 notes: notes,
-                dueDate: .some(dueDate),
+                dueDate: dueDate == reminder.dueDate ? nil : .some(dueDate),
+                dueTime: dueTime,
                 priority: priority,
-                listId: listId
+                listId: listId == reminder.listId ? nil : listId
             )
             await refreshAppleReminders(promptIfNeeded: false, force: true)
             MeekerHaptics.actionApproved()
@@ -10228,8 +10561,9 @@ final class MeekerAppModel {
 
     func snoozeAppleReminderToNextMonday(_ reminder: AppleReminderItem) async {
         let cal = Calendar.current
-        let today = cal.startOfDay(for: Date())
-        let weekday = cal.component(.weekday, from: today)
+        let now = Date()
+        let base = max(now, reminder.dueDate.flatMap(DateFormatting.parseISO) ?? now)
+        let weekday = cal.component(.weekday, from: base)
         let daysUntilMonday = ((9 - weekday) % 7 == 0) ? 7 : ((9 - weekday) % 7)
         await snoozeAppleReminder(reminder, byDays: daysUntilMonday)
     }
@@ -10332,23 +10666,10 @@ final class MeekerAppModel {
         return out
     }
 
-    private func mergeSessionActionItems(incoming: [ActionItem]) {
+    private func mergeSessionActionItems(incoming: [ActionItem], editing: Bool) {
+        let previous = actionItems.filter { $0.sessionId == activeSessionId }
         let otherSessions = actionItems.filter { $0.sessionId != activeSessionId }
-        let currentSession = actionItems.filter { $0.sessionId == activeSessionId }
-        var mergedCurrent = PlanMerger.merge(incoming: incoming, previous: currentSession)
-        // Preserve any in-progress cloud studio job whose status is still `.pending`
-        // so streaming provisional `plan` frames never drop or duplicate it.
-        for activeJob in currentSession where activeJob.status == .pending && activeJob.isAnyBackgroundJobActive {
-            if let idx = mergedCurrent.firstIndex(where: {
-                $0.id == activeJob.id
-                    || ($0.kind == activeJob.kind && $0.requestedArtifact == activeJob.requestedArtifact && PlanMerger.isSameItem($0, activeJob))
-            }) {
-                mergedCurrent[idx] = activeJob
-            } else {
-                mergedCurrent.append(activeJob)
-            }
-        }
-        actionItems = mergedCurrent + otherSessions
+        actionItems = CaptureExchange.merge(incoming: incoming, previous: previous, editing: editing) + otherSessions
         lastActionsETag = nil
     }
 
@@ -10372,7 +10693,7 @@ final class MeekerAppModel {
         var record = MeekerSession(
             id: activeSessionId,
             userId: cloudSettings.userId,
-            title: existing?.memoryEditedAt == nil ? title : (existing?.title ?? title),
+            title: rawText.isEmpty ? "Unsent message" : (existing?.rawText.isEmpty == false ? existing?.title ?? title : title),
             rawText: rawText,
             correctedText: validCorrected,
             liveSummary: liveSummary,
@@ -10384,6 +10705,9 @@ final class MeekerAppModel {
         )
         record.memoryEditedAt = existing?.memoryEditedAt
         record.pendingMemorySync = existing?.pendingMemorySync
+        record.composerDraft = captureDraft.isEmpty ? nil : captureDraft
+        let answers = captureAnswers.filter { rawText.contains($0.key) }
+        record.captureAnswers = answers.isEmpty ? nil : answers
         if let idx = sessions.firstIndex(where: { $0.id == activeSessionId }) {
             sessions[idx] = record
         } else {
@@ -10396,13 +10720,11 @@ final class MeekerAppModel {
         let greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening"
         let active = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
         let pending = active.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }
-        let upcoming = active.filter { $0.kind == .calendarEvent }.sorted { ($0.start ?? "") < ($1.start ?? "") }
-        let tasks = active.filter { $0.kind == .task && $0.status != .completed }.sorted { ($0.dueDate ?? "9999") < ($1.dueDate ?? "9999") }
+        let upcoming = active.filter { $0.kind == .calendarEvent && $0.status == .scheduled }.sorted { ($0.start ?? "") < ($1.start ?? "") }
+        let tasks = active.filter { $0.kind == .task && $0.status == .created }.sorted { ($0.dueDate ?? "9999") < ($1.dueDate ?? "9999") }
 
         let headline: String
-        if !pending.isEmpty {
-            headline = "\(pending.count) captured item\(pending.count == 1 ? "" : "s") ready to approve"
-        } else if let next = upcoming.first {
+        if let next = upcoming.first {
             headline = "Up next: \(next.title)"
         } else if !tasks.isEmpty {
             headline = "\(tasks.count) focus task\(tasks.count == 1 ? "" : "s") on deck"
@@ -10414,7 +10736,7 @@ final class MeekerAppModel {
         dailyBriefing = DailyBriefing(
             greeting: greeting,
             headline: headline,
-            focusBullets: bullets.isEmpty ? ["Start a voice dump to extract events, tasks, and answers."] : bullets,
+            focusBullets: bullets.isEmpty ? ["Your day is open."] : bullets,
             conflicts: [],
             upcomingEvents: Array(upcoming.prefix(5)),
             priorityTasks: Array(tasks.prefix(5)),
@@ -10596,6 +10918,7 @@ final class MeekerAppModel {
         lastActionsETag = nil
         whitePaperReports[res.report.id] = res.report
         persistAndReloadWidgets()
+        loadSessionIntoCapture(res.session)
         return res
     }
 

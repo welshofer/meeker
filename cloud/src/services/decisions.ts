@@ -169,11 +169,11 @@ export async function evaluateSlideThumbnailsWithDecisions(
     const t0 = Date.now();
     const fixCriteria: Record<string, string> = {
       clean: "The slide looks clean and balanced with no text overflow, element collision, or cramped overlap.",
-      shrink_title: "The main slide title or hero headline overflows its region, wraps excessively, or touches the divider or content below.",
-      shrink_body_text: "Body bullets, card descriptions, KPI figures, chevrons, or callout text overflow their card/container or press into nearby shapes.",
-      tighten_spacing: "Vertical spacing between lines or bullets pushes the bottom text too close to a callout bar or the slide footer.",
+      shrink_title: "The main slide title or hero headline overflows its region, wraps excessively, or touches the content below.",
+      shrink_body_text: "Evidence, metrics, dates or captions overflow their column or run into other content.",
+      tighten_spacing: "Vertical spacing between lines or bullets pushes the bottom text too close to a takeaway or the slide footer.",
       ...(thumb.hasTable
-        ? { shrink_table_text: "A comparison table is overcrowded, wraps awkwardly, or pushes vertically into the callout bar or slide footer." }
+        ? { shrink_table_text: "A comparison table is overcrowded, wraps awkwardly, or pushes vertically into the takeaway or slide footer." }
         : {}),
     };
 
@@ -182,7 +182,7 @@ export async function evaluateSlideThumbnailsWithDecisions(
       input: [
         {
           type: "text",
-          text: `Rendered 16:9 executive Google Slide (${thumb.layout} layout). Inspect typography fit, card boundaries, margins, alignment, visual cropping, and legibility.`,
+          text: `Rendered 16:9 executive Google Slide (${thumb.layout} layout). Inspect type size, column alignment, row spacing, image cropping and legibility. Allow open space between groups.`,
         },
         {
           type: "image",
@@ -194,18 +194,18 @@ export async function evaluateSlideThumbnailsWithDecisions(
       questions: {
         has_text_overflow: {
           type: "noul",
-          instructions: "Does any text visibly overflow outside its card, shape, pill, chevron, or table cell boundary on this slide?",
+          instructions: "Does any text visibly overflow beyond its column, table cell or slide margin on this slide?",
           criteria: {
-            true_description: "Letters, words, or lines spill past a card/box edge, get visibly clipped, or run outside their container.",
-            false_description: "All text stays cleanly contained inside its card, box, pill, and slide margins.",
+            true_description: "Letters, words, or lines are visibly clipped or run into adjacent rows or columns.",
+            false_description: "All text stays legible inside the slide margins and within its column or cell.",
           },
         },
         has_element_collision: {
           type: "noul",
-          instructions: "Does any text visibly overlap or collide with another text block, divider rule, chart/image, badge, or the bottom slide footer?",
+          instructions: "Does any text visibly overlap or collide with another text block, chart, image or footer?",
           criteria: {
             true_description: "Two elements touch or overlap visually, or text crashes into the footer or accent rule.",
-            false_description: "Clear breathing space separates every title, card, bullet list, visual, and footer.",
+            false_description: "Clear breathing space separates headings, body text, figures and the footer.",
           },
         },
         has_visual_crop_issue: {
@@ -221,7 +221,7 @@ export async function evaluateSlideThumbnailsWithDecisions(
           instructions: "Is any text or label genuinely difficult to read due to low foreground-to-background color contrast?",
           criteria: {
             true_description: "Light text on a light background or dark text on a dark background makes labels hard to read.",
-            false_description: "All titles, body copy, badges, and footer labels have clear, legible contrast.",
+            false_description: "All titles, body copy, chart labels and footers have clear, legible contrast.",
           },
         },
         recommended_fix: {
@@ -234,7 +234,7 @@ export async function evaluateSlideThumbnailsWithDecisions(
           instructions: "Rate the overall executive boardroom visual polish and layout cleanliness of this slide.",
           criteria: [
             "Unusable: severe text overlap, clipped content, or unreadable contrast.",
-            "Poor: clear text overflow outside a card or visible collision with footer/divider.",
+            "Poor: visible overflow or a collision with another row, column or footer.",
             "Fair: minor crowding, tight margins, or awkward wrapping that would benefit from shrinking text.",
             "Good: clean, well-aligned executive slide with readable hierarchy.",
             "Boardroom ready: crisp typography, generous whitespace, balanced layout, zero defects.",

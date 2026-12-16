@@ -1,0 +1,240 @@
+import XCTest
+
+@MainActor
+final class LiveCameraRotationTests: XCTestCase {
+    func testRotationKeepsPreviewAndVoiceControlsResponsive() throws {
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let originalOrientation = device.orientation
+        defer { device.orientation = originalOrientation }
+        device.orientation = .portrait
+
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--live-camera-fixture"]
+        app.launch()
+        let live = app.buttons["capture.send"]
+        XCTAssertTrue(live.waitForExistence(timeout: 10))
+        XCTAssertTrue(live.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        live.tap()
+        let preview = app.otherElements["live.preview"].firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        let identity = try XCTUnwrap(preview.value as? String)
+        let portraitSize = preview.frame.size
+
+        for orientation in [UIDeviceOrientation.landscapeLeft, .portrait, .landscapeRight, .portrait] {
+            let start = ContinuousClock.now
+            device.orientation = orientation
+            // Force a compact ↔ split layout change even if the simulator keeps its window size.
+            app.buttons["Resize preview"].tap()
+            let button = app.buttons[orientation.isLandscape ? "Mute" : "Unmute"]
+            XCTAssertTrue(button.waitForExistence(timeout: 5))
+            button.tap()
+            XCTAssertTrue(app.buttons[orientation.isLandscape ? "Unmute" : "Mute"].waitForExistence(timeout: 5))
+            XCTAssertLessThan(start.duration(to: .now), .seconds(10))
+            XCTAssertEqual(device.orientation, orientation)
+            XCTAssertEqual(app.staticTexts["Conversation"].exists, orientation.isLandscape)
+            if orientation.isLandscape {
+                XCTAssertNotEqual(preview.frame.size, portraitSize)
+            } else {
+                XCTAssertEqual(preview.frame.size, portraitSize)
+            }
+            XCTAssertEqual(preview.value as? String, identity)
+            XCTAssertFalse(preview.frame.isEmpty)
+            XCTAssertTrue(app.buttons["Flip camera"].exists)
+        }
+
+        app.buttons["Turn off camera"].tap()
+        XCTAssertTrue(app.buttons["Turn on camera and share video"].waitForExistence(timeout: 5))
+        XCTAssertFalse(preview.exists)
+        app.buttons["End live conversation and return"].tap()
+        XCTAssertTrue(live.waitForExistence(timeout: 5))
+    }
+}
+
+@MainActor
+final class ConversationTests: XCTestCase {
+    private let app = XCUIApplication()
+
+    override func setUp() async throws {
+        continueAfterFailure = false
+        app.launchArguments = ["--ui-testing"]
+        app.launch()
+    }
+
+    private func send(_ message: String) {
+        let composer = app.descendants(matching: .any)["capture.composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        composer.tap()
+        composer.typeText(message)
+        app.buttons["capture.send"].tap()
+    }
+
+    private func snapshot(_ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testInlineDecisions() {
+        send("Remind me to call Maya tomorrow, book a dive today at 2pm, and research kelp recovery.")
+        let add = app.buttons["Add reminder"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Start research"].exists)
+        XCTAssertTrue(app.buttons["Schedule"].exists)
+        snapshot("Inline decisions")
+        add.tap()
+        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
+        app.tabBars.buttons["Today"].tap()
+        XCTAssertTrue(app.staticTexts["Reminders"].waitForExistence(timeout: 5) || app.buttons["Reminders"].exists)
+        XCTAssertFalse(app.buttons["Start research"].exists)
+        XCTAssertFalse(app.buttons["Find time"].exists)
+        snapshot("Today")
+        app.tabBars.buttons["Capture"].tap()
+        XCTAssertTrue(app.buttons["Start research"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Undo"].exists)
+    }
+
+    func testResolveConflict() {
+        send("Schedule site visit tomorrow at 2pm.")
+        XCTAssertTrue(app.buttons["Schedule"].waitForExistence(timeout: 6))
+        app.buttons["Schedule"].tap()
+        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 6))
+        app.buttons["New conversation"].tap()
+        send("Book a dive tomorrow at 2pm.")
+        let find = app.buttons["Find time"]
+        XCTAssertTrue(find.waitForExistence(timeout: 6))
+        find.tap()
+        let suggestion = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Schedule at ")).firstMatch
+        XCTAssertTrue(suggestion.waitForExistence(timeout: 6))
+        snapshot("Conflict")
+        suggestion.tap()
+        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 6))
+        snapshot("Rescheduled")
+    }
+
+    func testCorrectOnePendingEvent() {
+        send("Book a dive tomorrow at 2.")
+        XCTAssertTrue(app.buttons["Schedule"].waitForExistence(timeout: 6))
+        send("Actually, move the dive to 3.")
+        XCTAssertTrue(app.staticTexts["Time updated below."].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons.matching(identifier: "Schedule").count, 1)
+        let newTime = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "3:00")).firstMatch
+        snapshot("Time correction")
+        XCTAssertTrue(newTime.waitForExistence(timeout: 5))
+        app.buttons["Schedule"].tap()
+        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
+        XCTAssertTrue(newTime.exists)
+    }
+
+    func testEditAndResume() {
+        send("Remind me to call Maya tomorrow.")
+        XCTAssertTrue(app.buttons["Edit"].waitForExistence(timeout: 6))
+        app.buttons["Edit"].tap()
+        XCTAssertTrue(app.buttons["Save"].waitForExistence(timeout: 6))
+        snapshot("Edit reminder")
+        let notes = app.descendants(matching: .any)["Notes"].firstMatch
+        notes.tap()
+        notes.typeText("Ask about tide charts")
+        app.buttons["Save"].tap()
+        XCTAssertTrue(app.buttons["Add reminder"].waitForExistence(timeout: 6))
+        app.buttons["New conversation"].tap()
+        app.tabBars.buttons["Memory"].tap()
+        let session = app.buttons["memory.session"].firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 6))
+        snapshot("Conversation archive")
+        session.tap()
+        let resume = app.buttons["Continue in Capture"].firstMatch
+        XCTAssertTrue(resume.waitForExistence(timeout: 6))
+        resume.tap()
+        XCTAssertTrue(app.buttons["Add reminder"].waitForExistence(timeout: 6))
+        app.buttons["Edit"].tap()
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(
+            format: "value == %@", "Ask about tide charts")).firstMatch.waitForExistence(timeout: 5))
+    }
+
+    func testCorrectMemoryFromAnswer() {
+        send("My friend Jo lives in Jordan. Jo grows roses.")
+        app.tabBars.buttons["Memory"].tap()
+        let ask = app.textFields["Ask Memory"].firstMatch
+        XCTAssertTrue(ask.waitForExistence(timeout: 6))
+        ask.tap()
+        ask.typeText("roses\n")
+        let source = app.buttons["memory.session"].firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 6))
+        source.tap()
+
+        let edit = app.buttons["memory.edit"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 6))
+        edit.tap()
+        let replace = app.descendants(matching: .any)["Find and replace"].firstMatch
+        XCTAssertTrue(replace.waitForExistence(timeout: 6))
+        replace.tap()
+        let find = app.textFields["memory.find"]
+        XCTAssertTrue(find.waitForExistence(timeout: 5))
+        find.tap()
+        find.typeText("jo")
+        let replacement = app.textFields["memory.replacement"]
+        replacement.tap()
+        replacement.typeText("June")
+        app.buttons["memory.replace"].tap()
+        let transcript = app.textViews["memory.transcript"]
+        XCTAssertTrue(transcript.waitForExistence(timeout: 5))
+        XCTAssertEqual(transcript.value as? String, "My friend June lives in Jordan. June grows roses.")
+        snapshot("Corrected memory")
+        app.buttons["memory.save"].tap()
+        XCTAssertTrue(edit.waitForExistence(timeout: 6))
+
+        app.navigationBars.buttons.firstMatch.tap()
+        let corrected = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND label CONTAINS %@", "memory.session", "June"
+        )).firstMatch
+        XCTAssertTrue(corrected.waitForExistence(timeout: 6))
+        XCTAssertFalse(corrected.label.contains("Jo "))
+    }
+
+    func testCaptureToolsAndDraft() {
+        let tools = app.buttons["Add to conversation"]
+        XCTAssertTrue(tools.waitForExistence(timeout: 8))
+        tools.tap()
+        XCTAssertTrue(app.buttons["Attach a source"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Photo library"].exists)
+        snapshot("Capture tools")
+        app.buttons["Attach a source"].tap()
+        let cancel = app.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 6))
+        snapshot("Import source")
+        cancel.tap()
+        let composer = app.descendants(matching: .any)["capture.composer"].firstMatch
+        composer.tap()
+        composer.typeText("Unsent note about the tide")
+        app.buttons["New conversation"].tap()
+        app.tabBars.buttons["Memory"].tap()
+        let row = app.buttons["memory.session"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 6))
+        row.tap()
+        let resume = app.buttons["Continue in Capture"].firstMatch
+        XCTAssertTrue(resume.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["memory.edit"].exists)
+        resume.tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 6))
+        XCTAssertEqual(composer.value as? String, "Unsent note about the tide")
+        XCTAssertFalse(app.buttons["Add reminder"].exists)
+    }
+
+    func testAccountAndDestinations() {
+        let profile = app.buttons["capture.settings"]
+        XCTAssertTrue(profile.waitForExistence(timeout: 10))
+        snapshot("Capture")
+        profile.tap()
+        XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
+        snapshot("Settings")
+        app.buttons["Done"].tap()
+        app.tabBars.buttons["Projects"].tap()
+        XCTAssertTrue(app.staticTexts["Projects"].waitForExistence(timeout: 5))
+        snapshot("Projects")
+        app.tabBars.buttons["Memory"].tap()
+        XCTAssertTrue(app.staticTexts["Memory"].waitForExistence(timeout: 5))
+        snapshot("Memory")
+    }
+}

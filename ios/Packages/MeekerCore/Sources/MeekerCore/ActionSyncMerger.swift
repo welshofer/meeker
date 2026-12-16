@@ -458,7 +458,10 @@ public enum ActionSyncMerger {
             if let oldEdit = existing.memoryEditedAt, let edit = remoteSess.memoryEditedAt, edit < oldEdit { continue }
             let corrected = (remoteSess.memoryEditedAt ?? "") > (existing.memoryEditedAt ?? "")
             if corrected || isNewer(remoteSess.updatedAt, than: existing.updatedAt) {
-                byId[remoteSess.id] = remoteSess
+                var updated = remoteSess
+                updated.composerDraft = existing.composerDraft
+                if !corrected { updated.captureAnswers = existing.captureAnswers }
+                byId[remoteSess.id] = updated
             }
         }
 

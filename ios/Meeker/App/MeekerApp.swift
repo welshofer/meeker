@@ -68,21 +68,20 @@ struct MeekerApp: App {
             ZStack(alignment: .bottom) {
                 TabView(selection: $model.selectedTab) {
                     CaptureView(model: model)
-                        .tabItem { Label("Capture", systemImage: "mic.fill") }
+                        .tabItem { Label("Capture", systemImage: "waveform") }
                         .tag(AppTab.capture)
 
                     TodayInboxView(model: model)
-                        .tabItem { Label("Today", systemImage: "checklist") }
-                        .badge(model.pendingCount)
+                        .tabItem { Label("Today", systemImage: "calendar") }
                         .tag(AppTab.today)
 
-                    MemoryView(model: model)
-                        .tabItem { Label("Memory", systemImage: "brain.head.profile") }
-                        .tag(AppTab.memory)
+                    ProjectsView(model: model)
+                        .tabItem { Label("Projects", systemImage: "folder") }
+                        .tag(AppTab.projects)
 
-                    SettingsView(model: model)
-                        .tabItem { Label("Settings", systemImage: "slider.horizontal.3") }
-                        .tag(AppTab.settings)
+                    MemoryView(model: model)
+                        .tabItem { Label("Memory", systemImage: "bubble.left.and.bubble.right") }
+                        .tag(AppTab.memory)
                 }
                 .tint(MeekerTheme.amber)
 
@@ -105,13 +104,14 @@ struct MeekerApp: App {
                     }
                     .buttonStyle(.plain)
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 64)
+                    .padding(.bottom, model.selectedTab == .capture ? 146 : 78)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     .accessibilityLabel(toast)
                     .accessibilityHint("Tap to dismiss notification")
                 }
             }
             .environment(model)
+            .tint(MeekerTheme.amber)
             .observeDuoHingePosture()
             .animation(reduceMotion ? nil : .snappy, value: model.toastMessage)
             .task {
@@ -133,10 +133,16 @@ struct MeekerApp: App {
                 }
                 #endif
                 await model.checkCloudHealthAndSync()
+                model.resolveProjectLink()
                 model.startLiveSyncStream()
             }
             .onOpenURL { url in
                 model.handleDeepLink(url)
+            }
+            .sheet(isPresented: $model.showSettings) {
+                SettingsView(model: model)
+                    .environment(model)
+                    .tint(MeekerTheme.amber)
             }
             .sheet(item: $model.deepLinkedResearchItem) { item in
                 ResearchReportSheet(item: item) { depth in

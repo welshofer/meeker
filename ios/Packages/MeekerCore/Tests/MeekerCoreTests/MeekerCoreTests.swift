@@ -96,8 +96,9 @@ struct MeekerCoreTests {
         let approved = store.approveActionLocally(itemId: "act_demo_1", externalId: "evt-99")
         #expect(approved?.status == .scheduled)
 
-        let mode = store.cycleAutonomyMode()
-        #expect(mode == .auto)
+        #expect(snap1.autonomyMode == .manual)
+        #expect(store.cycleAutonomyMode() == .consent)
+        #expect(store.cycleAutonomyMode() == .auto)
 
         let snap2 = store.buildWidgetSnapshot()
         #expect(snap2.pendingApprovalsCount == 2)

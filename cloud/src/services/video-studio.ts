@@ -40,7 +40,7 @@ import type {
   WhitePaperReport,
   WhitePaperVideoStatus,
 } from "../types";
-import { buildResearchPrompt, cleanJsonString, safeSeg, splitTiers } from "../utils/server-utils";
+import { buildResearchPrompt, cleanJsonString, safeSeg, splitTiers, usesOnlyProjectSources } from "../utils/server-utils";
 import { registerStudioJob, STUDIO_RENDER_SEMAPHORE, withRetry } from "../utils/resilience";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import {
@@ -4585,7 +4585,7 @@ async function runVideoPipeline(opts: {
     const dateCtx = getCurrentDateContext();
 
     // Stage 0: Standalone Google-Search-grounded synthesis when starting without an existing paper
-    if (freshResearchQuery && (current.markdown || "").trim().length < 180) {
+    if (!usesOnlyProjectSources(current) && freshResearchQuery && (current.markdown || "").trim().length < 180) {
       if (!(await checkpoint("researching", "Researching verified facts & figures via Google Search...", 12))) {
         return;
       }
@@ -5743,7 +5743,7 @@ export async function startStandaloneVideo(opts: {
   const seedSources = (existing?.sources && existing.sources.length > 0)
     ? existing.sources
     : (linkedItem?.sources || []);
-  const needsResearch = seedMarkdown.trim().length < 180;
+  const needsResearch = !usesOnlyProjectSources(existing) && seedMarkdown.trim().length < 180;
 
   const jobKey = `${userId}::${reportId}::video`;
   const signature = `standalone|${mode}|${aspectRatio}|${narrationFormat}|${burnCaptions}|${style}|${visualThemeId}|${cleanQuery}|${cleanInstructions || ""}`;

@@ -1,1873 +1,1112 @@
+import EventKit
 import MeekerCore
-import QuickLook
 import SwiftUI
+import UIKit
+
+// MARK: - Daily plan
+
+private enum DayPage: Hashable {
+    case brief, schedule, reminders, completed, focus
+}
+
+private enum ReminderScope: Hashable {
+    case today, open, overdue, priority, list(String)
+
+    var identifier: String {
+        switch self {
+        case .today: "today"
+        case .open: "open"
+        case .overdue: "overdue"
+        case .priority: "priority"
+        case .list(let id): id
+        }
+    }
+
+    func title(in lists: [AppleReminderList]) -> String {
+        switch self {
+        case .today: "Today"
+        case .open: "All open"
+        case .priority: "Urgent & high"
+        case .overdue: "Overdue"
+        case .list(let id): lists.first { $0.id == id }?.title ?? "Apple Reminders"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .today: "calendar"
+        case .open: "tray"
+        case .overdue: "clock"
+        case .priority: "flag"
+        case .list: "list.bullet.circle.fill"
+        }
+    }
+
+    func color(in lists: [AppleReminderList]) -> Color {
+        switch self {
+        case .today: MeekerTheme.amber
+        case .open: MeekerTheme.cobalt
+        case .overdue: .red
+        case .priority: MeekerTheme.coral
+        case .list(let id): lists.first { $0.id == id }?.colorHex.map(Color.init(meekerHex:)) ?? .secondary
+        }
+    }
+
+    func includes(_ item: PlanReminder, today: String) -> Bool {
+        switch self {
+        case .today: item.isDue(on: today, includingOverdue: true)
+        case .open: true
+        case .priority: item.priority >= .high
+        case .overdue: item.isOverdue(on: today)
+        case .list(let id): item.listID == id
+        }
+    }
+}
+
+private struct ReminderLabel: View {
+    let row: PlanReminder
+    let today: Date
+    let compact: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Text(row.title).font(.body.weight(.medium))
+                if row.pinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(MeekerTheme.amber) }
+                if row.priority >= .high { Image(systemName: "exclamationmark.2").font(.caption.bold()).foregroundStyle(.red).accessibilityLabel("High priority") }
+            }
+            if !compact && !row.notes.isEmpty { Text(row.notes).font(.subheadline).lineLimit(2).foregroundStyle(.secondary) }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if let date = row.date {
+                    Text(deadline(date)).foregroundStyle(date < today ? Color.red : .secondary)
+                    Text("·")
+                }
+                Text(row.listName)
+            }.font(.footnote).foregroundStyle(.secondary)
+            if !compact && !row.tags.isEmpty {
+                Text(row.tags.map { "#\($0)" }.joined(separator: " ")).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private func deadline(_ date: Date) -> String {
+        let day: String
+        if Calendar.current.isDate(date, inSameDayAs: today) { day = "Today" }
+        else if Calendar.current.isDateInTomorrow(date) { day = "Tomorrow" }
+        else { day = date.formatted(.dateTime.month().day()) }
+        return row.timed ? day + ", " + date.formatted(date: .omitted, time: .shortened) : day
+    }
+}
+
+
+private struct NewPlanItem: Identifiable {
+    let id = UUID()
+    var kind: ActionItemKind = .task
+    var date: Date = .now
+    var listID: String?
+}
 
 struct TodayInboxView: View {
-    enum Bucket: String, CaseIterable, Identifiable {
-        case review = "Review"
-        case tasks = "Tasks"
-        case events = "Schedule"
-        case research = "Research"
-        case done = "Done"
-        var id: String { rawValue }
-
-        var iconName: String {
-            switch self {
-            case .review: return "tray.full"
-            case .tasks: return "checklist"
-            case .events: return "calendar"
-            case .research: return "sparkles"
-            case .done: return "checkmark.seal"
-            }
-        }
-    }
-
-    enum TaskQuickFilter: String, CaseIterable, Identifiable {
-        case all = "All Open"
-        case priority = "Urgent & High"
-        case overdue = "Overdue"
-        var id: String { rawValue }
-    }
-
-    private struct WorkspaceSheetRequest: Identifiable {
-        let id = UUID()
-        let item: ActionItem
-        let initialLaunch: ProjectWorkspaceInitialLaunch
-    }
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var model: MeekerAppModel
-    @State private var bucket: Bucket = .review
-    @State private var taskFilter: TaskQuickFilter = .all
-    @State private var taskSortOrder: TaskSortOrder = .smart
-    @State private var selectedTag: String? = nil
-    @State private var reminderListScope: String = "today"
-    @State private var editingItem: ActionItem?
-    @State private var editingReminder: AppleReminderItem?
-    @State private var searchQuery: String = ""
-    @State private var showingQuickAdd: Bool = false
-    @State private var showImportSourceSheet: Bool = false
-    @State private var openImportSourceAfterQuickAdd: Bool = false
-    @State private var pendingImportedResearchItem: ActionItem?
-    @State private var workspaceSheetRequest: WorkspaceSheetRequest?
-    @State private var isBatchApproving: Bool = false
-    @State private var confirmClearCompleted: Bool = false
-    @State private var refreshingBriefing: Bool = false
-    @State private var showTaskTags: Bool = false
-    @State private var exportedShareURL: URL?
+    @Environment(\.scenePhase) private var phase
+    @State private var path: [DayPage] = []
+    @State private var today = Calendar.current.startOfDay(for: Date())
+    @State private var scheduleDay = Calendar.current.startOfDay(for: Date())
+    @State private var showAllDates = false
+    @State private var reminderSearch = ""
+    @State private var scheduleSearch = ""
+    @State private var completedSearch = ""
+    @State private var selectedScope: ReminderScope?
+    @State private var taskSort: TaskSortOrder = .smart
+    @State private var tag: String?
+    @State private var selectedEvent: CalendarAgendaEvent?
+    @State private var calendarRevision = 0
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var quickAdd: NewPlanItem?
+    @State private var savedPlan: ActionItem?
+    @State private var editing: ActionItem?
+    @State private var editingApple: AppleReminderItem?
+    @State private var afterEdit: (() -> Void)?
+    @State private var conversion: ActionItem?
+    @State private var deleting: ActionItem?
+    @State private var deletingApple: AppleReminderItem?
+    @State private var deleteAfterAppleEdit: AppleReminderItem?
+    @State private var snoozing: [ActionItem] = []
+    @State private var showArchive = false
+    @State private var replacingFocus: ActionItem?
+    @State private var sharedFile: IdentifiableURL?
+    @State private var refreshingBrief = false
 
-    private var visibleActions: [ActionItem] {
-        model.actionItems.filter { $0.status != .dismissed }
+    private var reminders: [ActionItem] {
+        model.actionItems.filter { $0.kind == .task && $0.status == .created }
     }
 
-    /// Unsorted items for a bucket — used for counts, tag extraction, and quick filters without paying sort overhead.
-    private func rawItems(for target: Bucket) -> [ActionItem] {
-        switch target {
-        case .review:
-            return visibleActions.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }
-        case .tasks:
-            return visibleActions.filter { $0.kind == .task && $0.status != .completed && $0.status != .undone }
-        case .events:
-            return visibleActions.filter { $0.kind == .calendarEvent && $0.status != .undone }
-        case .research:
-            return visibleActions.filter { $0.kind == .searchQuery }
-        case .done:
-            // Only show genuinely completed items & scheduled calendar events — never duplicate open `.created` tasks here!
-            return visibleActions.filter {
-                $0.status == .completed || ($0.kind == .calendarEvent && $0.status == .scheduled)
-            }
-        }
+    private var completed: [ActionItem] {
+        model.actionItems.filter { $0.kind == .task && $0.status == .completed }
+            .sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    private func items(for target: Bucket) -> [ActionItem] {
-        switch target {
-        case .tasks:
-            return ActionSyncMerger.sortTasks(rawItems(for: .tasks), by: taskSortOrder)
-        case .events:
-            return rawItems(for: .events).sorted { ($0.start ?? "9999") < ($1.start ?? "9999") }
-        default:
-            return rawItems(for: target)
-        }
+    private var tomorrow: Date {
+        Calendar.current.date(byAdding: .day, value: 1, to: today) ?? today
     }
 
-    private var activeBucketTags: [TagCount] {
-        ActionSyncMerger.extractActiveTags(from: rawItems(for: bucket), limit: 10)
+    private var remindersConnected: Bool {
+        model.preferences.syncAppleReminders && model.appleRemindersAuthorized
     }
 
-    private var filteredItems: [ActionItem] {
-        var scoped = items(for: bucket)
-        if bucket == .tasks {
-            let todayYMD = DateFormatting.ymdString()
-            switch taskFilter {
-            case .all:
-                break
-            case .priority:
-                scoped = scoped.filter { $0.effectivePriority >= .high }
-            case .overdue:
-                scoped = scoped.filter { item in
-                    guard let due = item.dueDate, due.count >= 10 else { return false }
-                    return String(due.prefix(10)) < todayYMD
-                }
-            }
-        }
-        if let selectedTag {
-            scoped = scoped.filter { item in
-                (item.tags ?? []).contains { $0.lowercased() == selectedTag }
-            }
-        }
-        return ActionSyncMerger.filterActions(scoped, query: searchQuery)
+    private var planReminders: [PlanReminder] {
+        PlanReminder.open(actions: model.actionItems, apple: remindersConnected ? model.appleReminders : [])
     }
 
-    private var filteredAppleReminders: [AppleReminderItem] {
-        guard bucket == .tasks,
-              model.preferences.syncAppleReminders,
-              model.preferences.showAppleRemindersInToday,
-              model.appleRemindersAuthorized else { return [] }
-        let todayYMD = DateFormatting.ymdString()
-        var scoped = model.unlinkedAppleReminders
-        switch reminderListScope {
-        case "today":
-            scoped = scoped.filter { MeekerAppModel.isTodayAppleReminder($0, todayYMD: todayYMD) }
-        case "all":
-            break
-        default:
-            scoped = scoped.filter { $0.listId == reminderListScope }
-        }
-        switch taskFilter {
-        case .all:
-            break
-        case .priority:
-            scoped = scoped.filter { $0.priority >= .high }
-        case .overdue:
-            scoped = scoped.filter { r in
-                guard let due = r.dueDate, due.count >= 10 else { return false }
-                return String(due.prefix(10)) < todayYMD
-            }
-        }
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !q.isEmpty {
-            let terms = q.split(whereSeparator: \.isWhitespace).map(String.init)
-            scoped = scoped.filter { r in
-                let hay = "\(r.title) \(r.notes) \(r.listName) \(r.dueDate ?? "")".lowercased()
-                return terms.allSatisfy { hay.contains($0) }
-            }
-        }
-        return scoped
+    private var dayPlanReminders: [PlanReminder] {
+        let rows = model.preferences.showAppleRemindersInToday ? planReminders : PlanReminder.open(actions: model.actionItems, apple: [])
+        return PlanReminder.sorted(rows, by: .dueDate)
     }
 
-    private var todayAppleRemindersCount: Int {
-        guard model.preferences.syncAppleReminders,
-              model.preferences.showAppleRemindersInToday,
-              model.appleRemindersAuthorized else { return 0 }
-        let todayYMD = DateFormatting.ymdString()
-        return model.unlinkedAppleReminders.filter { MeekerAppModel.isTodayAppleReminder($0, todayYMD: todayYMD) }.count
-    }
-
-    private func badgeCount(for target: Bucket) -> Int {
-        if target == .tasks {
-            return rawItems(for: .tasks).count + todayAppleRemindersCount
+    private var reminderScope: ReminderScope {
+        if let selectedScope {
+            if case .list(let id) = selectedScope,
+               !remindersConnected || !model.appleReminderLists.contains(where: { $0.id == id }) { return .today }
+            return selectedScope
         }
-        return rawItems(for: target).count
+        let value = model.defaultReminderScope
+        return remindersConnected && value != ReminderDay.todayScope ? .list(value) : .today
     }
 
-    private var reminderScopeLabel: String {
-        switch reminderListScope {
-        case "today": return "Today"
-        case "all": return "All Lists"
-        default:
-            return model.appleReminderLists.first(where: { $0.id == reminderListScope })?.title ?? "List"
+    private var openReminders: [ActionItem] {
+        ActionSyncMerger.sortTasks(reminders, by: .smart)
+    }
+
+    // The stored brief may predate a change of approval state, including a pending
+    // suggestion. Only use its suggestions when they refer to confirmed work.
+    private func briefing(for plan: DaySchedule, due: [PlanReminder]) -> DailyBriefing {
+        let todaysEvents = plan.events.map(\.item)
+        let confirmed = todaysEvents + openReminders
+        let titles = Set(confirmed.map(\.title))
+        var result = model.dailyBriefing ?? DailyBriefing()
+        result.pendingApprovalsCount = 0
+        result.priorityTasks = Array(openReminders.prefix(5))
+        result.upcomingEvents = todaysEvents
+        result.conflicts = result.conflicts.filter { titles.contains($0.proposedTitle) }
+        let remaining = plan.events.filter { ($0.end ?? .distantPast) > .now }
+        let connected = model.preferences.syncAppleCalendar && EventKitBridge.hasCalendarAuthorization
+        result.headline = remaining.isEmpty ? (connected ? "No more events today" : "No more Meeker events today") :
+            "\(remaining.count) event\(remaining.count == 1 ? "" : "s") left today"
+        let suggestions = result.focusBullets.filter { text in
+            titles.contains { !$0.isEmpty && text.localizedCaseInsensitiveContains($0) }
+                && !text.localizedCaseInsensitiveContains("approv")
+                && !text.localizedCaseInsensitiveContains("research")
         }
-    }
-
-    private var taskProgressStats: (completed: Int, total: Int, fraction: Double) {
-        let activeTasks = visibleActions.filter { $0.kind == .task && $0.status != .undone }
-        let completed = activeTasks.filter { $0.status == .completed }.count
-        let total = activeTasks.count
-        let frac = total > 0 ? Double(completed) / Double(total) : 0
-        return (completed, total, frac)
+        let nextEvents = remaining.prefix(2).map { event in
+            let time = event.item.allDay == true ? "All day" : event.start?.formatted(date: .omitted, time: .shortened)
+            return [event.item.title, time].compactMap { $0 }.joined(separator: ", ")
+        }
+        let nextTasks = due.prefix(2).map(\.title)
+        let highlights = nextEvents + nextTasks
+        result.focusBullets = highlights + suggestions.filter { !highlights.contains($0) }.prefix(max(0, 4 - highlights.count))
+        return result
     }
 
     var body: some View {
-        NavigationStack {
-            DuoSplitContainer(primaryRatio: 0.40, minSplitWidth: 640) {
-                // Left Pane — Executive Briefing & Bucket Rail
-                ScrollView {
-                    VStack(spacing: 14) {
-                        GuestSyncBanner(model: model, compactContext: "tasks, schedule, and research library")
-                        briefingHeroCard
-                        if let focus = model.activeFocusSession {
-                            focusTimerBanner(focus)
-                        }
-                        duoBucketRail
-
-                        if bucket == .tasks {
-                            overdueRescueBar
-                        }
-                        if bucket == .research && !filteredItems.isEmpty {
-                            researchLibraryBar
-                        }
-                        if bucket == .done {
-                            clearCompletedBar
-                        }
-                    }
-                    .padding(.leading, 16)
-                    .padding(.trailing, 8)
-                    .padding(.top, 8)
-                    .padding(.bottom, 28)
-                }
+        NavigationStack(path: $path) {
+            DuoSplitContainer(primaryRatio: 0.50, minSplitWidth: 720) {
+                homeColumn { todaySchedule(detailed: false) }
             } secondary: {
-                // Right Pane — Active Bucket Workspace
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        duoBucketHeader
-
-                        recentArtifactsShelfSection
-
-                        if bucket == .review && !filteredItems.isEmpty {
-                            batchApproveBar
-                        }
-
-                        if bucket == .tasks {
-                            taskFilterStrip
-                        }
-
-                        if !activeBucketTags.isEmpty && (bucket != .tasks || showTaskTags || selectedTag != nil) {
-                            tagFilterStrip
-                        }
-
-                        bucketContentList
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 8)
-                    .padding(.trailing, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 28)
-                }
+                homeColumn { todayReminders }
             } compact: {
-                ScrollView {
-                    VStack(spacing: 16) {
-                        GuestSyncBanner(model: model, compactContext: "tasks, schedule, and research library")
-                        briefingHeroCard
-                        if let focus = model.activeFocusSession {
-                            focusTimerBanner(focus)
-                        }
-                        bucketPicker
-
-                        recentArtifactsShelfSection
-
-                        if bucket == .review && !filteredItems.isEmpty {
-                            batchApproveBar
-                        }
-
-                        if bucket == .tasks {
-                            taskFilterStrip
-                            overdueRescueBar
-                        }
-
-                        if !activeBucketTags.isEmpty && (bucket != .tasks || showTaskTags || selectedTag != nil) {
-                            tagFilterStrip
-                        }
-
-                        if bucket == .done {
-                            clearCompletedBar
-                        }
-
-                        if bucket == .research && !filteredItems.isEmpty {
-                            researchLibraryBar
-                        }
-
-                        bucketContentList
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 32)
-                }
+                homeColumn { todaySchedule(detailed: false); Divider(); todayReminders }
             }
             .background(MeekerTheme.groupedBackground)
-            .navigationTitle("Today")
-            .onChange(of: model.requestedTodayBucket, initial: true) { _, requested in
-                guard let requested else { return }
-                switch requested {
-                case "review": bucket = .review
-                case "tasks": bucket = .tasks
-                case "events", "schedule": bucket = .events
-                case "research": bucket = .research
-                case "done": bucket = .done
-                default: break
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(for: DayPage.self) { page in
+                destination(page)
+                    .background(MeekerTheme.groupedBackground)
+                    .toolbar(.visible, for: .navigationBar)
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+        .sheet(item: $quickAdd, onDismiss: finishPlanChange) { request in
+            PlanComposer(model: model, request: request) { savedPlan = $0 }
+        }
+        .sheet(item: $editing, onDismiss: {
+            let followUp = afterEdit
+            afterEdit = nil
+            followUp?()
+        }) { item in
+            EditActionSheet(item: item, onSave: { edited in
+                model.saveEditedAction(edited)
+                savedPlan = edited
+                afterEdit = finishPlanChange
+            }, onDelete: {
+                afterEdit = { deleting = item }
+            }, extraActions: AnyView(itemActions(item, inEditor: true)))
+        }
+        .sheet(item: $conversion, onDismiss: finishPlanChange) { item in
+            ConversionSheet(item: item) { start, end in
+                savedPlan = newProposal(from: item) {
+                    model.convertActionKind(item, startingAt: start, endingAt: end)
                 }
-                model.requestedTodayBucket = nil
             }
-            .searchable(text: $searchQuery, prompt: "Search tasks, events, research")
-            .refreshable {
-                await model.checkCloudHealthAndSync(forceIfInFlight: true)
-                await model.refreshAppleReminders(promptIfNeeded: false, force: true)
+        }
+        .sheet(item: $editingApple, onDismiss: {
+            deletingApple = deleteAfterAppleEdit
+            deleteAfterAppleEdit = nil
+        }) { reminder in
+            EditAppleReminderSheet(reminder: reminder, lists: model.appleReminderLists) { title, notes, due, time, priority, list in
+                Task {
+                    await model.updateAppleReminder(reminder, title: title, notes: notes, dueDate: due, dueTime: .some(time), priority: priority, listId: list)
+                }
+            } onDelete: {
+                deleteAfterAppleEdit = reminder
             }
-            .task {
-                await model.refreshAppleReminders(promptIfNeeded: false)
+        }
+        .sheet(item: $selectedEvent) { CalendarEventDetails(event: $0) }
+        .sheet(item: $sharedFile) { PDFActivityShareSheet(url: $0.url) }
+        .confirmationDialog("Delete \(deleting?.title ?? "item")?", isPresented: isShowing($deleting), titleVisibility: .visible, presenting: deleting) { item in
+            Button("Delete", role: .destructive) { model.dismissAction(item) }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            if item.appleEventId != nil {
+                Text("This also removes “\(item.title)” from \(item.kind == .task ? "Apple Reminders" : "Apple Calendar").")
             }
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        MeekerHaptics.lightTap()
-                        showImportSourceSheet = true
-                    } label: {
-                        Image(systemName: "doc.badge.plus")
-                            .foregroundStyle(MeekerTheme.cobalt)
-                    }
-                    .accessibilityLabel("Import Source")
-                    .help("Import Source")
+        }
+        .confirmationDialog("Delete “\(deletingApple?.title ?? "")” from Apple Reminders?", isPresented: isShowing($deletingApple), titleVisibility: .visible, presenting: deletingApple) { reminder in
+            Button("Delete reminder", role: .destructive) { Task { await model.deleteAppleReminder(reminder) } }
+        }
+        .confirmationDialog("Archive \(completed.count) completed reminder\(completed.count == 1 ? "" : "s")?", isPresented: $showArchive, titleVisibility: .visible) {
+            Button("Archive", role: .destructive) { _ = model.archiveCompletedTasks() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Your calendar, projects and conversations will stay as they are.")
+        }
+        .confirmationDialog("Snooze \(snoozing.count) reminder\(snoozing.count == 1 ? "" : "s")?", isPresented: Binding(
+            get: { !snoozing.isEmpty }, set: { if !$0 { snoozing = [] } }
+        ), titleVisibility: .visible, presenting: snoozing) { selected in
+            Button("By one day") { snoozeSelected(selected, days: 1) }
+            Button("By 3 days") { snoozeSelected(selected, days: 3) }
+            Button("Next Monday") { snoozeSelected(selected, days: nil) }
+        } message: { selected in
+            Text(selected.map(\.title).joined(separator: ", "))
+        }
+        .confirmationDialog("End the current focus session?", isPresented: isShowing($replacingFocus), titleVisibility: .visible, presenting: replacingFocus) { item in
+            Button("Start a new session") { beginFocus(item) }
+        }
+        .onChange(of: model.requestedTodayBucket, initial: true) { _, value in
+            guard let value else { return }
+            model.requestedTodayBucket = nil
+            navigate(value)
+        }
+        .onChange(of: phase) { _, newPhase in
+            if newPhase == .active {
+                refreshDate()
+                Task { await model.refreshAppleReminders(promptIfNeeded: false) }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshDate() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in refreshDate() }
+        .task { await model.refreshAppleReminders(promptIfNeeded: false) }
+    }
 
-                    Button {
-                        showingQuickAdd = true
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .foregroundStyle(MeekerTheme.amber)
-                    }
-                    .accessibilityLabel("Quick add item")
-                }
+    // A second conflict check runs at approval, after the server create request.
+    // Use the actual saved item and finish dismissal before changing tabs.
+    private func finishPlanChange() {
+        guard let savedPlan else { return }
+        self.savedPlan = nil
+        let item = model.actionItems.first(where: { $0.id == savedPlan.id }) ?? savedPlan
+        if item.status == .pending || item.status == .failed {
+            model.reviewInCapture(item)
+        } else if item.status == .scheduled, path.last == .schedule, !showAllDates,
+                  let start = item.start.flatMap(DateFormatting.parseISO) {
+            scheduleDay = Calendar.current.startOfDay(for: start)
+        }
+    }
+
+    private func refreshDate() {
+        let current = Calendar.current.startOfDay(for: Date())
+        if Calendar.current.isDate(scheduleDay, inSameDayAs: today) { scheduleDay = current }
+        today = current
+        calendarRevision += 1
+    }
+
+    private func navigate(_ link: String) {
+        if link.hasPrefix("item:") {
+            let id = String(link.dropFirst(5))
+            guard let item = model.actionItems.first(where: { $0.id == id && $0.status != .dismissed }) else {
+                model.showToast("This item is no longer available.")
+                return
             }
-            .confirmationDialog(
-                "Archive Completed Tasks?",
-                isPresented: $confirmClearCompleted,
-                titleVisibility: .visible
-            ) {
-                Button("Archive Completed", role: .destructive) {
-                    _ = model.archiveCompletedTasks()
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Completed tasks will be cleared from the Done bucket. Your archived voice sessions in Memory remain untouched.")
+            guard item.status.isDone else { model.reviewInCapture(item); return }
+            if item.kind == .calendarEvent {
+                scheduleDay = Calendar.current.startOfDay(for: item.start.flatMap(DateFormatting.parseISO) ?? today)
+                showAllDates = false
+                scheduleSearch = ""
+                path = [.schedule]
+            } else {
+                path = item.status == .completed ? [.reminders, .completed] : [.reminders]
+                resetFilters()
             }
-            .sheet(item: $editingItem) { item in
-                EditActionSheet(item: item, onSave: { edited in
-                    model.saveEditedAction(edited)
-                }, onDelete: {
-                    model.dismissAction(item)
-                })
-            }
-            .sheet(item: $editingReminder) { reminder in
-                EditAppleReminderSheet(
-                    reminder: reminder,
-                    lists: model.appleReminderLists,
-                    onSave: { title, notes, dueDate, priority, listId in
-                        Task {
-                            await model.updateAppleReminder(
-                                reminder,
-                                title: title,
-                                notes: notes,
-                                dueDate: dueDate,
-                                priority: priority,
-                                listId: listId
-                            )
+            editing = item
+            return
+        }
+        switch link {
+        case "tasks", "reminders": resetFilters(); path = [.reminders]
+        case "events", "schedule": scheduleDay = today; showAllDates = false; scheduleSearch = ""; path = [.schedule]
+        case "done": path = [.reminders, .completed]
+        case "brief", "briefing": path = [.brief]
+        default: path = []
+        }
+    }
+
+    private func resetFilters() {
+        reminderSearch = ""
+        selectedScope = nil
+        tag = nil
+    }
+
+    private func refresh() async {
+        calendarRevision += 1
+        await model.checkCloudHealthAndSync(forceIfInFlight: true)
+        await model.refreshAppleReminders(promptIfNeeded: false, force: true)
+    }
+
+    private func homeColumn<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20, content: content)
+                .padding(.horizontal, 18)
+                // iPad's floating tab bar sits above the hidden navigation bar.
+                .padding(.top, horizontalSizeClass == .regular ? 62 : 10)
+                .padding(.bottom, 30)
+        }
+        .refreshable { await refresh() }
+    }
+
+    private func todaySchedule(detailed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if !detailed { PlanHeading("Today", date: today) { quickAdd = NewPlanItem() } }
+            ScheduleWindow(model: model, day: today, revision: calendarRevision) { rows, loading, notice in
+                let plan = DaySchedule(day: today, events: rows)
+                let key = DateFormatting.ymdString(today)
+                let due = dayPlanReminders.filter { $0.isDue(on: key, includingOverdue: true) }
+                let brief = briefing(for: plan, due: due)
+                let local = plan.events.contains { $0.isNative || $0.calendarName != nil } || due.contains { $0.listID != nil }
+                BriefPlayback(model: model, brief: brief, deviceOnly: local, open: detailed ? nil : { path.append(.brief) })
+                    .disabled(loading)
+                if detailed && !loading { briefHighlights(brief) }
+                activeFocus
+                Divider()
+                sectionLink("Schedule", .schedule)
+                notice
+                if loading { ProgressView("Loading calendar…") }
+                else if plan.events.isEmpty { emptyAgenda(day: today) }
+                else {
+                    DayTimeline(plan: plan)
+                    TimelineView(.everyMinute) { context in
+                        if let next = plan.events.first(where: { event in
+                            guard event.item.allDay != true, let start = event.start else { return false }
+                            return start > context.date && start.timeIntervalSince(context.date) <= 3600
+                        }), let date = next.start {
+                            Button { openEvent(next) } label: {
+                                Label("\(next.item.title) starts in \(date, style: .relative)", systemImage: "clock")
+                                    .font(.subheadline.weight(.medium)).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                    .padding(.horizontal, 14).background(MeekerTheme.sage.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                            }.buttonStyle(.plain)
                         }
-                    },
-                    onDelete: {
-                        Task { await model.deleteAppleReminder(reminder) }
                     }
-                )
-            }
-            .sheet(item: Binding(
-                get: { exportedShareURL.map { IdentifiableURL(url: $0) } },
-                set: { if $0 == nil { exportedShareURL = nil } }
-            )) { identifiable in
-                PDFActivityShareSheet(url: identifiable.url)
-            }
-            .sheet(isPresented: $showImportSourceSheet, onDismiss: {
-                if let imported = pendingImportedResearchItem {
-                    pendingImportedResearchItem = nil
-                    openWorkspace(for: imported, initialLaunch: .defaultTab)
-                }
-            }) {
-                ImportSourceSheet(
-                    model: model,
-                    onImportedNewItem: { newItem in
-                        bucket = .research
-                        pendingImportedResearchItem = newItem
-                        showImportSourceSheet = false
-                    }
-                )
-            }
-            .sheet(item: $workspaceSheetRequest) { req in
-                ResearchReportSheet(item: req.item, initialLaunch: req.initialLaunch) { depth in
-                    await model.rerunResearch(req.item, depth: depth)
-                }
-                .environment(model)
-            }
-            .sheet(isPresented: $showingQuickAdd, onDismiss: {
-                if openImportSourceAfterQuickAdd {
-                    openImportSourceAfterQuickAdd = false
-                    showImportSourceSheet = true
-                }
-            }) {
-                QuickAddActionSheet(
-                    initialKind: bucket == .research ? .searchQuery : (bucket == .events ? .calendarEvent : .task),
-                    reminderLists: model.appleRemindersAuthorized ? model.appleReminderLists : [],
-                    defaultReminderListId: (reminderListScope != "today" && reminderListScope != "all") ? reminderListScope : nil,
-                    defaultInfographicOrientation: model.preferences.defaultInfographicOrientation,
-                    defaultVideoMode: model.preferences.defaultVideoMode ?? .explainer,
-                    defaultVideoAspectRatio: model.preferences.defaultVideoAspectRatio ?? .landscape,
-                    onOpenImportSource: {
-                        openImportSourceAfterQuickAdd = true
-                    }
-                ) { kind, title, notes, dueDate, start, end, allDay, approveNow, priority, tags, directAppleListId, researchOutput, infographicOrientation, videoMode, videoAspectRatio in
-                    Task {
-                        if kind == .searchQuery && researchOutput == .video {
-                            bucket = .research
-                            do {
-                                let trimmedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
-                                _ = try await model.startStandaloneVideo(
-                                    query: title,
-                                    mode: videoMode,
-                                    aspectRatio: videoAspectRatio,
-                                    burnCaptions: model.preferences.defaultVideoBurnCaptions ?? false,
-                                    visualTheme: model.preferences.defaultVideoThemeId,
-                                    instructions: (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
-                                )
-                            } catch {
-                                model.showToast("Video Overview failed: \(error.localizedDescription)")
-                            }
-                        } else if kind == .searchQuery && researchOutput == .infographic {
-                            bucket = .research
-                            do {
-                                let trimmedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
-                                _ = try await model.startStandaloneInfographic(
-                                    query: title,
-                                    orientation: infographicOrientation,
-                                    instructions: (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
-                                )
-                            } catch {
-                                model.showToast("Infographic failed: \(error.localizedDescription)")
-                            }
-                        } else if kind == .searchQuery && researchOutput == .sheet {
-                            bucket = .research
-                            do {
-                                _ = try await model.startStandaloneGoogleSheet(query: title)
-                            } catch {
-                                model.showToast("Google Sheet failed: \(error.localizedDescription)")
-                            }
-                        } else if kind == .task, let directAppleListId, !directAppleListId.isEmpty {
-                            await model.createAppleReminder(
-                                title: title,
-                                notes: notes ?? "",
-                                dueDate: dueDate,
-                                priority: priority ?? .normal,
-                                listId: directAppleListId
-                            )
-                        } else {
-                            await model.addManualAction(
-                                kind: kind,
-                                title: title,
-                                notes: notes,
-                                dueDate: dueDate,
-                                start: start,
-                                end: end,
-                                allDay: allDay,
-                                approveImmediately: approveNow,
-                                priority: priority,
-                                tags: tags
-                            )
-                        }
+                    ForEach(plan.events) { event in
+                        eventRow(event, day: today, compact: true)
+                        Divider()
                     }
                 }
             }
         }
     }
 
-    private func openWorkspace(for item: ActionItem, initialLaunch: ProjectWorkspaceInitialLaunch) {
-        if case .openArtifact(let artifact) = initialLaunch {
-            model.recordArtifactOpened(artifact)
-        }
-        workspaceSheetRequest = WorkspaceSheetRequest(item: item, initialLaunch: initialLaunch)
-    }
-
-    @ViewBuilder
-    private var recentArtifactsShelfSection: some View {
-        let recentArtifacts = model.recentUnifiedArtifacts(limit: 8)
-        if !recentArtifacts.isEmpty && searchQuery.isEmpty {
-            RecentArtifactsShelfView(
-                artifacts: recentArtifacts,
-                onTapArtifact: { artifact in
-                    model.recordArtifactOpened(artifact)
-                    if let item = model.actionItem(
-                        forReportId: artifact.reportId,
-                        fallbackActionItemId: artifact.actionItemId
-                    ) {
-                        workspaceSheetRequest = WorkspaceSheetRequest(
-                            item: item,
-                            initialLaunch: .openArtifact(artifact)
-                        )
-                    }
-                },
-                loadThumbnail: { reportId, assetId in
-                    await model.loadUnifiedArtifactThumbnail(
-                        reportId: reportId,
-                        assetId: assetId,
-                        inferredFrom: recentArtifacts
-                    )
-                }
-            )
+    private var todayReminders: some View {
+        let all = dayPlanReminders
+        let key = DateFormatting.ymdString(today)
+        let due = all.filter { $0.isDue(on: key, includingOverdue: true) }
+        let tomorrowKey = DateFormatting.ymdString(tomorrow)
+        let next = all.filter { $0.dueDay == tomorrowKey }
+        return VStack(alignment: .leading, spacing: 8) {
+            sectionLink("Reminders", .reminders)
+            dueRows(due, key: key)
+            if !next.isEmpty {
+                Text("Tomorrow").font(.headline).padding(.top, 12)
+                reminderRows(Array(next.prefix(3)), compact: true)
+            }
+            if due.isEmpty && next.isEmpty { Text("Nothing due today.").foregroundStyle(.secondary) }
+            remindersAccess
+            if all.count > due.count {
+                Button("See all reminders") { resetFilters(); selectedScope = .open; path.append(.reminders) }
+                    .frame(minHeight: 44)
+            }
+            Button { quickAdd = NewPlanItem() } label: {
+                Label("Add reminder", systemImage: "plus").frame(minHeight: 44)
+            }
         }
     }
 
-    @ViewBuilder
-    private var bucketContentList: some View {
-        let displayedReminders = filteredAppleReminders
-        if filteredItems.isEmpty && displayedReminders.isEmpty {
-            ContentUnavailableView(
-                searchQuery.isEmpty ? emptyTitle : "No matching items",
-                systemImage: searchQuery.isEmpty ? emptyIcon : "magnifyingglass",
-                description: Text(searchQuery.isEmpty ? "Captured thoughts from your Voice Studio, Siri, or Widgets appear here." : "Try a different keyword or switch buckets.")
-            )
-            .frame(maxWidth: .infinity)
-            .padding(.top, 24)
-        } else if bucket == .events {
-            let sections = ScheduleConflictEngine.groupAgendaByDay(events: filteredItems)
+    private func dayReminders(_ day: Date) -> some View {
+        let key = DateFormatting.ymdString(day)
+        let current = Calendar.current.isDate(day, inSameDayAs: today)
+        let due = dayPlanReminders.filter { $0.isDue(on: key, includingOverdue: current) }
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Label("\(filteredItems.count) scheduled event\(filteredItems.count == 1 ? "" : "s")", systemImage: "calendar")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                Text("Reminders").font(.title2.bold())
+                Text("\(due.count)").foregroundStyle(.secondary).font(.title3)
                 Spacer()
-                Button {
-                    MeekerHaptics.lightTap()
-                    if let url = try? ICSExporter.writeTemporaryICSFile(events: filteredItems, filenameStem: "Meeker-Schedule") {
-                        exportedShareURL = url
-                    }
-                } label: {
-                    Label("Export .ics", systemImage: "square.and.arrow.up")
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(MeekerTheme.cobalt.opacity(0.14), in: Capsule())
-                        .foregroundStyle(MeekerTheme.cobalt)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Export full schedule as .ics calendar file")
+                Button { quickAdd = NewPlanItem(date: day) } label: {
+                    Image(systemName: "plus").frame(width: 44, height: 44)
+                }.accessibilityLabel("Add reminder for this day")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            LazyVStack(alignment: .leading, spacing: 16) {
-                ForEach(sections) { section in
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text(section.title)
-                                .font(.subheadline.weight(.bold))
-                            Spacer()
-                            Text("\(section.events.count) event\(section.events.count == 1 ? "" : "s")")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
+            if due.isEmpty { Text("No reminders due.").foregroundStyle(.secondary) }
+            else { dueRows(due, key: key) }
+            remindersAccess
+        }
+    }
 
-                        if !section.freeGaps.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(section.freeGaps.prefix(4)) { gap in
-                                        PillBadge(gap.label, systemImage: "sparkles", color: MeekerTheme.sage)
+    @ViewBuilder
+    private func dueRows(_ rows: [PlanReminder], key: String) -> some View {
+        let overdue = rows.filter { $0.isOverdue(on: key) }
+        if !overdue.isEmpty {
+            Text("Overdue").font(.subheadline.bold()).foregroundStyle(.red)
+            reminderRows(overdue, compact: true)
+            if rows.count > overdue.count { Text("Due today").font(.subheadline.bold()).padding(.top, 8) }
+        }
+        reminderRows(rows.filter { $0.dueDay == key }, compact: true)
+    }
+
+
+    private func sectionLink(_ title: String, _ destination: DayPage) -> some View {
+        Button {
+            if destination == .reminders { resetFilters() }
+            if destination == .schedule { scheduleDay = today; showAllDates = false; scheduleSearch = "" }
+            path.append(destination)
+        } label: {
+            HStack {
+                Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }.frame(minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func destination(_ page: DayPage) -> some View {
+        switch page {
+        case .focus: FocusSessionView(model: model)
+        case .brief: briefDetails
+        case .schedule: schedule
+        case .reminders: reminderList
+        case .completed: completedList
+        }
+    }
+
+
+    @ViewBuilder
+    private func briefHighlights(_ brief: DailyBriefing) -> some View {
+        Text(brief.headline).font(.title2.bold())
+        ForEach(Array(brief.focusBullets.enumerated()), id: \.offset) { _, suggestion in
+            Text(suggestion).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        ForEach(brief.conflicts) { conflict in
+            Label("\(conflict.proposedTitle) overlaps \(conflict.conflictingTitle).", systemImage: "calendar.badge.exclamationmark")
+                .foregroundStyle(.orange)
+        }
+        if model.activeFocusSession == nil, let first = openReminders.first {
+            Button { startFocus(first) } label: {
+                Label("Focus on \(first.title) for 25 minutes", systemImage: "timer")
+                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+            }.buttonStyle(.borderedProminent)
+        }
+    }
+
+    private var briefDetails: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text(today, format: .dateTime.weekday(.wide).month(.wide).day()).foregroundStyle(.secondary)
+                todaySchedule(detailed: true)
+                Divider()
+                todayReminders
+            }.padding(18)
+        }
+        .navigationTitle("Morning brief")
+        .toolbar {
+            Button {
+                refreshingBrief = true
+                Task {
+                    await model.refreshBriefing()
+                    refreshingBrief = false
+                }
+            } label: {
+                if refreshingBrief { ProgressView() }
+                else { Label("Refresh brief", systemImage: "arrow.clockwise") }
+            }.disabled(refreshingBrief)
+        }
+    }
+
+    private var reminderList: some View {
+        let all = planReminders
+        let scope = reminderScope
+        let key = DateFormatting.ymdString(today)
+        let visible = PlanReminder.sorted(all.filter {
+            scope.includes($0, today: key) && $0.matches(reminderSearch, tag: tag)
+        }, by: taskSort)
+        let overdue = visible.filter { $0.isOverdue(on: key) }
+        let overdueTasks = overdue.compactMap { row -> ActionItem? in
+            if case .meeker(let item) = row.source { return item }
+            return nil
+        }
+        let tags = ActionSyncMerger.extractActiveTags(from: reminders)
+        return GeometryReader { geo in
+            let wide = geo.size.width >= 760 && !typeSize.isAccessibilitySize
+            let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 28)) : AnyLayout(VStackLayout(spacing: 12))
+            ScrollView {
+                layout {
+                    if wide {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Lists").font(.title2.bold()).padding(.bottom, 8)
+                            reminderChoices(all, wide: true, today: key)
+                            Divider().padding(.vertical, 8)
+                            completedLink
+                            remindersAccess
+                        }.frame(width: min(310, geo.size.width * 0.32), alignment: .leading)
+                        Divider()
+                    }
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            if wide {
+                                Text(scope.title(in: model.appleReminderLists)).font(.title.bold())
+                            } else {
+                                Menu { reminderChoices(all, wide: false, today: key) } label: {
+                                    HStack(spacing: 6) {
+                                        Text(scope.title(in: model.appleReminderLists)).font(.title2.bold())
+                                        Image(systemName: "chevron.down").font(.caption.bold())
+                                    }.frame(minHeight: 44)
+                                }.accessibilityIdentifier("reminders.scope")
+                            }
+                            Text("\(visible.count)").font(.title3).foregroundStyle(.secondary)
+                            Spacer()
+                            Menu {
+                                Picker("Sort", selection: $taskSort) {
+                                    ForEach(TaskSortOrder.allCases) { Label($0.rawValue, systemImage: $0.iconName).tag($0) }
+                                }
+                                if !tags.isEmpty || tag != nil {
+                                    Menu("Tags", systemImage: "tag") {
+                                        Button("All tags") { tag = nil }
+                                        ForEach(tags) { info in
+                                            Button("#\(info.tag) (\(info.count))") { tag = info.tag.lowercased() }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 44)
+                            }.accessibilityLabel("Sort and filter reminders")
+                        }
+                        SearchBox(query: $reminderSearch, hint: "Search reminders")
+                        if let tag { Button("Clear #\(tag)", systemImage: "xmark.circle") { self.tag = nil } }
+                        activeFocus
+                        if visible.isEmpty {
+                            if !reminderSearch.isEmpty || tag != nil {
+                                Button("No matches. Clear filters") { resetFilters() }.padding(.vertical)
+                            } else {
+                                ContentUnavailableView(scope == .today ? "Nothing due today" : "No open reminders",
+                                                       systemImage: "checkmark.circle")
+                                if scope == .today && !all.isEmpty {
+                                    Button("See all open reminders") { selectedScope = .open }.frame(maxWidth: .infinity)
+                                }
+                            }
+                        } else {
+                            if !overdue.isEmpty {
+                                HStack {
+                                    Text("\(overdue.count) overdue").font(.headline).foregroundStyle(.red)
+                                    Spacer()
+                                    if !overdueTasks.isEmpty {
+                                        Button(overdueTasks.count == overdue.count ? "Snooze overdue" : "Snooze \(overdueTasks.count) in Meeker") {
+                                            snoozing = overdueTasks
+                                        }.font(.subheadline)
                                     }
                                 }
                             }
+                            if scope == .today {
+                                reminderRows(overdue)
+                                let due = visible.filter { !$0.isOverdue(on: key) }
+                                if !overdue.isEmpty && !due.isEmpty { Text("Due today").font(.headline).padding(.top, 8) }
+                                reminderRows(due)
+                            } else {
+                                reminderRows(visible)
+                            }
                         }
+                        if !wide {
+                            remindersAccess
+                            completedLink
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(wide ? 28 : 18).frame(maxWidth: 1160).frame(maxWidth: .infinity)
+            }.refreshable { await refresh() }
+        }
+        .navigationTitle("Reminders")
+        .toolbar {
+            Button {
+                if case .list(let id) = scope { quickAdd = NewPlanItem(listID: id) }
+                else { quickAdd = NewPlanItem() }
+            } label: { Label("Add reminder", systemImage: "plus") }
+        }
+    }
 
-                        ForEach(section.events) { item in
-                            ActionItemCard(
-                                item: item,
-                                onApprove: { Task { await model.approveAction(item) } },
-                                onToggleComplete: { Task { await model.toggleTaskCompleted(item) } },
-                                onUndo: { Task { await model.undoAction(item) } },
-                                onEdit: { editingItem = item },
-                                onPin: { model.togglePinAction(item) },
-                                onDismiss: { model.dismissAction(item) },
-                                onResolveConflict: { model.moveEventToNextFreeSlot(item) },
-                                onRerunResearch: { depth in await model.rerunResearch(item, depth: depth) },
-                                onSnooze: { model.snoozeTask(item) },
-                                onSnoozeDays: { days in model.snoozeTask(item, byDays: days) },
-                                onSnoozeNextMonday: { model.snoozeTaskToNextMonday(item) },
-                                onDuplicate: { model.duplicateAction(item) },
-                                onConvertKind: { model.convertActionKind(item) },
-                                onStartFocus: { model.startFocusSession(for: item) },
-                                onInspectResearch: { target in
-                                    openWorkspace(for: target, initialLaunch: .defaultTab)
-                                },
-                                onOpenWorkspace: { launch in
-                                    openWorkspace(for: item, initialLaunch: launch)
-                                }
-                            )
-                        }
+    private var completedLink: some View {
+        Button { path.append(.completed) } label: {
+            HStack {
+                Label("Completed (\(completed.count))", systemImage: "checkmark.circle")
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }.frame(minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var remindersAccess: some View {
+        if !remindersConnected {
+            if EKEventStore.authorizationStatus(for: .reminder) == .denied, let url = URL(string: UIApplication.openSettingsURLString) {
+                Link("Allow Reminders in Settings", destination: url)
+            } else {
+                Button("Connect Apple Reminders") {
+                    Task {
+                        await model.requestAppleRemindersAccess()
+                        if model.appleRemindersAuthorized { model.updatePreferences { $0.syncAppleReminders = true } }
                     }
+                }.frame(minHeight: 44)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func reminderChoices(_ all: [PlanReminder], wide: Bool, today: String) -> some View {
+        let lists = remindersConnected ? model.appleReminderLists : []
+        let scopes: [ReminderScope] = [.today, .open, .overdue, .priority] + lists.map { .list($0.id) }
+        ForEach(scopes, id: \.self) { scope in
+            let selected = scope == reminderScope
+            let count = all.count { scope.includes($0, today: today) }
+            let title = scope.title(in: lists)
+            if scope == scopes.dropFirst(4).first {
+                if wide { Text("Apple Reminders").font(.headline).padding(.top, 16) }
+                else { Divider() }
+            }
+            Button {
+                resetFilters()
+                selectedScope = scope
+            } label: {
+                if wide {
+                    HStack(spacing: 12) {
+                        Image(systemName: scope.icon).frame(width: 22)
+                            .foregroundStyle(scope.color(in: lists))
+                        Text(title).fontWeight(selected ? .semibold : .regular)
+                        Spacer()
+                        Text("\(count)").monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: 46).contentShape(Rectangle())
+                    .background(selected ? MeekerTheme.amber.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+                } else {
+                    Label("\(title) (\(count))", systemImage: selected ? "checkmark" : scope.icon)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier("reminders.\(scope.identifier)")
+        }
+    }
+
+    private func reminderRows(_ rows: [PlanReminder], compact: Bool = false) -> some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(rows) { row in
+                HStack(spacing: 0) {
+                    Button {
+                        switch row.source {
+                        case .meeker(let item): toggleCompletion(item)
+                        case .apple(let item): Task { await model.toggleAppleReminderCompleted(item) }
+                        }
+                    } label: {
+                        Image(systemName: "circle").font(.title2).foregroundStyle(row.colorHex.map(Color.init(meekerHex:)) ?? MeekerTheme.amber)
+                            .frame(width: 44, height: 44)
+                    }.accessibilityLabel("Complete \(row.title)")
+                    Button {
+                        switch row.source {
+                        case .meeker(let item): editing = item
+                        case .apple(let item): editingApple = item
+                        }
+                    } label: {
+                        ReminderLabel(row: row, today: today, compact: compact)
+                    }
+                    if !compact {
+                        if case .meeker(let item) = row.source {
+                            Button { startFocus(item) } label: { Image(systemName: "timer").frame(width: 36, height: 44) }
+                                .accessibilityLabel("Focus on \(row.title)")
+                        }
+                        Menu { reminderActions(row) } label: {
+                            Image(systemName: "ellipsis").frame(width: 36, height: 44)
+                        }.accessibilityLabel("More actions for \(row.title)")
+                    }
+                }
+                .buttonStyle(.plain)
+                .contextMenu { reminderActions(row) }
+                .padding(.vertical, compact ? 7 : 12)
+                Divider().padding(.leading, 44)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func reminderActions(_ row: PlanReminder) -> some View {
+        switch row.source {
+        case .meeker(let item): itemActions(item)
+        case .apple(let item):
+            Button("Edit", systemImage: "pencil") { editingApple = item }
+            Menu("Move", systemImage: "folder") {
+                ForEach(model.appleReminderLists) { list in
+                    Button(list.title) {
+                        Task {
+                            await model.updateAppleReminder(item, title: item.title, notes: item.notes, dueDate: item.dueDate,
+                                                            priority: item.priority, listId: list.id)
+                        }
+                    }.disabled(list.id == item.listId)
+                }
+            }
+            Menu("Snooze", systemImage: "clock") {
+                Button("By one day") { Task { await model.snoozeAppleReminder(item, byDays: 1) } }
+                Button("By 3 days") { Task { await model.snoozeAppleReminder(item, byDays: 3) } }
+                Button("Next Monday") { Task { await model.snoozeAppleReminderToNextMonday(item) } }
+            }
+            Button("Delete", systemImage: "trash", role: .destructive) { deletingApple = item }
+        }
+    }
+
+
+    private var completedList: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if completed.isEmpty {
+                    ContentUnavailableView("Nothing completed yet", systemImage: "checkmark.square")
+                } else {
+                    Text("Tap a checkmark to reopen a reminder.").font(.subheadline).foregroundStyle(.secondary).padding(.bottom, 10)
+                    SearchBox(query: $completedSearch, hint: "Search completed").padding(.bottom, 10)
+                    ForEach(ActionSyncMerger.filterActions(completed, query: completedSearch)) { item in
+                        reminderRow(item)
+                        Divider()
+                    }
+                    Button("Archive all \(completed.count) completed", role: .destructive) { showArchive = true }
+                        .padding(.vertical)
+                }
+            }.padding(18)
+        }.navigationTitle("Completed")
+    }
+
+    private func reminderRow(_ item: ActionItem) -> some View {
+        HStack(spacing: 8) {
+            Button { toggleCompletion(item) } label: {
+                Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(MeekerTheme.amber)
+                    .frame(width: 44, height: 44)
+            }.accessibilityLabel("Reopen \(item.title)")
+            Button { editing = item } label: {
+                Text(item.title).strikethrough().frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            }
+            Menu { itemActions(item) } label: {
+                Image(systemName: "ellipsis").frame(width: 44, height: 44)
+            }.accessibilityLabel("More actions for \(item.title)")
+        }.buttonStyle(.plain).contextMenu { itemActions(item) }
+    }
+
+    private func toggleCompletion(_ item: ActionItem) {
+        Task {
+            await model.toggleTaskCompleted(item)
+            if let updated = model.actionItems.first(where: { $0.id == item.id }), updated.status == .pending {
+                model.reviewInCapture(updated)
+            }
+        }
+    }
+
+    private func snoozeSelected(_ selected: [ActionItem], days: Int?) {
+        for task in selected {
+            if let days { model.snoozeTask(task, byDays: days) }
+            else { model.snoozeTaskToNextMonday(task) }
+        }
+    }
+
+    @ViewBuilder
+    private var activeFocus: some View {
+        if let active = model.activeFocusSession {
+            Button { path.append(.focus) } label: {
+                HStack {
+                    Image(systemName: "timer")
+                    Text(active.itemTitle).lineLimit(1)
+                    Spacer()
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(active.formattedRemaining(at: context.date)).monospacedDigit()
+                    }
+                    Image(systemName: "chevron.right")
+                }.padding(12).background(MeekerTheme.amber.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
+            }.buttonStyle(.plain)
+        }
+    }
+
+    private func startFocus(_ item: ActionItem) {
+        if let session = model.activeFocusSession {
+            if session.itemId == item.id { path.append(.focus) }
+            else { replacingFocus = item }
+        } else { beginFocus(item) }
+    }
+
+    private func beginFocus(_ item: ActionItem) {
+        model.startFocusSession(for: item)
+        path.append(.focus)
+    }
+
+    private func newProposal(from item: ActionItem, action: () -> Void) -> ActionItem? {
+        let previous = Set(model.actionItems.map(\.id))
+        action()
+        return model.actionItems.first {
+            !previous.contains($0.id) && $0.sessionId == item.sessionId && $0.status == .pending
+        }
+    }
+
+    @ViewBuilder
+    private func itemActions(_ item: ActionItem, inEditor: Bool = false) -> some View {
+        let task = item.kind == .task
+        let completed = item.status == .completed
+        let perform: (@escaping () -> Void) -> Void = { operation in
+            if inEditor { afterEdit = operation; editing = nil }
+            else { operation() }
+        }
+        if !inEditor { Button("Edit", systemImage: "pencil") { editing = item } }
+        if task {
+            Button(completed ? "Reopen" : "Complete", systemImage: "checkmark.circle") {
+                perform { toggleCompletion(item) }
+            }
+            if !completed {
+                Button("Start focus", systemImage: "timer") { perform { startFocus(item) } }
+                Button("Snooze", systemImage: "clock") { perform { snoozing = [item] } }
+                Button(item.pinned == true ? "Unpin from widget" : "Pin to widget", systemImage: "pin") {
+                    perform { model.togglePinAction(item) }
                 }
             }
         } else {
-            LazyVStack(spacing: 12) {
-                ForEach(filteredItems) { item in
-                    ActionItemCard(
-                        item: item,
-                        onApprove: { Task { await model.approveAction(item) } },
-                        onToggleComplete: { Task { await model.toggleTaskCompleted(item) } },
-                        onUndo: { Task { await model.undoAction(item) } },
-                        onEdit: { editingItem = item },
-                        onPin: { model.togglePinAction(item) },
-                        onDismiss: { model.dismissAction(item) },
-                        onResolveConflict: { model.moveEventToNextFreeSlot(item) },
-                        onRerunResearch: { depth in await model.rerunResearch(item, depth: depth) },
-                        onSnooze: { model.snoozeTask(item) },
-                        onSnoozeDays: { days in model.snoozeTask(item, byDays: days) },
-                        onSnoozeNextMonday: { model.snoozeTaskToNextMonday(item) },
-                        onDuplicate: { model.duplicateAction(item) },
-                        onConvertKind: { model.convertActionKind(item) },
-                        onStartFocus: { model.startFocusSession(for: item) },
-                        onInspectResearch: { target in
-                            openWorkspace(for: target, initialLaunch: .defaultTab)
-                        },
-                        onOpenWorkspace: { launch in
-                            openWorkspace(for: item, initialLaunch: launch)
-                        }
-                    )
+            if item.allDay != true {
+                Button("Move to next free time", systemImage: "calendar.badge.clock") {
+                    perform { model.moveEventToNextFreeSlot(item) }
                 }
-
-                if bucket == .tasks && !displayedReminders.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "apple.logo")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.secondary)
-                        Text("APPLE REMINDERS · \(reminderScopeLabel.uppercased())")
-                            .font(.system(size: 10, weight: .bold))
-                            .tracking(0.9)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(displayedReminders.count)")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.top, filteredItems.isEmpty ? 2 : 8)
-                    .padding(.horizontal, 4)
-
-                    ForEach(displayedReminders) { reminder in
-                        AppleReminderRowCard(
-                            reminder: reminder,
-                            availableLists: model.appleReminderLists,
-                            onToggleComplete: { Task { await model.toggleAppleReminderCompleted(reminder) } },
-                            onEdit: { editingReminder = reminder },
-                            onSnoozeDays: { days in Task { await model.snoozeAppleReminder(reminder, byDays: days) } },
-                            onSnoozeNextMonday: { Task { await model.snoozeAppleReminderToNextMonday(reminder) } },
-                            onMoveToList: { targetList in
-                                Task {
-                                    await model.updateAppleReminder(
-                                        reminder,
-                                        title: reminder.title,
-                                        notes: reminder.notes,
-                                        dueDate: reminder.dueDate,
-                                        priority: reminder.priority,
-                                        listId: targetList.id
-                                    )
-                                }
-                            },
-                            onDelete: { Task { await model.deleteAppleReminder(reminder) } }
-                        )
-                    }
+            }
+            Button("Share calendar file", systemImage: "square.and.arrow.up") { perform { exportCalendar([item]) } }
+        }
+        Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = [item.title, item.notes].joined(separator: "\n") }
+        Button("Duplicate in Capture", systemImage: "plus.square.on.square") {
+            perform {
+                if let copy = newProposal(from: item, action: { model.duplicateAction(item) }) {
+                    model.reviewInCapture(copy)
                 }
             }
         }
-    }
-
-    private var duoBucketRail: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("WORKSPACES")
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(1.0)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("\(visibleActions.count) total")
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.tertiary)
+        if !completed {
+            Button(task ? "Turn into event" : "Turn into reminder", systemImage: "arrow.triangle.2.circlepath") {
+                perform { conversion = item }
             }
-            .padding(.horizontal, 4)
-
-            VStack(spacing: 6) {
-                ForEach(Bucket.allCases) { b in
-                    let isSelected = bucket == b
-                    let count = badgeCount(for: b)
-                    Button {
-                        MeekerHaptics.lightTap()
-                        withAnimation(reduceMotion ? nil : .snappy) {
-                            bucket = b
-                            if let tag = selectedTag,
-                               !ActionSyncMerger.extractActiveTags(from: rawItems(for: b)).contains(where: { $0.tag == tag }) {
-                                selectedTag = nil
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: b.iconName)
-                                .font(.subheadline.weight(.semibold))
-                                .frame(width: 20)
-                                .foregroundStyle(isSelected ? .white : MeekerTheme.amber)
-                            Text(b.rawValue)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(isSelected ? .white : .primary)
-                                .lineLimit(1)
-                            Spacer(minLength: 6)
-                            Text("\(count)")
-                                .font(.caption.monospacedDigit().weight(.bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    isSelected ? .white.opacity(0.24) : Color.primary.opacity(0.07),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(isSelected ? .white : (count > 0 ? .primary : .secondary))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            isSelected ? MeekerTheme.amber : Color.primary.opacity(0.035),
-                            in: Capsule()
-                        )
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(b.rawValue), \(count) item\(count == 1 ? "" : "s")")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-
-    private var duoBucketHeader: some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: bucket.iconName)
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(MeekerTheme.amber)
-                .frame(width: 28, height: 28)
-                .background(MeekerTheme.amber.opacity(0.14), in: Circle())
-
-            Text(bucket.rawValue)
-                .font(.title3.weight(.bold))
-                .foregroundStyle(.primary)
-
-            let displayedTotal = filteredItems.count + filteredAppleReminders.count
-            Text("\(displayedTotal) item\(displayedTotal == 1 ? "" : "s")")
-                .font(.caption.monospacedDigit().weight(.semibold))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3)
-                .background(Color.primary.opacity(0.07), in: Capsule())
-                .foregroundStyle(.secondary)
-
-            Spacer()
-
-            if !searchQuery.isEmpty || selectedTag != nil || (bucket == .tasks && taskFilter != .all) {
-                Label("Filtered", systemImage: "line.3.horizontal.decrease.circle.fill")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(MeekerTheme.cobalt)
-            }
-        }
-        .padding(.horizontal, 2)
-        .padding(.top, 2)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(bucket.rawValue), \(filteredItems.count) item\(filteredItems.count == 1 ? "" : "s")")
-    }
-
-    private var briefingHeroCard: some View {
-        let briefing = model.dailyBriefing ?? DailyBriefing()
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(briefing.greeting.uppercased())
-                    .font(.caption2.weight(.bold))
-                    .tracking(1.1)
-                    .foregroundStyle(MeekerTheme.warmGold)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.78)
-                Spacer()
-                let reviewCount = rawItems(for: .review).count
-                if reviewCount > 0 {
-                    Text("\(reviewCount) to review")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.white.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.white)
-                }
-                let audioPlayer = AudioBriefPlayer.shared
-                let speakingBrief = audioPlayer.isActive(id: "daily-briefing")
-                Button {
-                    MeekerHaptics.lightTap()
-                    model.toggleSpeakBriefing(briefing)
-                } label: {
-                    HStack(spacing: 4) {
-                        if speakingBrief && audioPlayer.isLoading {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(.white)
-                        } else {
-                            Image(systemName: speakingBrief ? "stop.fill" : "speaker.wave.2.fill")
-                                .font(.caption2.weight(.bold))
-                        }
-                        Text(speakingBrief ? "Stop" : "Listen")
-                            .font(.caption2.weight(.bold))
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(speakingBrief ? MeekerTheme.amber : .white.opacity(0.16), in: Capsule())
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(speakingBrief ? "Stop reading daily briefing" : "Listen to daily briefing with Gemini TTS")
-                Button {
-                    guard !refreshingBriefing else { return }
-                    MeekerHaptics.lightTap()
-                    refreshingBriefing = true
+            Button("Undo approval", systemImage: "arrow.uturn.backward") {
+                perform {
                     Task {
-                        await model.refreshBriefing()
-                        refreshingBriefing = false
-                    }
-                } label: {
-                    if refreshingBriefing {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(.white)
-                            .frame(width: 24, height: 24)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .frame(width: 24, height: 24)
-                            .background(.white.opacity(0.12), in: Circle())
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(refreshingBriefing)
-                .accessibilityLabel("Refresh daily briefing")
-            }
-
-            Text(briefing.headline)
-                .font(.title3.weight(.bold))
-                .foregroundStyle(.white)
-
-            if !briefing.focusBullets.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(briefing.focusBullets.prefix(4), id: \.self) { bullet in
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "sparkle")
-                                .font(.caption2)
-                                .foregroundStyle(MeekerTheme.warmGold)
-                                .padding(.top, 2)
-                            Text(bullet)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.88))
+                        await model.undoAction(item)
+                        if let pending = model.actionItems.first(where: { $0.id == item.id }) {
+                            model.reviewInCapture(pending)
                         }
                     }
-                }
-            }
-
-            if !briefing.conflicts.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(briefing.conflicts) { conflict in
-                        Label("Conflict: \(conflict.proposedTitle) overlaps \(conflict.conflictingTitle)", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(MeekerTheme.warmGold)
-                    }
-                }
-                .padding(.top, 4)
-            }
-
-            let progress = taskProgressStats
-            if progress.total > 0 {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("\(progress.completed) of \(progress.total) tasks done")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.84))
-                        Spacer()
-                        Text("\(Int((progress.fraction * 100).rounded()))%")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(MeekerTheme.warmGold)
-                    }
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(.white.opacity(0.18))
-                                .frame(height: 6)
-                            Capsule()
-                                .fill(progress.fraction >= 1.0 ? MeekerTheme.sage : MeekerTheme.warmGold)
-                                .frame(width: max(progress.completed > 0 ? 10 : 0, geo.size.width * progress.fraction), height: 6)
-                        }
-                    }
-                    .frame(height: 6)
-                }
-                .padding(.top, 4)
-            }
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.heroGradient, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    private func focusTimerBanner(_ focus: FocusSessionState) -> some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            let remaining = focus.formattedRemaining(at: ctx.date)
-            let progress = focus.progress(at: ctx.date)
-            let finished = focus.isFinished(at: ctx.date)
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: finished ? "checkmark.seal.fill" : "timer")
-                        .foregroundStyle(finished ? MeekerTheme.sage : MeekerTheme.amber)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(finished ? "FOCUS COMPLETE" : (focus.isPaused ? "FOCUS PAUSED" : "FOCUS SPRINT"))
-                            .font(.system(size: 10, weight: .bold))
-                            .tracking(0.9)
-                            .foregroundStyle(finished ? MeekerTheme.sage : MeekerTheme.amber)
-                        Text(focus.itemTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Text(remaining)
-                        .font(.title3.monospacedDigit().weight(.bold))
-                        .foregroundStyle(finished ? MeekerTheme.sage : .primary)
-                }
-
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.primary.opacity(0.08))
-                            .frame(height: 6)
-                        Capsule()
-                            .fill(finished ? MeekerTheme.sage : MeekerTheme.amber)
-                            .frame(width: max(8, geo.size.width * progress), height: 6)
-                    }
-                }
-                .frame(height: 6)
-
-                HStack(spacing: 8) {
-                    if !finished {
-                        Button {
-                            model.toggleFocusPause()
-                        } label: {
-                            Label(focus.isPaused ? "Resume" : "Pause", systemImage: focus.isPaused ? "play.fill" : "pause.fill")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.primary.opacity(0.08), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            model.extendFocusSession(minutes: 5)
-                        } label: {
-                            Text("+5m")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.primary.opacity(0.08), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Button {
-                        Task { await model.completeFocusedTask() }
-                    } label: {
-                        Label("Complete Task", systemImage: "checkmark.circle.fill")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(MeekerTheme.sage, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
-                    Button {
-                        model.endFocusSession()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
-                            .padding(6)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("End focus timer")
-                }
-            }
-            .padding(14)
-            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke((finished ? MeekerTheme.sage : MeekerTheme.amber).opacity(0.35), lineWidth: 1)
-            )
-        }
-    }
-
-    private var bucketPicker: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Bucket.allCases) { b in
-                    let isSelected = bucket == b
-                    let count = badgeCount(for: b)
-                    Button {
-                        MeekerHaptics.lightTap()
-                        withAnimation(reduceMotion ? nil : .snappy) {
-                            bucket = b
-                            if let tag = selectedTag,
-                               !ActionSyncMerger.extractActiveTags(from: rawItems(for: b)).contains(where: { $0.tag == tag }) {
-                                selectedTag = nil
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(b.rawValue)
-                            if count > 0 {
-                                Text("\(count)")
-                                    .font(.caption2.monospacedDigit().weight(.bold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(isSelected ? .white.opacity(0.24) : Color.primary.opacity(0.08), in: Capsule())
-                            }
-                        }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(isSelected ? MeekerTheme.amber : MeekerTheme.cardBackground, in: Capsule())
-                        .foregroundStyle(isSelected ? .white : .primary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(b.rawValue), \(count) item\(count == 1 ? "" : "s")")
                 }
             }
         }
+        if !inEditor { Button("Delete", systemImage: "trash", role: .destructive) { deleting = item } }
     }
 
-    private var taskFilterStrip: some View {
-        let todayYMD = DateFormatting.ymdString()
-        let openTasks = rawItems(for: .tasks)
-        let overdueCount = openTasks.filter { ($0.dueDate.map { String($0.prefix(10)) < todayYMD }) ?? false }.count
-        let priorityCount = openTasks.filter { $0.effectivePriority >= .high }.count
 
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(TaskQuickFilter.allCases) { f in
-                    let active = taskFilter == f
-                    let badgeCount: Int = {
-                        switch f {
-                        case .all: return openTasks.count
-                        case .priority: return priorityCount
-                        case .overdue: return overdueCount
-                        }
-                    }()
-                    let tint: Color = f == .overdue ? MeekerTheme.coral : f == .priority ? MeekerTheme.amber : MeekerTheme.cobalt
-                    Button {
-                        MeekerHaptics.lightTap()
-                        withAnimation(reduceMotion ? nil : .snappy) { taskFilter = f }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(f.rawValue)
-                            if badgeCount > 0 {
-                                Text("\(badgeCount)")
-                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
-                            }
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(active ? tint : tint.opacity(0.12), in: Capsule())
-                        .foregroundStyle(active ? .white : tint)
+    // MARK: Schedule
+
+    private var schedule: some View {
+        GeometryReader { size in
+            let wide = size.size.width >= 760 && !typeSize.isAccessibilitySize
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    let inline = size.size.width >= 1120 && typeSize <= .large
+                    let layout = inline ? AnyLayout(HStackLayout(spacing: 24)) : AnyLayout(VStackLayout(spacing: 10))
+                    layout {
+                        ScheduleDatePicker(day: $scheduleDay, today: today)
+                        if inline { Spacer(minLength: 0) }
+                        let tools = wide ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 10))
+                        tools {
+                            SearchBox(query: $scheduleSearch, hint: "Search events")
+                            Picker("Dates", selection: $showAllDates) {
+                                Text("Day").tag(false)
+                                Text("All events").tag(true)
+                            }.pickerStyle(.segmented).frame(maxWidth: wide ? 192 : .infinity)
+                        }.frame(maxWidth: inline ? 480 : .infinity)
                     }
-                    .buttonStyle(.plain)
-                }
-
-                Menu {
-                    ForEach(TaskSortOrder.allCases) { order in
-                        Button {
-                            MeekerHaptics.lightTap()
-                            taskSortOrder = order
-                        } label: {
-                            Label(
-                                order.rawValue,
-                                systemImage: taskSortOrder == order ? "checkmark" : order.iconName
-                            )
-                        }
-                    }
-                } label: {
-                    Label(taskSortOrder.rawValue, systemImage: "arrow.up.arrow.down")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
-                        .foregroundStyle(.primary)
-                }
-                .accessibilityLabel("Sort tasks, currently \(taskSortOrder.rawValue)")
-
-                if model.preferences.syncAppleReminders {
-                    if !model.appleRemindersAuthorized {
-                        Button {
-                            MeekerHaptics.lightTap()
-                            Task { await model.requestAppleRemindersAccess() }
-                        } label: {
-                            Label("Connect Reminders", systemImage: "apple.logo")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
-                                .foregroundStyle(MeekerTheme.amber)
-                        }
-                        .buttonStyle(.plain)
-                    } else if model.preferences.showAppleRemindersInToday {
-                        Menu {
-                            Button {
-                                MeekerHaptics.lightTap()
-                                reminderListScope = "today"
-                            } label: {
-                                Label(
-                                    "Today · Default (\(todayAppleRemindersCount))",
-                                    systemImage: reminderListScope == "today" ? "checkmark" : "sun.max"
-                                )
-                            }
-                            Button {
-                                MeekerHaptics.lightTap()
-                                reminderListScope = "all"
-                            } label: {
-                                Label(
-                                    "All Lists (\(model.unlinkedAppleReminders.count))",
-                                    systemImage: reminderListScope == "all" ? "checkmark" : "tray.2"
-                                )
-                            }
-                            if !model.appleReminderLists.isEmpty {
-                                Divider()
-                                ForEach(model.appleReminderLists) { list in
-                                    Button {
-                                        MeekerHaptics.lightTap()
-                                        reminderListScope = list.id
-                                    } label: {
-                                        Label(
-                                            "\(list.title) (\(list.openCount))",
-                                            systemImage: reminderListScope == list.id ? "checkmark" : "list.bullet"
-                                        )
-                                    }
+                    ScheduleWindow(model: model, day: scheduleDay, allDates: showAllDates, revision: calendarRevision) { rows, loading, notice in
+                        notice
+                        let plan = DaySchedule(day: scheduleDay, events: rows)
+                        let visible = (showAllDates ? rows : plan.events).filter { $0.matches(scheduleSearch) }
+                        let exportable = visible.filter { !$0.isNative }.map(\.item)
+                        Group {
+                            if showAllDates {
+                                allEvents(visible, loading: loading)
+                            } else {
+                                ScheduleWeek(day: $scheduleDay, events: rows)
+                                if loading { ProgressView("Loading calendar…").padding(.vertical) }
+                                else {
+                                    dayColumns(plan: plan, visible: visible, width: size.size.width, wide: wide)
                                 }
                             }
-                            Divider()
-                            Button {
-                                model.updatePreferences { $0.showAppleRemindersInToday = false }
-                            } label: {
-                                Label("Hide Apple Reminders", systemImage: "eye.slash")
-                            }
-                        } label: {
-                            let isCustomList = reminderListScope != "today"
-                            HStack(spacing: 4) {
-                                Image(systemName: "apple.logo")
-                                Text(reminderScopeLabel)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .bold))
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(
-                                isCustomList ? MeekerTheme.amber : MeekerTheme.sage.opacity(0.14),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(isCustomList ? .white : MeekerTheme.sage)
                         }
-                        .accessibilityLabel("Apple Reminders list filter, currently \(reminderScopeLabel)")
+                        .toolbar {
+                            if !exportable.isEmpty {
+                                Button { exportCalendar(exportable) } label: {
+                                    Label("Export visible Meeker events", systemImage: "square.and.arrow.up")
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, wide ? 32 : 18).padding(.bottom, 28)
+                .frame(maxWidth: 1340, alignment: .leading).frame(maxWidth: .infinity)
+            }
+            .refreshable { await refresh() }
+        }
+        .navigationTitle("Schedule")
+        .toolbar {
+            Button { quickAdd = NewPlanItem(kind: .calendarEvent, date: scheduleDay) } label: {
+                Label("Add event", systemImage: "plus")
+            }
+        }
+    }
+
+    private func dayColumns(plan: DaySchedule, visible: [CalendarAgendaEvent], width: CGFloat, wide: Bool) -> some View {
+        let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 28)) : AnyLayout(VStackLayout(spacing: 24))
+        let searching = !scheduleSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return layout {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(searching ? "Search results" : "Agenda").font(.title2.bold())
+                    Text("\(visible.count)").foregroundStyle(.secondary).font(.title3)
+                    Spacer()
+                }.frame(minHeight: 44)
+                if !searching {
+                    DayTimeline(plan: plan)
+                }
+                if visible.isEmpty {
+                    if searching {
+                        Button("No matching events. Clear search") { scheduleSearch = "" }
                     } else {
-                        Button {
-                            MeekerHaptics.lightTap()
-                            model.updatePreferences { $0.showAppleRemindersInToday = true }
-                        } label: {
-                            Label("Show Reminders", systemImage: "apple.logo")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.primary.opacity(0.07), in: Capsule())
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
+                        emptyAgenda(day: scheduleDay)
                     }
-                }
-
-                if !activeBucketTags.isEmpty {
-                    let tagsOpen = showTaskTags || selectedTag != nil
-                    Button {
-                        MeekerHaptics.lightTap()
-                        withAnimation(reduceMotion ? nil : .snappy) {
-                            showTaskTags.toggle()
-                        }
-                    } label: {
-                        Label(selectedTag.map { "#\($0)" } ?? "Tags", systemImage: "number")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(tagsOpen ? MeekerTheme.cobalt : MeekerTheme.cobalt.opacity(0.12), in: Capsule())
-                            .foregroundStyle(tagsOpen ? .white : MeekerTheme.cobalt)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(tagsOpen ? "Hide task tag filters" : "Show task tag filters")
-                }
-            }
-        }
-    }
-
-    private var tagFilterStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                if selectedTag != nil {
-                    Button {
-                        MeekerHaptics.lightTap()
-                        selectedTag = nil
-                    } label: {
-                        Label("Clear tag", systemImage: "xmark.circle.fill")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Color.secondary.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                ForEach(activeBucketTags) { entry in
-                    let active = selectedTag == entry.tag
-                    Button {
-                        MeekerHaptics.lightTap()
-                        selectedTag = active ? nil : entry.tag
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("#\(entry.tag)")
-                            Text("\(entry.count)")
-                                .font(.system(size: 10, weight: .bold).monospacedDigit())
-                                .opacity(0.75)
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(active ? MeekerTheme.cobalt : MeekerTheme.cobalt.opacity(0.11), in: Capsule())
-                        .foregroundStyle(active ? .white : MeekerTheme.cobalt)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Filter by tag \(entry.tag), \(entry.count) item\(entry.count == 1 ? "" : "s")")
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var overdueRescueBar: some View {
-        let todayYMD = DateFormatting.ymdString()
-        let overdueCount = rawItems(for: .tasks).filter { ($0.dueDate.map { String($0.prefix(10)) < todayYMD }) ?? false }.count
-        if overdueCount > 0 {
-            HStack(spacing: 10) {
-                Label("\(overdueCount) overdue task\(overdueCount == 1 ? "" : "s")", systemImage: "exclamationmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(MeekerTheme.coral)
-                Spacer()
-                Button {
-                    _ = model.snoozeAllOverdueTasks()
-                } label: {
-                    Label("Move to Tomorrow", systemImage: "arrow.uturn.right")
-                        .font(.caption2.weight(.bold))
-                        .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(MeekerTheme.coral, in: Capsule())
-                        .foregroundStyle(.white)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .buttonStyle(.plain)
-                .accessibilityLabel("Reschedule all \(overdueCount) overdue tasks to tomorrow")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(MeekerTheme.coral.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(MeekerTheme.coral.opacity(0.25), lineWidth: 1)
-            )
-        }
-    }
-
-    private var researchLibraryBar: some View {
-        let itemsSnapshot = filteredItems
-        let answeredCount = itemsSnapshot.filter {
-            !($0.condensedAnswer ?? "").isEmpty || !($0.detailedAnswer ?? "").isEmpty
-        }.count
-        let uniqueSourcesCount = Set(itemsSnapshot.flatMap { ($0.sources ?? []).map(\.uri) }).count
-
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Label("Research Library", systemImage: "books.vertical.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(MeekerTheme.amber)
-                Text("\(answeredCount)/\(itemsSnapshot.count) answered · \(uniqueSourcesCount) source\(uniqueSourcesCount == 1 ? "" : "s")")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button {
-                MeekerHaptics.lightTap()
-                let compendium = ResearchMarkdownHTMLConverter.formatResearchCompendium(items: itemsSnapshot)
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent("Meeker-Research-Library.md")
-                if (try? compendium.write(to: url, atomically: true, encoding: .utf8)) != nil {
-                    exportedShareURL = url
-                }
-            } label: {
-                Label("Export All (MD)", systemImage: "square.and.arrow.up")
-                    .font(.caption2.weight(.bold))
-                    .lineLimit(1)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(MeekerTheme.amber.opacity(0.16), in: Capsule())
-                    .foregroundStyle(MeekerTheme.amber)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .buttonStyle(.plain)
-            .accessibilityLabel("Export all \(itemsSnapshot.count) research reports as Markdown")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(MeekerTheme.amber.opacity(0.24), lineWidth: 1)
-        )
-    }
-
-    @ViewBuilder
-    private var clearCompletedBar: some View {
-        let completedCount = model.actionItems.filter { $0.kind == .task && $0.status == .completed }.count
-        if completedCount > 0 {
-            HStack(spacing: 10) {
-                Label("\(completedCount) completed task\(completedCount == 1 ? "" : "s")", systemImage: "checkmark.seal.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(MeekerTheme.sage)
-                Spacer()
-                Button {
-                    confirmClearCompleted = true
-                } label: {
-                    Label("Archive Done", systemImage: "archivebox")
-                        .font(.caption2.weight(.bold))
-                        .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
-                        .foregroundStyle(.primary)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .buttonStyle(.plain)
-                .accessibilityLabel("Archive all \(completedCount) completed tasks")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-    }
-
-    private var emptyTitle: String {
-        switch bucket {
-        case .review: return "Nothing waiting for review"
-        case .tasks: return "No open tasks"
-        case .events: return "No upcoming events"
-        case .research: return "No research queries"
-        case .done: return "Nothing completed yet"
-        }
-    }
-
-    private var batchApproveBar: some View {
-        HStack {
-            Label("\(filteredItems.count) pending approval", systemImage: "tray.full.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Spacer()
-            Button {
-                guard !isBatchApproving else { return }
-                isBatchApproving = true
-                Task {
-                    _ = await model.approveAllPending()
-                    isBatchApproving = false
-                }
-            } label: {
-                if isBatchApproving {
-                    ProgressView()
-                        .controlSize(.small)
                 } else {
-                    Label("Approve All", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.bold))
+                    ForEach(visible) { row in
+                        eventRow(row, day: scheduleDay)
+                        Divider()
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if wide { Divider() }
+            VStack(alignment: .leading, spacing: 20) {
+                dayReminders(scheduleDay)
+                if !searching && model.preferences.syncAppleCalendar && EventKitBridge.hasCalendarAuthorization {
+                    openTime(plan)
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(MeekerTheme.amber)
-            .controlSize(.small)
-            .disabled(isBatchApproving)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .frame(width: wide ? min(432, width * 0.35) : nil, alignment: .leading)
+            .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
+        }.padding(.top, 10)
     }
 
-    private var emptyIcon: String {
-        switch bucket {
-        case .review: return "checkmark.seal"
-        case .tasks: return "checklist"
-        case .events: return "calendar"
-        case .research: return "magnifyingglass"
-        case .done: return "sparkles"
-        }
-    }
-}
-
-private enum QuickResearchOutput: String, CaseIterable, Identifiable {
-    case brief = "Brief"
-    case sheet = "Sheet"
-    case infographic = "Infographic"
-    case video = "Video"
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .brief: return "Research Brief"
-        case .sheet: return "Google Sheet"
-        case .infographic: return "Infographic"
-        case .video: return "Video Overview"
-        }
-    }
-}
-
-private struct QuickAddActionSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let reminderLists: [AppleReminderList]
-    @State private var kind: ActionItemKind
-    @State private var title: String = ""
-    @State private var notes: String = ""
-    @State private var includeDueDate: Bool = true
-    @State private var dueDate: Date = Date()
-    @State private var eventStart: Date = Calendar.current.date(byAdding: .hour, value: 1, to: Date()) ?? Date()
-    @State private var durationMinutes: Int = 30
-    @State private var allDay: Bool = false
-    @State private var approveImmediately: Bool = true
-    @State private var researchOutput: QuickResearchOutput = .brief
-    @State private var infographicOrientation: InfographicOrientation
-    @State private var videoMode: VideoProductionMode
-    @State private var videoAspectRatio: VideoAspectRatio
-    @State private var directAppleListId: String
-
-    let onOpenImportSource: (() -> Void)?
-    let onSave: (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, QuickResearchOutput, InfographicOrientation, VideoProductionMode, VideoAspectRatio) -> Void
-
-    init(
-        initialKind: ActionItemKind = .task,
-        reminderLists: [AppleReminderList] = [],
-        defaultReminderListId: String? = nil,
-        defaultInfographicOrientation: InfographicOrientation = .portrait,
-        defaultVideoMode: VideoProductionMode = .explainer,
-        defaultVideoAspectRatio: VideoAspectRatio = .landscape,
-        onOpenImportSource: (() -> Void)? = nil,
-        onSave: @escaping (ActionItemKind, String, String?, String?, String?, String?, Bool, Bool, ActionPriority?, [String]?, String?, QuickResearchOutput, InfographicOrientation, VideoProductionMode, VideoAspectRatio) -> Void
-    ) {
-        self.reminderLists = reminderLists
-        self.onOpenImportSource = onOpenImportSource
-        self.onSave = onSave
-        _kind = State(initialValue: initialKind)
-        _directAppleListId = State(initialValue: defaultReminderListId ?? "")
-        _infographicOrientation = State(initialValue: defaultInfographicOrientation)
-        _videoMode = State(initialValue: defaultVideoMode)
-        _videoAspectRatio = State(initialValue: defaultVideoAspectRatio)
-    }
-
-    private var smartParsed: ParsedQuickAdd {
-        NaturalDateQuickParser.parse(title)
-    }
-
-    private var titlePlaceholder: String {
-        guard kind == .searchQuery else {
-            return "e.g. Pay rent tomorrow #home !urgent"
-        }
-        switch researchOutput {
-        case .brief: return "Question to research"
-        case .sheet: return "Topic or dataset for Google Sheet"
-        case .infographic: return "Topic for grounded infographic"
-        case .video: return "Topic for narrated Video Overview"
-        }
-    }
-
-    private var notesPlaceholder: String {
-        if kind == .searchQuery && researchOutput == .infographic {
-            return "Visual direction or focus (optional)"
-        }
-        if kind == .searchQuery && researchOutput == .video {
-            return "Script direction, tone, or focus (optional)"
-        }
-        return "Notes (optional)"
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Type") {
-                    Picker("Action Kind", selection: $kind) {
-                        Text("Task").tag(ActionItemKind.task)
-                        Text("Event").tag(ActionItemKind.calendarEvent)
-                        Text("Research").tag(ActionItemKind.searchQuery)
-                    }
-                    .pickerStyle(.segmented)
-
-                    if kind == .searchQuery, let onOpenImportSource {
-                        Button {
-                            MeekerHaptics.lightTap()
-                            onOpenImportSource()
-                            dismiss()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "doc.badge.plus")
-                                    .foregroundStyle(MeekerTheme.cobalt)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("Import Source Instead")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text("URL, YouTube, PDF, photo, or pasted notes")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Section {
-                    TextField(titlePlaceholder, text: $title)
-                    if kind != .searchQuery && smartParsed.hasDetectedTokens {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                if let prio = smartParsed.priority {
-                                    PillBadge(prio.displayName, systemImage: prio == .urgent ? "flame.fill" : "exclamationmark", color: prio == .urgent ? MeekerTheme.coral : MeekerTheme.amber)
-                                }
-                                if let start = smartParsed.eventStart {
-                                    PillBadge(DateFormatting.shortEventString(start), systemImage: "clock.fill", color: MeekerTheme.cobalt)
-                                } else if let due = smartParsed.dueDate {
-                                    PillBadge(DateFormatting.ymdString(due), systemImage: "calendar", color: MeekerTheme.sage)
-                                }
-                                if let mins = smartParsed.durationMinutes {
-                                    PillBadge("\(mins)m", systemImage: "hourglass", color: MeekerTheme.cobalt)
-                                }
-                                ForEach(smartParsed.tags, id: \.self) { tag in
-                                    PillBadge("#\(tag)", color: MeekerTheme.cobalt)
-                                }
-                            }
-                        }
-                    }
-                    TextField(notesPlaceholder, text: $notes, axis: .vertical)
-                        .lineLimit(2...4)
-                } header: {
-                    Text("Details")
-                } footer: {
-                    if kind != .searchQuery {
-                        Text("Tip: type shorthand like \"tomorrow\", \"Friday 3pm 45m\", \"#tag\", or \"!urgent\".")
-                    }
-                }
-
-                if kind == .task {
-                    Section("Due Date") {
-                        Toggle("Set Due Date", isOn: $includeDueDate)
-                        if includeDueDate {
-                            DatePicker("Due", selection: $dueDate, displayedComponents: .date)
-                        }
-                    }
-
-                    if !reminderLists.isEmpty {
-                        Section {
-                            Picker("Save To", selection: $directAppleListId) {
-                                Text("Meeker + Default List").tag("")
-                                ForEach(reminderLists) { list in
-                                    Text("Apple Reminders · \(list.title)").tag(list.id)
-                                }
-                            }
-                        } footer: {
-                            Text("Pick any Apple Reminders list (like a grocery list) to save directly there without cluttering Today.")
-                        }
-                    }
-                } else if kind == .calendarEvent {
-                    Section("Schedule") {
-                        Toggle("All-day event", isOn: $allDay)
-                        DatePicker("Starts", selection: $eventStart, displayedComponents: allDay ? .date : [.date, .hourAndMinute])
-                        if !allDay {
-                            Picker("Duration", selection: $durationMinutes) {
-                                Text("15 min").tag(15)
-                                Text("30 min").tag(30)
-                                Text("45 min").tag(45)
-                                Text("60 min").tag(60)
-                                Text("90 min").tag(90)
-                            }
-                        }
-                    }
-                } else if kind == .searchQuery {
-                    Section {
-                        Picker("Deliverable", selection: $researchOutput) {
-                            ForEach(QuickResearchOutput.allCases) { output in
-                                Text(output.rawValue).tag(output)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-
-                        if researchOutput == .infographic {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Label("Create Infographic", systemImage: infographicOrientation.iconName)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color(red: 0.42, green: 0.30, blue: 0.84))
-                                Picker("Orientation", selection: $infographicOrientation) {
-                                    ForEach(InfographicOrientation.allCases) { orient in
-                                        Text(orient.displayName).tag(orient)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                            }
-                            .padding(.vertical, 2)
-                        } else if researchOutput == .video {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Label("Video Overview", systemImage: "film.stack")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color(red: 0.78, green: 0.22, blue: 0.44))
-                                Picker("Mode", selection: $videoMode) {
-                                    ForEach(VideoProductionMode.allCases) { mode in
-                                        Text(mode.shortName).tag(mode)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                                Picker("Aspect Ratio", selection: $videoAspectRatio) {
-                                    ForEach(VideoAspectRatio.allCases) { ratio in
-                                        Text(ratio.displayName).tag(ratio)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                            }
-                            .padding(.vertical, 2)
-                        } else if researchOutput == .sheet {
-                            Label("Build multi-tab Google Sheet from grounded data", systemImage: "tablecells.fill")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(MeekerTheme.sheetsGreen)
-                        }
-                    } header: {
-                        Text("Studio Deliverable")
-                    } footer: {
-                        switch researchOutput {
-                        case .brief:
-                            Text("Runs a grounded Gemini Search brief that you can upgrade to a White Paper, Slides, Sheet, Infographic, or Video Overview.")
-                        case .sheet:
-                            Text("Researches live facts with Google Search and builds a multi-tab Google Sheet with live formulas.")
-                        case .infographic:
-                            Text("Researches verified facts with Google Search and renders a publication-grade \(infographicOrientation.displayName) visual.")
-                        case .video:
-                            Text("Researches verified facts with Google Search and produces a narrated \(videoMode.displayName) \(videoAspectRatio.shortName) MP4 video overview.")
-                        }
-                    }
-                }
-
-                if !(kind == .searchQuery && researchOutput != .brief) {
-                    Section {
-                        Toggle("Approve & Sync Now", isOn: $approveImmediately)
-                    } footer: {
-                        Text("Turn off to place this item into your Review queue first.")
-                    }
-                }
-            }
-            .navigationTitle("Quick Add")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(kind == .searchQuery && researchOutput != .brief ? "Create" : "Add") {
-                        let parsed = kind == .searchQuery ? ParsedQuickAdd(cleanTitle: title) : smartParsed
-                        let finalTitle = parsed.cleanTitle
-                        let effectiveDue = parsed.dueDate ?? dueDate
-                        let dueStr = (includeDueDate || parsed.dueDate != nil) ? DateFormatting.ymdString(effectiveDue) : nil
-                        let effectiveStart = parsed.eventStart ?? parsed.dueDate ?? eventStart
-                        let effectiveDuration = parsed.durationMinutes ?? durationMinutes
-                        let startStr = DateFormatting.localISOString(effectiveStart)
-                        let endDate = Calendar.current.date(byAdding: .minute, value: effectiveDuration, to: effectiveStart) ?? effectiveStart
-                        let endStr = DateFormatting.localISOString(endDate)
-                        onSave(
-                            kind,
-                            finalTitle,
-                            notes,
-                            dueStr,
-                            startStr,
-                            endStr,
-                            allDay,
-                            approveImmediately,
-                            parsed.priority,
-                            parsed.tags.isEmpty ? nil : parsed.tags,
-                            directAppleListId.isEmpty ? nil : directAppleListId,
-                            researchOutput,
-                            infographicOrientation,
-                            videoMode,
-                            videoAspectRatio
-                        )
-                        dismiss()
-                    }
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .fontWeight(.semibold)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Native Apple Reminder Row & Edit Sheet
-
-private struct AppleReminderRowCard: View {
-    let reminder: AppleReminderItem
-    let availableLists: [AppleReminderList]
-    let onToggleComplete: () -> Void
-    let onEdit: () -> Void
-    let onSnoozeDays: (Int) -> Void
-    let onSnoozeNextMonday: () -> Void
-    let onMoveToList: (AppleReminderList) -> Void
-    let onDelete: () -> Void
-
-    private var isOverdue: Bool {
-        guard let due = reminder.dueDate, due.count >= 10 else { return false }
-        return String(due.prefix(10)) < DateFormatting.ymdString()
-    }
-
-    private var listAccent: Color {
-        Color(meekerHex: reminder.listColorHex) ?? MeekerTheme.sage
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
-                Button(action: onToggleComplete) {
-                    Image(systemName: reminder.isCompleted ? "checkmark.circle.fill" : "circle")
-                        .font(.title3)
-                        .foregroundStyle(reminder.isCompleted ? MeekerTheme.sage : listAccent)
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 1)
-                .accessibilityLabel("Complete \(reminder.title) in Apple Reminders")
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(reminder.title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(3)
-                        Spacer(minLength: 4)
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(listAccent)
-                                .frame(width: 6, height: 6)
-                            Text(reminder.listName)
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(listAccent.opacity(0.14), in: Capsule())
-                        .foregroundStyle(listAccent)
-                    }
-
-                    if let dueLabel = reminder.formattedDueLabel {
-                        Label(isOverdue ? "Overdue · \(dueLabel)" : dueLabel, systemImage: "calendar")
-                            .font(.caption)
-                            .foregroundStyle(isOverdue ? MeekerTheme.coral : MeekerTheme.sage)
-                    }
-
-                    if !reminder.notes.isEmpty {
-                        Text(reminder.notes)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
-                    }
-
-                    if reminder.priority >= .high {
-                        PillBadge(
-                            reminder.priority == .urgent ? "Urgent" : "High",
-                            systemImage: reminder.priority == .urgent ? "flame.fill" : "exclamationmark",
-                            color: reminder.priority == .urgent ? MeekerTheme.coral : MeekerTheme.amber
-                        )
-                        .padding(.top, 2)
-                    }
-                }
-            }
-
-            HStack(spacing: 8) {
-                Button(action: onEdit) {
-                    Image(systemName: "pencil")
-                        .font(.caption.weight(.semibold))
-                        .padding(7)
-                        .background(Color.primary.opacity(0.06), in: Circle())
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Edit \(reminder.title)")
-
-                Spacer()
-
-                Menu {
-                    Button(action: onToggleComplete) {
-                        Label("Complete", systemImage: "checkmark.circle")
-                    }
-
-                    Menu {
-                        Button("Tomorrow (+1d)") { onSnoozeDays(1) }
-                        Button("In 3 Days (+3d)") { onSnoozeDays(3) }
-                        Button("Next Monday") { onSnoozeNextMonday() }
+    private func allEvents(_ rows: [CalendarAgendaEvent], loading: Bool) -> some View {
+        let grouped = Dictionary(grouping: rows) { $0.start.map(Calendar.current.startOfDay(for:)) ?? .distantFuture }
+        return LazyVStack(alignment: .leading, spacing: 12) {
+            if loading { ProgressView("Loading calendar…") }
+            else if rows.isEmpty { Text("No matching events").foregroundStyle(.secondary) }
+            ForEach(grouped.keys.sorted(), id: \.self) { key in
+                if key == .distantFuture {
+                    Text("Unscheduled").font(.headline)
+                } else {
+                    Button {
+                        scheduleDay = key
+                        showAllDates = false
                     } label: {
-                        Label("Snooze", systemImage: "clock.arrow.circlepath")
-                    }
-
-                    let otherLists = availableLists.filter { $0.id != reminder.listId }
-                    if !otherLists.isEmpty {
-                        Menu {
-                            ForEach(otherLists) { list in
-                                Button(list.title) { onMoveToList(list) }
-                            }
-                        } label: {
-                            Label("Move to List", systemImage: "folder")
-                        }
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive, action: onDelete) {
-                        Label("Delete Reminder", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.caption.weight(.bold))
-                        .padding(7)
-                        .background(Color.primary.opacity(0.06), in: Circle())
-                        .foregroundStyle(.secondary)
+                        Text(key, format: .dateTime.weekday(.wide).month().day().year()).font(.headline)
+                    }.padding(.top, 10)
                 }
-                .accessibilityLabel("More actions for \(reminder.title)")
+                ForEach(grouped[key] ?? []) { row in
+                    eventRow(row)
+                    Divider()
+                }
             }
         }
-        .padding(14)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(isOverdue ? MeekerTheme.coral.opacity(0.30) : Color.primary.opacity(0.06), lineWidth: 1)
-        )
+    }
+
+    private func openTime(_ plan: DaySchedule) -> some View {
+        TimelineView(.everyMinute) { context in
+            let gaps = plan.gaps(after: context.date)
+            if !gaps.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Open time").font(.headline)
+                    ForEach(gaps) { gap in
+                        Button {
+                            quickAdd = NewPlanItem(kind: .calendarEvent, date: gap.start)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(gap.start..<gap.end, format: .interval.hour().minute())
+                                Spacer()
+                                Text(Duration.seconds(gap.durationMinutes * 60).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated)))
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "plus.circle").foregroundStyle(MeekerTheme.sage)
+                            }.font(.subheadline).frame(minHeight: 44).padding(.horizontal, 12)
+                                .background(MeekerTheme.sage.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                        }.buttonStyle(.plain).accessibilityHint("Add an event at this time")
+                    }
+                }
+            }
+        }
+    }
+
+    private func emptyAgenda(day: Date) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(model.preferences.syncAppleCalendar && EventKitBridge.hasCalendarAuthorization
+                 ? "No events scheduled." : "No Meeker events scheduled.")
+                .foregroundStyle(.secondary)
+            Button("Add an event") { quickAdd = NewPlanItem(kind: .calendarEvent, date: day) }
+                .frame(minHeight: 44)
+        }
+    }
+
+    private func openEvent(_ event: CalendarAgendaEvent) {
+        if event.isNative { selectedEvent = event } else { editing = event.item }
+    }
+
+    private func eventRow(_ event: CalendarAgendaEvent, day: Date? = nil, compact: Bool = false) -> some View {
+        HStack(spacing: 8) {
+            Button { openEvent(event) } label: { AgendaLabel(event: event, day: day, compact: compact) }
+            if !compact && !event.isNative {
+                Menu { itemActions(event.item) } label: { Image(systemName: "ellipsis").foregroundStyle(.secondary).frame(width: 36, height: 44) }
+                    .accessibilityLabel("More actions for \(event.item.title)")
+            }
+        }
+        .buttonStyle(.plain)
         .contextMenu {
-            Button(action: onToggleComplete) {
-                Label("Complete", systemImage: "checkmark.circle")
-            }
-            Button(action: onEdit) {
-                Label("Edit", systemImage: "pencil")
-            }
-            Divider()
-            Button(role: .destructive, action: onDelete) {
-                Label("Delete Reminder", systemImage: "trash")
-            }
+            if event.isNative { Button("View details", systemImage: "calendar") { openEvent(event) } }
+            else { itemActions(event.item) }
         }
+    }
+
+    private func exportCalendar(_ items: [ActionItem]) {
+        do {
+            sharedFile = IdentifiableURL(url: try ICSExporter.writeTemporaryICSFile(events: items, filenameStem: "Meeker-Schedule"))
+        } catch { model.showToast(error.localizedDescription) }
     }
 }
 
@@ -1875,12 +1114,13 @@ private struct EditAppleReminderSheet: View {
     @Environment(\.dismiss) private var dismiss
     let reminder: AppleReminderItem
     let lists: [AppleReminderList]
-    let onSave: (String, String, String?, ActionPriority, String?) -> Void
+    let onSave: (String, String, String?, String?, ActionPriority, String?) -> Void
     let onDelete: () -> Void
 
     @State private var title: String
     @State private var notes: String
     @State private var hasDueDate: Bool
+    @State private var hasTime: Bool
     @State private var dueDate: Date
     @State private var priority: ActionPriority
     @State private var selectedListId: String
@@ -1888,7 +1128,7 @@ private struct EditAppleReminderSheet: View {
     init(
         reminder: AppleReminderItem,
         lists: [AppleReminderList],
-        onSave: @escaping (String, String, String?, ActionPriority, String?) -> Void,
+        onSave: @escaping (String, String, String?, String?, ActionPriority, String?) -> Void,
         onDelete: @escaping () -> Void
     ) {
         self.reminder = reminder
@@ -1897,7 +1137,8 @@ private struct EditAppleReminderSheet: View {
         self.onDelete = onDelete
         _title = State(initialValue: reminder.title)
         _notes = State(initialValue: reminder.notes)
-        if let due = reminder.dueDate, let parsed = DateFormatting.parseISO(due) {
+        _hasTime = State(initialValue: reminder.dueTime != nil)
+        if let due = reminder.dueDate, let parsed = DateFormatting.parseISO(due + (reminder.dueTime.map { "T\($0):00" } ?? "")) {
             _hasDueDate = State(initialValue: true)
             _dueDate = State(initialValue: parsed)
         } else {
@@ -1938,6 +1179,8 @@ private struct EditAppleReminderSheet: View {
                     Toggle("Has due date", isOn: $hasDueDate)
                     if hasDueDate {
                         DatePicker("Due", selection: $dueDate, displayedComponents: [.date])
+                        Toggle("At a time", isOn: $hasTime)
+                        if hasTime { DatePicker("Time", selection: $dueDate, displayedComponents: .hourAndMinute) }
                     }
                 }
 
@@ -1963,6 +1206,7 @@ private struct EditAppleReminderSheet: View {
                             title.trimmingCharacters(in: .whitespacesAndNewlines),
                             notes.trimmingCharacters(in: .whitespacesAndNewlines),
                             hasDueDate ? DateFormatting.ymdString(dueDate) : nil,
+                            hasDueDate && hasTime ? String(DateFormatting.localISOString(dueDate).dropFirst(11).prefix(5)) : nil,
                             priority,
                             selectedListId
                         )
@@ -1976,14 +1220,751 @@ private struct EditAppleReminderSheet: View {
     }
 }
 
-private extension Color {
-    init?(meekerHex raw: String?) {
-        guard let raw else { return nil }
-        let hex = raw.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
-        guard hex.count == 6, let value = UInt64(hex, radix: 16) else { return nil }
-        let r = Double((value >> 16) & 0xFF) / 255.0
-        let g = Double((value >> 8) & 0xFF) / 255.0
-        let b = Double(value & 0xFF) / 255.0
-        self.init(red: r, green: g, blue: b)
+
+private func isShowing<T: Sendable>(_ item: Binding<T?>) -> Binding<Bool> {
+    Binding(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })
+}
+
+private struct PlanHeading: View {
+    let title: String
+    let date: Date?
+    let add: () -> Void
+
+    init(_ title: String, date: Date? = nil, add: @escaping () -> Void) {
+        self.title = title
+        self.date = date
+        self.add = add
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button(action: add) {
+                    Image(systemName: "plus").font(.title2.weight(.medium)).frame(width: 44, height: 44)
+                }.buttonStyle(.plain).accessibilityLabel(date == nil ? "New project" : "Add reminder or event")
+            }
+            if let date { Text(date, format: .dateTime.weekday(.wide).month(.abbreviated).day()).font(.headline).foregroundStyle(.secondary) }
+        }
+    }
+}
+
+private struct SearchBox: View {
+    @Binding var query: String
+    let hint: String
+    var body: some View {
+        HStack {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField(hint, text: $query).submitLabel(.search).autocorrectionDisabled()
+            if !query.isEmpty {
+                Button("Clear", systemImage: "xmark.circle.fill") { query = "" }.labelStyle(.iconOnly).tint(.secondary)
+            }
+        }.padding(.horizontal, 12).frame(minHeight: 44).background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+private struct BriefPlayback: View {
+    let model: MeekerAppModel
+    let brief: DailyBriefing
+    let deviceOnly: Bool
+    var open: (() -> Void)?
+    private let player = AudioBriefPlayer.shared
+
+    var body: some View {
+        let active = player.isActive(id: "daily-briefing")
+        let words = AudioBriefPlayer.briefingScript(from: brief).split(separator: " ").count
+        return HStack(spacing: 12) {
+            Button {
+                if deviceOnly {
+                    player.toggleDeviceSpeech(id: "daily-briefing", script: AudioBriefPlayer.briefingScript(from: brief))
+                } else { model.toggleSpeakBriefing(brief) }
+            } label: {
+                ZStack {
+                    Circle().fill(MeekerTheme.amber).frame(width: 34, height: 34)
+                    if active && player.isLoading { ProgressView().tint(.white) }
+                    else { Image(systemName: active ? "stop.fill" : "play.fill").foregroundStyle(.white).font(.subheadline) }
+                }.frame(width: 44, height: 44)
+            }.accessibilityLabel(active ? "Stop brief" : "Listen to morning brief")
+            if let open {
+                Button(action: open) {
+                    HStack {
+                        Text("Morning brief").font(.headline)
+                        Spacer()
+                        Text("~\(max(1, Int(ceil(Double(words) / 145)))) min").font(.subheadline).foregroundStyle(.secondary)
+                    }.frame(minHeight: 44).contentShape(Rectangle())
+                }
+            } else if active && player.duration > 0 {
+                ProgressView(value: min(player.currentTime, player.duration), total: player.duration).tint(MeekerTheme.amber)
+                Text(Duration.seconds(player.currentTime).formatted(.time(pattern: .minuteSecond))).monospacedDigit()
+            } else {
+                Text(active ? "Playing brief" : "Listen to your brief").font(.headline)
+                Spacer()
+            }
+        }.buttonStyle(.plain).padding(.leading, 6).padding(.trailing, 14).padding(.vertical, 6)
+            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 15))
+    }
+}
+
+private struct FocusSessionView: View {
+    let model: MeekerAppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ScrollView {
+            if let session = model.activeFocusSession {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let finished = session.isFinished(at: context.date)
+                    VStack(spacing: 28) {
+                        Text(session.itemTitle).font(.title2.bold()).multilineTextAlignment(.center)
+                        ZStack {
+                            Circle().stroke(.primary.opacity(0.07), lineWidth: 12)
+                            Circle().trim(from: 0, to: session.progress(at: context.date))
+                                .stroke(MeekerTheme.amber, style: .init(lineWidth: 12, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                            VStack {
+                                Text(session.formattedRemaining(at: context.date)).font(.system(size: 52, weight: .medium)).monospacedDigit()
+                                Text(finished ? "Time’s up" : session.isPaused ? "Paused" : "Focusing").foregroundStyle(.secondary)
+                            }
+                        }.aspectRatio(1, contentMode: .fit).frame(maxWidth: 290).padding(10)
+                        HStack {
+                            if !finished {
+                                Button(session.isPaused ? "Resume" : "Pause") { model.toggleFocusPause() }
+                            }
+                            Button("+5 min") { model.extendFocusSession(minutes: 5) }
+                        }.buttonStyle(.bordered).controlSize(.large)
+                        Button("Complete reminder") { Task { await model.completeFocusedTask() } }
+                            .buttonStyle(.borderedProminent).controlSize(.large)
+                        Button("End session", role: .destructive) { model.endFocusSession() }
+                    }.frame(maxWidth: .infinity).padding(24)
+                }
+            }
+        }.navigationTitle("Focus")
+            .onChange(of: model.activeFocusSession == nil, initial: true) { _, ended in if ended { dismiss() } }
+    }
+}
+
+private struct ConversionSheet: View {
+    let item: ActionItem
+    let convert: (Date?, Date?) -> Void
+    @State private var start: Date
+    @State private var end: Date
+    @Environment(\.dismiss) private var dismiss
+
+    init(item: ActionItem, convert: @escaping (Date?, Date?) -> Void) {
+        self.item = item
+        self.convert = convert
+        let initial: Date
+        if let due = item.dueDate.flatMap(DateFormatting.parseISO) {
+            initial = item.dueDate?.contains("T") == true ? due : Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: due) ?? due
+        } else {
+            initial = Calendar.current.dateInterval(of: .hour, for: .now)?.end ?? .now
+        }
+        _start = State(initialValue: initial)
+        _end = State(initialValue: initial.addingTimeInterval(1800))
+    }
+
+    var body: some View {
+        let event = item.kind == .task
+        NavigationStack {
+            Form {
+                Section {
+                    Text(item.title).font(.headline)
+                    if event {
+                        DatePicker("Starts", selection: $start)
+                        DatePicker("Ends", selection: $end, in: start.addingTimeInterval(900)...)
+                    } else if let date = item.start.flatMap(DateFormatting.parseISO) {
+                        LabeledContent("Due", value: date.formatted(date: .abbreviated, time: item.allDay == true ? .omitted : .shortened))
+                    }
+                } footer: {
+                    Text("This replaces the original with a proposal in Capture." +
+                         (item.appleEventId == nil ? "" : " The original will also be removed from \(event ? "Apple Reminders" : "Calendar")."))
+                }
+                Button(event ? "Turn into event" : "Turn into reminder") {
+                    convert(event ? start : nil, event ? end : nil)
+                    dismiss()
+                }
+            }
+            .navigationTitle(event ? "New event" : "New reminder").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            .onChange(of: start) { old, value in end = value.addingTimeInterval(max(900, end.timeIntervalSince(old))) }
+        }
+    }
+}
+
+private struct PlanComposer: View {
+    let model: MeekerAppModel
+    let request: NewPlanItem
+    let onSave: (ActionItem) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var kind: ActionItemKind
+    @State private var title = ""
+    @State private var notes = ""
+    @State private var start: Date
+    @State private var end: Date
+    @State private var hasDue = true
+    @State private var hasTime = false
+    @State private var allDay = false
+    @State private var throughDay: Date?
+    @State private var priority: ActionPriority = .normal
+    @State private var tags = ""
+    @State private var listID: String?
+    @State private var saving = false
+    @State private var conflict: ConflictAssessment?
+    private var event: Bool { kind == .calendarEvent }
+    private var cleanTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var parsed: ParsedQuickAdd { NaturalDateQuickParser.parse(title) }
+    private var invalid: Bool { cleanTitle.isEmpty || saving || event && !allDay && end.timeIntervalSince(start) < 900 }
+    private var startSelection: Binding<Date> {
+        Binding(get: { start }, set: { date in
+            let duration = max(900, end.timeIntervalSince(start))
+            start = date
+            end = date.addingTimeInterval(duration)
+        })
+    }
+
+    private var unfinished: [ActionItem] {
+        guard request.listID == nil, cleanTitle.isEmpty, notes.isEmpty, tags.isEmpty else { return [] }
+        return model.actionItems.filter {
+            $0.kind != .searchQuery && ($0.status == .pending || $0.status == .failed)
+                && ($0.sessionId.hasPrefix("sess_manual_") || $0.sourceText == "Manually added")
+        }.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    init(model: MeekerAppModel, request: NewPlanItem, onSave: @escaping (ActionItem) -> Void) {
+        self.model = model
+        self.request = request
+        self.onSave = onSave
+        _kind = State(initialValue: request.kind)
+        _listID = State(initialValue: request.listID)
+        let calendar = Calendar.current
+        var initial = request.date
+        if calendar.startOfDay(for: initial) == initial || request.kind == .task {
+            if calendar.isDateInToday(initial) {
+                let hour = calendar.dateInterval(of: .hour, for: .now)?.end ?? .now
+                initial = request.kind == .task && !calendar.isDateInToday(hour) ? .now : hour
+            } else { initial = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: initial) ?? initial }
+        }
+        _start = State(initialValue: initial)
+        _end = State(initialValue: initial.addingTimeInterval(1800))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if request.listID == nil {
+                    Picker("Type", selection: $kind) {
+                        Text("Reminder").tag(ActionItemKind.task)
+                        Text("Event").tag(ActionItemKind.calendarEvent)
+                    }.pickerStyle(.segmented)
+                }
+                Section {
+                    TextField(event ? "Event title" : "Remind me to…", text: $title, axis: .vertical)
+                    if parsed.cleanTitle != cleanTitle && !parsed.cleanTitle.isEmpty {
+                        Button("Use suggested details for “\(parsed.cleanTitle)”") { apply(parsed) }
+                    }
+                    TextField("Notes", text: $notes, axis: .vertical).lineLimit(2...6)
+                }
+                if event {
+                    Section {
+                        Toggle("All day", isOn: $allDay)
+                        DatePicker("Starts", selection: startSelection, displayedComponents: allDay ? [.date] : [.date, .hourAndMinute])
+                        if allDay {
+                            DatePicker("Through", selection: Binding(
+                                get: { max(throughDay ?? start, start) }, set: { throughDay = $0 }
+                            ), in: Calendar.current.startOfDay(for: start)..., displayedComponents: .date)
+                        } else {
+                            DatePicker("Ends", selection: $end, in: start.addingTimeInterval(900)...)
+                        }
+                    }
+                } else {
+                    Section {
+                        Toggle("Due date", isOn: $hasDue)
+                        if hasDue {
+                            DatePicker("Date", selection: startSelection, displayedComponents: .date)
+                            Toggle("At a time", isOn: $hasTime)
+                            if hasTime { DatePicker("Time", selection: startSelection, displayedComponents: .hourAndMinute) }
+                        }
+                        Picker("Priority", selection: $priority) {
+                            ForEach(ActionPriority.allCases) { Text($0.displayName).tag($0) }
+                        }
+                        if model.preferences.syncAppleReminders && model.appleRemindersAuthorized && !model.appleReminderLists.isEmpty {
+                            Picker("Save to", selection: $listID) {
+                                Text(model.defaultAppleReminderList.map { "Meeker + \($0.title)" } ?? "Meeker").tag(String?.none)
+                                ForEach(model.appleReminderLists) { Text($0.title).tag(Optional($0.id)) }
+                            }
+                        }
+                    }
+                }
+                if event || listID == nil {
+                    TextField("Tags, separated by commas", text: $tags)
+                    Button("Send to Capture for approval") { save(approve: false) }.disabled(invalid)
+                }
+                let pending = unfinished
+                if !pending.isEmpty {
+                    Menu {
+                        ForEach(pending) { item in
+                            Button(item.title, systemImage: item.kind.iconName) {
+                                onSave(item)
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Label("Continue in Capture (\(pending.count))", systemImage: "waveform")
+                    }
+                }
+            }
+            .disabled(saving)
+            .navigationTitle(event ? "New event" : "New reminder")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        if event && !allDay { checkSchedule() }
+                        else { save(approve: true) }
+                    } label: { if saving { ProgressView() } else { Text("Add").bold() } }
+                        .disabled(invalid)
+                }
+            }
+            .interactiveDismissDisabled(saving)
+            .confirmationDialog("Schedule conflict", isPresented: isShowing($conflict), titleVisibility: .visible, presenting: conflict) { assessment in
+                if let alternate = assessment.suggestedStart, let finish = assessment.suggestedEnd {
+                    Button("Use \(alternate.formatted(date: .abbreviated, time: .shortened))") { start = alternate; end = finish }
+                }
+                Button("Resolve in Capture") { save(approve: false) }
+                Button("Change time", role: .cancel) {}
+            } message: { Text($0.warning) }
+        }
+    }
+
+    private func apply(_ details: ParsedQuickAdd) {
+        title = details.cleanTitle
+        if let inferred = details.priority { priority = inferred }
+        if let date = details.eventStart ?? details.dueDate {
+            start = date
+            hasDue = true
+            hasTime = details.eventStart != nil
+        }
+        end = start.addingTimeInterval(Double(max(15, details.durationMinutes ?? 30)) * 60)
+        tags = ([tags] + details.tags).filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    private func checkSchedule() {
+        saving = true
+        Task {
+            let item = ActionItem(kind: .calendarEvent, title: cleanTitle,
+                                  start: DateFormatting.localISOString(start), end: DateFormatting.localISOString(end))
+            if let check = await model.scheduleConflict(for: item) {
+                saving = false
+                conflict = check
+            } else { save(approve: true) }
+        }
+    }
+
+    private func save(approve: Bool) {
+        saving = true
+        let day = DateFormatting.ymdString(start)
+        let due = hasDue ? (hasTime ? DateFormatting.localISOString(start) : day) : nil
+        let first = allDay ? Calendar.current.startOfDay(for: start) : start
+        let last = allDay ? Calendar.current.dateInterval(of: .day, for: max(start, throughDay ?? start))?.end ?? end : end
+        let taskTags = tags.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "#" }).map(String.init)
+        Task {
+            if let listID, !event {
+                let time = String(format: "%02d:%02d", Calendar.current.component(.hour, from: start), Calendar.current.component(.minute, from: start))
+                await model.createAppleReminder(title: cleanTitle, notes: notes, dueDate: hasDue ? day : nil,
+                                                dueTime: hasDue && hasTime ? time : nil, priority: priority, listId: listID)
+            } else {
+                if let saved = await model.addManualAction(
+                    kind: kind, title: cleanTitle, notes: notes, dueDate: event ? nil : due,
+                    start: event ? DateFormatting.localISOString(first) : nil, end: event ? DateFormatting.localISOString(last) : nil,
+                    allDay: event && allDay, approveImmediately: approve, priority: event ? nil : priority, tags: taskTags
+                ) { onSave(saved) }
+            }
+            dismiss()
+        }
+    }
+}
+
+
+// MARK: - Projects
+
+private struct ProjectRequest: Identifiable {
+    let id = UUID()
+    let item: ActionItem
+    var launch: ProjectWorkspaceInitialLaunch = .defaultTab
+}
+
+private enum ProjectScope: String, CaseIterable {
+    case all = "All projects"
+    case running = "In progress"
+    case ready = "Ready"
+    case failed = "Needs attention"
+}
+
+struct ProjectsView: View {
+    @Bindable var model: MeekerAppModel
+    @State private var query = ""
+    @State private var scope = ProjectScope.all
+    @State private var adding = false
+    @State private var importing = false
+    @State private var importAfterAdd = false
+    @State private var pendingProject: ActionItem?
+    @State private var workspace: ProjectRequest?
+    @State private var editing: ActionItem?
+    @State private var deleteAfterEdit: ActionItem?
+    @State private var deleting: ActionItem?
+    @State private var share: IdentifiableURL?
+    @State private var exporting: String?
+
+    private var projects: [ActionItem] {
+        model.actionItems.filter { item in
+            guard item.kind == .searchQuery && item.status != .dismissed && item.status != .undone else { return false }
+            return item.status != .pending || item.isAnyBackgroundJobActive || item.hasCompletedWhitePaper ||
+                item.hasCompletedInfographic || item.hasCompletedGoogleSheet || item.hasCompletedGoogleSlides ||
+                item.hasCompletedVideo || item.condensedAnswer?.isEmpty == false || item.detailedAnswer?.isEmpty == false
+        }.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    private func includes(_ item: ActionItem) -> Bool {
+        switch scope {
+        case .all: return true
+        case .running: return item.isAnyBackgroundJobActive
+        case .ready: return !item.isAnyBackgroundJobActive && item.status != .failed
+        case .failed: return item.status == .failed
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    PlanHeading("Projects") { adding = true }
+                    SearchBox(query: $query, hint: "Search projects and files")
+                    library
+                }
+                .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 28)
+                .frame(maxWidth: 780)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(MeekerTheme.groupedBackground)
+            .refreshable { await model.checkCloudHealthAndSync(forceIfInFlight: true) }
+            .toolbar(.hidden, for: .navigationBar)
+        }
+        .sheet(isPresented: $adding, onDismiss: {
+            if importAfterAdd { importAfterAdd = false; importing = true }
+            else { openPendingProject() }
+        }) {
+            ProjectComposer(model: model, onImport: { importAfterAdd = true }, onCreate: { pendingProject = $0 })
+        }
+        .sheet(isPresented: $importing, onDismiss: openPendingProject) {
+            ImportSourceSheet(model: model, onImportedNewItem: { pendingProject = $0 })
+        }
+        .sheet(item: $workspace) { request in
+            ResearchReportSheet(item: request.item, initialLaunch: request.launch) { depth in
+                await model.rerunResearch(request.item, depth: depth)
+            }.environment(model)
+        }
+        .sheet(item: $editing, onDismiss: {
+            deleting = deleteAfterEdit
+            deleteAfterEdit = nil
+        }) { item in
+            EditActionSheet(item: item, onSave: { model.saveEditedAction($0) }, onDelete: { deleteAfterEdit = item })
+        }
+        .sheet(item: $share) { PDFActivityShareSheet(url: $0.url) }
+        .confirmationDialog("Delete “\(deleting?.title ?? "")”?", isPresented: isShowing($deleting), titleVisibility: .visible, presenting: deleting) { item in
+            Button("Delete project", role: .destructive) { model.dismissAction(item) }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func openPendingProject() {
+        guard let pendingProject else { return }
+        self.pendingProject = nil
+        if pendingProject.status == .pending && !pendingProject.isAnyBackgroundJobActive {
+            model.reviewInCapture(pendingProject)
+        } else {
+            workspace = ProjectRequest(item: pendingProject)
+        }
+    }
+
+    @ViewBuilder
+    private var library: some View {
+        let candidates = projects.filter(includes)
+        let visible = ActionSyncMerger.filterActions(candidates, query: query)
+        let files = matchingFiles(in: candidates)
+        HStack {
+            Text(scope == .all ? (query.isEmpty ? "Recent" : "Projects") : scope.rawValue)
+                .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Spacer()
+            Menu {
+                Picker("Show", selection: $scope) {
+                    ForEach(ProjectScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+            } label: {
+                Image(systemName: "slider.horizontal.3").font(.title3).frame(width: 40, height: 44)
+            }.tint(scope == .all ? .primary : MeekerTheme.amber).accessibilityLabel("Filter projects")
+            Menu {
+                Button("Import a source", systemImage: "square.and.arrow.down") { importing = true }
+                Button("Export projects as Markdown", systemImage: "square.and.arrow.up") { exportLibrary(visible) }
+                    .disabled(visible.isEmpty)
+            } label: {
+                Image(systemName: "ellipsis").font(.title3).frame(width: 40, height: 44)
+            }.tint(.primary).accessibilityLabel("Import and export")
+        }
+        if visible.isEmpty && files.isEmpty {
+            if query.isEmpty && scope == .all {
+                ContentUnavailableView {
+                    Label("Your first project", systemImage: "folder")
+                } description: {
+                    Text("Research a question or bring in a source to get started.")
+                } actions: {
+                    Button("New project") { adding = true }.buttonStyle(.borderedProminent)
+                    Button("Import a source") { importing = true }
+                }
+            } else {
+                Button("No matches. Clear filters") { query = ""; scope = .all }
+            }
+        } else {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                ForEach(visible.prefix(3)) { item in
+                    projectRow(item, featured: item.id == visible.first?.id && query.isEmpty)
+                    Divider()
+                }
+                if !files.isEmpty {
+                    Text(query.isEmpty ? "Recent files" : "Files").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    ForEach(files) { file in fileRow(file) }
+                    Divider()
+                }
+                if visible.count > 3 {
+                    Text("More projects").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    ForEach(visible.dropFirst(3)) { item in projectRow(item); Divider() }
+                }
+            }
+        }
+    }
+
+    private func matchingFiles(in items: [ActionItem]) -> [UnifiedArtifactDescriptor] {
+        if query.isEmpty && scope == .all { return model.recentUnifiedArtifacts(limit: 5) }
+        var ids = Set<String>()
+        let matches = items.flatMap { model.unifiedArtifacts(for: $0) }.filter { file in
+            ids.insert(file.id).inserted &&
+                (query.isEmpty || [file.title, file.projectTitle, file.subtitle, file.kind.displayName].contains { $0.localizedCaseInsensitiveContains(query) })
+        }.sorted { $0.createdAt > $1.createdAt }
+        return query.isEmpty ? Array(matches.prefix(5)) : matches
+    }
+
+    private func projectRow(_ item: ActionItem, featured: Bool = false) -> some View {
+        let files = model.unifiedArtifacts(for: item)
+        let cover = files.first { $0.thumbnailAssetId?.isEmpty == false }
+        let wide = featured && cover != nil
+        let sourceCount = item.sources?.count ?? 0
+        return VStack(alignment: .leading, spacing: 10) {
+            if wide {
+                Button { workspace = ProjectRequest(item: item) } label: {
+                    ProjectCover(model: model, file: cover, wide: true)
+                }.accessibilityLabel(item.title)
+            }
+            HStack(alignment: .center, spacing: 14) {
+                Button { workspace = ProjectRequest(item: item) } label: {
+                    HStack(spacing: 14) {
+                        if !wide { ProjectCover(model: model, file: cover ?? files.first, wide: false) }
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(item.title).font(wide ? .title3.bold() : .headline).lineLimit(3)
+                            if let job = model.activeResearchJobBanner(for: item) {
+                                Text(job.stage).font(.subheadline).foregroundStyle(.secondary)
+                                if let progress = job.progress { ProgressView(value: Double(progress), total: 100) }
+                            } else if item.status == .failed {
+                                Label("Needs attention", systemImage: "exclamationmark.circle").font(.subheadline).foregroundStyle(.orange)
+                            } else {
+                                Text("\(sourceCount) source\(sourceCount == 1 ? "" : "s") · \(files.count) file\(files.count == 1 ? "" : "s")")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.contentShape(Rectangle())
+                }
+                if exporting == item.id { ProgressView() }
+                else {
+                    Menu { projectMenu(item) } label: { Image(systemName: "ellipsis").frame(width: 36, height: 44) }
+                        .accessibilityLabel("Actions for \(item.title)")
+                }
+            }
+        }.buttonStyle(.plain).contextMenu { projectMenu(item) }
+    }
+
+    @ViewBuilder
+    private func projectMenu(_ item: ActionItem) -> some View {
+        if item.status == .failed {
+            Button("Retry", systemImage: "arrow.clockwise") { Task { await model.approveAction(item) } }
+        }
+        Button("Open project", systemImage: "folder") { workspace = ProjectRequest(item: item) }
+        Button("Create", systemImage: "plus") { workspace = ProjectRequest(item: item, launch: .chooseFormat) }
+        Button("Edit", systemImage: "pencil") { editing = item }
+        Button("Duplicate in Capture", systemImage: "plus.square.on.square") {
+            let oldIDs = Set(model.actionItems.map(\.id))
+            model.duplicateAction(item)
+            if let new = model.actionItems.first(where: { !oldIDs.contains($0.id) && $0.status == .pending }) { model.reviewInCapture(new) }
+        }
+        Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = [item.title, item.notes, item.condensedAnswer].compactMap { $0 }.joined(separator: "\n") }
+        Button("Share PDF", systemImage: "square.and.arrow.up") {
+            exporting = item.id
+            Task {
+                defer { exporting = nil }
+                if let url = await model.exportQuickPDFForActionItem(item) { share = IdentifiableURL(url: url) }
+            }
+        }.disabled(exporting != nil)
+        Button("Delete project", systemImage: "trash", role: .destructive) { deleting = item }
+    }
+
+    private func fileRow(_ file: UnifiedArtifactDescriptor) -> some View {
+        Button {
+            guard let item = model.actionItem(forReportId: file.reportId, fallbackActionItemId: file.actionItemId) else {
+                model.showToast("This project is no longer available.")
+                return
+            }
+            model.recordArtifactOpened(file)
+            workspace = ProjectRequest(item: item, launch: .openArtifact(file))
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: file.kind.iconName).font(.title3).frame(width: 36, height: 44)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(file.title).lineLimit(2).font(.body.weight(.medium))
+                    Text("\(file.kind.displayName) · \(file.projectTitle)").lineLimit(1).font(.footnote).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private func exportLibrary(_ items: [ActionItem]) {
+        let content = ResearchMarkdownHTMLConverter.formatResearchCompendium(items: items)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Meeker-Research-Library.md")
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            share = IdentifiableURL(url: url)
+        } catch { model.showToast(error.localizedDescription) }
+    }
+}
+
+private struct ProjectCover: View {
+    let model: MeekerAppModel
+    let file: UnifiedArtifactDescriptor?
+    let wide: Bool
+    @State private var image: UIImage?
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 12)
+            .fill(MeekerTheme.amber.opacity(0.12))
+            .frame(width: wide ? nil : 78, height: wide ? 165 : 68)
+            .overlay {
+                if let image { Image(uiImage: image).resizable().scaledToFill() }
+                else { Image(systemName: file?.kind.iconName ?? "folder").font(.title).foregroundStyle(MeekerTheme.amber) }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .accessibilityHidden(true)
+            .task(id: file?.thumbnailAssetId) {
+                image = nil
+                guard let file, let asset = file.thumbnailAssetId, !asset.isEmpty else { return }
+                let thumbnail = await model.loadUnifiedArtifactThumbnail(reportId: file.reportId, assetId: asset, kind: file.kind)
+                if !Task.isCancelled { image = thumbnail }
+            }
+    }
+}
+
+private struct ProjectComposer: View {
+    enum Output: String, CaseIterable {
+        case brief = "Research brief"
+        case sheet = "Google Sheet"
+        case infographic = "Infographic"
+        case video = "Video"
+    }
+
+    let model: MeekerAppModel
+    let onImport: () -> Void
+    let onCreate: (ActionItem) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var notes = ""
+    @State private var output = Output.brief
+    @State private var orientation = InfographicOrientation.portrait
+    @State private var mode = VideoProductionMode.explainer
+    @State private var ratio = VideoAspectRatio.landscape
+    @State private var busy = false
+    @State private var failure: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Research a question") {
+                    TextField("What would you like to explore?", text: $query, axis: .vertical).lineLimit(3...8)
+                    if output != .sheet {
+                        TextField("Optional instructions", text: $notes, axis: .vertical).lineLimit(2...6)
+                    }
+                }
+                Section("Start with") {
+                    Picker("Output", selection: $output) {
+                        ForEach(Output.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    if output == .infographic {
+                        Picker("Orientation", selection: $orientation) {
+                            ForEach(InfographicOrientation.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                        }
+                    }
+                    if output == .video {
+                        Picker("Style", selection: $mode) {
+                            ForEach(VideoProductionMode.allCases, id: \.self) { Text($0.shortName).tag($0) }
+                        }
+                        Picker("Aspect ratio", selection: $ratio) {
+                            ForEach(VideoAspectRatio.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                        }
+                    }
+                }
+                if let failure { Text(failure).foregroundStyle(.red) }
+                Button { onImport(); dismiss() } label: { Label("Import a source", systemImage: "square.and.arrow.down") }
+            }.disabled(busy)
+            .navigationTitle("New project").navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(busy)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button { create() } label: { if busy { ProgressView() } else { Text("Start").bold() } }
+                        .disabled(busy || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear {
+                orientation = model.preferences.defaultInfographicOrientation
+                mode = model.preferences.defaultVideoMode ?? .explainer
+                ratio = model.preferences.defaultVideoAspectRatio ?? .landscape
+            }
+        }
+    }
+
+    private func create() {
+        let title = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let instructions = notes.isEmpty ? nil : notes
+        failure = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let item: ActionItem?
+                switch output {
+                case .brief:
+                    item = await model.addManualAction(kind: .searchQuery, title: title, notes: instructions, dueDate: nil,
+                                                       start: nil, end: nil, allDay: false, approveImmediately: true)
+                case .sheet: item = try await model.startStandaloneGoogleSheet(query: title)
+                case .infographic: item = try await model.startStandaloneInfographic(query: title, orientation: orientation, instructions: instructions)
+                case .video:
+                    let result = try await model.startStandaloneVideo(query: title, mode: mode, aspectRatio: ratio,
+                                                                      burnCaptions: model.preferences.defaultVideoBurnCaptions ?? false,
+                                                                      visualTheme: model.preferences.defaultVideoThemeId, instructions: instructions)
+                    item = result.item
+                }
+                if let item { onCreate(item) }
+                dismiss()
+            } catch { failure = error.localizedDescription }
+        }
     }
 }

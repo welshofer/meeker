@@ -225,6 +225,7 @@ public enum LocalFallbackParser {
         var items: [ActionItem] = []
         var summaryLines: [String] = []
         let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue)
+        var lastDayScope: CaptureDayQuestion.Scope?
 
         for clause in clauses {
             let lower = clause.lowercased()
@@ -232,24 +233,34 @@ public enum LocalFallbackParser {
                 lower.contains("schedule ") || lower.contains("put on my") || lower.contains("look up ") || lower.contains("search for ")
             let uncertain = lower.contains("maybe") || lower.contains("sometime") || lower.contains("might") || lower.contains("probably")
 
-            if CaptureIntent.isRecall(clause) { continue }
-            let quick = NaturalDateQuickParser.parse(clause, referenceDate: referenceDate)
+            // Follow-up planning can replay older questions along with the new command.
+            lastDayScope = CaptureDayQuestion.parse(clause, following: lastDayScope, referenceDate: referenceDate)?.scope
+            if lastDayScope != nil || CaptureIntent.isRecall(clause) { continue }
+            let timed = clause.replacingOccurrences(of: #"(?i)\b(\d{1,2}(?::\d{2})?)\s+(am|pm)\b"#,
+                                                     with: "$1$2", options: .regularExpression)
+            // A bare "at 2" is a proposed afternoon time. Mark it for review.
+            var normalized = timed
+            let bareClock = timed.firstMatch(of: /(?i)\bat\s+([1-9]|1[0-2])(?=\s|$)/)
+            if let bareClock, let hour = Int(bareClock.1) {
+                normalized.replaceSubrange(bareClock.range, with: "at \(hour)\(hour < 8 || hour == 12 ? "pm" : "am")")
+            }
+            let quick = NaturalDateQuickParser.parse(normalized, referenceDate: referenceDate)
             let range = NSRange(clause.startIndex..., in: clause)
             let detectedDate = detector?.firstMatch(in: clause, options: [], range: range)?.date
             let tags: [String]? = quick.tags.isEmpty ? nil : quick.tags
             let strippedShorthand = stripInlineShorthand(clause)
 
-            if lower.contains("look up ") || lower.contains("search for ") || lower.contains("i wonder ") || lower.hasSuffix("?") ||
+            if lower.hasPrefix("research ") || lower.contains("look up ") || lower.contains("search for ") || lower.contains("i wonder ") || lower.hasSuffix("?") ||
                 lower.hasPrefix("what is ") || lower.hasPrefix("where is ") || lower.hasPrefix("best ")
             {
                 let cleanedQuery = cleanPrefix(strippedShorthand, prefixes: [
-                    "look up ", "search for ", "find out ", "i wonder ", "can you look up ", "please search for ",
+                    "research ", "look up ", "search for ", "find out ", "i wonder ", "can you look up ", "please search for ",
                 ])
                 items.append(ActionItem(
                     userId: userId,
                     sessionId: sessionId,
                     kind: .searchQuery,
-                    title: cleanedQuery,
+                    title: capitalizeFirst(cleanedQuery),
                     status: .pending,
                     uncertain: uncertain,
                     explicitCommand: explicit,
@@ -257,40 +268,39 @@ public enum LocalFallbackParser {
                     tags: tags
                 ))
                 summaryLines.append("- Research: \(cleanedQuery)")
-            } else if isEventClause(lower, hasDate: (quick.eventStart ?? detectedDate) != nil) {
-                let start = quick.eventStart
-                    ?? detectedDate
-                    ?? Calendar.current.date(byAdding: .hour, value: 2, to: referenceDate)
-                    ?? referenceDate
+            } else if !lower.contains("remind me") && isEventClause(lower, hasDate: (quick.dueDate ?? detectedDate) != nil) {
+                let day = quick.dueDate ?? detectedDate
+                let start = quick.eventStart ?? (lower.contains(" at ") ? detectedDate : nil)
                 let durationMinutes = quick.durationMinutes ?? 30
-                let end = Calendar.current.date(byAdding: .minute, value: durationMinutes, to: start) ?? start
-                let title = cleanPrefix(strippedShorthand, prefixes: [
-                    "schedule ", "add to my calendar ", "put on my calendar ", "i have a ", "i have ", "we have ",
+                let end = start.flatMap { Calendar.current.date(byAdding: .minute, value: durationMinutes, to: $0) }
+                let title = cleanPrefix(quick.cleanTitle, prefixes: [
+                    "book a ", "book an ", "book ", "schedule ", "add to my calendar ", "put on my calendar ", "i have a ", "i have ", "we have ",
                 ])
                 items.append(ActionItem(
                     userId: userId,
                     sessionId: sessionId,
                     kind: .calendarEvent,
                     title: capitalizeFirst(title),
-                    notes: "Captured from voice brain dump",
+                    notes: "",
                     status: .pending,
-                    start: DateFormatting.localISOString(start),
-                    end: DateFormatting.localISOString(end),
+                    start: start.map { DateFormatting.localISOString($0) } ?? day.map { DateFormatting.ymdString($0) },
+                    end: end.map { DateFormatting.localISOString($0) },
                     allDay: false,
                     timeZone: TimeZone.current.identifier,
-                    uncertain: uncertain,
+                    uncertain: uncertain || start == nil || bareClock != nil,
                     explicitCommand: explicit,
                     sourceText: clause,
                     tags: tags
                 ))
-                summaryLines.append("- \(capitalizeFirst(title)) (**\(DateFormatting.shortEventString(start))**)")
+                let timeLabel = start.map(DateFormatting.shortEventString) ?? "Choose a time"
+                summaryLines.append("- \(capitalizeFirst(title)) (**\(timeLabel)**)")
             } else if isTaskClause(lower) {
-                let title = cleanPrefix(strippedShorthand, prefixes: [
+                let title = cleanPrefix(quick.cleanTitle, prefixes: [
                     "remind me to ", "i need to ", "need to ", "don't forget to ", "dont forget to ",
                     "make sure to ", "add ", "i should ", "i have to ", "todo ", "to-do ", "we should ",
                 ])
                 let resolvedDue = quick.dueDate ?? detectedDate
-                let dueYmd = resolvedDue.map { DateFormatting.ymdString($0) }
+                let dueYmd = quick.eventStart.map { DateFormatting.localISOString($0) } ?? resolvedDue.map { DateFormatting.ymdString($0) }
                 let inferredPriority = quick.priority ?? ActionPriority.infer(from: clause)
                 let recurrence = inferRecurrence(from: clause)
                 items.append(ActionItem(
@@ -301,7 +311,7 @@ public enum LocalFallbackParser {
                     notes: "",
                     status: .pending,
                     dueDate: dueYmd,
-                    uncertain: uncertain,
+                    uncertain: uncertain || bareClock != nil,
                     explicitCommand: explicit,
                     sourceText: clause,
                     priority: inferredPriority == .normal ? nil : inferredPriority,
@@ -350,7 +360,11 @@ public enum LocalFallbackParser {
         if !current.isEmpty { chunks.append(current) }
 
         return chunks
-            .flatMap { $0.components(separatedBy: ", and ") }
+            .flatMap {
+                $0.replacingOccurrences(of: #"(?i),\s+(?:and\s+)?(?=book |schedule |remind me |research |look up |search for )"#,
+                                        with: ", and ", options: .regularExpression)
+                    .components(separatedBy: ", and ")
+            }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { $0.count >= 4 }
     }
@@ -370,7 +384,7 @@ public enum LocalFallbackParser {
     private static func isEventClause(_ lower: String, hasDate: Bool) -> Bool {
         let keywords = ["meeting", "dentist", "doctor", "dinner", "lunch", "coffee", "call with", "flight", "appointment", "sync", "schedule ", "calendar", "birthday", "party"]
         if keywords.contains(where: { lower.contains($0) }) { return true }
-        return hasDate && (lower.contains(" at ") || lower.contains(" pm") || lower.contains(" am"))
+        return hasDate && (lower.hasPrefix("book ") || lower.contains(" at ") || lower.contains(" pm") || lower.contains(" am"))
     }
 
     private static func isTaskClause(_ lower: String) -> Bool {

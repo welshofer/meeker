@@ -279,7 +279,7 @@ final class LiveCompanionEngine {
         let gen = connectionGeneration
 
         state = .connecting
-        isMuted = false
+        if !preserveTurns { isMuted = false }
         isAssistantSpeaking = false
         userAudioLevel = 0
         assistantAudioLevel = 0
