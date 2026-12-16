@@ -48,11 +48,92 @@ enum MeekerHaptics {
     }
 }
 
+enum WorkspaceAppearance: String, CaseIterable {
+    case system, light, dark
+
+    var scheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+enum WorkspaceType: String, CaseIterable {
+    case system, rounded, serif
+
+    var design: Font.Design? {
+        switch self {
+        case .system: nil
+        case .rounded: .rounded
+        case .serif: .serif
+        }
+    }
+}
+
+enum WorkspaceAccent: String, CaseIterable, Sendable {
+    case amber, ocean, pine, iris
+
+    func color(dark: Bool) -> UIColor {
+        let rgb: (CGFloat, CGFloat, CGFloat)
+        switch self {
+        case .amber: rgb = dark ? (1, 0.55, 0.28) : (0.79, 0.27, 0.04)
+        case .ocean: rgb = dark ? (0.32, 0.73, 1) : (0.02, 0.36, 0.74)
+        case .pine: rgb = dark ? (0.31, 0.84, 0.64) : (0.02, 0.44, 0.31)
+        case .iris: rgb = dark ? (0.75, 0.63, 1) : (0.41, 0.22, 0.77)
+        }
+        return UIColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
+    }
+
+    var swatch: Color {
+        Color(uiColor: UIColor { traits in self.color(dark: traits.userInterfaceStyle == .dark) })
+    }
+}
+
+// Propagate the preference to existing dynamic UIColors as well as SwiftUI.
+// A trait change invalidates the colors without recreating the tab hierarchy.
+private struct AccentTrait: UITraitDefinition {
+    static let defaultValue = WorkspaceAccent.amber
+    static let affectsColorAppearance = true
+}
+
+private struct AccentKey: UITraitBridgedEnvironmentKey {
+    static let defaultValue = WorkspaceAccent.amber
+
+    static func read(from traitCollection: UITraitCollection) -> WorkspaceAccent {
+        traitCollection[AccentTrait.self]
+    }
+
+    static func write(to mutableTraits: inout any UIMutableTraits, value: WorkspaceAccent) {
+        mutableTraits[AccentTrait.self] = value
+    }
+}
+
+extension EnvironmentValues {
+    var workspaceAccent: WorkspaceAccent {
+        get { self[AccentKey.self] }
+        set { self[AccentKey.self] = newValue }
+    }
+}
+
+struct WorkspaceStyle: ViewModifier {
+    @AppStorage("meeker.appearance") private var appearance = WorkspaceAppearance.system
+    @AppStorage("meeker.accent") private var accent = WorkspaceAccent.amber
+    @AppStorage("meeker.type") private var type = WorkspaceType.system
+
+    func body(content: Content) -> some View {
+        content
+            .tint(accent.swatch)
+            .fontDesign(type.design)
+            .environment(\.workspaceAccent, accent)
+            .preferredColorScheme(appearance.scheme)
+    }
+}
+
 enum MeekerTheme {
     static let amber = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 1, green: 0.55, blue: 0.28, alpha: 1)
-            : UIColor(red: 0.79, green: 0.27, blue: 0.04, alpha: 1)
+        traits[AccentTrait.self].color(dark: traits.userInterfaceStyle == .dark)
     })
     static let canvas = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark ? .systemBackground : UIColor(red: 1, green: 0.993, blue: 0.986, alpha: 1)

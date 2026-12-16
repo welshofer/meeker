@@ -293,6 +293,37 @@ final class ConversationTests: XCTestCase {
         XCTAssertFalse(app.buttons["Add reminder"].exists)
     }
 
+    func testAppearanceSurvivesRelaunchAndResets() {
+        func openAppearance() {
+            let settings = app.buttons["capture.settings"]
+            XCTAssertTrue(settings.waitForExistence(timeout: 12))
+            settings.tap()
+            let appearance = app.buttons["Appearance"].firstMatch
+            XCTAssertTrue(appearance.waitForExistence(timeout: 6))
+            appearance.tap()
+            XCTAssertTrue(app.buttons["accent.iris"].waitForExistence(timeout: 6))
+        }
+
+        openAppearance()
+        app.buttons["Dark"].tap()
+        app.buttons["accent.iris"].tap()
+        app.buttons["type.rounded"].tap()
+        snapshot("Appearance dark")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["capture.settings"].waitForExistence(timeout: 12))
+        snapshot("Capture dark")
+        openAppearance()
+        XCTAssertTrue(app.buttons["accent.iris"].isSelected)
+        XCTAssertTrue(app.buttons["type.rounded"].isSelected)
+        XCTAssertTrue(app.buttons["Dark"].isSelected)
+        let reset = app.buttons["Reset appearance"]
+        if !reset.isHittable { app.swipeUp() }
+        reset.tap()
+        XCTAssertTrue(app.buttons["accent.amber"].isSelected)
+        XCTAssertTrue(app.buttons["type.system"].isSelected)
+    }
+
     func testFindSettingsByFeature() {
         let settings = app.buttons["capture.settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 12))

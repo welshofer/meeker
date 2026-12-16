@@ -27,6 +27,7 @@ private struct SettingsBackup: Transferable {
 }
 
 private enum SettingsPage: String, CaseIterable {
+    case appearance = "Appearance"
     case account = "Account & sync"
     case automation = "Automation"
     case apple = "Apple apps"
@@ -41,6 +42,7 @@ private enum SettingsPage: String, CaseIterable {
 
     var tint: Color {
         switch self {
+        case .appearance: .indigo
         case .account, .apple: .blue
         case .automation: .orange
         case .voice, .notifications: .red
@@ -54,6 +56,7 @@ private enum SettingsPage: String, CaseIterable {
 
     var keywords: String {
         switch self {
+        case .appearance: "theme dark light color accent font type typography rounded serif"
         case .account: "google sign in out identity keychain"
         case .automation: "approval manual consent auto actions"
         case .apple: "calendar reminders lists events"
@@ -77,6 +80,7 @@ private enum SettingsPage: String, CaseIterable {
 
     var icon: String {
         switch self {
+        case .appearance: "circle.lefthalf.filled"
         case .account: "person.crop.circle"
         case .automation: "bolt"
         case .apple: "square.on.square"
@@ -129,7 +133,7 @@ struct SettingsView: View {
                         }
                     }
                     Section("Everyday") {
-                        destinations([.automation, .apple, .voice, .notifications, .widgets])
+                        destinations([.appearance, .automation, .apple, .voice, .notifications, .widgets])
                     }
                     Section("Creation") {
                         destinations([.studio, .brand])
@@ -162,7 +166,88 @@ struct SettingsView: View {
             }
         }
         .presentationDragIndicator(.visible)
-        .tint(MeekerTheme.amber)
+    }
+}
+
+private struct AppearanceSettings: View {
+    @AppStorage("meeker.appearance") private var appearance = WorkspaceAppearance.system
+    @AppStorage("meeker.accent") private var accent = WorkspaceAccent.amber
+    @AppStorage("meeker.type") private var type = WorkspaceType.system
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    var body: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Today", systemImage: "calendar")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(accent.swatch)
+                Text("A morning walk").font(.title2.bold())
+                Text("Meet at the park before breakfast.").foregroundStyle(.secondary)
+            }
+            .fontDesign(type.design)
+            .padding(.vertical, 8)
+            Picker("Appearance", selection: $appearance) {
+                ForEach(WorkspaceAppearance.allCases, id: \.self) { choice in
+                    Text(choice.rawValue.capitalized).tag(choice)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+
+        Section("Accent") {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: textSize.isAccessibilitySize ? 120 : 66))]) {
+                ForEach(WorkspaceAccent.allCases, id: \.self) { choice in
+                    Button {
+                        accent = choice
+                    } label: {
+                        VStack(spacing: 6) {
+                            Circle().fill(choice.swatch.gradient)
+                                .frame(width: 36, height: 36)
+                                .overlay {
+                                    if accent == choice {
+                                        Image(systemName: "checkmark").font(.body.bold())
+                                            .foregroundStyle(scheme == .dark ? .black : .white)
+                                    }
+                                }
+                            Text(choice.rawValue.capitalized).font(.caption).foregroundStyle(.primary)
+                        }
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("accent." + choice.rawValue)
+                    .accessibilityAddTraits(accent == choice ? .isSelected : [])
+                }
+            }
+        }
+
+        Section("Typeface") {
+            ForEach(WorkspaceType.allCases, id: \.self) { choice in
+                Button {
+                    type = choice
+                } label: {
+                    HStack {
+                        Text(choice.rawValue.capitalized)
+                            .font(.system(.body, design: choice.design ?? .default))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if type == choice { Image(systemName: "checkmark").fontWeight(.semibold) }
+                    }
+                }
+                .accessibilityIdentifier("type." + choice.rawValue)
+                .accessibilityAddTraits(type == choice ? .isSelected : [])
+            }
+        }
+
+        Section {
+            Button("Reset appearance") {
+                appearance = .system
+                accent = .amber
+                type = .system
+            }
+        } footer: {
+            Text("These choices apply to Meeker on this device. Studio exports use their own themes.")
+        }
     }
 }
 
@@ -233,6 +318,7 @@ private struct SettingsDetail: View {
     var body: some View {
         List {
             switch page {
+            case .appearance: AppearanceSettings()
             case .account: account
             case .automation: automation
             case .apple: apple

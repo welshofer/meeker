@@ -19,7 +19,7 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
             let work = Task {
                 let state = SharedStore.shared.load()
                 let prefs = state.preferences
-                let schedule = await MeekerNotificationManager.shared.syncMorningBriefingSchedule(
+                let schedule = MeekerNotificationManager.shared.syncMorningBriefingSchedule(
                     enabled: prefs.morningBriefingEnabled,
                     hour: prefs.morningBriefingHour,
                     minute: prefs.morningBriefingMinute
@@ -86,7 +86,6 @@ struct MeekerApp: App {
                         .tabItem { Label("Memory", systemImage: "bubble.left.and.bubble.right") }
                         .tag(AppTab.memory)
                 }
-                .tint(MeekerTheme.amber)
 
                 if let toast = model.toastMessage {
                     Button {
@@ -114,7 +113,6 @@ struct MeekerApp: App {
                 }
             }
             .environment(model)
-            .tint(MeekerTheme.amber)
             .observeDuoHingePosture()
             .animation(reduceMotion ? nil : .snappy, value: model.toastMessage)
             .task {
@@ -145,7 +143,7 @@ struct MeekerApp: App {
             .sheet(isPresented: $model.showSettings) {
                 SettingsView(model: model)
                     .environment(model)
-                    .tint(MeekerTheme.amber)
+                    .modifier(WorkspaceStyle())
             }
             .sheet(item: $model.deepLinkedResearchItem) { item in
                 ResearchReportSheet(item: item) { depth in
@@ -153,6 +151,7 @@ struct MeekerApp: App {
                 }
                 .environment(model)
             }
+            .modifier(WorkspaceStyle())
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .active:
