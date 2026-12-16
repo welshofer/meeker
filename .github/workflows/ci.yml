@@ -34,6 +34,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install media tools for backend self-checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg librsvg2-bin fonts-dejavu-core fonts-liberation
+
       - name: Typecheck & run deterministic backend self-checks
         env:
           TZ: UTC
