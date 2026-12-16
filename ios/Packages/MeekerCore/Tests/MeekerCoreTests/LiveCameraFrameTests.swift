@@ -5,10 +5,12 @@ import Testing
 
 struct LiveCameraFrameTests {
     @Test func rotatesSensorPixelsBeforeMirroring() {
-        // Each alpha byte identifies one pixel, independent of color management.
+        // Older macOS software renderers can return an empty A8 bitmap.
+        // Use black RGBA pixels and compare alpha so color management is irrelevant.
+        let samples = (1...6).flatMap { index -> [UInt8] in [0, 0, 0, UInt8(index * 32)] }
         let sensor = CIImage(
-            bitmapData: Data([1, 2, 3, 4, 5, 6]), bytesPerRow: 3,
-            size: CGSize(width: 3, height: 2), format: .A8, colorSpace: nil
+            bitmapData: Data(samples), bytesPerRow: 3 * 4,
+            size: CGSize(width: 3, height: 2), format: .RGBA8, colorSpace: nil
         )
         let context = CIContext(options: [.useSoftwareRenderer: true])
         let cases: [(CGFloat, Bool, Int, [UInt8])] = [
@@ -25,9 +27,13 @@ struct LiveCameraFrameTests {
             let frame = LiveCameraFrame.oriented(sensor, rotationAngle: angle, mirrored: mirrored)
             let bounds = CGRect(x: 0, y: 0, width: width, height: expected.count / width)
             #expect(frame.extent == bounds)
-            var pixels = [UInt8](repeating: 0, count: expected.count)
-            context.render(frame, toBitmap: &pixels, rowBytes: width, bounds: bounds, format: .A8, colorSpace: nil)
-            #expect(pixels == expected, "angle \(angle), mirrored \(mirrored)")
+            var pixels = [UInt8](repeating: 0, count: expected.count * 4)
+            pixels.withUnsafeMutableBytes { buffer in
+                context.render(frame, toBitmap: buffer.baseAddress!, rowBytes: width * 4,
+                               bounds: bounds, format: .RGBA8, colorSpace: nil)
+            }
+            let alpha = stride(from: 3, to: pixels.count, by: 4).map { pixels[$0] }
+            #expect(alpha == expected.map { $0 * 32 }, "angle \(angle), mirrored \(mirrored)")
         }
     }
 }
