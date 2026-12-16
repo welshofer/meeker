@@ -3,9 +3,7 @@ import MeekerCore
 import SwiftUI
 import WidgetKit
 
-/// Interactive Home Screen Action Hub (Small, Medium, Large).
-/// Users can check off tasks, approve pending AI-extracted items, switch Review/Today/All filters,
-/// cycle Autonomy Mode, or launch instant voice capture straight from the Home Screen.
+/// A glance at confirmed tasks and calendar events, with a shortcut into Capture.
 struct TodayActionHubWidget: Widget {
     let kind: String = "MeekerTodayHubWidget"
 
@@ -14,8 +12,8 @@ struct TodayActionHubWidget: Widget {
             TodayActionHubView(entry: entry)
                 .containerBackground(.fill.tertiary, for: .widget)
         }
-        .configurationDisplayName("Meeker Action Hub")
-        .description("Approve captured actions, check off tasks, and launch instant voice brain dumps.")
+        .configurationDisplayName("Meeker Today")
+        .description("See upcoming events, check off tasks and start a voice capture.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }
@@ -25,25 +23,21 @@ private struct TodayActionHubView: View {
     let entry: MeekerWidgetEntry
 
     private var displayedItems: [ActionItem] {
-        switch entry.filter {
-        case .pending:
-            return entry.snapshot.pendingApprovals.isEmpty ? entry.snapshot.topTasks : entry.snapshot.pendingApprovals
-        case .today:
-            return entry.snapshot.topTasks
-        case .all:
-            return entry.allItems.filter { $0.status != .completed }
+        let today = DateFormatting.ymdString(entry.date)
+        return entry.allItems.filter { item in
+            guard item.kind == .task, item.status == .created else { return false }
+            guard entry.filter != .all, let due = item.dueDate, !due.isEmpty else { return true }
+            return due <= today
+        }.sorted { a, b in
+            if (a.pinned == true) != (b.pinned == true) { return a.pinned == true }
+            if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
+            return (a.dueDate ?? "9999") < (b.dueDate ?? "9999")
         }
     }
 
     private var bucketDeepLink: URL {
-        switch entry.filter {
-        case .pending:
-            return URL(string: "meeker://today?bucket=review")!
-        case .today:
-            return URL(string: "meeker://today?bucket=tasks")!
-        case .all:
-            return URL(string: "meeker://today")!
-        }
+        if family == .systemSmall, let item = displayedItems.first { return item.todayWidgetLink }
+        return URL(string: "meeker://today")!
     }
 
     var body: some View {
@@ -65,7 +59,7 @@ private struct TodayActionHubView: View {
     private var smallView: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("Meeker", systemImage: "sparkles")
+                Label("Today", systemImage: "calendar")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(WidgetPalette.amber)
                 Spacer()
@@ -102,32 +96,20 @@ private struct TodayActionHubView: View {
                     }
                 }
                 Spacer(minLength: 2)
-                if first.kind == .task && first.status != .pending {
-                    Button(intent: ToggleTaskCompletionIntent(itemId: first.id)) {
-                        Label("Complete", systemImage: "checkmark.circle")
-                            .font(.caption2.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(WidgetPalette.sage.opacity(0.18), in: Capsule())
-                            .foregroundStyle(WidgetPalette.sage)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button(intent: ApproveActionIntent(itemId: first.id)) {
-                        Label(first.kind == .calendarEvent ? "Schedule" : "Approve", systemImage: "checkmark")
-                            .font(.caption2.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(WidgetPalette.amber, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
+                Button(intent: ToggleTaskCompletionIntent(itemId: first.id)) {
+                    Label("Complete", systemImage: "checkmark.circle")
+                        .font(.caption2.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(WidgetPalette.sage.opacity(0.18), in: Capsule())
+                        .foregroundStyle(WidgetPalette.sage)
                 }
+                .buttonStyle(.plain)
             } else {
                 Spacer()
-                Text("All clear")
+                Text(entry.filter == .all ? "No open tasks" : "No tasks today")
                     .font(.headline)
-                Text("Tap mic to capture a thought")
+                Text("Tap the mic to capture a thought")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -142,9 +124,9 @@ private struct TodayActionHubView: View {
             // Left summary & quick actions column
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 4) {
-                    Image(systemName: "sparkles")
+                    Image(systemName: "calendar")
                         .foregroundStyle(WidgetPalette.amber)
-                    Text("Meeker")
+                    Text("Today")
                         .font(.caption.weight(.bold))
                     if entry.snapshot.overdueTasksCount > 0 {
                         Text("\(entry.snapshot.overdueTasksCount)!")
@@ -156,7 +138,7 @@ private struct TodayActionHubView: View {
                     }
                 }
 
-                Text(entry.snapshot.dailyHeadline)
+                Text(entry.date.formatted(.dateTime.weekday(.wide).month().day()))
                     .font(.caption.weight(.semibold))
                     .lineLimit(3)
                     .foregroundStyle(.primary)
@@ -191,7 +173,7 @@ private struct TodayActionHubView: View {
             VStack(alignment: .leading, spacing: 7) {
                 if displayedItems.isEmpty {
                     Spacer()
-                    Text("No \(entry.filter.label.lowercased()) items")
+                    Text(entry.filter == .all ? "No open tasks" : "No tasks today")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -212,21 +194,11 @@ private struct TodayActionHubView: View {
         VStack(alignment: .leading, spacing: 10) {
             // Command header bar
             HStack(spacing: 8) {
-                Label("Meeker", systemImage: "sparkles")
+                Label("Today", systemImage: "calendar")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(WidgetPalette.amber)
 
                 Spacer()
-
-                Button(intent: CycleAutonomyModeIntent()) {
-                    Label(entry.snapshot.autonomyMode.displayName, systemImage: entry.snapshot.autonomyMode.iconName)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(WidgetPalette.amber.opacity(0.14), in: Capsule())
-                        .foregroundStyle(WidgetPalette.amber)
-                }
-                .buttonStyle(.plain)
 
                 Button(intent: CycleWidgetFilterIntent()) {
                     Text(entry.filter.label)
@@ -249,7 +221,7 @@ private struct TodayActionHubView: View {
             // Next Event Banner
             if let nextEvt = entry.snapshot.nextEvent {
                 HStack(spacing: 8) {
-                    Link(destination: URL(string: "meeker://today?bucket=events")!) {
+                    Link(destination: nextEvt.todayWidgetLink) {
                         HStack(spacing: 8) {
                             Image(systemName: "calendar")
                                 .font(.caption.weight(.bold))
@@ -270,17 +242,6 @@ private struct TodayActionHubView: View {
                         }
                     }
                     Spacer()
-                    if nextEvt.status == .pending {
-                        Button(intent: ApproveActionIntent(itemId: nextEvt.id)) {
-                            Text("Book")
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(WidgetPalette.cobalt, in: Capsule())
-                                .foregroundStyle(.white)
-                        }
-                        .buttonStyle(.plain)
-                    }
                 }
                 .padding(8)
                 .background(WidgetPalette.cobalt.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
@@ -289,7 +250,7 @@ private struct TodayActionHubView: View {
             // Interactive action list
             VStack(alignment: .leading, spacing: 8) {
                 if displayedItems.isEmpty {
-                    Text("Everything is organized. Tap the mic to capture your next thought.")
+                    Text("No tasks in this view. Tap the mic to capture a thought.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.top, 12)
@@ -309,7 +270,7 @@ private struct TodayActionHubView: View {
                         .tint(entry.snapshot.completedTodayCount >= totalTodayTasks ? WidgetPalette.sage : WidgetPalette.amber)
                 }
                 HStack {
-                    Text("\(entry.snapshot.pendingApprovalsCount) review · \(entry.snapshot.openTasksCount) open · \(entry.snapshot.completedTodayCount) done")
+                    Text("\(entry.snapshot.openTasksCount) open · \(entry.snapshot.completedTodayCount) done")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -331,56 +292,52 @@ private struct TodayActionHubView: View {
         }()
 
         HStack(spacing: 8) {
-            if item.kind == .task {
-                Button(intent: ToggleTaskCompletionIntent(itemId: item.id)) {
-                    Image(systemName: item.status == .completed ? "checkmark.circle.fill" : "circle")
-                        .font(.subheadline)
-                        .foregroundStyle(item.status == .completed ? WidgetPalette.sage : (isOverdue ? .red : WidgetPalette.amber))
-                }
-                .buttonStyle(.plain)
-            } else {
-                Image(systemName: item.kind.iconName)
-                    .font(.caption)
-                    .foregroundStyle(item.kind == .calendarEvent ? WidgetPalette.cobalt : WidgetPalette.amber)
-                    .frame(width: 18)
+            Button(intent: ToggleTaskCompletionIntent(itemId: item.id)) {
+                Image(systemName: "circle")
+                    .font(.subheadline)
+                    .foregroundStyle(isOverdue ? Color.red : WidgetPalette.amber)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Complete \(item.title)")
 
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
-                    if item.effectivePriority == .urgent {
-                        Image(systemName: "flame.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.red)
-                    } else if item.effectivePriority == .high {
-                        Image(systemName: "exclamationmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(WidgetPalette.amber)
-                    }
-                    if item.pinned == true {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(WidgetPalette.amber)
-                    }
-                    Text(item.title)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                }
-                if !compact {
-                    HStack(spacing: 5) {
-                        if let sub = item.formattedScheduleLabel {
-                            Text(isOverdue ? "Overdue · \(sub)" : sub)
-                                .font(.caption2)
-                                .foregroundStyle(isOverdue ? .red : .secondary)
+            Link(destination: item.todayWidgetLink) {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        if item.effectivePriority == .urgent {
+                            Image(systemName: "flame.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.red)
+                        } else if item.effectivePriority == .high {
+                            Image(systemName: "exclamationmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(WidgetPalette.amber)
                         }
-                        if item.recurrence != nil {
-                            Image(systemName: "repeat")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(WidgetPalette.sage)
+                        if item.pinned == true {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 8))
+                                .foregroundStyle(WidgetPalette.amber)
                         }
-                        if let tag = item.tags?.first, !tag.isEmpty {
-                            Text("#\(tag)")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(WidgetPalette.cobalt)
+                        Text(item.title)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    if !compact {
+                        HStack(spacing: 5) {
+                            if let sub = item.formattedScheduleLabel {
+                                Text(isOverdue ? "Overdue · \(sub)" : sub)
+                                    .font(.caption2)
+                                    .foregroundStyle(isOverdue ? .red : .secondary)
+                            }
+                            if item.recurrence != nil {
+                                Image(systemName: "repeat")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(WidgetPalette.sage)
+                            }
+                            if let tag = item.tags?.first, !tag.isEmpty {
+                                Text("#\(tag)")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(WidgetPalette.cobalt)
+                            }
                         }
                     }
                 }
@@ -388,7 +345,7 @@ private struct TodayActionHubView: View {
 
             Spacer(minLength: 4)
 
-            if !compact && item.kind == .task && item.status != .completed {
+            if !compact {
                 Button(intent: SnoozeTaskIntent(itemId: item.id)) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.caption2.weight(.semibold))
@@ -408,18 +365,6 @@ private struct TodayActionHubView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(item.pinned == true ? "Unpin \(item.title)" : "Pin \(item.title)")
-            }
-
-            if item.status == .pending {
-                Button(intent: ApproveActionIntent(itemId: item.id)) {
-                    Image(systemName: "checkmark")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 22, height: 22)
-                        .background(WidgetPalette.sage, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Approve \(item.title)")
             }
         }
     }

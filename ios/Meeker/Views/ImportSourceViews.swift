@@ -16,9 +16,9 @@ private enum ImportSourceMode: String, CaseIterable, Identifiable {
 
     var pickerLabel: String {
         switch self {
-        case .url: return "URL / YT"
-        case .file: return "PDF / File"
-        case .photo: return "Doc Photo"
+        case .url: return "Link"
+        case .file: return "File"
+        case .photo: return "Photo"
         case .text: return "Text"
         }
     }
@@ -37,13 +37,13 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .importOnly: return "Import Only"
+        case .importOnly: return "Brief only"
         case .video: return "Video"
-        case .parallaxStory: return "2.5D Story"
-        case .infographic: return "4K Infographic"
-        case .whitePaper: return "White Paper"
+        case .parallaxStory: return "Interactive story"
+        case .infographic: return "Infographic"
+        case .whitePaper: return "White paper"
         case .slides: return "Slides"
-        case .sheet: return "Sheet"
+        case .sheet: return "Spreadsheet"
         }
     }
 
@@ -59,17 +59,6 @@ private enum PostImportStudioAction: String, CaseIterable, Identifiable {
         }
     }
 
-    var accent: Color {
-        switch self {
-        case .importOnly: return MeekerTheme.amber
-        case .video: return VideoStudioCardView.videoAccent
-        case .parallaxStory: return ParallaxStoryStudioCard.parallaxAccent
-        case .infographic: return Color(red: 0.48, green: 0.32, blue: 0.82)
-        case .whitePaper: return MeekerTheme.amber
-        case .slides: return MeekerTheme.slidesGold
-        case .sheet: return MeekerTheme.sheetsGreen
-        }
-    }
 }
 
 // MARK: - Lightweight Flat Payloads
@@ -112,6 +101,10 @@ private enum DocumentPhotoProcessor {
 
     nonisolated static func process(_ rawData: Data) -> SelectedPhotoAttachment? {
         guard let sourceImage = UIImage(data: rawData) else { return nil }
+        return process(sourceImage)
+    }
+
+    nonisolated static func process(_ sourceImage: UIImage) -> SelectedPhotoAttachment? {
         let scaled = normalizedAndScaled(sourceImage, maxDimension: maxDimension)
         let qualities: [CGFloat] = [defaultQuality, 0.72, 0.60, 0.48]
         var encoded: Data?
@@ -218,7 +211,35 @@ private enum ImportSourceFormatting {
 
 // MARK: - 1. Import Source Sheet
 
+private struct SourceCamera: UIViewControllerRepresentable {
+    let selected: (UIImage?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(selected: selected) }
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let controller = UIImagePickerController()
+        controller.sourceType = .camera
+        controller.cameraCaptureMode = .photo
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let selected: (UIImage?) -> Void
+        init(selected: @escaping (UIImage?) -> Void) { self.selected = selected }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { selected(nil) }
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            selected(info[.originalImage] as? UIImage)
+        }
+    }
+}
+
 struct ImportSourceSheet: View {
+    enum Start { case link, library, camera }
+    @State private var showLibrary: Bool
+    @State private var showCamera: Bool
     let model: MeekerAppModel
     var targetItem: ActionItem? = nil
     var targetReportId: String? = nil
@@ -247,12 +268,16 @@ struct ImportSourceSheet: View {
         model: MeekerAppModel,
         targetItem: ActionItem? = nil,
         targetReportId: String? = nil,
+        start: Start = .link,
         onImportedNewItem: ((ActionItem) -> Void)? = nil
     ) {
         self.model = model
         self.targetItem = targetItem
         self.targetReportId = targetReportId
         self.onImportedNewItem = onImportedNewItem
+        _mode = State(initialValue: start == .link ? .url : .photo)
+        _showLibrary = State(initialValue: start == .library)
+        _showCamera = State(initialValue: start == .camera && UIImagePickerController.isSourceTypeAvailable(.camera))
     }
 
     private static let allowedFileTypes: [UTType] = {
@@ -268,7 +293,7 @@ struct ImportSourceSheet: View {
     }
 
     private var navigationTitleText: String {
-        targetReportId == nil ? "Import Source" : "Attach Source to Report"
+        targetReportId == nil ? "Import source" : "Add source"
     }
 
     private var canSubmit: Bool {
@@ -287,16 +312,16 @@ struct ImportSourceSheet: View {
 
     private var submitButtonTitle: String {
         if isSubmitting {
-            return "Indexing Source..."
+            return "Reading source…"
         }
         if isAttachMode {
-            return "Attach to Report"
+            return "Add to project"
         }
         switch postImportAction {
         case .importOnly:
-            return "Import Source"
+            return "Create project"
         default:
-            return "Import & Launch \(postImportAction.label)"
+            return "Import and create \(postImportAction.label.lowercased())"
         }
     }
 
@@ -326,8 +351,8 @@ struct ImportSourceSheet: View {
                     }
 
                     ImportSubmitButton(
-                        title: submitButtonTitle,
-                        accent: targetReportId == nil ? postImportAction.accent : MeekerTheme.amber,
+                        title: errorMessage != nil && canSubmit ? "Try again" : submitButtonTitle,
+                        accent: MeekerTheme.amber,
                         isSubmitting: isSubmitting,
                         isEnabled: canSubmit,
                         action: handleSubmit
@@ -351,6 +376,22 @@ struct ImportSourceSheet: View {
                 allowsMultipleSelection: false
             ) { result in
                 handleFileImportResult(result)
+            }
+            .photosPicker(isPresented: $showLibrary, selection: $selectedPhotoItem, matching: .images)
+            .fullScreenCover(isPresented: $showCamera) {
+                SourceCamera { image in
+                    showCamera = false
+                    guard let image else { return }
+                    isProcessingPhoto = true
+                    errorMessage = nil
+                    Task {
+                        selectedPhoto = await Task.detached(priority: .userInitiated) {
+                            DocumentPhotoProcessor.process(image)
+                        }.value
+                        if selectedPhoto == nil { errorMessage = "Try a smaller photo or a closer crop." }
+                        isProcessingPhoto = false
+                    }
+                }.ignoresSafeArea()
             }
             .onChange(of: selectedPhotoItem) { _, newItem in
                 loadSelectedPhoto(newItem)
@@ -397,6 +438,9 @@ struct ImportSourceSheet: View {
                     selectedPhoto = nil
                 }
             )
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                Button("Take a photo", systemImage: "camera") { showCamera = true }.disabled(isProcessingPhoto)
+            }
         case .text:
             ImportTextPanelView(
                 customTitle: $customTitle,
@@ -406,22 +450,22 @@ struct ImportSourceSheet: View {
         }
     }
 
-    private func pasteURLFromClipboard() {
+    private func pasteURLFromClipboard(_ text: String) {
         MeekerHaptics.lightTap()
         errorMessage = nil
-        guard let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !clip.isEmpty else {
+        let clip = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clip.isEmpty else {
             errorMessage = "Clipboard is empty — copy a web or YouTube link first."
             return
         }
         urlText = clip
     }
 
-    private func pasteTextFromClipboard() {
+    private func pasteTextFromClipboard(_ text: String) {
         MeekerHaptics.lightTap()
         errorMessage = nil
-        guard let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !clip.isEmpty else {
+        let clip = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clip.isEmpty else {
             errorMessage = "Clipboard is empty."
             return
         }
@@ -739,7 +783,12 @@ struct ImportSourceSheet: View {
                 case .infographic:
                     try await model.startInfographic(for: item, report: report)
                 case .whitePaper:
-                    await model.upgradeToWhitePaper(item)
+                    // Generate from the imported project without starting a new web search.
+                    await model.generateWhitePaperVariant(
+                        for: report.id,
+                        style: report.style.rawValue,
+                        editorialVoice: model.preferences.editorialVoice.rawValue
+                    )
                 case .slides:
                     try await model.startGoogleSlidesDeck(for: item, report: report)
                 case .sheet:
@@ -781,14 +830,13 @@ private struct ImportModeHeaderCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(
-                isAttachMode
-                    ? "Ground this report with your own PDF, article, YouTube video, photo, or notes. Every Studio will cite it."
-                    : "Bring a PDF, web article, YouTube video, document photo, or notes — Gemini extracts & grounds a new research brief."
-            )
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            Text(isAttachMode ? "Add to this project" : "Start with your sources")
+                .font(.title2.bold())
+            Text(isAttachMode
+                 ? "Attach a link, YouTube video, PDF, photo or text for future questions and creations."
+                 : "Meeker reads what you provide to prepare a brief. Web research stays off until you add it.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             Picker("Source Type", selection: $selectedMode) {
                 ForEach(ImportSourceMode.allCases) { item in
@@ -803,7 +851,7 @@ private struct ImportModeHeaderCard: View {
 private struct ImportURLPanelView: View {
     @Binding var urlText: String
     @Binding var customTitle: String
-    let onPasteURL: () -> Void
+    let onPasteURL: (String) -> Void
 
     private var isYouTube: Bool {
         ImportSourceFormatting.isYouTubeURL(urlText)
@@ -815,24 +863,20 @@ private struct ImportURLPanelView: View {
                 Image(systemName: isYouTube ? "play.rectangle.fill" : "globe")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(isYouTube ? Color(red: 0.86, green: 0.14, blue: 0.14) : MeekerTheme.cobalt)
-                Text("Web Article or YouTube URL")
+                Text("Article or YouTube link")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.primary)
                 Spacer()
-                Button(action: onPasteURL) {
-                    Label("Paste", systemImage: "doc.on.clipboard")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
-                        .foregroundStyle(MeekerTheme.amber)
+                PasteButton(payloadType: String.self) { values in
+                    onPasteURL(values.joined(separator: "\n"))
                 }
-                .buttonStyle(.plain)
+                .controlSize(.small)
             }
 
             HStack(spacing: 6) {
                 TextField("https://example.com/article or youtu.be/...", text: $urlText)
                     .font(.subheadline)
+                    .meekerPaste()
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -878,6 +922,7 @@ private struct ImportURLPanelView: View {
 
             TextField("Custom title (optional)", text: $customTitle)
                 .font(.caption)
+                .meekerPaste()
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8.5)
                 .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -903,7 +948,7 @@ private struct ImportFilePanelView: View {
                 Image(systemName: "doc.richtext.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(MeekerTheme.coral)
-                Text("PDF, Text, or Markdown File")
+                Text("PDF, text or Markdown")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.primary)
                 Spacer()
@@ -947,7 +992,7 @@ private struct ImportFilePanelView: View {
                 .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 Button(action: onChooseFile) {
-                    Label("Choose Different File", systemImage: "folder")
+                    Label("Replace file", systemImage: "folder")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8.5)
@@ -986,6 +1031,7 @@ private struct ImportFilePanelView: View {
 
             TextField("Custom title (optional)", text: $customTitle)
                 .font(.caption)
+                .meekerPaste()
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8.5)
                 .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1012,7 +1058,7 @@ private struct ImportPhotoPanelView: View {
                 Image(systemName: "photo.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(MeekerTheme.sage)
-                Text("Document, Whiteboard, or Slide Photo")
+                Text("Photo")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.primary)
                 Spacer()
@@ -1026,7 +1072,7 @@ private struct ImportPhotoPanelView: View {
                     ProgressView()
                         .controlSize(.small)
                         .tint(MeekerTheme.sage)
-                    Text("Optimizing photo for Gemini vision...")
+                    Text("Preparing photo…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1102,6 +1148,7 @@ private struct ImportPhotoPanelView: View {
 
             TextField("Custom title (optional)", text: $customTitle)
                 .font(.caption)
+                .meekerPaste()
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8.5)
                 .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1118,7 +1165,7 @@ private struct ImportPhotoPanelView: View {
 private struct ImportTextPanelView: View {
     @Binding var customTitle: String
     @Binding var pastedText: String
-    let onPasteText: () -> Void
+    let onPasteText: (String) -> Void
 
     private var wordsCount: Int {
         ImportSourceFormatting.wordCount(pastedText)
@@ -1130,7 +1177,7 @@ private struct ImportTextPanelView: View {
                 Image(systemName: "doc.text.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(MeekerTheme.amber)
-                Text("Notes, Article, or Transcript")
+                Text("Notes, article or transcript")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.primary)
                 Spacer()
@@ -1139,19 +1186,15 @@ private struct ImportTextPanelView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                Button(action: onPasteText) {
-                    Label("Paste", systemImage: "doc.on.clipboard")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
-                        .foregroundStyle(MeekerTheme.amber)
+                PasteButton(payloadType: String.self) { values in
+                    onPasteText(values.joined(separator: "\n"))
                 }
-                .buttonStyle(.plain)
+                .controlSize(.small)
             }
 
             TextField("Title (optional)", text: $customTitle)
                 .font(.subheadline)
+                .meekerPaste()
                 .padding(.horizontal, 11)
                 .padding(.vertical, 9)
                 .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1165,7 +1208,9 @@ private struct ImportTextPanelView: View {
                         .padding(.vertical, 12)
                 }
                 TextEditor(text: $pastedText)
+                    .accessibilityIdentifier("import.text")
                     .font(.subheadline)
+                    .meekerPaste()
                     .frame(minHeight: 145)
                     .padding(6)
                     .scrollContentBackground(.hidden)
@@ -1198,6 +1243,7 @@ private struct ImportFocusInstructionsCard: View {
                 text: $instructionsText,
                 axis: .vertical
             )
+            .meekerPaste()
             .font(.subheadline)
             .lineLimit(1...3)
             .padding(.horizontal, 12)
@@ -1215,55 +1261,17 @@ private struct PostImportStudioStripView: View {
     @Binding var selected: PostImportStudioAction
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 5) {
-                Text("AFTER IMPORT")
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(selected == .importOnly ? "Create brief only" : "Auto-launch \(selected.label)")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(selected.accent)
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    ForEach(PostImportStudioAction.allCases) { option in
-                        let isSelected = selected == option
-                        Button {
-                            MeekerHaptics.lightTap()
-                            selected = option
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: option.iconName)
-                                    .font(.system(size: 10.5, weight: .bold))
-                                Text(option.label)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7.5)
-                            .background(
-                                isSelected ? option.accent : MeekerTheme.cardBackground,
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule()
-                                    .stroke(
-                                        isSelected ? option.accent : Color.primary.opacity(0.11),
-                                        lineWidth: 1
-                                    )
-                            )
-                            .foregroundStyle(isSelected ? .white : .primary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(option.label)\(isSelected ? ", selected" : "")")
-                    }
+        LabeledContent("After import") {
+            Picker("After import", selection: $selected) {
+                ForEach(PostImportStudioAction.allCases) { option in
+                    Label(option.label, systemImage: option.iconName).tag(option)
                 }
-                .padding(.vertical, 2)
             }
+            .labelsHidden()
+            .tint(MeekerTheme.amber)
         }
+        .padding(12)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -1274,10 +1282,10 @@ private struct ImportSubmittingBanner: View {
                 .controlSize(.small)
                 .tint(MeekerTheme.amber)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Reading & indexing source with Gemini...")
+                Text("Reading your source…")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
-                Text("Extracting summary, key points, and grounded excerpts.")
+                Text("Preparing a summary and key passages.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

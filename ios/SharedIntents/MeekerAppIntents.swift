@@ -3,6 +3,32 @@ import Foundation
 import MeekerCore
 import WidgetKit
 
+// Build counts and agenda rows from committed work only. Filtering after the
+// snapshot is built could still leak suggestions through totals and headlines.
+extension SharedStore.PersistedState {
+    var agendaItems: [ActionItem] {
+        actionItems.filter { item in
+            switch item.kind {
+            case .task: item.status == .created || item.status == .completed
+            case .calendarEvent: item.status == .scheduled
+            case .searchQuery: false
+            }
+        }
+    }
+
+    func agendaSnapshot(at date: Date = Date()) -> WidgetSnapshot {
+        var agenda = self
+        agenda.actionItems = agendaItems.filter { item in
+            guard item.kind == .calendarEvent else { return true }
+            guard let start = item.start.flatMap(DateFormatting.parseISO) else { return false }
+            if item.allDay == true { return start >= Calendar.current.startOfDay(for: date) }
+            return (item.end.flatMap(DateFormatting.parseISO) ?? start) >= date
+        }
+        agenda.dailyBriefing = nil
+        return SharedStore.makeWidgetSnapshot(from: agenda, referenceDate: date)
+    }
+}
+
 // MARK: - Interactive Widget Intents (Home Screen, Lock Screen, Control Center & Shortcuts)
 
 struct ToggleTaskCompletionIntent: AppIntent {
@@ -52,7 +78,7 @@ struct ToggleTaskCompletionIntent: AppIntent {
 
 struct ApproveActionIntent: AppIntent {
     static let title: LocalizedStringResource = "Approve Captured Action"
-    static let description = IntentDescription("Approve and schedule/sync a pending AI-extracted action directly from a widget.")
+    static let description = IntentDescription("Approve a captured suggestion by its item ID.")
 
     @Parameter(title: "Item ID")
     var itemId: String
@@ -103,7 +129,7 @@ struct ApproveActionIntent: AppIntent {
 
 struct DismissActionIntent: AppIntent {
     static let title: LocalizedStringResource = "Dismiss Captured Action"
-    static let description = IntentDescription("Dismiss a pending Meeker suggestion from the widget.")
+    static let description = IntentDescription("Dismiss a captured suggestion by its item ID.")
 
     @Parameter(title: "Item ID")
     var itemId: String
@@ -223,18 +249,20 @@ struct CycleAutonomyModeIntent: AppIntent {
 
 struct CycleWidgetFilterIntent: AppIntent {
     static let title: LocalizedStringResource = "Switch Widget Filter"
-    static let description = IntentDescription("Cycle the Meeker Today Hub widget between Review, Today, and All.")
+    static let description = IntentDescription("Switch the Today widget between today’s tasks and all open tasks.")
 
     func perform() async throws -> some IntentResult {
-        SharedStore.shared.cycleWidgetFilter()
+        SharedStore.shared.mutate { state in
+            state.widgetFilter = state.widgetFilter == .all ? .today : .all
+        }
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
 }
 
 struct OpenCaptureIntent: AppIntent {
-    static let title: LocalizedStringResource = "Start Meeker Voice Capture"
-    static let description = IntentDescription("Open Meeker and start listening immediately.")
+    static let title: LocalizedStringResource = "Open Meeker"
+    static let description = IntentDescription("Launch Meeker. Choose Capture to start recording.")
     static let openAppWhenRun: Bool = true
 
     func perform() async throws -> some IntentResult {
@@ -353,7 +381,7 @@ struct TodayBriefingIntent: AppIntent {
             return .result(dialog: IntentDialog(stringLiteral: lines.joined(separator: " ")))
         }
 
-        let snap = SharedStore.makeWidgetSnapshot(from: state)
+        let snap = state.agendaSnapshot()
         var parts: [String] = [snap.dailyHeadline + "."]
         if let nextEvt = snap.nextEvent {
             let when = nextEvt.formattedScheduleLabel.map { " at \($0)" } ?? ""

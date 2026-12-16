@@ -1,7 +1,7 @@
 import Foundation
 
 /// On-device recall for Memory, Capture and Siri. Only committed transcript
-/// text is evidence. Generated summaries can be stale after a correction.
+/// text is evidence. A draft, cached answer or generated summary can be stale.
 public enum MemorySearch {
     private static let filler: Set<String> = [
         "about", "an", "and", "are", "as", "ask", "at", "be", "by", "can", "could",
@@ -102,6 +102,7 @@ public enum MemorySearch {
             prompt = user && !passage.hits.isEmpty ? passage : nil
             guard !passage.hits.isEmpty else { continue }
             if (body.hasSuffix("?") || CaptureIntent.isRecall(body)) && !body.contains(/[.!]\s/) { continue }
+            if session.captureAnswers?[text] != nil { continue }
             if passage.hits.count >= (best?.hits.count ?? 0) { best = passage }
         }
         return best
@@ -123,28 +124,5 @@ public enum MemorySearch {
             if end == words.count || hits.count == terms.count { break }
         }
         return best
-    }
-}
-
-public enum CaptureIntent {
-    public static func isRecall(_ text: String) -> Bool {
-        let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased().replacingOccurrences(of: "’", with: "'")
-        // Only route personal questions to Memory. Keep requests to save a
-        // fact ("remember that…"), reminders and web research in Capture.
-        if q.prefixMatch(of: /(?:ask memory|search memory|recall|do you remember|remind me (?:what|who|where|when|which)|tell me about (?:my|our))\b/) != nil {
-            return true
-        }
-        if q.prefixMatch(of: /(?:when|what time) (?:is|was) the\b|(?:what|who|where|when|which) did (?:i|we)\b/) != nil {
-            return true
-        }
-        if q.prefixMatch(of: /(?:what|who|when|where|which)(?:'s| (?:time )?(?:is|was|are|were)) (?:the names? of )?(?:my|our)\b/) != nil {
-            return true
-        }
-        return q.prefixMatch(of: /(?:what|which|how many)\b.*\b(?:do|did) (?:i|we) (?:have|own|show|buy|choose|use|say|tell|decide)\b/) != nil
-    }
-
-    public static func keywords(in question: String) -> [String] {
-        MemorySearch.keywords(in: question)
     }
 }

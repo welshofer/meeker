@@ -21,12 +21,15 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "2.8.0"
-    CURRENT_PROJECT_VERSION: "18"
+    MARKETING_VERSION: "2.9.1"
+    CURRENT_PROJECT_VERSION: "22"
 
 targets:
   Meeker:
     type: application
+    scheme:
+      testTargets:
+        - MeekerUITests
     platform: iOS
     sources:
       - path: Meeker
@@ -73,9 +76,9 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSMicrophoneUsageDescription: Meeker listens to your spoken thoughts and brain dumps to organize events, tasks, and notes.
-        NSCameraUsageDescription: Meeker lets you point your camera at whiteboards, schedules, flyers, or receipts during Live Companion so Gemini Live can extract events and tasks.
+        NSCameraUsageDescription: Meeker uses your camera to photograph a project source or show a whiteboard, schedule, or receipt during a live conversation.
         NSSpeechRecognitionUsageDescription: Meeker transcribes your spoken thoughts in real time on-device.
-        NSCalendarsFullAccessUsageDescription: Meeker schedules your approved calendar events and checks for schedule conflicts.
+        NSCalendarsFullAccessUsageDescription: Meeker shows your calendar in Today and Schedule, answers questions about your day, checks for conflicts and adds events you approve.
         NSRemindersFullAccessUsageDescription: Meeker reads and writes your Apple Reminders lists and syncs checkmarks across Meeker and Widgets.
         NSPhotoLibraryAddUsageDescription: Meeker saves generated research infographics to your Photos library when you tap Save to Photos.
         NSAppTransportSecurity:
@@ -105,6 +108,18 @@ targets:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+
+  MeekerUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [MeekerUITests]
+    dependencies:
+      - target: Meeker
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.meeker.app.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Meeker
 
   MeekerWidgets:
     type: app-extension

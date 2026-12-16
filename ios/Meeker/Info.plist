@@ -57,9 +57,9 @@
 		<true/>
 	</dict>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>Meeker schedules your approved calendar events and checks for schedule conflicts.</string>
+	<string>Meeker shows your calendar in Today and Schedule, answers questions about your day, checks for conflicts and adds events you approve.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Meeker lets you point your camera at whiteboards, schedules, flyers, or receipts during Live Companion so Gemini Live can extract events and tasks.</string>
+	<string>Meeker uses your camera to photograph a project source or show a whiteboard, schedule, or receipt during a live conversation.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Meeker listens to your spoken thoughts and brain dumps to organize events, tasks, and notes.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

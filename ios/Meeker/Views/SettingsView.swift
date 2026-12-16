@@ -5,34 +5,139 @@ import PhotosUI
 import Speech
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 @preconcurrency import UserNotifications
 
+// Serialize only when the user asks the share sheet for the backup.
+private struct SettingsBackup: Transferable {
+    let sessions: [MeekerSession]
+    let actionItems: [ActionItem]
+    let preferences: UserPreferences
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .json) { backup in
+            try MeekerBackupCodec.encode(
+                sessions: backup.sessions,
+                actionItems: backup.actionItems,
+                preferences: backup.preferences
+            )
+        }
+        .suggestedFileName("Meeker-Backup-\(DateFormatting.ymdString()).json")
+    }
+}
+
+private enum SettingsPage: String, CaseIterable {
+    case account = "Account & sync"
+    case automation = "Automation"
+    case apple = "Apple apps"
+    case voice = "Voice & recording"
+    case studio = "Studio defaults"
+    case brand = "Brand kit"
+    case notifications = "Notifications"
+    case widgets = "Widgets & Siri"
+    case privacy = "Privacy"
+    case storage = "Sync & storage"
+    case advanced = "Advanced"
+
+    var icon: String {
+        switch self {
+        case .account: "person.crop.circle"
+        case .automation: "bolt"
+        case .apple: "square.on.square"
+        case .voice: "mic"
+        case .studio: "slider.horizontal.3"
+        case .brand: "square.3.layers.3d"
+        case .notifications: "bell"
+        case .widgets: "square.grid.2x2"
+        case .privacy: "hand.raised"
+        case .storage: "icloud"
+        case .advanced: "slider.horizontal.3"
+        }
+    }
+}
+
 struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var model: MeekerAppModel
+
+    var body: some View {
+        NavigationStack {
+            List {
+                NavigationLink(value: SettingsPage.account) {
+                    SettingsProfile(model: model)
+                        .padding(.vertical, 14)
+                }
+                ForEach(SettingsPage.allCases.filter { $0 != .account && $0 != .advanced }, id: \.self) { page in
+                    NavigationLink(value: page) {
+                        Label(page.rawValue, systemImage: page.icon)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .padding(.vertical, 5)
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .navigationDestination(for: SettingsPage.self) { page in
+                SettingsDetail(model: model, page: page)
+            }
+        }
+        .presentationDragIndicator(.visible)
+        .tint(MeekerTheme.amber)
+    }
+}
+
+private struct SettingsProfile: View {
+    let model: MeekerAppModel
+
+    private var syncStatus: String {
+        if model.cloudSettings.hasSplitBrainAuthMismatch { return "Google linked · Reconnect to sync" }
+        guard model.cloudSettings.isCloudAccountSignedIn else { return "Sign in to sync across devices" }
+        if !model.cloudReachable { return "Google · Offline" }
+        if !model.pendingMutations.isEmpty { return "Google · Changes waiting to sync" }
+        return "Google · Synced"
+    }
+
+    var body: some View {
+        let linked = model.cloudSettings.isCloudAccountSignedIn || model.cloudSettings.hasSplitBrainAuthMismatch
+        HStack(spacing: 14) {
+            AccountAvatar(model: model, size: 56)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(linked ? model.cloudSettings.userDisplayName ?? model.cloudSettings.userEmail ?? "Google account" : "Guest")
+                    .font(.headline)
+                Text(syncStatus)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct SettingsDetail: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Bindable var model: MeekerAppModel
-    @State private var showTelemetrySheet = false
+    let page: SettingsPage
+    @State private var brandDraft = BrandKit()
+    @State private var loadedBrand = false
+    @State private var showClearLog = false
     @State private var testingConnection = false
     @State private var flushingQueue = false
     @State private var diagnosticsRefreshTick = 0
     @State private var cachedPDFCount = 0
-    @State private var showAdvancedBackend = false
-    @State private var showAdvancedOAuth = false
     @State private var showSignOutConfirm = false
-    @State private var showWidgetGuide = false
     @State private var notificationStatus: PermissionBadgeState = .notAsked
     @State private var sendingTestBriefing = false
     @State private var selectedLogoItem: PhotosPickerItem?
     @State private var brandPrimaryColor: Color = MeekerTheme.amber
     @State private var brandSecondaryColor: Color = MeekerTheme.sage
     @State private var activeThemeSettingTarget: DefaultThemeTarget?
-
-    private var accountInitials: String {
-        let base = (model.cloudSettings.userDisplayName ?? model.cloudSettings.userEmail ?? "M")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = base.split(whereSeparator: { $0 == " " || $0 == "@" || $0 == "." })
-        let letters = parts.prefix(2).compactMap { $0.first.map(String.init) }.joined()
-        return letters.isEmpty ? "M" : letters.uppercased()
-    }
 
     private var activeTasksCount: Int {
         model.actionItems.filter { $0.status != .dismissed }.count
@@ -53,665 +158,646 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    if model.cloudSettings.isCloudAccountSignedIn {
-                        HStack(spacing: 12) {
-                            Text(accountInitials)
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 40, height: 40)
-                                .background(MeekerTheme.orbGradient, in: Circle())
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.cloudSettings.userDisplayName ?? "Meeker Account")
-                                    .font(.subheadline.weight(.semibold))
-                                if let email = model.cloudSettings.userEmail, !email.isEmpty {
-                                    Text(email)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Text(accountSummaryLine)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            PillBadge("Synced", systemImage: "checkmark.icloud.fill", color: MeekerTheme.sage)
-                        }
-
-                        Label(
-                            "Signed in across all your devices with the same Google account (auto-restored via iCloud Keychain on your Apple devices).",
-                            systemImage: "iphone.and.ipad"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                        Button("Sign Out…", role: .destructive) {
-                            showSignOutConfirm = true
-                        }
-                    } else if model.cloudSettings.hasSplitBrainAuthMismatch {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(MeekerTheme.coral)
-                                Text("Cloud Sync Needs Reconnect")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                PillBadge("Local Guest UID", color: MeekerTheme.coral)
-                            }
-                            Text("Google Workspace is linked locally, but this device's Firebase session is still on a device-only guest ID. Reconnect once to sync with your other devices.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Button {
-                            Task { await model.signInWithGoogle() }
-                        } label: {
-                            HStack {
-                                Label("Reconnect Google Account", systemImage: "arrow.triangle.2.circlepath.circle.fill")
-                                Spacer()
-                                if model.isSigningInWithGoogle { ProgressView() }
-                            }
-                        }
-                        .disabled(model.isSigningInWithGoogle)
-                    } else {
-                        HStack(spacing: 12) {
-                            Image(systemName: "person.crop.circle.badge.exclamationmark")
-                                .font(.title2)
-                                .foregroundStyle(MeekerTheme.amber)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Guest Mode (This Device Only)")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("Sign in with Google to share your conversations, memory, tasks, white papers, and preferences across every device.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        Button {
-                            Task { await model.signInWithGoogle() }
-                        } label: {
-                            HStack {
-                                Label("Sign in with Google to Sync", systemImage: "person.crop.circle.badge.checkmark")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                if model.isSigningInWithGoogle { ProgressView() }
-                            }
-                        }
-                        .tint(MeekerTheme.amber)
-                        .disabled(model.isSigningInWithGoogle)
-
-                        let needsManualCreds = model.cloudSettings.googleIosClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || model.cloudSettings.firebaseWebApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        if needsManualCreds {
-                            oauthCredentialFields
-                        } else {
-                            DisclosureGroup("Advanced OAuth Credentials", isExpanded: $showAdvancedOAuth) {
-                                oauthCredentialFields
-                            }
-                            .font(.subheadline)
-                        }
-                    }
-                } header: {
-                    Text("Meeker Cloud Account & Cross-Device Sync")
-                } footer: {
-                    Text("Your Google sign-in is your unified Meeker identity across iPhone, iPad, and Widgets, and also authorizes Google Calendar, Tasks, Docs, Slides, Sheets, and Drive (`drive.file` scope).")
-                }
-
-                Section {
-                    HStack {
-                        Image(systemName: model.cloudReachable ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                            .foregroundStyle(model.cloudReachable ? MeekerTheme.sage : MeekerTheme.amber)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.cloudReachable ? "Connected to Meeker Cloud" : "Local Offline Sandbox")
-                                .font(.subheadline.weight(.semibold))
-                            if let cfg = model.cloudConfig {
-                                Text("\(cfg.model) · \(cfg.store.capitalized)\(cfg.agentEngineId != nil ? " · Memory Bank" : "")")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text("Deploy cloud/ to Google Cloud Run and paste its URL below.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
-                        if let ms = model.lastHealthLatencyMs, model.cloudReachable {
-                            PillBadge("\(ms) ms", systemImage: "bolt.fill", color: ms < 800 ? MeekerTheme.sage : MeekerTheme.amber)
-                        }
-                    }
-
-                    if model.cloudReachable, let cfg = model.cloudConfig {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                PillBadge(
-                                    model.liveSyncConnected ? "SSE Sync Live" : "Sync Polling",
-                                    systemImage: model.liveSyncConnected ? "antenna.radiowaves.left.and.right" : "arrow.triangle.2.circlepath",
-                                    color: model.liveSyncConnected ? MeekerTheme.sheetsGreen : .secondary
-                                )
-                                PillBadge(
-                                    cfg.decisionsApiEnabled == true ? "Decisions API" : "Decisions Off",
-                                    systemImage: "brain",
-                                    color: cfg.decisionsApiEnabled == true ? MeekerTheme.cobalt : .secondary
-                                )
-                                PillBadge(
-                                    cfg.apnsConfigured == true ? "APNs Push Ready" : "Local Alerts",
-                                    systemImage: cfg.apnsConfigured == true ? "bell.badge.fill" : "bell",
-                                    color: cfg.apnsConfigured == true ? MeekerTheme.sage : MeekerTheme.amber
-                                )
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-
-                    if !model.cloudReachable {
-                        cloudURLTextField
-                    } else {
-                        DisclosureGroup("Advanced Backend URL", isExpanded: $showAdvancedBackend) {
-                            cloudURLTextField
-                        }
-                        .font(.subheadline)
-                    }
-
-                    Button {
-                        testingConnection = true
-                        Task {
-                            await model.checkCloudHealthAndSync()
-                            testingConnection = false
-                            model.showToast(model.cloudReachable ? "Synced with Meeker Cloud!" : "Could not reach server — using offline mode.")
-                        }
-                    } label: {
-                        HStack {
-                            Text("Test & Sync Cloud Connection")
-                            Spacer()
-                            if testingConnection { ProgressView() }
-                        }
-                    }
-                } header: {
-                    Text("Google Cloud Run Backend")
-                }
-
-                Section {
-                    Picker("Autonomy Mode", selection: Binding(
-                        get: { model.preferences.autonomyMode },
-                        set: { mode in model.updatePreferences { $0.autonomyMode = mode } }
-                    )) {
-                        ForEach(AutonomyMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    Text(model.preferences.autonomyMode.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    if model.preferences.autonomyMode == .auto {
-                        Toggle("Auto-act on uncertain items", isOn: Binding(
-                            get: { model.preferences.allowUncertain },
-                            set: { val in model.updatePreferences { $0.allowUncertain = val } }
-                        ))
-                    }
-
-                    Toggle("Sync to Apple Calendar", isOn: Binding(
-                        get: { model.preferences.syncAppleCalendar },
-                        set: { val in model.updatePreferences { $0.syncAppleCalendar = val } }
-                    ))
-
-                    Toggle("Sync to Apple Reminders", isOn: Binding(
-                        get: { model.preferences.syncAppleReminders },
-                        set: { val in
-                            model.updatePreferences { $0.syncAppleReminders = val }
-                            if val {
-                                Task { await model.refreshAppleReminders(promptIfNeeded: true) }
-                            }
-                        }
-                    ))
-
-                    if model.preferences.syncAppleReminders {
-                        if model.appleRemindersAuthorized {
-                            Picker("Default Reminders List", selection: Binding(
-                                get: { model.preferences.appleRemindersDefaultListId ?? "" },
-                                set: { newId in
-                                    model.updatePreferences {
-                                        $0.appleRemindersDefaultListId = newId.isEmpty ? nil : newId
-                                    }
-                                }
-                            )) {
-                                let sysDefault = model.appleReminderLists.first(where: { $0.isDefault })?.title
-                                Text(sysDefault.map { "System Default (\($0))" } ?? "System Default").tag("")
-                                ForEach(model.appleReminderLists) { list in
-                                    Text("\(list.title) (\(list.openCount))").tag(list.id)
-                                }
-                            }
-
-                            Toggle(isOn: Binding(
-                                get: { model.preferences.showAppleRemindersInToday },
-                                set: { val in model.updatePreferences { $0.showAppleRemindersInToday = val } }
-                            )) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Show Apple Reminders in Today")
-                                    Text("Shows Today's reminders by default; switch lists anytime or ask Meeker Live about any list")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-
-                            if !model.appleReminderLists.contains(where: { $0.title.caseInsensitiveCompare("Meeker") == .orderedSame }) {
-                                Button {
-                                    Task { await model.createMeekerReminderList() }
-                                } label: {
-                                    Label("Create \"Meeker\" List in Apple Reminders", systemImage: "folder.badge.plus")
-                                        .font(.subheadline)
-                                }
-                            }
-                        } else {
-                            Button {
-                                Task {
-                                    await model.requestAppleRemindersAccess()
-                                    refreshDiagnostics()
-                                }
-                            } label: {
-                                Label("Grant Apple Reminders Access", systemImage: "checklist")
-                                    .foregroundStyle(MeekerTheme.amber)
-                            }
-                        }
-                    }
-
-                    Toggle("Haptic Feedback", isOn: Binding(
-                        get: { model.preferences.enableHaptics },
-                        set: { val in
-                            model.updatePreferences { $0.enableHaptics = val }
-                            if val { MeekerHaptics.lightTap() }
-                        }
-                    ))
-
-                    Toggle("Cloud Speaker Diarization", isOn: Binding(
-                        get: { model.preferences.enableDiarization },
-                        set: { val in model.updatePreferences { $0.enableDiarization = val } }
-                    ))
-
-                    if model.preferences.enableDiarization {
-                        Stepper("Max Speakers: \(model.preferences.maxSpeakers)", value: Binding(
-                            get: { model.preferences.maxSpeakers },
-                            set: { val in model.updatePreferences { $0.maxSpeakers = val } }
-                        ), in: 1...6)
-                    }
-                } header: {
-                    Text("Autonomy & Native iOS Sync")
-                }
-
-                Section {
-                    ReportStyleDropdownPicker(selection: Binding(
-                        get: { model.preferences.reportStyle },
-                        set: { style in model.updatePreferences { $0.reportStyle = style } }
-                    ))
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Picker("Editorial Voice", selection: Binding(
-                            get: { model.preferences.editorialVoice },
-                            set: { voice in model.updatePreferences { $0.editorialVoice = voice } }
-                        )) {
-                            ForEach(EditorialVoice.allCases) { voice in
-                                Label(voice.displayName, systemImage: voice.iconName).tag(voice)
-                            }
-                        }
-                        Text(model.preferences.editorialVoice.tagline)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Picker("Infographic Default", selection: Binding(
-                        get: { model.preferences.defaultInfographicOrientation },
-                        set: { orient in model.updatePreferences { $0.defaultInfographicOrientation = orient } }
-                    )) {
-                        ForEach(InfographicOrientation.allCases) { orient in
-                            Label(orient.displayName, systemImage: orient.iconName).tag(orient)
-                        }
-                    }
-
-                    defaultThemeRow(for: .infographic)
-                    defaultThemeRow(for: .slides)
-                    defaultThemeRow(for: .googleDocs)
-                    defaultThemeRow(for: .video)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Label("Video Mode", systemImage: (model.preferences.defaultVideoMode ?? .explainer).iconName)
-                            Spacer()
-                            Picker("Video Mode", selection: Binding(
-                                get: { model.preferences.defaultVideoMode ?? .explainer },
-                                set: { mode in model.updatePreferences { $0.defaultVideoMode = mode } }
-                            )) {
-                                ForEach(VideoProductionMode.allCases) { mode in
-                                    Text(mode.shortName).tag(mode)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(maxWidth: 190)
-                        }
-                        Text((model.preferences.defaultVideoMode ?? .explainer).tagline)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack {
-                        Label("Video Aspect Ratio", systemImage: (model.preferences.defaultVideoAspectRatio ?? .landscape).iconName)
-                        Spacer()
-                        Picker("Video Aspect Ratio", selection: Binding(
-                            get: { model.preferences.defaultVideoAspectRatio ?? .landscape },
-                            set: { ratio in model.updatePreferences { $0.defaultVideoAspectRatio = ratio } }
-                        )) {
-                            ForEach(VideoAspectRatio.allCases) { ratio in
-                                Text(ratio.shortName).tag(ratio)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 150)
-                    }
-
-                    Toggle(isOn: Binding(
-                        get: { model.preferences.defaultVideoBurnCaptions ?? false },
-                        set: { burn in model.updatePreferences { $0.defaultVideoBurnCaptions = burn } }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Burn-in Captions")
-                            Text("Clean video with toggleable CC track by default")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: Binding(
-                        get: { model.preferences.enableCompletionNotifications },
-                        set: { enabled in
-                            model.updatePreferences { $0.enableCompletionNotifications = enabled }
-                            if enabled {
-                                Task {
-                                    let granted = await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
-                                    await refreshNotificationStatus()
-                                    if !granted {
-                                        model.showToast("Enable Notifications for Meeker in iOS Settings to receive alerts.")
-                                    }
-                                }
-                            }
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Completion Notifications")
-                            Text("Alert when White Papers, Slides, Sheets, Infographics, Videos, and Audio finish")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    if model.preferences.enableCompletionNotifications && notificationStatus == .denied {
-                        Button {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
-                            }
-                        } label: {
-                            Label("Notifications Blocked — Open iOS Settings", systemImage: "bell.slash.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(MeekerTheme.coral)
-                        }
-                    }
-
-                    Toggle(isOn: Binding(
-                        get: { model.preferences.morningBriefingEnabled },
-                        set: { enabled in
-                            model.updatePreferences { $0.morningBriefingEnabled = enabled }
-                            Task {
-                                if enabled {
-                                    let granted = await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
-                                    await MeekerNotificationManager.shared.registerForRemoteNotificationsIfAuthorized()
-                                    await refreshNotificationStatus()
-                                    if !granted {
-                                        model.showToast("Enable Notifications in iOS Settings for Morning Briefings.")
-                                    }
-                                }
-                                await model.syncPushDeviceRegistration()
-                            }
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Proactive Morning Briefing")
-                            Text("Daily summary of schedule conflicts, overdue tasks & top priorities")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    if model.preferences.morningBriefingEnabled {
-                        DatePicker(
-                            "Briefing Time",
-                            selection: Binding(
-                                get: {
-                                    var comps = DateComponents()
-                                    comps.hour = model.preferences.morningBriefingHour
-                                    comps.minute = model.preferences.morningBriefingMinute
-                                    return Calendar.current.date(from: comps) ?? Date()
-                                },
-                                set: { newDate in
-                                    let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
-                                    model.updatePreferences {
-                                        $0.morningBriefingHour = comps.hour ?? 7
-                                        $0.morningBriefingMinute = comps.minute ?? 30
-                                    }
-                                    Task { await model.syncPushDeviceRegistration() }
-                                }
-                            ),
-                            displayedComponents: .hourAndMinute
-                        )
-
-                        Button {
-                            sendingTestBriefing = true
-                            Task {
-                                await model.sendTestMorningBriefing()
-                                sendingTestBriefing = false
-                            }
-                        } label: {
-                            HStack {
-                                Label("Send Test Briefing Push", systemImage: "bell.and.waves.left.and.right")
-                                Spacer()
-                                if sendingTestBriefing { ProgressView() }
-                            }
-                        }
-                        .disabled(sendingTestBriefing)
-                    }
-                } header: {
-                    Text("Research, Briefings & Alerts")
-                } footer: {
-                    Text("Sets the default visual palette, PDF layout, completion alerts, and daily Proactive Morning Briefing schedule.")
-                }
-
-                brandKitSection
-
-                Section {
-                    Picker("Meeker Voice", selection: Binding(
-                        get: { model.preferences.voiceName },
-                        set: { val in model.updatePreferences { $0.voiceName = val } }
-                    )) {
-                        ForEach(MeekerVoicePreset.curated) { preset in
-                            Text("\(preset.name) — \(preset.tagline)").tag(preset.name)
-                        }
-                    }
-
-                    Picker("Live Thinking Depth", selection: Binding(
-                        get: { model.preferences.liveThinkingLevel },
-                        set: { val in model.updatePreferences { $0.liveThinkingLevel = val } }
-                    )) {
-                        ForEach(LiveThinkingLevel.allCases) { level in
-                            Text(level.displayName).tag(level)
-                        }
-                    }
-
-                    Text(model.preferences.liveThinkingLevel.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } header: {
-                    Text("Voice & Gemini Live")
-                }
-
-                Section {
-                    DisclosureGroup("Widget & Siri Setup Guide", isExpanded: $showWidgetGuide) {
-                        Label("Today Action Hub (Small / Medium / Large) — check off tasks, approve AI items & switch filters directly on your Home Screen", systemImage: "square.grid.2x2")
-                            .font(.caption)
-                        Label("Quick Capture & Autonomy Strip — instant mic launch + live Manual/Consent/Auto toggle", systemImage: "mic.badge.plus")
-                            .font(.caption)
-                        Label("Lock Screen & Control Center — 1-tap voice capture from Lock Screen or Action Button", systemImage: "lock.iphone")
-                            .font(.caption)
-                        Label("Siri Shortcuts — say \"Capture a thought in Meeker\" or \"Ask Meeker memory\"", systemImage: "waveform.circle")
-                            .font(.caption)
-                    }
-                } header: {
-                    Text("Interactive Widgets & Siri")
-                }
-
-                Section {
-                    permissionRow(title: "Microphone", icon: "mic.fill", status: microphoneStatus)
-                    permissionRow(title: "Camera (Live Vision)", icon: "camera.fill", status: cameraStatus)
-                    permissionRow(title: "Speech Recognition", icon: "waveform", status: speechStatus)
-                    permissionRow(title: "Apple Calendar", icon: "calendar", status: calendarStatus)
-                    permissionRow(title: "Apple Reminders", icon: "checklist", status: remindersStatus)
-                    permissionRow(title: "Notifications", icon: "bell.badge.fill", status: notificationStatus)
-
-                    Button {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
-                        }
-                    } label: {
-                        Label("Open iOS Privacy Settings", systemImage: "gear.badge")
-                    }
-
-                    HStack {
-                        Label("Offline Sync Queue", systemImage: "arrow.triangle.2.circlepath")
-                        Spacer()
-                        PillBadge(
-                            model.pendingMutations.isEmpty ? "Synced" : "\(model.pendingMutations.count) queued",
-                            color: model.pendingMutations.isEmpty ? MeekerTheme.sage : MeekerTheme.amber
-                        )
-                    }
-
-                    if !model.pendingMutations.isEmpty {
-                        Button {
-                            flushingQueue = true
-                            Task {
-                                let count = await model.flushPendingCloudMutations()
-                                flushingQueue = false
-                                model.showToast(count > 0 ? "Synced \(count) queued change\(count == 1 ? "" : "s")." : "Connect to Meeker Cloud to flush queued changes.")
-                            }
-                        } label: {
-                            HStack {
-                                Label("Flush Sync Queue Now", systemImage: "icloud.and.arrow.up")
-                                Spacer()
-                                if flushingQueue { ProgressView() }
-                            }
-                        }
-                        .disabled(flushingQueue)
-                    }
-
-                    HStack {
-                        Label("Exported PDF Cache", systemImage: "doc.richtext")
-                        Spacer()
-                        Text("\(cachedPDFCount) file\(cachedPDFCount == 1 ? "" : "s")")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Button {
-                        model.clearExportedPDFCache()
-                        cachedPDFCount = ResearchPDFExporter.cachedExportFileCount()
-                    } label: {
-                        Label("Clear Exported PDF Cache", systemImage: "trash")
-                    }
-                    .disabled(cachedPDFCount == 0)
-
-                    if let backupURL = try? MeekerBackupCodec.writeTemporaryBackupFile(
-                        sessions: model.sessions,
-                        actionItems: model.actionItems,
-                        preferences: model.preferences
-                    ) {
-                        ShareLink(item: backupURL) {
-                            HStack {
-                                Label("Export Data Backup (JSON)", systemImage: "externaldrive.badge.icloud")
-                                Spacer()
-                                Text("\(model.sessions.count)s · \(model.actionItems.count)i")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .accessibilityLabel("Export Meeker data backup as JSON, \(model.sessions.count) sessions and \(model.actionItems.count) items")
-                    }
-                } header: {
-                    Text("Permissions & Diagnostics")
-                } footer: {
-                    Text("JSON backups include your sessions, actions, and preferences, and strictly exclude OAuth tokens and API keys.")
-                }
-
-                Section("Observability") {
-                    Button {
-                        showTelemetrySheet = true
-                        Task { await model.loadAdkEvents() }
-                    } label: {
-                        Label("Inspect ADK Pipeline Events", systemImage: "waveform.path.ecg")
-                    }
-                }
+        List {
+            switch page {
+            case .account: account
+            case .automation: automation
+            case .apple: apple
+            case .voice: voice
+            case .studio: studio
+            case .brand: brandKitSection
+            case .notifications: notifications
+            case .widgets: widgets
+            case .privacy: privacy
+            case .storage: storage
+            case .advanced: advanced
             }
-            .navigationTitle("Settings")
-            .onAppear {
+        }
+        .listStyle(.plain)
+        .environment(\.defaultMinListRowHeight, 52)
+        .navigationTitle(page.rawValue)
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) {
+            if page == .brand {
+                Button {
+                    model.updatePreferences { $0.brandKit = brandDraft }
+                    dismiss()
+                } label: {
+                    Text("Save").font(.headline).frame(maxWidth: .infinity, minHeight: 34)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedLogoItem != nil)
+                .padding()
+                .background(.bar)
+            }
+        }
+        .task {
+            switch page {
+            case .brand:
+                guard !loadedBrand else { return }
+                loadedBrand = true
+                brandDraft = model.preferences.brandKit ?? BrandKit()
+                syncBrandColorPickers()
+            case .advanced:
+                await model.loadAdkEvents()
+            case .apple:
+                await model.refreshAppleReminders(promptIfNeeded: false)
+            case .storage:
                 refreshDiagnostics()
-                syncBrandColorPickersFromPrefs()
+            case .privacy, .notifications:
+                await refreshNotificationStatus()
+            default:
+                break
+            }
+        }
+        .onChange(of: selectedLogoItem) { _, newItem in
+            guard let newItem else { return }
+            Task { await importBrandLogo(from: newItem) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                refreshDiagnostics()
                 Task {
                     await refreshNotificationStatus()
                     await model.refreshAppleReminders(promptIfNeeded: false)
                 }
             }
-            .onChange(of: selectedLogoItem) { _, newItem in
-                guard let newItem else { return }
-                Task { await importBrandLogo(from: newItem) }
+        }
+        .sheet(item: $activeThemeSettingTarget) { target in
+            let currentTheme = resolvedDefaultTheme(for: target)
+            VisualThemePickerSheet(
+                title: target.sheetTitle,
+                subtitle: target.sheetSubtitle,
+                selectedThemeId: currentTheme.id
+            ) { chosen in
+                applyDefaultTheme(chosen, for: target)
             }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active {
-                    refreshDiagnostics()
+        }
+        .confirmationDialog(
+            "Sign out of Meeker?",
+            isPresented: $showSignOutConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("This device only", role: .destructive) {
+                model.signOutGoogle(clearICloudSync: false)
+            }
+            Button("All synced devices", role: .destructive) {
+                model.signOutGoogle(clearICloudSync: true)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Your conversations, tasks, and memory stay safely stored in your cloud account. Signing out all devices also clears iCloud Keychain auto-sync.")
+        }
+        .confirmationDialog("Clear pipeline events?", isPresented: $showClearLog, titleVisibility: .visible) {
+            Button("Clear log", role: .destructive) { Task { await model.clearAdkEvents() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This deletes the event log for your cloud account.")
+        }
+    }
+
+    @ViewBuilder private var account: some View {
+        let signedIn = model.cloudSettings.isCloudAccountSignedIn
+        let reconnect = model.cloudSettings.hasSplitBrainAuthMismatch
+        SettingsProfile(model: model).padding(.vertical, 12)
+        if signedIn || reconnect {
+            VStack(alignment: .leading, spacing: 5) {
+                if let email = model.cloudSettings.userEmail { Text(email) }
+                Text(accountSummaryLine).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        if !signedIn || reconnect {
+            Button {
+                Task { await model.signInWithGoogle() }
+            } label: {
+                HStack {
+                    Text(reconnect ? "Reconnect account" : "Sign in with Google")
+                    if model.isSigningInWithGoogle { ProgressView() }
+                }
+                .font(.headline)
+                .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.isSigningInWithGoogle)
+            Text("Google connects your conversations, actions and preferences across devices. Meeker also uses Google Calendar, Tasks, Docs, Slides, Sheets and Drive for actions you request.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if model.cloudSettings.googleIosClientId.isEmpty || model.cloudSettings.firebaseWebApiKey.isEmpty {
+                NavigationLink("Configure Google sign-in", value: SettingsPage.advanced)
+            }
+        }
+        if signedIn || reconnect {
+            Button(role: .destructive) {
+                showSignOutConfirm = true
+            } label: {
+                Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+            Text("Signing out keeps your cloud records.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var automation: some View {
+        ForEach(AutonomyMode.allCases) { mode in
+            let selected = model.preferences.autonomyMode == mode
+            Button {
+                model.updatePreferences { $0.autonomyMode = mode }
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(mode.displayName).font(.headline)
+                        Text(mode.subtitle).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if selected { Image(systemName: "checkmark").foregroundStyle(MeekerTheme.amber) }
+                }
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+        if model.preferences.autonomyMode == .auto {
+            Toggle("Auto-act on uncertain items", isOn: Binding(
+                get: { model.preferences.allowUncertain },
+                set: { val in model.updatePreferences { $0.allowUncertain = val } }
+            ))
+        }
+    }
+
+    @ViewBuilder private var apple: some View {
+        permissionRow(title: "Calendar access", icon: "calendar", status: calendarStatus)
+        Toggle("Calendar sync", isOn: Binding(
+            get: { model.preferences.syncAppleCalendar },
+            set: { val in
+                model.updatePreferences { $0.syncAppleCalendar = val }
+                if val && (calendarStatus == .notAsked || calendarStatus == .writeOnly) {
+                    requestCalendarAccess()
+                }
+            }
+        ))
+        if model.preferences.syncAppleCalendar && calendarStatus != .granted {
+            Button {
+                if calendarStatus == .denied { openSettings() }
+                else { requestCalendarAccess() }
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(calendarStatus == .denied ? "Open iOS Settings" : "Allow full calendar access")
+                    Text("Full access lets Meeker show your events in Today and Schedule.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+
+        permissionRow(title: "Reminders access", icon: "checklist", status: remindersStatus)
+        Toggle("Sync to Apple Reminders", isOn: Binding(
+            get: { model.preferences.syncAppleReminders },
+            set: { val in
+                model.updatePreferences { $0.syncAppleReminders = val }
+                if val {
+                    Task { await model.refreshAppleReminders(promptIfNeeded: true) }
+                }
+            }
+        ))
+
+        if model.preferences.syncAppleReminders {
+            if model.appleRemindersAuthorized {
+                Picker("Default list", selection: Binding(
+                    get: { model.defaultReminderScope },
+                    set: { newId in
+                        model.updatePreferences {
+                            $0.appleRemindersDefaultListId = newId == ReminderDay.todayScope ? nil : newId
+                        }
+                    }
+                )) {
+                    Label("Today", systemImage: "calendar").tag(ReminderDay.todayScope)
+                    ForEach(model.appleReminderLists) { list in
+                        Text("\(list.title) (\(list.openCount))").tag(list.id)
+                    }
+                }
+                if model.defaultReminderScope == ReminderDay.todayScope {
+                    let destination = model.defaultAppleReminderList?.title ?? "your default Apple list"
+                    Text("Today shows overdue reminders and those due today across all lists. New reminders save to \(destination).")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { model.preferences.showAppleRemindersInToday },
+                    set: { val in model.updatePreferences { $0.showAppleRemindersInToday = val } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Show in Today")
+                        Text("Include reminders from Apple Reminders.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !model.appleReminderLists.contains(where: { $0.title.caseInsensitiveCompare("Meeker") == .orderedSame }) {
+                    Button {
+                        Task { await model.createMeekerReminderList() }
+                    } label: {
+                        Label("Create Meeker list", systemImage: "folder.badge.plus")
+                            .font(.subheadline)
+                    }
+                }
+            } else {
+                Button {
+                    if remindersStatus == .denied {
+                        openSettings()
+                    } else {
+                        Task {
+                            await model.requestAppleRemindersAccess()
+                            refreshDiagnostics()
+                        }
+                    }
+                } label: {
+                    Label(remindersStatus == .denied ? "Open iOS Settings" : "Allow Reminders access", systemImage: "checklist")
+                        .foregroundStyle(MeekerTheme.amber)
+                }
+            }
+        }
+        NavigationLink("Manage permissions", value: SettingsPage.privacy)
+    }
+
+    private func requestCalendarAccess() {
+        Task {
+            _ = await EventKitBridge.shared.ensureCalendarAccess()
+            diagnosticsRefreshTick += 1
+        }
+    }
+
+    @ViewBuilder private var voice: some View {
+        Picker("Voice", selection: Binding(
+            get: { model.preferences.voiceName },
+            set: { val in model.updatePreferences { $0.voiceName = val } }
+        )) {
+            ForEach(MeekerVoicePreset.curated) { preset in
+                Text("\(preset.name) — \(preset.tagline)").tag(preset.name)
+            }
+        }
+
+        Picker("Thinking", selection: Binding(
+            get: { model.preferences.liveThinkingLevel },
+            set: { val in model.updatePreferences { $0.liveThinkingLevel = val } }
+        )) {
+            ForEach(LiveThinkingLevel.allCases) { level in
+                Text(level.displayName).tag(level)
+            }
+        }
+
+        Text(model.preferences.liveThinkingLevel.subtitle)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        Toggle("Identify speakers", isOn: Binding(
+            get: { model.preferences.enableDiarization },
+            set: { val in model.updatePreferences { $0.enableDiarization = val } }
+        ))
+
+        if model.preferences.enableDiarization {
+            Stepper("Maximum speakers · \(model.preferences.maxSpeakers)", value: Binding(
+                get: { model.preferences.maxSpeakers },
+                set: { val in model.updatePreferences { $0.maxSpeakers = val } }
+            ), in: 1...6)
+        }
+        Toggle("Haptics", isOn: Binding(
+            get: { model.preferences.enableHaptics },
+            set: { val in
+                model.updatePreferences { $0.enableHaptics = val }
+                if val { MeekerHaptics.lightTap() }
+            }
+        ))
+    }
+
+    @ViewBuilder private var studio: some View {
+        ReportStyleDropdownPicker(selection: Binding(
+            get: { model.preferences.reportStyle },
+            set: { style in model.updatePreferences { $0.reportStyle = style } }
+        ))
+
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("Editorial voice", selection: Binding(
+                get: { model.preferences.editorialVoice },
+                set: { voice in model.updatePreferences { $0.editorialVoice = voice } }
+            )) {
+                ForEach(EditorialVoice.allCases) { voice in
+                    Label(voice.displayName, systemImage: voice.iconName).tag(voice)
+                }
+            }
+            Text(model.preferences.editorialVoice.tagline)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+
+        defaultThemeRow(for: .infographic)
+        defaultThemeRow(for: .slides)
+        defaultThemeRow(for: .googleDocs)
+        defaultThemeRow(for: .video)
+
+        Picker("Poster orientation", selection: Binding(
+            get: { model.preferences.defaultInfographicOrientation },
+            set: { orient in model.updatePreferences { $0.defaultInfographicOrientation = orient } }
+        )) {
+            ForEach(InfographicOrientation.allCases) { orient in
+                Label(orient.displayName, systemImage: orient.iconName).tag(orient)
+            }
+        }
+
+        Picker("Video mode", selection: Binding(
+            get: { model.preferences.defaultVideoMode ?? .explainer },
+            set: { mode in model.updatePreferences { $0.defaultVideoMode = mode } }
+        )) {
+            ForEach(VideoProductionMode.allCases) { mode in
+                Text(mode.shortName).tag(mode)
+            }
+        }
+        Text((model.preferences.defaultVideoMode ?? .explainer).tagline)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        Picker("Video aspect", selection: Binding(
+            get: { model.preferences.defaultVideoAspectRatio ?? .landscape },
+            set: { ratio in model.updatePreferences { $0.defaultVideoAspectRatio = ratio } }
+        )) {
+            ForEach(VideoAspectRatio.allCases) { ratio in
+                Text(ratio.shortName).tag(ratio)
+            }
+        }
+        Toggle(isOn: Binding(
+            get: { model.preferences.defaultVideoBurnCaptions ?? false },
+            set: { burn in model.updatePreferences { $0.defaultVideoBurnCaptions = burn } }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Burn captions")
+                Text("Clean video with toggleable CC track by default")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var notifications: some View {
+        Toggle(isOn: Binding(
+            get: { model.preferences.enableCompletionNotifications },
+            set: { enabled in
+                model.updatePreferences { $0.enableCompletionNotifications = enabled }
+                if enabled {
                     Task {
+                        let granted = await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
                         await refreshNotificationStatus()
-                        await model.refreshAppleReminders(promptIfNeeded: false)
+                        if !granted {
+                            model.showToast("Enable Notifications for Meeker in iOS Settings to receive alerts.")
+                        }
                     }
                 }
             }
-            .sheet(isPresented: $showTelemetrySheet) {
-                AdkTelemetrySheet(
-                    events: model.adkEvents,
-                    onRefresh: { Task { await model.loadAdkEvents() } },
-                    onClear: { Task { await model.clearAdkEvents() } }
-                )
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Job updates")
+                Text("When research or an artifact finishes.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .sheet(item: $activeThemeSettingTarget) { target in
-                let currentTheme = resolvedDefaultTheme(for: target)
-                VisualThemePickerSheet(
-                    title: target.sheetTitle,
-                    subtitle: target.sheetSubtitle,
-                    selectedThemeId: currentTheme.id
-                ) { chosen in
-                    applyDefaultTheme(chosen, for: target)
+        }
+
+        Toggle(isOn: Binding(
+            get: { model.preferences.morningBriefingEnabled },
+            set: { enabled in
+                model.updatePreferences { $0.morningBriefingEnabled = enabled }
+                Task {
+                    if enabled {
+                        let granted = await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+                        await MeekerNotificationManager.shared.registerForRemoteNotificationsIfAuthorized()
+                        await refreshNotificationStatus()
+                        if !granted {
+                            model.showToast("Enable Notifications in iOS Settings for Morning Briefings.")
+                        }
+                    }
+                    await model.syncPushDeviceRegistration()
                 }
             }
-            .confirmationDialog(
-                "Sign Out of Meeker?",
-                isPresented: $showSignOutConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("Sign Out This Device Only", role: .destructive) {
-                    model.signOutGoogle(clearICloudSync: false)
-                }
-                Button("Sign Out All Synced Devices", role: .destructive) {
-                    model.signOutGoogle(clearICloudSync: true)
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Your conversations, tasks, and memory stay safely stored in your cloud account. Signing out all devices also clears iCloud Keychain auto-sync.")
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Morning brief")
+                Text("Daily summary of schedule conflicts, overdue tasks & top priorities")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
+        }
+
+        if model.preferences.morningBriefingEnabled {
+            DatePicker(
+                "Time",
+                selection: Binding(
+                    get: {
+                        var comps = DateComponents()
+                        comps.hour = model.preferences.morningBriefingHour
+                        comps.minute = model.preferences.morningBriefingMinute
+                        return Calendar.current.date(from: comps) ?? Date()
+                    },
+                    set: { newDate in
+                        let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
+                        model.updatePreferences {
+                            $0.morningBriefingHour = comps.hour ?? 7
+                            $0.morningBriefingMinute = comps.minute ?? 30
+                        }
+                        Task { await model.syncPushDeviceRegistration() }
+                    }
+                ),
+                displayedComponents: .hourAndMinute
+            )
+
+            Button {
+                sendingTestBriefing = true
+                Task {
+                    await model.sendTestMorningBriefing()
+                    sendingTestBriefing = false
+                }
+            } label: {
+                HStack {
+                    Label("Send test", systemImage: "bell.and.waves.left.and.right")
+                    Spacer()
+                    if sendingTestBriefing { ProgressView() }
+                }
+            }
+            .disabled(sendingTestBriefing)
+        }
+        permissionRow(title: "System permission", icon: "bell", status: notificationStatus)
+    }
+
+    @ViewBuilder private var widgets: some View {
+        widgetGuide("Today", "square.grid.2x2", "Touch and hold the Home Screen, choose Edit, then Add Widget. Search for Meeker and choose a Today widget to see tasks and mark them complete.")
+        widgetGuide("Quick Capture", "bolt", "Add Meeker’s Quick Capture widget to start recording from your Home Screen. The automation control switches between Manual, Consent and Auto.")
+        widgetGuide("Lock Screen", "iphone", "Touch and hold your Lock Screen, tap Customize and select Lock Screen. Add a Meeker widget below the clock.")
+        widgetGuide("Control Center", "switch.2", "Open Control Center, touch and hold an empty area and tap Add a Control. Choose Open Meeker. Tap the microphone in Capture to start recording.")
+        widgetGuide("Siri shortcuts", "command", "Say “Capture a thought in Meeker”, “Ask Meeker memory”, “Read my Meeker schedule” or “Add a task in Meeker”.")
+    }
+
+    private func widgetGuide(_ title: String, _ icon: String, _ instructions: String) -> some View {
+        DisclosureGroup {
+            Text(instructions).font(.subheadline).foregroundStyle(.secondary)
+        } label: {
+            Label(title, systemImage: icon)
+        }
+    }
+
+    @ViewBuilder private var privacy: some View {
+        permissionRow(title: "Microphone", icon: "mic.fill", status: microphoneStatus)
+        permissionRow(title: "Speech recognition", icon: "waveform", status: speechStatus)
+        permissionRow(title: "Camera", icon: "camera.fill", status: cameraStatus)
+        permissionRow(title: "Calendar", icon: "calendar", status: calendarStatus)
+        permissionRow(title: "Reminders", icon: "checklist", status: remindersStatus)
+        permissionRow(title: "Notifications", icon: "bell.badge.fill", status: notificationStatus)
+
+        Button(action: openSettings) {
+            Text("Open iOS Settings").font(.headline).frame(maxWidth: .infinity, minHeight: 34)
+        }
+        .buttonStyle(.borderedProminent)
+    }
+
+    private func openSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+    }
+
+    @ViewBuilder private var storage: some View {
+        let count = model.pendingMutations.count
+        HStack {
+            Text(count == 0 ? "No changes waiting" : "\(count) change\(count == 1 ? "" : "s") waiting to sync")
+                .font(.headline)
+            Spacer()
+            PillBadge(model.cloudReachable ? "Online" : "Offline", color: model.cloudReachable ? MeekerTheme.sage : .secondary)
+        }
+        ForEach(model.pendingMutations) { mutation in
+            let item = model.actionItems.first { $0.id == mutation.itemId }
+            Label(item?.title ?? mutation.kind.rawValue.capitalized, systemImage: item?.kind.iconName ?? "icloud.and.arrow.up")
+        }
+        if count > 0 || !model.cloudReachable {
+            Button {
+                flushingQueue = true
+                Task {
+                    if model.cloudReachable {
+                        _ = await model.flushPendingCloudMutations()
+                    } else {
+                        await model.checkCloudHealthAndSync()
+                    }
+                    flushingQueue = false
+                }
+            } label: {
+                HStack {
+                    Text("Retry sync")
+                    if flushingQueue { ProgressView() }
+                }
+                .font(.headline)
+                .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(flushingQueue)
+        }
+        Button {
+            model.clearExportedPDFCache()
+            cachedPDFCount = ResearchPDFExporter.cachedExportFileCount()
+        } label: {
+            HStack {
+                Label("Clear PDF cache", systemImage: "trash")
+                Spacer()
+                Text("\(cachedPDFCount) file\(cachedPDFCount == 1 ? "" : "s")").foregroundStyle(.secondary)
+            }
+        }
+        .disabled(cachedPDFCount == 0)
+        let backup = SettingsBackup(sessions: model.sessions, actionItems: model.actionItems, preferences: model.preferences)
+        ShareLink(item: backup, preview: SharePreview("Meeker backup")) {
+            Label("Export backup · JSON", systemImage: "square.and.arrow.up")
+        }
+        NavigationLink(value: SettingsPage.advanced) {
+            Label(SettingsPage.advanced.rawValue, systemImage: SettingsPage.advanced.icon)
+        }
+        Text("Backups include conversations, actions and preferences. Access tokens and API keys are excluded.")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var advanced: some View {
+        DisclosureGroup("Cloud address") { cloudURLTextField }
+        Button {
+            testingConnection = true
+            Task {
+                await model.checkCloudHealthAndSync()
+                testingConnection = false
+                model.showToast(model.cloudReachable ? "Synced with Meeker Cloud!" : "Could not reach server — using offline mode.")
+            }
+        } label: {
+            HStack {
+                Text("Test & sync")
+                Spacer()
+                if testingConnection { ProgressView() }
+            }
+        }
+        .disabled(testingConnection)
+        DisclosureGroup("OAuth client & Firebase key") { oauthCredentialFields }
+        HStack {
+            Image(systemName: model.cloudReachable ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .foregroundStyle(model.cloudReachable ? MeekerTheme.sage : MeekerTheme.amber)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.cloudReachable ? "Connected to Meeker Cloud" : "Offline")
+                    .font(.subheadline.weight(.semibold))
+                if let cfg = model.cloudConfig {
+                    Text("\(cfg.model) · \(cfg.store.capitalized)\(cfg.agentEngineId != nil ? " · Memory Bank" : "")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Check your cloud address and connection.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if let ms = model.lastHealthLatencyMs, model.cloudReachable {
+                PillBadge("\(ms) ms", systemImage: "bolt.fill", color: ms < 800 ? MeekerTheme.sage : MeekerTheme.amber)
+            }
+        }
+
+        if model.cloudReachable, let cfg = model.cloudConfig {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    PillBadge(
+                        model.liveSyncConnected ? "Live sync connected" : "Sync Polling",
+                        systemImage: model.liveSyncConnected ? "antenna.radiowaves.left.and.right" : "arrow.triangle.2.circlepath",
+                        color: model.liveSyncConnected ? MeekerTheme.sheetsGreen : .secondary
+                    )
+                    PillBadge(
+                        cfg.decisionsApiEnabled == true ? "Decisions API" : "Decisions Off",
+                        systemImage: "brain",
+                        color: cfg.decisionsApiEnabled == true ? MeekerTheme.cobalt : .secondary
+                    )
+                    PillBadge(
+                        cfg.apnsConfigured == true ? "APNs Push Ready" : "Local Alerts",
+                        systemImage: cfg.apnsConfigured == true ? "bell.badge.fill" : "bell",
+                        color: cfg.apnsConfigured == true ? MeekerTheme.sage : MeekerTheme.amber
+                    )
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        Section("Pipeline events") {
+            if model.adkEvents.isEmpty {
+                Text("No events available.").foregroundStyle(.secondary)
+            }
+            ForEach(model.adkEvents) { event in
+                DisclosureGroup {
+                    Text(event.summaryText).font(.subheadline).textSelection(.enabled)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(event.author ?? "Orchestrator").font(.headline)
+                        if let timestamp = event.timestamp {
+                            Text(Date(timeIntervalSince1970: timestamp).formatted())
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if let error = event.errorCode { Text(error).foregroundStyle(.red) }
+                    }
+                }
+            }
+            Button("Refresh") { Task { await model.loadAdkEvents() } }
+            Button("Clear log", role: .destructive) { showClearLog = true }
+                .disabled(model.adkEvents.isEmpty)
         }
     }
 
@@ -725,10 +811,10 @@ struct SettingsView: View {
 
         var rowTitle: String {
             switch self {
-            case .infographic: return "Infographic Theme"
-            case .slides: return "Google Slides Theme"
-            case .googleDocs: return "Google Docs Theme"
-            case .video: return "Video Theme"
+            case .infographic: return "Poster theme"
+            case .slides: return "Slides theme"
+            case .googleDocs: return "Docs theme"
+            case .video: return "Video theme"
             }
         }
 
@@ -752,10 +838,10 @@ struct SettingsView: View {
 
         var sheetTitle: String {
             switch self {
-            case .infographic: return "Infographic Theme"
-            case .slides: return "Google Slides Theme"
-            case .googleDocs: return "Google Docs Theme"
-            case .video: return "Video Theme"
+            case .infographic: return "Poster theme"
+            case .slides: return "Slides theme"
+            case .googleDocs: return "Docs theme"
+            case .video: return "Video theme"
             }
         }
 
@@ -825,21 +911,23 @@ struct SettingsView: View {
 
     private enum PermissionBadgeState {
         case granted
+        case writeOnly
         case notAsked
         case denied
 
         var label: String {
             switch self {
-            case .granted: return "Granted"
-            case .notAsked: return "Not Asked"
-            case .denied: return "Denied"
+            case .granted: return "Allowed"
+            case .writeOnly: return "Write only"
+            case .notAsked: return "Not asked"
+            case .denied: return "Off"
             }
         }
 
         var color: Color {
             switch self {
             case .granted: return MeekerTheme.sage
-            case .notAsked: return MeekerTheme.amber
+            case .notAsked, .writeOnly: return MeekerTheme.amber
             case .denied: return MeekerTheme.coral
             }
         }
@@ -878,7 +966,8 @@ struct SettingsView: View {
     private var calendarStatus: PermissionBadgeState {
         _ = diagnosticsRefreshTick
         switch EKEventStore.authorizationStatus(for: .event) {
-        case .fullAccess, .writeOnly: return .granted
+        case .fullAccess: return .granted
+        case .writeOnly: return .writeOnly
         case .denied, .restricted: return .denied
         case .notDetermined: return .notAsked
         @unknown default: return .notAsked
@@ -888,7 +977,8 @@ struct SettingsView: View {
     private var remindersStatus: PermissionBadgeState {
         _ = diagnosticsRefreshTick
         switch EKEventStore.authorizationStatus(for: .reminder) {
-        case .fullAccess, .writeOnly: return .granted
+        case .fullAccess: return .granted
+        case .writeOnly: return .writeOnly
         case .denied, .restricted: return .denied
         case .notDetermined: return .notAsked
         @unknown default: return .notAsked
@@ -903,6 +993,7 @@ struct SettingsView: View {
                 SharedStore.shared.mutate { $0.cloudSettings.serverURL = newVal }
             }
         ))
+        .meekerPaste()
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .keyboardType(.URL)
@@ -910,23 +1001,25 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var oauthCredentialFields: some View {
-        TextField("Google iOS OAuth Client ID", text: Binding(
+        SecureField("Google iOS OAuth Client ID", text: Binding(
             get: { model.cloudSettings.googleIosClientId },
             set: { val in
                 model.cloudSettings.googleIosClientId = val
                 SharedStore.shared.mutate { $0.cloudSettings.googleIosClientId = val }
             }
         ))
+        .meekerPaste()
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
 
-        TextField("Firebase Web API Key (optional)", text: Binding(
+        SecureField("Firebase Web API Key (optional)", text: Binding(
             get: { model.cloudSettings.firebaseWebApiKey },
             set: { val in
                 model.cloudSettings.firebaseWebApiKey = val
                 SharedStore.shared.mutate { $0.cloudSettings.firebaseWebApiKey = val }
             }
         ))
+        .meekerPaste()
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
     }
@@ -945,13 +1038,18 @@ struct SettingsView: View {
     }
 
     private func permissionRow(title: String, icon: String, status: PermissionBadgeState) -> some View {
-        HStack {
-            Label(title, systemImage: icon)
-            Spacer()
-            PillBadge(status.label, color: status.color)
+        Button(action: openSettings) {
+            HStack {
+                Label(title, systemImage: icon)
+                Spacer()
+                PillBadge(status.label, color: status.color)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title) permission: \(status.label)")
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title) permission, \(status.label)")
+        .accessibilityHint("Opens iOS Settings")
     }
 
     private func refreshDiagnostics() {
@@ -961,159 +1059,75 @@ struct SettingsView: View {
 
     // MARK: - Custom Brand Kit & Deck Templates Section
 
-    private var activeBrandKit: BrandKit {
-        model.preferences.brandKit ?? BrandKit()
-    }
-
-    @ViewBuilder
-    private var brandKitSection: some View {
-        Section {
-            Toggle(isOn: Binding(
-                get: { activeBrandKit.enabled },
-                set: { enabled in
-                    model.updatePreferences { prefs in
-                        var kit = prefs.brandKit ?? BrandKit()
-                        kit.enabled = enabled
-                        prefs.brandKit = kit
+    @ViewBuilder private var brandKitSection: some View {
+        Toggle("Brand kit", isOn: $brandDraft.enabled)
+        if brandDraft.enabled {
+            LabeledContent("Name") {
+                TextField("Organization", text: $brandDraft.brandName)
+                    .meekerPaste()
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.words)
+                    .onChange(of: brandDraft.brandName) { _, name in
+                        brandDraft.brandName = String(name.prefix(72))
                     }
-                    syncBrandColorPickersFromPrefs()
+            }
+            HStack {
+                if let logo = Self.uiImageFromDataUrl(brandDraft.logoDataUrl) {
+                    Image(uiImage: logo).resizable().scaledToFit().frame(width: 52, height: 52)
                 }
+                let logoTitle = brandDraft.logoDataUrl == nil ? "Choose logo" : "Change logo"
+                PhotosPicker(selection: $selectedLogoItem, matching: .images) {
+                    Text(logoTitle)
+                }
+                if selectedLogoItem != nil { ProgressView() }
+                Spacer()
+                if brandDraft.logoDataUrl != nil {
+                    Button("Remove", role: .destructive) { brandDraft.logoDataUrl = nil }
+                }
+            }
+            .buttonStyle(.borderless)
+            ColorPicker("Primary", selection: $brandPrimaryColor, supportsOpacity: false)
+                .onChange(of: brandPrimaryColor) { _, value in
+                    if let hex = Self.hexFromColor(value) { brandDraft.primaryHex = hex }
+                }
+            ColorPicker("Secondary", selection: $brandSecondaryColor, supportsOpacity: false)
+                .onChange(of: brandSecondaryColor) { _, value in
+                    if let hex = Self.hexFromColor(value) { brandDraft.secondaryHex = hex }
+                }
+            Picker("Deck mode", selection: Binding(
+                get: { brandDraft.defaultDeckMode ?? .strategy },
+                set: { brandDraft.defaultDeckMode = $0 }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Custom Brand Kit")
-                    Text("Apply your colors, logo, brand colophon & default deck mode to Slides, White Papers, and Shared Links")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                ForEach(SlideDeckMode.allCases) { mode in
+                    Text("\(mode.displayName) (\(mode.slideRangeLabel))").tag(mode)
                 }
             }
-
-            if activeBrandKit.enabled {
-                TextField("Brand / Organization Name", text: Binding(
-                    get: { activeBrandKit.brandName },
-                    set: { name in
-                        model.updatePreferences { prefs in
-                            var kit = prefs.brandKit ?? BrandKit(enabled: true)
-                            kit.brandName = String(name.prefix(72))
-                            prefs.brandKit = kit
-                        }
-                    }
-                ))
-                .textInputAutocapitalization(.words)
-
-                Picker("Default Slides Deck Mode", selection: Binding(
-                    get: { activeBrandKit.defaultDeckMode ?? .strategy },
-                    set: { mode in
-                        model.updatePreferences { prefs in
-                            var kit = prefs.brandKit ?? BrandKit(enabled: true)
-                            kit.defaultDeckMode = mode
-                            prefs.brandKit = kit
-                        }
-                    }
-                )) {
-                    ForEach(SlideDeckMode.allCases) { mode in
-                        Text("\(mode.displayName) (\(mode.slideRangeLabel))").tag(mode)
+            Menu {
+                ForEach(BrandKit.presets, id: \.name) { preset in
+                    Button(preset.name) {
+                        brandDraft.primaryHex = preset.primary
+                        brandDraft.secondaryHex = preset.secondary
+                        brandDraft.fontPreset = preset.fontPreset
+                        syncBrandColorPickers()
                     }
                 }
-
-                // Quick executive brand palette presets
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Palette Presets")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(BrandKit.presets, id: \.name) { preset in
-                                let isSelected = activeBrandKit.primaryHex.caseInsensitiveCompare(preset.primary) == .orderedSame
-                                Button {
-                                    MeekerHaptics.lightTap()
-                                    model.updatePreferences { prefs in
-                                        var kit = prefs.brandKit ?? BrandKit(enabled: true)
-                                        kit.primaryHex = preset.primary
-                                        kit.secondaryHex = preset.secondary
-                                        kit.fontPreset = preset.fontPreset
-                                        prefs.brandKit = kit
-                                    }
-                                    syncBrandColorPickersFromPrefs()
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Circle().fill(Self.colorFromHex(preset.primary)).frame(width: 11, height: 11)
-                                        Circle().fill(Self.colorFromHex(preset.secondary)).frame(width: 11, height: 11)
-                                        Text(preset.name)
-                                            .font(.caption2.weight(.semibold))
-                                    }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        isSelected ? Self.colorFromHex(preset.primary).opacity(0.16) : Color.primary.opacity(0.06),
-                                        in: Capsule()
-                                    )
-                                    .overlay(
-                                        Capsule().stroke(isSelected ? Self.colorFromHex(preset.primary) : .clear, lineWidth: 1)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-
-                ColorPicker("Primary Accent (\(activeBrandKit.primaryHex))", selection: $brandPrimaryColor, supportsOpacity: false)
-                    .onChange(of: brandPrimaryColor) { _, newColor in
-                        if let hex = Self.hexFromColor(newColor), hex != activeBrandKit.primaryHex {
-                            model.updatePreferences { prefs in
-                                var kit = prefs.brandKit ?? BrandKit(enabled: true)
-                                kit.primaryHex = hex
-                                prefs.brandKit = kit
-                            }
-                        }
-                    }
-
-                ColorPicker("Secondary Accent (\(activeBrandKit.secondaryHex))", selection: $brandSecondaryColor, supportsOpacity: false)
-                    .onChange(of: brandSecondaryColor) { _, newColor in
-                        if let hex = Self.hexFromColor(newColor), hex != activeBrandKit.secondaryHex {
-                            model.updatePreferences { prefs in
-                                var kit = prefs.brandKit ?? BrandKit(enabled: true)
-                                kit.secondaryHex = hex
-                                prefs.brandKit = kit
-                            }
-                        }
-                    }
-
-                let hasBrandLogo = activeBrandKit.logoDataUrl != nil
-                let logoButtonTitle = hasBrandLogo ? "Change Brand Logo" : "Upload Brand Logo"
-                HStack {
-                    PhotosPicker(selection: $selectedLogoItem, matching: .images) {
-                        Label(logoButtonTitle, systemImage: "photo.badge.plus")
-                    }
-                    Spacer()
-                    if hasBrandLogo {
-                        Button("Remove", role: .destructive) {
-                            model.updatePreferences { prefs in
-                                var kit = prefs.brandKit ?? BrandKit(enabled: true)
-                                kit.logoDataUrl = nil
-                                prefs.brandKit = kit
-                            }
-                        }
-                        .font(.caption.weight(.semibold))
-                    }
-                }
-
-                // Live miniature Branded Slide Preview Card
-                brandSlideMiniPreview
+            } label: {
+                Label("Palette presets", systemImage: "paintpalette")
             }
-        } header: {
-            Text("Brand Kit & Deck Templates")
-        } footer: {
-            Text("Logos are automatically resized to ≤ 256 px and verified before syncing across your devices.")
+            brandSlideMiniPreview
+        } else {
+            Text("Use your own logo, colors and deck style in papers, slides and shared links.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         }
     }
 
     private var brandSlideMiniPreview: some View {
-        let primary = Self.colorFromHex(activeBrandKit.primaryHex)
-        let secondary = Self.colorFromHex(activeBrandKit.secondaryHex)
-        let titleText = activeBrandKit.brandName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let primary = Self.colorFromHex(brandDraft.primaryHex)
+        let secondary = Self.colorFromHex(brandDraft.secondaryHex)
+        let titleText = brandDraft.brandName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Meeker Research"
-            : activeBrandKit.brandName
+            : brandDraft.brandName
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(titleText.uppercased())
@@ -1123,7 +1137,7 @@ struct SettingsView: View {
                     .padding(.vertical, 3)
                     .background(primary, in: Capsule())
                 Spacer()
-                Text((activeBrandKit.defaultDeckMode ?? .strategy).shortName)
+                Text((brandDraft.defaultDeckMode ?? .strategy).shortName)
                     .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(secondary)
             }
@@ -1134,7 +1148,7 @@ struct SettingsView: View {
                 RoundedRectangle(cornerRadius: 2).fill(primary).frame(width: 28, height: 3)
                 RoundedRectangle(cornerRadius: 2).fill(secondary).frame(width: 14, height: 3)
             }
-            if let logoImg = Self.uiImageFromDataUrl(activeBrandKit.logoDataUrl) {
+            if let logoImg = Self.uiImageFromDataUrl(brandDraft.logoDataUrl) {
                 Image(uiImage: logoImg)
                     .resizable()
                     .scaledToFit()
@@ -1154,9 +1168,9 @@ struct SettingsView: View {
         )
     }
 
-    private func syncBrandColorPickersFromPrefs() {
-        brandPrimaryColor = Self.colorFromHex(activeBrandKit.primaryHex)
-        brandSecondaryColor = Self.colorFromHex(activeBrandKit.secondaryHex)
+    private func syncBrandColorPickers() {
+        brandPrimaryColor = Self.colorFromHex(brandDraft.primaryHex)
+        brandSecondaryColor = Self.colorFromHex(brandDraft.secondaryHex)
     }
 
     private func importBrandLogo(from item: PhotosPickerItem) async {
@@ -1166,11 +1180,13 @@ struct SettingsView: View {
             model.showToast("Could not read selected logo image.")
             return
         }
-        // Downscale strictly to max 256px and compress to keep payload tiny (< 120 KB)
+        // Store at most 256 pixels on either side regardless of display scale.
         let maxDim: CGFloat = 256
         let scale = min(1.0, maxDim / max(1, max(uiImage.size.width, uiImage.size.height)))
         let targetSize = CGSize(width: max(1, uiImage.size.width * scale), height: max(1, uiImage.size.height * scale))
-        let renderer = UIGraphicsImageRenderer(size: targetSize)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         let resized = renderer.image { _ in
             uiImage.draw(in: CGRect(origin: .zero, size: targetSize))
         }
@@ -1188,13 +1204,8 @@ struct SettingsView: View {
             return
         }
         let dataUrl = "data:\(encoded.mime);base64,\(encoded.data.base64EncodedString())"
-        model.updatePreferences { prefs in
-            var kit = prefs.brandKit ?? BrandKit(enabled: true)
-            kit.logoDataUrl = dataUrl
-            prefs.brandKit = kit
-        }
-        MeekerHaptics.actionApproved()
-        model.showToast("Brand logo saved!")
+        brandDraft.logoDataUrl = dataUrl
+        MeekerHaptics.lightTap()
     }
 
     private static func colorFromHex(_ hex: String) -> Color {
@@ -1218,83 +1229,5 @@ struct SettingsView: View {
         let b64 = String(dataUrl[dataUrl.index(after: comma)...])
         guard let data = Data(base64Encoded: b64) else { return nil }
         return UIImage(data: data)
-    }
-}
-
-private struct AdkTelemetrySheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var confirmClear = false
-    let events: [AdkEventSummary]
-    let onRefresh: () -> Void
-    let onClear: () -> Void
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if events.isEmpty {
-                    ContentUnavailableView(
-                        "No ADK events yet",
-                        systemImage: "waveform.path.ecg",
-                        description: Text("Connect to Meeker Cloud Run and run a brain dump to inspect agent stages.")
-                    )
-                } else {
-                    ForEach(events) { evt in
-                        let isDecisions = evt.author == "decisions_api"
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                if isDecisions {
-                                    Image(systemName: "brain")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(MeekerTheme.cobalt)
-                                }
-                                Text(isDecisions ? "Decisions API · gemini-decision-1" : (evt.author ?? "orchestrator"))
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(isDecisions ? MeekerTheme.cobalt : MeekerTheme.amber)
-                                Spacer()
-                                if let code = evt.errorCode {
-                                    PillBadge("ERR \(code)", color: MeekerTheme.coral)
-                                }
-                            }
-                            Text(evt.summaryText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(3)
-                        }
-                    }
-                }
-            }
-            .navigationTitle("ADK Event Stream")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarLeading) {
-                    Button(action: onRefresh) {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .accessibilityLabel("Refresh ADK events")
-
-                    if !events.isEmpty {
-                        Button(role: .destructive) {
-                            confirmClear = true
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .accessibilityLabel("Clear ADK event log")
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-            .confirmationDialog(
-                "Clear ADK Event Stream?",
-                isPresented: $confirmClear,
-                titleVisibility: .visible
-            ) {
-                Button("Clear Events", role: .destructive, action: onClear)
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This clears your user-scoped ADK observability history on Meeker Cloud.")
-            }
-        }
     }
 }

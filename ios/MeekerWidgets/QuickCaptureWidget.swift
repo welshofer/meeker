@@ -3,18 +3,16 @@ import MeekerCore
 import SwiftUI
 import WidgetKit
 
-/// Fast-Capture & Autonomy Strip Widget (Small & Medium).
-/// Launches voice capture, text dump, or memory recall in 1 tap, plus toggles Autonomy Mode inline.
 struct QuickCaptureWidget: Widget {
-    let kind: String = "MeekerQuickCaptureWidget"
+    let kind = "MeekerQuickCaptureWidget"
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: MeekerTimelineProvider()) { entry in
             QuickCaptureWidgetView(entry: entry)
-                .containerBackground(WidgetPalette.darkSurface, for: .widget)
+                .containerBackground(.fill.tertiary, for: .widget)
         }
-        .configurationDisplayName("Quick Brain Dump")
-        .description("1-tap voice capture, memory search, and interactive Autonomy toggle.")
+        .configurationDisplayName("Quick Capture")
+        .description("Speak, ask Memory, change automation or return to a suggestion in its conversation.")
         .supportedFamilies([.systemSmall, .systemMedium])
     }
 }
@@ -24,132 +22,60 @@ private struct QuickCaptureWidgetView: View {
     let entry: MeekerWidgetEntry
 
     var body: some View {
-        if family == .systemSmall {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("MEEKER")
-                        .font(.caption2.weight(.heavy))
-                        .tracking(1.1)
-                        .foregroundStyle(WidgetPalette.amber)
-                    Spacer()
-                    Button(intent: CycleAutonomyModeIntent()) {
-                        Image(systemName: entry.snapshot.autonomyMode.iconName)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 26, height: 26)
-                            .background(.white.opacity(0.16), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Switch autonomy mode, currently \(entry.snapshot.autonomyMode.displayName)")
-                }
-
+        VStack(spacing: 10) {
+            HStack {
+                Text("Capture").font(.headline)
                 Spacer()
-
-                Link(destination: URL(string: "meeker://capture?autostart=true")!) {
-                    HStack {
-                        Image(systemName: "mic.fill")
-                        Text("Speak")
-                            .font(.subheadline.weight(.bold))
+                Button(intent: CycleAutonomyModeIntent()) {
+                    HStack(spacing: 4) {
+                        Image(systemName: entry.snapshot.autonomyMode.iconName)
+                        if family != .systemSmall { Text(entry.snapshot.autonomyMode.displayName) }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(WidgetPalette.amber, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .foregroundStyle(.white)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 28)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
                 }
-                .accessibilityLabel("Start voice brain dump")
-
-                HStack(spacing: 4) {
-                    if entry.snapshot.overdueTasksCount > 0 {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 6, height: 6)
-                        Text("\(entry.snapshot.overdueTasksCount) overdue · \(entry.snapshot.pendingApprovalsCount) pending")
-                    } else {
-                        Text("\(entry.snapshot.autonomyMode.displayName) · \(entry.snapshot.pendingApprovalsCount) pending")
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.75))
-                .lineLimit(1)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Change automation, currently \(entry.snapshot.autonomyMode.displayName)")
             }
-        } else {
-            let reviewOrOverdueURL = (entry.snapshot.overdueTasksCount > 0 && entry.snapshot.pendingApprovalsCount == 0)
-                ? URL(string: "meeker://today?bucket=tasks")!
-                : URL(string: "meeker://today?bucket=review")!
-
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("MEEKER STUDIO")
-                            .font(.caption2.weight(.heavy))
-                            .tracking(1.2)
-                            .foregroundStyle(WidgetPalette.amber)
-                        Text(entry.snapshot.dailyHeadline)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button(intent: CycleAutonomyModeIntent()) {
-                        Label(entry.snapshot.autonomyMode.displayName, systemImage: entry.snapshot.autonomyMode.iconName)
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(.white.opacity(0.15), in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Switch autonomy mode, currently \(entry.snapshot.autonomyMode.displayName)")
+            HStack {
+                Link(destination: URL(string: "meeker://capture?autostart=true")!) {
+                    Label("Speak", systemImage: "waveform")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(WidgetPalette.amber, in: RoundedRectangle(cornerRadius: 14))
+                        .foregroundStyle(.white)
                 }
-
-                HStack(spacing: 10) {
-                    Link(destination: URL(string: "meeker://capture?autostart=true")!) {
-                        VStack(spacing: 5) {
-                            Image(systemName: "mic.fill")
-                                .font(.title3)
-                            Text("Voice Dump")
-                                .font(.caption2.weight(.bold))
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(WidgetPalette.amber, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .foregroundStyle(.white)
-                    }
-                    .accessibilityLabel("Start voice brain dump")
-
+                if family != .systemSmall {
                     Link(destination: URL(string: "meeker://memory")!) {
-                        VStack(spacing: 5) {
-                            Image(systemName: "brain.head.profile")
-                                .font(.title3)
-                            Text("Ask Memory")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .foregroundStyle(.white)
+                        Label("Ask Memory", systemImage: "bubble.left.and.bubble.right")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
                     }
-                    .accessibilityLabel("Search Meeker Memory Bank")
-
-                    Link(destination: reviewOrOverdueURL) {
-                        VStack(spacing: 5) {
-                            HStack(spacing: 3) {
-                                Text("\(entry.snapshot.overdueTasksCount > 0 && entry.snapshot.pendingApprovalsCount == 0 ? entry.snapshot.overdueTasksCount : entry.snapshot.pendingApprovalsCount)")
-                                    .font(.title3.weight(.bold))
-                                if entry.snapshot.overdueTasksCount > 0 {
-                                    Circle()
-                                        .fill(Color.red)
-                                        .frame(width: 7, height: 7)
-                                }
-                            }
-                            Text(entry.snapshot.overdueTasksCount > 0 ? "\(entry.snapshot.overdueTasksCount) Overdue" : "To Review")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .foregroundStyle(.white)
+                }
+            }
+            if entry.suggestionCount > 0 {
+                Link(destination: URL(string: "meeker://capture?bucket=review")!) {
+                    HStack(spacing: 4) {
+                        Text("\(entry.suggestionCount) suggestion\(entry.suggestionCount == 1 ? "" : "s") waiting")
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
                     }
-                    .accessibilityLabel("Open Today queue, \(entry.snapshot.pendingApprovalsCount) pending, \(entry.snapshot.overdueTasksCount) overdue")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(WidgetPalette.amber)
+                }
+                .accessibilityHint("Opens the suggestion in its Capture conversation")
+            } else {
+                Link(destination: URL(string: "meeker://capture")!) {
+                    Label("Type a message", systemImage: "keyboard")
+                        .font(.caption.weight(.medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
+        .widgetURL(URL(string: "meeker://capture"))
     }
 }

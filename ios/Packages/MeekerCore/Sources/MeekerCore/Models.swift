@@ -1640,6 +1640,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
     case sheet
     case infographic
     case video
+    case parallaxStory = "parallax_story"
 
     public var id: String { rawValue }
 
@@ -1651,6 +1652,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .sheet: return "Google Sheet"
         case .infographic: return "Infographic"
         case .video: return "Video Overview"
+        case .parallaxStory: return "Interactive Story"
         }
     }
 
@@ -1662,6 +1664,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .sheet: return "Sheet"
         case .infographic: return "Infographic"
         case .video: return "Video"
+        case .parallaxStory: return "Story"
         }
     }
 
@@ -1673,6 +1676,7 @@ public enum RequestedArtifactKind: String, Codable, CaseIterable, Hashable, Send
         case .sheet: return "tablecells.fill"
         case .infographic: return "rectangle.3.group.fill"
         case .video: return "film.stack"
+        case .parallaxStory: return "square.3.layers.3d.top.filled"
         }
     }
 }
@@ -3560,6 +3564,58 @@ public struct GroundingSource: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// Snooze and recurrence advance calendar days from today or a later deadline.
+/// Keep the clock separate so overdue and date-only reminders retain their intent.
+struct ReminderDeadline {
+    let baseDay: Date
+    private let calendar: Calendar
+    private let time: DateComponents?
+
+    init(_ raw: String?, referenceDate: Date, calendar: Calendar) {
+        self.calendar = calendar
+        let today = calendar.startOfDay(for: referenceDate)
+        guard let raw else {
+            baseDay = today
+            time = nil
+            return
+        }
+        let parts = raw.split(separator: "T", maxSplits: 1)
+        let clock = parts.count == 2 ? parts[1] : ""
+        if clock.contains(where: { "Z+-".contains($0) }), let instant = DateFormatting.parseISO(raw) {
+            baseDay = max(today, calendar.startOfDay(for: instant))
+            time = calendar.dateComponents([.hour, .minute, .second], from: instant)
+            return
+        }
+        let date = raw.prefix(10).split(separator: "-").compactMap { Int($0) }
+        guard date.count == 3, let day = calendar.date(from: DateComponents(year: date[0], month: date[1], day: date[2])) else {
+            baseDay = today
+            time = nil
+            return
+        }
+        baseDay = max(today, day)
+        let fields = clock.prefix(8).split(separator: ":").compactMap { Int($0) }
+        if fields.count >= 2, (0..<24).contains(fields[0]), (0..<60).contains(fields[1]) {
+            time = DateComponents(hour: fields[0], minute: fields[1], second: fields.count == 3 ? fields[2] : 0)
+        } else {
+            time = nil
+        }
+    }
+
+    func moved(to day: Date) -> String {
+        var date = calendar.dateComponents([.year, .month, .day], from: day)
+        let ymd = String(format: "%04d-%02d-%02d", date.year ?? 0, date.month ?? 0, date.day ?? 0)
+        guard let time else { return ymd }
+        // Construct the complete wall time so a missing spring hour advances
+        // by the clock change while retaining the reminder's minutes.
+        date.hour = time.hour
+        date.minute = time.minute
+        date.second = time.second
+        let instant = calendar.date(from: date) ?? day
+        let clock = calendar.dateComponents([.hour, .minute, .second], from: instant)
+        return ymd + String(format: "T%02d:%02d:%02d", clock.hour ?? 0, clock.minute ?? 0, clock.second ?? 0)
+    }
+}
+
 public enum RecurrenceRule: String, Codable, CaseIterable, Sendable, Identifiable {
     case daily
     case weekdays
@@ -3582,13 +3638,8 @@ public enum RecurrenceRule: String, Codable, CaseIterable, Sendable, Identifiabl
         referenceDate: Date = Date(),
         calendar: Calendar = .current
     ) -> String {
-        let todayStart = calendar.startOfDay(for: referenceDate)
-        let baseDate: Date
-        if let raw = currentDueYMD, let parsed = Self.parseYMD(raw, calendar: calendar) {
-            baseDate = max(parsed, todayStart)
-        } else {
-            baseDate = todayStart
-        }
+        let due = ReminderDeadline(currentDueYMD, referenceDate: referenceDate, calendar: calendar)
+        let baseDate = due.baseDay
 
         let next: Date
         switch self {
@@ -3605,8 +3656,7 @@ public enum RecurrenceRule: String, Codable, CaseIterable, Sendable, Identifiabl
         case .monthly:
             next = calendar.date(byAdding: .month, value: 1, to: baseDate) ?? baseDate
         }
-        let comps = calendar.dateComponents([.year, .month, .day], from: next)
-        return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+        return due.moved(to: next)
     }
 
     public static func spawnNextOccurrence(
@@ -3640,11 +3690,6 @@ public enum RecurrenceRule: String, Codable, CaseIterable, Sendable, Identifiabl
         )
     }
 
-    private static func parseYMD(_ ymd: String, calendar: Calendar) -> Date? {
-        let parts = ymd.prefix(10).split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3 else { return nil }
-        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
-    }
 }
 
 public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
@@ -4722,7 +4767,10 @@ public struct ProofResult: Codable, Hashable, Sendable {
 }
 
 public struct MeekerSession: Codable, Hashable, Sendable, Identifiable {
-    /// True until a locally saved capture has been archived in the cloud.
+    // Local conversation state. Only submitted transcript text goes to the pipeline.
+    public var composerDraft: String?
+    public var captureAnswers: [String: String]?
+    /// Only submitted text is queued. Drafts and cached answers stay on the device.
     public var pendingMemorySync: Bool?
     public var memoryEditedAt: String?
 
@@ -4730,7 +4778,6 @@ public struct MeekerSession: Codable, Hashable, Sendable, Identifiable {
         if let correctedText, !correctedText.isEmpty { return correctedText }
         return rawText
     }
-
     public var id: String
     public var userId: String
     public var title: String
@@ -5054,7 +5101,7 @@ public struct UserPreferences: Codable, Hashable, Sendable {
     public var updatedAt: String
 
     public init(
-        autonomyMode: AutonomyMode = .consent,
+        autonomyMode: AutonomyMode = .manual,
         allowUncertain: Bool = false,
         enableDiarization: Bool = false,
         maxSpeakers: Int = 2,
@@ -5227,6 +5274,7 @@ public struct CloudSettings: Codable, Hashable, Sendable {
     public var userId: String
     public var userEmail: String?
     public var userDisplayName: String?
+    public var userPicture: String?
     public var firebaseIdToken: String?
     public var firebaseRefreshToken: String?
     public var firebaseTokenExpiresAtISO: String?
@@ -5274,7 +5322,7 @@ public struct CloudSettings: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case serverURL, userId, userEmail, userDisplayName
+        case serverURL, userId, userEmail, userDisplayName, userPicture
         case firebaseIdToken, firebaseRefreshToken, firebaseTokenExpiresAtISO
         case googleAccessToken, googleRefreshToken, googleTokenExpiresAtISO
         case googleIosClientId, firebaseWebApiKey, sandboxMode, lastSyncISO
@@ -5287,6 +5335,7 @@ public struct CloudSettings: Codable, Hashable, Sendable {
         self.userId = try c.decodeIfPresent(String.self, forKey: .userId) ?? "sandbox_user"
         self.userEmail = try c.decodeIfPresent(String.self, forKey: .userEmail)
         self.userDisplayName = try c.decodeIfPresent(String.self, forKey: .userDisplayName)
+        self.userPicture = try c.decodeIfPresent(String.self, forKey: .userPicture)
         self.firebaseIdToken = try c.decodeIfPresent(String.self, forKey: .firebaseIdToken)
         self.firebaseRefreshToken = try c.decodeIfPresent(String.self, forKey: .firebaseRefreshToken)
         self.firebaseTokenExpiresAtISO = try c.decodeIfPresent(String.self, forKey: .firebaseTokenExpiresAtISO)
@@ -5433,7 +5482,7 @@ public struct WidgetSnapshot: Codable, Hashable, Sendable {
 
     public init(
         generatedAt: String = ISO8601DateFormatter().string(from: Date()),
-        autonomyMode: AutonomyMode = .consent,
+        autonomyMode: AutonomyMode = .manual,
         allowUncertain: Bool = false,
         pendingApprovalsCount: Int = 0,
         openTasksCount: Int = 0,
@@ -5637,6 +5686,7 @@ public struct QuickCaptureResponse: Codable, Sendable {
 }
 
 public struct CloudConfigResponse: Codable, Sendable {
+    public var conversationV1: Bool?
     public var service: String
     public var version: String?
     public var model: String
@@ -5803,7 +5853,7 @@ public enum DateFormatting {
         cache.lock.lock()
         defer { cache.lock.unlock() }
 
-        // Fast path for date-only "YYYY-MM-DD" strings (all task dueDate values)
+        // Fast path for date-only "YYYY-MM-DD" strings.
         if iso.count == 10 {
             cache.syncTimeZone(cache.ymd, timeZone: tz)
             if let d = cache.ymd.date(from: iso) { return d }

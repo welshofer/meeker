@@ -20,6 +20,7 @@ final class GoogleAuthManager: NSObject, ASWebAuthenticationPresentationContextP
         let userId: String
         let email: String?
         let displayName: String?
+        let picture: String?
     }
 
     struct FirebaseSession: Sendable {
@@ -211,7 +212,7 @@ final class GoogleAuthManager: NSObject, ASWebAuthenticationPresentationContextP
         // Fetch Google user profile.
         var profileReq = URLRequest(url: URL(string: "https://www.googleapis.com/oauth2/v3/userinfo")!, timeoutInterval: 15)
         profileReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        struct Profile: Decodable { let sub: String?; let email: String?; let name: String? }
+        struct Profile: Decodable { let sub: String?; let email: String?; let name: String?; let picture: String? }
         var profile: Profile? = nil
         if let (profileData, profileResponse) = try? await URLSession.shared.data(for: profileReq),
            let http = profileResponse as? HTTPURLResponse,
@@ -286,7 +287,8 @@ final class GoogleAuthManager: NSObject, ASWebAuthenticationPresentationContextP
             firebaseRefreshToken: firebaseRefresh,
             userId: uid,
             email: profile?.email,
-            displayName: profile?.name
+            displayName: profile?.name,
+            picture: profile?.picture
         )
     }
 

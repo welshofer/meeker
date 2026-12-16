@@ -147,7 +147,7 @@ struct ActionItemCard: View {
                     Label("Open Project Workspace", systemImage: "rectangle.grid.1x2")
                 }
                 Button {
-                    openWorkspace(.createArtifact(.whitePaper))
+                    openWorkspace(.chooseFormat)
                 } label: {
                     Label("Create Deliverable", systemImage: "plus.circle")
                 }
@@ -250,7 +250,7 @@ struct ActionItemCard: View {
                     openWorkspace(.tab(.studio))
                 },
                 onTapCreate: {
-                    openWorkspace(.createArtifact(.whitePaper))
+                    openWorkspace(.chooseFormat)
                 }
             )
         }
@@ -650,7 +650,7 @@ struct ActionItemCard: View {
                         Label("Open Project Workspace", systemImage: "rectangle.grid.1x2")
                     }
                     Button {
-                        openWorkspace(.createArtifact(.whitePaper))
+                        openWorkspace(.chooseFormat)
                     } label: {
                         Label("Create Deliverable", systemImage: "plus.circle")
                     }

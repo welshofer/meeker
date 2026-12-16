@@ -1,9 +1,8 @@
+import AVFoundation
 import MeekerCore
+import QuickLook
 import SwiftUI
 
-/// Full-featured Diarized Live Meeting Mode cockpit:
-/// rolling 25s cloud diarization, tap-to-rename speakers, live Decisions & Action Items by owner,
-/// and one-tap post-meeting Google Docs Minutes + Google Slides Recap deck.
 struct MeetingModeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var model: MeekerAppModel
@@ -17,432 +16,458 @@ struct MeetingModeSheet: View {
     @State private var slidesStarted = false
     @State private var exportError: String?
     @State private var showDiscardConfirmation = false
+    @State private var hasStarted = false
+    @State private var showSummary = false
+    @State private var pdfURL: URL?
+    @FocusState private var editingTitle: Bool
 
-    private var speakerPalette: [Color] {
-        [MeekerTheme.amber, MeekerTheme.cobalt, MeekerTheme.sage, MeekerTheme.coral, .purple, .teal]
-    }
-
-    private func colorForSpeaker(_ speakerId: String) -> Color {
-        let ids = engine.meeting?.distinctSpeakerIds ?? []
-        let idx = ids.firstIndex(of: speakerId) ?? abs(speakerId.hashValue)
-        return speakerPalette[idx % speakerPalette.count]
-    }
+    private var completed: Bool { engine.finalizedReport != nil }
+    private var locked: Bool { engine.isStarting || engine.isFinalizing || engine.isRetryingFailedChunks }
+    private var needsDecision: Bool { hasStarted && !completed }
+    private var title: String { engine.meeting?.title ?? meetingTitle }
+    private var speakerLimit: Int { max(2, min(6, model.preferences.maxSpeakers)) }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    meetingControlCard
-
-                    if let mtg = engine.meeting, !mtg.distinctSpeakerIds.isEmpty {
-                        speakerDirectoryCard(mtg)
-                    }
-
-                    if let report = engine.finalizedReport {
-                        postMeetingExportsCard(report)
-                    }
-
-                    if let mtg = engine.meeting, (!mtg.decisions.isEmpty || !engine.extractedActions.isEmpty || !mtg.openQuestions.isEmpty) {
-                        highlightsCard(mtg)
-                    }
-
-                    transcriptFeedCard
+            Group {
+                if hasStarted, let meeting = engine.meeting {
+                    meetingWorkspace(meeting)
+                } else {
+                    setup
                 }
-                .padding(16)
             }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle("Live Meeting Mode")
+            .background(MeekerTheme.canvas.ignoresSafeArea())
+            .navigationTitle(!hasStarted ? "New meeting" : (completed ? title : "Meeker"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") {
-                        if engine.isRecording {
-                            showDiscardConfirmation = true
+                    Button {
+                        if needsDecision { showDiscardConfirmation = true } else { dismiss() }
+                    } label: {
+                        if !hasStarted {
+                            Text("Cancel")
+                        } else if completed {
+                            Text("Done")
                         } else {
-                            dismiss()
+                            Image(systemName: "chevron.left")
                         }
                     }
-                    .disabled(engine.isFinalizing)
+                    .accessibilityLabel(needsDecision ? "End meeting" : (completed ? "Done" : "Cancel"))
+                    .disabled(locked)
                 }
             }
-            .interactiveDismissDisabled(engine.isRecording || engine.isFinalizing)
-            .confirmationDialog(
-                "Discard Active Meeting Recording?",
-                isPresented: $showDiscardConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("End & Save Minutes") {
-                    Task { await engine.finishAndSynthesize(titleOverride: meetingTitle.isEmpty ? nil : meetingTitle, model: model) }
-                }
-                Button("Discard Recording", role: .destructive) {
+            .confirmationDialog("End meeting?", isPresented: $showDiscardConfirmation, titleVisibility: .visible) {
+                Button("End & save minutes", action: finishMeeting)
+                Button("Discard recording", role: .destructive) {
                     engine.cancelAndCleanup()
                     dismiss()
                 }
-                Button("Keep Recording", role: .cancel) {}
+                Button(engine.isRecording ? "Keep recording" : "Cancel", role: .cancel) {}
             } message: {
-                Text("You can save structured Minutes now or discard this live meeting capture.")
+                if engine.failedChunksCount > 0 {
+                    Text("Some audio is waiting to upload. Meeker will retry before saving. Any unsent segments may be missing from the minutes.")
+                }
             }
-            .alert("Rename Speaker", isPresented: Binding(
-                get: { renamingSpeakerId != nil },
-                set: { if !$0 { renamingSpeakerId = nil } }
-            )) {
-                TextField("Participant name (e.g. Maya)", text: $renameDraft)
+            .alert("Rename speaker", isPresented: Binding(
+                get: { renamingSpeakerId != nil }, set: { if !$0 { renamingSpeakerId = nil } }
+            ), presenting: renamingSpeakerId) { speakerID in
+                TextField("Participant name", text: $renameDraft)
                 Button("Save") {
-                    if let spk = renamingSpeakerId {
-                        let name = renameDraft
-                        renamingSpeakerId = nil
-                        Task { await engine.renameSpeaker(speakerId: spk, newName: name, model: model) }
-                    }
+                    let name = renameDraft
+                    Task { await engine.renameSpeaker(speakerId: speakerID, newName: name, model: model) }
                 }
-                Button("Cancel", role: .cancel) { renamingSpeakerId = nil }
-            } message: {
-                Text("Updates speaker labels across the transcript and extracted task owners.")
+                .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("Updates names in the transcript and on assigned actions.")
             }
-            .onDisappear {
-                if engine.isRecording {
-                    engine.cancelAndCleanup()
-                }
-            }
+            .quickLookPreview($pdfURL)
+        }
+        .tint(MeekerTheme.amber)
+        .presentationDetents(hasStarted ? [.large] : [.height(402), .large])
+        .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(locked || needsDecision)
+        .onDisappear {
+            if engine.isRecording { engine.cancelAndCleanup() }
         }
     }
 
-    private var meetingControlCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(engine.isRecording ? (engine.isPaused ? MeekerTheme.amber : MeekerTheme.coral) : MeekerTheme.sage)
-                        .frame(width: 9, height: 9)
-                    Text(
-                        engine.isFinalizing ? "Synthesizing Minutes…"
-                        : engine.isRecording ? (engine.isPaused ? "Paused" : "Recording Live")
-                        : engine.finalizedReport != nil ? "Minutes Ready"
-                        : "Diarized Meeting Studio"
-                    )
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
+    private var setup: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                TextField("Meeting title", text: $meetingTitle)
+                    .font(.title2.bold())
+                    .focused($editingTitle)
+                    .submitLabel(.done)
+                    .accessibilityLabel("Meeting title")
+                    .meekerPaste()
+                    .padding(.vertical, 8)
+                Divider()
+                HStack {
+                    Text("Identify speakers").font(.headline)
+                    Spacer()
+                    Label("On", systemImage: "checkmark.circle.fill").foregroundStyle(MeekerTheme.sage)
                 }
-                Spacer()
-                if engine.uploadingChunksCount > 0 {
-                    HStack(spacing: 4) {
-                        ProgressView().controlSize(.mini)
-                        Text("Diarizing")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(MeekerTheme.cobalt)
-                    }
+                Stepper(value: Binding(
+                    get: { speakerLimit },
+                    set: { count in model.updatePreferences { $0.maxSpeakers = count } }
+                ), in: 2...6) {
+                    Label("Up to \(speakerLimit) speakers", systemImage: "person.2")
                 }
-                Text(engine.formattedElapsed)
-                    .font(.subheadline.monospacedDigit().weight(.bold))
-                    .foregroundStyle(.primary)
-            }
-
-            if !engine.isRecording && engine.finalizedReport == nil {
-                TextField("Meeting title (e.g. Q2 Architecture Review)", text: $meetingTitle)
-                    .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Maximum speakers")
+                .accessibilityValue("\(speakerLimit)")
+                Divider()
+                Text("Audio is sent to Meeker in 25-second segments. Tap a speaker’s name to rename them as you go.")
                     .font(.subheadline)
-            } else if let title = engine.meeting?.title {
-                Text(title)
-                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                errorStatus
             }
-
-            // Live audio waveform bars
-            HStack(alignment: .center, spacing: 4) {
-                ForEach(Array(engine.waveformSamples.enumerated()), id: \.offset) { _, level in
-                    Capsule()
-                        .fill(engine.isRecording && !engine.isPaused ? MeekerTheme.amber : Color.secondary.opacity(0.28))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: max(5, CGFloat(level) * 34))
-                }
-            }
-            .frame(height: 36)
-
-            Text(engine.statusMessage)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            if let err = engine.lastError {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(MeekerTheme.coral)
-            }
-
-            if engine.failedChunksCount > 0 {
-                Button {
-                    Task { await engine.retryFailedChunks(model: model) }
-                } label: {
-                    HStack(spacing: 6) {
-                        if engine.isRetryingFailedChunks {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.clockwise.circle.fill")
-                        }
-                        Text(
-                            engine.isRetryingFailedChunks
-                                ? "Retrying queued audio..."
-                                : "Retry \(engine.failedChunksCount) Queued Segment\(engine.failedChunksCount == 1 ? "" : "s")"
-                        )
-                        .font(.caption.weight(.semibold))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
-                    .foregroundStyle(MeekerTheme.amber)
-                }
-                .buttonStyle(.plain)
-                .disabled(engine.isRetryingFailedChunks)
-            }
-
-            HStack(spacing: 10) {
-                if !engine.isRecording && engine.finalizedReport == nil {
-                    Button {
-                        Task { await engine.startMeeting(title: meetingTitle, model: model) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if engine.isStarting { ProgressView().tint(.white) }
-                            Image(systemName: "record.circle.fill")
-                            Text(engine.isStarting ? "Starting…" : "Start Live Meeting")
-                        }
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(MeekerTheme.orbGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(engine.isStarting)
-                } else if engine.isRecording {
-                    Button {
-                        engine.togglePause()
-                    } label: {
-                        Label(engine.isPaused ? "Resume" : "Pause", systemImage: engine.isPaused ? "play.fill" : "pause.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                            .foregroundStyle(.primary)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        Task { await engine.finishAndSynthesize(titleOverride: meetingTitle.isEmpty ? nil : meetingTitle, model: model) }
-                    } label: {
-                        Label("End & Minutes", systemImage: "checkmark.seal.fill")
-                            .font(.subheadline.weight(.bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(MeekerTheme.sage, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(engine.isFinalizing)
-                }
-            }
+            .padding(20)
+            .disabled(engine.isStarting)
         }
-        .padding(16)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom) {
+            Button {
+                editingTitle = false
+                Task {
+                    await engine.startMeeting(title: meetingTitle, model: model)
+                    hasStarted = engine.isRecording
+                }
+            } label: {
+                HStack {
+                    if engine.isStarting { ProgressView().tint(.white) }
+                    Text(engine.isStarting ? "Starting…" : "Start recording")
+                }
+                .font(.headline)
+                .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(engine.isStarting)
+            .padding()
+            .background(MeekerTheme.canvas)
+        }
     }
 
-    private func speakerDirectoryCard(_ mtg: MeetingSession) -> some View {
+    private func meetingWorkspace(_ meeting: MeetingSession) -> some View {
+        VStack(spacing: 12) {
+            meetingHeader(meeting)
+            errorStatus
+            if engine.failedChunksCount > 0 || engine.isRetryingFailedChunks {
+                retrySegments
+            }
+            DuoSplitContainer(primaryRatio: 0.46, minSplitWidth: 640) {
+                ScrollView {
+                    summary(meeting)
+                }
+            } secondary: {
+                ScrollView {
+                    transcript(meeting)
+                }
+            } compact: {
+                VStack(spacing: 14) {
+                    Picker("Meeting contents", selection: $showSummary) {
+                        Text("Transcript").tag(false)
+                        Text("Summary").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    ScrollView {
+                        if showSummary { summary(meeting) } else { transcript(meeting) }
+                    }
+                }
+            }
+            controls
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private func meetingHeader(_ meeting: MeetingSession) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("PARTICIPANTS — TAP TO RENAME")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(.secondary)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(mtg.distinctSpeakerIds, id: \.self) { spkId in
-                        let label = mtg.speakerNames[spkId] ?? spkId
-                        let tint = colorForSpeaker(spkId)
-                        Button {
-                            renamingSpeakerId = spkId
-                            renameDraft = label
-                        } label: {
-                            HStack(spacing: 5) {
-                                Circle().fill(tint).frame(width: 8, height: 8)
-                                Text(label)
-                                    .font(.caption.weight(.semibold))
-                                Image(systemName: "pencil")
-                                    .font(.system(size: 9))
-                                    .opacity(0.65)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(tint.opacity(0.12), in: Capsule())
-                            .foregroundStyle(tint)
+            if completed {
+                let count = meeting.distinctSpeakerIds.count
+                Label("Meeting · \(engine.formattedElapsed) · \(count) speaker\(count == 1 ? "" : "s")", systemImage: "waveform")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Label("Minutes saved to Memory", systemImage: "checkmark.circle.fill")
+                    .font(.headline).foregroundStyle(MeekerTheme.sage)
+            } else {
+                HStack(spacing: 7) {
+                    Circle().fill(engine.isRecording && !engine.isPaused ? Color.red : MeekerTheme.amber)
+                        .frame(width: 10, height: 10)
+                    Text(meetingStatus).font(.subheadline).foregroundStyle(.secondary)
+                    Spacer()
+                    if engine.uploadingChunksCount > 0 {
+                        ProgressView().controlSize(.small).accessibilityLabel("Uploading audio")
+                    }
+                }
+                HStack {
+                    Text(title).font(.title.bold()).lineLimit(2)
+                    Spacer()
+                    Text(engine.formattedElapsed).font(.title2.monospacedDigit())
+                        .accessibilityLabel("Elapsed time, \(engine.formattedElapsed)")
+                }
+                if engine.isRecording {
+                    HStack(spacing: 4) {
+                        ForEach(engine.waveformSamples.indices, id: \.self) { index in
+                            Capsule()
+                                .fill(engine.isPaused ? Color.secondary : MeekerTheme.sage)
+                                .frame(width: 5, height: max(3, CGFloat(engine.waveformSamples[index]) * 20))
                         }
-                        .buttonStyle(.plain)
+                    }
+                    .frame(height: 20)
+                    .accessibilityHidden(true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var meetingStatus: String {
+        if engine.isFinalizing { return "Saving minutes…" }
+        if engine.isAudioInterrupted { return engine.statusMessage }
+        if !engine.isRecording { return "Minutes not saved" }
+        return engine.isPaused ? "Paused" : "Meeting in progress"
+    }
+
+    @ViewBuilder private var errorStatus: some View {
+        if let error = engine.lastError ?? exportError {
+            Text(error).font(.subheadline).foregroundStyle(.red).lineLimit(5).textSelection(.enabled)
+            if AVAudioApplication.shared.recordPermission == .denied,
+               let url = URL(string: UIApplication.openSettingsURLString) {
+                Link("Open iOS Settings", destination: url)
+            }
+        }
+    }
+
+    private var retrySegments: some View {
+        HStack {
+            if engine.isRetryingFailedChunks {
+                ProgressView()
+                Text("Retrying audio…")
+            } else {
+                let count = engine.failedChunksCount
+                Label("\(count) segment\(count == 1 ? "" : "s") waiting", systemImage: "clock")
+                Spacer()
+                Button("Retry") {
+                    Task { await engine.retryFailedChunks(model: model) }
+                }
+                .frame(minHeight: 44)
+                .disabled(locked)
+            }
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        if completed {
+            Button {
+                dismiss()
+            } label: {
+                Text(engine.extractedActions.isEmpty ? "Continue in Capture" : "Review assignments in Capture")
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 38)
+            }
+            .buttonStyle(.borderedProminent)
+        } else if engine.isFinalizing {
+            ProgressView(engine.statusMessage)
+                .multilineTextAlignment(.center)
+                .padding(.vertical)
+        } else if engine.isRecording {
+            HStack(spacing: 12) {
+                Button {
+                    engine.togglePause()
+                } label: {
+                    Label(engine.isPaused ? "Resume" : "Pause", systemImage: engine.isPaused ? "play.fill" : "pause")
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                }
+                .buttonStyle(.bordered)
+                .tint(.primary)
+                Button {
+                    showDiscardConfirmation = true
+                } label: {
+                    Label("End", systemImage: "stop").frame(maxWidth: .infinity, minHeight: 38)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(locked)
+            }
+            .font(.headline)
+        } else {
+            Button(action: finishMeeting) {
+                Label("Retry saving minutes", systemImage: "arrow.clockwise")
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 38)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(locked)
+        }
+    }
+
+    private func finishMeeting() {
+        Task {
+            await engine.finishAndSynthesize(titleOverride: meetingTitle.isEmpty ? nil : meetingTitle, model: model)
+            if completed { showSummary = true }
+        }
+    }
+
+    private func speakerButton(_ id: String, name: String) -> some View {
+        Button {
+            renameDraft = name
+            renamingSpeakerId = id
+        } label: {
+            HStack(spacing: 8) {
+                Text(name).font(.headline)
+                Image(systemName: "pencil").font(.subheadline).foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(engine.isFinalizing)
+        .accessibilityLabel("Rename \(name)")
+    }
+
+    private func transcript(_ meeting: MeetingSession) -> some View {
+        LazyVStack(alignment: .leading, spacing: 12) {
+            if meeting.segments.isEmpty {
+                Text("The transcript appears as each 25-second segment is processed.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .padding(.vertical)
+            }
+            ForEach(meeting.segments) { segment in
+                Divider()
+                HStack(alignment: .top, spacing: 18) {
+                    Text(segment.formattedTimestamp)
+                        .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                        .padding(.top, 12)
+                    VStack(alignment: .leading, spacing: 0) {
+                        let name = meeting.speakerNames[segment.speakerId] ?? segment.speakerLabel
+                        if completed {
+                            Text(name).font(.headline).frame(minHeight: 44)
+                        } else {
+                            speakerButton(segment.speakerId, name: name)
+                        }
+                        Text(segment.text).textSelection(.enabled)
+                    }
+                }
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private func summary(_ meeting: MeetingSession) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if !meeting.distinctSpeakerIds.isEmpty {
+                DisclosureGroup("Speakers") {
+                    ForEach(meeting.distinctSpeakerIds, id: \.self) { id in
+                        let name = meeting.speakerNames[id] ?? meeting.segments.first(where: { $0.speakerId == id })?.speakerLabel ?? id
+                        speakerButton(id, name: name)
+                    }
+                    if completed {
+                        Text("Renaming a speaker here does not rewrite saved minutes.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            highlights("Decisions", icon: "checkmark.circle", entries: meeting.decisions)
+            highlights("Open questions", icon: "questionmark.circle", entries: meeting.openQuestions)
+            ForEach(engine.extractedActions) { item in
+                Divider()
+                HStack(alignment: .top, spacing: 14) {
+                    Image(systemName: item.kind.iconName).font(.title3)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title).font(.headline)
+                        let details = [item.assignee ?? item.speaker, item.formattedScheduleLabel].compactMap { $0 }
+                        if !details.isEmpty {
+                            Text(details.joined(separator: " · ")).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        if completed && item.status == .pending && !item.isAnyBackgroundJobActive {
+                            Button("Review in Capture") {
+                                model.reviewInCapture(item)
+                                dismiss()
+                            }
+                            .frame(minHeight: 44)
+                        }
+                    }
+                }
+            }
+            if let report = engine.finalizedReport {
+                exports(report)
+            } else if meeting.decisions.isEmpty && meeting.openQuestions.isEmpty && engine.extractedActions.isEmpty {
+                Text("Decisions, questions and assignments appear here as the meeting progresses.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 8)
+    }
+
+    @ViewBuilder private func highlights(_ title: String, icon: String, entries: [String]) -> some View {
+        if !entries.isEmpty {
+            Divider()
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: icon).font(.title3)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title).font(.headline)
+                    ForEach(entries.indices, id: \.self) { index in
+                        Text(entries[index]).foregroundStyle(.secondary)
                     }
                 }
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private func postMeetingExportsCard(_ report: WhitePaperReport) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Post-Meeting Recap Actions", systemImage: "sparkles.rectangle.stack.fill")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(MeekerTheme.amber)
-
-            Text("Minutes are saved to Memory and Tasks. One-tap export into Google Docs or an Executive Slides Recap:")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 8) {
+    @ViewBuilder private func exports(_ report: WhitePaperReport) -> some View {
+        Divider()
+        HStack {
+            NavigationLink {
+                ScrollView {
+                    MarkdownOutlineView(markdown: report.markdown)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding()
+                }
+                .navigationTitle("Minutes")
+            } label: {
+                Label("Open minutes", systemImage: "doc").frame(minHeight: 44)
+            }
+            Spacer()
+            Menu {
                 if let exportedDocURL {
-                    Link(destination: exportedDocURL) {
-                        Label("Open Google Doc", systemImage: "arrow.up.right.square.fill")
-                            .font(.caption.weight(.bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(MeekerTheme.cobalt, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(.white)
-                    }
+                    Link(destination: exportedDocURL) { Label("Open Google Doc", systemImage: "arrow.up.right.square") }
                 } else {
-                    Button {
-                        exportMeetingDoc(report)
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isExportingDoc { ProgressView().tint(.white).controlSize(.mini) }
-                            Image(systemName: "doc.text.fill")
-                            Text(isExportingDoc ? "Saving…" : "Minutes → Google Doc")
-                        }
-                        .font(.caption.weight(.bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(MeekerTheme.cobalt, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .foregroundStyle(.white)
+                    Button { exportMeetingDoc(report) } label: {
+                        Label("Save to Google Docs", systemImage: "doc.text")
                     }
-                    .buttonStyle(.plain)
                     .disabled(isExportingDoc)
                 }
-
-                Button {
-                    startMeetingSlides(report)
-                } label: {
-                    HStack(spacing: 5) {
-                        if isStartingSlides { ProgressView().tint(.white).controlSize(.mini) }
-                        Image(systemName: "play.rectangle.on.rectangle.fill")
-                        Text(slidesStarted ? "Building Slides…" : "Recap → Slides")
-                    }
-                    .font(.caption.weight(.bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .foregroundStyle(.white)
+                Button { startMeetingSlides(report) } label: {
+                    Label("Create recap slides", systemImage: "rectangle.on.rectangle")
                 }
-                .buttonStyle(.plain)
                 .disabled(isStartingSlides || slidesStarted)
-            }
-
-            if let exportError {
-                Text(exportError)
-                    .font(.caption2)
-                    .foregroundStyle(MeekerTheme.coral)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(MeekerTheme.amber.opacity(0.32), lineWidth: 1)
-        )
-    }
-
-    private func highlightsCard(_ mtg: MeetingSession) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if !mtg.decisions.isEmpty {
-                Label("Key Decisions (\(mtg.decisions.count))", systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(MeekerTheme.sage)
-                ForEach(mtg.decisions, id: \.self) { decision in
-                    Text("• \(decision)")
-                        .font(.caption)
+                ShareLink(item: report.markdown) {
+                    Label("Share Markdown", systemImage: "chevron.left.forwardslash.chevron.right")
                 }
-            }
-
-            if !engine.extractedActions.isEmpty {
-                Label("Action Items by Speaker (\(engine.extractedActions.count))", systemImage: "checklist")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(MeekerTheme.amber)
-                    .padding(.top, mtg.decisions.isEmpty ? 0 : 4)
-                ForEach(engine.extractedActions) { item in
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "circle")
-                            .font(.caption2)
-                            .foregroundStyle(MeekerTheme.amber)
-                            .padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title).font(.caption.weight(.semibold))
-                            if let owner = item.assignee ?? item.speaker {
-                                Text("Owner: \(owner)\(item.dueDate.map { " · Due \($0)" } ?? "")")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                Button {
+                    do {
+                        pdfURL = try ResearchPDFExporter.exportMarkdownPDF(
+                            kicker: "Meeting minutes", title: report.title,
+                            subtitle: report.subtitle ?? "", markdownBody: report.markdown, style: report.style
+                        )
+                    } catch {
+                        exportError = error.localizedDescription
                     }
+                } label: {
+                    Label("Export PDF", systemImage: "doc")
                 }
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 44, height: 44)
             }
-
-            if !mtg.openQuestions.isEmpty {
-                Label("Open Questions", systemImage: "questionmark.circle")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(MeekerTheme.cobalt)
-                    .padding(.top, 4)
-                ForEach(mtg.openQuestions, id: \.self) { q in
-                    Text("• \(q)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            .accessibilityLabel("Export meeting minutes")
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private var transcriptFeedCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Diarized Transcript", systemImage: "text.bubble.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("\(engine.meeting?.segments.count ?? 0) turns")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            if let segments = engine.meeting?.segments, !segments.isEmpty {
-                ForEach(segments) { seg in
-                    let tint = colorForSpeaker(seg.speakerId)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(seg.speakerLabel)
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(tint)
-                            Text(seg.formattedTimestamp)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                        }
-                        Text(seg.text)
-                            .font(.subheadline)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.vertical, 4)
-                }
-            } else {
-                Text("Segments appear here automatically every 25 seconds with speaker labels, decisions, and per-owner action items.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+        if isExportingDoc || isStartingSlides {
+            ProgressView(isExportingDoc ? "Saving to Google Docs…" : "Starting slides…")
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        if let exportedDocURL {
+            Link("Open Google Doc", destination: exportedDocURL)
+        }
+        if slidesStarted {
+            Text("Recap slides are being created in Google Slides.").foregroundStyle(.secondary)
+        }
     }
 
     private func exportMeetingDoc(_ report: WhitePaperReport) {

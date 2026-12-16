@@ -2616,6 +2616,7 @@ private struct RefineVideoInstructionsCard: View {
                 text: $instructions,
                 axis: .vertical
             )
+            .meekerPaste()
             .font(.subheadline)
             .lineLimit(3...6)
             .padding(12)

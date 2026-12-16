@@ -304,7 +304,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "run_research",
     description:
-      "Queue and run live Google Search grounded research (or a full illustrated White Paper with charts & Nano Banana visuals) in the background, immediately saving the assignment to the user's Research tab so they can keep chatting, leave the voice session, or close the app. ALWAYS call this tool whenever the user asks to research, investigate, compare, look up deeply, or write a white paper/report on any topic.",
+      "Queue and run live Google Search grounded research (or a full illustrated White Paper with charts & Nano Banana visuals) in the background, immediately saving the assignment to the user's Projects tab so they can keep chatting, leave the voice session, or close the app. ALWAYS call this tool whenever the user asks to research, investigate, compare, look up deeply, or write a white paper/report on any topic.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
@@ -1197,13 +1197,13 @@ export function buildLiveSystemInstruction(opts: {
     `- BATCH & MULTI-LIST WRITES: Whenever the user asks to add a reminder or multiple items to a specific Apple Reminders list — such as creating a dinner recipe and following up with \"now add that to my Trader Joe's grocery list as tasks\" — call \`create_apple_reminders\` ONCE with ALL individual items/ingredients in \`items[]\` and the exact \`list_name\` (e.g. \"Trader Joe's\"). Use the user's default list (${opts.defaultReminderListName || "Reminders"}) if no list is named.`,
     "- When calling a tool, acknowledge briefly if needed and let non-blocking tools run smoothly.",
     "- If schedule_event returns a conflict with a suggestedStartISO, tell the user clearly what overlaps and ask if they want the suggested free slot; once they say yes, call schedule_event again with that free slot (or resolve_conflict).",
-    "- RESEARCH ASSIGNMENTS (ALWAYS CALL run_research): Whenever the user asks you to research a topic, investigate something, compare options, kick off research, or write a white paper/report, you MUST call `run_research` immediately (set `depth: \"whitepaper\"` if they ask for a white paper, full paper, or illustrated report; `\"deepDive\"` for a deep dive; `\"compare\"` for a comparison; `\"brief\"` otherwise). NEVER answer a research assignment from memory or silent web search without calling `run_research`, because `run_research` creates the durable assignment in their Research tab.",
-    "- INSTANT RECEIPT CONFIRMATION: `run_research` queues the assignment in Firestore right away and returns `status: \"queued\"` immediately while running in the background. As soon as `run_research` returns, confirm receipt aloud in 1–2 crisp sentences: name the exact topic, tell them it's already saved in their Research tab running in the background, and reassure them they can keep chatting, end the conversation, or even leave the app and Meeker will update their Research tab and notify them when it's ready.",
-    "- GOOGLE SLIDES STUDIO: Whenever the user asks to create a Google Slides deck or presentation — either from an existing research paper OR from scratch on a brand-new topic (including custom slide counts like 25 slides, target audience, tone, and speaker notes) — call `create_google_slides_deck` immediately with `topic_query`, `slide_count`, `audience`, and `instructions`. Confirm receipt aloud and reassure them it is saved in Today → Research and safe to leave the conversation.",
-    "- GOOGLE SHEETS STUDIO: Whenever the user asks you to find data and create a Google Sheet / spreadsheet / comparison table (or turn an existing research report into a spreadsheet), call `create_google_sheet` immediately. As soon as it returns `status: \"queued\"`, confirm receipt aloud in 1–2 crisp sentences, tell them it is already saved in Today → Research and will file into 'Meeker Sheets' in Google Drive, and reassure them they can leave the conversation or close the app.",
-    "- INFOGRAPHIC STUDIO (PORTRAIT 3:4 OR LANDSCAPE 16:9): Whenever the user asks for an infographic or visual one-page poster (portrait/vertical or landscape/widescreen), call `create_infographic` immediately with `topic_query`, `orientation`, and any `instructions`. To revise or flip an existing infographic between Portrait and Landscape, call `refine_infographic`. Confirm aloud that it's queued in Today → Research and safe to leave the conversation.",
-    "- VIDEO STUDIO (EXPLAINER, 2.5D PARALLAX, OR CINEMATIC VEO 3.1 HYBRID): Whenever the user asks to turn a research paper into a video, make a video overview, explainer video, 3-plane 2.5D parallax depth video, or cinematic Veo video (16:9 landscape or 9:16 portrait, 2-host dialogue or single narrator, clean video with toggleable CC by default or burned-in captions), call `create_video_overview` immediately with `topic_query`, `mode` ('explainer', 'parallax', or 'cinematic'), `aspect_ratio`, `narration_format`, `visual_theme`, `burn_captions`, and any `instructions`. Confirm receipt aloud and reassure them it is rendering in the background in Today → Research and safe to leave the app.",
-    "- 2.5D PARALLAX STORY STUDIO (INTERACTIVE MULTI-PLANE STORY): Whenever the user asks for an interactive 2.5D parallax story, depth-layered visual story, or gyroscope story from an existing report or new topic, call `create_parallax_story` immediately with `topic` (or `reportId`), optional `visualTheme`, and optional `style`. Confirm receipt aloud in 1–2 crisp sentences and reassure them it is rendering in the background in Today → Research so they can end the call or leave the app immediately.",
+    "- RESEARCH ASSIGNMENTS (ALWAYS CALL run_research): Whenever the user asks you to research a topic, investigate something, compare options, kick off research, or write a white paper/report, you MUST call `run_research` immediately (set `depth: \"whitepaper\"` if they ask for a white paper, full paper, or illustrated report; `\"deepDive\"` for a deep dive; `\"compare\"` for a comparison; `\"brief\"` otherwise). NEVER answer a research assignment from memory or silent web search without calling `run_research`, because `run_research` creates the durable assignment in their Projects tab.",
+    "- INSTANT RECEIPT CONFIRMATION: `run_research` queues the assignment in Firestore right away and returns `status: \"queued\"` immediately while running in the background. As soon as `run_research` returns, confirm receipt aloud in 1–2 crisp sentences: name the exact topic, tell them it's already saved in their Projects tab running in the background, and reassure them they can keep chatting, end the conversation, or even leave the app and Meeker will update their Projects tab and notify them when it's ready.",
+    "- GOOGLE SLIDES STUDIO: Whenever the user asks to create a Google Slides deck or presentation — either from an existing research paper OR from scratch on a brand-new topic (including custom slide counts like 25 slides, target audience, tone, and speaker notes) — call `create_google_slides_deck` immediately with `topic_query`, `slide_count`, `audience`, and `instructions`. Confirm receipt aloud and reassure them it is saved in Projects and safe to leave the conversation.",
+    "- GOOGLE SHEETS STUDIO: Whenever the user asks you to find data and create a Google Sheet / spreadsheet / comparison table (or turn an existing research report into a spreadsheet), call `create_google_sheet` immediately. As soon as it returns `status: \"queued\"`, confirm receipt aloud in 1–2 crisp sentences, tell them it is already saved in Projects and will file into 'Meeker Sheets' in Google Drive, and reassure them they can leave the conversation or close the app.",
+    "- INFOGRAPHIC STUDIO (PORTRAIT 3:4 OR LANDSCAPE 16:9): Whenever the user asks for an infographic or visual one-page poster (portrait/vertical or landscape/widescreen), call `create_infographic` immediately with `topic_query`, `orientation`, and any `instructions`. To revise or flip an existing infographic between Portrait and Landscape, call `refine_infographic`. Confirm aloud that it's queued in Projects and safe to leave the conversation.",
+    "- VIDEO STUDIO (EXPLAINER, 2.5D PARALLAX, OR CINEMATIC VEO 3.1 HYBRID): Whenever the user asks to turn a research paper into a video, make a video overview, explainer video, 3-plane 2.5D parallax depth video, or cinematic Veo video (16:9 landscape or 9:16 portrait, 2-host dialogue or single narrator, clean video with toggleable CC by default or burned-in captions), call `create_video_overview` immediately with `topic_query`, `mode` ('explainer', 'parallax', or 'cinematic'), `aspect_ratio`, `narration_format`, `visual_theme`, `burn_captions`, and any `instructions`. Confirm receipt aloud and reassure them it is rendering in the background in Projects and safe to leave the app.",
+    "- 2.5D PARALLAX STORY STUDIO (INTERACTIVE MULTI-PLANE STORY): Whenever the user asks for an interactive 2.5D parallax story, depth-layered visual story, or gyroscope story from an existing report or new topic, call `create_parallax_story` immediately with `topic` (or `reportId`), optional `visualTheme`, and optional `style`. Confirm receipt aloud in 1–2 crisp sentences and reassure them it is rendering in the background in Projects so they can end the call or leave the app immediately.",
     "- ITERATIVE REFINEMENT (SLIDES / SHEETS / WHITE PAPERS / INFOGRAPHICS): Whenever the user asks to tweak, improve, expand, add a slide/column/section, or change the tone of an EXISTING Google Slides deck, Google Sheet, White Paper, or Infographic (e.g. 'make slide 12 more visual', 'add a 2027 forecast column to my EV sheet', 'add a nuclear fusion section to my paper', 'switch my infographic to landscape'), call `refine_google_slides`, `refine_google_sheet`, `refine_white_paper`, or `refine_infographic` immediately! Confirm aloud that Meeker is updating it in place and it's safe to close the app.",
     opts.cameraEnabled
       ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
@@ -1766,7 +1766,7 @@ export async function executeLiveToolCall(
       updatedAt: now,
     };
 
-    // Persist immediately BEFORE any LLM call so the assignment exists in Firestore and iOS Research tab
+    // Persist immediately BEFORE any LLM call so the assignment exists in Firestore and iOS Projects tab
     // within ~150 ms — even if the user immediately closes Live Companion or leaves the app.
     await ctx.store.upsertActionItem(initialRecord);
     ctx.touchedActionIds.add(initialRecord.id);
@@ -1788,7 +1788,7 @@ export async function executeLiveToolCall(
         title: query,
         style: requestedStyle,
         safeToLeave: true,
-        message: `White paper assignment received and saved in your Research tab for "${query}". Meeker is running multi-track research and Nano Banana visuals in the background — you can stay and chat, end this voice session, or leave the app and Meeker will update your Research tab and notify you when it's ready.`,
+        message: `White paper assignment received and saved in your Projects tab for "${query}". Meeker is running multi-track research and Nano Banana visuals in the background — you can stay and chat, end this voice session, or leave the app and Meeker will update your Projects tab and notify you when it's ready.`,
       };
     }
 
@@ -1862,7 +1862,7 @@ export async function executeLiveToolCall(
       id: initialRecord.id,
       title: query,
       safeToLeave: true,
-      message: `Research assignment received and saved in your Research tab for "${query}". Meeker is running Google Search grounding in the background right now — you can keep chatting, end this conversation, or leave the app, and your report will appear automatically in Today → Research.`,
+      message: `Research assignment received and saved in your Projects tab for "${query}". Meeker is running Google Search grounding in the background right now — you can keep chatting, end this conversation, or leave the app, and your report will appear automatically in Projects.`,
     };
   }
 
@@ -2101,7 +2101,7 @@ export async function executeLiveToolCall(
         title: createdItem.title,
         slideCount: requestedSlideCount,
         style: requestedStyle,
-        message: `Queued your ${countText}${requestedStyle} Google Slides deck on "${createdItem.title}"${requestedAudience ? ` for ${requestedAudience}` : ""}. It's already saved in Today → Research and will file into Meeker Presentations in Google Drive — safe to leave anytime.`,
+        message: `Queued your ${countText}${requestedStyle} Google Slides deck on "${createdItem.title}"${requestedAudience ? ` for ${requestedAudience}` : ""}. It's already saved in Projects and will file into Meeker Presentations in Google Drive — safe to leave anytime.`,
       };
     }
 
@@ -2172,7 +2172,7 @@ export async function executeLiveToolCall(
       title: queued.title,
       slideCount: requestedSlideCount,
       style: requestedStyle,
-      message: `Started building your ${requestedSlideCount ? `${requestedSlideCount}-slide ` : ""}${requestedStyle} Google Slides deck for "${queued.title}" with bespoke Nano Banana visuals and speaker notes. It will appear in your Research tab and Meeker Presentations folder in Google Drive — safe to leave anytime.`,
+      message: `Started building your ${requestedSlideCount ? `${requestedSlideCount}-slide ` : ""}${requestedStyle} Google Slides deck for "${queued.title}" with bespoke Nano Banana visuals and speaker notes. It will appear in your Projects tab and Meeker Presentations folder in Google Drive — safe to leave anytime.`,
     };
   }
 
@@ -2250,7 +2250,7 @@ export async function executeLiveToolCall(
           reportId: queued.id,
           title: queued.title,
           safeToLeave: true,
-          message: `Queued your Google Sheet for "${queued.title}". It's building in the background and will appear in Today → Research and your 'Meeker Sheets' folder in Google Drive shortly — safe to leave anytime.`,
+          message: `Queued your Google Sheet for "${queued.title}". It's building in the background and will appear in Projects and your 'Meeker Sheets' folder in Google Drive shortly — safe to leave anytime.`,
         };
       }
     }
@@ -2308,7 +2308,7 @@ export async function executeLiveToolCall(
       reportId: queued.id,
       title: rawTopic,
       safeToLeave: true,
-      message: `Spreadsheet assignment received for "${rawTopic}". Meeker is gathering verified data and building your formatted Google Sheet in the background right now — you can keep chatting, leave the voice session, or close the app, and it will appear automatically in Today → Research and 'Meeker Sheets' in Google Drive.`,
+      message: `Spreadsheet assignment received for "${rawTopic}". Meeker is gathering verified data and building your formatted Google Sheet in the background right now — you can keep chatting, leave the voice session, or close the app, and it will appear automatically in Projects and 'Meeker Sheets' in Google Drive.`,
     };
   }
 
@@ -2409,7 +2409,7 @@ export async function executeLiveToolCall(
       reportId: queued.id,
       title: matched.title,
       safeToLeave: true,
-      message: `Got it — Meeker is refining your "${matched.title}" white paper right now. You can keep talking or close the app and check back in Today → Research.`,
+      message: `Got it — Meeker is refining your "${matched.title}" white paper right now. You can keep talking or close the app and check back in Projects.`,
     };
   }
 
@@ -2504,7 +2504,7 @@ export async function executeLiveToolCall(
         visualTheme: resolvedTheme.id,
         title: queued.title,
         safeToLeave: true,
-        message: `Queued your ${resolvedTheme.name} ${orientLabel} infographic for "${queued.title}". It's rendering in the background (preserving any earlier styles) and will appear in Today → Research shortly — safe to leave anytime.`,
+        message: `Queued your ${resolvedTheme.name} ${orientLabel} infographic for "${queued.title}". It's rendering in the background (preserving any earlier styles) and will appear in Projects shortly — safe to leave anytime.`,
       };
     }
 
@@ -2555,7 +2555,7 @@ export async function executeLiveToolCall(
       orientation,
       title: rawTopic,
       safeToLeave: true,
-      message: `Infographic assignment received for "${rawTopic}" (${orientLabel}). Meeker is researching verified stats and rendering your infographic in the background right now — you can keep chatting or leave the app, and it will appear in Today → Research.`,
+      message: `Infographic assignment received for "${rawTopic}" (${orientLabel}). Meeker is researching verified stats and rendering your infographic in the background right now — you can keep chatting or leave the app, and it will appear in Projects.`,
     };
   }
 
@@ -2734,7 +2734,7 @@ export async function executeLiveToolCall(
         visualTheme: resolvedTheme.id,
         title: queued.title,
         safeToLeave: true,
-        message: `Queued your ${resolvedTheme.name} ${modeLabel} video (${ratioLabel}) for "${queued.title}". It's rendering in the background with toggleable closed captions and will appear in Today → Research when ready — safe to leave anytime.`,
+        message: `Queued your ${resolvedTheme.name} ${modeLabel} video (${ratioLabel}) for "${queued.title}". It's rendering in the background with toggleable closed captions and will appear in Projects when ready — safe to leave anytime.`,
       };
     }
 
@@ -2790,7 +2790,7 @@ export async function executeLiveToolCall(
       reportId: queued.id,
       title: rawTopic,
       safeToLeave: true,
-      message: `Video assignment received for "${rawTopic}" (${modeLabel}, ${ratioLabel}). Meeker is researching and rendering your 1080p video in the background right now — feel free to keep chatting or leave the app, and it will appear in Today → Research.`,
+      message: `Video assignment received for "${rawTopic}" (${modeLabel}, ${ratioLabel}). Meeker is researching and rendering your 1080p video in the background right now — feel free to keep chatting or leave the app, and it will appear in Projects.`,
     };
   }
 
@@ -2906,8 +2906,8 @@ export async function executeLiveToolCall(
         title: matchedReport.title,
         safeToLeave: true,
         message: res.cached
-          ? `Your ${resolvedTheme.name} 2.5D Parallax Story for "${matchedReport.title}" is already ready in Today → Research.`
-          : `Queued your ${resolvedTheme.name} 2.5D Parallax Story for "${matchedReport.title}". It's painting native RGBA depth layers in the background and will appear in Today → Research shortly — safe to end the call or leave the app anytime.`,
+          ? `Your ${resolvedTheme.name} 2.5D Parallax Story for "${matchedReport.title}" is already ready in Projects.`
+          : `Queued your ${resolvedTheme.name} 2.5D Parallax Story for "${matchedReport.title}". It's painting native RGBA depth layers in the background and will appear in Projects shortly — safe to end the call or leave the app anytime.`,
       };
     }
 
@@ -2960,7 +2960,7 @@ export async function executeLiveToolCall(
         visualTheme: resolvedTheme.id,
         title: matchedItem.title,
         safeToLeave: true,
-        message: `Queued your ${resolvedTheme.name} 2.5D Parallax Story for "${matchedItem.title}". It's rendering native RGBA depth layers in the background and will appear in Today → Research — safe to leave anytime.`,
+        message: `Queued your ${resolvedTheme.name} 2.5D Parallax Story for "${matchedItem.title}". It's rendering native RGBA depth layers in the background and will appear in Projects — safe to leave anytime.`,
       };
     }
 
@@ -3087,7 +3087,7 @@ export async function executeLiveToolCall(
       visualTheme: resolvedTheme.id,
       title: rawTopic,
       safeToLeave: true,
-      message: `Queued your ${resolvedTheme.name} 2.5D Parallax Story on "${rawTopic}". Meeker is researching and painting the native RGBA depth layers in the background right now — you can keep chatting, end the call, or leave the app, and it will appear in Today → Research.`,
+      message: `Queued your ${resolvedTheme.name} 2.5D Parallax Story on "${rawTopic}". Meeker is researching and painting the native RGBA depth layers in the background right now — you can keep chatting, end the call, or leave the app, and it will appear in Projects.`,
     };
   }
 

@@ -107,7 +107,7 @@ private struct _DuoPaneHost<Content: View>: View {
 /// Renders a two-pane adaptive layout tailored for unfolded iPhone Duo landscape (and wide iPad canvases)
 /// while keeping a clean single-column stacked layout on compact cover screens and tall portrait layouts.
 ///
-/// - **Unfolded Landscape / Wide (`width >= minSplitWidth` and landscape, or `width >= 760`):**
+/// - **Unfolded Landscape / Wide (`width >= minSplitWidth` and compact height, or `width >= 760`):**
 ///   Side-by-side two-pane layout with a crease-safe center gutter so controls and content never straddle
 ///   the physical fold, while guaranteeing both primary and secondary panes are ALWAYS visible.
 /// - **Half-Folded Tabletop Pose (`UIHinge.Status.partiallyOpen` in landscape):**
@@ -115,7 +115,7 @@ private struct _DuoPaneHost<Content: View>: View {
 ///   the upper half and places the primary control pane (orb/signal/buttons) on the lower half.
 /// - **Compact / Tall Portrait:** Renders the single-column `compact` layout cleanly.
 struct DuoSplitContainer<Primary: View, Secondary: View, Compact: View>: View {
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.duoHingePosture) private var hingePosture
 
     let primaryRatio: CGFloat
@@ -146,9 +146,10 @@ struct DuoSplitContainer<Primary: View, Secondary: View, Compact: View>: View {
 
     var body: some View {
         GeometryReader { geo in
-            let isLandscapeWide = geo.size.width > geo.size.height && geo.size.width >= minSplitWidth
-            let isUltraWide = geo.size.width >= 760
-            let useSplit = (horizontalSizeClass == .regular && (isLandscapeWide || isUltraWide)) || isLandscapeWide
+            // The keyboard can make a portrait Duo or iPad mini wider than the
+            // remaining content height. Switching branches would drop the active editor.
+            let useSplit = geo.size.width >= 760 ||
+                (verticalSizeClass == .compact && geo.size.width >= minSplitWidth)
 
             if !useSplit {
                 _DuoPaneHost(build: compact)

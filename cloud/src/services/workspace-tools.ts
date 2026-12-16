@@ -149,20 +149,21 @@ async function resolveTaskListId(token: string): Promise<string> {
 const tasksUrl = (listId: string, taskId?: string) =>
   `https://www.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks${taskId ? `/${encodeURIComponent(taskId)}` : ""}`;
 
-const taskBody = (task: TaskInput) => {
+const taskBody = (task: TaskInput, operation: "create" | "update") => {
   const due = safeIsoDueDate(task.dueDate);
+  const clearDue = operation === "update" && task.dueDate === "";
   return {
     title: task.title,
     notes: task.notes,
-    ...(due ? { due } : {}),
+    due: clearDue ? null : due,
   };
 };
 
 export const gtasksCreateTask = async (token: string, task: TaskInput): Promise<string> =>
-  (await googlePost(tasksUrl(await resolveTaskListId(token)), token, taskBody(task))).id;
+  (await googlePost(tasksUrl(await resolveTaskListId(token)), token, taskBody(task, "create"))).id;
 
 export const gtasksUpdateTask = async (token: string, taskId: string, task: TaskInput): Promise<string> =>
-  (await googlePatch(tasksUrl(await resolveTaskListId(token), taskId), token, taskBody(task))).id;
+  (await googlePatch(tasksUrl(await resolveTaskListId(token), taskId), token, taskBody(task, "update"))).id;
 
 export const gtasksSetCompleted = async (token: string, taskId: string, completed: boolean): Promise<string> =>
   (await googlePatch(tasksUrl(await resolveTaskListId(token), taskId), token, {
@@ -779,6 +780,10 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(safeIsoDueDate("2026-12-15"), "2026-12-15T00:00:00.000Z");
   assert.equal(safeIsoDueDate("not-a-valid-date"), undefined);
   assert.equal(safeIsoDueDate(""), undefined);
+  assert.equal(taskBody({ title: "Maya", dueDate: "" }, "update").due, null);
+  assert.equal(taskBody({ title: "Maya", dueDate: "" }, "create").due, undefined);
+  assert.equal(taskBody({ title: "Maya" }, "update").due, undefined);
+  assert.equal(taskBody({ title: "Maya", dueDate: "invalid" }, "update").due, undefined);
   assert.equal(toGcalDates({ title: "Fallback", start: "garbage", allDay: true }).start.date.length, 10);
   console.log("workspace-tools self-check ✓");
 }

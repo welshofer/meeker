@@ -1159,7 +1159,7 @@ async function extractYouTubeSource(input: IngestSourceInput, videoId: string): 
     console.warn(`[source-ingestion] GenAI client unavailable for YouTube extraction:`, err?.message || err);
   }
 
-  // Attempt 1: Native multimodal YouTube URI via Gemini (fast model, then Pro fallback)
+  // Read the supplied video directly, trying the fast model first.
   if (ai) {
     const client = ai;
     const multimodalModels = Array.from(new Set([SOURCE_FAST_MODEL, SOURCE_PRO_MODEL]));
@@ -1200,51 +1200,11 @@ async function extractYouTubeSource(input: IngestSourceInput, videoId: string): 
     }
   }
 
-  // Attempt 2: Clean Google Search Grounding fallback on canonical URL + video title
-  if (!extracted && ai) {
-    const client = ai;
-    try {
-      const groundedPrompt = [
-        "Use Google Search to research and synthesize the contents of this YouTube video.",
-        `Video URL: ${canonicalUrl}`,
-        `Video Title: ${preferredTitle}`,
-        authorNote,
-        focusLine,
-        "",
-        "Produce detailed, factual Markdown notes summarizing the video's main thesis, key takeaways, core concepts, notable quotes, and concrete facts.",
-        "Start with a 2-3 sentence summary, followed by a bulleted Key Takeaways section and Detailed Notes.",
-      ].filter(Boolean).join("\n");
-
-      const groundedRes = await withRetry(
-        () =>
-          client.models.generateContent({
-            model: SOURCE_FAST_MODEL,
-            contents: groundedPrompt,
-            config: {
-              tools: [{ googleSearch: {} }],
-              temperature: 0.2,
-            },
-          }),
-        { maxAttempts: 2, baseDelayMs: 600, maxDelayMs: 4_000, timeoutMs: 45_000, label: "source-youtube-grounded" },
-      );
-
-      const groundedText = (groundedRes.text || "").trim();
-      if (groundedText.length >= 40) {
-        const synthesized = deterministicSummarizeText(groundedText, {
-          preferredTitle,
-          fallbackTitle: preferredTitle,
-        });
-        extracted = {
-          ...synthesized,
-          extractedMarkdown: groundedText,
-        };
-      }
-    } catch (err: any) {
-      console.warn(`[source-ingestion] YouTube grounded fallback failed:`, err?.message || err);
-    }
-  }
-
-  const final = extracted || fallbackBase;
+  // A failed video read must not opt the user into web research.
+  const final = extracted ?? {
+    ...fallbackBase,
+    summary: `${fallbackBase.summary} Only video details were available. Add a transcript for a full brief.`,
+  };
   const fullContent = (final.extractedMarkdown || final.summary || "").trim();
   const now = new Date().toISOString();
 

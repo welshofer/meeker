@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { askAgent, groundedSearcher } from "../agents/agents";
 import type { ActionItemRecord, BrandKit, GroundingSource, ReportStyle, WhitePaperReport } from "../types";
-import { buildResearchPrompt, splitTiers } from "../utils/server-utils";
+import { buildResearchPrompt, splitTiers, usesOnlyProjectSources } from "../utils/server-utils";
 import { registerStudioJob } from "../utils/resilience";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import { pickContrastingInkHex, sanitizeBrandKit } from "./brand-kit";
@@ -914,13 +914,14 @@ export async function startGoogleSheetJob(opts: {
     return existing;
   }
 
+  const needsResearch = opts.freshDataQuery && !usesOnlyProjectSources(existing) && (existing.markdown || "").trim().length < 80;
   const queuedReport: WhitePaperReport = {
     ...existing,
-    googleSheetStatus: refinementInstructions ? "structuring" : opts.freshDataQuery ? "researching" : "queued",
+    googleSheetStatus: refinementInstructions ? "structuring" : needsResearch ? "researching" : "queued",
     googleSheetProgress: 6,
     googleSheetStage: refinementInstructions
       ? `Refining Google Sheet: "${refinementInstructions.slice(0, 52)}"...`
-      : opts.freshDataQuery
+      : needsResearch
         ? "Gathering verified data via Google Search..."
         : "Queued Google Sheets Studio...",
     googleSheetError: undefined,
@@ -1037,7 +1038,7 @@ async function runGoogleSheetPipeline(opts: {
     let workingSources = current.sources || [];
 
     // 1. If triggered by a fresh "find me this data and make a sheet of it" prompt, run grounded Google Search first!
-    if (opts.freshDataQuery && workingMarkdown.trim().length < 80) {
+    if (!usesOnlyProjectSources(current) && opts.freshDataQuery && workingMarkdown.trim().length < 80) {
       await updateProgress("researching", 18, "Searching web for verified structured data...");
       const searchPrompt = [
         buildResearchPrompt(opts.freshDataQuery, "deep"),
@@ -1100,40 +1101,42 @@ async function runGoogleSheetPipeline(opts: {
     // 2. Structure multi-tab spreadsheet workbook (OR surgically refine existing workbook!)
     let workbook: WorkbookSpec;
     if (refinementInstructions) {
-      await updateProgress("researching", 24, "Checking verified data for your spreadsheet edits...");
       let supplementalMarkdown = "";
-      try {
-        const ai = createGenAIClient();
-        const dateCtx = getCurrentDateContext();
-        const supRes = await ai.models.generateContent({
-          model: SHEET_ARCHITECT_FALLBACK,
-          contents: [
-            `Existing spreadsheet topic: "${current.title || current.query}"`,
-            `User refinement request: "${refinementInstructions}"`,
-            `Today is ${dateCtx.fullDate}. If the refinement requests any new data, benchmarks, forecasts, or comparison rows/tabs, use Google Search to gather exact, verified numbers and concise tabular facts.`,
-          ].join("\n"),
-          config: { tools: [{ googleSearch: {} }], temperature: 0.2 },
-        });
-        supplementalMarkdown = (supRes.text || "").trim();
-        const supSources = await resolveGroundingSources(
-          extractUniqueGroundingSources(supRes.candidates?.[0]?.groundingMetadata),
-          10,
-        );
-        if (supSources.length > 0) {
-          workingSources = Array.from(new Map([...workingSources, ...supSources].map(s => [s.uri, s])).values());
+      if (!usesOnlyProjectSources(current)) {
+        await updateProgress("researching", 24, "Checking verified data for your spreadsheet edits...");
+        try {
+          const ai = createGenAIClient();
+          const dateCtx = getCurrentDateContext();
+          const supRes = await ai.models.generateContent({
+            model: SHEET_ARCHITECT_FALLBACK,
+            contents: [
+              `Existing spreadsheet topic: "${current.title || current.query}"`,
+              `User refinement request: "${refinementInstructions}"`,
+              `Today is ${dateCtx.fullDate}. If the refinement requests any new data, benchmarks, forecasts, or comparison rows/tabs, use Google Search to gather exact, verified numbers and concise tabular facts.`,
+            ].join("\n"),
+            config: { tools: [{ googleSearch: {} }], temperature: 0.2 },
+          });
+          supplementalMarkdown = (supRes.text || "").trim();
+          const supSources = await resolveGroundingSources(
+            extractUniqueGroundingSources(supRes.candidates?.[0]?.groundingMetadata),
+            10,
+          );
+          if (supSources.length > 0) {
+            workingSources = Array.from(new Map([...workingSources, ...supSources].map(s => [s.uri, s])).values());
+          }
+          if (supplementalMarkdown.length >= 40) {
+            workingMarkdown = `${workingMarkdown}\n\n---\n\n## Refinement Data (${dateCtx.fullDate})\n\n${supplementalMarkdown}`.trim();
+            current = {
+              ...current,
+              markdown: workingMarkdown,
+              sources: workingSources,
+              updatedAt: new Date().toISOString(),
+            };
+            await store.upsertWhitePaperReport(current);
+          }
+        } catch (supErr: any) {
+          console.warn("[sheets-studio] Refinement supplemental search skipped:", supErr?.message || supErr);
         }
-        if (supplementalMarkdown.length >= 40) {
-          workingMarkdown = `${workingMarkdown}\n\n---\n\n## Refinement Data (${dateCtx.fullDate})\n\n${supplementalMarkdown}`.trim();
-          current = {
-            ...current,
-            markdown: workingMarkdown,
-            sources: workingSources,
-            updatedAt: new Date().toISOString(),
-          };
-          await store.upsertWhitePaperReport(current);
-        }
-      } catch (supErr: any) {
-        console.warn("[sheets-studio] Refinement supplemental search skipped:", supErr?.message || supErr);
       }
 
       await updateProgress("structuring", 52, "Applying your spreadsheet refinements & formulas...");

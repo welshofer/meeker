@@ -26,7 +26,7 @@ import type {
   WhitePaperVariantStatus,
 } from "../types";
 import { briefSlidesReportIdForItem, type DataStore } from "./firebase";
-import { cleanJsonString, safeSeg } from "../utils/server-utils";
+import { cleanJsonString, safeSeg, usesOnlyProjectSources } from "../utils/server-utils";
 import { renderPublicationChartSVG, type PublicationChartSpec } from "./chart-svg";
 import { buildWhitePaperExportMarkdown, normalizeReportStyle, renderWhitePaperStandaloneHTML } from "./report-html";
 import { getVisualThemeById, normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
@@ -2506,27 +2506,29 @@ export async function refineWhitePaperJob(opts: {
       const brandKit = prefs?.brandKit?.enabled ? prefs.brandKit : undefined;
 
       // 1. Targeted live Google Search supplement for any newly requested section, comparison, or data
-      if (!(await checkpoint("researching", "Gathering latest verified facts for your edits...", 32))) return;
       let supplementalText = "";
       let mergedSources = [...(existing.sources || [])];
-      try {
-        const supRes = await ai.models.generateContent({
-          model: WHITEPAPER_FAST_MODEL,
-          contents: [
-            `Existing white paper title: "${existing.title}"`,
-            `User refinement request: "${cleanInstructions}"`,
-            `Today is ${dateCtx.fullDate}. If the refinement introduces new topics, stats, comparisons, or recent developments, use Google Search to produce a concise, evidence-rich 250–450 word memo with concrete ${dateCtx.currentYear} numbers and citations.`,
-          ].join("\n"),
-          config: { tools: [{ googleSearch: {} }], temperature: 0.2 },
-        });
-        supplementalText = (supRes.text || "").trim();
-        const rawSupSources = extractUniqueGroundingSources(supRes.candidates?.[0]?.groundingMetadata);
-        const resolvedSup = await resolveGroundingSources(rawSupSources, 10);
-        if (resolvedSup.length > 0) {
-          mergedSources = Array.from(new Map([...mergedSources, ...resolvedSup].map(s => [s.uri, s])).values());
+      if (!usesOnlyProjectSources(existing)) {
+        if (!(await checkpoint("researching", "Gathering latest verified facts for your edits...", 32))) return;
+        try {
+          const supRes = await ai.models.generateContent({
+            model: WHITEPAPER_FAST_MODEL,
+            contents: [
+              `Existing white paper title: "${existing.title}"`,
+              `User refinement request: "${cleanInstructions}"`,
+              `Today is ${dateCtx.fullDate}. If the refinement introduces new topics, stats, comparisons, or recent developments, use Google Search to produce a concise, evidence-rich 250–450 word memo with concrete ${dateCtx.currentYear} numbers and citations.`,
+            ].join("\n"),
+            config: { tools: [{ googleSearch: {} }], temperature: 0.2 },
+          });
+          supplementalText = (supRes.text || "").trim();
+          const rawSupSources = extractUniqueGroundingSources(supRes.candidates?.[0]?.groundingMetadata);
+          const resolvedSup = await resolveGroundingSources(rawSupSources, 10);
+          if (resolvedSup.length > 0) {
+            mergedSources = Array.from(new Map([...mergedSources, ...resolvedSup].map(s => [s.uri, s])).values());
+          }
+        } catch (supErr: any) {
+          console.warn("[whitepaper] Refine supplemental search skipped:", supErr?.message || supErr);
         }
-      } catch (supErr: any) {
-        console.warn("[whitepaper] Refine supplemental search skipped:", supErr?.message || supErr);
       }
 
       // 2. Surgical revision of markdown, abstract, key metrics, and optional new SVG chart
@@ -2889,9 +2891,7 @@ function buildProjectKnowledgeContext(report: WhitePaperReport): {
   existingAssetsBlock: string;
   isUserSourcesOnly: boolean;
 } {
-  const isUserSourcesOnly =
-    report.originKind === "user_sources"
-    || (!report.originKind && (report.engine === "source-ingestion" || report.engine === "byos-source-ingest"));
+  const isUserSourcesOnly = usesOnlyProjectSources(report);
 
   const userSources = Array.isArray(report.userSources) ? report.userSources : [];
   const perSourceBudget = userSources.length > 0

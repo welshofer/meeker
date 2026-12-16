@@ -282,19 +282,13 @@ public final class SharedStore: @unchecked Sendable {
     public func snoozeTask(itemId: String, byDays days: Int = 1, referenceDate: Date = Date()) -> ActionItem? {
         var updated: ActionItem?
         let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: referenceDate)
         mutate { state in
             guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
             var item = state.actionItems[idx]
-            let existingStart: Date
-            if let due = item.dueDate, let parsed = Self.parseYMD(due, calendar: cal) {
-                existingStart = max(parsed, todayStart)
-            } else {
-                existingStart = todayStart
-            }
-            let nextDate = cal.date(byAdding: .day, value: max(1, days), to: existingStart) ?? existingStart
+            let due = ReminderDeadline(item.dueDate, referenceDate: referenceDate, calendar: cal)
+            let nextDate = cal.date(byAdding: .day, value: max(1, days), to: due.baseDay) ?? due.baseDay
             let nowISO = DateFormatting.isoString(referenceDate)
-            item.dueDate = DateFormatting.ymdString(nextDate)
+            item.dueDate = due.moved(to: nextDate)
             item.updatedAt = nowISO
             state.actionItems[idx] = item
             state.lastLocalMutationAtISO = nowISO
@@ -443,15 +437,6 @@ public final class SharedStore: @unchecked Sendable {
             updated = item
         }
         return updated
-    }
-
-    private static func parseYMD(_ value: String, calendar: Calendar) -> Date? {
-        let parts = value.prefix(10).split(separator: "-")
-        guard parts.count == 3,
-              let year = Int(parts[0]),
-              let month = Int(parts[1]),
-              let day = Int(parts[2]) else { return nil }
-        return calendar.date(from: DateComponents(year: year, month: month, day: day))
     }
 
     @discardableResult

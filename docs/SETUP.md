@@ -174,13 +174,22 @@ Meeker automatically schedules local iOS morning briefings via `UNCalendarNotifi
    ```
    Verify `"apnsConfigured": true` on `GET /api/health` (and the green **APNs Push Ready** badge in Meeker Settings).
 
-#### Optional: Gemini Decisions API (`gemini-decision-1`, v1beta)
+#### Optional: Gemini Decisions API (`gemini-decision-2`, v1beta)
 
-Meeker runs 100% zero-API-key on Vertex AI ADC by default. To enable ultra-fast (~200 ms, zero output tokens) calibrated **Slides Visual QA**, **White Paper & Sheets Source Authority Grading**, **Autonomy Consent Gating**, **Live Meeting Chunk Triage**, and **Apple Reminders List Auto-Routing**, attach an optional Google AI Studio `GEMINI_API_KEY` via Cloud Run Secret Manager (or `cloud/.env` locally):
+Meeker can run on Vertex AI with Application Default Credentials alone. To enable Gemini Decision 2 for slide QA, source grading, consent checks, meeting triage, and Apple Reminders routing, configure `GEMINI_API_KEY` through Secret Manager on Cloud Run or in `cloud/.env` locally.
+
+An existing `GEMINI_DECISION_MODEL` setting overrides the server default. If you pinned an earlier model in `cloud/.env`, set it to `gemini-decision-2` before running the benchmark.
 
 ```bash
-# Test all 3 Decisions API paths locally against real fixtures before deploying:
-cd cloud && npm run bench:decisions
+(cd cloud && npm run bench:decisions)
+```
+
+To upgrade an existing Cloud Run service with the Decisions API enabled, update just the model setting. This leaves the Gemini Live voice and camera model unchanged.
+
+```bash
+gcloud run services update meeker-cloud \
+  --project="$PROJECT_ID" --region=us-central1 \
+  --update-env-vars="GEMINI_DECISION_MODEL=gemini-decision-2"
 ```
 
 ---

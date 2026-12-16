@@ -2,6 +2,12 @@ import MeekerCore
 import QuickLook
 import SwiftUI
 
+private enum MemoryRoute: Hashable {
+    case answer
+    case conversation(String)
+    case history
+}
+
 private extension MeekerSession {
     var isImportedSource: Bool { id.hasPrefix("src_") }
     var memorySource: (name: String, icon: String)? {
@@ -12,253 +18,381 @@ private extension MeekerSession {
         if id.hasPrefix("manual_") { return ("Manual entry", "square.and.pencil") }
         return nil
     }
+    var archiveDate: Date { DateFormatting.parseISO(updatedAt) ?? .distantPast }
 }
 
-private struct MemorySource: Identifiable {
-    let id: String
+private extension ActionItem {
+    var awaitingResponse: Bool { status == .pending && !isAnyBackgroundJobActive }
 }
 
 struct MemoryView: View {
     @Bindable var model: MeekerAppModel
-    @State private var selectedSession: MemorySource?
-    @State private var editingMemory: MeekerSession?
-    @State private var submittedQuestion: String?
-    @State private var renamingSession: MeekerSession?
-    @State private var renameDraft: String = ""
-    @State private var sessionSearch: String = ""
+    @State private var path: [MemoryRoute] = []
+    @State private var question = ""
+    @State private var search = ""
     @State private var selectedTopic: MemoryTopic?
-    @State private var weeklyDigestPDFURL: URL?
+    @State private var dialog: ConversationDialog?
+    @State private var editing: MeekerSession?
+    @State private var previewURL: URL?
+    @FocusState private var focused: Field?
+    private enum Field { case question, search }
 
-    private let starterPrompts = [
-        "What did I promise this week?",
-        "Upcoming deadlines?",
-        "Recent decisions?",
-        "People I need to follow up with?",
-    ]
+    private var filtering: Bool { focused == .search || !search.isEmpty || selectedTopic != nil }
 
-    private var topTopics: [MemoryTopic] {
-        MemoryTopicExtractor.extractTopTopics(from: model.sessions, limit: 8)
+    private var results: [MeekerSession] {
+        let byTopic = ActionSyncMerger.filterSessions(model.sessions, query: selectedTopic?.id ?? "")
+        return ActionSyncMerger.filterSessions(byTopic, query: search)
     }
 
-    private var cadencePoints: [DailyCadencePoint] {
-        MemoryTopicExtractor.sevenDayCadence(from: model.sessions)
-    }
-
-    private var filteredSessions: [MeekerSession] {
-        let byTopic: [MeekerSession]
-        if let topic = selectedTopic {
-            byTopic = ActionSyncMerger.filterSessions(model.sessions, query: topic.id)
-        } else {
-            byTopic = model.sessions
-        }
-        return ActionSyncMerger.filterSessions(byTopic, query: sessionSearch)
-    }
-
-    private var fullArchiveMarkdown: String {
-        MemoryTopicExtractor.formatFullArchiveMarkdown(
-            sessions: model.sessions,
-            actionItems: model.actionItems
-        )
+    private var days: [Date: [MeekerSession]] {
+        Dictionary(grouping: model.sessions) { Calendar.current.startOfDay(for: $0.archiveDate) }
     }
 
     var body: some View {
-        NavigationStack {
-            DuoSplitContainer(primaryRatio: 0.42, minSplitWidth: 640) {
-                // Left Pane — Second Brain Console
-                ScrollView {
-                    VStack(spacing: 16) {
-                        GuestSyncBanner(model: model, compactContext: "past conversations and Second Brain memory")
-                        memoryEfficiencyCard
-                        memoryQueryCard
-                        if let answer = model.memoryAnswer {
-                            memoryAnswerCard(answer: answer)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 16)
-                    .padding(.trailing, 8)
-                    .padding(.top, 8)
-                    .padding(.bottom, 28)
-                }
-            } secondary: {
-                // Right Pane — Past Captures Archive
-                ScrollView {
-                    sessionsHistorySection
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, 8)
-                        .padding(.trailing, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 32)
-                }
-            } compact: {
-                ScrollView {
-                    VStack(spacing: 18) {
-                        GuestSyncBanner(model: model, compactContext: "past conversations and Second Brain memory")
-                        memoryEfficiencyCard
-                        memoryQueryCard
-                        if let answer = model.memoryAnswer {
-                            memoryAnswerCard(answer: answer)
-                        }
-                        sessionsHistorySection
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 32)
-                }
-            }
-            .background(MeekerTheme.groupedBackground)
-            .navigationTitle("Memory")
-            .searchable(text: $sessionSearch, prompt: "Filter past captures")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            if let url = try? ResearchPDFExporter.exportWeeklyDigestPDF(
-                                sessions: model.sessions,
-                                actionItems: model.actionItems,
-                                style: model.preferences.reportStyle
-                            ) {
-                                MeekerHaptics.actionApproved()
-                                weeklyDigestPDFURL = url
-                            } else {
-                                MeekerHaptics.warning()
-                                model.showToast("Could not generate Weekly Digest PDF.")
-                            }
-                        } label: {
-                            Label("Weekly Digest (PDF)", systemImage: "doc.richtext")
-                        }
-
-                        if !model.sessions.isEmpty {
-                            ShareLink(item: fullArchiveMarkdown) {
-                                Label("Full Archive (Markdown)", systemImage: "doc.text")
-                            }
-                        }
+        NavigationStack(path: $path) {
+            List {
+                HStack {
+                    Text("Memory")
+                        .font(.largeTitle.bold())
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button {
+                        path.append(.history)
                     } label: {
-                        Label("Export", systemImage: "square.and.arrow.up")
-                            .labelStyle(.titleAndIcon)
-                            .font(.subheadline.weight(.semibold))
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.title2.weight(.medium))
+                            .frame(width: 44, height: 44)
                     }
-                    .accessibilityLabel("Export Memory archive or weekly digest")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("History & exports")
+                    .accessibilityIdentifier("memory.history")
                 }
-            }
-            .quickLookPreview($weeklyDigestPDFURL)
-            .refreshable {
-                await model.checkCloudHealthAndSync()
-            }
-            .sheet(item: $selectedSession, onDismiss: refreshAnswer) { source in
-                ConversationDestination(model: model, id: source.id)
-            }
-            .sheet(item: $editingMemory, onDismiss: refreshAnswer) { session in
-                MemoryEditor(model: model, session: session)
-            }
-            .alert(
-                "Rename Session",
-                isPresented: Binding(
-                    get: { renamingSession != nil },
-                    set: { if !$0 { renamingSession = nil } }
-                )
-            ) {
-                TextField("Session title", text: $renameDraft)
-                Button("Save") {
-                    if let target = renamingSession {
-                        model.renameSession(target, to: renameDraft)
+                .listRowInsets(EdgeInsets(top: 10, leading: 18, bottom: 10, trailing: 18))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
+                VStack(spacing: 14) {
+                    if !filtering {
+                        MemoryComposer(text: $question, busy: model.isSearchingMemory, submit: ask)
+                            .focused($focused, equals: .question)
+                        if focused == .question && question.isEmpty {
+                            promptSuggestions
+                        }
                     }
-                    renamingSession = nil
+                    searchField
+                    if filtering { topicFilters }
                 }
-                Button("Cancel", role: .cancel) {
-                    renamingSession = nil
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 12, trailing: 18))
+
+                if filtering {
+                    let matches = results
+                    if matches.isEmpty {
+                        ContentUnavailableView.search(text: search.isEmpty ? selectedTopic?.label ?? "" : search)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    } else {
+                        sectionTitle("\(matches.count) conversation\(matches.count == 1 ? "" : "s")")
+                        rows(for: matches)
+                    }
+                } else if model.sessions.isEmpty {
+                    ContentUnavailableView("No conversations yet", systemImage: "bubble.left.and.bubble.right",
+                                           description: Text("Speak or type in Capture to start a conversation."))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                } else {
+                    let groups = days
+                    ForEach(groups.keys.sorted(by: >), id: \.self) { day in
+                        sectionTitle(dayTitle(day))
+                        rows(for: groups[day] ?? [])
+                    }
+                    Button {
+                        previewURL = weeklyDigest(model)
+                    } label: {
+                        Label("Weekly digest", systemImage: "calendar")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                    .foregroundStyle(.primary)
+                    .listRowBackground(Color.clear)
                 }
-            } message: {
-                Text("Give this archived capture a memorable title.")
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(MeekerTheme.canvas)
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Memory")
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(for: MemoryRoute.self) { route in
+                destination(route)
+                    .toolbar(.visible, for: .navigationBar)
+            }
+            .modifier(ConversationAlerts(model: model, dialog: $dialog))
+            .sheet(item: $editing) { MemoryEditor(model: model, session: $0) }
+            .quickLookPreview($previewURL)
+            .refreshable { await model.checkCloudHealthAndSync() }
         }
     }
 
-    private var memoryEfficiencyCard: some View {
-        let stats = model.effectiveMemoryStats
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Second Brain Archive", systemImage: "cpu.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(MeekerTheme.warmGold)
-                Spacer()
-                PillBadge(
-                    stats.memoryBankConfigured ? "Vertex Bank Active" : "Local Archive",
-                    systemImage: stats.memoryBankConfigured ? "cloud.fill" : "internaldrive",
-                    color: stats.memoryBankConfigured ? MeekerTheme.sage : .white.opacity(0.8)
-                )
-            }
+    @ViewBuilder private func destination(_ route: MemoryRoute) -> some View {
+        switch route {
+        case .answer:
+            MemoryAnswerView(model: model)
+        case .conversation(let id):
+            ConversationDestination(model: model, id: id)
+        case .history:
+            MemoryExports(model: model)
+        }
+    }
 
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title).font(.title3.bold())
+            .padding(.top, 12)
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func dayTitle(_ date: Date) -> String {
+        if Calendar.current.isDateInYesterday(date) { return "Yesterday" }
+        if date == Calendar.current.startOfDay(for: Date.distantPast) { return "Earlier" }
+        return date.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
+    }
+
+    private func rows(for sessions: [MeekerSession]) -> some View {
+        ForEach(sessions) { session in
+            NavigationLink(value: MemoryRoute.conversation(session.id)) {
+                let waiting = model.itemsLinked(to: session).filter(\.awaitingResponse).count
+                ConversationRow(session: session, waiting: waiting, search: search)
+            }
+            .contextMenu {
+                if !session.isImportedSource {
+                    Button {
+                        dialog = model.requestContinuation(session)
+                    } label: {
+                        Label("Continue in Capture", systemImage: "waveform")
+                    }
+                }
+                if !session.memoryTranscript.isEmpty {
+                    Button {
+                        editing = session
+                    } label: {
+                        Label("Edit memory", systemImage: "square.and.pencil")
+                    }
+                }
+                Button {
+                    dialog = .rename(session)
+                } label: {
+                    Label("Rename", systemImage: "pencil")
+                }
+                Button(role: .destructive) {
+                    dialog = model.requestDeletion(session)
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+            .accessibilityIdentifier("memory.session")
+            .listRowBackground(Color.clear)
+        }
+    }
+
+    private var searchField: some View {
+        HStack {
             HStack(spacing: 12) {
-                statTile(value: "\(stats.sessionCount)", label: "Sessions")
-                statTile(value: "\(stats.totalWords)", label: "Words")
-                statTile(value: stats.avgCompactionPercent > 0 ? "-\(Int(stats.avgCompactionPercent))%" : "0%", label: "Compacted")
-                statTile(value: "\(stats.savedTokensEstimate)", label: "Saved Tok")
-            }
-
-            cadenceStrip
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.heroGradient, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-
-    private var cadenceStrip: some View {
-        let points = cadencePoints
-        let peak = max(1, points.map(\.count).max() ?? 1)
-        return VStack(alignment: .leading, spacing: 6) {
-            Text("7-DAY CAPTURE CADENCE")
-                .font(.system(size: 9, weight: .bold))
-                .tracking(1.0)
-                .foregroundStyle(.white.opacity(0.68))
-
-            HStack(alignment: .bottom, spacing: 8) {
-                ForEach(points) { pt in
-                    VStack(spacing: 4) {
-                        Capsule()
-                            .fill(pt.count > 0 ? MeekerTheme.warmGold : .white.opacity(0.18))
-                            .frame(height: max(5, CGFloat(pt.count) / CGFloat(peak) * 26))
-                        Text(pt.shortLabel)
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.72))
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                Divider().frame(height: 20)
+                TextField("Search conversations", text: $search, prompt: Text("Search conversations").foregroundStyle(.secondary))
+                    .focused($focused, equals: .search)
+                    .meekerPaste()
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                if !search.isEmpty {
+                    Button {
+                        search = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(pt.shortLabel): \(pt.count) capture\(pt.count == 1 ? "" : "s")")
+                    .accessibilityLabel("Clear search")
                 }
             }
-            .frame(height: 44, alignment: .bottom)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(MeekerTheme.field, in: Capsule())
+            if filtering {
+                Button("Cancel") {
+                    focused = nil
+                    search = ""
+                    selectedTopic = nil
+                }
+            }
         }
-        .padding(.top, 4)
+        .buttonStyle(.borderless)
     }
 
-    private func statTile(value: String, label: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(value)
-                .font(.headline.monospacedDigit().weight(.bold))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.76))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
+    private var topicFilters: some View {
+        let topics = MemoryTopicExtractor.extractTopTopics(from: model.sessions, limit: 8)
+        return HStack {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(topics) { topic in
+                        let active = selectedTopic == topic
+                        Button {
+                            selectedTopic = active ? nil : topic
+                        } label: {
+                            Text("#\(topic.label)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(active ? Color.white : Color.primary)
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(active ? MeekerTheme.amber : MeekerTheme.field, in: Capsule())
+                        }
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                    }
+                }
+            }
+            if selectedTopic != nil {
+                Button("Clear filters") { selectedTopic = nil }
+                    .font(.footnote)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .buttonStyle(.borderless)
+    }
+
+    private var promptSuggestions: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+                ForEach(["What did I promise this week?", "Upcoming deadlines?", "Recent decisions?", "Who should I follow up with?"], id: \.self) { prompt in
+                    Button(prompt) {
+                        question = prompt
+                        ask()
+                    }
+                    .font(.subheadline)
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
     }
 
     private func ask() {
-        submittedQuestion = model.memoryQuery
-        Task { await model.queryMemory() }
+        let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !model.isSearchingMemory else { return }
+        focused = nil
+        model.memoryQuery = text
+        model.memoryAnswer = nil
+        model.memoryMatches = []
+        question = ""
+        path.append(.answer)
+    }
+}
+
+private struct ConversationRow: View {
+    let session: MeekerSession
+    var waiting = 0
+    var search = ""
+    var source: String?
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Image(systemName: session.memorySource?.icon ?? "bubble.left.and.bubble.right")
+                .font(.title2.weight(.light))
+                .foregroundStyle(.secondary)
+                .frame(width: 32)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(session.title).font(.headline).foregroundStyle(Color.primary).lineLimit(2)
+                if let draft = session.composerDraft {
+                    Text("Draft · \(draft)").lineLimit(1)
+                }
+                if let source {
+                    if let origin = session.memorySource { Text(origin.name) }
+                    Text(source).lineLimit(2)
+                } else {
+                    if waiting > 0 {
+                        Text("\(waiting) suggestion\(waiting == 1 ? "" : "s") waiting")
+                            .foregroundStyle(MeekerTheme.amber)
+                    } else if session.memorySource != nil || !search.isEmpty {
+                        Text(session.memorySource?.name ?? "Capture")
+                    }
+                    if !search.isEmpty {
+                        Text(snippet).lineLimit(2)
+                    } else if waiting == 0 && session.memorySource == nil && session.composerDraft == nil {
+                        Text(session.memoryTranscript).lineLimit(1)
+                    }
+                }
+            }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+        }
+        .foregroundStyle(.primary)
+        .padding(.vertical, 7)
     }
 
-    private func refreshAnswer() {
-        // An edit invalidates the old answer. Never submit an unfinished question.
-        guard let submittedQuestion, submittedQuestion == model.memoryQuery,
-              model.memoryAnswer == nil, model.memoryMatches.isEmpty, !model.isSearchingMemory else { return }
-        ask()
+    private var snippet: AttributedString {
+        let terms = search.split(whereSeparator: \.isWhitespace).map(String.init)
+        for text in [session.memoryTranscript, session.ideasSummary, session.liveSummary, session.title] {
+            for term in terms {
+                guard let hit = text.range(of: term, options: .caseInsensitive) else { continue }
+                let start = text.index(hit.lowerBound, offsetBy: -24, limitedBy: text.startIndex) ?? text.startIndex
+                var excerpt = AttributedString((start == text.startIndex ? "" : "… ") + String(text[start...].prefix(125)))
+                if let highlight = excerpt.range(of: term, options: .caseInsensitive) {
+                    excerpt[highlight].backgroundColor = MeekerTheme.amber.opacity(0.24)
+                    excerpt[highlight].foregroundColor = .primary
+                }
+                return excerpt
+            }
+        }
+        return AttributedString(session.memoryTranscript.prefix(125))
     }
+}
+
+private struct MemoryComposer: View {
+    @Binding var text: String
+    let busy: Bool
+    var followUp = false
+    let submit: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if followUp {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            } else {
+                Image("VoiceOrb").resizable().scaledToFit().frame(width: 34, height: 34)
+                    .accessibilityHidden(true)
+            }
+            Divider().frame(height: 24)
+            let prompt = followUp ? "Ask a follow-up" : "Ask Memory"
+            TextField(prompt, text: $text, prompt: Text(prompt).foregroundStyle(.secondary))
+                .submitLabel(.send)
+                .onSubmit(submit)
+                .meekerPaste()
+            Button(action: submit) {
+                Group {
+                    if busy {
+                        ProgressView().tint(.white)
+                    } else {
+                        Image(systemName: "arrow.right").font(.headline)
+                    }
+                }
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(MeekerTheme.amber, in: Circle())
+                .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Ask Memory")
+            .buttonStyle(.plain)
+            .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .padding(.leading, 12).padding(.trailing, 5)
+        .padding(.vertical, 6)
+        .background(MeekerTheme.field, in: Capsule())
+    }
+}
+
+private struct MemoryAnswerView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var model: MeekerAppModel
+    @State private var followUp = ""
+    @State private var retrying = false
+    @FocusState private var focused: Bool
 
     private func source(for match: MemoryMatch) -> MeekerSession? {
         if let id = match.sessionId {
@@ -277,579 +411,120 @@ struct MemoryView: View {
         return candidates.count == 1 ? candidates.first : nil
     }
 
-    private var memoryQueryCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Ask Vertex AI Memory Bank", systemImage: "brain.head.profile")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(MeekerTheme.amber)
-
-            HStack(spacing: 8) {
-                TextField("What did I decide about...", text: $model.memoryQuery)
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .submitLabel(.search)
-                    .onSubmit {
-                        ask()
-                    }
-
-                Button {
-                    ask()
-                } label: {
-                    if model.isSearchingMemory {
-                        ProgressView()
-                            .tint(.white)
-                            .frame(width: 40, height: 40)
-                            .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    } else {
-                        Image(systemName: "arrow.up")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(model.memoryQuery.trimmingCharacters(in: .whitespaces).isEmpty || model.isSearchingMemory)
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(starterPrompts, id: \.self) { prompt in
-                        Button {
-                            model.memoryQuery = prompt
-                            ask()
-                        } label: {
-                            Text(prompt)
-                                .font(.caption2.weight(.medium))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(MeekerTheme.amber.opacity(0.12), in: Capsule())
-                                .foregroundStyle(MeekerTheme.amber)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            Text("Ask about past captures, conversations and imported sources.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+    private var event: ActionItem? {
+        for match in model.memoryMatches.prefix(3) {
+            guard let session = source(for: match) else { continue }
+            let events = model.itemsLinked(to: session).filter { $0.kind == .calendarEvent && $0.status == .scheduled }
+            if events.count == 1 { return events.first }
         }
-        .padding(14)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
-    private func memoryAnswerCard(answer: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Memory Answer", systemImage: "sparkles")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(MeekerTheme.sage)
-                Spacer()
-                Button("Clear") {
-                    submittedQuestion = nil
-                    model.memoryAnswer = nil
-                    model.memoryMatches = []
-                }
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-            }
-
-            Text(answer)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
-
-            if !model.memoryMatches.isEmpty {
-                Divider()
-                ForEach(model.memoryMatches) { match in
-                    if let id = match.sessionId ?? source(for: match)?.id {
-                        Button {
-                            selectedSession = MemorySource(id: id)
-                        } label: {
-                            HStack {
-                                memoryExcerpt(match)
-                                Spacer()
-                                Label("Review", systemImage: "chevron.right")
-                                    .labelStyle(.iconOnly)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(MeekerTheme.amber)
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("Opens this memory for review and editing.")
-                        .accessibilityIdentifier("memory.session")
-                    } else {
-                        memoryExcerpt(match)
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func memoryExcerpt(_ match: MemoryMatch) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(match.text)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(3)
-                .multilineTextAlignment(.leading)
-            Text("\(match.author) · \(String(match.timestamp.prefix(16)))")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-        }
-    }
-
-    private var sessionsHistorySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Past Captures")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Text("\(filteredSessions.count) session\(filteredSessions.count == 1 ? "" : "s")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !topTopics.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        if selectedTopic != nil {
-                            Button {
-                                MeekerHaptics.lightTap()
-                                selectedTopic = nil
-                            } label: {
-                                Label("All", systemImage: "xmark.circle.fill")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Color.secondary.opacity(0.16), in: Capsule())
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        ForEach(topTopics) { topic in
-                            let active = selectedTopic?.id == topic.id
-                            Button {
-                                MeekerHaptics.lightTap()
-                                selectedTopic = active ? nil : topic
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text("#\(topic.label)")
-                                    Text("\(topic.sessionCount)")
-                                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                                        .opacity(0.75)
-                                }
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(active ? MeekerTheme.cobalt : MeekerTheme.cobalt.opacity(0.12), in: Capsule())
-                                .foregroundStyle(active ? .white : MeekerTheme.cobalt)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-
-            if filteredSessions.isEmpty {
-                ContentUnavailableView(
-                    sessionSearch.isEmpty ? "No captures yet" : "No matching sessions",
-                    systemImage: sessionSearch.isEmpty ? "waveform.and.magnifyingglass" : "magnifyingglass",
-                    description: Text(sessionSearch.isEmpty ? "Your spoken notes and structured summaries will automatically archive here." : "Try a different keyword to search past captures.")
-                )
-                .frame(maxWidth: .infinity)
-            } else {
-                ForEach(filteredSessions) { session in
-                    let linkedCount = model.itemsLinked(to: session).count
-                    Button {
-                        selectedSession = MemorySource(id: session.id)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(session.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Spacer()
-                                if let source = session.memorySource {
-                                    PillBadge(source.name, systemImage: source.icon, color: MeekerTheme.cobalt)
-                                } else if let ratio = session.compactionRatio, ratio > 0 {
-                                    PillBadge("-\(Int(ratio))%", color: MeekerTheme.cobalt)
-                                }
-                            }
-                            Text(session.memoryTranscript)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                            HStack {
-                                Text("\(session.wordCount) words")
-                                Text("·")
-                                Text("\(max(linkedCount, session.actionItemIds.count)) actions")
-                                Spacer()
-                                Text(String(session.updatedAt.prefix(10)))
-                            }
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                        }
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("memory.session")
-                    .contextMenu {
-                        Button {
-                            editingMemory = session
-                        } label: {
-                            Label("Edit memory", systemImage: "square.and.pencil")
-                        }
-                        if !session.isImportedSource {
-                            Button {
-                                model.loadSessionIntoCapture(session)
-                            } label: {
-                                Label("Continue in Capture", systemImage: "mic.fill")
-                            }
-                        }
-                        Button {
-                            renameDraft = session.title
-                            renamingSession = session
-                        } label: {
-                            Label("Rename Session", systemImage: "pencil")
-                        }
-                        Button(role: .destructive) {
-                            model.deleteSession(session)
-                        } label: {
-                            Label("Delete Session", systemImage: "trash")
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private struct SessionDetailSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Bindable var model: MeekerAppModel
-    let session: MeekerSession
-    @State private var editingMemory: MeekerSession?
-    @State private var editingItem: ActionItem?
-    @State private var previewPDFURL: URL?
-    @State private var showingRenameAlert = false
-    @State private var renameDraft = ""
-    @State private var confirmDelete = false
-
-    private var currentSession: MeekerSession {
-        model.sessions.first(where: { $0.id == session.id }) ?? session
-    }
-
-    private var linkedItems: [ActionItem] {
-        model.itemsLinked(to: currentSession)
-    }
-
-    private var exportMarkdown: String {
-        MarkdownExporter.formatSession(
-            title: currentSession.title,
-            transcript: currentSession.memoryTranscript,
-            liveSummary: currentSession.liveSummary,
-            ideasSummary: currentSession.ideasSummary,
-            actionItems: linkedItems
-        )
+        return nil
     }
 
     var body: some View {
-        NavigationStack {
-            DuoSplitContainer(primaryRatio: 0.42, minSplitWidth: 640) {
-                // Left Pane — Actions, Takeaways, Notes & Linked Actions
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        actionExportBar
-
-                        if !currentSession.ideasSummary.isEmpty {
-                            takeawaysCard
+        List {
+            Label(model.memoryQuery, systemImage: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                .background(MeekerTheme.field, in: Capsule())
+                .listRowSeparator(.hidden)
+            if model.isSearchingMemory || retrying {
+                ProgressView("Searching conversations…").frame(maxWidth: .infinity)
+            } else {
+                if model.memoryAnswerIsLocal {
+                    Label(model.cloudReachable ? "Searched this device only" : "Offline · Searched this device only", systemImage: "icloud.slash")
+                        .foregroundStyle(.secondary).font(.subheadline)
+                }
+                HStack(alignment: .top, spacing: 12) {
+                    Image("VoiceOrb").resizable().scaledToFit().frame(width: 36, height: 36)
+                        .accessibilityHidden(true)
+                    Text(model.memoryAnswer ?? (model.memoryMatches.isEmpty ? "No matching conversations." : "Related conversations"))
+                        .font(.title3.bold())
+                        .textSelection(.enabled)
+                }
+                .padding(.vertical, 14)
+                if model.memoryMatches.contains(where: { $0.sessionId != nil }) {
+                    Text("Open a source to review or edit the memory.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .listRowSeparator(.hidden)
+                }
+                ForEach(model.memoryMatches.indices, id: \.self) { index in
+                    let match = model.memoryMatches[index]
+                    if let session = source(for: match) {
+                        NavigationLink(value: MemoryRoute.conversation(session.id)) {
+                            ConversationRow(session: session, source: match.text)
                         }
-
-                        if !currentSession.liveSummary.isEmpty {
-                            structuredNotesCard
+                        .accessibilityIdentifier("memory.session")
+                    } else if let id = match.sessionId {
+                        NavigationLink(value: MemoryRoute.conversation(id)) {
+                            Label(match.text, systemImage: "bubble.left.and.bubble.right")
+                                .lineLimit(3)
                         }
-
-                        if !linkedItems.isEmpty {
-                            linkedActionsSection
-                        }
-
-                        if currentSession.ideasSummary.isEmpty && currentSession.liveSummary.isEmpty && linkedItems.isEmpty {
-                            sessionOverviewFallbackCard
-                        }
+                        .accessibilityIdentifier("memory.session")
+                    } else {
+                        Text(match.text).textSelection(.enabled)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 16)
-                    .padding(.trailing, 8)
-                    .padding(.top, 8)
-                    .padding(.bottom, 28)
                 }
-            } secondary: {
-                // Right Pane — Full Transcript Reader
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        transcriptCard(editorial: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 8)
-                    .padding(.trailing, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 32)
-                }
-            } compact: {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        actionExportBar
-
-                        if !currentSession.ideasSummary.isEmpty {
-                            takeawaysCard
-                        }
-
-                        if !linkedItems.isEmpty {
-                            linkedActionsSection
-                        }
-
-                        if !currentSession.liveSummary.isEmpty {
-                            structuredNotesCard
-                        }
-
-                        transcriptCard(editorial: false)
-                    }
-                    .padding(16)
-                }
+                answerActions.listRowSeparator(.hidden)
             }
-            .background(MeekerTheme.groupedBackground)
-            .navigationTitle(currentSession.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarLeading) {
-                    Button {
-                        renameDraft = currentSession.title
-                        showingRenameAlert = true
-                    } label: {
-                        Image(systemName: "pencil")
-                    }
-                    .accessibilityLabel("Rename session")
-
-                    Button(role: .destructive) {
-                        confirmDelete = true
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .accessibilityLabel("Delete session")
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
+        }
+        .listStyle(.plain)
+        .navigationTitle("Ask Memory")
+        .toolbar(.hidden, for: .tabBar)
+        .task {
+            // A correction or deletion invalidates the answer while the source is open.
+            guard !model.isSearchingMemory, !model.memoryQuery.isEmpty,
+                  model.memoryAnswer == nil, model.memoryMatches.isEmpty else { return }
+            await model.queryMemory()
+        }
+        .safeAreaInset(edge: .bottom) {
+            MemoryComposer(text: $followUp, busy: model.isSearchingMemory || retrying, followUp: true) {
+                let text = followUp.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty, !model.isSearchingMemory, !retrying else { return }
+                focused = false
+                followUp = ""
+                model.memoryQuery = text
+                Task { await model.queryMemory() }
             }
-            .confirmationDialog(
-                "Delete \"\(currentSession.title)\"?",
-                isPresented: $confirmDelete,
-                titleVisibility: .visible
-            ) {
-                Button("Delete Session", role: .destructive) {
-                    model.deleteSession(currentSession)
-                    dismiss()
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This removes the archived capture from Memory, Cloud sync, and any open uncompleted tasks or events extracted from it.")
-            }
-            .alert("Rename Session", isPresented: $showingRenameAlert) {
-                TextField("Session title", text: $renameDraft)
-                Button("Save") {
-                    model.renameSession(currentSession, to: renameDraft)
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Update the title shown in Memory and synced to Cloud Run.")
-            }
-            .sheet(item: $editingMemory) { session in
-                MemoryEditor(model: model, session: session)
-            }
-            .sheet(item: $editingItem) { item in
-                EditActionSheet(item: item, onSave: { edited in
-                    model.saveEditedAction(edited)
-                }, onDelete: {
-                    model.dismissAction(item)
-                })
-            }
-            .quickLookPreview($previewPDFURL)
+            .focused($focused)
+            .padding()
+            .background(.background)
         }
     }
 
-    private var actionExportBar: some View {
-        VStack(spacing: 10) {
-            Button {
-                editingMemory = currentSession
-            } label: {
-                HStack {
-                    Label("Edit memory", systemImage: "square.and.pencil")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(MeekerTheme.amber)
-                    Spacer()
-                    if currentSession.memoryEditedAt != nil {
-                        Text(currentSession.pendingMemorySync == true ? "Edited on this device" : "Edited")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("memory.edit")
-
-            HStack(spacing: 10) {
-                if !currentSession.isImportedSource {
-                    Button {
-                        model.loadSessionIntoCapture(currentSession)
-                        dismiss()
-                    } label: {
-                        Label("Continue in Capture", systemImage: "mic.fill")
-                            .font(.caption.weight(.bold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                ShareLink(item: exportMarkdown) {
-                    Label("MD", systemImage: "square.and.arrow.up")
-                        .font(.caption.weight(.bold))
-                        .lineLimit(1)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .foregroundStyle(.primary)
-                }
-
+    private var answerActions: some View {
+        HStack {
+            if model.memoryAnswerIsLocal {
                 Button {
-                    if let url = try? ResearchPDFExporter.exportSessionPDF(
-                        title: currentSession.title,
-                        transcript: currentSession.memoryTranscript,
-                        liveSummary: currentSession.liveSummary,
-                        ideasSummary: currentSession.ideasSummary,
-                        actionItems: linkedItems,
-                        style: model.preferences.reportStyle
-                    ) {
-                        MeekerHaptics.actionApproved()
-                        previewPDFURL = url
+                    retrying = true
+                    Task {
+                        await model.checkCloudHealthAndSync()
+                        await model.queryMemory()
+                        retrying = false
                     }
                 } label: {
-                    Label("PDF", systemImage: "arrow.down.doc.fill")
-                        .font(.caption.weight(.bold))
-                        .lineLimit(1)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .foregroundStyle(MeekerTheme.amber)
+                    Label("Try online again", systemImage: "icloud")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Export session as PDF")
-            }
-        }
-    }
-
-    private var takeawaysCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Main Takeaways").font(.caption.weight(.bold)).foregroundStyle(MeekerTheme.amber)
-            MarkdownOutlineView(markdown: currentSession.ideasSummary)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private var structuredNotesCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Structured Notes").font(.caption.weight(.bold)).foregroundStyle(.secondary)
-            MarkdownOutlineView(markdown: currentSession.liveSummary)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private var linkedActionsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Linked Actions (\(linkedItems.count))")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
-            ForEach(linkedItems) { item in
-                ActionItemCard(
-                    item: item,
-                    onApprove: { Task { await model.approveAction(item) } },
-                    onToggleComplete: { Task { await model.toggleTaskCompleted(item) } },
-                    onUndo: { Task { await model.undoAction(item) } },
-                    onEdit: { editingItem = item },
-                    onPin: { model.togglePinAction(item) },
-                    onDismiss: { model.dismissAction(item) },
-                    onResolveConflict: { model.moveEventToNextFreeSlot(item) },
-                    onRerunResearch: { depth in await model.rerunResearch(item, depth: depth) }
-                )
-            }
-        }
-    }
-
-    private var sessionOverviewFallbackCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Session Details", systemImage: "waveform")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(MeekerTheme.amber)
-                Spacer()
-                if let ratio = currentSession.compactionRatio, ratio > 0 {
-                    PillBadge("-\(Int(ratio))%", color: MeekerTheme.cobalt)
+                .buttonStyle(.borderedProminent)
+            } else if let event {
+                Button {
+                    model.navigateToTodayBucket(for: event)
+                } label: {
+                    Label("Open event", systemImage: "calendar")
                 }
+                .buttonStyle(.bordered)
             }
-            Text("\(currentSession.wordCount) words · Archived \(String(currentSession.updatedAt.prefix(10)))")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Clear", role: .destructive) {
+                model.memoryAnswer = nil
+                model.memoryMatches = []
+                model.memoryQuery = ""
+                dismiss()
+            }
+            .buttonStyle(.borderless)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func transcriptCard(editorial: Bool) -> some View {
-        VStack(alignment: .leading, spacing: editorial ? 12 : 8) {
-            HStack {
-                Text("Transcript")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
-                if editorial {
-                    Spacer()
-                    Text("\(currentSession.wordCount) words · \(String(currentSession.updatedAt.prefix(10)))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            if editorial {
-                Divider()
-            }
-            Text(currentSession.memoryTranscript)
-                .font(.body)
-                .lineSpacing(editorial ? 4 : 0)
-                .textSelection(.enabled)
-        }
-        .padding(editorial ? 18 : 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: editorial ? 18 : 16, style: .continuous))
+        .padding(.vertical, 8)
     }
 }
 
@@ -862,7 +537,7 @@ private struct ConversationDestination: View {
 
     var body: some View {
         if let session = model.sessions.first(where: { $0.id == id }) {
-            SessionDetailSheet(model: model, session: session)
+            ConversationDetail(model: model, session: session)
                 .onAppear { opened = true }
         } else if opened {
             // Don't refetch a source removed while the detail view was open.
@@ -885,6 +560,172 @@ private struct ConversationDestination: View {
     }
 }
 
+private struct ConversationDetail: View {
+    @Environment(\.dismiss) private var dismiss
+    let model: MeekerAppModel
+    let session: MeekerSession
+    @State private var dialog: ConversationDialog?
+    @State private var editing: MeekerSession?
+    @State private var previewURL: URL?
+
+    private var items: [ActionItem] { model.itemsLinked(to: session) }
+
+    private var markdown: String {
+        MarkdownExporter.formatSession(
+            title: session.title, transcript: session.memoryTranscript, liveSummary: session.liveSummary,
+            ideasSummary: session.ideasSummary, actionItems: items
+        )
+    }
+
+    var body: some View {
+        List {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(session.title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                Text("\(session.archiveDate.formatted(.dateTime.weekday(.wide).month().day())) · \(session.memorySource?.name ?? "Capture")")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                if session.memoryEditedAt != nil {
+                    Label(session.pendingMemorySync == true ? "Edited on this device" : "Edited", systemImage: "pencil")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 12)
+            .listRowSeparator(.hidden)
+            if let draft = session.composerDraft {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Unsent draft").font(.headline)
+                    Text(draft).textSelection(.enabled)
+                }.padding(.vertical, 12)
+            }
+            if !session.ideasSummary.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Key takeaway").font(.headline)
+                    MarkdownOutlineView(markdown: session.ideasSummary)
+                }
+                .padding(.vertical, 12)
+            }
+            if !session.liveSummary.isEmpty {
+                NavigationLink {
+                    ScrollView {
+                        MarkdownOutlineView(markdown: session.liveSummary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                    }
+                    .navigationTitle("Notes")
+                } label: {
+                    Label("Notes", systemImage: "doc.plaintext")
+                }
+            }
+            if !session.memoryTranscript.isEmpty {
+                NavigationLink {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text("\(session.wordCount) words").font(.subheadline).foregroundStyle(.secondary)
+                            Text(session.memoryTranscript).textSelection(.enabled).lineSpacing(4)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                    }
+                    .navigationTitle("Transcript")
+                } label: {
+                    Label("Transcript", systemImage: "waveform")
+                }
+            }
+            ForEach(items) { item in
+                Button {
+                    if item.awaitingResponse {
+                        dialog = model.requestContinuation(session, item: item)
+                    } else {
+                        model.navigateToTodayBucket(for: item)
+                    }
+                } label: {
+                    HStack {
+                        Label {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.title)
+                                if item.awaitingResponse {
+                                    Text("Review in Capture").font(.subheadline).foregroundStyle(MeekerTheme.amber)
+                                } else if item.status == .completed {
+                                    Text("Completed").font(.subheadline).foregroundStyle(.secondary)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: item.kind.iconName)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .font(.body.weight(.medium))
+        .environment(\.defaultMinListRowHeight, 58)
+        .listStyle(.plain)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            if !session.memoryTranscript.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Edit") { editing = session }
+                        .accessibilityLabel("Edit memory")
+                        .accessibilityIdentifier("memory.edit")
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        dialog = .rename(session)
+                    } label: {
+                        Label("Rename", systemImage: "pencil")
+                    }
+                    ShareLink(item: markdown) {
+                        Label("Share Markdown", systemImage: "square.and.arrow.up")
+                    }
+                    Button(action: exportPDF) {
+                        Label("Export PDF", systemImage: "doc")
+                    }
+                    Button(role: .destructive) {
+                        dialog = model.requestDeletion(session)
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                } label: {
+                    Label("Conversation options", systemImage: "ellipsis")
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            // Keep imported document contents out of the Capture action planner.
+            if !session.isImportedSource {
+                Button {
+                    dialog = model.requestContinuation(session)
+                } label: {
+                    Text("Continue in Capture").font(.headline).frame(maxWidth: .infinity, minHeight: 34)
+                }
+                .buttonStyle(.borderedProminent)
+                .padding()
+                .background(.background)
+            }
+        }
+        .modifier(ConversationAlerts(model: model, dialog: $dialog, onDelete: { dismiss() }))
+        .sheet(item: $editing) { MemoryEditor(model: model, session: $0) }
+        .quickLookPreview($previewURL)
+    }
+
+    private func exportPDF() {
+        do {
+            previewURL = try ResearchPDFExporter.exportSessionPDF(
+                title: session.title, transcript: session.memoryTranscript, liveSummary: session.liveSummary,
+                ideasSummary: session.ideasSummary, actionItems: items, style: model.preferences.reportStyle
+            )
+            MeekerHaptics.actionApproved()
+        } catch {
+            model.showToast("Couldn’t create a PDF for this conversation.")
+        }
+    }
+}
+
 private struct MemoryEditor: View {
     @Environment(\.dismiss) private var dismiss
     let model: MeekerAppModel
@@ -898,6 +739,7 @@ private struct MemoryEditor: View {
     @State private var discard = false
     @State private var saveError: String?
 
+    // Keep draft messages, linked actions and cached answers out of the editor.
     private struct Draft: Equatable {
         var title: String
         var transcript: String
@@ -932,6 +774,7 @@ private struct MemoryEditor: View {
                     TextField("Conversation title", text: $draft.title, axis: .vertical)
                         .font(.headline)
                         .accessibilityIdentifier("memory.title")
+                        .meekerPaste()
                     DisclosureGroup(isExpanded: $replacing) {
                         if replacing { replacementFields }
                     } label: {
@@ -941,7 +784,7 @@ private struct MemoryEditor: View {
                     if session.isImportedSource || session.id.hasPrefix("project_") {
                         Text("Changes apply to this memory. The original project and its sources stay unchanged.")
                     } else {
-                        Text("Changes apply to this conversation. Linked actions stay as they are.")
+                        Text("Changes apply to this conversation. Drafts and linked actions stay as they are.")
                     }
                 }
                 Section("Transcript") {
@@ -949,20 +792,23 @@ private struct MemoryEditor: View {
                         .frame(minHeight: 210)
                         .accessibilityLabel("Transcript")
                         .accessibilityIdentifier("memory.transcript")
+                        .meekerPaste()
                 }
                 Section("Key takeaway") {
                     TextField("Key takeaway", text: $draft.takeaway, axis: .vertical)
                         .lineLimit(2...6)
+                        .meekerPaste()
                 }
                 Section("Notes") {
                     TextField("Notes", text: $draft.notes, axis: .vertical)
                         .lineLimit(3...8)
+                        .meekerPaste()
                 }
             }
             .autocorrectionDisabled()
             .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden)
-            .background(MeekerTheme.groupedBackground)
+            .background(MeekerTheme.canvas)
             .disabled(saving)
             .safeAreaInset(edge: .bottom) {
                 if let message = draft.validationMessage {
@@ -1012,9 +858,11 @@ private struct MemoryEditor: View {
         TextField("Find", text: $find)
             .textInputAutocapitalization(.never)
             .accessibilityIdentifier("memory.find")
+            .meekerPaste()
         TextField("Replace with", text: $replacement)
             .textInputAutocapitalization(.never)
             .accessibilityIdentifier("memory.replacement")
+            .meekerPaste()
         // A name can recur in model-generated notes and in both speakers' turns.
         // Match whole words so fixing “Jo” leaves “Jordan” alone.
         if !term.isEmpty, let pattern = try? NSRegularExpression(
@@ -1058,5 +906,195 @@ private struct MemoryEditor: View {
         } catch {
             saveError = error.localizedDescription
         }
+    }
+}
+
+private enum ConversationDialog {
+    case rename(MeekerSession)
+    case delete(MeekerSession, String)
+    case save(MeekerSession, ActionItem?)
+    case finishRecording
+
+    var title: String {
+        switch self {
+        case .rename: "Rename conversation"
+        case .delete(let session, _): "Delete \(session.title)?"
+        case .save: "Save current draft?"
+        case .finishRecording: "Finish your recording first"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .rename: "Choose a title for this conversation."
+        case .delete(_, let warning): warning
+        case .save(let session, _): "Save your open conversation before switching to \(session.title)?"
+        case .finishRecording: "Return to Capture to finish recording or resolve the pending transcription."
+        }
+    }
+}
+
+private extension MeekerAppModel {
+    var recordingInProgress: Bool {
+        speech.isRecording || isFinalizingRecording || busyTranscribingAudio || pendingRetryAudioURL != nil
+    }
+
+    func requestContinuation(_ session: MeekerSession, item: ActionItem? = nil) -> ConversationDialog? {
+        if session.id != activeSessionId {
+            if recordingInProgress { return .finishRecording }
+            if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                !captureDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .save(session, item)
+            }
+        }
+        continueFromMemory(session, item: item)
+        return nil
+    }
+
+    func continueFromMemory(_ session: MeekerSession, item: ActionItem?) {
+        if let item {
+            reviewInCapture(item)
+        } else if session.id == activeSessionId {
+            selectedTab = .capture
+        } else {
+            loadSessionIntoCapture(session)
+        }
+    }
+
+    func requestDeletion(_ session: MeekerSession) -> ConversationDialog {
+        if session.id == activeSessionId && recordingInProgress { return .finishRecording }
+        let affected = itemsLinked(to: session).filter { $0.status != .completed }
+        var warning = ["This removes the conversation from Memory and cloud sync."]
+        if session.id == activeSessionId { warning.append("This is your open conversation in Capture.") }
+        if !affected.isEmpty {
+            warning.append("\(affected.count) unfinished item\(affected.count == 1 ? "" : "s") will also be removed.")
+            for item in affected {
+                let synced = item.appleEventId?.isEmpty == false
+                let name = synced ? (item.kind == .calendarEvent ? "Apple Calendar" : "Apple Reminders") : item.kind.displayName
+                warning.append("• \(name) · \(item.title)")
+            }
+        }
+        warning.append("Completed items stay.")
+        return .delete(session, warning.joined(separator: "\n"))
+    }
+}
+
+private struct ConversationAlerts: ViewModifier {
+    let model: MeekerAppModel
+    @Binding var dialog: ConversationDialog?
+    var onDelete: () -> Void = {}
+    @State private var newTitle = ""
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: dialog?.renameID) { _, _ in
+                if case .rename(let session) = dialog { newTitle = session.title }
+            }
+            .alert(dialog?.title ?? "", isPresented: Binding(
+                get: { dialog != nil }, set: { if !$0 { dialog = nil } }
+            ), presenting: dialog) { prompt in
+                switch prompt {
+                case .rename(let session):
+                    TextField("Conversation title", text: $newTitle)
+                    Button("Save") { model.renameSession(session, to: newTitle) }
+                        .disabled(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                case .delete(let session, _):
+                    Button("Delete", role: .destructive) {
+                        model.deleteSession(session)
+                        onDelete()
+                    }
+                case .save(let session, let item):
+                    Button("Save & continue") {
+                        model.continueFromMemory(session, item: item)
+                    }
+                case .finishRecording:
+                    Button("Return to Capture") { model.selectedTab = .capture }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { prompt in
+                Text(prompt.message)
+            }
+    }
+}
+
+private extension ConversationDialog {
+    var renameID: String? {
+        if case .rename(let session) = self { return session.id }
+        return nil
+    }
+}
+
+@MainActor
+private func weeklyDigest(_ model: MeekerAppModel) -> URL? {
+    do {
+        let url = try ResearchPDFExporter.exportWeeklyDigestPDF(
+            sessions: model.sessions, actionItems: model.actionItems, style: model.preferences.reportStyle
+        )
+        MeekerHaptics.actionApproved()
+        return url
+    } catch {
+        MeekerHaptics.warning()
+        model.showToast("Couldn’t create a weekly digest.")
+        return nil
+    }
+}
+
+private struct MemoryExports: View {
+    let model: MeekerAppModel
+    @State private var previewURL: URL?
+
+    var body: some View {
+        let stats = model.effectiveMemoryStats
+        let actionCount = model.actionItems.filter { $0.status != .dismissed }.count
+        List {
+            HStack {
+                ForEach(MemoryTopicExtractor.sevenDayCadence(from: model.sessions)) { day in
+                    VStack(spacing: 12) {
+                        Text(day.shortLabel).font(.caption).foregroundStyle(.secondary)
+                        Circle()
+                            .fill(day.count == 0 ? Color(.systemGray5) : MeekerTheme.amber)
+                            .frame(width: 12, height: 12)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(day.shortLabel), \(day.count) conversations")
+                }
+            }
+            .padding(.vertical, 14)
+            .listRowSeparator(.hidden)
+            ViewThatFits(in: .horizontal) {
+                HStack { counts(actionCount) }
+                VStack(alignment: .leading, spacing: 10) { counts(actionCount) }
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.vertical, 12)
+            Text("Export").font(.title2.bold()).padding(.top, 14).listRowSeparator(.hidden)
+            Button {
+                previewURL = weeklyDigest(model)
+            } label: {
+                Label("Weekly digest · PDF", systemImage: "doc")
+            }
+            ShareLink(item: MemoryTopicExtractor.formatFullArchiveMarkdown(sessions: model.sessions, actionItems: model.actionItems)) {
+                Label("All conversations · Markdown", systemImage: "chevron.left.forwardslash.chevron.right")
+            }
+            .disabled(model.sessions.isEmpty)
+            DisclosureGroup("Archive details") {
+                LabeledContent("Conversations", value: "\(stats.sessionCount)")
+                LabeledContent("Words", value: "\(stats.totalWords)")
+                LabeledContent("Average compression", value: "\(Int(stats.avgCompactionPercent))%")
+                LabeledContent("Estimated tokens saved", value: "\(stats.savedTokensEstimate)")
+                LabeledContent("Memory bank", value: stats.memoryBankConfigured ? "Configured" : "Local")
+            }
+        }
+        .environment(\.defaultMinListRowHeight, 56)
+        .listStyle(.plain)
+        .navigationTitle("History & exports")
+        .quickLookPreview($previewURL)
+    }
+
+    @ViewBuilder private func counts(_ actionCount: Int) -> some View {
+        Label("\(model.sessions.count) conversation\(model.sessions.count == 1 ? "" : "s")", systemImage: "bubble.left.and.bubble.right")
+        Spacer()
+        Label("\(actionCount) action\(actionCount == 1 ? "" : "s")", systemImage: "checklist")
     }
 }

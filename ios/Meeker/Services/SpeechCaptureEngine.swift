@@ -198,10 +198,10 @@ final class SpeechCaptureEngine {
                 self.recognitionTask = Self.startRecognitionTask(recognizer: recognizer, request: req) { [weak self] spoken, errMsg in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        if let spoken, !spoken.isEmpty {
+                        if let spoken, !spoken.isEmpty, self.isRecording {
                             let combined = self.prefixTranscript.isEmpty
                                 ? spoken
-                                : "\(self.prefixTranscript) \(spoken)"
+                                : "\(self.prefixTranscript)\n\n\(spoken)"
                             self.liveTranscript = combined
                             self.onTranscriptUpdate?(combined)
                         }

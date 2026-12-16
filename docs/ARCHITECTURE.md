@@ -45,7 +45,7 @@ flowchart TB
     end
 
     subgraph GCP["Google Cloud, Vertex AI & Firebase"]
-        VERTEX["Vertex AI + Gemini Decisions API<br/>Gemini 3.8 Flash · 3.1 Pro · 4/3.8 Live · TTS · gemini-decision-1<br/>Veo 3.1 · Nano Banana 3 & Pro · Memory Bank"]
+        VERTEX["Vertex AI + Gemini Decisions API<br/>Gemini 3.8 Flash · 3.1 Pro · 4/3.8 Live · TTS · gemini-decision-2<br/>Veo 3.1 · Nano Banana 3 & Pro · Memory Bank"]
         FS["Cloud Firestore + Firebase Auth<br/>users/{uid}/... · .select() Projection · _meta/sync_signal"]
         GCS["Cloud Storage (RESEARCH_STORAGE_BUCKET)<br/>Zero-Heap 206 Byte-Range Media Streaming"]
         GWS["Google Workspace<br/>Calendar · Tasks · Drive · Docs · Slides · Sheets"]
@@ -119,7 +119,7 @@ flowchart TB
 | `services/infographic-studio.ts` | Portrait `3:4` & Landscape `16:9` Infographic Studio with 20 Visual Themes, dark-canvas prompt guards, Nano Banana Pro rendering, in-place refine, multi-variant history (up to 12), and `Meeker Infographics` Drive backup. |
 | `services/sheets-studio.ts` | Multi-tab Executive Google Sheets Studio with grounded research, live Excel/Sheets formulas, formula-injection sanitization, `Meeker Sheets` filing, Drive HTML→Sheet fallback, and in-place refine. |
 | `services/chart-svg.ts` & `services/report-html.ts` & `services/brand-kit.ts` | Deterministic vector SVG charts (`bar`, `horizontalBar`, `line`, `donut`, `waterfall` with light/dark canvas matching), standalone styled HTML/PDF templates, and WCAG-checked Brand Kit palette/logo handling. |
-| `services/decisions.ts` | Opt-in calibrated **Gemini Decisions API (`gemini-decision-1`)** probability gates across 5 hot paths (Slides Vision QA, Source Authority Grading, Autonomy Consent Gate, Meeting Chunk Triage, Apple Reminders List Auto-Routing). |
+| `services/decisions.ts` | Opt-in calibrated **Gemini Decisions API (`gemini-decision-2`)** probability gates across 5 hot paths (Slides Vision QA, Source Authority Grading, Autonomy Consent Gate, Meeting Chunk Triage, Apple Reminders List Auto-Routing). |
 | `services/share-reader.ts` | Zero-JS (`script-src 'none'`) revocable 256-bit Shareable Web Reader (`/r/:token`) with HTML5 `<audio>`, HTML5 `<video>`, poster thumbnail, WebVTT `<track>` captions, and opt-in CTA card linking straight to the hardened **`/r/:token/story`** 2.5D Parallax Story experience. |
 | `services/meeting-studio.ts` | Real-Time Live Meeting Mode (bounded 25s diarized chunks, fast Decisions API chunk triage, live decisions/questions/actions, speaker renaming, Executive Minutes + Docs/Slides recap). |
 | `services/firebase.ts` | Authoritative `FirestoreStore` with `.select(...)` artifact field projection (including `originKind`, `whitePaperVariants`, `whitePaperVariant*`, and `enrich*`), dual storage backend (**zero-heap GCS byte-range streaming** via `RESEARCH_STORAGE_BUCKET` + 350 KB chunked Firestore fallback), and ephemeral slide media tokens. |
@@ -334,7 +334,7 @@ flowchart LR
 - **Google Slides Ephemeral Image Ingestion:** To stay **100% multi-instance safe on Cloud Run** without ever making Drive files public, `slides-studio.ts` saves each visual (preserving genuine 4-channel RGBA PNG alpha for transparent cutouts) under `users/{uid}/researchReports/{reportId}/assets/{assetId}`, mints a 256-bit random token in Firestore (`ephemeral_slide_media/{token}`, 15-min TTL), passes `https://<your-cloud-run-url>/api/slides/media/:token` to Google Slides `createImage`, and immediately deletes every token in its `finally` block.
 
 ### 4.8 Calibrated Decision Layer (`cloud/src/services/decisions.ts`)
-When `GEMINI_API_KEY` is configured (opt-in; zero client changes required), Meeker uses the **Gemini Decisions API (`gemini-decision-1`)** over `@google/genai` (`vertexai: false, apiVersion: "v1beta"`) for zero-output-token calibrated probability gates across five server-side hot paths (all emitting live `author: "decisions_api"` telemetry into **Settings → ADK Event Stream**):
+When `GEMINI_API_KEY` is configured (opt-in; zero client changes required), Meeker uses the **Gemini Decisions API (`gemini-decision-2`)** over `@google/genai` (`vertexai: false, apiVersion: "v1beta"`) for zero-output-token calibrated probability gates across five server-side hot paths (all emitting live `author: "decisions_api"` telemetry into **Settings → ADK Event Stream**):
 1. **Multimodal Google Slides Vision QA (`evaluateSlideThumbnailsWithDecisions`):** Runs 6 parallel binary/choice/rubric questions per high-res slide thumbnail (`has_text_overflow`, `has_element_collision`, `has_visual_crop_issue`, `has_contrast_issue`, `recommended_fix`, `polish_score 0..4`) to drive deterministic `batchUpdate` geometry patches.
 2. **Single-Pass White Paper & Sheets Source Grading (`gradeResearchSourcesWithDecisions`):** Grades up to 32 candidate citations in one call (`authority 0..3`, `relevance 0..3`, `is_stale_or_fluff`) to drop low-authority/SEO links before Lead Author, Sheets, or Video synthesis.
 3. **Autonomy Consent Gate (`evaluateAutonomyGateWithDecisions`):** Distinguishes explicit commands from ambient speech or STT artifacts before auto-executing under `Consent` mode.

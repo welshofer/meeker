@@ -277,6 +277,7 @@ struct WhitePaperFigureLightboxSheet: View {
                                 .foregroundStyle(.secondary)
                             TextField("e.g. cleaner labels, isometric blueprint, warmer lighting...", text: $customDirection, axis: .vertical)
                                 .lineLimit(2...4)
+                                .meekerPaste()
                                 .padding(10)
                                 .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 10))
                             Button {

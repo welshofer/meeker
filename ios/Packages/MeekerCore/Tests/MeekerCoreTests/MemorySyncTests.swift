@@ -3,14 +3,18 @@ import Testing
 @testable import MeekerCore
 
 struct MemorySyncTests {
-    @Test func correctionWinsOverLocalCheckpoint() throws {
-        let local = MeekerSession(id: "conversation", rawText: "My friend is Sam.", updatedAt: "2026-04-01")
+    @Test func correctionWinsOverLocalCheckpointAndClearsStaleAnswer() throws {
+        var local = MeekerSession(id: "conversation", rawText: "My friend is Sam.", updatedAt: "2026-04-01")
+        local.composerDraft = "still typing"
+        local.captureAnswers = ["Who is my friend?": "Sam"]
         var remote = MeekerSession(id: local.id, rawText: "My friend is Sam.",
                                    correctedText: "My friend is Sasha.", updatedAt: "2026-03-01")
         remote.memoryEditedAt = remote.updatedAt
         let merged = ActionSyncMerger.mergeSessions(local: [local], remote: [remote])
         let updated = try #require(merged.first)
         #expect(updated.memoryTranscript == "My friend is Sasha.")
+        #expect(updated.composerDraft == local.composerDraft)
+        #expect(updated.captureAnswers == nil)
         #expect(ActionSyncMerger.filterSessions(merged, query: "Sam").isEmpty)
         #expect(ActionSyncMerger.filterSessions(merged, query: "Sasha").count == 1)
     }

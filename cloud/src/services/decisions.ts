@@ -1,4 +1,4 @@
-// Calibrated Multimodal Decision Engine powered by Gemini Decisions API (`gemini-decision-1`, v1beta).
+// Calibrated Multimodal Decision Engine powered by Gemini Decisions API (`gemini-decision-2`, v1beta).
 // Evaluates 1..1,000 atomic `noul` (yes/no), `choice`, and `score` rubric questions in a single forward pass
 // with zero output tokens (~150-250 ms). Strictly opt-in via GEMINI_API_KEY with graceful fallback to Vertex AI.
 import assert from "node:assert/strict";
@@ -31,7 +31,7 @@ export function emitDecisionTelemetry(
   );
 }
 
-export const GEMINI_DECISION_MODEL = (process.env.GEMINI_DECISION_MODEL || "gemini-decision-1").trim();
+export const GEMINI_DECISION_MODEL = process.env.GEMINI_DECISION_MODEL?.trim() || "gemini-decision-2";
 
 // Minimal structural interface matching `@google/genai` >= 3.2 `ai.decisions.create`
 export interface DecisionsClientLike {
@@ -64,7 +64,7 @@ export function getDecisionsClient(apiKeyOverride?: string): DecisionsClientLike
   if (!key) return null;
   if (cachedClient && cachedClientKey === key) return cachedClient;
   // Explicitly disable Vertex AI routing even when GOOGLE_GENAI_USE_VERTEXAI=true is set in env,
-  // since `gemini-decision-1` (`POST /v1beta/decisions`) is served on the Gemini Developer API.
+  // since `gemini-decision-2` (`POST /v1beta/decisions`) is served on the Gemini Developer API.
   const ai = new GoogleGenAI({ apiKey: key, vertexai: false, apiVersion: "v1beta" });
   cachedClientKey = key;
   cachedClient = ai as unknown as DecisionsClientLike;
@@ -73,10 +73,12 @@ export function getDecisionsClient(apiKeyOverride?: string): DecisionsClientLike
 
 function readNoul(answers: Record<string, any> | undefined, key: string): { prob: number; confidence: number } {
   const a = answers?.[key];
-  if (a?.type === "noul" && typeof a.noul === "number") {
+  if (a?.type === "noul" && Number.isFinite(a.noul)) {
+    // Decision 2 uses the full probability range, including values below 0.01 and above 0.99.
+    const prob = Math.max(0, Math.min(1, a.noul));
     return {
-      prob: Math.max(0.01, Math.min(0.99, a.noul)),
-      confidence: typeof a.confidence === "number" ? a.confidence : Math.max(a.noul, 1 - a.noul),
+      prob,
+      confidence: typeof a.confidence === "number" ? a.confidence : Math.max(prob, 1 - prob),
     };
   }
   return { prob: 0.5, confidence: 0.5 };
@@ -151,7 +153,7 @@ export interface SlideVisualQaScore {
 }
 
 /**
- * Evaluates rendered 16:9 slide thumbnails using `gemini-decision-1` at `resolution: "high"`.
+ * Evaluates rendered 16:9 slide thumbnails using `gemini-decision-2` at `resolution: "high"`.
  * Each slide runs as an isolated image pass (no cross-slide bleed) in bounded parallel batches of 4,
  * scoring 6 calibrated visual-design checks simultaneously with zero output tokens.
  */
@@ -169,11 +171,11 @@ export async function evaluateSlideThumbnailsWithDecisions(
     const t0 = Date.now();
     const fixCriteria: Record<string, string> = {
       clean: "The slide looks clean and balanced with no text overflow, element collision, or cramped overlap.",
-      shrink_title: "The main slide title or hero headline overflows its region, wraps excessively, or touches the divider or content below.",
-      shrink_body_text: "Body bullets, card descriptions, KPI figures, chevrons, or callout text overflow their card/container or press into nearby shapes.",
-      tighten_spacing: "Vertical spacing between lines or bullets pushes the bottom text too close to a callout bar or the slide footer.",
+      shrink_title: "The main slide title or hero headline overflows its region, wraps excessively, or touches the content below.",
+      shrink_body_text: "Evidence, metrics, dates or captions overflow their column or run into other content.",
+      tighten_spacing: "Vertical spacing between lines or bullets pushes the bottom text too close to a takeaway or the slide footer.",
       ...(thumb.hasTable
-        ? { shrink_table_text: "A comparison table is overcrowded, wraps awkwardly, or pushes vertically into the callout bar or slide footer." }
+        ? { shrink_table_text: "A comparison table is overcrowded, wraps awkwardly, or pushes vertically into the takeaway or slide footer." }
         : {}),
     };
 
@@ -182,7 +184,7 @@ export async function evaluateSlideThumbnailsWithDecisions(
       input: [
         {
           type: "text",
-          text: `Rendered 16:9 executive Google Slide (${thumb.layout} layout). Inspect typography fit, card boundaries, margins, alignment, visual cropping, and legibility.`,
+          text: `Rendered 16:9 executive Google Slide (${thumb.layout} layout). Inspect type size, column alignment, row spacing, image cropping and legibility. Allow open space between groups.`,
         },
         {
           type: "image",
@@ -194,18 +196,18 @@ export async function evaluateSlideThumbnailsWithDecisions(
       questions: {
         has_text_overflow: {
           type: "noul",
-          instructions: "Does any text visibly overflow outside its card, shape, pill, chevron, or table cell boundary on this slide?",
+          instructions: "Does any text visibly overflow beyond its column, table cell or slide margin on this slide?",
           criteria: {
-            true_description: "Letters, words, or lines spill past a card/box edge, get visibly clipped, or run outside their container.",
-            false_description: "All text stays cleanly contained inside its card, box, pill, and slide margins.",
+            true_description: "Letters, words, or lines are visibly clipped or run into adjacent rows or columns.",
+            false_description: "All text stays legible inside the slide margins and within its column or cell.",
           },
         },
         has_element_collision: {
           type: "noul",
-          instructions: "Does any text visibly overlap or collide with another text block, divider rule, chart/image, badge, or the bottom slide footer?",
+          instructions: "Does any text visibly overlap or collide with another text block, chart, image or footer?",
           criteria: {
             true_description: "Two elements touch or overlap visually, or text crashes into the footer or accent rule.",
-            false_description: "Clear breathing space separates every title, card, bullet list, visual, and footer.",
+            false_description: "Clear breathing space separates headings, body text, figures and the footer.",
           },
         },
         has_visual_crop_issue: {
@@ -221,7 +223,7 @@ export async function evaluateSlideThumbnailsWithDecisions(
           instructions: "Is any text or label genuinely difficult to read due to low foreground-to-background color contrast?",
           criteria: {
             true_description: "Light text on a light background or dark text on a dark background makes labels hard to read.",
-            false_description: "All titles, body copy, badges, and footer labels have clear, legible contrast.",
+            false_description: "All titles, body copy, chart labels and footers have clear, legible contrast.",
           },
         },
         recommended_fix: {
@@ -234,7 +236,7 @@ export async function evaluateSlideThumbnailsWithDecisions(
           instructions: "Rate the overall executive boardroom visual polish and layout cleanliness of this slide.",
           criteria: [
             "Unusable: severe text overlap, clipped content, or unreadable contrast.",
-            "Poor: clear text overflow outside a card or visible collision with footer/divider.",
+            "Poor: visible overflow or a collision with another row, column or footer.",
             "Fair: minor crowding, tight margins, or awkward wrapping that would benefit from shrinking text.",
             "Good: clean, well-aligned executive slide with readable hierarchy.",
             "Boardroom ready: crisp typography, generous whitespace, balanced layout, zero defects.",
@@ -269,10 +271,10 @@ export async function evaluateSlideThumbnailsWithDecisions(
 
     if (recommendedFix !== "clean" && (maxDefectProb >= 0.62 || (fix.confidence >= 0.68 && polish.score < 2.6))) {
       selectedIssue = recommendedFix;
-      reason = `decision-1 ${recommendedFix} (overflow=${overflow.prob.toFixed(2)}, collision=${collision.prob.toFixed(2)}, polish=${polish.score.toFixed(2)}/4)`;
+      reason = `${GEMINI_DECISION_MODEL} ${recommendedFix} (overflow=${overflow.prob.toFixed(2)}, collision=${collision.prob.toFixed(2)}, polish=${polish.score.toFixed(2)}/4)`;
     } else if (maxDefectProb >= 0.78 && polish.score < 2.4) {
       selectedIssue = thumb.hasTable ? "shrink_table_text" : "shrink_body_text";
-      reason = `decision-1 defect gate (overflow=${overflow.prob.toFixed(2)}, collision=${collision.prob.toFixed(2)}, polish=${polish.score.toFixed(2)}/4)`;
+      reason = `${GEMINI_DECISION_MODEL} defect gate (overflow=${overflow.prob.toFixed(2)}, collision=${collision.prob.toFixed(2)}, polish=${polish.score.toFixed(2)}/4)`;
     }
 
     return {
@@ -311,7 +313,7 @@ export interface GradedResearchSource extends GroundingSource {
   detectedYearBucket: string;
   authorityScore: number; // 0..3
   relevanceScore: number; // 0..3
-  fluffProb: number; // 0.01..0.99
+  fluffProb: number; // 0..1
   qualityScore: number; // 0..100 composite
   keep: boolean;
 }
@@ -344,7 +346,7 @@ function extractDomainAndYearBucket(source: GroundingSource, currentYear: number
 }
 
 /**
- * Scores up to 32 candidate white paper citations in a SINGLE `gemini-decision-1` forward pass
+ * Scores up to 32 candidate white paper citations in a SINGLE `gemini-decision-2` forward pass
  * (~150-250 ms, 3 questions/source = max 96 parallel questions), ranking authoritative primary sources
  * ahead of SEO blogs and dropping thin/stale filler while preserving at least `minKeep` sources.
  */
@@ -431,7 +433,7 @@ export async function gradeResearchSourcesWithDecisions(
       detectedYearBucket: e.yearBucket,
       authorityScore: Number(auth.toFixed(2)),
       relevanceScore: Number(rel.toFixed(2)),
-      fluffProb: Number(fluff.toFixed(2)),
+      fluffProb: fluff,
       qualityScore,
       keep,
     };
@@ -722,6 +724,10 @@ export async function routeReminderListWithDecisions(opts: {
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   (async () => {
+    for (const noul of [0, 0.004, 0.997, 1]) {
+      assert.equal(readNoul({ answer: { type: "noul", noul } }, "answer").prob, noul);
+    }
+
     // 1. Stubbed Decisions client verifying Slides Visual QA parsing & threshold policy
     const mockSlideClient: DecisionsClientLike = {
       decisions: {

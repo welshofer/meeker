@@ -157,6 +157,16 @@ final class AudioBriefPlayer: NSObject {
         }
     }
 
+    /// Briefs that include device calendar or reminder details must never enter cloud TTS or its cache.
+    func toggleDeviceSpeech(id: String, script: String) {
+        let wasActive = isActive(id: id)
+        stop()
+        guard !wasActive, !script.isEmpty else { return }
+        activeItemId = id
+        lastError = nil
+        playOfflineFallback(text: script)
+    }
+
     func togglePlay(
         id: String,
         script: String,

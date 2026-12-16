@@ -4,9 +4,18 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as chrono from "chrono-node";
-import type { AutonomyMode, Correction, Word } from "../types";
+import type { AutonomyMode, Correction, WhitePaperReport, Word } from "../types";
 
 export const CONFIDENCE_THRESHOLD = 0.7;
+
+// Studio operations, including edits, must preserve the user's chosen source scope.
+// Legacy imports predate originKind. An explicit hybrid origin takes precedence.
+export function usesOnlyProjectSources(
+  report?: Partial<Pick<WhitePaperReport, "originKind" | "engine">> | null,
+): boolean {
+  if (report?.originKind) return report.originKind === "user_sources";
+  return report?.engine === "source-ingestion" || report?.engine === "byos-source-ingest";
+}
 
 // Coerce a model's raw text into parseable JSON: keep the outermost {...} (dropping code fences
 // and surrounding prose) and trailing commas. "{}" for empty input.

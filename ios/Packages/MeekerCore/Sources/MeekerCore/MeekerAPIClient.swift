@@ -52,6 +52,7 @@ public struct ActionItemPatch: Encodable, Sendable {
     public var conflictWarning: String?
     public var priority: ActionPriority?
     public var tags: [String]?
+    public var requestedArtifact: RequestedArtifactKind?
 
     public init(
         title: String? = nil,
@@ -65,7 +66,8 @@ public struct ActionItemPatch: Encodable, Sendable {
         status: ActionItemStatus? = nil,
         conflictWarning: String? = nil,
         priority: ActionPriority? = nil,
-        tags: [String]? = nil
+        tags: [String]? = nil,
+        requestedArtifact: RequestedArtifactKind? = nil
     ) {
         self.title = title
         self.notes = notes
@@ -79,6 +81,7 @@ public struct ActionItemPatch: Encodable, Sendable {
         self.conflictWarning = conflictWarning
         self.priority = priority
         self.tags = tags
+        self.requestedArtifact = requestedArtifact
     }
 }
 
@@ -282,6 +285,7 @@ public struct MeekerAPIClient: Sendable {
                         let withPlan: Bool
                         let withProof: Bool
                         let sessionId: String
+                        let conversation = true
                         let reconcileEdits: Bool
                         let reminderLists: [ReminderListDescriptor]?
                     }
@@ -1743,6 +1747,7 @@ public struct MeekerAPIClient: Sendable {
             let sessionId: String
             let priority: ActionPriority?
             let tags: [String]?
+            let requestedArtifact: RequestedArtifactKind?
             let status: ActionItemStatus
         }
         struct Res: Decodable { let item: ActionItem }
@@ -1759,6 +1764,7 @@ public struct MeekerAPIClient: Sendable {
             sessionId: item.sessionId,
             priority: item.priority,
             tags: item.tags,
+            requestedArtifact: item.requestedArtifact,
             status: item.status
         ))
         let req = try makeRequest(path: "/api/actions", method: "POST", body: body)
@@ -1799,7 +1805,8 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: Res.self).session
     }
 
-    /// Archive a local capture without running the action planner again.
+    /// Send only the committed input. In particular, never encode the session's
+    /// local composer draft, cached answers, or suggested actions.
     public func archiveCapture(_ session: MeekerSession) async throws -> MeekerSession {
         struct Req: Encodable {
             let sessionId: String
@@ -1817,7 +1824,7 @@ public struct MeekerAPIClient: Sendable {
             text: session.memoryTranscript, timestamp: session.createdAt,
             edited: session.memoryEditedAt != nil,
             ideasSummary: session.memoryEditedAt != nil ? session.ideasSummary : nil,
-            liveSummary: session.memoryEditedAt != nil ? session.liveSummary : nil
+            liveSummary: session.memoryEditedAt != nil && session.captureAnswers == nil ? session.liveSummary : nil
         ))
         let req = try makeRequest(path: "/api/memory/ingest", method: "POST", body: body)
         return try await perform(req, as: Res.self).session
@@ -1954,9 +1961,23 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: UserPreferences.self)
     }
 
+    struct PreferencesPatch: Encodable {
+        let preferences: UserPreferences
+        private enum CodingKeys: String, CodingKey { case appleRemindersDefaultListId }
+
+        func encode(to encoder: Encoder) throws {
+            try preferences.encode(to: encoder)
+            // The server merges patches. Selecting Today must clear any stored list ID.
+            if preferences.appleRemindersDefaultListId == nil {
+                var fields = encoder.container(keyedBy: CodingKeys.self)
+                try fields.encodeNil(forKey: .appleRemindersDefaultListId)
+            }
+        }
+    }
+
     public func updatePreferences(_ prefs: UserPreferences) async throws -> UserPreferences {
         struct Res: Decodable { let preferences: UserPreferences }
-        let body = try JSONEncoder().encode(prefs)
+        let body = try JSONEncoder().encode(PreferencesPatch(preferences: prefs))
         let req = try makeRequest(path: "/api/preferences", method: "PUT", body: body)
         return try await perform(req, as: Res.self).preferences
     }

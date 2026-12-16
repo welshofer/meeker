@@ -4,35 +4,7 @@ import SwiftUI
 // MARK: - Peer Format Visual Styling
 
 private extension PeerArtifactKind {
-    var creatorAccent: Color {
-        switch self {
-        case .whitePaper:
-            return MeekerTheme.amber
-        case .video:
-            return VideoStudioCardView.videoAccent
-        case .parallaxStory:
-            return ParallaxStoryStudioCard.parallaxAccent
-        case .audio:
-            return Color(red: 0.86, green: 0.34, blue: 0.20)
-        case .infographic:
-            return Color(red: 0.48, green: 0.32, blue: 0.82)
-        case .slides:
-            return MeekerTheme.slidesGold
-        case .googleDoc:
-            return MeekerTheme.cobalt
-        case .googleSheet:
-            return MeekerTheme.sheetsGreen
-        }
-    }
-
-    var supportsMultipleVariants: Bool {
-        switch self {
-        case .whitePaper, .video, .parallaxStory, .infographic, .slides, .googleDoc:
-            return true
-        case .audio, .googleSheet:
-            return false
-        }
-    }
+    var creatorAccent: Color { MeekerTheme.amber }
 
     var themePickerTitle: String {
         switch self {
@@ -196,6 +168,8 @@ struct ArtifactCreatorSheet: View {
     let report: WhitePaperReport
     let initialKind: PeerArtifactKind
     let onDismiss: () -> Void
+    let onSubmitted: () -> Void
+    @State private var confirmReplace = false
 
     @State private var selectedKind: PeerArtifactKind
     @State private var didBootstrapDefaults = false
@@ -225,11 +199,15 @@ struct ArtifactCreatorSheet: View {
     init(
         report: WhitePaperReport,
         initialKind: PeerArtifactKind = .whitePaper,
+        instructions: String = "",
+        onSubmitted: @escaping () -> Void = {},
         onDismiss: @escaping () -> Void = {}
     ) {
         self.report = report
         self.initialKind = initialKind
         self.onDismiss = onDismiss
+        self.onSubmitted = onSubmitted
+        _customInstructions = State(initialValue: instructions)
         _selectedKind = State(initialValue: initialKind)
     }
 
@@ -256,6 +234,15 @@ struct ArtifactCreatorSheet: View {
         return VisualThemePreset.resolve(rawId, fallbackStyle: selectedReportStyle)
     }
 
+    private var startsFirstPaper: Bool {
+        guard selectedKind == .whitePaper, let model, model.whitePaperReports.index(forKey: report.id) == nil else { return false }
+        return model.actionItems.contains { $0.id == report.actionItemId && $0.whitePaperId == nil }
+    }
+
+    private var waitingForSources: Bool {
+        report.effectiveOriginKind == .userSources && model?.whitePaperReports.index(forKey: report.id) == nil
+    }
+
     private var activeVoiceName: String {
         model?.preferences.voiceName ?? "Aoede"
     }
@@ -267,44 +254,58 @@ struct ArtifactCreatorSheet: View {
 
         NavigationStack {
             VStack(spacing: 0) {
-                CreatorFormatSwitcherStrip(
-                    selectedKind: $selectedKind,
-                    countsByKind: snapshot.countsByKind
-                )
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-                .background(MeekerTheme.groupedBackground)
-
-                Divider().opacity(0.45)
-
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        CreatorFormatContextHeader(
-                            kind: selectedKind,
-                            existingCount: existingCount
-                        )
-
-                        CreatorOptionsRouterView(
-                            selectedKind: selectedKind,
-                            activeTheme: activeTheme,
-                            hostVoiceName: activeVoiceName,
-                            selectedReportStyle: $selectedReportStyle,
-                            selectedEditorialVoice: $selectedEditorialVoice,
-                            selectedLength: $selectedLength,
-                            selectedVideoMode: $selectedVideoMode,
-                            selectedVideoAspect: $selectedVideoAspect,
-                            selectedVideoNarration: $selectedVideoNarration,
-                            videoBurnCaptions: $videoBurnCaptions,
-                            selectedAudioFormat: $selectedAudioFormat,
-                            selectedPodcastStyle: $selectedPodcastStyle,
-                            selectedInfographicOrientation: $selectedInfographicOrientation,
-                            selectedSlidesDeckMode: $selectedSlidesDeckMode,
-                            selectedSlidesTargetCount: $selectedSlidesTargetCount,
-                            customInstructions: $customInstructions,
-                            onOpenThemePicker: {
-                                showThemePicker = true
+                    VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(report.title).font(.title2.bold())
+                            Text(selectedKind.projectDescription).foregroundStyle(.secondary)
+                            if report.effectiveOriginKind == .userSources {
+                                Label("Your sources only", systemImage: "lock")
+                                    .font(.subheadline.weight(.medium))
                             }
-                        )
+                            if existingCount > 0 {
+                                Text(existingWorkNotice)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.top, 4)
+                            }
+                            if selectedKind == .googleSheet,
+                               let raw = report.googleSheetUrl, let url = URL(string: raw) {
+                                Link("Open in Google Sheets", destination: url).padding(.top, 6)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+
+                        if waitingForSources {
+                            ProgressView("Loading your sources…")
+                        } else if startsFirstPaper {
+                            Text("This starts web research for your first white paper. You can choose the length, theme and other directions for later editions.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            CreatorReportStyleStrip(title: "Publication style", selectedStyle: $selectedReportStyle, accent: MeekerTheme.amber)
+                            CreatorEditorialVoiceStrip(selectedVoice: $selectedEditorialVoice, accent: MeekerTheme.amber)
+                        } else {
+                            CreatorOptionsRouterView(
+                                selectedKind: selectedKind,
+                                activeTheme: activeTheme,
+                                hostVoiceName: activeVoiceName,
+                                selectedReportStyle: $selectedReportStyle,
+                                selectedEditorialVoice: $selectedEditorialVoice,
+                                selectedLength: $selectedLength,
+                                selectedVideoMode: $selectedVideoMode,
+                                selectedVideoAspect: $selectedVideoAspect,
+                                selectedVideoNarration: $selectedVideoNarration,
+                                videoBurnCaptions: $videoBurnCaptions,
+                                selectedAudioFormat: $selectedAudioFormat,
+                                selectedPodcastStyle: $selectedPodcastStyle,
+                                selectedInfographicOrientation: $selectedInfographicOrientation,
+                                selectedSlidesDeckMode: $selectedSlidesDeckMode,
+                                selectedSlidesTargetCount: $selectedSlidesTargetCount,
+                                customInstructions: $customInstructions,
+                                onOpenThemePicker: {
+                                    showThemePicker = true
+                                }
+                            )
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 14)
@@ -312,9 +313,21 @@ struct ArtifactCreatorSheet: View {
                 }
             }
             .background(MeekerTheme.groupedBackground)
-            .navigationTitle("Create Artifact")
+            .navigationTitle(selectedKind.projectLabel)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Picker("Format", selection: $selectedKind) {
+                            ForEach(PeerArtifactKind.allCases) { kind in
+                                Label(kind.projectLabel, systemImage: kind.iconName).tag(kind)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                    }
+                    .accessibilityLabel("Change format")
+                }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
                         onDismiss()
@@ -327,9 +340,21 @@ struct ArtifactCreatorSheet: View {
                     kind: selectedKind,
                     existingCount: existingCount,
                     onSubmit: {
-                        submitSelectedArtifact(snapshot: snapshot)
+                        if selectedKind == .audio && existingCount > 0 {
+                            confirmReplace = true
+                        } else {
+                            submitSelectedArtifact(snapshot: snapshot)
+                        }
                     }
                 )
+                .disabled(model == nil || waitingForSources || (selectedKind == .googleSheet && existingCount > 0 &&
+                    customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).count < 3))
+            }
+            .alert("Replace the current audio?", isPresented: $confirmReplace) {
+                Button("Cancel", role: .cancel) {}
+                Button("Replace audio", role: .destructive) { submitSelectedArtifact(snapshot: snapshot) }
+            } message: {
+                Text("This project keeps one recording. Share or save a copy first if you want to keep the current audio.")
             }
             .sheet(isPresented: $showThemePicker) {
                 VisualThemePickerSheet(
@@ -346,6 +371,14 @@ struct ArtifactCreatorSheet: View {
         }
     }
 
+    private var existingWorkNotice: String {
+        switch selectedKind {
+        case .audio: "A new recording replaces the current audio."
+        case .googleSheet: "Describe a change below to update this workbook in place."
+        default: "This creates a new version. Earlier versions stay in Studio."
+        }
+    }
+
     @inline(never)
     private func bootstrapDefaultsIfNeeded(from snapshot: ArtifactCreatorSnapshot) {
         guard !didBootstrapDefaults else { return }
@@ -356,7 +389,13 @@ struct ArtifactCreatorSheet: View {
         selectedVideoAspect = snapshot.defaultVideoAspect
         selectedVideoNarration = snapshot.defaultVideoNarration
         videoBurnCaptions = snapshot.defaultVideoBurnCaptions
-        selectedAudioFormat = snapshot.defaultAudioFormat
+        if initialKind == .audio && customInstructions.localizedCaseInsensitiveContains("podcast") {
+            selectedAudioFormat = .podcast
+        } else if initialKind == .audio && customInstructions.localizedCaseInsensitiveContains("audiobook") {
+            selectedAudioFormat = .audiobook
+        } else {
+            selectedAudioFormat = snapshot.defaultAudioFormat
+        }
         selectedPodcastStyle = snapshot.defaultPodcastStyle
         selectedInfographicOrientation = snapshot.defaultInfographicOrientation
         selectedSlidesDeckMode = snapshot.defaultSlidesDeckMode
@@ -392,6 +431,7 @@ struct ArtifactCreatorSheet: View {
             launchSubmissionTask(payload: payload, model: activeModel, reportId: snapshot.reportId)
         }
 
+        onSubmitted()
         onDismiss()
         dismiss()
     }
@@ -480,6 +520,11 @@ struct ArtifactCreatorSheet: View {
         if let idx = model.whitePaperReports.index(forKey: reportId) {
             let live = model.whitePaperReports.values[idx]
             await dispatchSubmissionWithReport(payload, model: model, report: live)
+        } else if payload.kind == .whitePaper,
+                  let item = model.actionItems.first(where: { $0.id == fallbackReport.actionItemId }),
+                  item.whitePaperId == nil {
+            // A brief without a saved report has no variant endpoint yet.
+            await model.upgradeToWhitePaper(item, style: payload.reportStyle, editorialVoice: payload.editorialVoice)
         } else {
             await dispatchSubmissionWithReport(payload, model: model, report: fallbackReport)
         }
@@ -600,150 +645,7 @@ struct ArtifactCreatorSheet: View {
     }
 }
 
-// MARK: - 8 Equal Peer Format Switcher Strip
-
-private struct CreatorFormatSwitcherStrip: View {
-    @Binding var selectedKind: PeerArtifactKind
-    let countsByKind: [PeerArtifactKind: Int]
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(PeerArtifactKind.allCases) { kind in
-                        CreatorFormatPill(
-                            kind: kind,
-                            count: countsByKind[kind] ?? 0,
-                            isSelected: selectedKind == kind
-                        ) {
-                            MeekerHaptics.lightTap()
-                            withAnimation(.snappy(duration: 0.22)) {
-                                selectedKind = kind
-                            }
-                        }
-                        .id(kind)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 2)
-            }
-            .onAppear {
-                proxy.scrollTo(selectedKind, anchor: .center)
-            }
-            .onChange(of: selectedKind) { _, newValue in
-                withAnimation(.snappy(duration: 0.22)) {
-                    proxy.scrollTo(newValue, anchor: .center)
-                }
-            }
-        }
-    }
-}
-
-private struct CreatorFormatPill: View {
-    let kind: PeerArtifactKind
-    let count: Int
-    let isSelected: Bool
-    let action: () -> Void
-
-    private var accent: Color { kind.creatorAccent }
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: kind.iconName)
-                    .font(.caption.weight(.bold))
-                Text(kind.shortLabel)
-                    .font(.caption.weight(.bold))
-                    .lineLimit(1)
-
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            isSelected ? Color.white.opacity(0.24) : accent.opacity(0.16),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(isSelected ? Color.white : accent)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8.5)
-            .background(
-                isSelected ? accent : MeekerTheme.cardBackground,
-                in: Capsule()
-            )
-            .foregroundStyle(isSelected ? Color.white : Color.primary)
-            .overlay(
-                Capsule()
-                    .stroke(
-                        isSelected ? accent : Color.primary.opacity(0.10),
-                        lineWidth: isSelected ? 1.2 : 0.9
-                    )
-            )
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(kind.displayName)\(count > 0 ? ", \(count) existing" : "")")
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-// MARK: - Format Context Subtitle Header
-
-private struct CreatorFormatContextHeader: View {
-    let kind: PeerArtifactKind
-    let existingCount: Int
-
-    private var accent: Color { kind.creatorAccent }
-
-    private var statusLine: String {
-        if existingCount == 0 {
-            return "First \(kind.displayName) for this project"
-        }
-        if kind.supportsMultipleVariants {
-            let word = existingCount == 1 ? "variant" : "variants"
-            return "\(existingCount) existing \(word) · creating another keeps all prior ones"
-        }
-        return "\(existingCount) existing · re-render with updated settings or focus"
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 11) {
-            Image(systemName: kind.iconName)
-                .font(.title3.weight(.bold))
-                .foregroundStyle(accent)
-                .frame(width: 38, height: 38)
-                .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(kind.displayName)
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.primary)
-                Text(kind.summaryDescription)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(statusLine)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(accent)
-                    .padding(.top, 1)
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(accent.opacity(0.24), lineWidth: 1)
-        )
-    }
-}
-
-// MARK: - Format Options Router (Decomposed Subviews)
+// MARK: - Format settings
 
 private struct CreatorOptionsRouterView: View {
     let selectedKind: PeerArtifactKind
@@ -882,7 +784,7 @@ private struct CreatorReportStyleStrip: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text(title)
-                    .font(.caption.weight(.bold))
+                    .font(.headline)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text(selectedStyle.displayName)
@@ -947,7 +849,7 @@ private struct CreatorEditorialVoiceStrip: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("Editorial Voice")
+                Text("Editorial voice")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1004,7 +906,7 @@ private struct CreatorWhitePaperLengthCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text("Target Depth & Length")
+            Text("Length")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.secondary)
 
@@ -1068,7 +970,7 @@ private struct VideoCreatorOptionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 9) {
-                Text("Production Mode")
+                Text("Video style")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
 
@@ -1124,10 +1026,10 @@ private struct VideoCreatorOptionsView: View {
 
                 Toggle(isOn: $burnCaptions) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Burn-in Captions")
+                        Text("Include captions")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                        Text("Embed clean kinetic subtitles directly into video frames")
+                        Text("Captions stay visible during playback.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1177,7 +1079,7 @@ private struct ParallaxStoryCreatorOptionsView: View {
                     color: accent
                 )
 
-                Text("Each chapter composes foreground, midground, and atmospheric backdrop PNGs with true alpha cutouts for smooth scroll & gyroscope depth playback offline or via Web Reader.")
+                Text("Scroll or tilt your iPhone to explore each chapter. Download the story for offline viewing.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1205,7 +1107,7 @@ private struct AudioCreatorOptionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Audio Format")
+                Text("Format")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
 
@@ -1236,7 +1138,7 @@ private struct AudioCreatorOptionsView: View {
 
             if selectedFormat == .podcast {
                 VStack(alignment: .leading, spacing: 9) {
-                    Text("Podcast Conversation Style")
+                    Text("Podcast style")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
 
@@ -1299,7 +1201,7 @@ private struct InfographicCreatorOptionsView: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Poster Orientation")
+                    Text("Orientation")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1363,135 +1265,52 @@ private struct InfographicCreatorOptionsView: View {
 
 // MARK: - 6. Google Slides Options
 
-private struct SlidesCreatorOptionsView: View {
+struct SlidesCreatorOptionsView: View {
     @Binding var selectedDeckMode: SlideDeckMode
     @Binding var selectedSlideCount: Int?
     @Binding var instructions: String
     let activeTheme: VisualThemePreset
     let onOpenThemePicker: () -> Void
 
-    private var accent: Color { PeerArtifactKind.slides.creatorAccent }
-    private let slideCountChoices: [Int?] = [nil, 6, 8, 10, 12, 15]
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    Text("Deck Mode")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(selectedDeckMode.slideRangeLabel)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(accent)
-                }
-
-                LazyVGrid(
-                    columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
-                    spacing: 8
-                ) {
-                    ForEach(SlideDeckMode.allCases) { mode in
-                        let isSelected = selectedDeckMode == mode
-                        Button {
-                            MeekerHaptics.lightTap()
-                            selectedDeckMode = mode
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: mode.iconName)
-                                    .font(.caption.weight(.bold))
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(mode.shortName)
-                                        .font(.caption.weight(.bold))
-                                        .lineLimit(1)
-                                    Text(mode.displayName)
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 9)
-                            .frame(maxWidth: .infinity)
-                            .background(
-                                isSelected ? accent.opacity(0.15) : Color.primary.opacity(0.035),
-                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .stroke(isSelected ? accent.opacity(0.5) : Color.primary.opacity(0.08), lineWidth: 1)
-                            )
-                            .foregroundStyle(isSelected ? accent : .primary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-            CreatorThemePickerCard(
-                theme: activeTheme,
-                accent: accent,
-                onOpenThemePicker: onOpenThemePicker
-            )
-
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    Text("Target Slide Count")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(selectedSlideCount.map { "\($0) slides" } ?? "Auto")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(accent)
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(slideCountChoices, id: \.self) { count in
-                            let isSelected = selectedSlideCount == count
-                            Button {
-                                MeekerHaptics.lightTap()
-                                selectedSlideCount = count
-                            } label: {
-                                Text(count.map { "\($0)" } ?? "Auto")
-                                    .font(.caption.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        isSelected ? accent.opacity(0.16) : Color.primary.opacity(0.04),
-                                        in: Capsule()
-                                    )
-                                    .overlay(
-                                        Capsule()
-                                            .stroke(isSelected ? accent.opacity(0.5) : Color.primary.opacity(0.08), lineWidth: 1)
-                                    )
-                                    .foregroundStyle(isSelected ? accent : .primary)
-                            }
-                            .buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(spacing: 12) {
+                LabeledContent("Mode") {
+                    Picker("Mode", selection: $selectedDeckMode) {
+                        ForEach(SlideDeckMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
                         }
                     }
+                    .labelsHidden()
                 }
-
-                PillBadge(
-                    "Native transparent cutouts + SVG charts · 100% editable",
-                    systemImage: "rectangle.stack.fill",
-                    color: accent
-                )
+                Divider()
+                LabeledContent("Slide count") {
+                    Picker("Slide count", selection: $selectedSlideCount) {
+                        Text("Auto").tag(Int?.none)
+                        ForEach(5...30, id: \.self) { count in
+                            Text("\(count)").tag(Optional(count))
+                        }
+                    }
+                    .labelsHidden()
+                }
+                Divider()
+                LabeledContent("Theme") {
+                    VisualThemeSwatchChip(theme: activeTheme, action: onOpenThemePicker)
+                }
             }
-            .padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .padding(16)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16))
 
             CreatorInstructionsCard(
-                title: "Deck Instructions (Optional)",
-                placeholder: "e.g. Tailor for C-suite board review, add competitive matrix slide...",
+                title: "Directions",
+                placeholder: "Who is this for? What should stand out?",
                 text: $instructions,
-                accent: accent
+                accent: MeekerTheme.amber
             )
+            Label("Saved to your Google Drive", systemImage: "externaldrive")
+                .font(.subheadline).foregroundStyle(.secondary).padding(.horizontal, 4)
         }
+        .tint(MeekerTheme.amber)
     }
 }
 
@@ -1523,7 +1342,7 @@ private struct GoogleDocCreatorOptionsView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(accent)
                     .padding(.top, 2)
-                Text("Exports a styled native Google Doc directly to your Google Drive with embedded vector charts and visuals.")
+                Text("Saved in Google Drive with the figures and style you selected.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1555,7 +1374,7 @@ private struct GoogleSheetCreatorOptionsView: View {
                     color: accent
                 )
 
-                Text("Structures verified figures, comparisons, and KPI models into clean multi-tab Google Sheets with live SUM/AVERAGE/growth formulas in your Drive.")
+                Text("Organize figures and comparisons into a Google Sheets workbook in your Drive.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1569,7 +1388,7 @@ private struct GoogleSheetCreatorOptionsView: View {
             )
 
             CreatorInstructionsCard(
-                title: "Focus Instructions (Optional)",
+                title: "Directions",
                 placeholder: "e.g. Compare unit economics across top 5 vendors with 2027 forecast tab...",
                 text: $instructions,
                 accent: accent
@@ -1588,7 +1407,7 @@ private struct CreatorThemePickerCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Visual Theme")
+                Text("Theme")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1620,7 +1439,7 @@ private struct CreatorInstructionsCard: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(title)
-                    .font(.caption.weight(.bold))
+                    .font(.headline)
                     .foregroundStyle(.secondary)
                 Spacer()
                 if !text.isEmpty {
@@ -1636,6 +1455,7 @@ private struct CreatorInstructionsCard: View {
             TextField(placeholder, text: $text, axis: .vertical)
                 .font(.subheadline)
                 .lineLimit(2...4)
+                .meekerPaste()
                 .padding(10)
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .overlay(
@@ -1659,10 +1479,10 @@ private struct CreatorBottomCTABar: View {
     private var accent: Color { kind.creatorAccent }
 
     private var buttonLabel: String {
-        if existingCount > 0 || kind.supportsMultipleVariants {
-            return "Render \(kind.displayName) Variant →"
-        }
-        return "Render \(kind.displayName) →"
+        if kind == .audio && existingCount > 0 { return "Replace audio" }
+        if kind == .googleSheet && existingCount > 0 { return "Update spreadsheet" }
+        if kind == .googleDoc { return "Save to Google Docs" }
+        return "Create \(kind.projectLabel.lowercased())"
     }
 
     var body: some View {
@@ -1681,7 +1501,6 @@ private struct CreatorBottomCTABar: View {
                 .padding(.vertical, 14)
                 .background(accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .foregroundStyle(.white)
-                .shadow(color: accent.opacity(0.28), radius: 8, y: 3)
             }
             .buttonStyle(.plain)
             .padding(.horizontal, 16)

@@ -5,707 +5,575 @@ import UIKit
 
 struct CaptureView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
     @Bindable var model: MeekerAppModel
     @State private var editingItem: ActionItem?
-    @State private var showFlaggedWordSheet = false
+    @State private var scheduling: ActionItem?
     @State private var showProofreadDiffs = false
-    @State private var isApprovingSessionItems = false
     @State private var exportedPDFURL: URL?
     @State private var showingLiveCompanion = false
     @State private var showingMeetingMode = false
+    private enum CaptureTool { case meeting, options, compose, source(ImportSourceSheet.Start) }
+    @State private var nextTool: CaptureTool?
+    @State private var sourceStart = ImportSourceSheet.Start.link
+    @State private var importing = false
+    @State private var importedProject: ActionItem?
+    @State private var editingTranscript = false
+    @State private var corrections = ""
+    @State private var showingOptions = false
+    @State private var showingTools = false
+    @State private var showingMicHelp = false
+    @State private var requestingMic = false
+    @State private var selectingExchange: Int?
+    @State private var selection: Set<String> = []
+    @State private var lastDismissed: ActionItem?
+    @State private var approving = false
     @FocusState private var editorFocused: Bool
 
-    private let samplePrompts = [
-        "Remind me to renew my passport by Friday, schedule dentist tomorrow at 3pm, and look up best matcha in Kyoto",
-        "Add team roadmap review Thursday from 2pm to 3pm on my calendar and remind me to email Sarah the deck before noon",
-        "I need to water the plants today, book flights for next weekend, and find out how long the ferry to Bainbridge takes",
-    ]
-
-    private var flaggedTokens: [WordToken] {
-        (model.proofResult?.words ?? []).filter(\.isFlagged)
+    private var recording: Bool { model.speech.isRecording }
+    private var processing: Bool { model.busyTranscribingAudio || model.isFinalizingRecording || model.busyProof || model.busyPlan || model.busySummary }
+    private var busy: Bool { requestingMic || recording || processing || approving }
+    private var hasText: Bool { !model.transcript.isEmpty || !model.activeSessionItems.isEmpty }
+    private var draft: String { model.captureDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var exchanges: [CaptureExchange] {
+        CaptureExchange.group(text: model.transcript, actions: model.activeSessionItems, answered: Set(model.captureAnswers.keys))
     }
 
-    private var appliedCorrections: [TranscriptCorrection] {
-        model.proofResult?.meaningfulCorrections ?? []
+    private var proposals: [ActionItem] {
+        guard let selectingExchange else { return [] }
+        return exchanges.first { $0.id == selectingExchange }?.items.filter(\.canApproveInConversation) ?? []
     }
+    private var flaggedTokens: [WordToken] { (model.proofResult?.words ?? []).filter(\.isFlagged) }
+    private var appliedCorrections: [TranscriptCorrection] { model.proofResult?.meaningfulCorrections ?? [] }
 
     var body: some View {
         NavigationStack {
-            DuoSplitContainer(
-                primaryRatio: 0.43,
-                minSplitWidth: 620,
-                supportsTabletopFlip: true,
-                spacing: 14
-            ) {
-                duoAudioStudioPane
-            } secondary: {
-                duoTranscriptAndActionsPane
-            } compact: {
-                compactCaptureScroll
-            }
-            .background(MeekerTheme.groupedBackground)
-            .navigationTitle("Meeker")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        ForEach(AutonomyMode.allCases) { mode in
-                            Button {
-                                model.updatePreferences { $0.autonomyMode = mode }
-                            } label: {
-                                Label(mode.displayName, systemImage: mode.iconName)
-                            }
-                        }
-                    } label: {
-                        PillBadge(
-                            model.preferences.autonomyMode.displayName,
-                            systemImage: model.preferences.autonomyMode.iconName,
-                            color: MeekerTheme.amber
-                        )
+            VStack(spacing: 0) {
+                header
+                Divider().padding(.horizontal, 16)
+                DuoSplitContainer(primaryRatio: 0.42, minSplitWidth: 650, supportsTabletopFlip: true, spacing: 16) {
+                    voicePanel
+                } secondary: {
+                    VStack(spacing: 10) {
+                        if hasText { thread } else { Spacer() }
+                        footer
                     }
-                }
-
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if !model.transcript.isEmpty {
-                        Button {
-                            model.archiveAndStartNewSession()
-                        } label: {
-                            Label("New", systemImage: "plus")
-                                .labelStyle(.titleAndIcon)
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .accessibilityLabel("Archive and start new session")
-
-                        Menu {
-                            Button {
-                                let title = model.sessions.first(where: { $0.id == model.activeSessionId })?.title ?? "Voice Capture"
-                                if let url = try? ResearchPDFExporter.exportSessionPDF(
-                                    title: title,
-                                    transcript: model.transcript,
-                                    liveSummary: model.liveSummary,
-                                    ideasSummary: model.ideasSummary,
-                                    actionItems: model.activeSessionItems,
-                                    compaction: model.compaction,
-                                    style: model.preferences.reportStyle
-                                ) {
-                                    MeekerHaptics.actionApproved()
-                                    exportedPDFURL = url
-                                }
-                            } label: {
-                                Label("Export Session PDF", systemImage: "doc.richtext")
-                            }
-
-                            ShareLink(item: model.activeSessionMarkdown) {
-                                Label("Share Markdown", systemImage: "square.and.arrow.up")
-                            }
-
-                            Button {
-                                Task { await model.saveNotesToDrive() }
-                            } label: {
-                                Label(
-                                    model.isSavingDrive ? "Saving to Google Drive..." : "Save to Google Drive",
-                                    systemImage: model.isSavingDrive ? "icloud.and.arrow.up.fill" : "icloud.and.arrow.up"
-                                )
-                            }
-                            .disabled(model.isSavingDrive)
-
-                            Divider()
-
-                            Button(role: .destructive) {
-                                model.clearCurrentCapture()
-                            } label: {
-                                Label("Clear Capture", systemImage: "trash")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                        .accessibilityLabel("Session actions")
+                } compact: {
+                    VStack(spacing: 8) {
+                        if recording || !hasText { voicePanel } else { thread }
+                        footer
                     }
-                }
-
-                ToolbarItemGroup(placement: .keyboard) {
-                    if !model.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button {
-                            editorFocused = false
-                            Task { await model.runPipelineNow(forcePlan: true) }
-                        } label: {
-                            Label("Analyze", systemImage: "sparkles")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .tint(MeekerTheme.amber)
-                    }
-                    Spacer()
-                    Button("Done") {
-                        editorFocused = false
-                    }
-                    .fontWeight(.semibold)
                 }
             }
+            .background(MeekerTheme.canvas.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(item: $editingItem) { item in
-                EditActionSheet(item: item, onSave: { edited in
-                    model.saveEditedAction(edited)
-                }, onDelete: {
-                    model.dismissAction(item)
-                })
+                EditActionSheet(item: item, onSave: model.saveEditedAction)
             }
-            .fullScreenCover(isPresented: $showingLiveCompanion) {
-                LiveCompanionSheet(model: model)
+            .sheet(item: $scheduling) { item in
+                ScheduleProposal(model: model, item: item)
             }
-            .sheet(isPresented: $showingMeetingMode) {
-                MeetingModeSheet(model: model)
+            .sheet(isPresented: $showingTools, onDismiss: openSelectedTool) { tools }
+            .sheet(isPresented: $editingTranscript) { transcriptEditor }
+            .sheet(isPresented: $showingOptions) { conversationOptions }
+            .sheet(isPresented: $showingMeetingMode) { MeetingModeSheet(model: model) }
+            .fullScreenCover(isPresented: $showingLiveCompanion) { LiveCompanionSheet(model: model) }
+            .sheet(isPresented: $importing, onDismiss: {
+                if let item = importedProject {
+                    importedProject = nil
+                    model.openProject(item)
+                }
+            }) {
+                ImportSourceSheet(model: model, start: sourceStart, onImportedNewItem: { importedProject = $0 })
             }
+            .sheet(isPresented: $showingMicHelp) { microphoneHelp }
             .quickLookPreview($exportedPDFURL)
-        }
-    }
-
-    private var compactCaptureScroll: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                if !model.speech.isRecording && model.transcript.isEmpty {
-                    GuestSyncBanner(model: model)
-                }
-                voiceOrbHero
-                if let undoSnap = model.undoableCapture {
-                    undoClearBanner(undoSnap)
-                }
-                transcriptCard
-                if !appliedCorrections.isEmpty {
-                    proofreadCorrectionsBar
-                }
-                if !flaggedTokens.isEmpty {
-                    flaggedWordsBar
-                }
-                if !model.liveSummary.isEmpty || model.busySummary {
-                    notesCard
-                }
-                if !model.ideasSummary.isEmpty {
-                    mainIdeasCard
-                }
-                extractedActionsSection
+            .onChange(of: model.activeSessionId) {
+                selection = []
+                selectingExchange = nil
+                lastDismissed = nil
+                editorFocused = false
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 32)
+            .onChange(of: model.selectedTab) { editorFocused = false }
         }
     }
 
-    // MARK: - iPhone Duo Wide / Landscape Two-Pane Studio
-
-    /// Left pane on unfolded iPhone Duo: Voice Capture Orb, dedicated live stereo audio signal meter,
-    /// ADK status badges, Live Companion launch pill, and compact structured takeaways below.
-    private var duoAudioStudioPane: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                duoVoiceStudioCard
-                if !model.ideasSummary.isEmpty {
-                    mainIdeasCard
-                }
-                if !model.liveSummary.isEmpty || model.busySummary {
-                    notesCard
-                }
-            }
-            .padding(.leading, 16)
-            .padding(.trailing, 8)
-            .padding(.top, 8)
-            .padding(.bottom, 28)
-        }
-    }
-
-    /// Right pane on unfolded iPhone Duo: Full-height Stream of Thoughts editor + AI proofread diffs
-    /// + Extracted Actions live underneath so you speak, verify text, and approve without scrolling away.
-    private var duoTranscriptAndActionsPane: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                if !model.speech.isRecording && model.transcript.isEmpty {
-                    GuestSyncBanner(model: model)
-                }
-                if let undoSnap = model.undoableCapture {
-                    undoClearBanner(undoSnap)
-                }
-                transcriptCard(minEditorHeight: 156)
-                if !appliedCorrections.isEmpty {
-                    proofreadCorrectionsBar
-                }
-                if !flaggedTokens.isEmpty {
-                    flaggedWordsBar
-                }
-                extractedActionsSection
-            }
-            .padding(.leading, 8)
-            .padding(.trailing, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 32)
-        }
-    }
-
-    private var duoVoiceStudioCard: some View {
-        VStack(spacing: 14) {
-            statusStrip
-
-            ZStack {
-                if model.speech.isRecording {
-                    Circle()
-                        .fill(MeekerTheme.amber.opacity(0.16))
-                        .frame(
-                            width: 128 + (reduceMotion ? 10 : CGFloat(model.speech.audioLevel * 48)),
-                            height: 128 + (reduceMotion ? 10 : CGFloat(model.speech.audioLevel * 48))
-                        )
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: model.speech.audioLevel)
-                    Circle()
-                        .stroke(MeekerTheme.amber.opacity(0.38), lineWidth: 2)
-                        .frame(
-                            width: 114 + (reduceMotion ? 6 : CGFloat(model.speech.audioLevel * 24)),
-                            height: 114 + (reduceMotion ? 6 : CGFloat(model.speech.audioLevel * 24))
-                        )
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: model.speech.audioLevel)
+    private var header: some View {
+        HStack {
+            Button {
+                if !hasText && draft.isEmpty {
+                    editorFocused = true
                 } else {
-                    Circle()
-                        .stroke(MeekerTheme.amber.opacity(0.14), lineWidth: 1.5)
-                        .frame(width: 116, height: 116)
+                    model.archiveAndStartNewSession()
                 }
-
-                Button {
-                    editorFocused = false
-                    Task { await model.toggleRecording() }
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(model.speech.isRecording ? AnyShapeStyle(MeekerTheme.coral) : AnyShapeStyle(MeekerTheme.orbGradient))
-                            .frame(width: 94, height: 94)
-                            .shadow(color: (model.speech.isRecording ? MeekerTheme.coral : MeekerTheme.amber).opacity(0.38), radius: 16, y: 7)
-
-                        Image(systemName: model.speech.isRecording ? "stop.fill" : "mic.fill")
-                            .font(.system(size: 34, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(model.speech.isRecording ? "Stop voice recording" : "Start voice capture")
-                .accessibilityHint(model.speech.isRecording ? "Stops listening and analyzes your captured thoughts." : "Starts microphone capture to transcribe and extract tasks, events, and research.")
+            } label: {
+                Image(systemName: "square.and.pencil").font(.title3)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
-            .frame(height: 138)
-
-            VStack(spacing: 4) {
-                Text(
-                    model.busyTranscribingAudio ? "Transcribing with Gemini..."
-                        : model.speech.isRecording ? "Listening — tap Stop when done"
-                        : "Tap to speak your brain dump"
-                )
-                .font(.headline)
-                .multilineTextAlignment(.center)
-                Text(model.speech.statusMessage ?? "Meeker transcribes, summarizes, and turns ideas into events, tasks & answers.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 8)
-            }
-
-            DuoAudioSignalMeter(
-                isRecording: model.speech.isRecording,
-                isBusyTranscribing: model.busyTranscribingAudio,
-                audioLevel: model.speech.audioLevel,
-                waveformSamples: model.speech.waveformSamples,
-                sampleRateHz: model.speech.sampleRateHz,
-                receivedBuffers: model.speech.receivedAudioBuffers,
-                recordingStartDate: model.speech.recordingStartDate
-            )
-
-            if model.pendingRetryAudioURL != nil && !model.busyTranscribingAudio {
-                HStack(spacing: 10) {
-                    Button {
-                        Task { await model.retryPendingAudioTranscription() }
-                    } label: {
-                        Label("Retry Cloud Transcription", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(MeekerTheme.amber, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button("Discard") {
-                        model.discardPendingRetryAudio()
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                }
-            }
-
-            if !model.speech.isRecording && !model.busyTranscribingAudio {
-                VStack(spacing: 8) {
-                    Button {
-                        editorFocused = false
-                        MeekerHaptics.lightTap()
-                        showingLiveCompanion = true
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: "waveform.and.mic")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(MeekerTheme.warmGold)
-                            Text("Talk Live with Meeker")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
-                            Text("Live")
-                                .font(.system(size: 10, weight: .bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.white.opacity(0.16), in: Capsule())
-                                .foregroundStyle(MeekerTheme.warmGold)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(MeekerTheme.heroGradient, in: Capsule())
-                        .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Start hands-free Gemini 4 Live Companion conversation")
-
-                    Button {
-                        editorFocused = false
-                        MeekerHaptics.lightTap()
-                        showingMeetingMode = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "person.2.wave.2.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(MeekerTheme.cobalt)
-                            Text("Live Meeting Mode")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text("Diarized")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(MeekerTheme.cobalt.opacity(0.12), in: Capsule())
-                                .foregroundStyle(MeekerTheme.cobalt)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color.primary.opacity(0.05), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Start diarized Live Meeting Mode")
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(16)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    private var statusStrip: some View {
-        HStack(spacing: 8) {
-            PillBadge(
-                model.cloudReachable ? "Cloud ADK Live" : "Local Offline Engine",
-                systemImage: model.cloudReachable ? "cloud.fill" : "iphone",
-                color: model.cloudReachable ? MeekerTheme.sage : .secondary
-            )
-            if let comp = model.compaction, comp.ratioPercent > 0 {
-                PillBadge("-\(Int(comp.ratioPercent))% tokens", systemImage: "arrow.down.right.and.arrow.up.left", color: MeekerTheme.cobalt)
-            }
+            .accessibilityLabel("New conversation")
+            .disabled(busy || model.pendingRetryAudioURL != nil)
             Spacer()
-            if model.busyTranscribingAudio || model.busyProof || model.busySummary || model.busyPlan {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text(
-                        model.busyTranscribingAudio ? "Transcribing"
-                            : model.busyProof ? "Proofing"
-                            : model.busyPlan ? "Planning"
-                            : "Summarizing"
-                    )
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+            Button {
+                editorFocused = false
+                showingOptions = true
+            } label: {
+                Text("Meeker").font(.headline).frame(minHeight: 44)
+            }
+            .accessibilityHint("Conversation options")
+            .disabled(busy)
+            Spacer()
+            Button {
+                editorFocused = false
+                model.showSettings = true
+            } label: {
+                AccountAvatar(model: model, size: 38)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .disabled(recording)
+            .accessibilityLabel("Account and settings")
+            .accessibilityIdentifier("capture.settings")
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+    }
+
+    private var voicePanel: some View {
+        GeometryReader { proxy in
+            let size = min(172, proxy.size.width * 0.44, max(66, proxy.size.height * 0.33))
+            ScrollView {
+                VStack(spacing: 0) {
+                    if recording {
+                        recordingPanel(size: size)
+                    } else if processing && !hasText {
+                        VoiceOrb(diameter: 82)
+                        ProgressView(model.busyTranscribingAudio ? "Transcribing…" : "Listening back…")
+                            .padding(.top, 20)
+                    } else {
+                        Button(action: record) {
+                            VStack(spacing: 10) {
+                                VoiceOrb(diameter: size).padding(.bottom, 25)
+                                Text(hasText ? "Add a thought" : "What’s on your mind?")
+                                    .font(.title.bold()).multilineTextAlignment(.center)
+                                Text("Tap to speak").font(.body).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Start voice capture")
+                        .accessibilityIdentifier("capture.orb")
+                        .disabled(busy || model.pendingRetryAudioURL != nil)
+                    }
                 }
+                .padding(.horizontal, 18)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.interactively)
+        }
+    }
+
+    private func recordingPanel(size: CGFloat) -> some View {
+        VStack(spacing: 18) {
+            VoiceOrb(diameter: model.transcript.count > 36 ? 76 : size, level: model.speech.audioLevel)
+            if model.transcript.count <= 36 {
+                Text("Listening…").font(.title.bold())
+            }
+            if !model.transcript.isEmpty {
+                Text(String(model.transcript.suffix(190)))
+                    .font(model.transcript.count > 36 ? .title2.weight(.semibold) : .body)
+                    .multilineTextAlignment(.center)
+            } else if let message = model.speech.statusMessage, model.speech.lastError != nil {
+                Text(message).font(.subheadline).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 4) {
+                ForEach(Array(model.speech.waveformSamples.enumerated()), id: \.offset) { _, sample in
+                    Capsule().fill(MeekerTheme.amber).frame(width: 3, height: 3 + min(1, abs(sample)) * 33)
+                }
+            }
+            .frame(height: 36)
+            .accessibilityHidden(true)
+            if let start = model.speech.recordingStartDate {
+                Text(start, style: .timer).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Button(action: record) {
+                Image(systemName: "stop.fill").font(.title2).foregroundStyle(.white)
+                    .frame(width: 62, height: 62).background(MeekerTheme.amber, in: Circle())
+            }
+            .accessibilityLabel("Stop recording")
+            Button("Cancel", role: .cancel) { model.cancelCurrentRecording() }
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical)
+    }
+
+    private var footer: some View {
+        VStack(spacing: 10) {
+            if let snap = model.undoableCapture, !recording { undoClearBanner(snap) }
+            if model.pendingRetryAudioURL != nil && !model.busyTranscribingAudio {
+                VStack(spacing: 8) {
+                    Label("Transcription failed", systemImage: "waveform.badge.exclamationmark").font(.headline)
+                    Text("Your recording is still here.").foregroundStyle(.secondary)
+                    HStack {
+                        Button("Retry transcription") { Task { await model.retryPendingAudioTranscription() } }
+                        Spacer()
+                        Button("Discard audio", role: .destructive) { model.discardPendingRetryAudio() }
+                    }
+                }.font(.subheadline).padding(14).background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 18))
+            } else if !hasText && !recording && !editorFocused {
+                GuestSyncBanner(model: model)
+            }
+            composer.disabled(recording || requestingMic)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 14)
+    }
+
+    private var composer: some View {
+        HStack(alignment: .bottom, spacing: 12) {
+            HStack(alignment: .bottom, spacing: 2) {
+                Button {
+                    editorFocused = false
+                    showingTools = true
+                } label: {
+                    Image(systemName: "plus").font(.body.weight(.medium))
+                        .frame(width: 30, height: 30).background(MeekerTheme.field, in: Circle())
+                        .frame(width: 44, height: 48).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Add to conversation")
+                Divider().frame(height: 18).padding(.bottom, 15).padding(.trailing, 7)
+                TextField("Message Meeker", text: $model.captureDraft, axis: .vertical)
+                    .lineLimit(1...5).focused($editorFocused).padding(.vertical, 13)
+                    .accessibilityIdentifier("capture.composer")
+                    .meekerPaste()
+                Button(action: record) {
+                    Image(systemName: "mic.fill").font(.title3)
+                        .frame(width: 44, height: 48).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Record a thought")
+                .disabled(busy || model.pendingRetryAudioURL != nil)
+            }
+            .buttonStyle(.plain)
+            .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 25))
+            Button {
+                editorFocused = false
+                if draft.isEmpty {
+                    showingLiveCompanion = true
+                } else {
+                    let text = draft
+                    model.captureDraft = ""
+                    Task { await model.submitCaptureMessage(text) }
+                }
+            } label: {
+                Image(systemName: draft.isEmpty ? "waveform" : "arrow.up")
+                    .font(.title3.weight(.semibold)).foregroundStyle(.white)
+                    .frame(width: 48, height: 48).background(MeekerTheme.amber, in: Circle())
+            }
+            .disabled(busy)
+            .accessibilityLabel(draft.isEmpty ? "Talk live" : "Send message")
+            .accessibilityIdentifier("capture.send")
+        }
+    }
+
+    private func record() {
+        guard !requestingMic else { return }
+        editorFocused = false
+        requestingMic = true
+        Task {
+            await model.toggleRecording()
+            requestingMic = false
+            if model.speech.authorizationDenied { showingMicHelp = true }
+            else if let error = model.speech.lastError, !model.speech.isRecording && !hasText {
+                model.showToast(error)
             }
         }
     }
 
-    private var voiceOrbHero: some View {
-        VStack(spacing: 12) {
-            statusStrip
-
-            ZStack {
-                if model.speech.isRecording {
-                    Circle()
-                        .fill(MeekerTheme.amber.opacity(0.16))
-                        .frame(
-                            width: 112 + (reduceMotion ? 10 : CGFloat(model.speech.audioLevel * 44)),
-                            height: 112 + (reduceMotion ? 10 : CGFloat(model.speech.audioLevel * 44))
-                        )
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: model.speech.audioLevel)
-                    Circle()
-                        .stroke(MeekerTheme.amber.opacity(0.35), lineWidth: 2)
-                        .frame(
-                            width: 102 + (reduceMotion ? 6 : CGFloat(model.speech.audioLevel * 22)),
-                            height: 102 + (reduceMotion ? 6 : CGFloat(model.speech.audioLevel * 22))
-                        )
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: model.speech.audioLevel)
-                }
-
-                Button {
-                    editorFocused = false
-                    Task { await model.toggleRecording() }
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(model.speech.isRecording ? AnyShapeStyle(MeekerTheme.coral) : AnyShapeStyle(MeekerTheme.orbGradient))
-                            .frame(width: 84, height: 84)
-                            .shadow(color: (model.speech.isRecording ? MeekerTheme.coral : MeekerTheme.amber).opacity(0.35), radius: 14, y: 6)
-
-                        Image(systemName: model.speech.isRecording ? "stop.fill" : "mic.fill")
-                            .font(.system(size: 30, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(model.speech.isRecording ? "Stop voice recording" : "Start voice capture")
-                .accessibilityHint(model.speech.isRecording ? "Stops listening and analyzes your captured thoughts." : "Starts microphone capture to transcribe and extract tasks, events, and research.")
-            }
-            .frame(height: 124)
-
-            if model.speech.isRecording {
-                VStack(spacing: 8) {
-                    HStack(alignment: .center, spacing: 4) {
-                        ForEach(Array(model.speech.waveformSamples.enumerated()), id: \.offset) { _, level in
-                            Capsule()
-                                .fill(MeekerTheme.amber)
-                                .frame(width: 4, height: max(6, CGFloat(level) * 34))
-                                .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: level)
+    private var thread: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                // A correction moves an existing item into a different reply. Keep
+                // each reply's content together when SwiftUI reconciles the move.
+                let turns = exchanges
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(turns) { exchange in
+                        let selecting = selectingExchange == exchange.id
+                        if !exchange.text.isEmpty {
+                            HStack {
+                                Spacer(minLength: 42)
+                                Button {
+                                    corrections = model.transcript
+                                    editingTranscript = true
+                                } label: {
+                                    Text(exchange.text).multilineTextAlignment(.leading)
+                                        .padding(.vertical, 11).padding(.horizontal, 14)
+                                        .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 18))
+                                }
+                                .disabled(busy)
+                                .buttonStyle(.plain)
+                                .accessibilityHint("Edit transcript")
+                            }
                         }
-                    }
-                    .frame(height: 36)
-                    .accessibilityHidden(true)
-
-                    if let start = model.speech.recordingStartDate {
-                        TimelineView(.periodic(from: start, by: 1)) { ctx in
-                            let elapsed = max(0, Int(ctx.date.timeIntervalSince(start)))
-                            HStack(spacing: 10) {
-                                Text(String(format: "%02d:%02d", elapsed / 60, elapsed % 60))
-                                    .font(.caption.monospacedDigit().weight(.bold))
-                                    .foregroundStyle(MeekerTheme.coral)
-                                if model.speech.receivedAudioBuffers > 0 {
-                                    PillBadge(
-                                        "Mic Active · \(max(16, model.speech.sampleRateHz / 1000))kHz",
-                                        systemImage: "waveform",
-                                        color: MeekerTheme.sage
-                                    )
+                        HStack(alignment: exchange.items.isEmpty ? .top : .center, spacing: 9) {
+                            VoiceOrb(diameter: 30)
+                            if exchange.items.isEmpty {
+                                if let answer = model.captureAnswers[exchange.text] {
+                                    Text(answer).lineSpacing(3).textSelection(.enabled)
+                                } else if processing {
+                                    ProgressView().controlSize(.small)
+                                    Text("Thinking…").foregroundStyle(.secondary)
+                                } else {
+                                    Text(exchange.id == turns.last?.id && !model.liveSummary.isEmpty ? model.liveSummary : "Saved in Memory")
+                                        .textSelection(.enabled)
+                                }
+                            } else {
+                                Text(selecting ? "Select actions" : "Here’s what I heard.")
+                                Spacer(minLength: 0)
+                                if exchange.items.filter(\.canApproveInConversation).count > 1 {
+                                    Button(selecting ? "Cancel" : "Select") {
+                                        selection = []
+                                        selectingExchange = selecting ? nil : exchange.id
+                                    }
+                                    .font(.subheadline)
+                                    .frame(minHeight: 44)
                                 }
                             }
                         }
-                    }
-                }
-            }
-
-            if model.pendingRetryAudioURL != nil && !model.busyTranscribingAudio {
-                HStack(spacing: 10) {
-                    Button {
-                        Task { await model.retryPendingAudioTranscription() }
-                    } label: {
-                        Label("Retry Cloud Transcription", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(MeekerTheme.amber, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button("Discard") {
-                        model.discardPendingRetryAudio()
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                }
-            }
-
-            VStack(spacing: 4) {
-                Text(
-                    model.busyTranscribingAudio ? "Transcribing with Gemini..."
-                        : model.speech.isRecording ? "Listening — tap Stop when done"
-                        : "Tap to speak your brain dump"
-                )
-                    .font(.headline)
-                Text(model.speech.statusMessage ?? "Meeker transcribes, summarizes, and turns ideas into events, tasks & answers.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-            }
-
-            if !model.speech.isRecording && !model.busyTranscribingAudio {
-                HStack(spacing: 8) {
-                    Button {
-                        editorFocused = false
-                        MeekerHaptics.lightTap()
-                        showingLiveCompanion = true
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: "waveform.and.mic")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(MeekerTheme.warmGold)
-                            Text("Talk Live with Meeker")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
-                            Text("Live")
-                                .font(.system(size: 10, weight: .bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.white.opacity(0.16), in: Capsule())
-                                .foregroundStyle(MeekerTheme.warmGold)
+                        .padding(.top, 3)
+                        .id("answer.\(exchange.id)")
+                        ForEach(exchange.items, id: \.self) { item in
+                            CaptureActionRow(model: model, item: item, selecting: selecting,
+                                isSelected: selection.contains(item.id),
+                                toggle: { if !selection.insert(item.id).inserted { selection.remove(item.id) } },
+                                edit: { editingItem = item },
+                                findTime: { scheduling = item },
+                                dismiss: {
+                                    lastDismissed = item
+                                    model.dismissAction(item)
+                                })
+                                .id(item.id)
+                                .disabled(processing || approving)
+                            if exchange.items.last?.id != item.id { Divider() }
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(MeekerTheme.heroGradient, in: Capsule())
-                        .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Start hands-free Gemini 4 Live Companion conversation")
-
-                    Button {
-                        editorFocused = false
-                        MeekerHaptics.lightTap()
-                        showingMeetingMode = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "person.2.wave.2.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(MeekerTheme.cobalt)
-                            Text("Meeting")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.primary)
+                    if selectingExchange != nil {
+                        Button("Approve \(selection.count) selected") {
+                            let chosen = proposals.filter { selection.contains($0.id) }
+                            selection = []
+                            selectingExchange = nil
+                            approving = true
+                            Task {
+                                for item in chosen {
+                                    await model.approveAction(item)
+                                }
+                                approving = false
+                            }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                        .disabled(selection.isEmpty || busy)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Start diarized Live Meeting Mode")
+                    if let lastDismissed {
+                        HStack {
+                            Text("Suggestion dismissed").foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Undo") {
+                                model.duplicateAction(lastDismissed)
+                                self.lastDismissed = nil
+                            }
+                        }
+                    }
+                    if !appliedCorrections.isEmpty { proofreadCorrectionsBar }
+                    if !flaggedTokens.isEmpty { flaggedWordsBar }
+                    Color.clear.frame(height: 1).id("thread.end")
                 }
+                .padding(.horizontal, 16).padding(.vertical, 14)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: model.requestedCaptureItemID, initial: true) { _, id in
+                guard let id else { return }
+                proxy.scrollTo(id, anchor: .center)
+                model.requestedCaptureItemID = nil
+            }
+            .onChange(of: model.transcript) {
+                if !recording && model.requestedCaptureItemID == nil {
+                    withAnimation(reduceMotion ? nil : .snappy) { proxy.scrollTo("thread.end", anchor: .bottom) }
+                }
+            }
+            .onChange(of: model.captureAnswers) {
+                guard let last = exchanges.last, model.captureAnswers[last.text] != nil else { return }
+                withAnimation(reduceMotion ? nil : .snappy) {
+                    proxy.scrollTo("answer.\(last.id)", anchor: .top)
+                }
+            }
+            .onChange(of: proposals.map(\.id)) { _, ids in
+                selection.formIntersection(ids)
+                if ids.count < 2 { selectingExchange = nil }
             }
         }
-        .frame(maxWidth: .infinity)
-        .padding(16)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
-    private var transcriptCard: some View {
-        transcriptCard(minEditorHeight: 88)
+    private func choose(_ tool: CaptureTool) {
+        nextTool = tool
+        showingTools = false
     }
 
-    private func transcriptCard(minEditorHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Stream of Thoughts", systemImage: "text.bubble")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if !model.transcript.isEmpty {
-                    Button("Analyze Now") {
-                        editorFocused = false
+    private func openSelectedTool() {
+        defer { nextTool = nil }
+        switch nextTool {
+        case .meeting: showingMeetingMode = true
+        case .options: showingOptions = true
+        case .compose: editorFocused = true
+        case .source(let start):
+            sourceStart = start
+            importing = true
+        case nil: break
+        }
+    }
+
+    private var tools: some View {
+        NavigationStack {
+            List {
+                Section {
+                    NavigationLink {
+                        List(CaptureTemplate.presets) { template in
+                            Button {
+                                if !draft.isEmpty { model.captureDraft += "\n" }
+                                model.captureDraft += template.starterText
+                                choose(.compose)
+                            } label: {
+                                Label(template.title, systemImage: template.iconName)
+                            }
+                            .accessibilityHint(template.subtitle)
+                        }
+                        .navigationTitle("Templates")
+                    } label: { Label("Choose a template", systemImage: "square.stack.3d.up") }
+                    Button {
+                        choose(.meeting)
+                    } label: { Label("Start a meeting", systemImage: "video") }
+                    .disabled(busy || model.pendingRetryAudioURL != nil)
+                    Button {
+                        choose(.source(.link))
+                    } label: { Label("Attach a source", systemImage: "paperclip") }
+                    Button { choose(.source(.camera)) } label: { Label("Camera", systemImage: "camera") }
+                        .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
+                    Button { choose(.source(.library)) } label: { Label("Photo library", systemImage: "photo") }
+                }
+                Section {
+                    Menu {
+                        Picker("Approval", selection: Binding(
+                            get: { model.preferences.autonomyMode },
+                            set: { mode in model.updatePreferences { $0.autonomyMode = mode } }
+                        )) {
+                            ForEach(AutonomyMode.allCases) { mode in Text(mode.displayName).tag(mode) }
+                        }
+                    } label: {
+                        Label("\(model.preferences.autonomyMode.displayName) approval", systemImage: "checkmark.shield")
+                    }
+                    Button {
+                        choose(.options)
+                    } label: { Label("Conversation options", systemImage: "ellipsis") }
+                }
+            }
+            .foregroundStyle(.primary)
+            .listStyle(.plain)
+            .navigationTitle("Add to conversation").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Close", systemImage: "xmark") { showingTools = false } }
+        }
+        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+    }
+
+    private var transcriptEditor: some View {
+        NavigationStack {
+            Form {
+                TextField("Transcript", text: $corrections, axis: .vertical).lineLimit(3...18)
+                    .meekerPaste()
+                if !appliedCorrections.isEmpty { proofreadCorrectionsBar }
+                if !flaggedTokens.isEmpty { flaggedWordsBar }
+                Text("Saving updates open suggestions. Items you’ve approved stay as they are.").font(.footnote).foregroundStyle(.secondary)
+            }
+            .onChange(of: model.transcript) { _, text in corrections = text }
+            .navigationTitle("Edit transcript").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editingTranscript = false } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        editingTranscript = false
+                        model.onTranscriptChanged(corrections)
                         Task { await model.runPipelineNow(forcePlan: true) }
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(MeekerTheme.amber)
-                }
-            }
-
-            ZStack(alignment: .topLeading) {
-                if model.transcript.isEmpty {
-                    Text("Speak above or start typing... e.g. \"Remind me to call Alex tomorrow and schedule dentist Friday at 3pm.\"")
-                        .font(.body)
-                        .foregroundStyle(.tertiary)
-                        .padding(.top, 8)
-                        .padding(.leading, 4)
-                }
-                TextEditor(text: Binding(
-                    get: { model.transcript },
-                    set: { model.onTranscriptChanged($0) }
-                ))
-                .focused($editorFocused)
-                .font(.body)
-                .frame(minHeight: minEditorHeight)
-                .scrollContentBackground(.hidden)
-            }
-
-            if !model.transcript.isEmpty {
-                let words = MarkdownExporter.wordCount(model.transcript)
-                let tokens = TokenMetrics.estimateTokens(model.transcript)
-                HStack(spacing: 10) {
-                    Text("\(words) word\(words == 1 ? "" : "s") · ~\(tokens) tokens")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        MeekerHaptics.lightTap()
-                        UIPasteboard.general.string = model.activeSessionMarkdown
-                        model.showToast("Copied session Markdown to clipboard.")
-                    } label: {
-                        Label("Copy MD", systemImage: "doc.on.doc")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(MeekerTheme.amber)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Copy session Markdown")
-                }
-                .padding(.top, 2)
-            }
-
-            if model.transcript.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Templates")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(CaptureTemplate.presets) { template in
-                                Button {
-                                    model.applyCaptureTemplate(template)
-                                    editorFocused = true
-                                } label: {
-                                    Label(template.title, systemImage: template.iconName)
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(MeekerTheme.cobalt.opacity(0.12), in: Capsule())
-                                        .foregroundStyle(MeekerTheme.cobalt)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityHint(template.subtitle)
-                            }
-                        }
-                    }
-
-                    if model.sessions.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(Array(samplePrompts.enumerated()), id: \.offset) { idx, prompt in
-                                    Button {
-                                        model.onTranscriptChanged(prompt)
-                                        Task { await model.runPipelineNow(forcePlan: true) }
-                                    } label: {
-                                        Label("Try example \(idx + 1)", systemImage: "sparkles")
-                                            .font(.caption.weight(.medium))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(MeekerTheme.amber.opacity(0.12), in: Capsule())
-                                            .foregroundStyle(MeekerTheme.amber)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
+                    .disabled(corrections.trimmingCharacters(in: .whitespacesAndNewlines).count < 4)
                 }
             }
         }
-        .padding(16)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .presentationDetents([.medium, .large])
     }
 
+    private var conversationOptions: some View {
+        NavigationStack {
+            List {
+                if hasText {
+                    DisclosureGroup("Notes & takeaways") {
+                        if !model.ideasSummary.isEmpty { MarkdownOutlineView(markdown: model.ideasSummary) }
+                        Text(model.liveSummary.isEmpty ? model.transcript : model.liveSummary).textSelection(.enabled)
+                    }
+                    Button {
+                        UIPasteboard.general.string = model.activeSessionMarkdown
+                        showingOptions = false
+                        model.showToast("Notes copied")
+                    } label: { Label("Copy Markdown", systemImage: "doc.on.doc") }
+                    ShareLink(item: model.activeSessionMarkdown) { Label("Share Markdown", systemImage: "square.and.arrow.up") }
+                    Button {
+                        showingOptions = false
+                        do {
+                            exportedPDFURL = try ResearchPDFExporter.exportSessionPDF(
+                                title: model.sessions.first { $0.id == model.activeSessionId }?.title ?? "Conversation",
+                                transcript: model.transcript, liveSummary: model.liveSummary, ideasSummary: model.ideasSummary,
+                                actionItems: model.activeSessionItems, compaction: model.compaction, style: model.preferences.reportStyle)
+                        } catch { model.showToast(error.localizedDescription) }
+                    } label: { Label("Export PDF", systemImage: "doc.richtext") }
+                    Button {
+                        showingOptions = false
+                        Task { await model.saveNotesToDrive() }
+                    } label: { Label("Save to Drive", systemImage: "icloud.and.arrow.up") }
+                    .disabled(model.isSavingDrive)
+                    Button {
+                        showingOptions = false
+                        model.archiveAndStartNewSession()
+                    } label: { Label("Save & start new", systemImage: "square.and.pencil") }
+                    Button(role: .destructive) {
+                        showingOptions = false
+                        model.clearCurrentCapture()
+                    } label: { Label("Clear capture", systemImage: "trash") }
+                } else {
+                    Button {
+                        showingOptions = false
+                        model.captureDraft = "Remind me to call Maya tomorrow, book a dive today at 2pm, and research kelp recovery."
+                    } label: { Label("Try an example", systemImage: "text.bubble") }
+                    Button {
+                        showingOptions = false
+                        model.selectedTab = .memory
+                    } label: { Label("Previous conversations", systemImage: "bubble.left.and.bubble.right") }
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("Conversation options").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { showingOptions = false } }
+        }
+        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+    }
+
+    private var microphoneHelp: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "mic.slash").font(.largeTitle)
+            Text("Microphone access is off").font(.title2.bold())
+            Text("Allow access to record a thought.").foregroundStyle(.secondary)
+            Button("Open Settings") {
+                showingMicHelp = false
+                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            }.buttonStyle(.borderedProminent)
+            Button("Type instead") { showingMicHelp = false; editorFocused = true }
+        }.padding().presentationDetents([.medium])
+    }
     private func undoClearBanner(_ snapshot: CaptureUndoSnapshot) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.uturn.backward.circle.fill")
@@ -885,130 +753,219 @@ struct CaptureView: View {
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private var notesCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Live Notes", systemImage: "list.bullet.indent")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if model.busySummary {
-                    ProgressView().controlSize(.mini)
-                }
-            }
-            MarkdownOutlineView(markdown: model.liveSummary)
+}
+
+private struct CaptureActionRow: View {
+    let model: MeekerAppModel
+    let item: ActionItem
+    let selecting: Bool
+    let isSelected: Bool
+    let toggle: () -> Void
+    let edit: () -> Void
+    let findTime: () -> Void
+    let dismiss: () -> Void
+
+    private var working: Bool { model.inFlightActionIds.contains(item.id) || item.isAnyBackgroundJobActive }
+    private var label: String {
+        if item.status == .failed { return "Retry" }
+        switch item.kind {
+        case .task: return "Add reminder"
+        case .calendarEvent: return item.hasSchedulingBlocker ? "Find time" : "Schedule"
+        case .searchQuery:
+            if let type = item.requestedArtifact, type != .research { return "Create \(type.shortLabel)" }
+            return "Start research"
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private var mainIdeasCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Main Takeaways", systemImage: "lightbulb.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(MeekerTheme.amber)
-            MarkdownOutlineView(markdown: model.ideasSummary)
+    private var detail: String {
+        if let error = item.error, item.status == .failed { return error }
+        if item.kind == .searchQuery {
+            return item.requestedArtifact?.displayName ?? "Web research"
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        let raw = item.kind == .task ? item.dueDate : item.start
+        let date = raw.flatMap(DateFormatting.parseISO)
+        var parts = [String]()
+        if let assignee = item.assignee { parts.append(assignee) }
+        if let date {
+            let cal = Calendar.current
+            if cal.isDateInToday(date) { parts.append("Today") }
+            else if cal.isDateInTomorrow(date) { parts.append("Tomorrow") }
+            else { parts.append(date.formatted(.dateTime.month(.abbreviated).day())) }
+            if raw?.contains("T") == true && item.allDay != true {
+                parts.append(date.formatted(date: .omitted, time: .shortened))
+            }
+        } else { parts.append(item.kind == .task ? "No date" : "Choose a start time") }
+        if item.needsStartTime, date != nil { parts.append("What time should this start?") }
+        if let warning = item.conflictWarning, !warning.isEmpty {
+            parts.append(warning.components(separatedBy: " · ").first ?? warning)
+        }
+        return parts.joined(separator: " · ")
     }
 
-    private var extractedActionsSection: some View {
-        let sessionItems = model.activeSessionItems
-        let pendingItems = sessionItems.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }
-        let eventCount = sessionItems.filter { $0.kind == .calendarEvent }.count
-        let taskCount = sessionItems.filter { $0.kind == .task }.count
-        let researchCount = sessionItems.filter { $0.kind == .searchQuery }.count
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Label("Extracted Actions", systemImage: "bolt.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                if !pendingItems.isEmpty {
-                    Button {
-                        guard !isApprovingSessionItems else { return }
-                        isApprovingSessionItems = true
-                        Task {
-                            defer { isApprovingSessionItems = false }
-                            for item in pendingItems {
-                                await model.approveAction(item)
-                            }
-                            model.showToast("Approved \(pendingItems.count) capture item\(pendingItems.count == 1 ? "" : "s")")
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isApprovingSessionItems {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(.white)
-                            } else {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.caption2)
-                            }
-                            Text("Approve All (\(pendingItems.count))")
-                                .font(.caption2.weight(.bold))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(MeekerTheme.amber, in: Capsule())
-                        .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isApprovingSessionItems)
-                    .accessibilityLabel("Approve all \(pendingItems.count) pending items from this capture")
-                } else {
-                    Text("\(sessionItems.count)")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            if selecting && item.status == .pending {
+                Button(action: toggle) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title2).frame(width: 32, height: 44)
                 }
-            }
-
-            if !sessionItems.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        if eventCount > 0 {
-                            PillBadge("\(eventCount) Event\(eventCount == 1 ? "" : "s")", systemImage: "calendar", color: MeekerTheme.cobalt)
-                        }
-                        if taskCount > 0 {
-                            PillBadge("\(taskCount) Task\(taskCount == 1 ? "" : "s")", systemImage: "checklist", color: MeekerTheme.sage)
-                        }
-                        if researchCount > 0 {
-                            PillBadge("\(researchCount) Research", systemImage: "sparkles", color: MeekerTheme.amber)
-                        }
-                    }
-                }
-            }
-
-            if sessionItems.isEmpty {
-                Text("Speak or type above — Meeker will automatically split out Calendar events, Tasks, and Research answers here.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .accessibilityLabel("Select \(item.title)")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .disabled(!item.canApproveInConversation)
+            } else if working {
+                ProgressView().frame(width: 32)
             } else {
-                ForEach(sessionItems) { item in
-                    ActionItemCard(
-                        item: item,
-                        onApprove: { Task { await model.approveAction(item) } },
-                        onToggleComplete: { Task { await model.toggleTaskCompleted(item) } },
-                        onUndo: { Task { await model.undoAction(item) } },
-                        onEdit: { editingItem = item },
-                        onPin: { model.togglePinAction(item) },
-                        onDismiss: { model.dismissAction(item) },
-                        onResolveConflict: { model.moveEventToNextFreeSlot(item) },
-                        onRerunResearch: { depth in await model.rerunResearch(item, depth: depth) },
-                        onSnooze: { model.snoozeTask(item) },
-                        onSnoozeDays: { days in model.snoozeTask(item, byDays: days) },
-                        onSnoozeNextMonday: { model.snoozeTaskToNextMonday(item) },
-                        onDuplicate: { model.duplicateAction(item) },
-                        onConvertKind: { model.convertActionKind(item) }
-                    )
+                Image(systemName: item.status.isDone ? "checkmark.circle.fill" : item.kind == .task ? "checkmark.circle" : item.kind.iconName)
+                    .font(.title3).foregroundStyle(item.status.isDone ? MeekerTheme.sage : Color.primary)
+                    .frame(width: 32)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.title).font(.headline).fixedSize(horizontal: false, vertical: true)
+                if working {
+                    Text(model.activeResearchJobBanner(for: item)?.stage ?? (item.kind == .searchQuery ? "Researching…" : "Saving…"))
+                        .foregroundStyle(.secondary)
+                    if item.kind == .searchQuery { openProject }
+                } else if item.status.isDone {
+                    receipt
+                } else if item.status == .undone {
+                    Text("Undone").foregroundStyle(.secondary)
+                } else {
+                    Text(detail)
+                        .foregroundStyle(item.hasSchedulingBlocker || item.status == .failed ? Color.red : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !selecting {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 9) { actions }
+                            VStack(alignment: .leading, spacing: 4) { actions }
+                        }
+                    }
+                }
+            }
+            .font(.subheadline)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if !working && !selecting && item.status == .pending {
+                Menu {
+                    Button("Leave for later", systemImage: "bookmark") {
+                        model.checkpointActiveDraft()
+                        model.showToast("You can return to this conversation in Memory.")
+                    }
+                    Button("Dismiss suggestion", systemImage: "trash", role: .destructive, action: dismiss)
+                } label: {
+                    Image(systemName: "ellipsis").foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Options for \(item.title)")
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button(label) {
+            if item.needsStartTime { edit() }
+            else if item.hasSchedulingBlocker { findTime() }
+            else { Task { await model.approveAction(item) } }
+        }
+        .buttonStyle(ApprovalPill(primary: true))
+        Button("Edit", action: edit).buttonStyle(ApprovalPill())
+    }
+
+    @ViewBuilder private var receipt: some View {
+        if item.kind == .searchQuery {
+            if let text = item.condensedAnswer ?? item.detailedAnswer { Text(text).lineLimit(4) }
+            HStack {
+                if let count = item.sources?.count { Text("\(count) sources").foregroundStyle(.secondary) }
+                openProject
+            }
+        } else {
+            Text(item.status == .completed ? "Completed" : detail).foregroundStyle(.secondary)
+            if model.pendingMutations.contains(where: { $0.itemId == item.id && $0.kind == .approve }) {
+                Label("Saved here · Waiting to sync", systemImage: "icloud.slash").foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Open in Today") { model.navigateToTodayBucket(for: item) }
+                if item.status != .completed {
+                    Spacer()
+                    Button("Undo") { Task { await model.undoAction(item) } }
+                        .buttonStyle(ApprovalPill())
                 }
             }
         }
+    }
+
+    private var openProject: some View {
+        Button("Open project") { model.openProject(item) }.buttonStyle(ApprovalPill())
+    }
+}
+
+private struct ApprovalPill: ButtonStyle {
+    var primary = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.subheadline.weight(.medium))
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .foregroundStyle(primary ? Color.white : Color.primary)
+            .background(primary ? MeekerTheme.amber : MeekerTheme.field, in: Capsule())
+            .frame(minHeight: 44).contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.6 : 1)
+    }
+}
+
+private struct ScheduleProposal: View {
+    @Environment(\.dismiss) private var dismiss
+    let model: MeekerAppModel
+    let item: ActionItem
+    @State private var assessment: ConflictAssessment?
+    @State private var checked = false
+    @State private var editing = false
+    @State private var saving = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                if !checked { ProgressView("Finding a free time…") }
+                else {
+                    if let start = item.start.flatMap(DateFormatting.parseISO) {
+                        Text(start.formatted(date: .abbreviated, time: .shortened)).font(.headline)
+                    }
+                    if let assessment {
+                        Label("Overlaps \(assessment.conflictingTitle)", systemImage: "calendar.badge.exclamationmark")
+                            .foregroundStyle(.red)
+                        if let start = assessment.suggestedStart, let end = assessment.suggestedEnd {
+                            Label("\(start.formatted(date: .abbreviated, time: .shortened)) – \(end.formatted(date: .omitted, time: .shortened))",
+                                  systemImage: "checkmark.circle.fill").foregroundStyle(MeekerTheme.sage)
+                            Button("Schedule at \(start.formatted(date: .omitted, time: .shortened))") {
+                                var updated = item
+                                updated.start = DateFormatting.localISOString(start)
+                                updated.end = DateFormatting.localISOString(end)
+                                updated.conflictWarning = nil
+                                model.saveEditedAction(updated)
+                                save(updated)
+                            }.buttonStyle(.borderedProminent)
+                        } else { Text("No opening in the next seven days.") }
+                    } else {
+                        Button("Schedule") {
+                            var updated = item
+                            updated.conflictWarning = nil
+                            save(updated)
+                        }.buttonStyle(.borderedProminent)
+                    }
+                    Button("Choose another time") { editing = true }.buttonStyle(.bordered)
+                }
+            }
+            .disabled(saving)
+            .frame(maxWidth: .infinity, alignment: .leading).padding(20)
+            .navigationTitle("Schedule \(item.title)").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Cancel") { dismiss() } }
+            .task { assessment = await model.scheduleConflict(for: item); checked = true }
+            .sheet(isPresented: $editing) {
+                EditActionSheet(item: item, onSave: { model.saveEditedAction($0); dismiss() })
+            }
+        }
+        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+    }
+
+    private func save(_ value: ActionItem) {
+        saving = true
+        Task { await model.approveAction(value); dismiss() }
     }
 }

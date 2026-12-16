@@ -49,7 +49,15 @@ enum MeekerHaptics {
 }
 
 enum MeekerTheme {
-    static let amber = Color(red: 0.85, green: 0.47, blue: 0.08)
+    static let amber = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 1, green: 0.55, blue: 0.28, alpha: 1)
+            : UIColor(red: 0.79, green: 0.27, blue: 0.04, alpha: 1)
+    })
+    static let canvas = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ? .systemBackground : UIColor(red: 1, green: 0.993, blue: 0.986, alpha: 1)
+    })
+    static let field = Color.primary.opacity(0.055)
     static let slidesGold = Color(red: 0.85, green: 0.56, blue: 0.04)
     static let sheetsGreen = Color(red: 0.09, green: 0.54, blue: 0.30)
     static let warmGold = Color(red: 0.96, green: 0.68, blue: 0.25)
@@ -57,7 +65,7 @@ enum MeekerTheme {
     static let cobalt = Color(red: 0.18, green: 0.44, blue: 0.78)
     static let coral = Color(red: 0.84, green: 0.27, blue: 0.24)
     static let cardBackground = Color(uiColor: .secondarySystemGroupedBackground)
-    static let groupedBackground = Color(uiColor: .systemGroupedBackground)
+    static let groupedBackground = canvas
 
     static let orbGradient = LinearGradient(
         colors: [
@@ -170,71 +178,136 @@ struct GuestSyncBanner: View {
 
     var body: some View {
         if shouldShow {
-            let isMismatch = model.cloudSettings.hasSplitBrainAuthMismatch
-            let accent = isMismatch ? MeekerTheme.coral : MeekerTheme.amber
-            HStack(alignment: .center, spacing: 12) {
-                Image(systemName: isMismatch ? "exclamationmark.triangle.fill" : "person.crop.circle.badge.plus")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(accent)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(isMismatch ? "Reconnect to Sync Cloud Account" : "Guest Session · This Device Only")
-                        .font(.subheadline.weight(.semibold))
-                    Text(
-                        isMismatch
-                            ? "Re-sign in with Google so this device shares your cloud memory and tasks."
-                            : "Sign in with Google to sync your \(compactContext) across all your devices."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            let mismatch = model.cloudSettings.hasSplitBrainAuthMismatch
+            HStack(spacing: 8) {
+                Image(systemName: mismatch ? "exclamationmark.triangle" : "person")
+                Text(mismatch ? "Reconnect to sync this account" : "Sign in to sync across devices")
+                    .font(.footnote)
+                Spacer(minLength: 0)
+                if model.isSigningInWithGoogle {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button(mismatch ? "Reconnect" : "Sign in") { Task { await model.signInWithGoogle() } }
+                        .font(.footnote.weight(.semibold))
+                        .fixedSize()
+                        .frame(minHeight: 44)
                 }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    Task { await model.signInWithGoogle() }
-                } label: {
-                    if model.isSigningInWithGoogle {
-                        ProgressView()
-                            .controlSize(.small)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                    } else {
-                        Text(isMismatch ? "Reconnect" : "Sign In")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(accent)
-                .disabled(model.isSigningInWithGoogle)
-
-                if !isMismatch {
+                if !mismatch {
                     Button {
-                        withAnimation(.snappy) {
-                            model.dismissedGuestSyncBanner = true
-                        }
+                        model.dismissedGuestSyncBanner = true
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.secondary)
-                            .padding(6)
+                        Image(systemName: "xmark").foregroundStyle(.secondary)
+                            .frame(width: 36, height: 44).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                     .accessibilityLabel("Dismiss sign-in prompt")
                 }
             }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(MeekerTheme.cardBackground)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(accent.opacity(0.28), lineWidth: 1)
-                    )
-            )
+            .padding(.leading, 14).padding(.trailing, 4)
+            .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 16))
         }
     }
+}
+
+/// The account control is also the entrance to Settings when no Google account is connected.
+struct AccountAvatar: View {
+    let model: MeekerAppModel
+    let size: CGFloat
+
+    private var initials: String {
+        let name = model.cloudSettings.userDisplayName ?? model.cloudSettings.userEmail ?? ""
+        return name.split(separator: " ").prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
+    }
+
+    var body: some View {
+        AsyncImage(url: model.accountPictureURL) { phase in
+            if let image = phase.image {
+                image.resizable().scaledToFill()
+            } else if model.cloudSettings.isGoogleConnected && !initials.isEmpty {
+                Text(initials).font(.system(size: size * 0.37, weight: .semibold))
+                    .foregroundStyle(MeekerTheme.amber)
+                    .frame(width: size, height: size)
+                    .background(MeekerTheme.amber.opacity(0.12))
+            } else {
+                Image(systemName: "person.crop.circle").resizable().scaledToFit()
+                    .fontWeight(.light).foregroundStyle(.primary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .accessibilityHidden(true)
+    }
+}
+
+struct VoiceOrb: View {
+    let diameter: CGFloat
+    var level: Double = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var origin = Date()
+    @State private var visible = false
+
+    var body: some View {
+        let side = diameter * 1.10
+        let animated = visible && !reduceMotion && diameter > 48 && scenePhase == .active
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !animated)) { tick in
+            let elapsed = tick.date.timeIntervalSince(origin)
+            Image("VoiceOrb")
+                .resizable()
+                .scaledToFit()
+                .frame(width: side, height: side)
+                .distortionEffect(
+                    ShaderLibrary.meekerCurrent(.float(Float(side)), .float(Float(elapsed)),
+                        .float(Float(min(1, max(0, level))))),
+                    maxSampleOffset: CGSize(width: side, height: side),
+                    isEnabled: animated
+                )
+                .animation(.smooth(duration: 0.16), value: level)
+        }
+        .shadow(color: MeekerTheme.amber.opacity(0.19), radius: diameter * 0.07, y: diameter * 0.08)
+        .accessibilityHidden(true)
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
+    }
+}
+
+// MARK: - Native text paste
+
+extension View {
+    /// Keep the system paste control next to the active input, including with a hardware keyboard.
+    func meekerPaste() -> some View {
+        modifier(EditingPasteControl())
+    }
+}
+
+private struct EditingPasteControl: ViewModifier {
+    @FocusState private var editing: Bool
+
+    func body(content: Content) -> some View {
+        HStack(spacing: 4) {
+            content.focused($editing)
+            if editing {
+                PasteButton(payloadType: String.self) { strings in
+                    let text = strings.joined(separator: "\n")
+                    // Universal Clipboard may finish loading after focus moved.
+                    guard editing, !text.isEmpty else { return }
+                    UIApplication.shared.sendAction(#selector(UITextField.meekerInsertPaste(_:)),
+                                                    to: nil, from: text as NSString, for: nil)
+                }
+                .labelStyle(.iconOnly)
+                .buttonBorderShape(.circle)
+                .accessibilityIdentifier("editing.paste")
+            }
+        }
+    }
+}
+
+// Route the user-authorized text through the active editor so UIKit handles
+// insertion at the cursor, selected text replacement, bindings and undo.
+private extension UITextField {
+    @objc func meekerInsertPaste(_ text: NSString) { insertText(text as String) }
+}
+
+private extension UITextView {
+    @objc func meekerInsertPaste(_ text: NSString) { insertText(text as String) }
 }

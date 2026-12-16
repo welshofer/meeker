@@ -1,3 +1,4 @@
+import AVFoundation
 import MeekerCore
 import SwiftUI
 
@@ -6,13 +7,20 @@ import SwiftUI
 /// renders live actions, and toggles upright live camera vision across folded/unfolded iPhone Duo layouts.
 struct LiveCompanionSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var model: MeekerAppModel
 
     @State private var engine = LiveCompanionEngine()
     @State private var camera = LiveCameraCaptureBridge()
+    #if DEBUG
+    @State private var fixtureWidth: CGFloat?
+    #endif
     @State private var textNudge = ""
-    @State private var showingTextInput = false
+    @FocusState private var typing: Bool
+    @State private var connectedOnce = false
+    @State private var reconnected = false
+    @State private var preparingConnection = true
     @State private var connectTask: Task<Void, Never>?
 
     private var activePulseLevel: Double {
@@ -28,84 +36,80 @@ struct LiveCompanionSheet: View {
         }
     }
 
+    private var hasConversation: Bool {
+        !engine.turns.isEmpty || !engine.interimUserText.isEmpty || !engine.liveActions.isEmpty
+    }
+
+    private var showingCamera: Bool { camera.isRunning || camera.isStarting }
+
     var body: some View {
         NavigationStack {
-            ZStack {
-                MeekerTheme.heroGradient.ignoresSafeArea()
-
-                GeometryReader { geo in
-                    let w = geo.size.width
-                    let h = geo.size.height
-                    // Use side-by-side layout on BOTH unfolded Duo (portrait/landscape >= 600pt)
-                    // AND folded landscape (>= 500pt wide & landscape) so camera + transcript + dock
-                    // never collide or push the transcript off screen.
-                    let useSideBySide = (w > h && w >= 500) || w >= 600
-                    let isShortHeight = h < 430
-
-                    if useSideBySide {
-                        sideBySideLayout(width: w, height: h, compactControls: isShortHeight)
-                            .frame(width: w, height: h)
-                    } else {
-                        portraitLayout(height: h)
-                            .frame(width: w, height: h)
-                    }
+            GeometryReader { geometry in
+                let size = geometry.size
+                if size.width >= 600 || (verticalSizeClass == .compact && size.width >= 500) {
+                    sideBySide(height: size.height)
+                } else {
+                    portrait(height: size.height)
                 }
             }
+            #if DEBUG
+            .frame(maxWidth: fixtureWidth ?? .infinity)
+            #endif
+            .background(MeekerTheme.canvas.ignoresSafeArea())
+            .navigationTitle(hasConversation ? "Live conversation" : "Talk live")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        Section("Voice") {
-                            ForEach(MeekerVoicePreset.curated) { preset in
-                                Button {
-                                    model.updatePreferences { $0.voiceName = preset.name }
-                                    startConnect(preserveTurns: true)
-                                } label: {
-                                    Label(
-                                        "\(preset.name) · \(preset.tagline)",
-                                        systemImage: model.preferences.voiceName == preset.name ? "checkmark" : "waveform"
-                                    )
-                                }
-                            }
+                #if DEBUG
+                // The Duo simulator can change orientation without resizing its window.
+                if let fixtureWidth {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Resize preview") {
+                            self.fixtureWidth = fixtureWidth.isInfinite ? 390 : .infinity
                         }
-                        Section("Thinking Depth") {
-                            ForEach(LiveThinkingLevel.allCases) { lvl in
-                                Button {
-                                    model.updatePreferences { $0.liveThinkingLevel = lvl }
-                                    startConnect(preserveTurns: true)
-                                } label: {
-                                    Label(
-                                        lvl.displayName,
-                                        systemImage: model.preferences.liveThinkingLevel == lvl ? "checkmark" : "brain"
-                                    )
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "slider.horizontal.3")
-                            Text(model.preferences.voiceName)
-                        }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.white.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.white)
                     }
-                    .accessibilityLabel("Voice and thinking settings")
                 }
-
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("End") {
-                        endSessionAndDismiss()
+                #endif
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { typing = false }
+                }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: endSessionAndDismiss) {
+                        Image(systemName: "chevron.left").foregroundStyle(.primary)
                     }
-                    .fontWeight(.semibold)
-                    .foregroundStyle(.white)
+                    .accessibilityLabel("End live conversation and return")
                 }
             }
             .toolbarBackground(.hidden, for: .navigationBar)
-            .preferredColorScheme(.dark)
+            .onChange(of: engine.state) { _, state in
+                if state == .connected {
+                    reconnected = connectedOnce
+                    connectedOnce = true
+                } else {
+                    reconnected = false
+                }
+            }
+            .task(id: reconnected) {
+                if reconnected {
+                    try? await Task.sleep(for: .seconds(3))
+                    if !Task.isCancelled { reconnected = false }
+                }
+            }
             .task {
+                #if DEBUG
+                if model.isUITest && ProcessInfo.processInfo.arguments.contains("--live-camera-fixture") {
+                    // Exercise the real preview hierarchy without a camera, microphone or network.
+                    fixtureWidth = 390
+                    preparingConnection = false
+                    engine.state = .connected
+                    engine.cameraEnabled = true
+                    camera.isRunning = true
+                    camera.preview.isAccessibilityElement = true
+                    camera.preview.accessibilityIdentifier = "live.preview"
+                    camera.preview.accessibilityValue = UUID().uuidString
+                    return
+                }
+                #endif
                 let modelRef = model
                 let engineRef = engine
                 engine.onActionUpsert = { [weak modelRef] item in
@@ -148,171 +152,168 @@ struct LiveCompanionSheet: View {
         }
     }
 
-    // MARK: - Responsive Form-Factor Layouts (Duo Unfolded + Landscape + Compact Portrait)
-
-    private func sideBySideLayout(width: CGFloat, height: CGFloat, compactControls: Bool) -> some View {
-        let spacing: CGFloat = width >= 660 ? 18 : 12
-        let horizontalPad: CGFloat = width >= 660 ? 20 : 12
-        let verticalPad: CGFloat = compactControls ? 6 : 12
-        let leftRatio: CGFloat = width >= 700 ? 0.45 : 0.46
-        let leftWidth = max(230, floor((width - horizontalPad * 2 - spacing) * leftRatio))
-        let cameraHeight = min(260, max(112, height * (compactControls ? 0.44 : 0.46)))
-
-        return HStack(alignment: .top, spacing: spacing) {
-            VStack(spacing: compactControls ? 8 : 12) {
-                statusHeader
-                liveActionStatusBanner
-
-                if camera.isRunning || camera.isStarting {
-                    liveCameraPreviewSection(height: cameraHeight)
-                } else {
-                    Spacer(minLength: 0)
-                    liveOrbSection(compact: compactControls)
-                    if !compactControls {
-                        duoLiveAudioSignalStrip
-                    }
-                    Spacer(minLength: 0)
-                }
-
-                if let camErr = camera.statusError {
-                    cameraErrorPill(camErr)
-                }
-
-                Spacer(minLength: 0)
-                bottomControlDock(compact: compactControls)
-            }
-            .frame(width: leftWidth)
-            .frame(maxHeight: .infinity)
-
-            VStack(spacing: compactControls ? 8 : 12) {
-                HStack {
-                    Label("Live Transcript & Actions", systemImage: "text.bubble.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(MeekerTheme.warmGold)
-                    Spacer()
-                    if !engine.liveActions.isEmpty {
-                        Text("\(engine.liveActions.count) action\(engine.liveActions.count == 1 ? "" : "s")")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(.white.opacity(0.12), in: Capsule())
-                            .foregroundStyle(.white)
+    private var voiceMenu: some View {
+        Menu {
+            Section("Voice") {
+                ForEach(MeekerVoicePreset.curated) { preset in
+                    Button {
+                        model.updatePreferences { $0.voiceName = preset.name }
+                        startConnect(preserveTurns: true)
+                    } label: {
+                        Label(
+                            "\(preset.name) · \(preset.tagline)",
+                            systemImage: model.preferences.voiceName == preset.name ? "checkmark" : "waveform"
+                        )
                     }
                 }
-                transcriptAndActionsFeed
-                if showingTextInput {
-                    textNudgeBar
+            }
+            Section("Thinking Depth") {
+                ForEach(LiveThinkingLevel.allCases) { lvl in
+                    Button {
+                        model.updatePreferences { $0.liveThinkingLevel = lvl }
+                        startConnect(preserveTurns: true)
+                    } label: {
+                        Label(
+                            lvl.displayName,
+                            systemImage: model.preferences.liveThinkingLevel == lvl ? "checkmark" : "brain"
+                        )
+                    }
                 }
             }
-            .padding(compactControls ? 12 : 16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .stroke(.white.opacity(0.10), lineWidth: 1)
-            )
+        } label: {
+            HStack(spacing: 6) {
+                Text("\(model.preferences.voiceName) · \(model.preferences.liveThinkingLevel.displayName)")
+                Image(systemName: "chevron.down")
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(MeekerTheme.field, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, horizontalPad)
-        .padding(.vertical, verticalPad)
+        .accessibilityLabel("Voice and thinking")
+        .accessibilityValue("\(model.preferences.voiceName), \(model.preferences.liveThinkingLevel.displayName)")
+        .accessibilityHint("Changing a setting reconnects the conversation.")
     }
 
-    private func portraitLayout(height: CGFloat) -> some View {
-        let cameraHeight = min(216, max(148, height * 0.27))
-        return VStack(spacing: 12) {
-            statusHeader
-            liveActionStatusBanner
-
-            if camera.isRunning || camera.isStarting {
-                liveCameraPreviewSection(height: cameraHeight)
-            } else {
-                liveOrbSection(compact: false)
+    private func portrait(height: CGFloat) -> some View {
+        VStack(spacing: 10) {
+            if height > 310 { voiceMenu }
+            connectionStatus
+            GeometryReader { available in
+                let room = available.size.height
+                VStack(spacing: 10) {
+                    if room < 54 {
+                        Color.clear
+                    } else if showingCamera {
+                        liveCameraPreviewSection(height: max(1, room * (hasConversation ? 0.55 : 1)))
+                    } else if hasConversation {
+                        if room > 210 { liveOrb(compact: true) }
+                    } else {
+                        Spacer(minLength: 0)
+                        liveOrb(compact: room < 300)
+                        if room > 95 {
+                            Text(activity)
+                                .font(.title.bold())
+                                .multilineTextAlignment(.center)
+                                .padding(.top, room > 320 ? 20 : 4)
+                                .accessibilityAddTraits(.updatesFrequently)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    if hasConversation && room >= 54 { transcriptAndActionsFeed }
+                }
+                .frame(width: available.size.width, height: room)
             }
+            textNudgeBar
+            controlDock(compact: height < 440)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
+    }
 
-            if let camErr = camera.statusError {
-                cameraErrorPill(camErr)
+    // Unfolded Duo and compact landscape keep the camera separate from the transcript.
+    private func sideBySide(height: CGFloat) -> some View {
+        let compact = height < 430
+        return HStack(spacing: 14) {
+            VStack(spacing: 8) {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        voiceMenu
+                        connectionStatus
+                        if showingCamera {
+                            liveCameraPreviewSection(height: max(112, height * (compact ? 0.45 : 0.54)))
+                        } else {
+                            liveOrb(compact: compact)
+                            Text(activity).font(compact ? .headline : .title2.bold())
+                            if !compact { duoLiveAudioSignalStrip }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                controlDock(compact: compact)
             }
-
-            transcriptAndActionsFeed
-                .frame(maxHeight: .infinity)
-
-            if showingTextInput {
+            .frame(maxWidth: .infinity)
+            Divider()
+            VStack(spacing: 8) {
+                Text("Conversation").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+                transcriptAndActionsFeed
                 textNudgeBar
             }
-            bottomControlDock(compact: false)
+            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 6)
-        .padding(.bottom, 16)
+        .padding(.horizontal, 14)
+        .padding(.vertical, compact ? 4 : 16)
     }
 
-    // MARK: - Always-Visible Reconnect / Tool / Interrupt Banner (Works with Camera ON or OFF)
+    private var activity: String {
+        if preparingConnection { return "Connecting…" }
+        switch engine.state {
+        case .connecting: return connectedOnce ? "Reconnecting…" : "Connecting…"
+        case .connected:
+            if engine.isAssistantSpeaking { return "Speaking" }
+            return engine.isMuted ? "Mic muted" : "Listening"
+        case .error, .idle: return "Disconnected"
+        }
+    }
 
-    @ViewBuilder
-    private var liveActionStatusBanner: some View {
-        if needsReconnectCTA {
-            HStack(spacing: 10) {
-                Image(systemName: "wifi.exclamationmark")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(MeekerTheme.coral)
-                Text("Disconnected")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.9))
-                Spacer()
+    @ViewBuilder private var connectionStatus: some View {
+        if needsReconnectCTA && !preparingConnection {
+            VStack(spacing: 6) {
+                if case .error(let message) = engine.state {
+                    Text(message).font(.subheadline).foregroundStyle(.secondary).lineLimit(4)
+                }
                 Button {
-                    MeekerHaptics.lightTap()
-                    startConnect(preserveTurns: !engine.turns.isEmpty)
+                    startConnect(preserveTurns: connectedOnce || hasConversation)
                 } label: {
                     Label("Reconnect", systemImage: "arrow.clockwise")
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(MeekerTheme.amber, in: Capsule())
-                        .foregroundStyle(.white)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(MeekerTheme.coral.opacity(0.18), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(MeekerTheme.coral.opacity(0.4), lineWidth: 1)
-            )
         } else if let tool = engine.activeToolLabel {
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(MeekerTheme.warmGold)
-                Text(tool)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(MeekerTheme.warmGold)
-                    .lineLimit(1)
+            HStack {
+                ProgressView().controlSize(.small)
+                Text(tool).font(.subheadline.weight(.medium))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(.white.opacity(0.1), in: Capsule())
-        } else if engine.isAssistantSpeaking && engine.isSpeakerphoneRoute {
-            Button {
-                engine.manualInterrupt()
-            } label: {
-                Label("Tap to interrupt Meeker", systemImage: "hand.raised.fill")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.white.opacity(0.16), in: Capsule())
-            }
-            .buttonStyle(.plain)
+        } else if reconnected {
+            Label("Reconnected", systemImage: "checkmark.circle.fill")
+                .font(.subheadline).foregroundStyle(MeekerTheme.sage)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(MeekerTheme.sage.opacity(0.1), in: Capsule())
+        } else if hasConversation || showingCamera {
+            Text(activity).font(.footnote).foregroundStyle(.secondary)
         }
-    }
-
-    private func cameraErrorPill(_ message: String) -> some View {
-        Label(message, systemImage: "camera.metering.unknown")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(MeekerTheme.warmGold)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(.white.opacity(0.1), in: Capsule())
+        if let error = camera.statusError {
+            Label(error, systemImage: "video.slash").font(.footnote).foregroundStyle(.secondary)
+        }
+        if (needsReconnectCTA && AVAudioApplication.shared.recordPermission == .denied)
+            || (camera.statusError != nil && AVCaptureDevice.authorizationStatus(for: .video) == .denied) {
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                Link("Open iOS Settings", destination: url).frame(minHeight: 44)
+            }
+        }
     }
 
     private var duoLiveAudioSignalStrip: some View {
@@ -332,74 +333,17 @@ struct LiveCompanionSheet: View {
         .frame(height: 40)
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
-        .background(.white.opacity(0.07), in: Capsule())
+        .background(MeekerTheme.field, in: Capsule())
         .accessibilityHidden(true)
     }
 
-    private var statusHeader: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(statusDotColor)
-                .frame(width: 8, height: 8)
-            Text(statusSubtitle)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.88))
-                .lineLimit(2)
-                .minimumScaleFactor(0.85)
-            Spacer(minLength: 4)
-            Text(model.preferences.liveThinkingLevel.displayName)
-                .font(.caption2.weight(.bold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(.white.opacity(0.12), in: Capsule())
-                .foregroundStyle(MeekerTheme.warmGold)
-                .fixedSize()
-        }
-    }
-
-    private var statusDotColor: Color {
-        switch engine.state {
-        case .connected: return engine.isAssistantSpeaking ? MeekerTheme.warmGold : MeekerTheme.sage
-        case .connecting: return MeekerTheme.amber
-        case .error: return MeekerTheme.coral
-        case .idle: return .secondary
-        }
-    }
-
-    private var statusSubtitle: String {
-        switch engine.state {
-        case .connecting: return "Connecting to \(engine.activeModel)..."
-        case .connected:
-            if let tool = engine.activeToolLabel { return tool }
-            if engine.isAssistantSpeaking {
-                return engine.isSpeakerphoneRoute
-                    ? "Meeker is speaking — tap to interrupt"
-                    : "Meeker is speaking — interrupt anytime"
-            }
-            if engine.isMuted { return "Mic muted" }
-            return "Listening live · \(engine.activeModel)"
-        case .error(let msg): return msg
-        case .idle: return "Session paused"
-        }
-    }
-
     private func liveCameraPreviewSection(height: CGFloat) -> some View {
-        ZStack(alignment: .topLeading) {
-            LiveCameraPreviewView(
-                session: camera.captureSession,
-                device: camera.activeDevice,
-                sessionGeneration: camera.sessionGeneration
-            ) { angle in
-                camera.updateCaptureRotationAngle(angle)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: height)
-            .background(Color.black)
-            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .stroke(MeekerTheme.warmGold.opacity(0.45), lineWidth: 1.5)
-            )
+        ZStack(alignment: .bottomTrailing) {
+            LiveCameraPreviewView(preview: camera.preview)
+                .frame(maxWidth: .infinity)
+                .frame(height: height)
+                .background(Color.black)
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
 
             if camera.isStarting || camera.isInterrupted {
                 ZStack {
@@ -419,7 +363,7 @@ struct LiveCompanionSheet: View {
             HStack {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(engine.state == .connected ? MeekerTheme.amber : .secondary)
+                        .fill(engine.state == .connected ? MeekerTheme.sage : .secondary)
                         .frame(width: 7, height: 7)
                     Text(engine.state == .connected ? "Meeker can see this" : "Camera preview")
                         .font(.caption2.weight(.bold))
@@ -436,9 +380,9 @@ struct LiveCompanionSheet: View {
                     Task { await camera.flipCamera() }
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
-                        .font(.caption.weight(.bold))
+                        .font(.title3)
                         .foregroundStyle(.white)
-                        .padding(8)
+                        .frame(width: 44, height: 44)
                         .background(.black.opacity(0.62), in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -448,224 +392,100 @@ struct LiveCompanionSheet: View {
         }
     }
 
-    private func liveOrbSection(compact: Bool) -> some View {
-        let baseOrb: CGFloat = compact ? 74 : 96
-        let haloBase: CGFloat = compact ? 86 : 112
-        let haloDelta: CGFloat = compact ? 34 : 52
-        let frameH: CGFloat = compact ? 116 : 156
-
-        return Button {
+    private func liveOrb(compact: Bool) -> some View {
+        Button {
             if engine.isAssistantSpeaking {
                 engine.manualInterrupt()
             } else if needsReconnectCTA {
-                MeekerHaptics.lightTap()
-                startConnect(preserveTurns: !engine.turns.isEmpty)
+                startConnect(preserveTurns: connectedOnce || hasConversation)
             } else {
-                MeekerHaptics.lightTap()
                 engine.toggleMute()
             }
         } label: {
-            ZStack {
-                Circle()
-                    .fill((engine.isAssistantSpeaking ? MeekerTheme.warmGold : MeekerTheme.amber).opacity(0.16))
-                    .frame(
-                        width: haloBase + CGFloat(activePulseLevel * haloDelta),
-                        height: haloBase + CGFloat(activePulseLevel * haloDelta)
-                    )
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: activePulseLevel)
-
-                Circle()
-                    .fill(
-                        engine.isAssistantSpeaking
-                            ? AnyShapeStyle(LinearGradient(colors: [MeekerTheme.warmGold, MeekerTheme.sage], startPoint: .topLeading, endPoint: .bottomTrailing))
-                            : AnyShapeStyle(MeekerTheme.orbGradient)
-                    )
-                    .frame(width: baseOrb, height: baseOrb)
-                    .shadow(color: (engine.isAssistantSpeaking ? MeekerTheme.warmGold : MeekerTheme.amber).opacity(0.45), radius: 20, y: 6)
-
-                if case .connecting = engine.state {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(compact ? 1.0 : 1.2)
-                } else {
-                    Image(systemName: engine.isAssistantSpeaking ? "waveform" : (needsReconnectCTA ? "arrow.clockwise" : (engine.isMuted ? "mic.slash.fill" : "mic.fill")))
-                        .font(.system(size: compact ? 24 : 32, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
+            if compact {
+                VoiceOrb(diameter: 48, level: activePulseLevel)
+            } else {
+                VoiceOrb(diameter: 170, level: activePulseLevel)
             }
-            .frame(height: frameH)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(engine.isAssistantSpeaking ? "Interrupt Meeker" : (needsReconnectCTA ? "Reconnect Live Companion" : (engine.isMuted ? "Unmute microphone" : "Mute microphone")))
+        .disabled(preparingConnection || engine.state == .connecting)
+        .accessibilityLabel(engine.isAssistantSpeaking ? "Interrupt Meeker" : (needsReconnectCTA ? "Reconnect" : (engine.isMuted ? "Unmute" : "Mute")))
     }
 
     private var transcriptAndActionsFeed: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if !engine.liveActions.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("CONFIRMED ASSIGNMENTS & ACTIONS")
-                                .font(.caption2.weight(.bold))
-                                .tracking(1.1)
-                                .foregroundStyle(MeekerTheme.warmGold)
-                            ForEach(engine.liveActions) { item in
-                                let isBgRunning = item.isAnyBackgroundJobActive
-                                let destinationLabel: String = {
-                                    switch item.kind {
-                                    case .searchQuery: return "Today → Research"
-                                    case .calendarEvent: return "Today → Schedule"
-                                    case .task: return "Today → Tasks"
-                                    }
-                                }()
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: item.kind.iconName)
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(.white)
-                                            .frame(width: 26, height: 26)
-                                            .background(
-                                                (isBgRunning ? MeekerTheme.cobalt : MeekerTheme.amber).opacity(0.42),
-                                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            )
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(item.title)
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.white)
-                                                .lineLimit(2)
-                                            if let sched = item.formattedScheduleLabel {
-                                                Text(sched)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.white.opacity(0.72))
-                                            } else if isBgRunning {
-                                                Text("Saved in \(destinationLabel) · Safe to leave")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.white.opacity(0.76))
-                                            } else {
-                                                Text("Saved in \(destinationLabel)")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.white.opacity(0.68))
-                                            }
-                                        }
-                                        Spacer(minLength: 4)
-                                        if isBgRunning {
-                                            HStack(spacing: 4) {
-                                                ProgressView()
-                                                    .controlSize(.mini)
-                                                    .tint(MeekerTheme.warmGold)
-                                                Text(item.isWhitePaperGenerating ? "Writing" : (item.isGeneratingGoogleSlides ? "Slides" : (item.isGeneratingGoogleSheet ? "Sheet" : "Queued")))
-                                            }
-                                            .font(.caption2.weight(.bold))
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(MeekerTheme.cobalt.opacity(0.32), in: Capsule())
-                                            .foregroundStyle(MeekerTheme.warmGold)
-                                        } else {
-                                            HStack(spacing: 3) {
-                                                Image(systemName: "checkmark.circle.fill")
-                                                    .font(.system(size: 10, weight: .bold))
-                                                Text(item.kind == .searchQuery && item.status == .completed ? "Ready" : item.status.rawValue.capitalized)
-                                            }
-                                            .font(.caption2.weight(.bold))
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(MeekerTheme.sage.opacity(0.28), in: Capsule())
-                                            .foregroundStyle(.white)
-                                        }
-                                    }
-
-                                    HStack(spacing: 8) {
-                                        if isBgRunning {
-                                            Text(item.whitePaperStage ?? "Running in cloud — you can close voice or the app")
-                                                .font(.caption2)
-                                                .foregroundStyle(.white.opacity(0.68))
-                                                .lineLimit(1)
-                                        }
-                                        Spacer(minLength: 4)
-                                        Button {
-                                            MeekerHaptics.lightTap()
-                                            model.navigateToTodayBucket(for: item)
-                                            dismiss()
-                                        } label: {
-                                            HStack(spacing: 3) {
-                                                Text(item.kind == .searchQuery ? "Open Research" : "View")
-                                                Image(systemName: "arrow.right")
-                                                    .font(.system(size: 9, weight: .bold))
-                                            }
-                                            .font(.caption2.weight(.bold))
-                                            .padding(.horizontal, 9)
-                                            .padding(.vertical, 4)
-                                            .background(.white.opacity(0.14), in: Capsule())
-                                            .foregroundStyle(MeekerTheme.warmGold)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(10)
-                                .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke((isBgRunning ? MeekerTheme.warmGold : MeekerTheme.sage).opacity(0.32), lineWidth: 1)
-                                )
-                            }
-                        }
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    if !hasConversation {
+                        Text("Ask about your day, schedule an event or start a project.")
+                            .foregroundStyle(.secondary)
                     }
-
-                    if engine.turns.isEmpty && engine.interimUserText.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Just speak naturally—try:")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.72))
-                            Text("\"What's on my plate today?\"")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.58))
-                            Text("\"Schedule a design review with Maya tomorrow at 10:30.\"")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.58))
-                            Text("\"Check if the 7-day JR Pass beats point-to-point Shinkansen tickets.\"")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.58))
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
-                        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    } else {
-                        ForEach(engine.turns) { turn in
-                            HStack {
-                                if turn.role == .user { Spacer(minLength: 32) }
-                                Text(turn.text)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background(
-                                        turn.role == .user ? MeekerTheme.amber.opacity(0.35) : .white.opacity(0.11),
-                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    )
-                                if turn.role == .assistant { Spacer(minLength: 32) }
-                            }
-                            .id(turn.id)
-                        }
-
-                        if !engine.interimUserText.isEmpty {
-                            HStack {
-                                Spacer(minLength: 32)
-                                Text(engine.interimUserText)
-                                    .font(.subheadline)
-                                    .italic()
-                                    .foregroundStyle(.white.opacity(0.75))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background(MeekerTheme.amber.opacity(0.2), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            .id("interim-turn")
-                        }
+                    ForEach(engine.turns) { turn in
+                        let user = turn.role == .user
+                        Text(user ? "“\(turn.text)”" : turn.text)
+                            .font(user ? .headline : .body)
+                            .textSelection(.enabled)
+                            .accessibilityLabel("\(user ? "You" : "Meeker"), \(turn.text)")
                     }
+                    if !engine.interimUserText.isEmpty {
+                        Text(engine.interimUserText).foregroundStyle(.secondary)
+                    }
+                    ForEach(engine.liveActions) { action in
+                        let current = model.actionItems.first { $0.id == action.id } ?? action
+                        if current.status != .dismissed { actionRow(current) }
+                    }
+                    Color.clear.frame(height: 1).id("latest")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 12)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: engine.turns.count + engine.liveActions.count) { _, _ in
+                withAnimation(reduceMotion ? nil : .snappy) {
+                    proxy.scrollTo("latest", anchor: .bottom)
                 }
             }
-            .onChange(of: engine.turns.count) { _, _ in
-                if let last = engine.turns.last {
-                    withAnimation(.snappy) { proxy.scrollTo(last.id, anchor: .bottom) }
+        }
+    }
+
+    private func actionRow(_ item: ActionItem) -> some View {
+        let job = model.activeResearchJobBanner(for: item)
+        let active = job != nil || item.isAnyBackgroundJobActive
+        let pending = !active && item.status == .pending
+        let destination = pending ? "Review in Capture" : (item.kind == .searchQuery ? "View project" : "View in Today")
+        return VStack(alignment: .leading, spacing: 12) {
+            Divider()
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: item.kind.iconName).font(.title3)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(item.title).font(.headline)
+                    if active {
+                        if let progress = job?.progress {
+                            ProgressView(value: Double(min(100, max(0, progress))), total: 100)
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                        if let stage = job?.stage ?? item.whitePaperStage {
+                            Text(stage).font(.subheadline)
+                        }
+                        Text("Continues when you leave.").font(.subheadline).foregroundStyle(.secondary)
+                    } else {
+                        Text(item.formattedScheduleLabel ?? item.status.rawValue.capitalized)
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Button {
+                        model.navigateToTodayBucket(for: item)
+                        endSessionAndDismiss()
+                    } label: {
+                        HStack {
+                            Text(destination)
+                            Image(systemName: "chevron.right").font(.caption)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 44)
+                    }
+                    .accessibilityHint("Ends the live conversation and opens \(item.title).")
                 }
             }
         }
@@ -673,104 +493,61 @@ struct LiveCompanionSheet: View {
 
     private var textNudgeBar: some View {
         HStack(spacing: 8) {
-            TextField("Type a quick follow-up...", text: $textNudge)
-                .textFieldStyle(.plain)
-                .font(.subheadline)
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(.white.opacity(0.12), in: Capsule())
-                .onSubmit { submitTextNudge() }
-
-            Button {
-                submitTextNudge()
-            } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(MeekerTheme.amber)
+            TextField("Type a message", text: $textNudge)
+                .focused($typing)
+                .accessibilityLabel("Message Meeker")
+                .submitLabel(.send)
+                .onSubmit(submitTextNudge)
+                .meekerPaste()
+            if !textNudge.isEmpty {
+                Button(action: submitTextNudge) {
+                    Image(systemName: "arrow.up.circle.fill").font(.title2).frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Send message")
+                .disabled(engine.state != .connected || textNudge.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .buttonStyle(.plain)
-            .disabled(textNudge.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
+        .padding(.leading, 18).padding(.trailing, 6)
+        .frame(minHeight: 44)
+        .background(MeekerTheme.field, in: Capsule())
     }
 
-    private func bottomControlDock(compact: Bool) -> some View {
-        let btnSize: CGFloat = compact ? 44 : 52
-        let gap: CGFloat = compact ? 12 : 18
-        let iconFont: Font = compact ? .body : .title3
-
-        return HStack(spacing: gap) {
-            Button {
+    private func controlDock(compact: Bool) -> some View {
+        HStack(spacing: 6) {
+            control(engine.isMuted ? "Unmute" : "Mute", icon: engine.isMuted ? "mic" : "mic.slash.fill",
+                    compact: compact, color: engine.isMuted ? MeekerTheme.amber : nil) {
                 MeekerHaptics.lightTap()
                 engine.toggleMute()
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: engine.isMuted ? "mic.slash.fill" : "mic.fill")
-                        .font(iconFont)
-                        .frame(width: btnSize, height: btnSize)
-                        .background(engine.isMuted ? MeekerTheme.coral : .white.opacity(0.14), in: Circle())
-                        .foregroundStyle(.white)
-                    Text(engine.isMuted ? "Unmute" : "Mute")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.8))
-                }
             }
-            .buttonStyle(.plain)
-
-            Button {
-                MeekerHaptics.lightTap()
+            .disabled(preparingConnection || engine.state != .connected)
+            control("Camera", icon: camera.isRunning ? "video.fill" : "video", compact: compact,
+                    color: camera.isRunning ? MeekerTheme.amber : nil) {
                 Task { await toggleCameraMode() }
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: camera.isRunning ? "video.fill" : "video.slash.fill")
-                        .font(iconFont)
-                        .frame(width: btnSize, height: btnSize)
-                        .background(camera.isRunning ? MeekerTheme.amber : .white.opacity(0.14), in: Circle())
-                        .foregroundStyle(.white)
-                    Text(camera.isRunning ? "Cam On" : "Camera")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.8))
-                }
             }
-            .buttonStyle(.plain)
             .disabled(camera.isStarting)
-            .accessibilityLabel(camera.isRunning ? "Turn off live camera vision" : "Turn on live camera vision to show whiteboards or receipts")
-
-            Button {
-                MeekerHaptics.lightTap()
-                withAnimation(.snappy) { showingTextInput.toggle() }
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "keyboard")
-                        .font(iconFont)
-                        .frame(width: btnSize, height: btnSize)
-                        .background(showingTextInput ? MeekerTheme.amber : .white.opacity(0.14), in: Circle())
-                        .foregroundStyle(.white)
-                    Text("Type")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                MeekerHaptics.lightTap()
-                endSessionAndDismiss()
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "phone.down.fill")
-                        .font(iconFont)
-                        .frame(width: btnSize, height: btnSize)
-                        .background(MeekerTheme.coral, in: Circle())
-                        .foregroundStyle(.white)
-                    Text("End")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-            }
-            .buttonStyle(.plain)
+            .accessibilityLabel(camera.isRunning ? "Turn off camera" : "Turn on camera and share video")
+            control("Interrupt", icon: "pause", compact: compact) { engine.manualInterrupt() }
+                .disabled(!engine.isAssistantSpeaking)
+            control("End", icon: "phone.down.fill", compact: compact, color: .red, action: endSessionAndDismiss)
         }
-        .padding(.top, compact ? 2 : 6)
+        .padding(.top, compact ? 0 : 10)
+    }
+
+    private func control(_ label: String, icon: String, compact: Bool, color: Color? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .frame(width: compact ? 44 : 50, height: compact ? 44 : 50)
+                    .foregroundStyle(color == nil ? Color.primary : Color.white)
+                    .background(color ?? MeekerTheme.field, in: Circle())
+                if !compact { Text(label).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75) }
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     private func endSessionAndDismiss() {
@@ -784,17 +561,19 @@ struct LiveCompanionSheet: View {
 
     private func submitTextNudge() {
         let trimmed = textNudge.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, engine.state == .connected else { return }
         guard trimmed.utf16.count <= 50_000 else {
             model.showToast("Please split this message into smaller parts.")
             return
         }
+        typing = false
         engine.sendTextNudge(trimmed)
         textNudge = ""
     }
 
     private func startConnect(preserveTurns: Bool) {
         connectTask?.cancel()
+        preparingConnection = true
         connectTask = Task { [model, engine, camera] in
             let calSnapshot = await EventKitBridge.shared.fetchUpcomingCalendarSnapshot(daysBack: 1, daysAhead: 14)
             let remSnapshot = await EventKitBridge.shared.fetchRemindersSnapshotForLive(
@@ -802,6 +581,7 @@ struct LiveCompanionSheet: View {
                 promptIfNeeded: model.preferences.syncAppleReminders
             )
             guard !Task.isCancelled else { return }
+            preparingConnection = false
             await engine.start(
                 requestProvider: { forceRefresh in
                     try await model.prepareLiveWebSocketRequest(forceRefresh: forceRefresh)

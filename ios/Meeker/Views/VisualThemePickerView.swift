@@ -268,6 +268,7 @@ struct VisualThemePickerSheet: View {
                 TextField("Search themes (e.g. Blueprint, Noir, Swiss…)", text: $searchQuery)
                     .font(.subheadline)
                     .textInputAutocapitalization(.never)
+                    .meekerPaste()
                     .autocorrectionDisabled()
                 if !searchQuery.isEmpty {
                     Button {

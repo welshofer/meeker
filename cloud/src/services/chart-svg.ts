@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import type { BrandKit, ReportStyle } from "../types";
-import { isValidHexColor } from "./brand-kit";
+import { ensureAccessibleColorOnBg, isValidHexColor } from "./brand-kit";
 
 export type ChartKind = "bar" | "horizontalBar" | "line" | "donut" | "waterfall";
 
@@ -16,6 +16,14 @@ export interface ChartRenderOptions {
   showTopRule?: boolean;
   /** Optional active Brand Kit overriding primary & secondary series palette colors. */
   brandKit?: BrandKit;
+  /** Fit the chart to a split or full-width Slides figure and omit repeated slide headings. */
+  slide?: {
+    title: string;
+    inkHex: string;
+    mutedInkHex: string;
+    accentHex: string;
+    wide?: boolean;
+  };
 }
 
 export interface ChartDataPoint {
@@ -38,9 +46,12 @@ export interface PublicationChartSpec {
   categories?: string[];
   points?: ChartDataPoint[];
   series?: ChartSeries[];
+  /** Optional factual reference in the same units as the horizontal slide bars. */
+  benchmark?: { label: string; value: number };
 }
 
 interface StylePalette {
+  slide?: boolean;
   bg: string;
   cardBg: string;
   border: string;
@@ -199,13 +210,15 @@ function renderWrappedText(opts: {
   return `<text x="${x.toFixed(1)}" y="${startY.toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(fontFamily)}" font-size="${fontSize}"${weightAttr} fill="${fill}">${tspans}</text>`;
 }
 
-function formatNumber(n: number, unit?: string): string {
+function formatNumber(n: number, unit?: string, slide = false): string {
   if (!Number.isFinite(n)) return "0";
+  if (slide && n < 0) return `-${formatNumber(-n, unit, true)}`;
   const abs = Math.abs(n);
   let numStr: string;
   if (abs >= 1_000_000_000) numStr = `${(n / 1_000_000_000).toFixed(1).replace(/\.0$/, "")}B`;
   else if (abs >= 1_000_000) numStr = `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
   else if (abs >= 10_000) numStr = `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
+  else if (slide && abs > 0 && abs < 1) numStr = String(Number(n.toPrecision(3)));
   else if (Math.abs(n - Math.round(n)) < 0.005) numStr = String(Math.round(n));
   else numStr = n.toFixed(1).replace(/\.0$/, "");
 
@@ -226,6 +239,62 @@ function niceUpperBound(maxVal: number): number {
   return Number((nice * pow).toPrecision(10));
 }
 
+// Budget text for the sans-serif fonts in the SVG rasterizer, including wide capitals.
+function labelWidth(text: string, size: number): number {
+  let em = 0;
+  for (const c of text) {
+    if (/[ilI.,:;|!\s]/.test(c)) em += 0.36;
+    else if (/[MW@%]|[^\u0000-\u024F]/.test(c)) em += 1;
+    else if (/[A-Z]/.test(c)) em += 0.76;
+    else em += 0.62;
+  }
+  return Math.ceil(em * size);
+}
+
+function fitLabelSize(labels: string[], width: number, preferred: number): number {
+  const widest = Math.max(1, ...labels.map(s => labelWidth(s, 100) / 100));
+  return Math.max(1, Math.min(preferred, Math.floor(width / widest)));
+}
+
+function slideChartPalette(pal: StylePalette, slide: NonNullable<ChartRenderOptions["slide"]>): StylePalette {
+  const color = (hex: string, fallback: string, minRatio = 4.5) =>
+    ensureAccessibleColorOnBg(isValidHexColor(hex) ? hex : fallback, pal.cardBg, minRatio);
+  const ink = color(slide.inkHex, pal.title);
+  const secondary = color(slide.mutedInkHex, pal.axis);
+  const accent = color(slide.accentHex, pal.primary);
+  const sans = "Arial, 'Liberation Sans', sans-serif";
+  return {
+    ...pal, slide: true, fontHeading: sans, fontBody: sans, title: ink, subtitle: secondary,
+    axis: secondary, muted: secondary, primary: accent,
+    series: [accent, ...[...pal.series.slice(1), "#287D96", "#A05536"].map(hex => color(hex, secondary, 3))],
+  };
+}
+
+function slideChartLabels(spec: PublicationChartSpec, slideTitle: string, pal: StylePalette, width: number, height: number) {
+  const normalize = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const seen = new Set([normalize(slideTitle), normalize(slideTitle.slice(0, 68))]);
+  const header: string[] = [];
+  let top = 0;
+  for (const [text, size] of [[spec.title, 30], [spec.subtitle, 24]] as const) {
+    if (!text || seen.has(normalize(text))) continue;
+    seen.add(normalize(text));
+    const lines = wrapLabelLines(text, Math.floor((width - 12) / (size * 0.6)), 2);
+    const fontSize = fitLabelSize(lines, width - 12, size);
+    header.push(renderWrappedText({
+      x: 4, y: top + fontSize, anchor: "start", lines, lineHeight: fontSize + 4,
+      fontFamily: pal.fontBody, fontSize, fontWeight: text === spec.title ? 700 : 400,
+      fill: text === spec.title ? pal.title : pal.subtitle,
+    }));
+    top += lines.length * (fontSize + 4) + 6;
+  }
+  const source = spec.sourceNote ? wrapLabelLines(spec.sourceNote, Math.floor((width - 12) / 13.5), 2) : [];
+  const footer = source.length ? renderWrappedText({
+    x: 4, y: height - 8 - (source.length - 1) * 26, anchor: "start",
+    lines: source, lineHeight: 26, fontFamily: pal.fontBody, fontSize: fitLabelSize(source, width - 12, 22), fill: pal.muted,
+  }) : "";
+  return { header, footer, top: top + 8, bottom: height - 8 - (source.length ? source.length * 26 + 12 : 0) };
+}
+
 export function renderPublicationChartSVG(
   spec: PublicationChartSpec,
   style: ReportStyle = "editorial",
@@ -236,15 +305,17 @@ export function renderPublicationChartSVG(
   const brandedSeries = bk && isValidHexColor(bk.primaryHex) && isValidHexColor(bk.secondaryHex)
     ? [bk.primaryHex, bk.secondaryHex, ...basePal.series.slice(2)]
     : basePal.series;
-  const pal: StylePalette = {
+  const reportPalette: StylePalette = {
     ...basePal,
     ...(bk && isValidHexColor(bk.primaryHex) ? { primary: bk.primaryHex, series: brandedSeries } : {}),
     ...(opts?.canvasBgHex ? { bg: opts.canvasBgHex, cardBg: opts.canvasBgHex } : {}),
   };
-  const borderless = Boolean(opts?.borderless);
-  const showTopRule = opts?.showTopRule !== undefined ? opts.showTopRule : !borderless;
-  const W = 920;
-  const H = 520;
+  const slide = opts?.slide;
+  const pal = slide ? slideChartPalette(reportPalette, slide) : reportPalette;
+  const borderless = Boolean(slide || opts?.borderless);
+  const showTopRule = !slide && (opts?.showTopRule ?? !borderless);
+  const W = slide ? (slide.wide ? 1600 : 900) : 920;
+  const H = slide ? 640 : 520;
   const title = truncateLabel(spec.title || "Quantitative Analysis", 66);
   const subtitle = spec.subtitle ? truncateLabel(spec.subtitle, 92) : "";
   const source = spec.sourceNote ? truncateLabel(spec.sourceNote, 106) : "";
@@ -258,16 +329,18 @@ export function renderPublicationChartSVG(
     headerLines.push(`<rect x="0" y="0" width="${W}" height="5" rx="2" fill="${pal.primary}"/>`);
   }
   const padX = borderless ? 20 : 32;
-  headerLines.push(
+  const labels = slide && slideChartLabels(spec, slide.title, pal, W, H);
+  if (labels) headerLines.push(...labels.header);
+  else headerLines.push(
     `<text x="${padX}" y="${borderless ? 32 : 40}" font-family="${escXml(pal.fontHeading)}" font-size="24" font-weight="700" fill="${pal.title}">${escXml(title)}</text>`,
   );
-  if (subtitle) {
+  if (subtitle && !labels) {
     headerLines.push(
       `<text x="${padX}" y="${borderless ? 56 : 64}" font-family="${escXml(pal.fontBody)}" font-size="15.5" fill="${pal.subtitle}">${escXml(subtitle)}</text>`,
     );
   }
-  const plotTop = subtitle ? (borderless ? 82 : 90) : (borderless ? 60 : 70);
-  const plotBottom = H - (source ? 48 : 26);
+  const plotTop = labels?.top ?? (subtitle ? (borderless ? 82 : 90) : (borderless ? 60 : 70));
+  const plotBottom = labels?.bottom ?? (H - (source ? 48 : 26));
 
   let bodySvg = "";
   if (spec.kind === "line" && spec.series && spec.series.length > 0 && spec.categories && spec.categories.length >= 2) {
@@ -277,7 +350,7 @@ export function renderPublicationChartSVG(
   } else if (spec.kind === "waterfall" && spec.points && spec.points.length >= 2) {
     bodySvg = renderWaterfallChart(spec.points, spec.unit, pal, W, plotTop, plotBottom);
   } else if (spec.kind === "horizontalBar" && spec.points && spec.points.length > 0) {
-    bodySvg = renderHorizontalBarChart(spec.points, spec.unit, pal, W, plotTop, plotBottom);
+    bodySvg = renderHorizontalBarChart(spec.points, spec.unit, pal, W, plotTop, plotBottom, spec.benchmark);
   } else {
     const pts = (spec.points && spec.points.length > 0)
       ? spec.points
@@ -289,14 +362,17 @@ export function renderPublicationChartSVG(
     const maxLabelLen = Math.max(0, ...sliced.map(p => String(p.label || "").trim().length));
     // Auto-promote vertical bar charts with long category/model names to horizontal bars
     // so multi-word labels (e.g., "Gemini 3.8 Flash (Cached)") remain 100% legible without truncation.
-    const shouldPromoteHorizontal =
-      sliced.length <= 8 && (maxLabelLen > 18 || (sliced.length >= 5 && maxLabelLen > 13));
+    const shouldPromoteHorizontal = sliced.length <= 8 && (
+      maxLabelLen > 18 || (sliced.length >= 5 && maxLabelLen > 13)
+      || (slide && sliced.some(p => labelWidth(p.label, 24) > W / sliced.length - 10 ||
+        labelWidth(formatNumber(p.value, spec.unit, true), 26) > W / sliced.length - 10))
+    );
     bodySvg = shouldPromoteHorizontal
-      ? renderHorizontalBarChart(sliced, spec.unit, pal, W, plotTop, plotBottom)
+      ? renderHorizontalBarChart(sliced, spec.unit, pal, W, plotTop, plotBottom, spec.benchmark)
       : renderVerticalBarChart(sliced, spec.unit, pal, W, plotTop, plotBottom);
   }
 
-  const footerSvg = source
+  const footerSvg = labels ? labels.footer : source
     ? `<line x1="${padX}" y1="${H - 32}" x2="${W - padX}" y2="${H - 32}" stroke="${pal.grid}" stroke-width="1"/>
        <text x="${padX}" y="${H - 13}" font-family="${escXml(pal.fontBody)}" font-size="12.5" fill="${pal.muted}">${escXml(source)}</text>`
     : "";
@@ -310,6 +386,74 @@ export function renderPublicationChartSVG(
   ].join("\n");
 }
 
+// Stored report charts predate the slide renderer and retain only SVG, not the
+// source data. Edit our own SVG vocabulary before rasterizing the slide copy.
+// Keep the chart's palette, axes, connectors, labels and data positions intact.
+export function reportChartForSlide(svg: string): string {
+  return svg
+    .replace(/<rect x="0" y="0" width="920" height="5"[^>]*\/>/, "")
+    .replace(/<line x1="32" y1="488" x2="888" y2="488"[^>]*\/>/, "")
+    .replace(/<rect\b[^>]*\/>/g, rect => {
+      const square = rect.replace(/\sr[xy]="[^"]*"/g, "");
+      return square.startsWith('<rect x="0" y="0" width="920" height="520"')
+        ? square.replace(/\sstroke(?:-width)?="[^"]*"/g, "")
+        : square;
+    });
+}
+
+interface BarSegment {
+  label: string;
+  startVal: number;
+  endVal: number;
+  rawVal: number;
+  isTotal: boolean;
+}
+
+// Both a column and a waterfall step are intervals on one shared, zero-based scale.
+function renderSlideColumns(
+  segments: BarSegment[], unit: string | undefined, pal: StylePalette, width: number,
+  top: number, bottom: number, bars?: ChartDataPoint[],
+): string {
+  const slot = width / segments.length;
+  const barW = Math.min(190, slot * 0.64);
+  const low = Math.min(0, ...segments.map(s => s.endVal));
+  const high = Math.max(0, ...segments.map(s => s.endVal));
+  const values = segments.map(s => `${!s.isTotal && s.rawVal >= 0 ? "+" : ""}${formatNumber(s.rawVal, unit, true)}`);
+  const valueSize = fitLabelSize(values, slot - 8, 30);
+  const labelSize = Math.min(26, Math.floor(slot / 5));
+  const names = segments.map(s => wrapLabelLines(s.label, Math.floor((slot - 8) / (labelSize * 0.62)), 3));
+  const fontSize = fitLabelSize(names.flat(), slot - 8, labelSize);
+  const labelY = bottom - 6 - (Math.max(...names.map(n => n.length)) - 1) * (fontSize + 4);
+  const base = labelY - fontSize - 12;
+  const plotH = base - top - valueSize - 12;
+  const yOf = (n: number) => base - ((n - low) / (high - low || 1)) * plotH;
+  const out: string[] = [];
+  if (low < 0 && high > 0) {
+    out.push(`<line x1="0" y1="${yOf(0)}" x2="${width}" y2="${yOf(0)}" stroke="${pal.axis}" stroke-width="2"/>`);
+  }
+  segments.forEach((s, i) => {
+    const x = slot * (i + 0.5);
+    const y = Math.min(yOf(s.startVal), yOf(s.endVal));
+    const h = Math.abs(yOf(s.startVal) - yOf(s.endVal));
+    const fill = bars ? slideBarColor(bars[i], bars, pal) : s.isTotal ? pal.primary :
+      ensureAccessibleColorOnBg(s.rawVal < 0 ? "#B64330" : "#087470", pal.cardBg, 3);
+    if (!bars && i > 0) {
+      const prev = yOf(segments[i - 1].endVal);
+      out.push(`<line x1="${x - slot + barW / 2}" y1="${prev}" x2="${x - barW / 2}" y2="${prev}" stroke="${pal.muted}" stroke-width="1.5" stroke-dasharray="4,3"/>`);
+    }
+    out.push(`<rect x="${x - barW / 2}" y="${y}" width="${barW}" height="${h}" fill="${fill}"/>`);
+    out.push(renderWrappedText({
+      x, y: y - 10, lines: [values[i]], fontFamily: pal.fontBody, fontSize: valueSize, lineHeight: valueSize,
+      anchor: "middle", fontWeight: 700, fill: pal.title,
+    }));
+    out.push(renderWrappedText({
+      x, y: labelY, lines: names[i], fontFamily: pal.fontBody, fontSize, lineHeight: fontSize + 4,
+      anchor: "middle", fill: pal.title,
+    }));
+  });
+  return out.join("\n");
+}
+
 function renderVerticalBarChart(
   points: ChartDataPoint[],
   unit: string | undefined,
@@ -320,6 +464,9 @@ function renderVerticalBarChart(
 ): string {
   const safePts = points.filter(p => Number.isFinite(p.value)).slice(0, 10);
   if (!safePts.length) return "";
+  if (pal.slide) return renderSlideColumns(safePts.map(p => ({
+    label: p.label, startVal: 0, endVal: p.value, rawVal: p.value, isTotal: true,
+  })), unit, pal, W, top, bottom, safePts);
   const left = 96;
   const right = W - 28;
   const chartW = right - left;
@@ -378,6 +525,71 @@ function renderVerticalBarChart(
   return out.join("\n");
 }
 
+// A single series needs one color. Only an explicit highlight singles out a category.
+function slideBarColor(p: ChartDataPoint, points: ChartDataPoint[], pal: StylePalette): string {
+  return p.highlight || !points.some(pt => pt.highlight) ? pal.primary : pal.muted;
+}
+
+// Direct labels replace the grid and redundant tick scale. The values share a fixed
+// right edge so even a very short bar has the same room for its number and unit.
+function renderSlideRows(
+  points: ChartDataPoint[], unit: string | undefined, pal: StylePalette,
+  width: number, top: number, bottom: number,
+  benchmark?: PublicationChartSpec["benchmark"],
+): string {
+  const reference = benchmark && Number.isFinite(benchmark.value) && typeof benchmark.label === "string"
+    && benchmark.label.trim() ? benchmark : undefined;
+  // A dedicated label row keeps the reference clear of the heading and first bar.
+  const rowTop = top + (reference ? 44 : 0);
+  const rowH = (bottom - rowTop) / points.length;
+  const barH = Math.min(60, rowH * 0.46);
+  const values = points.map(p => formatNumber(p.value, unit, true));
+  const valueSize = fitLabelSize(values, width * 0.29, 30);
+  const right = width - Math.max(...values.map(v => labelWidth(v, valueSize))) - 28;
+  const labelSize = Math.min(28, Math.floor(rowH * 0.4));
+  const labelBudget = Math.min(width * 0.39, right * 0.52);
+  const names = points.map(p => labelWidth(p.label, labelSize) <= labelBudget
+    ? [p.label] : wrapLabelLines(p.label, Math.floor(labelBudget / (labelSize * 0.61)), 2));
+  const fontSize = fitLabelSize(names.flat(), labelBudget, labelSize);
+  const left = Math.max(...names.flat().map(s => labelWidth(s, fontSize))) + 26;
+  const low = Math.min(0, reference?.value ?? 0, ...points.map(p => p.value));
+  const high = Math.max(0, reference?.value ?? 0, ...points.map(p => p.value));
+  const xOf = (n: number) => left + ((n - low) / (high - low || 1)) * (right - left);
+  const origin = xOf(0);
+  const out: string[] = [];
+  if (low < 0 && high > 0 && reference?.value !== 0) {
+    out.push(`<line x1="${origin}" y1="${rowTop}" x2="${origin}" y2="${bottom}" stroke="${pal.axis}" stroke-width="2"/>`);
+  }
+  points.forEach((p, i) => {
+    const cy = rowTop + rowH * (i + 0.5);
+    const x = xOf(p.value);
+    out.push(renderWrappedText({
+      x: 4, y: cy + fontSize * 0.34, lines: names[i], verticalCenter: true, lineHeight: fontSize * 1.12,
+      fontFamily: pal.fontBody, fontSize, fontWeight: p.highlight ? 700 : 400, anchor: "start", fill: pal.title,
+    }));
+    out.push(`<rect x="${Math.min(x, origin).toFixed(1)}" y="${(cy - barH / 2).toFixed(1)}" width="${Math.abs(x - origin).toFixed(1)}" height="${barH.toFixed(1)}" fill="${slideBarColor(p, points, pal)}"/>`);
+    out.push(renderWrappedText({
+      x: width - 4, y: cy + valueSize * 0.34, lines: [values[i]], lineHeight: valueSize,
+      fontFamily: pal.fontBody, fontSize: valueSize, fontWeight: 700, anchor: "end", fill: pal.title,
+    }));
+  });
+  if (reference) {
+    const x = xOf(reference.value);
+    const text = `${reference.label.trim()} ${formatNumber(reference.value, unit, true)}`;
+    const size = fitLabelSize([text], width - 24, 27);
+    const inset = labelWidth(text, size) / 2 + 10;
+    out.push(renderWrappedText({
+      x: Math.max(inset, Math.min(width - inset, x)), y: top + 27, lines: [text], lineHeight: size,
+      fontFamily: pal.fontBody, fontSize: size, fontWeight: 700, anchor: "middle", fill: pal.title,
+    }));
+    // Knock out a narrow channel so the marker remains visible even on a dark bar.
+    const marker = `x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" y1="${rowTop - 4}" y2="${(bottom - (rowH - barH) / 4).toFixed(1)}"`;
+    out.push(`<line ${marker} stroke="${pal.cardBg}" stroke-width="6"/>`);
+    out.push(`<line ${marker} stroke="${pal.title}" stroke-width="2.5"/>`);
+  }
+  return out.join("\n");
+}
+
 function renderHorizontalBarChart(
   points: ChartDataPoint[],
   unit: string | undefined,
@@ -385,9 +597,11 @@ function renderHorizontalBarChart(
   W: number,
   top: number,
   bottom: number,
+  benchmark?: PublicationChartSpec["benchmark"],
 ): string {
   const safePts = points.filter(p => Number.isFinite(p.value)).slice(0, 8);
   if (!safePts.length) return "";
+  if (pal.slide) return renderSlideRows(safePts, unit, pal, W, top, bottom, benchmark);
   const longest = Math.max(...safePts.map(p => String(p.label || "").trim().length), 10);
   const left = Math.min(300, Math.max(190, Math.round(longest * 8.6 + 34)));
   const right = W - 112;
@@ -505,23 +719,37 @@ function renderLineChart(
   const allVals = safeSeries.flatMap(s => s.values.slice(0, safeCats.length)).filter(Number.isFinite);
   if (safeCats.length < 2 || !allVals.length) return "";
 
-  const legendH = safeSeries.length > 1 ? 30 : 0;
-  const plotTop = top + legendH;
-  const left = 96;
-  const right = W - 36;
-  const chartW = right - left;
-  const chartH = Math.max(130, bottom - plotTop - 36);
   const rawMax = Math.max(...allVals, 1);
   const rawMin = Math.min(...allVals);
   const maxVal = niceUpperBound(rawMax * 1.06);
   const minVal = rawMin < 0 ? -niceUpperBound(Math.abs(rawMin) * 1.08) : 0;
   const span = Math.max(1e-6, maxVal - minVal);
   const out: string[] = [];
+  const legendCols = pal.slide && W < 1000 ? 2 : safeSeries.length;
+  const legendH = safeSeries.length > 1 ? (pal.slide ? 36 * Math.ceil(safeSeries.length / legendCols) : 30) : 0;
+  const plotTop = top + legendH + (pal.slide ? 30 : 0);
+  const ticks = Array.from({ length: 5 }, (_, i) => formatNumber(minVal + span * (i / 4), unit, pal.slide));
+  const left = pal.slide ? 24 + Math.max(...ticks.map(t => labelWidth(t, 22))) : 96;
+  const right = W - (pal.slide ? Math.min(90, 6 + labelWidth(safeCats.at(-1)!, 22) / 2) : 36);
+  const chartW = right - left;
+  const chartH = Math.max(130, bottom - plotTop - (pal.slide ? 78 : 36));
+  const step = chartW / (safeCats.length - 1);
 
   if (safeSeries.length > 1) {
     let lx = left;
     safeSeries.forEach((s, idx) => {
       const color = pal.series[idx % pal.series.length];
+      if (pal.slide) {
+        const x = 6 + (idx % legendCols) * (W / legendCols);
+        const y = top + 22 + 36 * Math.floor(idx / legendCols);
+        out.push(`<circle cx="${x + 6}" cy="${y - 7}" r="8" fill="${color}"/>`);
+        out.push(renderWrappedText({
+          x: x + 26, y, lines: [s.name], anchor: "start", lineHeight: 28, fontFamily: pal.fontBody,
+          fontSize: fitLabelSize([s.name], W / legendCols - 42, 24),
+          fill: pal.title,
+        }));
+        return;
+      }
       const name = truncateLabel(s.name, 22);
       out.push(`<circle cx="${lx + 6}" cy="${top + 10}" r="6" fill="${color}"/>`);
       out.push(`<text x="${lx + 18}" y="${top + 15}" font-family="${escXml(pal.fontBody)}" font-size="14.5" font-weight="600" fill="${pal.axis}">${escXml(name)}</text>`);
@@ -532,14 +760,23 @@ function renderLineChart(
   for (let i = 0; i <= 4; i++) {
     const frac = i / 4;
     const y = plotTop + chartH * (1 - frac);
-    const val = minVal + span * frac;
-    out.push(`<line x1="${left}" y1="${y.toFixed(1)}" x2="${right}" y2="${y.toFixed(1)}" stroke="${pal.grid}" stroke-width="1"/>`);
-    out.push(`<text x="${left - 12}" y="${(y + 5).toFixed(1)}" text-anchor="end" font-family="${escXml(pal.fontBody)}" font-size="14" fill="${pal.axis}">${escXml(formatNumber(val, unit))}</text>`);
+    out.push(`<line x1="${left}" y1="${y.toFixed(1)}" x2="${right}" y2="${y.toFixed(1)}" stroke="${pal.slide ? pal.axis : pal.grid}"${pal.slide ? ' opacity="0.22"' : ""} stroke-width="1"/>`);
+    out.push(`<text x="${left - 12}" y="${(y + (pal.slide ? 8 : 5)).toFixed(1)}" text-anchor="end" font-family="${escXml(pal.fontBody)}" font-size="${pal.slide ? 22 : 14}" fill="${pal.axis}">${escXml(ticks[i])}</text>`);
   }
   out.push(`<line x1="${left}" y1="${(plotTop + chartH).toFixed(1)}" x2="${right}" y2="${(plotTop + chartH).toFixed(1)}" stroke="${pal.axis}" stroke-width="1.4"/>`);
 
   safeCats.forEach((cat, idx) => {
     const x = left + (chartW * idx) / (safeCats.length - 1);
+    if (pal.slide) {
+      const budget = Math.min(step - 6, 2 * Math.min(x, W - x) - 8);
+      const label = truncateLabel(cat, Math.max(4, Math.floor(budget / 13)));
+      out.push(renderWrappedText({
+        x, y: bottom - 9, lines: [label], lineHeight: 26, fontFamily: pal.fontBody,
+        fontSize: fitLabelSize([label], budget, 22),
+        anchor: "middle", fill: pal.title,
+      }));
+      return;
+    }
     out.push(`<text x="${x.toFixed(1)}" y="${(plotTop + chartH + 24).toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="14" font-weight="600" fill="${pal.axis}">${escXml(truncateLabel(cat, 11))}</text>`);
   });
 
@@ -552,9 +789,26 @@ function renderLineChart(
       return { x, y, val };
     });
     const d = coords.map((c, i) => `${i === 0 ? "M" : "L"} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" ");
-    out.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>`);
+    out.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${pal.slide ? 5 : 3.6}" stroke-linecap="round" stroke-linejoin="round"/>`);
     coords.forEach((c, idx) => {
       out.push(`<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="5.5" fill="${pal.bg}" stroke="${color}" stroke-width="3"/>`);
+      if (pal.slide) {
+        // Place direct labels on the open side of a point. Sloping lines can
+        // otherwise run straight through the label at either edge of the plot.
+        if (safeSeries.length > 1) return;
+        const text = formatNumber(c.val, unit, true);
+        const anchor = idx === 0 ? "start" : idx === coords.length - 1 ? "end" : "middle";
+        const size = fitLabelSize([text], step - 4, 24);
+        if (size < 18 || (anchor === "middle" && (coords.length > 7 || size < 24))) return;
+        const neighborY = [coords[idx - 1]?.y ?? c.y, coords[idx + 1]?.y ?? c.y];
+        const below = Math.max(...neighborY) <= c.y;
+        if (!below && Math.min(...neighborY) < c.y) return;
+        out.push(renderWrappedText({
+          x: c.x, y: below ? c.y + size + 11 : c.y - 14, anchor, lines: [text], lineHeight: size,
+          fontFamily: pal.fontBody, fontSize: size, fontWeight: 700, fill: pal.title,
+        }));
+        return;
+      }
       const showLabel = safeSeries.length === 1
         ? (coords.length <= 7 || idx === 0 || idx === coords.length - 1 || idx % 2 === 0)
         : idx === coords.length - 1;
@@ -576,14 +830,14 @@ function renderDonutChart(
   top: number,
   bottom: number,
 ): string {
-  const safePts = points.filter(p => Number.isFinite(p.value) && p.value > 0).slice(0, 6);
+  const safePts = points.filter(p => Number.isFinite(p.value) && p.value > 0).slice(0, pal.slide ? 8 : 6);
   const total = safePts.reduce((acc, p) => acc + p.value, 0);
   if (!safePts.length || total <= 0) return "";
 
   const isPercentOf100 = (unit || "").trim() === "%" && Math.abs(total - 100) <= 3;
-  const cx = 232;
+  const cx = pal.slide ? Math.round(W * 0.228) : 232;
   const cy = top + (bottom - top) / 2;
-  const r = Math.min(150, (bottom - top) / 2 - 12);
+  const r = Math.min(pal.slide ? cx - 8 : 150, (bottom - top) / 2 - 12);
   const ir = r * 0.56;
   let angle = -Math.PI / 2;
   const out: string[] = [];
@@ -609,6 +863,35 @@ function renderDonutChart(
     angle = end;
   });
 
+  if (pal.slide) {
+    const center = formatNumber(total, unit, true);
+    const centerSize = fitLabelSize([center], ir * 1.8, 48);
+    out.push(renderWrappedText({
+      x: cx, y: cy + centerSize * 0.34, anchor: "middle", lines: [center], lineHeight: centerSize,
+      fontFamily: pal.fontBody, fontSize: centerSize, fontWeight: 700, fill: pal.title,
+    }));
+    const legendX = Math.round(0.5 * W);
+    const rowH = Math.min(80, (bottom - top) / safePts.length);
+    const values = safePts.map(p => isPercentOf100 ? formatNumber(p.value, unit, true)
+      : `${formatNumber(p.value, unit, true)} (${Math.round(p.value / total * 100)}%)`);
+    const size = fitLabelSize(values, 0.24 * W, Math.min(26, Math.floor(rowH * 0.4)));
+    const nameBudget = W - legendX - Math.max(...values.map(v => labelWidth(v, size))) - 50;
+    const names = safePts.map(p => wrapLabelLines(p.label, Math.floor(nameBudget / (size * 0.62)), 2));
+    const fontSize = fitLabelSize(names.flat(), nameBudget, size);
+    safePts.forEach((_, i) => {
+      const y = cy + (i - (safePts.length - 1) / 2) * rowH;
+      out.push(`<rect x="${legendX}" y="${y - 9}" width="18" height="18" fill="${pal.series[i]}"/>`);
+      out.push(renderWrappedText({
+        x: legendX + 30, y: y + fontSize * 0.34, lines: names[i], lineHeight: fontSize * 1.12,
+        fontSize, fontFamily: pal.fontBody, verticalCenter: true, fill: pal.title, anchor: "start",
+      }));
+      out.push(renderWrappedText({
+        x: W - 4, y: y + size * 0.34, lines: [values[i]], lineHeight: size,
+        fontSize: size, fontFamily: pal.fontBody, fontWeight: 700, fill: pal.title, anchor: "end",
+      }));
+    });
+    return out.join("\n");
+  }
   out.push(`<text x="${cx}" y="${cy - 8}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="13" font-weight="700" letter-spacing="0.8" fill="${pal.muted}">TOTAL</text>`);
   out.push(`<text x="${cx}" y="${cy + 20}" text-anchor="middle" font-family="${escXml(pal.fontHeading)}" font-size="26" font-weight="700" fill="${pal.title}">${escXml(formatNumber(total, unit))}</text>`);
 
@@ -647,14 +930,7 @@ function renderWaterfallChart(
   const chartH = Math.max(140, bottom - top - 56);
 
   // Build cumulative bridge segments: first bar and highlighted/final "total"/"net" bar anchor to 0.
-  interface BarSeg {
-    label: string;
-    startVal: number;
-    endVal: number;
-    rawVal: number;
-    isTotal: boolean;
-  }
-  const segs: BarSeg[] = [];
+  const segs: BarSegment[] = [];
   let running = 0;
   safePts.forEach((p, idx) => {
     const lower = p.label.toLowerCase();
@@ -674,6 +950,7 @@ function renderWaterfallChart(
     }
   });
 
+  if (pal.slide) return renderSlideColumns(segs, unit, pal, W, top, bottom);
   const allExtremes = segs.flatMap(s => [0, s.startVal, s.endVal]);
   const rawMax = Math.max(...allExtremes, 1);
   const rawMin = Math.min(...allExtremes, 0);
@@ -858,6 +1135,59 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   }, "academic", { canvasBgHex: "#FCFCFA", borderless: true });
   assert.ok(netZeroWaterfall.includes("60 Gt") && !netZeroWaterfall.includes("100 Gt"), "50 Gt waterfall must scale Y-axis to 60 Gt, not 100 Gt");
   assert.ok(netZeroWaterfall.includes("-13 Gt") && netZeroWaterfall.includes("0 Gt"), "Final negative step and 0 Gt target must both be visibly labeled");
+
+  const slide = { title: "Median home values", inkHex: "#0C182E", mutedInkHex: "#465168", accentHex: "#5542CF" };
+  for (const kind of ["bar", "horizontalBar", "line", "donut", "waterfall"] as const) {
+    const spec = {
+      kind, title: "A & B", sourceNote: "Source: A & B",
+      categories: ["A", "B"], series: [{ name: "Total", values: [60, 40] }],
+      points: [{ label: "A", value: 60 }, { label: "B", value: 40 }],
+    };
+    const report = renderPublicationChartSVG(spec);
+    const reused = reportChartForSlide(report);
+    assert.match(report, /rx="12"/);
+    assert.deepEqual(reused.match(/<text\b[^>]*>.*?<\/text>/g), report.match(/<text\b[^>]*>.*?<\/text>/g));
+    assert.equal(reportChartForSlide(reused), reused);
+    for (const chart of [reused, renderPublicationChartSVG(spec, "editorial", { slide })]) {
+      assert.doesNotMatch(chart, /<rect\b[^>]*\sr[xy]=/, kind);
+      assert.doesNotMatch(chart, /<rect x="0" y="0"[^>]*(?:stroke=|height="5")|<line x1="32" y1="488"/, kind);
+    }
+  }
+  const housing: PublicationChartSpec = {
+    kind: "horizontalBar", title: "Median Home Values", unit: "$",
+    sourceNote: "Source: U.S. News & World Report",
+    points: [
+      { label: "The Woodlands, TX", value: 472800 },
+      { label: "Midland, MI", value: 206176 },
+      { label: "Weirton, WV", value: 124700 },
+      { label: "Altoona, PA", value: 115035 },
+    ],
+  };
+  const rows = renderPublicationChartSVG(housing, "editorial", { slide });
+  assert.ok(rows.includes('viewBox="0 0 900 640"') && !rows.includes(">Median Home Values<"));
+  assert.ok(!/ rx=|<line |Georgia/.test(rows), "Slide bars must have no frame, rule, rounded ends or serif header");
+  assert.equal(rows.match(/fill="#5542CF"/g)?.length, 4, "One series should use a single accent");
+  assert.ok(rows.includes("The Woodlands, TX") && rows.includes("$206.2K") && rows.includes("Source: U.S. News &amp; World Report"));
+
+  // One common scale for bars and benchmark, including benchmarks above every value.
+  const benchmark = { label: "U.S. median", value: 360000 };
+  assert.equal(renderPublicationChartSVG({ ...housing, benchmark }), renderPublicationChartSVG(housing));
+  assert.equal(renderPublicationChartSVG({ ...housing, benchmark: { ...benchmark, value: NaN } }, "editorial", { slide }), rows);
+  for (const value of [360000, 600000]) {
+    const chart = renderPublicationChartSVG({ ...housing, benchmark: { ...benchmark, value } },
+      "editorial", { slide: { ...slide, wide: value === 600000 } });
+    assert.ok(chart.includes(value === 360000 ? "U.S. median $360K" : "U.S. median $600K"));
+    const [, start, length] = chart.match(/<rect x="([1-9][\d.]*)" y="[\d.]+" width="([\d.]+)"/)!;
+    const [, x] = chart.match(/<line x1="([\d.]+)" x2="\1"/)!;
+    assert.ok(Math.abs(Number(x) - (Number(start) + Number(length) * value / 472800)) < 0.15);
+  }
+
+  const wide = renderPublicationChartSVG({
+    kind: "horizontalBar", title: "Change", unit: "$",
+    points: [{ label: "Income", value: 0.001 }, { label: "Cost", value: -0.002 }, { label: "Flat", value: 0 }],
+  }, "technical", { canvasBgHex: "#0E173B", slide: { ...slide, wide: true, inkHex: "#FFFFFF" } });
+  assert.ok(wide.includes('viewBox="0 0 1600 640"') && wide.includes('fill="#FFFFFF"'));
+  assert.ok(wide.includes("-$0.002") && wide.includes("$0.001") && wide.includes('width="0.0"'));
 
   console.log("chart-svg self-check ✓");
 }
