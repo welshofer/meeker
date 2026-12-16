@@ -14,7 +14,7 @@ struct TodayActionHubWidget: Widget {
         }
         .configurationDisplayName("Meeker Today")
         .description("See upcoming events, check off tasks and start a voice capture.")
-        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge])
     }
 }
 
@@ -22,18 +22,7 @@ private struct TodayActionHubView: View {
     @Environment(\.widgetFamily) private var family
     let entry: MeekerWidgetEntry
 
-    private var displayedItems: [ActionItem] {
-        let today = DateFormatting.ymdString(entry.date)
-        return entry.allItems.filter { item in
-            guard item.kind == .task, item.status == .created else { return false }
-            guard entry.filter != .all, let due = item.dueDate, !due.isEmpty else { return true }
-            return due <= today
-        }.sorted { a, b in
-            if (a.pinned == true) != (b.pinned == true) { return a.pinned == true }
-            if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
-            return (a.dueDate ?? "9999") < (b.dueDate ?? "9999")
-        }
-    }
+    private var displayedItems: [ActionItem] { entry.tasks }
 
     private var bucketDeepLink: URL {
         if family == .systemSmall, let item = displayedItems.first { return item.todayWidgetLink }
@@ -47,11 +36,55 @@ private struct TodayActionHubView: View {
                 smallView
             case .systemMedium:
                 mediumView
+            case .systemExtraLarge:
+                HStack(spacing: 20) {
+                    scheduleColumn
+                    Divider()
+                    largeView
+                }
             default:
                 largeView
             }
         }
         .widgetURL(bucketDeepLink)
+    }
+
+    private var scheduleColumn: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(entry.date, format: .dateTime.weekday(.wide).month().day())
+                .font(.title2.bold())
+                .widgetAccentable()
+            if entry.schedule.isEmpty {
+                Label("No upcoming events", systemImage: "calendar.badge.checkmark")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(entry.schedule) { event in
+                Link(destination: event.item.todayWidgetLink) {
+                    HStack(spacing: 10) {
+                        Capsule().fill(WidgetPalette.cobalt).frame(width: 4, height: 36)
+                            .widgetAccentable()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(event.item.title).font(.headline).lineLimit(1).privacySensitive()
+                            if event.start <= entry.date && event.item.allDay != true {
+                                Text("Now · Ends \(event.end, style: .time)")
+                                    .foregroundStyle(WidgetPalette.sage)
+                            } else if event.item.allDay == true {
+                                Text("All day · \(event.start, style: .date)")
+                            } else {
+                                Text(event.start, format: .dateTime.month().day().hour().minute())
+                            }
+                        }
+                        .font(.caption.monospacedDigit())
+                        .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            Spacer(minLength: 0)
+            Link("Open Today", destination: URL(string: "meeker://today")!)
+                .font(.subheadline.bold()).foregroundStyle(WidgetPalette.amber)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     // MARK: - Small Widget
@@ -219,7 +252,7 @@ private struct TodayActionHubView: View {
             }
 
             // Next Event Banner
-            if let nextEvt = entry.snapshot.nextEvent {
+            if family != .systemExtraLarge, let nextEvt = entry.snapshot.nextEvent {
                 HStack(spacing: 8) {
                     Link(destination: nextEvt.todayWidgetLink) {
                         HStack(spacing: 8) {
