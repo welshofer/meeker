@@ -1,4 +1,71 @@
+import UIKit
 import XCTest
+
+@MainActor
+final class TextPasteTests: XCTestCase {
+    private let app = XCUIApplication()
+
+    override func setUp() async throws {
+        continueAfterFailure = false
+        app.launchArguments = ["--ui-testing"]
+        app.launch()
+    }
+
+    private func paste(_ text: String, into field: XCUIElement, expected: String? = nil, focus: Bool = true) {
+        UIPasteboard.general.string = text
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        if focus { field.tap() }
+        let paste = app.descendants(matching: .any)["editing.paste"].firstMatch
+        XCTAssertTrue(paste.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(paste.wait(for: \.isEnabled, toEqual: true, timeout: 4))
+        paste.tap()
+        let inserted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expected ?? text), object: field)
+        XCTAssertEqual(XCTWaiter.wait(for: [inserted], timeout: 5), .completed, app.debugDescription)
+    }
+
+    func testPasteMultilineIntoCapture() {
+        let field = app.descendants(matching: .any)["capture.composer"].firstMatch
+        let message = "Plan the trip\nCall Zoë ☕️"
+        paste(message, into: field)
+        XCTAssertEqual(app.buttons["capture.send"].label, "Send message")
+    }
+
+    func testPasteIntoSingleLineSearch() {
+        app.buttons["Memory"].firstMatch.tap()
+        let field = app.textFields["Search conversations"]
+        paste("Maya", into: field)
+    }
+
+    func testPasteReplacesSelectionInCapture() {
+        let field = app.descendants(matching: .any)["capture.composer"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        field.tap()
+        field.typeText("Call Maya")
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+            .withOffset(CGVector(dx: 13, dy: 0)).doubleTap()
+        paste("Meet", into: field, expected: "Meet Maya", focus: false)
+    }
+
+    func testPastePreservesTypedDraft() {
+        let field = app.descendants(matching: .any)["capture.composer"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        field.tap()
+        field.typeText("Read ")
+        paste("https://example.org/notes", into: field,
+              expected: "Read https://example.org/notes", focus: false)
+    }
+
+    func testPasteIntoImportTextEditor() {
+        let tools = app.buttons["Add to conversation"]
+        XCTAssertTrue(tools.waitForExistence(timeout: 10))
+        tools.tap()
+        app.buttons["Attach a source"].tap()
+        let text = app.segmentedControls.buttons["Text"].firstMatch
+        XCTAssertTrue(text.waitForExistence(timeout: 8))
+        text.tap()
+        paste("Bring the maps.\nPrint copies.", into: app.textViews["import.text"])
+    }
+}
 
 @MainActor
 final class LiveCameraRotationTests: XCTestCase {

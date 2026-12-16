@@ -7,6 +7,7 @@ import SwiftUI
 /// renders live actions, and toggles upright live camera vision across folded/unfolded iPhone Duo layouts.
 struct LiveCompanionSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var model: MeekerAppModel
 
@@ -45,7 +46,7 @@ struct LiveCompanionSheet: View {
         NavigationStack {
             GeometryReader { geometry in
                 let size = geometry.size
-                if size.width >= 600 || (size.width > size.height && size.width >= 500) {
+                if size.width >= 600 || (verticalSizeClass == .compact && size.width >= 500) {
                     sideBySide(height: size.height)
                 } else {
                     portrait(height: size.height)
@@ -497,6 +498,7 @@ struct LiveCompanionSheet: View {
                 .accessibilityLabel("Message Meeker")
                 .submitLabel(.send)
                 .onSubmit(submitTextNudge)
+                .meekerPaste()
             if !textNudge.isEmpty {
                 Button(action: submitTextNudge) {
                     Image(systemName: "arrow.up.circle.fill").font(.title2).frame(width: 44, height: 44)

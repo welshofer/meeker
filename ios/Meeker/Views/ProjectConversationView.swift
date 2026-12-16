@@ -253,6 +253,7 @@ struct ProjectConversationView: View {
                     .lineLimit(1...5)
                     .focused($focused)
                     .disabled(speech.isRecording)
+                    .meekerPaste()
                 Button {
                     if speech.isRecording { stopDictation() } else { beginDictation() }
                 } label: {

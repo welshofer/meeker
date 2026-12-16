@@ -245,6 +245,7 @@ struct CaptureView: View {
                 TextField("Message Meeker", text: $model.captureDraft, axis: .vertical)
                     .lineLimit(1...5).focused($editorFocused).padding(.vertical, 13)
                     .accessibilityIdentifier("capture.composer")
+                    .meekerPaste()
                 Button(action: record) {
                     Image(systemName: "mic.fill").font(.title3)
                         .frame(width: 44, height: 48).contentShape(Rectangle())
@@ -485,6 +486,7 @@ struct CaptureView: View {
         NavigationStack {
             Form {
                 TextField("Transcript", text: $corrections, axis: .vertical).lineLimit(3...18)
+                    .meekerPaste()
                 if !appliedCorrections.isEmpty { proofreadCorrectionsBar }
                 if !flaggedTokens.isEmpty { flaggedWordsBar }
                 Text("Saving updates open suggestions. Items you’ve approved stay as they are.").font(.footnote).foregroundStyle(.secondary)

@@ -1455,6 +1455,7 @@ private struct CreatorInstructionsCard: View {
             TextField(placeholder, text: $text, axis: .vertical)
                 .font(.subheadline)
                 .lineLimit(2...4)
+                .meekerPaste()
                 .padding(10)
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .overlay(

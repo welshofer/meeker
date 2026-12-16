@@ -37,7 +37,7 @@ private struct TodayActionHubView: View {
 
     private var bucketDeepLink: URL {
         if family == .systemSmall, let item = displayedItems.first { return item.todayWidgetLink }
-        return URL(string: "meeker://today?bucket=tasks")!
+        return URL(string: "meeker://today")!
     }
 
     var body: some View {

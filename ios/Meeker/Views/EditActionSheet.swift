@@ -94,10 +94,13 @@ struct EditActionSheet: View {
             Form {
                 Section {
                     TextField(original.kind == .searchQuery ? "Research question" : "Title", text: $title, axis: .vertical)
+                        .meekerPaste()
                     TextField("Notes", text: $notes, axis: .vertical)
                         .lineLimit(3...6)
+                        .meekerPaste()
                     TextField("Tags, separated by commas", text: $tagsText)
                         .textInputAutocapitalization(.never)
+                        .meekerPaste()
                         .autocorrectionDisabled()
                 }
 

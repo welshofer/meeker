@@ -245,7 +245,10 @@ struct DayTimeline: View {
         }
         .frame(height: height + (typeSize.isAccessibilitySize ? 36 : 24))
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-        .accessibilityHidden(true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Day timeline")
+        .accessibilityValue(plan.events.count == 1 ? "1 event" : "\(plan.events.count) events")
+        .accessibilityIdentifier("day.timeline")
     }
 }
 

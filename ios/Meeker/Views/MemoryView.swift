@@ -204,6 +204,7 @@ struct MemoryView: View {
                 Divider().frame(height: 20)
                 TextField("Search conversations", text: $search, prompt: Text("Search conversations").foregroundStyle(.secondary))
                     .focused($focused, equals: .search)
+                    .meekerPaste()
                     .autocorrectionDisabled()
                     .submitLabel(.search)
                 if !search.isEmpty {
@@ -362,6 +363,7 @@ private struct MemoryComposer: View {
             TextField(prompt, text: $text, prompt: Text(prompt).foregroundStyle(.secondary))
                 .submitLabel(.send)
                 .onSubmit(submit)
+                .meekerPaste()
             Button(action: submit) {
                 Group {
                     if busy {
@@ -772,6 +774,7 @@ private struct MemoryEditor: View {
                     TextField("Conversation title", text: $draft.title, axis: .vertical)
                         .font(.headline)
                         .accessibilityIdentifier("memory.title")
+                        .meekerPaste()
                     DisclosureGroup(isExpanded: $replacing) {
                         if replacing { replacementFields }
                     } label: {
@@ -789,14 +792,17 @@ private struct MemoryEditor: View {
                         .frame(minHeight: 210)
                         .accessibilityLabel("Transcript")
                         .accessibilityIdentifier("memory.transcript")
+                        .meekerPaste()
                 }
                 Section("Key takeaway") {
                     TextField("Key takeaway", text: $draft.takeaway, axis: .vertical)
                         .lineLimit(2...6)
+                        .meekerPaste()
                 }
                 Section("Notes") {
                     TextField("Notes", text: $draft.notes, axis: .vertical)
                         .lineLimit(3...8)
+                        .meekerPaste()
                 }
             }
             .autocorrectionDisabled()
@@ -852,9 +858,11 @@ private struct MemoryEditor: View {
         TextField("Find", text: $find)
             .textInputAutocapitalization(.never)
             .accessibilityIdentifier("memory.find")
+            .meekerPaste()
         TextField("Replace with", text: $replacement)
             .textInputAutocapitalization(.never)
             .accessibilityIdentifier("memory.replacement")
+            .meekerPaste()
         // A name can recur in model-generated notes and in both speakers' turns.
         // Match whole words so fixing “Jo” leaves “Jordan” alone.
         if !term.isEmpty, let pattern = try? NSRegularExpression(

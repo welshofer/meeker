@@ -63,10 +63,19 @@ struct MeekerApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    // A tab tap opens the whole day. Deep links set selectedTab directly
+    // so their requested reminder, event or schedule stays intact.
+    private var tabSelection: Binding<AppTab> {
+        Binding(get: { model.selectedTab }, set: { tab in
+            if tab == .today { model.requestedTodayBucket = "today" }
+            model.selectedTab = tab
+        })
+    }
+
     var body: some Scene {
         WindowGroup {
             ZStack(alignment: .bottom) {
-                TabView(selection: $model.selectedTab) {
+                TabView(selection: tabSelection) {
                     CaptureView(model: model)
                         .tabItem { Label("Capture", systemImage: "waveform") }
                         .tag(AppTab.capture)

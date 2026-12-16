@@ -400,10 +400,10 @@ struct TodayInboxView: View {
                 Divider()
                 sectionLink("Schedule", .schedule)
                 notice
+                DayTimeline(plan: plan)
                 if loading { ProgressView("Loading calendar…") }
                 else if plan.events.isEmpty { emptyAgenda(day: today) }
                 else {
-                    DayTimeline(plan: plan)
                     TimelineView(.everyMinute) { context in
                         if let next = plan.events.first(where: { event in
                             guard event.item.allDay != true, let start = event.start else { return false }
@@ -549,6 +549,28 @@ struct TodayInboxView: View {
         }
     }
 
+    private var reminderDayOverview: some View {
+        ScheduleWindow(model: model, day: today, revision: calendarRevision) { events, _, _ in
+            Button {
+                path = []
+            } label: {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("Today’s schedule", systemImage: "calendar")
+                            .font(.headline)
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                    }
+                    DayTimeline(plan: DaySchedule(day: today, events: events))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Show Today overview")
+            .accessibilityIdentifier("reminders.todayOverview")
+        }
+    }
+
     private var reminderList: some View {
         let all = planReminders
         let scope = reminderScope
@@ -607,6 +629,7 @@ struct TodayInboxView: View {
                                 Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 44)
                             }.accessibilityLabel("Sort and filter reminders")
                         }
+                        if scope == .today { reminderDayOverview }
                         SearchBox(query: $reminderSearch, hint: "Search reminders")
                         if let tag { Button("Clear #\(tag)", systemImage: "xmark.circle") { self.tag = nil } }
                         activeFocus
@@ -1154,8 +1177,10 @@ private struct EditAppleReminderSheet: View {
             Form {
                 Section("Reminder") {
                     TextField("Title", text: $title)
+                        .meekerPaste()
                     TextField("Notes", text: $notes, axis: .vertical)
                         .lineLimit(3...6)
+                        .meekerPaste()
                 }
 
                 if !lists.isEmpty {
@@ -1257,6 +1282,7 @@ private struct SearchBox: View {
         HStack {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
             TextField(hint, text: $query).submitLabel(.search).autocorrectionDisabled()
+                .meekerPaste()
             if !query.isEmpty {
                 Button("Clear", systemImage: "xmark.circle.fill") { query = "" }.labelStyle(.iconOnly).tint(.secondary)
             }
@@ -1460,10 +1486,12 @@ private struct PlanComposer: View {
                 }
                 Section {
                     TextField(event ? "Event title" : "Remind me to…", text: $title, axis: .vertical)
+                        .meekerPaste()
                     if parsed.cleanTitle != cleanTitle && !parsed.cleanTitle.isEmpty {
                         Button("Use suggested details for “\(parsed.cleanTitle)”") { apply(parsed) }
                     }
                     TextField("Notes", text: $notes, axis: .vertical).lineLimit(2...6)
+                        .meekerPaste()
                 }
                 if event {
                     Section {
@@ -1498,6 +1526,7 @@ private struct PlanComposer: View {
                 }
                 if event || listID == nil {
                     TextField("Tags, separated by commas", text: $tags)
+                        .meekerPaste()
                     Button("Send to Capture for approval") { save(approve: false) }.disabled(invalid)
                 }
                 let pending = unfinished
@@ -1899,8 +1928,10 @@ private struct ProjectComposer: View {
             Form {
                 Section("Research a question") {
                     TextField("What would you like to explore?", text: $query, axis: .vertical).lineLimit(3...8)
+                        .meekerPaste()
                     if output != .sheet {
                         TextField("Optional instructions", text: $notes, axis: .vertical).lineLimit(2...6)
+                            .meekerPaste()
                     }
                 }
                 Section("Start with") {

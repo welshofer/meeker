@@ -450,22 +450,22 @@ struct ImportSourceSheet: View {
         }
     }
 
-    private func pasteURLFromClipboard() {
+    private func pasteURLFromClipboard(_ text: String) {
         MeekerHaptics.lightTap()
         errorMessage = nil
-        guard let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !clip.isEmpty else {
+        let clip = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clip.isEmpty else {
             errorMessage = "Clipboard is empty — copy a web or YouTube link first."
             return
         }
         urlText = clip
     }
 
-    private func pasteTextFromClipboard() {
+    private func pasteTextFromClipboard(_ text: String) {
         MeekerHaptics.lightTap()
         errorMessage = nil
-        guard let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !clip.isEmpty else {
+        let clip = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clip.isEmpty else {
             errorMessage = "Clipboard is empty."
             return
         }
@@ -851,7 +851,7 @@ private struct ImportModeHeaderCard: View {
 private struct ImportURLPanelView: View {
     @Binding var urlText: String
     @Binding var customTitle: String
-    let onPasteURL: () -> Void
+    let onPasteURL: (String) -> Void
 
     private var isYouTube: Bool {
         ImportSourceFormatting.isYouTubeURL(urlText)
@@ -867,20 +867,16 @@ private struct ImportURLPanelView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.primary)
                 Spacer()
-                Button(action: onPasteURL) {
-                    Label("Paste", systemImage: "doc.on.clipboard")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
-                        .foregroundStyle(MeekerTheme.amber)
+                PasteButton(payloadType: String.self) { values in
+                    onPasteURL(values.joined(separator: "\n"))
                 }
-                .buttonStyle(.plain)
+                .controlSize(.small)
             }
 
             HStack(spacing: 6) {
                 TextField("https://example.com/article or youtu.be/...", text: $urlText)
                     .font(.subheadline)
+                    .meekerPaste()
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -926,6 +922,7 @@ private struct ImportURLPanelView: View {
 
             TextField("Custom title (optional)", text: $customTitle)
                 .font(.caption)
+                .meekerPaste()
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8.5)
                 .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1034,6 +1031,7 @@ private struct ImportFilePanelView: View {
 
             TextField("Custom title (optional)", text: $customTitle)
                 .font(.caption)
+                .meekerPaste()
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8.5)
                 .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1150,6 +1148,7 @@ private struct ImportPhotoPanelView: View {
 
             TextField("Custom title (optional)", text: $customTitle)
                 .font(.caption)
+                .meekerPaste()
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8.5)
                 .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1166,7 +1165,7 @@ private struct ImportPhotoPanelView: View {
 private struct ImportTextPanelView: View {
     @Binding var customTitle: String
     @Binding var pastedText: String
-    let onPasteText: () -> Void
+    let onPasteText: (String) -> Void
 
     private var wordsCount: Int {
         ImportSourceFormatting.wordCount(pastedText)
@@ -1187,19 +1186,15 @@ private struct ImportTextPanelView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                Button(action: onPasteText) {
-                    Label("Paste", systemImage: "doc.on.clipboard")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
-                        .foregroundStyle(MeekerTheme.amber)
+                PasteButton(payloadType: String.self) { values in
+                    onPasteText(values.joined(separator: "\n"))
                 }
-                .buttonStyle(.plain)
+                .controlSize(.small)
             }
 
             TextField("Title (optional)", text: $customTitle)
                 .font(.subheadline)
+                .meekerPaste()
                 .padding(.horizontal, 11)
                 .padding(.vertical, 9)
                 .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1213,7 +1208,9 @@ private struct ImportTextPanelView: View {
                         .padding(.vertical, 12)
                 }
                 TextEditor(text: $pastedText)
+                    .accessibilityIdentifier("import.text")
                     .font(.subheadline)
+                    .meekerPaste()
                     .frame(minHeight: 145)
                     .padding(6)
                     .scrollContentBackground(.hidden)
@@ -1246,6 +1243,7 @@ private struct ImportFocusInstructionsCard: View {
                 text: $instructionsText,
                 axis: .vertical
             )
+            .meekerPaste()
             .font(.subheadline)
             .lineLimit(1...3)
             .padding(.horizontal, 12)

@@ -100,6 +100,7 @@ struct MeetingModeSheet: View {
                     .focused($editingTitle)
                     .submitLabel(.done)
                     .accessibilityLabel("Meeting title")
+                    .meekerPaste()
                     .padding(.vertical, 8)
                 Divider()
                 HStack {

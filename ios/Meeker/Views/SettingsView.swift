@@ -993,6 +993,7 @@ private struct SettingsDetail: View {
                 SharedStore.shared.mutate { $0.cloudSettings.serverURL = newVal }
             }
         ))
+        .meekerPaste()
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .keyboardType(.URL)
@@ -1007,6 +1008,7 @@ private struct SettingsDetail: View {
                 SharedStore.shared.mutate { $0.cloudSettings.googleIosClientId = val }
             }
         ))
+        .meekerPaste()
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
 
@@ -1017,6 +1019,7 @@ private struct SettingsDetail: View {
                 SharedStore.shared.mutate { $0.cloudSettings.firebaseWebApiKey = val }
             }
         ))
+        .meekerPaste()
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
     }
@@ -1061,6 +1064,7 @@ private struct SettingsDetail: View {
         if brandDraft.enabled {
             LabeledContent("Name") {
                 TextField("Organization", text: $brandDraft.brandName)
+                    .meekerPaste()
                     .multilineTextAlignment(.trailing)
                     .textInputAutocapitalization(.words)
                     .onChange(of: brandDraft.brandName) { _, name in

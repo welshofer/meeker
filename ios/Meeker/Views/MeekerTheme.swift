@@ -270,3 +270,44 @@ struct VoiceOrb: View {
         .onDisappear { visible = false }
     }
 }
+
+// MARK: - Native text paste
+
+extension View {
+    /// Keep the system paste control next to the active input, including with a hardware keyboard.
+    func meekerPaste() -> some View {
+        modifier(EditingPasteControl())
+    }
+}
+
+private struct EditingPasteControl: ViewModifier {
+    @FocusState private var editing: Bool
+
+    func body(content: Content) -> some View {
+        HStack(spacing: 4) {
+            content.focused($editing)
+            if editing {
+                PasteButton(payloadType: String.self) { strings in
+                    let text = strings.joined(separator: "\n")
+                    // Universal Clipboard may finish loading after focus moved.
+                    guard editing, !text.isEmpty else { return }
+                    UIApplication.shared.sendAction(#selector(UITextField.meekerInsertPaste(_:)),
+                                                    to: nil, from: text as NSString, for: nil)
+                }
+                .labelStyle(.iconOnly)
+                .buttonBorderShape(.circle)
+                .accessibilityIdentifier("editing.paste")
+            }
+        }
+    }
+}
+
+// Route the user-authorized text through the active editor so UIKit handles
+// insertion at the cursor, selected text replacement, bindings and undo.
+private extension UITextField {
+    @objc func meekerInsertPaste(_ text: NSString) { insertText(text as String) }
+}
+
+private extension UITextView {
+    @objc func meekerInsertPaste(_ text: NSString) { insertText(text as String) }
+}
