@@ -11,7 +11,8 @@ export type VideoProductionMode = "explainer" | "parallax" | "cinematic";
 export type VideoAspectRatio = "landscape" | "portrait";
 export type VideoNarrationFormat = "two_host" | "narrator";
 export type VisualThemeCategory = "executive" | "editorial" | "technical" | "illustrated" | "dark";
-export type AudioProductionFormat = "audiobook" | "podcast";
+export type AudioProductionFormat = "audiobook" | "podcast" | "immersive";
+export type ImmersivePodcastSettings = import("./services/immersive-podcast").ImmersivePodcastSettings;
 export type PodcastStyle =
   | "educational"
   | "conversational"
@@ -452,6 +453,9 @@ export interface WhitePaperReport {
   fullAudioVoiceName?: string;
   fullAudioFormat?: AudioProductionFormat;
   fullAudioPodcastStyle?: PodcastStyle;
+  fullAudioImmersive?: ImmersivePodcastSettings;
+  fullAudioSourceHash?: string;
+  fullAudioRunId?: string;
   fullAudioCohostVoiceName?: string;
   fullAudioError?: string;
   error?: string;

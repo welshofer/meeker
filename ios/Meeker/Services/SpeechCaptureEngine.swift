@@ -87,7 +87,7 @@ private final class AudioTapWriter: @unchecked Sendable {
 /// Real-time iOS speech recognition + WAV audio backup recorder.
 /// Creates a fresh AVAudioEngine AFTER AVAudioSession activation, uses nonisolated bridges so
 /// Swift 6 never injects MainActor queue assertions on audio/GCD threads, and saves a parallel
-/// WAV recording so Meeker Cloud (Gemini 3.8 Flash) can transcribe even if Apple Speech fails.
+/// WAV recording so Meeker Cloud (Gemini 4 Hydrogen) can transcribe even if Apple Speech fails.
 @MainActor
 @Observable
 final class SpeechCaptureEngine {

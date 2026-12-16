@@ -1563,13 +1563,17 @@ export class FirestoreStore implements DataStore {
 
     if (bucketName) {
       try {
-        const gcsPath = `users/${safeSeg(userId, "u")}/reports/${safeSeg(reportId, "wp")}/${assetId}-${blob.fileName.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+        // The project has one replaceable recording. Its download filename
+        // carries a revision for offline clients, but its storage key stays put.
+        const objectName = assetId === "audio-full" ? assetId
+          : `${assetId}-${blob.fileName.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+        const gcsPath = `users/${safeSeg(userId, "u")}/reports/${safeSeg(reportId, "wp")}/${objectName}`;
         const file = admin.storage().bucket(bucketName).file(gcsPath);
         await file.save(blob.data, {
           resumable: blob.data.length > 5 * 1024 * 1024,
           metadata: {
             contentType: blob.mimeType,
-            cacheControl: "private, max-age=86400",
+            cacheControl: assetId === "audio-full" ? "private, no-store" : "private, max-age=86400",
           },
         });
         await assetDocRef.set({

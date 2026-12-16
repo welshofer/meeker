@@ -55,6 +55,7 @@ struct WhitePaperFigureView: View {
     private var modelBadge: String? {
         guard let m = asset.model, !m.isEmpty else { return nil }
         if m.contains("nano-banana-3") { return "Nano Banana 3" }
+        if m.contains("nano-banana-2.1") { return "Nano Banana 2.1" }
         if m.contains("3-pro-image") { return "Nano Banana Pro" }
         if m.contains("3.1-flash-image") { return "Gemini Image" }
         if m.contains("svg") { return "Exact Vector SVG" }

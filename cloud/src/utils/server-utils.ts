@@ -517,7 +517,7 @@ export function buildOpenApiSpec(model: string) {
       "/api/config": { get: { summary: "Public client discovery configuration (models, voices, White Paper & Live WebSocket settings)" } },
       "/api/openapi.json": { get: { summary: "OpenAPI 3.1 service specification (v2.1.1)" } },
       "/r/{token}": { get: { summary: "Public zero-JS CSP-locked interactive web reader for opt-in shared White Papers (with ETag, dark mode, TOC, inline charts, audio player & Slides CTA)" } },
-      "/r/{token}/audio": { get: { summary: "HTTP Range (206 Partial Content) streaming M4A audiobook endpoint for shared web reader links" } },
+      "/r/{token}/audio": { get: { summary: "Stream a shared audiobook or podcast with HTTP range support" } },
       "/api/cron/proactive-briefings": { post: { summary: "Cloud Scheduler timing-safe secret-gated endpoint dispatching timezone-aware Proactive Morning Briefing push alerts" } },
       "/api/slides/media/{token}": { get: { summary: "Short-lived 256-bit ephemeral token image endpoint used by Google Slides API v1 during deck build (auto-purged after embed)" } },
       "/api/live": { post: { summary: "Streaming NDJSON voice-to-action pipeline (proof, summary, plan, synced) with timeout, JSON recovery & client-abort guards" } },
@@ -559,8 +559,9 @@ export function buildOpenApiSpec(model: string) {
       "/api/meetings/{meetingId}/chunk": { post: { summary: "Ingest a bounded 30s meeting audio chunk or transcript segment for live speaker diarization and action extraction" } },
       "/api/meetings/{meetingId}/speakers": { patch: { summary: "Map speaker IDs (e.g. Speaker 1 -> Maya) across transcript segments and task assignees" } },
       "/api/meetings/{meetingId}/finalize": { post: { summary: "Synthesize structured executive Meeting Minutes, index into Memory Bank, and create a report ready for Google Docs & Slides Studio v2" } },
-      "/api/research/reports/{reportId}/audio": { post: { summary: "Start async full-paper multi-chapter M4A (AAC-LC) audiobook narration job via Gemini TTS + ffmpeg" } },
-      "/api/research/reports/{reportId}/audio/download": { get: { summary: "Download rendered fast-start M4A full-paper audiobook for offline playback" } },
+      "/api/research/reports/{reportId}/audio": { post: { summary: "Render an audiobook, two-host podcast or immersive podcast" } },
+      "/api/research/reports/{reportId}/audio/preview": { post: { summary: "Listen to a private 30-second immersive preview without replacing saved audio" } },
+      "/api/research/reports/{reportId}/audio/download": { get: { summary: "Download the current audiobook or podcast for offline playback" } },
       "/api/account/merge-anonymous": { post: { summary: "Migrate anonymous Firebase sessions, action items, white papers, and memories into a signed-in Google account" } },
       "/api/memory/ingest": { post: { summary: "Rate-limited transcript ingest into Vertex AI Memory Bank" } },
       "/api/memory/retrieve": {
@@ -840,7 +841,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     formatStructuredRequestLog({ requestId: "r3", method: "POST", path: "/api/live", status: 502, latencyMs: 88 }).severity,
     "ERROR",
   );
-  const spec = buildOpenApiSpec("gemini-3.8-flash");
+  const spec = buildOpenApiSpec("gemini-4-hydrogen");
   assert.equal(spec.openapi, "3.1.0");
   assert.equal(spec.info.version, "2.1.1");
   assert.ok(
@@ -859,6 +860,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       && spec.paths["/api/research/google-sheet"]
       && spec.paths["/api/research/reports/{reportId}/share"]
       && spec.paths["/api/research/reports/{reportId}/audio"]
+      && spec.paths["/api/research/reports/{reportId}/audio/preview"]
       && spec.paths["/api/research/reports/{reportId}/audio/download"]
       && spec.paths["/api/slides/media/{token}"]
       && spec.paths["/r/{token}"]

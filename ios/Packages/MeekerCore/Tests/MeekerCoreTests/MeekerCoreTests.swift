@@ -936,7 +936,7 @@ struct MeekerCoreTests {
                 return (r, Data(#"{"error":"Cold start"}"#.utf8))
             }
             let r = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            return (r, Data(#"{"service":"meeker-cloud","model":"gemini-3.8-flash","store":"firestore","firebaseReady":true}"#.utf8))
+            return (r, Data(#"{"service":"meeker-cloud","model":"gemini-4-hydrogen","store":"firestore","firebaseReady":true}"#.utf8))
         }
         let config = try await client.fetchConfig()
         #expect(config.service == "meeker-cloud")
@@ -2938,7 +2938,7 @@ struct MeekerCoreTests {
 
     @Test("CloudConfigResponse decodes v2.1.0 decisionsApiEnabled and apnsConfigured flags")
     func cloudConfigDecodesV210Flags() throws {
-        let json = Data(#"{"service":"meeker-cloud","version":"2.1.0","model":"gemini-3.8-flash","store":"firestore","firebaseReady":true,"decisionsApiEnabled":true,"apnsConfigured":false}"#.utf8)
+        let json = Data(#"{"service":"meeker-cloud","version":"2.1.0","model":"gemini-4-hydrogen","store":"firestore","firebaseReady":true,"decisionsApiEnabled":true,"apnsConfigured":false}"#.utf8)
         let decoded = try JSONDecoder().decode(CloudConfigResponse.self, from: json)
         #expect(decoded.version == "2.1.0")
         #expect(decoded.decisionsApiEnabled == true)

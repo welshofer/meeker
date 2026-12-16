@@ -11,7 +11,7 @@ variable "region" {
 
 variable "gemini_model" {
   type        = string
-  default     = "gemini-3.8-flash"
+  default     = "gemini-4-hydrogen"
   description = "Default Gemini model for the ADK orchestrator."
 }
 

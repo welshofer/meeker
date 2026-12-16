@@ -1,14 +1,15 @@
 // Multi-stage Publication White-Paper Engine powered by:
 // 1. Opportunistic Google Gemini Deep Research Agent (Interactions API) with instant seamless fallback
-// 2. Vertex AI Multi-Agent Researcher (6 parallel Google-Search-grounded tracks) + Gemini 3.1 Pro Lead Author
+// 2. Vertex AI Multi-Agent Researcher (6 parallel Google-Search-grounded tracks on Gemini 4 Hydrogen),
+//    Gemini 4 Neon Lead Author, and Gemini 4 Carbon 3-Persona Coherence & Editorial Verification Review
 // 3. Visual Art Director + Hybrid Visual Studio:
-//    - Nano Banana 3 (`gemini-nano-banana-3`) for editorial hero art, photos & executive infographics
-//    - Nano Banana Pro (`gemini-3-pro-image`) for reasoning-driven architecture/process diagrams
+//    - Nano Banana 3 (`gemini-nano-banana-3`) for editorial hero art, diagrams, photos & native RGBA cutouts
+//    - Nano Banana 2.1 (`gemini-nano-banana-2.1`) as the active high-efficiency image fallback
 //    - Deterministic Vector SVG (`chart-svg.ts`) for 100% mathematically accurate data charts
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { Background, GoogleGenAI, type ImageConfig } from "@google/genai";
+import { Background, GoogleGenAI, ThinkingLevel, type ImageConfig } from "@google/genai";
 import type {
   ActionItemRecord,
   EditorialVoice,
@@ -38,11 +39,12 @@ import { emitUserSyncEvent } from "./sync-events";
 import { synthesizeSpeechWav } from "./tts";
 import { registerStudioJob, STUDIO_RENDER_SEMAPHORE, withRetry } from "../utils/resilience";
 
-export const WHITEPAPER_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
-export const WHITEPAPER_AUTHOR_MODEL = process.env.GEMINI_WHITEPAPER_AUTHOR_MODEL || "gemini-3.1-pro-preview";
+export const WHITEPAPER_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
+export const WHITEPAPER_AUTHOR_MODEL = process.env.GEMINI_WHITEPAPER_AUTHOR_MODEL || "gemini-4-neon";
+export const WHITEPAPER_CARBON_MODEL = process.env.GEMINI_DEEP_REASONING_MODEL || "gemini-4-carbon";
 export const WHITEPAPER_IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || "gemini-nano-banana-3";
-export const WHITEPAPER_DIAGRAM_MODEL = process.env.GEMINI_DIAGRAM_MODEL || "gemini-3-pro-image";
-export const WHITEPAPER_IMAGE_FALLBACK_MODEL = process.env.GEMINI_IMAGE_FALLBACK_MODEL || "gemini-3.1-flash-image";
+export const WHITEPAPER_DIAGRAM_MODEL = process.env.GEMINI_DIAGRAM_MODEL || "gemini-nano-banana-3";
+export const WHITEPAPER_IMAGE_FALLBACK_MODEL = process.env.GEMINI_IMAGE_FALLBACK_MODEL || "gemini-nano-banana-2.1";
 export const DEEP_RESEARCH_AGENT = process.env.GEMINI_DEEP_RESEARCH_AGENT || "deep-research-preview-04-2026";
 
 const activeJobs = new Map<string, Promise<void>>();
@@ -52,9 +54,9 @@ export function createGenAIClient(): GoogleGenAI {
   if (useVertex) {
     const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
     const location = process.env.GOOGLE_CLOUD_LOCATION || "global";
-    return new GoogleGenAI({ vertexai: true, project, location, httpOptions: { timeout: 120_000 } });
+    return new GoogleGenAI({ vertexai: true, project, location, httpOptions: { timeout: 300_000 } });
   }
-  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { timeout: 120_000 } });
+  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { timeout: 300_000 } });
 }
 
 function createDeepResearchClient(): GoogleGenAI | null {
@@ -711,7 +713,11 @@ Customize subQuestions (3-7 items), expectedDisagreements (2-3 items), every sec
   const res = await ai.models.generateContent({
     model: WHITEPAPER_FAST_MODEL,
     contents: prompt,
-    config: { responseMimeType: "application/json", temperature: 0.3 },
+    config: {
+      responseMimeType: "application/json",
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      maxOutputTokens: 32_768,
+    },
   });
   const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
   const tracks: ResearchTrack[] = Array.isArray(parsed.tracks) && parsed.tracks.length >= 3
@@ -839,7 +845,7 @@ async function runGroundedTrack(
       ].join("\n"),
       config: {
         tools: [{ googleSearch: {} }],
-        temperature: 0.2,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       },
     });
     return {
@@ -965,8 +971,8 @@ REQUIREMENTS FOR "markdown":
       contents: prompt,
       config: {
         responseMimeType: "application/json",
-        temperature: 0.35,
-        maxOutputTokens: 16_384,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        maxOutputTokens: 65_536,
       },
     });
     return JSON.parse(cleanJsonString(res.text || "{}"));
@@ -1436,16 +1442,30 @@ Return ONLY valid JSON matching this schema:
 }`;
 
   try {
-    const res = await ai.models.generateContent({
-      model: WHITEPAPER_FAST_MODEL,
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        temperature: 0.2,
-        maxOutputTokens: 16_384,
-      },
-    });
-    const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+    let parsed: any = null;
+    const reviewModels = Array.from(new Set([WHITEPAPER_CARBON_MODEL, WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]));
+    let lastReviewErr: unknown;
+    for (const model of reviewModels) {
+      try {
+        const res = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            thinkingConfig: {
+              thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+            },
+            maxOutputTokens: 65_536,
+          },
+        });
+        parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+        break;
+      } catch (reviewErr: any) {
+        lastReviewErr = reviewErr;
+        console.warn(`[whitepaper] 3-persona coherence review (${model}) failed:`, String(reviewErr?.message || reviewErr).slice(0, 160));
+      }
+    }
+    if (!parsed) throw lastReviewErr || new Error("Coherence review failed across candidate models");
     const rawReviewScore = typeof parsed.reviewScore === "number"
       ? parsed.reviewScore
       : typeof parsed.reviewScore === "string" && parsed.reviewScore.trim() !== ""
@@ -1623,7 +1643,11 @@ STRICT ALIGNMENT & QUALITY RULES:
   const res = await ai.models.generateContent({
     model: WHITEPAPER_FAST_MODEL,
     contents: prompt,
-    config: { responseMimeType: "application/json", temperature: 0.3 },
+    config: {
+      responseMimeType: "application/json",
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      maxOutputTokens: 32_768,
+    },
   });
   const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
   const rawList: any[] = Array.isArray(parsed.assets) ? parsed.assets : [];
@@ -1838,7 +1862,7 @@ async function materializeVisualAsset(
     };
   }
 
-  // 2. Google Gemini Native Image Models (Nano Banana 3 / Nano Banana Pro)
+  // 2. Google Gemini Native Image Models (Nano Banana 3 / Nano Banana 2.1)
   const preferredModel = brief.kind === "diagram" ? WHITEPAPER_DIAGRAM_MODEL : WHITEPAPER_IMAGE_MODEL;
   const effectivePrompt = brief.prompt
     || `Clean editorial ${brief.kind} illustrating "${brief.title}" for a white paper. ${styleArtDirection(style)}`;
@@ -2164,7 +2188,7 @@ async function runWhitePaperPipeline(opts: {
     const visualBriefs = await planVisualAssets(ai, draft, style);
     if (await isAborted()) return;
 
-    // 5. Parallel Visual Studio (Nano Banana 3 + Nano Banana Pro + Exact SVG Charts)
+    // 5. Parallel Visual Studio (Nano Banana 3 + Nano Banana 2.1 + Exact SVG Charts)
     let figCounter = 0;
     const numberedBriefs = visualBriefs.map(b => ({
       brief: b,
@@ -2518,7 +2542,10 @@ export async function refineWhitePaperJob(opts: {
               `User refinement request: "${cleanInstructions}"`,
               `Today is ${dateCtx.fullDate}. If the refinement introduces new topics, stats, comparisons, or recent developments, use Google Search to produce a concise, evidence-rich 250–450 word memo with concrete ${dateCtx.currentYear} numbers and citations.`,
             ].join("\n"),
-            config: { tools: [{ googleSearch: {} }], temperature: 0.2 },
+            config: {
+              tools: [{ googleSearch: {} }],
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
           });
           supplementalText = (supRes.text || "").trim();
           const rawSupSources = extractUniqueGroundingSources(supRes.candidates?.[0]?.groundingMetadata);
@@ -2577,7 +2604,13 @@ export async function refineWhitePaperJob(opts: {
           const res = await ai.models.generateContent({
             model,
             contents: refinePrompt,
-            config: { responseMimeType: "application/json", temperature: 0.25, maxOutputTokens: 16_384 },
+            config: {
+              responseMimeType: "application/json",
+              thinkingConfig: {
+                thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+              },
+              maxOutputTokens: 65_536,
+            },
           });
           parsed = JSON.parse(cleanJsonString(res.text || "{}"));
           if (typeof parsed?.markdown === "string" && parsed.markdown.trim().length > 100) break;
@@ -2884,7 +2917,7 @@ function styleAuthoringGuidance(style: ReportStyle): string {
   }
 }
 
-function buildProjectKnowledgeContext(report: WhitePaperReport): {
+export function buildProjectKnowledgeContext(report: WhitePaperReport): {
   userSourcesBlock: string;
   sourceCatalogBlock: string;
   existingReportBlock: string;
@@ -3229,8 +3262,10 @@ export async function generateWhitePaperVariantForReport(opts: {
                   contents: prompt,
                   config: {
                     responseMimeType: "application/json",
-                    temperature: 0.3,
-                    maxOutputTokens: 16_384,
+                    thinkingConfig: {
+                      thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+                    },
+                    maxOutputTokens: 65_536,
                   },
                 }),
               {
@@ -3603,7 +3638,7 @@ export async function enrichProjectWithWebResearch(opts: {
                   contents: spec.prompt,
                   config: {
                     tools: [{ googleSearch: {} }],
-                    temperature: 0.2,
+                    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
                   },
                 }),
               { maxAttempts: 2, baseDelayMs: 900, label: `enrich-search` },
@@ -3677,7 +3712,11 @@ export async function enrichProjectWithWebResearch(opts: {
               ai.models.generateContent({
                 model: WHITEPAPER_FAST_MODEL,
                 contents: synthPrompt,
-                config: { responseMimeType: "application/json", temperature: 0.25, maxOutputTokens: 4_096 },
+                config: {
+                  responseMimeType: "application/json",
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                  maxOutputTokens: 32_768,
+                },
               }),
             { maxAttempts: 2, baseDelayMs: 800, label: "enrich-synth" },
           );

@@ -99,6 +99,37 @@ export function ensureWavBuffer(raw: Buffer, sampleRate = 24_000, channels = 1):
   return Buffer.concat([header, raw]);
 }
 
+/**
+ * Extracts raw PCM sample bytes + format metadata from a RIFF/WAV buffer safely
+ * (properly scans subchunks instead of assuming a fixed 44-byte offset).
+ */
+export function extractPcmFromWav(wav: Buffer): { pcm: Buffer; sampleRate: number; channels: number } {
+  if (
+    wav.length < 44
+    || wav.subarray(0, 4).toString("ascii") !== "RIFF"
+    || wav.subarray(8, 12).toString("ascii") !== "WAVE"
+  ) {
+    return { pcm: wav, sampleRate: 24_000, channels: 1 };
+  }
+  let sampleRate = 24_000;
+  let channels = 1;
+  let offset = 12;
+  while (offset + 8 <= wav.length) {
+    const id = wav.subarray(offset, offset + 4).toString("ascii");
+    const size = wav.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = Math.min(wav.length, dataStart + size);
+    if (id === "fmt " && size >= 16 && dataStart + 16 <= wav.length) {
+      channels = wav.readUInt16LE(dataStart + 2) || 1;
+      sampleRate = wav.readUInt32LE(dataStart + 4) || 24_000;
+    } else if (id === "data") {
+      return { pcm: wav.subarray(dataStart, dataEnd), sampleRate, channels };
+    }
+    offset = dataStart + size + (size % 2); // RIFF word-alignment padding
+  }
+  return { pcm: wav.subarray(44), sampleRate, channels };
+}
+
 function resolveTTSGenAIClient(): GoogleGenAI {
   const useVertex = process.env.GOOGLE_GENAI_USE_VERTEXAI !== "false";
   if (useVertex) {
@@ -107,7 +138,7 @@ function resolveTTSGenAIClient(): GoogleGenAI {
     const location = process.env.GEMINI_TTS_LOCATION || process.env.GOOGLE_CLOUD_LOCATION || "global";
     return new GoogleGenAI({ vertexai: true, project, location });
   }
-  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { apiVersion: "v1beta" } });
 }
 
 function cacheKeyFor(script: string, voiceName: string, style: string): string {
@@ -141,6 +172,8 @@ export async function synthesizeSpeechWav(opts: {
   text: string;
   voiceName?: string;
   style?: "briefing" | "research" | "neutral";
+  /** Delivery notes belong in speech metadata, never in the verbatim text. */
+  delivery?: string;
 }): Promise<{ wav: Buffer; voiceName: string; model: string; cached: boolean; scriptChars: number }> {
   const voiceName = normalizeVoiceName(opts.voiceName || DEFAULT_VOICE_NAME);
   const style = opts.style || "briefing";
@@ -149,7 +182,7 @@ export async function synthesizeSpeechWav(opts: {
     throw new Error("No speakable text provided.");
   }
 
-  const key = cacheKeyFor(script, voiceName, style);
+  const key = cacheKeyFor(script, voiceName, JSON.stringify([style, opts.delivery]));
   const cached = getCached(key);
   if (cached) {
     return {
@@ -179,7 +212,9 @@ export async function synthesizeSpeechWav(opts: {
     const ai = resolveTTSGenAIClient();
     const response = await ai.models.generateContent({
       model: TTS_MODEL,
-      contents: script,
+      contents: opts.delivery
+        ? [{ role: "user", parts: [{ text: script, speechMetadata: { style: opts.delivery } }] }]
+        : script,
       config: {
         responseModalities: [Modality.AUDIO],
         speechConfig: {

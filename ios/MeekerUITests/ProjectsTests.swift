@@ -17,7 +17,7 @@ final class ProjectsTests: XCTestCase {
         add(attachment)
     }
 
-    func testProjectQuestionAndStudio() {
+    private func openKelpProject() {
         let projects = app.tabBars.buttons["Projects"]
         XCTAssertTrue(projects.waitForExistence(timeout: 10))
         projects.tap()
@@ -27,6 +27,58 @@ final class ProjectsTests: XCTestCase {
         )).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.tap()
+    }
+
+    func testImmersivePodcastStudio() {
+        openKelpProject()
+        XCTAssertTrue(app.buttons["Studio"].waitForExistence(timeout: 5))
+        app.buttons["Studio"].tap()
+        app.buttons["Create"].tap()
+        XCTAssertTrue(app.navigationBars["Create"].waitForExistence(timeout: 5))
+        let audio = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Audio")).firstMatch
+        XCTAssertTrue(audio.waitForExistence(timeout: 5))
+        audio.tap()
+
+        let formats = app.segmentedControls.firstMatch
+        XCTAssertTrue(formats.buttons["Immersive"].waitForExistence(timeout: 5))
+        formats.buttons["Immersive"].tap()
+        let suggestion = app.buttons["podcast.suggestion.educational"]
+        XCTAssertTrue(suggestion.waitForExistence(timeout: 5))
+        suggestion.tap()
+        XCTAssertTrue(suggestion.isSelected)
+        XCTAssertTrue(app.buttons["Play 30-second preview"].exists)
+        XCTAssertTrue(app.buttons["Create full podcast"].exists)
+        snapshot("Immersive suggestions")
+
+        // The fixture intentionally has no cloud URL. A failed preview must leave
+        // the editor open and clear its error when the production settings change.
+        app.buttons["Play 30-second preview"].tap()
+        let previewError = app.staticTexts.matching(NSPredicate(
+            format: "label BEGINSWITH %@", "Could not create the preview."
+        )).firstMatch
+        XCTAssertTrue(previewError.waitForExistence(timeout: 5))
+        let addGuest = app.buttons["Add a guest"]
+        for _ in 0..<4 where !addGuest.isHittable { app.swipeUp() }
+        XCTAssertTrue(addGuest.isHittable)
+        addGuest.tap()
+        XCTAssertTrue(previewError.waitForNonExistence(timeout: 5))
+        let removeGuest = app.buttons["Remove guest"]
+        for _ in 0..<3 where !removeGuest.isHittable { app.swipeUp() }
+        XCTAssertTrue(removeGuest.isHittable)
+        snapshot("Immersive cast")
+        removeGuest.tap()
+        XCTAssertTrue(addGuest.waitForExistence(timeout: 5))
+        let effects = app.switches["podcast.effects"]
+        for _ in 0..<3 where !effects.isHittable { app.swipeUp() }
+        XCTAssertTrue(effects.isHittable)
+        let before = effects.value as? String
+        effects.tap()
+        XCTAssertNotEqual(before, effects.value as? String)
+        app.navigationBars["Audio"].buttons["Cancel"].tap()
+    }
+
+    func testProjectQuestionAndStudio() {
+        openKelpProject()
 
         let ask = app.buttons["Ask this project"]
         XCTAssertTrue(ask.waitForExistence(timeout: 5))

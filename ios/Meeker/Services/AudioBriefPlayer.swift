@@ -49,33 +49,46 @@ final class AudioBriefPlayer: NSObject {
         activeItemId == id && isPlaying && !isPaused
     }
 
-    /// Plays or toggles pause/resume on a downloaded local audio file (e.g., full white-paper M4A audiobook).
-    func togglePlayFile(
-        id: String,
-        loadLocalFile: @escaping @Sendable () async throws -> URL
-    ) {
+    private func toggleActivePlayback(id: String, rate: Float) -> Bool {
         if activeItemId == id {
             if isPlaying {
                 avPlayer?.pause()
                 isPlaying = false
                 isPaused = true
                 stopProgressTicker()
-                return
+                return true
             } else if isPaused, let player = avPlayer {
                 player.enableRate = true
-                player.rate = playbackRate
+                player.rate = rate
                 if player.play() {
                     isPlaying = true
                     isPaused = false
                     startProgressTicker()
-                    return
+                    return true
                 }
             } else if isLoading {
                 stop()
-                return
+                return true
             }
         }
+        return false
+    }
 
+    /// Audition a mix at its rendered pace. The only copy lives in the creator sheet.
+    func togglePreview(id: String, data: Data) throws {
+        if toggleActivePlayback(id: id, rate: 1) { return }
+        stop()
+        lastError = nil
+        try playWavData(data, rate: 1)
+        activeItemId = id
+    }
+
+    /// Plays or toggles pause/resume on a downloaded local audio file (e.g., full white-paper M4A audiobook).
+    func togglePlayFile(
+        id: String,
+        loadLocalFile: @escaping @Sendable () async throws -> URL
+    ) {
+        if toggleActivePlayback(id: id, rate: playbackRate) { return }
         stop()
         activeItemId = id
         isLoading = true
@@ -320,7 +333,7 @@ final class AudioBriefPlayer: NSObject {
         }
     }
 
-    private func playWavData(_ wavData: Data) throws {
+    private func playWavData(_ wavData: Data, rate: Float? = nil) throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try session.setActive(true)
@@ -328,7 +341,7 @@ final class AudioBriefPlayer: NSObject {
         let player = try AVAudioPlayer(data: wavData)
         player.delegate = self
         player.enableRate = true
-        player.rate = playbackRate
+        player.rate = rate ?? playbackRate
         player.prepareToPlay()
         guard player.play() else {
             throw NSError(domain: "MeekerTTS", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to start audio playback."])

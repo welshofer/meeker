@@ -674,6 +674,11 @@ private enum WorkspaceReportResolver {
             progressPercent: item.whitePaperProgress ?? 100,
             wordCount: wordCount,
             estimatedReadMinutes: max(1, Int((Double(max(1, wordCount)) / 220.0).rounded(.up))),
+            fullAudioStatus: item.fullAudioStatus,
+            fullAudioProgress: item.fullAudioProgress,
+            fullAudioAssetId: item.hasCompletedFullAudio ? "audio-full" : nil,
+            fullAudioDurationSeconds: item.fullAudioDurationSeconds,
+            fullAudioFormat: item.fullAudioFormat,
             originKind: inferredOrigin,
             createdAt: item.createdAt,
             updatedAt: item.updatedAt
@@ -752,6 +757,8 @@ private enum WorkspaceReportResolver {
         hasher.combine(r.fullAudioStatus?.rawValue)
         hasher.combine(r.fullAudioProgress)
         hasher.combine(r.fullAudioStage)
+        hasher.combine(r.fullAudioFormat)
+        hasher.combine(r.fullAudioImmersive)
         let uSources = r.userSources ?? []
         hasher.combine(uSources.count)
         hasher.combine(uSources.last?.id)
@@ -783,6 +790,7 @@ private enum WorkspaceReportResolver {
         hasher.combine(item.googleDocVariantCount)
         hasher.combine(item.fullAudioStatus?.rawValue)
         hasher.combine(item.fullAudioProgress)
+        hasher.combine(item.fullAudioFormat)
         hasher.combine(item.userSourceCount)
         if let model {
             let ids: [String?] = [
@@ -899,12 +907,13 @@ private enum WorkspaceReportResolver {
         if r.isGeneratingFullAudio, seenKinds.insert("audio").inserted {
             let pct = max(4, min(99, r.fullAudioProgress ?? 8))
             let stage = r.fullAudioStage?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isPodcast = r.fullAudioFormat == .podcast
+            let format = r.fullAudioFormat ?? .audiobook
+            let isPodcast = format != .audiobook
             jobs.append(
                 WorkspaceRunningJob(
                     id: "\(reportId)-audio",
                     kind: .audio,
-                    title: isPodcast ? "Producing 2-Host Podcast" : "Narrating Audiobook",
+                    title: isPodcast ? "Producing \(format.displayName)" : "Narrating Audiobook",
                     stage: (stage?.isEmpty == false)
                         ? stage!
                         : (isPodcast ? "Recording studio podcast hosts..." : "Narrating audio chapters..."),
@@ -1002,13 +1011,7 @@ private enum WorkspaceReportResolver {
         let audioFormat = report.fullAudioFormat ?? item.fullAudioFormat ?? .audiobook
         let audioSubtitle: String = {
             var parts: [String] = [audioFormat.displayName]
-            if let voice = report.fullAudioVoiceName, !voice.isEmpty {
-                if audioFormat == .podcast, let cohost = report.fullAudioCohostVoiceName, !cohost.isEmpty {
-                    parts.append("\(voice) & \(cohost)")
-                } else {
-                    parts.append(voice)
-                }
-            }
+            if let cast = report.fullAudioCastLabel { parts.append(cast) }
             if let dur = report.formattedFullAudioDuration {
                 parts.append(dur)
             }
@@ -1080,7 +1083,11 @@ private enum WorkspaceReportResolver {
             jobs.append(WorkspaceRunningJob(id: "\(item.id)-sl", kind: .slides, title: "Building Slides Deck", stage: "Designing slides & speaker notes...", progress: max(4, min(99, item.googleSlidesProgress ?? 10))))
         }
         if item.isGeneratingFullAudio, seenKinds.insert("audio").inserted {
-            jobs.append(WorkspaceRunningJob(id: "\(item.id)-aud", kind: .audio, title: "Rendering Audio", stage: "Synthesizing full studio narration...", progress: max(4, min(99, item.fullAudioProgress ?? 10))))
+            jobs.append(WorkspaceRunningJob(
+                id: "\(item.id)-aud", kind: .audio,
+                title: "Rendering \(item.fullAudioFormat?.displayName ?? "Audio")",
+                stage: "Recording voices…", progress: max(4, min(99, item.fullAudioProgress ?? 10))
+            ))
         }
         if item.isGeneratingGoogleSheet, seenKinds.insert("sheet").inserted {
             jobs.append(WorkspaceRunningJob(id: "\(item.id)-sh", kind: .googleSheet, title: "Building Google Sheet", stage: "Structuring workbook & formulas...", progress: max(4, min(99, item.googleSheetProgress ?? 10))))
@@ -1297,13 +1304,7 @@ private enum WorkspaceReportResolver {
         }
         let format = report.fullAudioFormat ?? item.fullAudioFormat ?? .audiobook
         var subtitleParts: [String] = [format.displayName]
-        if let voice = report.fullAudioVoiceName, !voice.isEmpty {
-            if format == .podcast, let cohost = report.fullAudioCohostVoiceName, !cohost.isEmpty {
-                subtitleParts.append("\(voice) & \(cohost)")
-            } else {
-                subtitleParts.append(voice)
-            }
-        }
+        if let cast = report.fullAudioCastLabel { subtitleParts.append(cast) }
         if let dur = report.formattedFullAudioDuration {
             subtitleParts.append(dur)
         }
@@ -2394,7 +2395,7 @@ extension PeerArtifactKind {
         case .googleDoc: "Editable document in Google Docs"
         case .googleSheet: "Workbook with formulas in Google Sheets"
         case .infographic: "High-resolution poster for sharing"
-        case .audio: "Audiobook or two-host podcast"
+        case .audio: "Audiobook, two-host podcast or immersive podcast"
         case .video: "Narrated film with captions and chapters"
         case .parallaxStory: "Scroll through layered illustrations"
         }
@@ -3750,7 +3751,7 @@ private struct WorkspaceAudioPlayerSheet: View {
         NavigationStack {
             VStack(spacing: 18) {
                 HStack(spacing: 12) {
-                    Image(systemName: format == .podcast ? "person.2.wave.2.fill" : "headphones.circle.fill")
+                    Image(systemName: format == .audiobook ? "headphones.circle.fill" : format.iconName)
                         .font(.title2.weight(.bold))
                         .foregroundStyle(.white)
                         .frame(width: 52, height: 52)
@@ -3772,7 +3773,7 @@ private struct WorkspaceAudioPlayerSheet: View {
                         Text(subtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(format == .immersive ? 3 : 1)
                     }
 
                     Spacer(minLength: 0)
@@ -3888,7 +3889,7 @@ private struct WorkspaceAudioPlayerSheet: View {
             }
             .padding(20)
             .background(MeekerTheme.groupedBackground)
-            .navigationTitle(format == .podcast ? "2-Host Podcast" : "Studio Audiobook")
+            .navigationTitle(format == .audiobook ? "Studio Audiobook" : format.displayName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

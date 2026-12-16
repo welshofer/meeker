@@ -499,6 +499,7 @@ public enum ActionSyncMerger {
             }
             if item.hasCompletedFullAudio || item.isGeneratingFullAudio {
                 artifactKeywords.append("audio audiobook podcast")
+                if item.fullAudioFormat == .immersive { artifactKeywords.append("immersive") }
             }
             if (item.userSourceCount ?? 0) > 0 {
                 artifactKeywords.append("source pdf url youtube imported")

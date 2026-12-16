@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { GoogleGenAI } from "@google/genai";
+import { ThinkingLevel, type GoogleGenAI } from "@google/genai";
 import type {
   ActionItemRecord,
   ParallaxStorySceneMeta,
@@ -740,7 +740,11 @@ async function planParallaxStoryScenes(
       () => ai.models.generateContent({
         model: WHITEPAPER_FAST_MODEL,
         contents: prompt,
-        config: { responseMimeType: "application/json", temperature: 0.35 },
+        config: {
+          responseMimeType: "application/json",
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          maxOutputTokens: 32_768,
+        },
       }),
       { maxAttempts: 2, baseDelayMs: 900, label: "parallax-plan" },
     );

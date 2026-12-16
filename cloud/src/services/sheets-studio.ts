@@ -8,6 +8,7 @@
 // is not yet enabled on the host GCP project.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { ThinkingLevel } from "@google/genai";
 import { askAgent, groundedSearcher } from "../agents/agents";
 import type { ActionItemRecord, BrandKit, GroundingSource, ReportStyle, WhitePaperReport } from "../types";
 import { buildResearchPrompt, splitTiers, usesOnlyProjectSources } from "../utils/server-utils";
@@ -29,8 +30,8 @@ import {
   gsheetsPrepareInPlaceUpdate,
 } from "./workspace-tools";
 
-const SHEET_ARCHITECT_MODEL = process.env.WHITEPAPER_AUTHOR_MODEL || "gemini-3.1-pro-preview";
-const SHEET_ARCHITECT_FALLBACK = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const SHEET_ARCHITECT_MODEL = process.env.GEMINI_WHITEPAPER_AUTHOR_MODEL || process.env.WHITEPAPER_AUTHOR_MODEL || "gemini-4-neon";
+const SHEET_ARCHITECT_FALLBACK = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
 
 export type SheetColumnKind = "text" | "number" | "currency" | "percent" | "date" | "url";
 
@@ -764,8 +765,10 @@ async function planWorkbookWithGemini(opts: {
         contents: prompt,
         config: {
           responseMimeType: "application/json",
-          temperature: 0.2,
-          maxOutputTokens: 8192,
+          thinkingConfig: {
+            thinkingLevel: model === SHEET_ARCHITECT_FALLBACK ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+          },
+          maxOutputTokens: 32_768,
         },
       });
       const text = resp.text?.trim() || "";
@@ -835,8 +838,10 @@ async function refineWorkbookWithGemini(opts: {
         contents: prompt,
         config: {
           responseMimeType: "application/json",
-          temperature: 0.2,
-          maxOutputTokens: 12_288,
+          thinkingConfig: {
+            thinkingLevel: model === SHEET_ARCHITECT_FALLBACK ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+          },
+          maxOutputTokens: 32_768,
         },
       });
       const text = resp.text?.trim() || "";
@@ -1114,7 +1119,10 @@ async function runGoogleSheetPipeline(opts: {
               `User refinement request: "${refinementInstructions}"`,
               `Today is ${dateCtx.fullDate}. If the refinement requests any new data, benchmarks, forecasts, or comparison rows/tabs, use Google Search to gather exact, verified numbers and concise tabular facts.`,
             ].join("\n"),
-            config: { tools: [{ googleSearch: {} }], temperature: 0.2 },
+            config: {
+              tools: [{ googleSearch: {} }],
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
           });
           supplementalMarkdown = (supRes.text || "").trim();
           const supSources = await resolveGroundingSources(

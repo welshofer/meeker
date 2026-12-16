@@ -13,7 +13,7 @@ import { buildMeekerSelfKnowledgePrompt, isMeekerSelfKnowledgeQuery } from "../u
 
 try { (process as any).loadEnvFile?.(); } catch {}
 
-export const MODEL = process.env.GEMINI_MODEL || process.env.MODEL || "gemini-3.8-flash";
+export const MODEL = process.env.GEMINI_MODEL || process.env.MODEL || "gemini-4-hydrogen";
 
 // Default to Vertex AI ADC on GCP/Cloud Run unless explicitly disabled for API-key local mode.
 if (process.env.GOOGLE_GENAI_USE_VERTEXAI !== "false") {
@@ -33,9 +33,9 @@ export function createGeminiModel(): Gemini {
   return new Gemini({ model: MODEL });
 }
 
-// Gemini 3.8 Flash defaults to heavy thinking (~600+ thinking tokens / 7-60s latency) when
-// thinkingConfig is omitted. ThinkingLevel "LOW" keeps real-time ADK agents snappy (~1.5-11s)
-// while preserving structured JSON and search grounding quality.
+// Gemini 4 Hydrogen defaults to HIGH thinking when thinkingConfig is omitted.
+// ThinkingLevel "LOW" keeps real-time ADK capture agents snappy while preserving
+// structured JSON, tool calls, and search grounding quality (Gemini 4 rejects "MINIMAL").
 type AdkThinkingConfig = NonNullable<
   NonNullable<ConstructorParameters<typeof LlmAgent>[0]["generateContentConfig"]>["thinkingConfig"]
 >;

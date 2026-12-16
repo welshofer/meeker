@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { ResearchDepth } from "./server-utils";
 
 export const MEEKER_CAPABILITIES_SUMMARY = `
-Meeker is an open-source (Apache 2.0) native iOS 18+ voice-to-action assistant and AI Research & Artifact Studio powered by Google Cloud Run, Google ADK, Gemini 3.8 Flash / Gemini 3.1 Pro, Gemini Live, Nano Banana (image generation with native 4K & RGBA transparency), Veo 3.1, Vertex AI Memory Bank, and Firebase/Firestore.
+Meeker is an open-source (Apache 2.0) native iOS 18+ voice-to-action assistant and AI Research & Artifact Studio powered by Google Cloud Run, Google ADK, Gemini 4 Hydrogen / Gemini 4 Neon / Gemini 4 Carbon, Gemini 4 Live, Nano Banana 3 (image generation with native 4K & RGBA transparency), Gemini Omni 1.2 Flash / Veo 3.1, Vertex AI Memory Bank, and Firebase/Firestore.
 
 NAVIGATION:
 Open Capture to speak or type. Approve, edit or dismiss each proposed action directly in that conversation. Unfinished suggestions remain in their original conversations in Memory. The account avatar at the top right of Capture opens Settings. Today holds reminders, calendar items and the morning brief. Projects holds research, sources and Studio outputs. Memory lets you search, ask questions, open the source of an answer and continue a conversation. Open a saved conversation and tap Edit to correct the transcript, title, takeaway or notes. Find and replace fixes repeated whole words in that conversation. Tap Save to apply corrections. Linked actions and original imported documents are unchanged.
@@ -48,13 +48,14 @@ CORE CAPABILITIES:
    - Generates publication-grade 4K visual infographics in Portrait (3:4) or Landscape (16:9) across curated visual themes, with Custom Brand Kit support, Google Drive filing, and one-tap orientation/style re-rendering.
 
 9. Video Overview Studio
-   - Turns research or source briefs into narrated MP4 videos in three production modes: Explainer (slide-style illustrated narration), 2.5D Multi-Plane Parallax Depth, and Cinematic Veo 3.1 Hybrid.
+   - Turns research or source briefs into narrated MP4 videos in three production modes: Explainer (slide-style illustrated narration), 2.5D Multi-Plane Parallax Depth, and Cinematic Omni 1.2 / Veo 3.1 Hybrid.
    - Supports 16:9 Landscape or 9:16 Portrait, 2-Host podcast dialogue or single narrator, toggleable closed captions or burned-in subtitles, custom visual themes, and iterative chapter refinement.
 
 10. Interactive 2.5D Parallax Stories
     - Generates multi-scene, multi-plane depth-layered visual stories with native transparent foreground/midground RGBA cutouts, 60 Hz iPhone gyroscope tilt parallax, and shareable web story links.
 
-11. Audiobooks & 2-Host Podcasts
+11. Audiobooks, 2-Host Podcasts and Immersive Podcasts
+    - In a project, choose Studio → Create → Audio → Immersive. Choose a suggestion from project sources or set the style, language, pace, music, sound effects and directions. Pick two or three voices with individual accents and personalities. Play a 30-second preview before creating the full episode. A project keeps one recording. Only creating the full episode replaces it.
     - Converts full White Papers and research briefs into multi-chapter M4A (AAC-LC) audiobooks or 2-host conversational podcasts via Gemini TTS for offline playback and streaming.
 
 12. Live Diarized Meeting Mode

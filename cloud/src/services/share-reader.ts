@@ -310,11 +310,16 @@ export function renderShareableReaderHTML(opts: {
       </div>`);
   }
   if (hasAudio) {
+    const audioTitle = report.fullAudioFormat === "immersive" ? "IMMERSIVE PODCAST"
+      : report.fullAudioFormat === "podcast" ? "2-HOST PODCAST" : "STUDIO AUDIOBOOK";
+    const cast = report.fullAudioFormat === "immersive" && report.fullAudioImmersive
+      ? report.fullAudioImmersive.cast.map(member => member.voiceName)
+      : [report.fullAudioVoiceName, report.fullAudioCohostVoiceName].filter(Boolean);
     mediaBarParts.push(`
       <div class="share-media-card">
         <div class="share-media-meta">
-          <span class="share-pill">STUDIO AUDIOBOOK</span>
-          <span>${escapeHtml(audioDur)}${report.fullAudioVoiceName ? ` · Narrated by ${escapeHtml(report.fullAudioVoiceName)}` : ""}</span>
+          <span class="share-pill">${audioTitle}</span>
+          <span>${escapeHtml([audioDur, cast.join(", ")].filter(Boolean).join(" · "))}</span>
         </div>
         <audio controls preload="metadata" src="/r/${escapeHtml(shareLink.token)}/audio">
           Your browser does not support embedded audio playback.
@@ -706,6 +711,24 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(html.includes("0:00") && html.includes("Executive Context"), "First chapter pill should render");
   assert.ok(html.includes("0:16") && html.includes("Pilot Yield Breakthrough"), "Second chapter pill should render");
   assert.ok(html.includes(`/r/${link.token}/audio`), "Audio player URL should be wired");
+  const episode = renderShareableReaderHTML({
+    report: {
+      ...sampleReport, fullAudioFormat: "immersive",
+      fullAudioImmersive: {
+        language: "automatic", pace: "natural", music: "cinematic", effects: true,
+        instructions: "Private show directions",
+        cast: [
+          { voiceName: "Aoede", personality: "warm", accent: "natural" },
+          { voiceName: "Kore", personality: "analytical", accent: "natural" },
+          { voiceName: "Puck", personality: "curious", accent: "british" },
+        ],
+      },
+    },
+    blobs: [], shareLink: link,
+  });
+  assert.match(episode, /IMMERSIVE PODCAST/);
+  assert.match(episode, /Aoede, Kore, Puck/);
+  assert.doesNotMatch(episode, /Private show directions|STUDIO AUDIOBOOK/);
   assert.ok(html.includes("https://docs.google.com/presentation/d/abc123/edit"), "Slides CTA should appear");
   assert.ok(html.includes("Contents (2 sections)"), "Zero-JS TOC should appear");
   assert.ok(html.includes('id="sec-1-1-executive-context"'), "Heading anchors should be injected");

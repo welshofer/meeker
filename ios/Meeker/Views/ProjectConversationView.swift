@@ -329,6 +329,11 @@ struct ProjectConversationView: View {
         let change = !tokens.isDisjoint(with: ["update", "revise", "edit", "change", "replace", "shorten", "refine", "rewrite"])
         let create = !tokens.isDisjoint(with: ["make", "create", "generate", "build", "write", "produce", "draft", "turn", "design", "prepare", "add"])
         if create || change {
+            // An explicit audio target can follow the source, as in "turn this report into an immersive podcast".
+            if prompt.localizedCaseInsensitiveContains("immersive podcast")
+                || prompt.localizedCaseInsensitiveContains("immersive audio") {
+                return .format(.audio)
+            }
             let slide = !tokens.isDisjoint(with: ["slides", "slide", "deck", "presentation"])
             if slide {
                 let report = model.googleSlidesReport(for: item)

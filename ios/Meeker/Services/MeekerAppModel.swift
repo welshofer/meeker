@@ -3751,7 +3751,7 @@ final class MeekerAppModel {
         }
     }
 
-    /// Plays or pauses the rendered full-paper audiobook directly from a research card pill,
+    /// Plays or pauses the rendered audiobook or podcast directly from a research card pill,
     /// sharing the exact same playback identifier (`full-audio-<reportId>`) as `ResearchReportSheet`.
     func togglePlayFullAudio(for item: ActionItem) {
         let summary = renderedArtifactSummary(for: item)
@@ -7698,10 +7698,10 @@ final class MeekerAppModel {
             )
         }
         if report.isGeneratingFullAudio {
-            let isPodcast = report.fullAudioFormat == .podcast
+            let format = report.fullAudioFormat ?? .audiobook
             return ResearchJobBannerInfo(
                 kind: .audio,
-                stage: isPodcast ? "Recording 2-Host Podcast..." : "Narrating Studio Audiobook...",
+                stage: report.fullAudioStage ?? "Recording \(format.displayName)…",
                 subtitle: "Rendering in Audio Studio — tap to view live progress.",
                 progress: report.fullAudioProgress
             )
@@ -7775,10 +7775,10 @@ final class MeekerAppModel {
             )
         }
         if item.isGeneratingFullAudio {
-            let isPodcast = item.fullAudioFormat == .podcast
+            let format = item.fullAudioFormat ?? .audiobook
             return ResearchJobBannerInfo(
                 kind: .audio,
-                stage: isPodcast ? "Recording 2-Host Podcast..." : "Narrating Studio Audiobook...",
+                stage: "Recording \(format.displayName)…",
                 subtitle: "Rendering in Audio Studio — tap to view live progress.",
                 progress: item.fullAudioProgress
             )
@@ -8616,27 +8616,50 @@ final class MeekerAppModel {
         }
     }
 
-    /// Starts (or refreshes) full-length audiobook or 2-host podcast narration of the entire white paper.
+    /// A preview belongs only to the open editor. Keep it out of report state and the offline cache.
+    func previewImmersivePodcast(
+        report: WhitePaperReport,
+        podcastStyle: PodcastStyle,
+        immersive: ImmersivePodcastSettings
+    ) async throws -> Data {
+        try await performAuthedCloudCall {
+            try Task.checkCancellation()
+            return try await self.api.previewImmersivePodcast(
+                reportId: report.id,
+                podcastStyle: podcastStyle,
+                immersive: immersive,
+                fallbackReport: report
+            )
+        }
+    }
+
+    /// Starts or refreshes a full-length audiobook or podcast.
     func startFullWhitePaperAudio(
         report: WhitePaperReport,
         format: AudioProductionFormat = .audiobook,
         podcastStyle: PodcastStyle? = nil,
         cohostVoiceName: String? = nil,
+        immersive: ImmersivePodcastSettings? = nil,
         force: Bool = false
     ) async throws {
         if preferences.enableCompletionNotifications {
             await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
         }
         await ensureFirebaseAuthSession()
-        let isPodcast = format == .podcast
+        let isPodcast = format != .audiobook
+        let settings = format == .immersive ? (immersive ?? ImmersivePodcastSettings()) : nil
+        let host = settings?.cast.first?.voiceName ?? preferences.voiceName
         let resolvedPodcastStyle: PodcastStyle? = isPodcast ? (podcastStyle ?? .conversational) : nil
-        let trimmedCohost = cohostVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCohost = settings?.cast.dropFirst().first?.voiceName
+            ?? cohostVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCohost: String? = isPodcast ? ((trimmedCohost?.isEmpty == false) ? trimmedCohost : nil) : nil
         let formatChanged = format != report.fullAudioFormat
         let podcastOptionsChanged = isPodcast && (
             resolvedPodcastStyle != report.fullAudioPodcastStyle
             || (resolvedCohost != nil && resolvedCohost != report.fullAudioCohostVoiceName)
+            || settings != report.fullAudioImmersive
         )
+        let stage = isPodcast ? "Scripting \(format.displayName)…" : "Preparing full-paper narration (\(host))…"
 
         let previousReport = whitePaperReports[report.id]
         let previousItem = actionItems.first(where: { $0.id == report.actionItemId })
@@ -8644,11 +8667,11 @@ final class MeekerAppModel {
         optimistic.fullAudioStatus = .queued
         optimistic.fullAudioProgress = 4
         optimistic.fullAudioFormat = format
+        optimistic.fullAudioVoiceName = host
         optimistic.fullAudioPodcastStyle = resolvedPodcastStyle
         optimistic.fullAudioCohostVoiceName = resolvedCohost
-        optimistic.fullAudioStage = isPodcast
-            ? "Scripting 2-Host Podcast..."
-            : "Preparing full-paper narration (\(preferences.voiceName))..."
+        optimistic.fullAudioImmersive = settings
+        optimistic.fullAudioStage = stage
         optimistic.fullAudioError = nil
         whitePaperReports[report.id] = optimistic
         if var optItem = previousItem {
@@ -8661,32 +8684,29 @@ final class MeekerAppModel {
             let updated = try await performAuthedCloudCall {
                 try await self.api.startWhitePaperFullAudio(
                     reportId: report.id,
-                    voiceName: self.preferences.voiceName,
+                    voiceName: host,
                     format: format,
                     podcastStyle: resolvedPodcastStyle,
                     cohostVoiceName: resolvedCohost,
+                    immersive: settings,
                     force: force,
                     fallbackReport: report
                 )
             }
             applyFetchedWhitePaper(updated, itemId: report.actionItemId)
-            if force || formatChanged || podcastOptionsChanged {
+            if force || formatChanged || podcastOptionsChanged || host != report.fullAudioVoiceName {
                 invalidateCachedFullAudio(for: updated)
             }
             if updated.isGeneratingFullAudio {
                 MeekerHaptics.lightTap()
-                showToast(
-                    isPodcast
-                        ? "Scripting 2-Host Podcast..."
-                        : "Rendering full white paper audio (\(preferences.voiceName))..."
-                )
+                showToast(stage)
                 startPollingFullAudio(reportId: updated.id, itemId: report.actionItemId)
             } else if updated.hasCompletedFullAudio {
                 _ = try? await downloadFullWhitePaperAudioFile(report: updated)
                 MeekerHaptics.actionApproved()
             }
         } catch {
-            if let previousReport { whitePaperReports[report.id] = previousReport }
+            whitePaperReports[report.id] = previousReport
             if let previousItem { replaceItem(previousItem) }
             MeekerHaptics.warning()
             throw error
@@ -8696,19 +8716,20 @@ final class MeekerAppModel {
     /// Downloads (or returns cached) full white paper M4A/WAV file ready for offline playback or saving to Files.
     func downloadFullWhitePaperAudioFile(report: WhitePaperReport) async throws -> URL {
         let localURL = fullAudioDiskURL(for: report)
-        if FileManager.default.fileExists(atPath: localURL.path),
+        if report.fullAudioFileName != nil, FileManager.default.fileExists(atPath: localURL.path),
            let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path),
-           let size = attrs[.size] as? Int, size > 512 {
+           let size = attrs[.size] as? Int, size > 512, report.fullAudioByteSize.map({ $0 == size }) ?? true {
             return localURL
         }
         await ensureFirebaseAuthSession()
         let downloaded = try await performAuthedCloudCall {
             try await self.api.downloadWhitePaperFullAudio(reportId: report.id)
         }
+        try Task.checkCancellation()
         let dir = localURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let targetName = downloaded.fileName.isEmpty ? localURL.lastPathComponent : downloaded.fileName
-        let finalURL = dir.appendingPathComponent(targetName)
+        // Summary-only reports don't know the rendered filename or the actual codec yet.
+        let finalURL = fullAudioDiskURL(for: report, responseName: downloaded.fileName)
         try downloaded.data.write(to: finalURL, options: .atomic)
         MeekerMediaCache.shared.scheduleDiskPrune(
             directory: fullAudioRootDirectoryURL(),
@@ -8723,15 +8744,15 @@ final class MeekerAppModel {
         return caches.appendingPathComponent("MeekerFullAudio", isDirectory: true)
     }
 
-    private func fullAudioDiskURL(for report: WhitePaperReport) -> URL {
+    private func fullAudioDiskURL(for report: WhitePaperReport, responseName: String? = nil) -> URL {
         let safeId = report.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         let ext = (report.fullAudioMimeType?.lowercased().contains("wav") == true) ? "wav" : "m4a"
-        let isPodcast = report.fullAudioFormat == .podcast
-        let formatTag = isPodcast ? "Podcast" : "Audiobook"
+        let formatTag = (report.fullAudioFormat ?? .audiobook).shortName
         let defaultStem = ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: report.title)
             .replacingOccurrences(of: ".pdf", with: "")
         let fileName: String = {
-            if let raw = report.fullAudioFileName, !raw.isEmpty {
+            if let raw = report.fullAudioFileName ?? responseName,
+               !raw.isEmpty, raw != ".", raw != "..", !raw.contains("/") {
                 return raw
             }
             return "\(defaultStem)-\(formatTag).\(ext)"
@@ -8743,6 +8764,9 @@ final class MeekerAppModel {
     }
 
     private func invalidateCachedFullAudio(for report: WhitePaperReport) {
+        if AudioBriefPlayer.shared.isActive(id: "full-audio-\(report.id)") {
+            AudioBriefPlayer.shared.stop()
+        }
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let safeId = report.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
@@ -8777,8 +8801,12 @@ final class MeekerAppModel {
         fullAudioPollTasks[reportId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.fullAudioPollTasks.removeValue(forKey: reportId)
-                self.endManagedBackgroundTask(key: bgKey)
+                // A sync event and the submit response can both start polling. A
+                // cancelled observer must not clear its replacement's task.
+                if !Task.isCancelled || self.fullAudioPollTasks[reportId] == nil {
+                    self.fullAudioPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
             }
             let deadline = Date().addingTimeInterval(300)
             while Date() < deadline {
@@ -8789,30 +8817,31 @@ final class MeekerAppModel {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchWhitePaperReport(reportId: reportId)
                     }
-                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     self.applyFetchedWhitePaper(remote, itemId: itemId)
                     if remote.hasCompletedFullAudio {
                         _ = try? await self.downloadFullWhitePaperAudioFile(report: remote)
+                        guard !Task.isCancelled else { return }
                         MeekerHaptics.actionApproved()
                         MeekerNotificationManager.shared.notifyFullAudioReady(
                             report: remote,
                             enabled: self.preferences.enableCompletionNotifications
                         )
                         let dur = remote.formattedFullAudioDuration ?? "Ready"
-                        let label = remote.fullAudioFormat == .podcast ? "2-Host Podcast" : "Full white paper audio"
+                        let label = (remote.fullAudioFormat ?? .audiobook).displayName
                         self.showToast("\(label) ready (\(dur))!")
                         return
                     }
                     if remote.fullAudioStatus == .failed {
                         MeekerHaptics.warning()
-                        let isPodcast = remote.fullAudioFormat == .podcast
+                        let label = (remote.fullAudioFormat ?? .audiobook).displayName
                         MeekerNotificationManager.shared.notifyJobFailed(
-                            title: isPodcast ? "2-Host Podcast Failed" : "Full Audio Failed",
+                            title: "\(label) Failed",
                             detail: "\(remote.title): \(remote.fullAudioError ?? "Could not narrate audio.")",
                             itemId: itemId,
                             enabled: self.preferences.enableCompletionNotifications
                         )
-                        self.showToast("\(isPodcast ? "Podcast" : "Full audio") failed: \(remote.fullAudioError ?? "Unknown error")")
+                        self.showToast("\(label) failed: \(remote.fullAudioError ?? "Unknown error")")
                         return
                     }
                 } catch {

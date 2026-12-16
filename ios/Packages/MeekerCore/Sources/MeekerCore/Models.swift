@@ -1346,7 +1346,7 @@ public enum PeerArtifactKind: String, Codable, Sendable, Hashable, CaseIterable,
         case .whitePaper: return "Long-form illustrated report with citations & themes"
         case .video: return "Narrated explainer, 2.5D parallax, or Veo cinematic MP4"
         case .parallaxStory: return "Interactive multi-plane 2.5D scroll story"
-        case .audio: return "Studio audiobook or 2-host podcast narration"
+        case .audio: return "Audiobook, two-host podcast or immersive show"
         case .infographic: return "4K publication-grade visual poster & chart board"
         case .slides: return "Executive Google Slides deck with speaker notes"
         case .googleDoc: return "Formatted Google Doc with embedded figures in Drive"
@@ -1541,6 +1541,7 @@ public enum WhitePaperVideoStatus: String, Codable, CaseIterable, Hashable, Send
 public enum AudioProductionFormat: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case audiobook
     case podcast
+    case immersive
 
     public var id: String { rawValue }
 
@@ -1548,6 +1549,7 @@ public enum AudioProductionFormat: String, Codable, CaseIterable, Hashable, Send
         switch self {
         case .audiobook: return "Audiobook"
         case .podcast: return "2-Host Podcast"
+        case .immersive: return "Immersive Podcast"
         }
     }
 
@@ -1555,6 +1557,7 @@ public enum AudioProductionFormat: String, Codable, CaseIterable, Hashable, Send
         switch self {
         case .audiobook: return "Audiobook"
         case .podcast: return "Podcast"
+        case .immersive: return "Immersive"
         }
     }
 
@@ -1562,6 +1565,7 @@ public enum AudioProductionFormat: String, Codable, CaseIterable, Hashable, Send
         switch self {
         case .audiobook: return "waveform.circle.fill"
         case .podcast: return "person.2.wave.2.fill"
+        case .immersive: return "waveform.and.mic"
         }
     }
 }
@@ -2486,6 +2490,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
     public var fullAudioFormat: AudioProductionFormat?
     public var fullAudioPodcastStyle: PodcastStyle?
     public var fullAudioCohostVoiceName: String?
+    public var fullAudioImmersive: ImmersivePodcastSettings?
     public var fullAudioError: String?
     public var originKind: String?
     public var whitePaperVariants: [WhitePaperVariant]?
@@ -2621,6 +2626,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         fullAudioFormat: AudioProductionFormat? = nil,
         fullAudioPodcastStyle: PodcastStyle? = nil,
         fullAudioCohostVoiceName: String? = nil,
+        fullAudioImmersive: ImmersivePodcastSettings? = nil,
         fullAudioError: String? = nil,
         originKind: String? = nil,
         whitePaperVariants: [WhitePaperVariant]? = nil,
@@ -2755,6 +2761,7 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         self.fullAudioFormat = fullAudioFormat
         self.fullAudioPodcastStyle = fullAudioPodcastStyle
         self.fullAudioCohostVoiceName = fullAudioCohostVoiceName
+        self.fullAudioImmersive = fullAudioImmersive
         self.fullAudioError = fullAudioError
         self.originKind = originKind
         self.whitePaperVariants = whitePaperVariants
@@ -3218,14 +3225,14 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
             )
         }
 
-        // 4. Full Audio (Audiobook / 2-Host Podcast)
+        // 4. Full Audio
         if fullAudioStatus == .completed,
            let audioAssetId = fullAudioAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !audioAssetId.isEmpty {
             let format = fullAudioFormat ?? .audiobook
             var subtitleParts: [String] = [format.displayName]
-            if let voice = fullAudioVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines), !voice.isEmpty {
-                subtitleParts.append(voice)
+            if let cast = fullAudioCastLabel {
+                subtitleParts.append(cast)
             }
             if let dur = formattedFullAudioDuration {
                 subtitleParts.append(dur)
@@ -4430,7 +4437,10 @@ public struct ResearchArtifactSummary: Equatable, Sendable {
         if hasCompletedVideo || isGeneratingVideo { tokens.append("video overview explainer cinematic mp4") }
         if hasCompletedParallaxStory || isGeneratingParallaxStory { tokens.append("parallax story 2.5d") }
         if hasCompletedDoc { tokens.append("docs doc google") }
-        if hasCompletedAudio || isGeneratingAudio { tokens.append("audio audiobook podcast") }
+        if hasCompletedAudio || isGeneratingAudio {
+            tokens.append("audio audiobook podcast")
+            if fullAudioFormat == .immersive { tokens.append("immersive") }
+        }
         let haystack = tokens.joined(separator: " ")
         let terms = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
         return !terms.isEmpty && terms.allSatisfy { haystack.contains($0) }

@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import dns from "node:dns";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import type {
   ActionItemRecord,
   GroundingSource,
@@ -41,8 +41,8 @@ const MAX_STORED_EXCERPT_CHARS = 18_000;
 const MAX_ATTACHED_SECTION_EXCERPT_CHARS = 14_000;
 const MAX_URL_LENGTH = 2_048;
 
-const SOURCE_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
-const SOURCE_PRO_MODEL = process.env.GEMINI_WHITEPAPER_AUTHOR_MODEL || "gemini-3.1-pro-preview";
+const SOURCE_FAST_MODEL = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
+const SOURCE_PRO_MODEL = process.env.GEMINI_WHITEPAPER_AUTHOR_MODEL || "gemini-4-neon";
 
 export class SourceIngestionError extends Error {
   readonly statusCode: number;
@@ -1095,7 +1095,8 @@ async function summarizeTextWithGemini(params: {
           contents: prompt,
           config: {
             responseMimeType: "application/json",
-            temperature: 0.15,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            maxOutputTokens: 32_768,
           },
         }),
       { maxAttempts: 2, baseDelayMs: 500, maxDelayMs: 4_000, timeoutMs: 45_000, label: `source-${params.kind}` },
@@ -1180,7 +1181,10 @@ async function extractYouTubeSource(input: IngestSourceInput, videoId: string): 
               ],
               config: {
                 responseMimeType: "application/json",
-                temperature: 0.2,
+                thinkingConfig: {
+                  thinkingLevel: model === SOURCE_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+                },
+                maxOutputTokens: 32_768,
               },
             }),
           { maxAttempts: 2, baseDelayMs: 600, maxDelayMs: 4_000, timeoutMs: 60_000, label: `source-youtube-${model}` },
@@ -1339,7 +1343,8 @@ async function extractBinarySource(input: IngestSourceInput): Promise<UserSource
           ],
           config: {
             responseMimeType: "application/json",
-            temperature: 0.1,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            maxOutputTokens: 32_768,
           },
         }),
       { maxAttempts: 2, baseDelayMs: 600, maxDelayMs: 5_000, timeoutMs: 60_000, label: `source-${detected.kind}` },

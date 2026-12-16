@@ -197,6 +197,14 @@ public struct MeekerAPIClient: Sendable {
         let retryAfterSeconds: Int?
     }
 
+    private func rateLimitError(_ http: HTTPURLResponse, data: Data) -> MeekerAPIError {
+        let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
+        let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+        let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
+        let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
+        return .rateLimited(retryAfterSeconds: retrySecs, message: msg)
+    }
+
     private static let retryableStatusCodes: Set<Int> = [502, 503, 504]
 
     private func shouldRetry(urlError: URLError) -> Bool {
@@ -220,11 +228,7 @@ public struct MeekerAPIClient: Sendable {
                     throw MeekerAPIError.offline
                 }
                 if http.statusCode == 429 {
-                    let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
-                    let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-                    let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
-                    let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
-                    throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+                    throw rateLimitError(http, data: data)
                 }
                 if !(200..<300).contains(http.statusCode) {
                     let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
@@ -1622,44 +1626,91 @@ public struct MeekerAPIClient: Sendable {
         }
     }
 
-    /// Starts (or fetches existing) full-length studio audiobook or two-host podcast narration of a white paper.
+    // Keep previews and full renders on the same settings contract. A preview is a
+    // transient binary response and never queues a replacement or updates the report.
+    private func audioRequest(
+        reportId: String,
+        voiceName: String? = nil,
+        format: AudioProductionFormat,
+        podcastStyle: PodcastStyle?,
+        cohostVoiceName: String? = nil,
+        immersive: ImmersivePodcastSettings?,
+        force: Bool = false,
+        fallbackReport: WhitePaperReport?,
+        preview: Bool = false
+    ) throws -> URLRequest {
+        struct Req: Encodable {
+            let voiceName: String?
+            let format: AudioProductionFormat
+            let podcastStyle: PodcastStyle?
+            let cohostVoiceName: String?
+            let immersive: ImmersivePodcastSettings?
+            let force: Bool
+            let fallbackReport: FallbackWhitePaperPayload?
+        }
+        let settings = format == .immersive ? try (immersive ?? ImmersivePodcastSettings()).validated() : nil
+        // Larger reports can still be read directly from the server.
+        let fallback = fallbackReport.flatMap { report in
+            report.markdown.utf16.count <= 200_000 ? FallbackWhitePaperPayload(from: report) : nil
+        }
+        let body = try JSONEncoder().encode(Req(
+            voiceName: settings?.cast.first?.voiceName ?? voiceName,
+            format: format,
+            podcastStyle: podcastStyle,
+            cohostVoiceName: settings?.cast.dropFirst().first?.voiceName ?? cleanOptionalString(cohostVoiceName),
+            immersive: settings,
+            force: force,
+            fallbackReport: fallback
+        ))
+        let path = "/api/research/reports/\(encodePathSegment(reportId))/audio"
+        return try makeRequest(
+            path: preview ? path + "/preview" : path,
+            method: "POST",
+            body: body,
+            timeout: preview ? 180 : 45
+        )
+    }
+
     public func startWhitePaperFullAudio(
         reportId: String,
         voiceName: String? = nil,
         format: AudioProductionFormat = .audiobook,
         podcastStyle: PodcastStyle? = nil,
         cohostVoiceName: String? = nil,
+        immersive: ImmersivePodcastSettings? = nil,
         force: Bool = false,
         fallbackReport: WhitePaperReport? = nil
     ) async throws -> WhitePaperReport {
-        struct Req: Encodable {
-            let voiceName: String?
-            let format: String
-            let podcastStyle: String?
-            let cohostVoiceName: String?
-            let force: Bool
-            let fallbackReport: FallbackWhitePaperPayload?
-        }
         struct Res: Decodable { let report: WhitePaperReport }
-        let trimmedCohost = cohostVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanCohost = (trimmedCohost?.isEmpty == false) ? trimmedCohost : nil
-        let body = try JSONEncoder().encode(
-            Req(
-                voiceName: voiceName,
-                format: format.rawValue,
-                podcastStyle: podcastStyle?.rawValue,
-                cohostVoiceName: cleanCohost,
-                force: force,
-                fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)
-            )
-        )
-        let req = try makeRequest(
-            path: "/api/research/reports/\(encodePathSegment(reportId))/audio",
-            method: "POST",
-            body: body,
-            timeout: 45
+        let req = try audioRequest(
+            reportId: reportId, voiceName: voiceName, format: format, podcastStyle: podcastStyle,
+            cohostVoiceName: cohostVoiceName, immersive: immersive, force: force, fallbackReport: fallbackReport
         )
         return try await perform(req, as: Res.self).report
+    }
+
+    public func previewImmersivePodcast(
+        reportId: String,
+        podcastStyle: PodcastStyle,
+        immersive: ImmersivePodcastSettings,
+        fallbackReport: WhitePaperReport? = nil
+    ) async throws -> Data {
+        var req = try audioRequest(
+            reportId: reportId, format: .immersive, podcastStyle: podcastStyle,
+            immersive: immersive, fallbackReport: fallbackReport, preview: true
+        )
+        req.setValue("audio/mp4, audio/wav", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
+        if http.statusCode == 429 { throw rateLimitError(http, data: data) }
+        guard (200..<300).contains(http.statusCode) else {
+            let message = try? JSONDecoder().decode(APIErrorBody.self, from: data).error
+            throw MeekerAPIError.httpError(http.statusCode, message ?? "Could not generate the podcast preview.")
+        }
+        guard !data.isEmpty, http.mimeType?.hasPrefix("audio/") == true else {
+            throw MeekerAPIError.decodingError("The podcast preview did not contain audio.")
+        }
+        return data
     }
 
     /// Migrates sessions, actions, memories, and white papers (plus visual assets) from a prior
@@ -1681,10 +1732,12 @@ public struct MeekerAPIClient: Sendable {
     public func downloadWhitePaperFullAudio(
         reportId: String
     ) async throws -> (data: Data, contentType: String, fileName: String) {
-        let req = try makeRequest(
+        var req = try makeRequest(
             path: "/api/research/reports/\(encodePathSegment(reportId))/audio/download",
             timeout: 120
         )
+        // Every render shares this URL. Only the explicit per-recording disk cache is revision-aware.
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
         guard (200..<300).contains(http.statusCode), !data.isEmpty else {

@@ -10,7 +10,7 @@
 //   7. Deterministic Numeric Grounding Gate, Layout Variety Shaper, & Timing/Health Diagnostics
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import type { GoogleGenAI } from "@google/genai";
+import { ThinkingLevel, type GoogleGenAI } from "@google/genai";
 import type { SlideDeckMode } from "../types";
 import { cleanJsonString } from "../utils/server-utils";
 import { WHITEPAPER_FAST_MODEL } from "./whitepaper";
@@ -1138,8 +1138,8 @@ Return ONLY valid JSON:
       contents: prompt,
       config: {
         responseMimeType: "application/json",
-        temperature: 0.15,
-        maxOutputTokens: 480,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        maxOutputTokens: 32_768,
       },
     });
     const parsed = JSON.parse(cleanJsonString(res.text || "{}"));

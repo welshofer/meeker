@@ -19,7 +19,7 @@ steps:
 substitutions:
   _REGION: "us-central1"
   _REPO: "meeker"
-  _GEMINI_MODEL: "gemini-3.8-flash"
+  _GEMINI_MODEL: "gemini-4-hydrogen"
 
 images:
   - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/meeker-cloud:latest"

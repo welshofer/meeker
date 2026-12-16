@@ -1,7 +1,8 @@
 // White Paper Studio Extras:
 // 1. Export White Paper + ALL embedded visuals (rasterized SVG charts + optimized Nano Banana images)
 //    directly into Google Drive as a native Google Doc, plus full-res visual assets in a Drive subfolder.
-// 2. Full-Paper Studio Audio Narration & Two-Host Podcast Studio:
+// 2. Audio Studio for audiobooks and podcasts
+//    - Immersive mode scores two or three speakers and offers a private 30-second sample.
 //    - Audiobook mode: splits the entire white paper into strictly TTS-scrubbed spoken chapters
 //    - Two-Host Podcast mode: scripts a grounded Host + Cohost dialogue (6 styles, zero generic filler)
 //      and synthesizes contrasting Gemini 3.8 Flash TTS voices in bounded parallel batches,
@@ -12,24 +13,33 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import type { GoogleGenAI } from "@google/genai";
+import { ThinkingLevel, type GoogleGenAI } from "@google/genai";
 import type {
   AudioProductionFormat,
   GoogleDocVariant,
+  ImmersivePodcastSettings,
   PodcastStyle,
   ReportStyle,
   WhitePaperAssetBlob,
   WhitePaperAudioStatus,
   WhitePaperReport,
 } from "../types";
+import { mixImmersiveAudio, type ImmersiveMix } from "./immersive-mix";
+import {
+  PODCAST_STYLE_DIRECTIVES,
+  ImmersiveSettingsSchema,
+  immersiveSourceHash,
+  planImmersivePodcast,
+  speakerDirection,
+} from "./immersive-podcast";
 import { cleanJsonString } from "../utils/server-utils";
 import { registerStudioJob, STUDIO_RENDER_SEMAPHORE } from "../utils/resilience";
 import type { DataStore } from "./firebase";
 import { normalizeReportStyle, renderWhitePaperGoogleDocsHTML } from "./report-html";
 import { normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
-import { ensureWavBuffer, prepareSpokenScript, synthesizeSpeechWav } from "./tts";
+import { ensureWavBuffer, extractPcmFromWav, prepareSpokenScript, synthesizeSpeechWav } from "./tts";
 import { DEFAULT_VOICE_NAME, normalizeVoiceName } from "./live-companion";
 import {
   WHITEPAPER_AUTHOR_MODEL,
@@ -47,6 +57,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+export { extractPcmFromWav } from "./tts";
 export const FULL_AUDIO_ASSET_ID = "audio-full";
 
 interface ActiveAudioJob {
@@ -492,6 +503,7 @@ export function scrubForSpokenAudio(text: string): string {
 
 export function normalizeAudioProductionFormat(raw?: string | null): AudioProductionFormat {
   const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "immersive") return "immersive";
   if (
     clean === "podcast"
     || clean === "two-host"
@@ -594,23 +606,8 @@ export function pickContrastingCohostVoice(hostVoice: string, requestedCohost?: 
   return hostLower === "charon" ? "Puck" : "Charon";
 }
 
-const PODCAST_STYLE_DIRECTIVES: Readonly<Record<PodcastStyle, string>> = Object.freeze({
-  conversational:
-    "Lively, sharp editorial conversation between two smart analysts riffing naturally on the evidence, trading reactions, and surfacing practical trade-offs.",
-  educational:
-    "Clear, engaging explainer where Host builds understanding step-by-step while Cohost asks clarifying questions and translates technical metrics into vivid analogies.",
-  interview:
-    "Tight journalist-meets-lead-researcher interview: Host asks pointed, skeptical questions and Cohost answers directly with verified numbers and concrete examples.",
-  storytelling:
-    "Narrative documentary cadence: open with the defining shift in the paper, trace what drove it, examine the turning point, and close on what changes next.",
-  debate:
-    "Constructive steel-man debate: Host presses the upside and momentum backed by the paper's data while Cohost probes risks, bottlenecks, and counter-evidence before converging on grounded reality.",
-  newscast:
-    "Crisp executive briefing desk: anchor-and-correspondent rhythm delivering the headline numbers, key drivers, and bottom-line impact with zero fluff.",
-});
-
 const LEADING_SPEAKER_LABEL_RE =
-  /^(?:host|co-?host|speaker\s*[12]|anchor|analyst|correspondent)\s*[:—–-]\s*/i;
+  /^(?:host|co-?host|guest|speaker\s*[123]|anchor|analyst|correspondent)\s*[:—–-]\s*/i;
 
 const GENERIC_PODCAST_OPENING_RE =
   /^(?:hey\s+everyone|hello\s+everyone|welcome\s+(?:back\s+)?to\s+(?:the\s+|our\s+)?(?:show|podcast|episode)|today\s+we(?:'re|\s+are)\s+(?:diving|talking|looking)\s+(?:in)?to|in\s+this\s+episode)[^.!?]*[.!?]\s*/i;
@@ -791,8 +788,10 @@ export async function generateTwoHostPodcastTurns(
         contents: prompt,
         config: {
           responseMimeType: "application/json",
-          temperature: 0.45,
-          maxOutputTokens: 8192,
+          thinkingConfig: {
+            thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+          },
+          maxOutputTokens: 32_768,
         },
       });
       const rawText = (res.text || "").trim();
@@ -978,37 +977,6 @@ export function buildFullWhitePaperNarrationChunks(
 }
 
 /**
- * Extracts raw PCM sample bytes + format metadata from a RIFF/WAV buffer safely
- * (properly scans subchunks instead of assuming a fixed 44-byte offset).
- */
-export function extractPcmFromWav(wav: Buffer): { pcm: Buffer; sampleRate: number; channels: number } {
-  if (
-    wav.length < 44
-    || wav.subarray(0, 4).toString("ascii") !== "RIFF"
-    || wav.subarray(8, 12).toString("ascii") !== "WAVE"
-  ) {
-    return { pcm: wav, sampleRate: 24_000, channels: 1 };
-  }
-  let sampleRate = 24_000;
-  let channels = 1;
-  let offset = 12;
-  while (offset + 8 <= wav.length) {
-    const id = wav.subarray(offset, offset + 4).toString("ascii");
-    const size = wav.readUInt32LE(offset + 4);
-    const dataStart = offset + 8;
-    const dataEnd = Math.min(wav.length, dataStart + size);
-    if (id === "fmt " && size >= 16 && dataStart + 16 <= wav.length) {
-      channels = wav.readUInt16LE(dataStart + 2) || 1;
-      sampleRate = wav.readUInt32LE(dataStart + 4) || 24_000;
-    } else if (id === "data") {
-      return { pcm: wav.subarray(dataStart, dataEnd), sampleRate, channels };
-    }
-    offset = dataStart + size + (size % 2); // RIFF word-alignment padding
-  }
-  return { pcm: wav.subarray(44), sampleRate, channels };
-}
-
-/**
  * Stitches synthesized WAV chunks with clean silence pauses into a single continuous WAV,
  * then compresses to studio-grade faststart M4A (AAC-LC 64 kbps mono) via ffmpeg.
  */
@@ -1022,7 +990,6 @@ export async function stitchAndEncodeAudio(
   fileName: string;
   durationSeconds: number;
 }> {
-  const suffix = format === "podcast" ? "podcast" : "audiobook";
   let sampleRate = 24_000;
   let channels = 1;
   const pcmParts: Buffer[] = [];
@@ -1048,6 +1015,10 @@ export async function stitchAndEncodeAudio(
   const masterWav = ensureWavBuffer(masterPcm, sampleRate, channels);
   const durationSeconds = Math.max(1, Math.round(masterPcm.length / (sampleRate * channels * 2)));
 
+  return encodeAudioMaster(masterWav, `${titleSlug}-${format}`, sampleRate, durationSeconds);
+}
+
+async function encodeAudioMaster(masterWav: Buffer, stem: string, sampleRate: number, durationSeconds: number) {
   // Compress to portable M4A (AAC-LC 64kbps mono, +faststart) — ~6x smaller than WAV and plays everywhere on iOS!
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "meeker-audio-"));
   try {
@@ -1074,7 +1045,7 @@ export async function stitchAndEncodeAudio(
       return {
         data: m4a,
         mimeType: "audio/mp4",
-        fileName: `${titleSlug}-${suffix}.m4a`,
+        fileName: `${stem}.m4a`,
         durationSeconds,
       };
     }
@@ -1087,7 +1058,7 @@ export async function stitchAndEncodeAudio(
   return {
     data: masterWav,
     mimeType: "audio/wav",
-    fileName: `${titleSlug}-${suffix}.wav`,
+    fileName: `${stem}.wav`,
     durationSeconds,
   };
 }
@@ -1112,15 +1083,22 @@ export async function hydrateFallbackWhitePaperReport(opts: {
   reportId: string;
   fallbackReport?: FallbackWhitePaperSeed;
   purpose: string;
+  minMarkdownLength?: number;
 }): Promise<WhitePaperReport | null> {
   const { store, userId, reportId, fallbackReport, purpose } = opts;
   const existing = await store.getWhitePaperReport(userId, reportId);
-  if (existing || !fallbackReport || fallbackReport.markdown.trim().length < 40) {
+  if (existing || !fallbackReport || fallbackReport.markdown.trim().length < (opts.minMarkdownLength ?? 40)) {
     return existing;
   }
+  const hydrated = await store.upsertWhitePaperReport(fallbackAudioReport(userId, reportId, fallbackReport));
+  console.log(`[whitepaper] Hydrated report ${reportId} under user ${userId} for ${purpose}`);
+  return hydrated;
+}
+
+function fallbackAudioReport(userId: string, reportId: string, fallbackReport: FallbackWhitePaperSeed): WhitePaperReport {
   const nowSeed = new Date().toISOString();
   const wc = fallbackReport.wordCount || fallbackReport.markdown.trim().split(/\s+/).length;
-  const hydrated = await store.upsertWhitePaperReport({
+  return {
     id: reportId,
     userId,
     actionItemId: fallbackReport.actionItemId || reportId.replace(/^wp_/, ""),
@@ -1141,9 +1119,7 @@ export async function hydrateFallbackWhitePaperReport(opts: {
     estimatedReadMinutes: fallbackReport.estimatedReadMinutes || Math.max(1, Math.round(wc / 220)),
     createdAt: nowSeed,
     updatedAt: nowSeed,
-  });
-  console.log(`[whitepaper] Hydrated report ${reportId} under user ${userId} for ${purpose}`);
-  return hydrated;
+  };
 }
 
 export async function startFullWhitePaperAudioJob(opts: {
@@ -1154,16 +1130,20 @@ export async function startFullWhitePaperAudioJob(opts: {
   format?: AudioProductionFormat;
   podcastStyle?: PodcastStyle;
   cohostVoiceName?: string;
+  immersive?: ImmersivePodcastSettings;
   force?: boolean;
   fallbackReport?: FallbackWhitePaperSeed;
 }): Promise<WhitePaperReport> {
   const { store, userId, reportId, force, fallbackReport } = opts;
+  const format = normalizeAudioProductionFormat(opts.format);
+  const immersive = format === "immersive" ? ImmersiveSettingsSchema.parse(opts.immersive) : undefined;
   const report = await hydrateFallbackWhitePaperReport({
     store,
     userId,
     reportId,
     fallbackReport,
     purpose: "full audio rendering",
+    minMarkdownLength: 1,
   });
   if (!report) throw new Error("White paper report not found");
   if (report.status !== "completed") {
@@ -1171,19 +1151,18 @@ export async function startFullWhitePaperAudioJob(opts: {
   }
 
   const prefs = await store.getPreferences(userId);
-  const format = normalizeAudioProductionFormat(opts.format);
-  const podcastStyle = format === "podcast" ? normalizePodcastStyle(opts.podcastStyle) : undefined;
-  const voiceName = normalizeVoiceName(opts.voiceName || prefs.voiceName || DEFAULT_VOICE_NAME);
-  const cohostVoiceName = format === "podcast"
+  const podcastStyle = format === "audiobook" ? undefined : normalizePodcastStyle(opts.podcastStyle);
+  const voiceName = immersive?.cast[0].voiceName ?? normalizeVoiceName(opts.voiceName || prefs.voiceName || DEFAULT_VOICE_NAME);
+  const cohostVoiceName = immersive?.cast[1].voiceName ?? (format === "podcast"
     ? pickContrastingCohostVoice(voiceName, opts.cohostVoiceName)
-    : undefined;
-
+    : undefined);
+  const sourceHash = immersive ? immersiveSourceHash(report) : undefined;
   const existingFormat = normalizeAudioProductionFormat(report.fullAudioFormat);
-  const samePodcastConfig = format !== "podcast"
-    || (report.fullAudioPodcastStyle === podcastStyle && report.fullAudioCohostVoiceName === cohostVoiceName);
+  const samePodcastConfig = format === "audiobook"
+    || (report.fullAudioPodcastStyle === podcastStyle && report.fullAudioCohostVoiceName === cohostVoiceName
+      && (!immersive || (isDeepStrictEqual(report.fullAudioImmersive, immersive) && report.fullAudioSourceHash === sourceHash)));
 
-  // Return immediately ONLY if already completed for the EXACT same format, voice, and podcast config
-  // (switching audiobook <-> podcast always triggers regeneration even when force=false!)
+  // Reuse a completed recording only when the production settings still match.
   if (
     !force
     && report.fullAudioStatus === "completed"
@@ -1197,14 +1176,15 @@ export async function startFullWhitePaperAudioJob(opts: {
   }
 
   const jobKey = `${userId}::${reportId}::audio`;
-  const signature = `${format}|${podcastStyle || ""}|${voiceName}|${cohostVoiceName || ""}`;
+  const signature = JSON.stringify([format, podcastStyle, voiceName, cohostVoiceName, immersive, sourceHash]);
   const active = activeAudioJobs.get(jobKey);
   if (!force && active && active.signature === signature) {
     return report;
   }
 
   const now = new Date().toISOString();
-  const initialStage = format === "podcast"
+  const runId = crypto.randomBytes(6).toString("hex");
+  const initialStage = immersive ? "Planning immersive podcast and score..." : format === "podcast"
     ? `Scripting two-host ${podcastStyle} podcast (${voiceName} & ${cohostVoiceName})...`
     : `Preparing full-paper narration (${voiceName})...`;
   const queued = await store.upsertWhitePaperReport({
@@ -1212,6 +1192,9 @@ export async function startFullWhitePaperAudioJob(opts: {
     fullAudioStatus: "queued",
     fullAudioProgress: 4,
     fullAudioStage: initialStage,
+    fullAudioRunId: runId,
+    fullAudioImmersive: immersive,
+    fullAudioSourceHash: sourceHash,
     fullAudioVoiceName: voiceName,
     fullAudioFormat: format,
     fullAudioPodcastStyle: podcastStyle,
@@ -1234,8 +1217,8 @@ export async function startFullWhitePaperAudioJob(opts: {
     }
   }
 
-  const runId = crypto.randomBytes(6).toString("hex");
-  const promise = runFullAudioPipeline({
+  // Register the replacement before its first checkpoint checks for a newer run.
+  const promise = Promise.resolve().then(() => runFullAudioPipeline({
     store,
     userId,
     report: queued,
@@ -1245,7 +1228,7 @@ export async function startFullWhitePaperAudioJob(opts: {
     cohostVoiceName,
     jobKey,
     runId,
-  })
+  }))
     .catch(err => console.error("[whitepaper-extras] Uncaught audio pipeline error:", err))
     .finally(() => {
       const cur = activeAudioJobs.get(jobKey);
@@ -1258,15 +1241,87 @@ export async function startFullWhitePaperAudioJob(opts: {
 
 export const startFullWhitePaperAudio = startFullWhitePaperAudioJob;
 
-async function synthesizeChunkWithRetry(text: string, voiceName: string): Promise<Buffer> {
+async function synthesizeChunkWithRetry(text: string, voiceName: string, delivery?: string): Promise<Buffer> {
   try {
-    const res = await synthesizeSpeechWav({ text, voiceName, style: "research" });
+    const res = await synthesizeSpeechWav({ text, voiceName, style: "research", delivery });
     return res.wav;
   } catch (err) {
     await new Promise(r => setTimeout(r, 900));
-    const retry = await synthesizeSpeechWav({ text, voiceName, style: "research" });
+    const retry = await synthesizeSpeechWav({ text, voiceName, style: "research", delivery });
     return retry.wav;
   }
+}
+
+async function recordImmersivePodcast(
+  report: WhitePaperReport,
+  style: PodcastStyle,
+  settings: ImmersivePodcastSettings,
+  preview: boolean,
+  progress: (sent: number, total: number) => Promise<boolean>,
+): Promise<ImmersiveMix | undefined> {
+  const { turns, mood } = await planImmersivePodcast(report, style, settings, preview);
+  const segments: ImmersiveMix["segments"] = [];
+  const pause = { relaxed: 270, natural: 170, brisk: 110 }[settings.pace];
+  let elapsed = 0;
+  // Only record the opening exchange for a sample. If it runs short, record
+  // at most two additional replies. Full shows use the identical opening.
+  const total = preview ? Math.min(6, turns.length) : turns.length;
+  for (let start = 0; start < total; start += 4) {
+    if (!(await progress(start, total))) return;
+    const batch = turns.slice(start, Math.min(start + 4, total));
+    const recorded = await Promise.all(batch.map(async (turn, offset) => {
+      const index = turn.speaker === "Host" ? 0 : turn.speaker === "Cohost" ? 1 : 2;
+      const text = sanitizePodcastTurnText(turn.text, start + offset === 0)
+        .replace(/\[[^\]\n]*\]|<[^>\n]*>/g, " ").trim();
+      if (!text) throw new Error("The podcast contained an empty turn. Please try again.");
+      const wav = await synthesizeChunkWithRetry(text, settings.cast[index].voiceName, speakerDirection(settings, index));
+      const last = start + offset === turns.length - 1;
+      const transition = !last && turn.transition;
+      return { wav, transition, pauseAfterMs: last ? 0 : transition ? 520 : pause };
+    }));
+    segments.push(...recorded);
+    if (preview) {
+      for (const { wav, pauseAfterMs } of recorded) {
+        const { pcm, sampleRate, channels } = extractPcmFromWav(wav);
+        elapsed += pcm.length / (2 * channels * sampleRate) + pauseAfterMs / 1000;
+      }
+      if (elapsed >= 27) break;
+    }
+  }
+  const { music, effects } = settings;
+  return { segments, options: { music, effects, preview, mood, seed: report.id } };
+}
+
+async function encodeImmersive(mix: ImmersiveMix, stem: string) {
+  const wav = mixImmersiveAudio(mix.segments, mix.options);
+  const { pcm, sampleRate, channels } = extractPcmFromWav(wav);
+  return encodeAudioMaster(wav, stem, sampleRate, Math.round(pcm.length / (sampleRate * channels * 2)));
+}
+
+export async function previewImmersivePodcast(opts: {
+  store: DataStore;
+  userId: string;
+  reportId: string;
+  fallbackReport?: FallbackWhitePaperSeed;
+  immersive: ImmersivePodcastSettings;
+  podcastStyle?: PodcastStyle;
+  signal: AbortSignal;
+}) {
+  const { store, userId, reportId, fallbackReport, signal } = opts;
+  // A preview must not hydrate the store or mutate an existing render.
+  const report = await store.getWhitePaperReport(userId, reportId)
+    ?? (fallbackReport && fallbackReport.markdown.trim().length > 0
+      ? fallbackAudioReport(userId, reportId, fallbackReport) : null);
+  if (!report) throw new Error("Project not found.");
+  if (report.status !== "completed") throw new Error("Wait until the project is ready to preview.");
+  signal.throwIfAborted();
+  const mix = await recordImmersivePodcast(report, normalizePodcastStyle(opts.podcastStyle), opts.immersive, true,
+    async () => !signal.aborted);
+  if (!mix) throw new Error("Preview cancelled.");
+  return STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
+    signal.throwIfAborted();
+    return encodeImmersive(mix, "immersive-preview");
+  });
 }
 
 async function runFullAudioPipeline(opts: {
@@ -1281,20 +1336,21 @@ async function runFullAudioPipeline(opts: {
   runId: string;
 }): Promise<void> {
   const { store, userId, voiceName, format, podcastStyle, cohostVoiceName, jobKey, runId } = opts;
+  const immersive = opts.report.fullAudioImmersive;
   let current = { ...opts.report };
   const reg = registerStudioJob({
     kind: "audio",
     userId,
     reportId: current.id,
     actionItemId: current.actionItemId || undefined,
-    label: format === "podcast"
+    label: immersive ? "Immersive Podcast" : format === "podcast"
       ? `Two-host ${podcastStyle || "conversational"} podcast`
       : `Full-paper audiobook (${voiceName})`,
   });
 
   const isSuperseded = () => {
     const active = activeAudioJobs.get(jobKey);
-    return Boolean(active && active.runId !== runId);
+    return active?.runId !== runId;
   };
 
   const checkpoint = async (
@@ -1306,7 +1362,7 @@ async function runFullAudioPipeline(opts: {
     if (isSuperseded()) return false;
     reg.touch();
     const latest = await store.getWhitePaperReport(userId, current.id);
-    if (!latest) return false;
+    if (!latest || latest.fullAudioRunId !== runId || isSuperseded()) return false;
     current = {
       ...latest,
       ...extra,
@@ -1341,8 +1397,15 @@ async function runFullAudioPipeline(opts: {
   try {
     let wavByIndex: Array<{ wav: Buffer; pauseAfterMs: number }> = [];
     let segmentCount = 0;
+    let immersiveMix: ImmersiveMix | undefined;
 
-    if (format === "podcast") {
+    if (immersive) {
+      if (!(await checkpoint("synthesizing", "Writing dialogue and planning the score...", 8))) return;
+      immersiveMix = await recordImmersivePodcast(current, normalizePodcastStyle(podcastStyle), immersive, false,
+        (sent, total) => checkpoint("synthesizing", `Recording cast · ${sent} of ${total} turns complete`, 16 + Math.round(68 * sent / total)));
+      if (!immersiveMix) return;
+      segmentCount = immersiveMix.segments.length;
+    } else if (format === "podcast") {
       const style = podcastStyle || "conversational";
       const cohost = cohostVoiceName || pickContrastingCohostVoice(voiceName);
 
@@ -1416,17 +1479,20 @@ async function runFullAudioPipeline(opts: {
 
     const encoded = await STUDIO_RENDER_SEMAPHORE.withPermit(async () => {
       reg.touch();
-      const encodingMsg = format === "podcast"
+      const encodingMsg = immersive ? "Mixing cast and soundtrack..." : format === "podcast"
         ? "Mixing two-host podcast & encoding M4A..."
         : "Stitching seamless audio & encoding M4A...";
       if (!(await checkpoint("encoding", encodingMsg, 88))) return null;
 
       const slug = slugifyTitle(current.title);
-      return await stitchAndEncodeAudio(wavByIndex, slug, format);
+      if (immersiveMix) {
+        return encodeImmersive(immersiveMix, `${slug}-immersive-${runId}`);
+      }
+      return stitchAndEncodeAudio(wavByIndex, slug, format);
     });
     if (!encoded || isSuperseded()) return;
 
-    const savingMsg = format === "podcast"
+    const savingMsg = format !== "audiobook"
       ? "Saving podcast episode to cloud library..."
       : "Saving audiobook to cloud library...";
     if (!(await checkpoint("encoding", savingMsg, 95))) return;
@@ -1443,11 +1509,11 @@ async function runFullAudioPipeline(opts: {
 
     const mins = Math.floor(encoded.durationSeconds / 60);
     const secs = String(encoded.durationSeconds % 60).padStart(2, "0");
-    const readyLabel = format === "podcast"
+    const readyLabel = immersive ? `Immersive Podcast ready · ${mins}:${secs}` : format === "podcast"
       ? `Two-host podcast ready · ${mins}:${secs}`
       : `Full audio ready · ${mins}:${secs}`;
 
-    await checkpoint("completed", readyLabel, 100, {
+    const completed = await checkpoint("completed", readyLabel, 100, {
       fullAudioAssetId: FULL_AUDIO_ASSET_ID,
       fullAudioFileName: encoded.fileName,
       fullAudioMimeType: encoded.mimeType,
@@ -1458,12 +1524,13 @@ async function runFullAudioPipeline(opts: {
       fullAudioCohostVoiceName: cohostVoiceName,
       fullAudioError: undefined,
     });
+    if (!completed) return;
 
     console.log(
       `[whitepaper-extras] Completed full ${format} for ${current.id}: ${segmentCount} segments, ${mins}:${secs}, ${(encoded.data.length / 1024 / 1024).toFixed(2)} MB (${encoded.mimeType})`,
     );
     notifyUserJobCompletePush(store, userId, {
-      title: format === "podcast" ? "Two-Host Podcast Ready" : "White Paper Audiobook Ready",
+      title: immersive ? "Immersive Podcast Ready" : format === "podcast" ? "Two-Host Podcast Ready" : "White Paper Audiobook Ready",
       body: format === "podcast"
         ? `${current.title} (${mins}:${secs}, ${voiceName} & ${cohostVoiceName}) is ready to listen or download.`
         : `${current.title} (${mins}:${secs}) is ready to listen or download.`,
@@ -1473,7 +1540,7 @@ async function runFullAudioPipeline(opts: {
   } catch (err: any) {
     const msg = String(err?.message || err).slice(0, 280);
     console.error(`[whitepaper-extras] Full ${format} failed for ${current.id}:`, msg);
-    await checkpoint("failed", format === "podcast" ? "Podcast production failed" : "Audio narration failed", 0, {
+    await checkpoint("failed", format !== "audiobook" ? "Podcast production failed" : "Audio narration failed", 0, {
       fullAudioError: msg,
     });
   } finally {

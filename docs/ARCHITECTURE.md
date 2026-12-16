@@ -30,7 +30,7 @@ flowchart TB
 
     subgraph CLOUD["Google Cloud Run (cloud/src/) — Express + TypeScript + @google/adk"]
         ORCH["agents/orchestrator.ts<br/>SequentialAgent + ParallelAgent (NDJSON)"]
-        LIVESRV["services/live-companion.ts (/ws/live)<br/>Gemini 4 / 3.8 Live · 23 Tools + EventKit RPC"]
+        LIVESRV["services/live-companion.ts (/ws/live)<br/>Gemini 4 Live · 23 Tools + EventKit RPC"]
         BYOS["services/source-ingestion.ts<br/>SSRF Guard · Magic Bytes · Gemini Multimodal Extract · originKind"]
         THEMES["services/visual-themes.ts<br/>20 Light & Dark Themes · WCAG Tokens"]
         WP["services/whitepaper.ts & whitepaper-extras.ts<br/>5 Voices · Multi-Variant Editions (≤ 6, wp-md-*) · Web Enrichment · Docs · Podcast"]
@@ -45,7 +45,7 @@ flowchart TB
     end
 
     subgraph GCP["Google Cloud, Vertex AI & Firebase"]
-        VERTEX["Vertex AI + Gemini Decisions API<br/>Gemini 3.8 Flash · 3.1 Pro · 4/3.8 Live · TTS · gemini-decision-2<br/>Veo 3.1 · Nano Banana 3 & Pro · Memory Bank"]
+        VERTEX["Vertex AI + Gemini Decisions API<br/>Gemini 4 Hydrogen · Neon · Carbon · 4 Live · TTS · gemini-decision-2<br/>Omni 1.2 / Veo 3.1 · Nano Banana 3 & 2.1 · Memory Bank"]
         FS["Cloud Firestore + Firebase Auth<br/>users/{uid}/... · .select() Projection · _meta/sync_signal"]
         GCS["Cloud Storage (RESEARCH_STORAGE_BUCKET)<br/>Zero-Heap 206 Byte-Range Media Streaming"]
         GWS["Google Workspace<br/>Calendar · Tasks · Drive · Docs · Slides · Sheets"]
@@ -108,15 +108,16 @@ flowchart TB
 | Module | Responsibility |
 | :--- | :--- |
 | `agents/orchestrator.ts`, `agents.ts`, `skills.ts`, `transcriber.ts` | Canonical `@google/adk` `SequentialAgent` + `ParallelAgent` capture pipeline, disfluency guard, rolling summary, intent classifier, and `chrono-node` temporal resolver. |
-| `services/live-companion.ts` | Stateful `/ws/live` proxy for Gemini 4 Live / Vertex Gemini 3.8 Live with Proactive Video, **23 non-blocking tools** (including `create_parallax_story`), and bidirectional On-Device EventKit RPC. |
+| `services/live-companion.ts` | Stateful `/ws/live` proxy for Gemini 4 Live (Developer API `v1beta` & Vertex AI) with Proactive Video, **23 non-blocking tools** (including `create_parallax_story`), and bidirectional On-Device EventKit RPC. |
 | `services/source-ingestion.ts` | **BYOS Source Ingestion Pipeline** — SSRF-guarded URL fetching, YouTube extraction, magic-byte validation for PDF/image uploads, Gemini multimodal summarization/excerpting (`userSources`), `ProjectOriginKind` tracking (`user_sources` → `hybrid` when combined with web research), and one-tap "After Import" studio auto-launch (including `whitepaper` strictly from private BYOS sources and `parallax_story`). |
 | `services/visual-themes.ts` | Canonical catalog of **20 curated light & dark Visual Themes** across 5 categories (`executive`, `editorial`, `technical`, `illustrated`, `dark`) powering Multi-Variant White Papers, 2.5D Parallax Stories, Infographics, Slides, Google Docs, and Video Studio. |
 | `services/parallax-studio.ts` | **Interactive 2.5D Parallax Story Studio (v2.7.0)** — 3–5 chapter layered storyboards, Vertex AI `gemini-nano-banana-3` native 4-channel RGBA transparency (`Background.OPAQUE` `z-scene` + reference-conditioned `Background.TRANSPARENT` `z-mid` & `z-near`), pure-FFmpeg alpha-haze cleaner (`cleanRgbaPngBuffer`), monumental Z-sandwiched cover title, per-request 128-bit CSP-nonce interactive HTML renderer (`renderParallaxStoryHTML`), strict layer allowlisting (`getAllowedStoryLayerAssetIds`), `prefers-reduced-motion` support, and up to 6 themed variants per report. |
 | `services/video-studio.ts` | **3-Mode Video Studio** — **`Explainer`** 6-scene cutout plates (`rsvg-convert` + artwork-only Ken Burns), **`2.5D Parallax`** (`mode: "parallax"`, full-bleed Z-sandwiched cinema title cover + 3 independent Vertex Nano Banana 3 depth planes at `1.0x / 2.2x / 3.8x` drift composited smoothly via FFmpeg strictly inside locked editorial margins), and **`Cinematic (Veo)`** 5-segment Vertex AI **Veo 3.1** Hybrid with boomerang `xfade`, `-15 LUFS` mastering, `mov_text` + WebVTT captions, `VideoChapter` offsets, in-place refine, and `Meeker Videos` Drive backup. |
 | `services/whitepaper.ts` | Multi-stage White Paper Studio (Sub-Question Brief, 6 parallel grounded search tracks, 5 Editorial Voices, `checkWhitePaperContract`, 3-Persona Coherence Review, Hybrid Nano Banana + SVG Visual Studio, in-place refine), **Multi-Variant Styled White Papers (v2.8.0)** (`generateWhitePaperVariantForReport`, `getWhitePaperVariantContent`, `synthesizeLegacyWhitePaperVariants` — up to 6 rolling editions stored as `wp-md-<variantId>` blobs from Web Research OR strictly private BYOS sources with zero web search), and **Web Research Enrichment** (`enrichProjectWithWebResearch`, upgrading `user_sources` → `hybrid`). |
+| `services/immersive-podcast.ts`, `services/immersive-mix.ts` | Immersive settings validation, source-grounded dialogue and cue planning, instrumental synthesis, effects, speech ducking and a 30-second preview mix. |
 | `services/whitepaper-extras.ts` | Full-Paper M4A Audiobook & **2-Host Podcast Studio** (6 styles, `scrubForSpokenAudio`, `ffmpeg` AAC encoding) + **Themed Google Docs Multi-Variant Export** (up to 12 variants + `Visual Assets` Drive folder). |
 | `services/narrative-engine.ts` & `services/slides-studio.ts` | **Presentation Narrative Engine v3** (13 arcs, 7×3 Personas/Goals, waterfill budgeting, `_paper_numbers` grounding, 6-dim editorial review, 5 critiques) + native editable Google Slides API v1 renderer (15 layouts, 20 themes, WCAG AA adaptation, **Native Transparent-Cutout RGBA Visuals** via Vertex Nano Banana 3 `Background.TRANSPARENT` + FFmpeg `alpha < 24` fringe cleaning, dark-mode SVG charts, 2-pass Vision QA, up to 12 variants). |
-| `services/infographic-studio.ts` | Portrait `3:4` & Landscape `16:9` Infographic Studio with 20 Visual Themes, dark-canvas prompt guards, Nano Banana Pro rendering, in-place refine, multi-variant history (up to 12), and `Meeker Infographics` Drive backup. |
+| `services/infographic-studio.ts` | Portrait `3:4` & Landscape `16:9` Infographic Studio with 20 Visual Themes, dark-canvas prompt guards, Nano Banana 3 4K rendering, in-place refine, multi-variant history (up to 12), and `Meeker Infographics` Drive backup. |
 | `services/sheets-studio.ts` | Multi-tab Executive Google Sheets Studio with grounded research, live Excel/Sheets formulas, formula-injection sanitization, `Meeker Sheets` filing, Drive HTML→Sheet fallback, and in-place refine. |
 | `services/chart-svg.ts` & `services/report-html.ts` & `services/brand-kit.ts` | Deterministic vector SVG charts (`bar`, `horizontalBar`, `line`, `donut`, `waterfall` with light/dark canvas matching), standalone styled HTML/PDF templates, and WCAG-checked Brand Kit palette/logo handling. |
 | `services/decisions.ts` | Opt-in calibrated **Gemini Decisions API (`gemini-decision-2`)** probability gates across 5 hot paths (Slides Vision QA, Source Authority Grading, Autonomy Consent Gate, Meeting Chunk Triage, Apple Reminders List Auto-Routing). |
@@ -135,7 +136,7 @@ Inherited and evolved from `milesLV/Scribant-Agent`'s `@google/adk` design, ever
 
 ```mermaid
 flowchart LR
-    INPUT["Spoken / Typed Transcript<br/>(local time + IANA TZ)"] --> PROOF["proofreader<br/>(LlmAgent · Gemini 3.8 Flash)"]
+    INPUT["Spoken / Typed Transcript<br/>(local time + IANA TZ)"] --> PROOF["proofreader<br/>(LlmAgent · Gemini 4 Hydrogen)"]
     PROOF --> APPLY["correction_applier<br/>(Deterministic disfluency guard)"]
     APPLY -- "NDJSON stage: proof" --> STREAM["Client UI"]
     APPLY --> PAR{"ParallelAgent"}
@@ -156,13 +157,13 @@ flowchart LR
 
 ## 3. Bidirectional Gemini Live Voice/Vision + On-Device EventKit RPC
 
-Meeker's Cloud Run server acts as a stateful authenticated proxy between the iPhone and Gemini 4 Live (`v1beta` with `thinkingLevel` & `interactionStatus`) / Vertex AI `gemini-3.8-live` (`cloud/src/services/live-companion.ts`):
+Meeker's Cloud Run server acts as a stateful authenticated proxy between the iPhone and Gemini 4 Live (`gemini-4-live`, supporting `v1beta` Developer API and Vertex AI with `thinkingLevel` & `interactionStatus`) (`cloud/src/services/live-companion.ts`):
 
 ```mermaid
 sequenceDiagram
     participant iOS as iPhone (LiveCompanionEngine + EventKitBridge)
     participant CR as Cloud Run (/ws/live)
-    participant GL as Gemini Live (Gemini 4 / 3.8 Live)
+    participant GL as Gemini Live (Gemini 4 Live)
 
     iOS->>CR: WebSocket connect + start (Firebase JWT, TZ, Calendar & Reminders snapshot)
     CR->>GL: Open Live session (Today reminders + list directory + 23 NON_BLOCKING tools)
@@ -200,7 +201,7 @@ flowchart TB
     ENRICH["POST .../enrich-research<br/>On-Demand Web Search Enrichment<br/>(upgrades user_sources → hybrid)"] --> STORE
     REQ["POST /api/research/:itemId/whitepaper"] --> PLAN["Stage 1: Editorial Architect<br/>Sub-Question Brief (3–7) + Disagreements + Thesis Outline"]
     PLAN --> SEARCH["Stage 2: 6 Parallel Grounded Search Tracks<br/>+ Redirect Resolution + Decisions API Authority Grading"]
-    SEARCH --> WRITE["Stage 3: Gemini 3.1 Pro Lead Author<br/>5 Editorial Voices + Markdown + KPIs + Figure Contracts"]
+    SEARCH --> WRITE["Stage 3: Gemini 4 Neon Lead Author + Carbon 3-Persona QA<br/>5 Editorial Voices + Markdown + KPIs + Figure Contracts"]
     WRITE --> QA["Stage 3.5: checkWhitePaperContract<br/>+ 3-Persona Coherence Review (0–100 Score)"]
     QA --> ART["Stage 4: Hybrid Visual Studio<br/>Nano Banana 3/Pro + Exact Vector SVG Charts"]
     ART --> STORE["Project Knowledge Layer (WhitePaperReport)<br/>Brief · KPIs · Sources · Assets<br/>(GCS Byte-Range Bucket or 350 KB Firestore Chunks)"]
@@ -217,9 +218,9 @@ flowchart TB
     STORE --> PARALLAX["POST .../story<br/>Nano Banana 3 Native RGBA (z-scene/mid/near) → 2.5D Story (up to 6)"]
     STORE --> GDOC["POST .../google-doc<br/>rsvg-convert + ffmpeg → Multi-Variant Themed Doc (up to 12)"]
     STORE --> GSLIDES["POST .../google-slides & .../refine<br/>Narrative Engine v3 → Native Slides API v1 + RGBA Cutouts + Vision QA"]
-    STORE --> INFO["POST .../infographic & .../refine<br/>Grounded Plan → Nano Banana Pro (3:4 / 16:9 · up to 12 variants)"]
+    STORE --> INFO["POST .../infographic & .../refine<br/>Grounded Plan → Nano Banana 3 4K (3:4 / 16:9 · up to 12 variants)"]
     STORE --> VIDEO["POST .../video & .../refine<br/>Explainer · 2.5D Parallax (1.0x/2.2x/3.8x) · Veo 3.1 → 1080p MP4"]
-    STORE --> AUDIO["POST .../audio<br/>Audiobook or 2-Host Podcast (6 Styles) · TTS Scrub → ffmpeg M4A"]
+    STORE --> AUDIO["POST .../audio<br/>Audiobook, 2-Host or Immersive Podcast · Gemini TTS → mix → ffmpeg M4A"]
 ```
 
 ### 4.1 Unified Project Knowledge Layer, Multi-Variant White Papers & Modular iOS Workspace (v2.8.0)
@@ -243,9 +244,9 @@ Transforms any White Paper, Research Brief, BYOS source bundle, or standalone qu
 
 ```mermaid
 flowchart LR
-    IN["Report / Query + BYOS Sources<br/>Mode (Explainer · 2.5D Parallax · Veo) · Aspect · Narration · Theme"] --> SCRIPT["1. Storyboard & Dialogue Architect<br/>(Gemini 3.1 Pro · 6 Explainer/Parallax Scenes or 5 Cinematic Segments)"]
+    IN["Report / Query + BYOS Sources<br/>Mode (Explainer · 2.5D Parallax · Cinematic) · Aspect · Narration · Theme"] --> SCRIPT["1. Storyboard & Dialogue Architect<br/>(Gemini 4 Neon · 6 Explainer/Parallax Scenes or 5 Cinematic Segments)"]
     SCRIPT --> TTS["2. Parallel Gemini 3.8 Flash TTS<br/>(2-Host Dialogue or Single Narrator · Strict Scrub)"]
-    SCRIPT --> VIS["3. Visual Asset Generation<br/>• Explainer: Nano Banana Pro + SVG Charts + rsvg-convert Cutout Plates<br/>• 2.5D Parallax: Nano Banana 3 RGBA Planes (z-scene/mid/near) + Z-Cover<br/>• Cinematic: 3x Veo 3.1 Living Clips (Ken Burns fallback) + 2x SVG Data Plates"]
+    SCRIPT --> VIS["3. Visual Asset Generation<br/>• Explainer: Nano Banana 3 + SVG Charts + rsvg-convert Cutout Plates<br/>• 2.5D Parallax: Nano Banana 3 RGBA Planes (z-scene/mid/near) + Z-Cover<br/>• Cinematic: 3x Gemini Omni 1.2 / Veo 3.1 Living Clips (Ken Burns fallback) + 2x SVG Data Plates"]
     TTS --> COMP["4. STUDIO_RENDER_SEMAPHORE → ffmpeg Composition<br/>• Explainer: Artwork-only Ken Burns inside evenodd cutout windows<br/>• 2.5D Parallax: Z-sandwiched cover + 1.0x / 2.2x / 3.8x plane drift inside margins<br/>• Cinematic: Boomerang xfade for Veo >10.2s + Lower-Thirds<br/>• Uniform 30fps (timescale 30000) ffprobe xfade stitching"]
     VIS --> COMP
     COMP --> MASTER["5. Broadcast Mastering & Captions<br/>• loudnorm=I=-15:TP=-1.5:LRA=11<br/>• amix=inputs=2:duration=first:normalize=0 + alimiter=0.92<br/>• Native mov_text Soft CC + WebVTT Sidecar (+ optional burnCaptions)<br/>• VideoChapter Offsets + JPEG Poster"]
@@ -254,14 +255,14 @@ flowchart LR
 
 - **`Explainer` Mode (6-Scene Editorial Storyboard):**
   - Renders themed editorial plates via **`rsvg-convert`** inside strict safe margins (`SAFE_MARGIN_X = 88`, `SAFE_MARGIN_TOP = 56`, `SAFE_MARGIN_BOTTOM = 150`).
-  - On artwork scenes, punches a 100% transparent rounded-rectangle cutout (`fill-rule="evenodd"`) in the SVG plate (`800×600` right-hand `4:3` window in `1920×1080` Landscape; `904×508` top `16:9` window in `1080×1920` Portrait). `ffmpeg` animates **only** the Nano Banana Pro image underneath via `zoompan` (`z='1+0.07*(on/totalFrames)'`) while the surrounding editorial chrome, typography, and KPI callouts remain 100% locked and jitter-free.
+  - On artwork scenes, punches a 100% transparent rounded-rectangle cutout (`fill-rule="evenodd"`) in the SVG plate (`800×600` right-hand `4:3` window in `1920×1080` Landscape; `904×508` top `16:9` window in `1080×1920` Portrait). `ffmpeg` animates **only** the Nano Banana 3 image underneath via `zoompan` (`z='1+0.07*(on/totalFrames)'`) while the surrounding editorial chrome, typography, and KPI callouts remain 100% locked and jitter-free.
   - Quantitative scenes embed exact theme-matched SVG data charts (`chart-svg.ts`) directly into the high-DPI plate.
 - **`2.5D Parallax` Mode (`mode: "parallax"` — v2.7.0):**
   - Generates up to 3 synchronized depth planes (`z-scene` opaque base + reference-conditioned `z-mid` & `z-near` native RGBA `Background.TRANSPARENT` layers via Vertex AI `gemini-nano-banana-3`, cleaned with `cleanRgbaPngBuffer(..., { alphaFloor: 20 })`) for the opening cover and visual narrative scenes.
   - **Full-Bleed Z-Sandwiched Cinema Title Cover:** Composites `[0:v] base canvas → [1:v] z-scene (1.0×) → [2:v] locked transparent title overlay → z-mid (2.2×, format=rgba) → z-near (3.8×, format=rgba)` so midground and foreground silhouettes glide in front of the cover display typography.
   - **Locked-Margin Multi-Plane Narrative Slides:** Replaces flat 2D Ken Burns inside the artwork cutout window with **3 independent depth planes drifting at `1.0× / 2.2× / 3.8×`** strictly behind Meeker's locked editorial overlay — preserving exact typography margins, SVG data charts, 2-Host/Narrator TTS, native `mov_text` + WebVTT captions, chapter scrubbing, `-15 LUFS` mastering, Drive backup, and in-place Refine (with seamless fallback to standard Ken Burns if a scene has no foreground depth plane).
 - **`Cinematic (Veo)` Mode (5-Segment Veo 3.1 Documentary/Keynote):**
-  - Interleaves **3 Vertex AI Veo 3.1 Fast living-motion scenes** (`veo-3.1-fast-generate-001`, fallback `veo-3.0-fast-generate-001`) animated from Nano Banana Pro keyframes with **2 crisp themed Scorecard & Frontier SVG data plates**.
+  - Interleaves **3 living-motion scenes** (primary **Gemini Omni 1.2 Flash** `gemini-omni-1.2-flash` via Interactions API when `GEMINI_API_KEY` is configured, falling back seamlessly to **Vertex AI Veo 3.1 Fast** `veo-3.1-fast-generate-001` → `veo-3.0-fast-generate-001`) animated from Nano Banana 3 keyframes with **2 crisp themed Scorecard & Frontier SVG data plates**.
   - When a spoken narration segment exceeds the raw Veo clip length (`> 10.2s`), applies seamless reverse-mirror boomerang `xfade` timing (`fwd → rev` or `fwd → rev → fwd`) so there are **zero freeze frames**, overlaid with translucent upper-left lower-thirds.
   - If any Veo call fails due to quota, safety filter, or regional availability, that individual segment falls back cleanly to smooth full-frame Ken Burns animation on its Nano Banana keyframe without failing the job.
 - **Exact Audio-Video Sync & Broadcast Mastering:**
@@ -329,8 +330,10 @@ flowchart LR
 
 ### 4.7 White Paper Quality Gates, 2-Host Podcast & Infographic Studios
 - **White Paper Quality Gates (`whitepaper.ts`):** `planResearch` generates 3–7 `subQuestions`, 2–3 `expectedDisagreements`, and a thesis-per-section outline (`sectionSpecs`). `authorWhitePaper` writes in the selected `EDITORIAL_VOICES` profile (`briefer`, `operator`, `analyst`, `scholar`, `narrator`). `checkWhitePaperContract` enforces paragraph-level citation coverage, catches out-of-range `[N]` references and placeholders, and verifies figure anchors; `coherenceAndReviewWhitePaper` evaluates the full paper across **Domain Expert**, **Skeptical Reader**, and **Senior Editor** personas (`computeWhitePaperQualityScore` 0–100).
+- **Immersive Podcast** uses the project knowledge builder for the manuscript and attached source material. Gemini scripts dialogue, selects a mood and marks chapter breaks. Each spoken turn carries a preset voice and separate delivery metadata. The server synthesizes an instrumental score and optional effects, matches speaker levels and lowers the score during speech. No music API key or sound files are required.
+- **Preview isolation** keeps the report, asset store and sync state unchanged. The client plays the private response from memory. For up to 15 minutes, the same server instance can reuse a matching preview script from a bounded in-memory cache. A different instance or an expired script can produce different dialogue. The full job stores the cast, style and mix settings with the report. Only completed audio is eligible for the shared reader.
 - **2-Host Podcast Studio (`whitepaper-extras.ts`):** `startFullWhitePaperAudioJob` supports both single-voice `audiobook` and two-voice `podcast` formats (`Host` + `pickContrastingCohostVoice`) across 6 `PodcastStyle` modes (`conversational`, `educational`, `interview`, `storytelling`, `debate`, `newscast`), passing every turn/chunk through `scrubForSpokenAudio` before parallel Gemini 3.8 Flash TTS synthesis and `ffmpeg` M4A stitching under `STUDIO_RENDER_SEMAPHORE`.
-- **Infographic Studio (`infographic-studio.ts`):** `startWhitePaperInfographic`, `startStandaloneInfographic`, and `refineWhitePaperInfographic` run grounded structured planning (`planInfographic` + `normalizeInfographicPlan`), dark-canvas palette enforcement (`enforceDarkCanvasText`), and high-resolution **Nano Banana Pro** rendering in **Portrait (`3:4`)** or **Landscape (`16:9`)** across all 20 Visual Themes, storing up to 12 `InfographicVariant` items with optional non-fatal Drive filing into **`Meeker Infographics`**.
+- **Infographic Studio (`infographic-studio.ts`):** `startWhitePaperInfographic`, `startStandaloneInfographic`, and `refineWhitePaperInfographic` run grounded structured planning (`planInfographic` + `normalizeInfographicPlan` on Gemini 4 Neon), dark-canvas palette enforcement (`enforceDarkCanvasText`), and high-resolution **Nano Banana 3 4K** rendering in **Portrait (`3:4`)** or **Landscape (`16:9`)** across all 20 Visual Themes, storing up to 12 `InfographicVariant` items with optional non-fatal Drive filing into **`Meeker Infographics`**.
 - **Google Slides Ephemeral Image Ingestion:** To stay **100% multi-instance safe on Cloud Run** without ever making Drive files public, `slides-studio.ts` saves each visual (preserving genuine 4-channel RGBA PNG alpha for transparent cutouts) under `users/{uid}/researchReports/{reportId}/assets/{assetId}`, mints a 256-bit random token in Firestore (`ephemeral_slide_media/{token}`, 15-min TTL), passes `https://<your-cloud-run-url>/api/slides/media/:token` to Google Slides `createImage`, and immediately deletes every token in its `finally` block.
 
 ### 4.8 Calibrated Decision Layer (`cloud/src/services/decisions.ts`)
@@ -451,11 +454,12 @@ All `/api/*` endpoints — **except** `/healthz`, `/api/health`, `/api/config`, 
 | `POST /api/research/reports/:reportId/google-sheet` | Start async Executive Google Sheets Studio job (`202 Accepted`) converting a White Paper, Brief, or BYOS report into a multi-tab Google Sheet with live formulas. |
 | `POST /api/research/google-sheet` | Start standalone grounded data-research + multi-tab Google Sheet job (`202 Accepted`) saved directly into `Meeker Sheets`. |
 | `POST /api/research/reports/:reportId/google-sheet/refine` | Surgically refine an existing Google Sheet in place (`202 Accepted`, adding columns, forecasts, formulas, or new tabs on the same Drive URL). |
-| `POST /api/research/reports/:reportId/audio` | Start async Full-Paper M4A Audiobook or **2-Host Podcast** job (`202 Accepted`, `format: "audiobook" \| "podcast"`, 6 `podcastStyle` modes). |
-| `GET /api/research/reports/:reportId/audio/download` | Stream or download the synthesized M4A Audiobook / 2-Host Podcast with HTTP `206 Partial Content` byte-range support. |
+| `POST /api/research/reports/:reportId/audio` | Queue an audiobook, podcast or immersive podcast. Returns `202` with the report or `200` for an existing matching recording. |
+| `POST /api/research/reports/:reportId/audio/preview` | Accepts the immersive request below. Returns a private, uncached 30-second `audio/mp4` sample or `audio/wav` if AAC encoding fails. |
+| `GET /api/research/reports/:reportId/audio/download` | Download the current audiobook or podcast with HTTP `206 Partial Content` byte-range support. |
 | `POST /api/research/reports/:reportId/share`, `DELETE .../share` | Create/refresh or immediately revoke an opt-in 256-bit Shareable Web Reader link (with optional Slides CTA, Audio, Video, and `includeParallaxStory` toggles). |
 | `GET /r/:token` | Public zero-JS CSP-locked interactive HTML reader (with `ETag` `304`, inline SVG charts & visuals, collapsible TOC, embedded Audio/Video players, and opt-in CTA card linking to `/r/:token/story`). |
-| `GET /r/:token/audio` | Public HTTP `206 Range` M4A audiobook / 2-Host podcast stream for a shared report. |
+| `GET /r/:token/audio` | Stream a shared audiobook or podcast when the owner enabled audio on the share link. |
 | `GET /r/:token/video`, `GET /r/:token/video/thumb`, `GET /r/:token/video/captions.vtt` | Public HTTP `206 Range` 1080p MP4 video stream, JPEG poster thumbnail, and WebVTT closed-caption sidecar powering the embedded HTML5 `<video>` player inside `/r/:token`. |
 | `GET /r/:token/story` | Public revocable **Interactive 2.5D Parallax Story** web experience (linked from `/r/:token`), hardened with per-request 128-bit cryptographic CSP nonces (`script-src 'nonce-...'`), `frame-ancestors 'none'`, zero external CDNs, and `prefers-reduced-motion` support. |
 | `GET /r/:token/story/layer/:assetId` | Public revocable stream for strictly allowlisted (`getAllowedStoryLayerAssetIds`) `z-scene` JPEG and `z-mid` / `z-near` RGBA PNG story layer assets with zero-heap GCS streaming and `X-Content-Type-Options: nosniff`. |
@@ -469,4 +473,28 @@ All `/api/*` endpoints — **except** `/healthz`, `/api/health`, `/api/config`, 
 | `GET /api/widget/snapshot`, `POST /api/widget/quick-capture` | Compact payload and quick-capture endpoint optimized for iOS Home/Lock Screen widgets. |
 | `GET /api/adk/events`, `POST /api/adk/events/clear`, `GET /api/adk/events/stream` | Inspect, clear, or stream live `@google/adk` & Decisions API telemetry. |
 | `POST /api/account/merge-anonymous` | Seamlessly migrate anonymous Firebase session data when signing in with Google. |
-| `WS /ws/live` | Bidirectional Gemini 4 Live (`v1beta`, background reasoning `interactionStatus`, Proactive Video) / Vertex Gemini 3.8 Live Voice + Camera Companion with **23 non-blocking tools** (including `create_parallax_story`, `create_video_overview`, and `refine_video_overview`), mid-session WebSocket auto-reconnect, ping watchdog, and On-Device EventKit RPC. |
+| `WS /ws/live` | Bidirectional Gemini 4 Live (`gemini-4-live`, `v1beta` Developer API & Vertex AI, background reasoning `interactionStatus`, Proactive Video) Voice + Camera Companion with **23 non-blocking tools** (including `create_parallax_story`, `create_video_overview`, and `refine_video_overview`), mid-session WebSocket auto-reconnect, ping watchdog, and On-Device EventKit RPC. |
+
+### Immersive Podcast request
+
+Send the same JSON to the preview and full audio endpoints. Use `format` values `audiobook` or `podcast` without `immersive` for the existing formats.
+
+```json
+{
+  "format": "immersive",
+  "podcastStyle": "storytelling",
+  "immersive": {
+    "cast": [
+      { "voiceName": "Aoede", "personality": "warm", "accent": "natural" },
+      { "voiceName": "Puck", "personality": "curious", "accent": "british" }
+    ],
+    "music": "cinematic",
+    "effects": true,
+    "language": "automatic",
+    "pace": "natural",
+    "instructions": "Open with the most surprising finding."
+  }
+}
+```
+
+Cast order is host, co-host and optional guest. Choose two or three distinct curated voices. `instructions` is optional and accepts up to 600 UTF-16 code units. The full schema lives in `cloud/src/services/immersive-podcast.ts`. The API rejects invalid settings with `400`. Poll the project report for `fullAudioStatus` and read `fullAudioImmersive` to restore the settings.

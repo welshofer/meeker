@@ -1,6 +1,6 @@
 // Executive Google Slides Studio v2 powered by:
 //   - Two-Pass SCQA Pyramid Storyboard Architect + Brutal Editorial Critic (Gemini 3.1 Pro / Flash)
-//   - Cohesive "Visual Art Bible" across Nano Banana 3 / Nano Banana Pro + On-Demand 2400px SVG Charts (incl. Waterfall)
+//   - Cohesive "Visual Art Bible" across Nano Banana 3 / Nano Banana 2.1 + On-Demand 2400px SVG Charts (incl. Waterfall)
 //   - 15 Curated Executive Layouts rendered via pixel-exact native Google Slides API v1 (16:9 · 720×405 pt)
 //   - Automated Multimodal Vision QA Loop (fetches rendered slide PNG thumbnails, detects overflow/clipping, patches live)
 //   - Automatic filing into "Meeker Presentations" in Google Drive (zero extra OAuth scopes beyond `drive.file`).
@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import type { GoogleGenAI } from "@google/genai";
+import { ThinkingLevel, type GoogleGenAI } from "@google/genai";
 import type {
   BrandKit,
   ReportStyle,
@@ -61,6 +61,7 @@ import {
   slugifyTitle,
   styleArtDirection,
   WHITEPAPER_AUTHOR_MODEL,
+  WHITEPAPER_CARBON_MODEL,
   WHITEPAPER_DIAGRAM_MODEL,
   WHITEPAPER_FAST_MODEL,
   WHITEPAPER_IMAGE_MODEL,
@@ -1212,10 +1213,12 @@ const FULL_BLEED_PHOTO_PROMPT_RE = /\b(full[- ]bleed|panoramic|landscape|skyline
 export function shouldUseTransparentSlideCutout(opts: {
   layout: string;
   preferredModel: string;
+  isDiagram?: boolean;
   hasChartSpec?: boolean;
   prompt?: string;
 }): boolean {
-  if (opts.preferredModel !== WHITEPAPER_IMAGE_MODEL) return false;
+  if (opts.isDiagram) return false;
+  if (!/nano-banana-3/i.test(opts.preferredModel) && opts.preferredModel !== WHITEPAPER_IMAGE_MODEL) return false;
   if (opts.hasChartSpec) return false;
   const cleanLayout = String(opts.layout || "").trim().toLowerCase();
   if (!cleanLayout || FULL_BLEED_OPAQUE_LAYOUT_RE.test(cleanLayout)) return false;
@@ -2320,12 +2323,18 @@ Return ONLY valid JSON. The schema below shows field types. Replace all illustra
   ]
 }`;
 
-  const maxOut = targetCount && targetCount >= 15 ? 32_768 : 16_384;
+  const maxOut = targetCount && targetCount >= 15 ? 65_536 : 32_768;
   const tryPlan = async (model: string) => {
     const res = await ai.models.generateContent({
       model,
       contents: prompt,
-      config: { responseMimeType: "application/json", temperature: 0.35, maxOutputTokens: maxOut },
+      config: {
+        responseMimeType: "application/json",
+        thinkingConfig: {
+          thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+        },
+        maxOutputTokens: maxOut,
+      },
     });
     return JSON.parse(cleanJsonString(res.text || "{}"));
   };
@@ -2532,8 +2541,8 @@ Return ONLY valid JSON:
       contents: reviewPrompt,
       config: {
         responseMimeType: "application/json",
-        temperature: 0.15,
-        maxOutputTokens: 4_096,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        maxOutputTokens: 32_768,
       },
     });
     const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
@@ -2688,8 +2697,10 @@ Return ONLY valid JSON:
       contents: prompt,
       config: {
         responseMimeType: "application/json",
-        temperature: 0.2,
-        maxOutputTokens: 16_384,
+        thinkingConfig: {
+          thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+        },
+        maxOutputTokens: 65_536,
       },
     });
     return JSON.parse(cleanJsonString(res.text || "{}"));
@@ -2839,13 +2850,19 @@ ${waterfillMarkdownSections(report.markdown, 16_000)}
 
 Return ONLY the complete updated storyboard as valid JSON matching the exact same schema (omit the helper \`slideNumber\` field).`;
 
-  const maxOut = Math.max(existing.slides.length, explicitTarget ?? 12) >= 15 ? 32_768 : 16_384;
+  const maxOut = Math.max(existing.slides.length, explicitTarget ?? 12) >= 15 ? 65_536 : 32_768;
   for (const model of [WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]) {
     try {
       const res = await ai.models.generateContent({
         model,
         contents: prompt,
-        config: { responseMimeType: "application/json", temperature: 0.25, maxOutputTokens: maxOut },
+        config: {
+          responseMimeType: "application/json",
+          thinkingConfig: {
+            thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+          },
+          maxOutputTokens: maxOut,
+        },
       });
       const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
       if (Array.isArray(parsed?.slides) && parsed.slides.length >= 4) {
@@ -2987,12 +3004,13 @@ async function materializeSlideImages(opts: {
           }
         }
 
-        // Path C: Generate fresh bespoke visual via Nano Banana 3 / Nano Banana Pro using the Visual Art Bible
+        // Path C: Generate fresh bespoke visual via Nano Banana 3 / Nano Banana 2.1 using the Visual Art Bible
         if (!finalData) {
           const isDarkFeatureLayout = slide.layout === "cover" || slide.layout === "section_divider" || slide.layout === "quote_insight";
           const isDarkCanvas = Boolean(theme.isDark) || isDarkFeatureLayout;
           const targetBgHex = isDarkFeatureLayout ? theme.darkBgHex : theme.canvasBgHex;
-          const preferredModel = directive.modelTier === "nano_banana_pro"
+          const isDiagramDirective = directive.modelTier === "nano_banana_pro";
+          const preferredModel = isDiagramDirective
             ? WHITEPAPER_DIAGRAM_MODEL
             : WHITEPAPER_IMAGE_MODEL;
           const aspectRatio = featureScene ? "3:4" : directive.aspectRatio
@@ -3015,6 +3033,7 @@ async function materializeSlideImages(opts: {
           const useTransparentCutout = !featureScene && shouldUseTransparentSlideCutout({
             layout: slide.layout,
             preferredModel,
+            isDiagram: isDiagramDirective,
             hasChartSpec: Boolean(directive.chartSpec),
             prompt: basePrompt,
           });
@@ -3067,7 +3086,7 @@ async function materializeSlideImages(opts: {
               ? `Portrait feature illustration for the left page of an editorial spread. Fill all four edges with a vivid scene in the deck's medium. Choose one recognizable subject, dramatic scale, layered depth and a strong diagonal. Anchor the palette in ${theme.accentHex} and ${theme.darkBgHex} with a contrasting ${rgbToHex(theme.accentSecondary)} focal detail. Keep important subjects inside the center 80%. No text, lettering, numbers, logos or diagrams.`
               : isDarkCanvas
               ? `CRITICAL BACKGROUND REQUIREMENT: Seamless dark-mode editorial artwork on a DEEP SOLID DARK ${targetBgHex} background edge-to-edge — NEVER use a white, cream, beige, or light paper background, and NO borders or frames. Luminous ${theme.accentHex} accents emerging from deep dark atmospheric space.`
-              : preferredModel === WHITEPAPER_DIAGRAM_MODEL
+              : isDiagramDirective
                 ? `Show the specific mechanism on a seamless solid ${targetBgHex} background. Fill 85% of the frame. Place short, high-contrast labels (1–3 words) beside the parts they describe. Use connectors only for real relationships.`
                 : `Bold seamless editorial illustration filling 80–85% of the frame on a clean solid ${targetBgHex} background with refined ${theme.accentHex} accents; NO outer box or border, ZERO text, ZERO letters, ZERO numbers, ZERO watermarks.`;
             const visualPrompt = [
@@ -4560,7 +4579,11 @@ async function runVisualQaAndPatch(opts: {
       const res = await ai.models.generateContent({
         model: WHITEPAPER_FAST_MODEL,
         contents: [{ role: "user", parts: parts as any }],
-        config: { responseMimeType: "application/json", temperature: 0.1 },
+        config: {
+          responseMimeType: "application/json",
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          maxOutputTokens: 32_768,
+        },
       });
 
       const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
@@ -5063,7 +5086,7 @@ async function runGoogleSlidesPipeline(opts: {
               contents: `Research Topic: "${groundingTopic}"\nTrack: ${track.label}\nFocus: ${track.prompt}\n\n${briefSuffix}`,
               config: {
                 tools: [{ googleSearch: {} }],
-                temperature: 0.2,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               },
             });
             const findings = (res.text || "").trim();
@@ -5176,7 +5199,10 @@ async function runGoogleSlidesPipeline(opts: {
               `User refinement request: "${refinementInstructions}"`,
               `Today is ${dateCtx.fullDate}. If the refinement introduces any new topic, metric, comparison, or recent event, use Google Search to gather concise, verified ${dateCtx.currentYear} facts and numbers (150–300 words). If the request is purely layout/tone/simplification, summarize any helpful supporting points briefly.`,
             ].join("\n"),
-            config: { tools: [{ googleSearch: {} }], temperature: 0.2 },
+            config: {
+              tools: [{ googleSearch: {} }],
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
           });
           const supText = (supRes.text || "").trim();
           const supSources = await resolveGroundingSources(
@@ -5881,16 +5907,30 @@ Return ONLY valid JSON:
 
   try {
     const ai = createGenAIClient();
-    const res = await ai.models.generateContent({
-      model: WHITEPAPER_FAST_MODEL,
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        temperature: 0.25,
-        maxOutputTokens: 3_072,
-      },
-    });
-    const parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+    let parsed: any = null;
+    const critiqueModels = Array.from(new Set([WHITEPAPER_CARBON_MODEL, WHITEPAPER_AUTHOR_MODEL, WHITEPAPER_FAST_MODEL]));
+    let lastCritiqueErr: unknown;
+    for (const model of critiqueModels) {
+      try {
+        const res = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            thinkingConfig: {
+              thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+            },
+            maxOutputTokens: 32_768,
+          },
+        });
+        parsed = JSON.parse(cleanJsonString(res.text || "{}"));
+        break;
+      } catch (critErr: any) {
+        lastCritiqueErr = critErr;
+        console.warn(`[slides-studio] Narrative critique (${model}) failed:`, String(critErr?.message || critErr).slice(0, 160));
+      }
+    }
+    if (!parsed) throw lastCritiqueErr || new Error("Narrative critique failed across candidate models");
     llmHeadline = stripMd(parsed?.headline || "").slice(0, 120);
     llmSummary = stripMd(parsed?.summary || "").slice(0, 480);
     llmRefinement = stripMd(parsed?.suggestedRefinementPrompt || "").slice(0, 600);
@@ -6728,7 +6768,11 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     false,
   );
   assert.equal(
-    shouldUseTransparentSlideCutout({ layout: "split_visual_right", preferredModel: WHITEPAPER_DIAGRAM_MODEL }),
+    shouldUseTransparentSlideCutout({ layout: "split_visual_right", preferredModel: WHITEPAPER_DIAGRAM_MODEL, isDiagram: true }),
+    false,
+  );
+  assert.equal(
+    shouldUseTransparentSlideCutout({ layout: "split_visual_right", preferredModel: "gemini-nano-banana-2.1" }),
     false,
   );
   assert.equal(

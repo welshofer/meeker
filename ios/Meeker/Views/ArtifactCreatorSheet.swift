@@ -42,6 +42,7 @@ private extension PeerArtifactKind {
 
 private struct ArtifactCreatorSnapshot: Sendable {
     let reportId: String
+    let updatedAt: String
     let reportStyle: ReportStyle
     let reportVoice: EditorialVoice?
     let countsByKind: [PeerArtifactKind: Int]
@@ -52,6 +53,7 @@ private struct ArtifactCreatorSnapshot: Sendable {
     let defaultVideoBurnCaptions: Bool
     let defaultAudioFormat: AudioProductionFormat
     let defaultPodcastStyle: PodcastStyle
+    let defaultImmersive: ImmersivePodcastSettings?
     let defaultInfographicOrientation: InfographicOrientation
     let defaultSlidesDeckMode: SlideDeckMode
 
@@ -117,6 +119,7 @@ private struct ArtifactCreatorSnapshot: Sendable {
 
         return ArtifactCreatorSnapshot(
             reportId: report.id,
+            updatedAt: report.updatedAt,
             reportStyle: report.style,
             reportVoice: report.editorialVoice ?? preferences?.editorialVoice,
             countsByKind: counts,
@@ -127,6 +130,7 @@ private struct ArtifactCreatorSnapshot: Sendable {
             defaultVideoBurnCaptions: videoBurnCaptions,
             defaultAudioFormat: audioFormat,
             defaultPodcastStyle: podcastStyle,
+            defaultImmersive: report.fullAudioImmersive,
             defaultInfographicOrientation: infoOrientation,
             defaultSlidesDeckMode: slidesMode
         )
@@ -153,6 +157,7 @@ private struct CreatorSubmissionPayload: Sendable {
     let videoBurnCaptions: Bool
     let audioFormat: AudioProductionFormat
     let podcastStyle: PodcastStyle
+    let immersive: ImmersivePodcastSettings?
     let infographicOrientation: InfographicOrientation
     let slidesDeckMode: SlideDeckMode
     let slidesTargetCount: Int?
@@ -188,6 +193,8 @@ struct ArtifactCreatorSheet: View {
 
     @State private var selectedAudioFormat: AudioProductionFormat = .audiobook
     @State private var selectedPodcastStyle: PodcastStyle = .conversational
+    @State private var immersive = ImmersivePodcastSettings()
+    @State private var audioSuggestions: [ImmersiveRecommendation] = []
 
     @State private var selectedInfographicOrientation: InfographicOrientation = .portrait
 
@@ -245,6 +252,33 @@ struct ArtifactCreatorSheet: View {
 
     private var activeVoiceName: String {
         model?.preferences.voiceName ?? "Aoede"
+    }
+
+    private var isImmersive: Bool {
+        selectedKind == .audio && selectedAudioFormat == .immersive
+    }
+
+    private var directionsTooLong: Bool {
+        isImmersive && (immersive.instructions?.utf16.count ?? 0) > ImmersivePodcastSettings.instructionLimit
+    }
+
+    @inline(never)
+    private func refreshAudioSuggestions() {
+        if let model, let idx = model.whitePaperReports.index(forKey: report.id) {
+            audioSuggestions = ImmersiveRecommendation.suggestions(for: model.whitePaperReports.values[idx])
+        } else {
+            audioSuggestions = ImmersiveRecommendation.suggestions(for: report)
+        }
+    }
+
+    @inline(never)
+    private func loadPreview(style: PodcastStyle, settings: ImmersivePodcastSettings) async throws -> Data {
+        guard let model else { throw MeekerAPIError.offline }
+        return try await model.previewImmersivePodcast(
+            report: model.whitePaperReports[report.id] ?? report,
+            podcastStyle: style,
+            immersive: settings
+        )
     }
 
     var body: some View {
@@ -305,6 +339,14 @@ struct ArtifactCreatorSheet: View {
                                     showThemePicker = true
                                 }
                             )
+                            if isImmersive {
+                                ImmersivePodcastEditor(
+                                    style: $selectedPodcastStyle,
+                                    settings: $immersive,
+                                    suggestions: audioSuggestions
+                                )
+                                .onChange(of: snapshot.updatedAt, initial: true) { refreshAudioSuggestions() }
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -336,19 +378,32 @@ struct ArtifactCreatorSheet: View {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                CreatorBottomCTABar(
-                    kind: selectedKind,
-                    existingCount: existingCount,
-                    onSubmit: {
-                        if selectedKind == .audio && existingCount > 0 {
-                            confirmReplace = true
-                        } else {
-                            submitSelectedArtifact(snapshot: snapshot)
-                        }
+                VStack(spacing: 0) {
+                    if isImmersive && !waitingForSources {
+                        ImmersivePreviewBar(
+                            style: selectedPodcastStyle,
+                            settings: immersive,
+                            reportVersion: snapshot.updatedAt,
+                            load: loadPreview
+                        )
+                        .disabled(model == nil || directionsTooLong)
                     }
-                )
-                .disabled(model == nil || waitingForSources || (selectedKind == .googleSheet && existingCount > 0 &&
-                    customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).count < 3))
+                    CreatorBottomCTABar(
+                        kind: selectedKind,
+                        existingCount: existingCount,
+                        isImmersive: isImmersive,
+                        onSubmit: {
+                            if selectedKind == .audio && existingCount > 0 {
+                                confirmReplace = true
+                            } else {
+                                submitSelectedArtifact(snapshot: snapshot)
+                            }
+                        }
+                    )
+                    .disabled(model == nil || waitingForSources || directionsTooLong ||
+                        (selectedKind == .googleSheet && existingCount > 0 &&
+                         customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).count < 3))
+                }
             }
             .alert("Replace the current audio?", isPresented: $confirmReplace) {
                 Button("Cancel", role: .cancel) {}
@@ -389,7 +444,9 @@ struct ArtifactCreatorSheet: View {
         selectedVideoAspect = snapshot.defaultVideoAspect
         selectedVideoNarration = snapshot.defaultVideoNarration
         videoBurnCaptions = snapshot.defaultVideoBurnCaptions
-        if initialKind == .audio && customInstructions.localizedCaseInsensitiveContains("podcast") {
+        if initialKind == .audio && customInstructions.localizedCaseInsensitiveContains("immersive") {
+            selectedAudioFormat = .immersive
+        } else if initialKind == .audio && customInstructions.localizedCaseInsensitiveContains("podcast") {
             selectedAudioFormat = .podcast
         } else if initialKind == .audio && customInstructions.localizedCaseInsensitiveContains("audiobook") {
             selectedAudioFormat = .audiobook
@@ -397,6 +454,18 @@ struct ArtifactCreatorSheet: View {
             selectedAudioFormat = snapshot.defaultAudioFormat
         }
         selectedPodcastStyle = snapshot.defaultPodcastStyle
+        if snapshot.defaultAudioFormat == .immersive, let saved = snapshot.defaultImmersive {
+            immersive = saved
+        } else if MeekerVoicePreset.curated.contains(where: { $0.name == activeVoiceName }) {
+            // Keep the user's preferred host without assigning the same voice to both speakers.
+            if immersive.cast[1].voiceName == activeVoiceName {
+                immersive.cast[1].voiceName = immersive.cast[0].voiceName
+            }
+            immersive.cast[0].voiceName = activeVoiceName
+        }
+        if initialKind == .audio && !customInstructions.isEmpty {
+            immersive.instructions = customInstructions
+        }
         selectedInfographicOrientation = snapshot.defaultInfographicOrientation
         selectedSlidesDeckMode = snapshot.defaultSlidesDeckMode
     }
@@ -419,6 +488,7 @@ struct ArtifactCreatorSheet: View {
             videoBurnCaptions: videoBurnCaptions,
             audioFormat: selectedAudioFormat,
             podcastStyle: selectedPodcastStyle,
+            immersive: isImmersive ? immersive : nil,
             infographicOrientation: selectedInfographicOrientation,
             slidesDeckMode: selectedSlidesDeckMode,
             slidesTargetCount: selectedSlidesTargetCount,
@@ -577,8 +647,9 @@ struct ArtifactCreatorSheet: View {
                 try await model.startFullWhitePaperAudio(
                     report: report,
                     format: payload.audioFormat,
-                    podcastStyle: payload.audioFormat == .podcast ? payload.podcastStyle : nil,
+                    podcastStyle: payload.audioFormat == .audiobook ? nil : payload.podcastStyle,
                     cohostVoiceName: nil,
+                    immersive: payload.immersive,
                     force: true
                 )
 
@@ -1104,6 +1175,14 @@ private struct AudioCreatorOptionsView: View {
 
     private var accent: Color { PeerArtifactKind.audio.creatorAccent }
 
+    private var formatDescription: String {
+        switch selectedFormat {
+        case .audiobook: "Full narration in \(hostVoiceName)’s voice, available offline."
+        case .podcast: "A conversation between \(hostVoiceName) and a co-host."
+        case .immersive: "Direct two or three speakers and mix in music and sound effects. Previews leave your saved audio untouched."
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
@@ -1113,7 +1192,7 @@ private struct AudioCreatorOptionsView: View {
 
                 Picker("Audio Format", selection: $selectedFormat) {
                     ForEach(AudioProductionFormat.allCases) { format in
-                        Text(format.displayName).tag(format)
+                        Text(format.shortName).tag(format)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -1122,11 +1201,7 @@ private struct AudioCreatorOptionsView: View {
                     Image(systemName: selectedFormat.iconName)
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(accent)
-                    Text(
-                        selectedFormat == .podcast
-                            ? "Lively two-host deep-dive conversation featuring \(hostVoiceName) & co-host."
-                            : "Studio-quality full narration in \(hostVoiceName)'s voice, cached offline."
-                    )
+                    Text(formatDescription)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1184,6 +1259,273 @@ private struct AudioCreatorOptionsView: View {
                 .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
         }
+    }
+}
+
+// MARK: - Immersive Podcast
+
+private struct ImmersivePodcastEditor: View {
+    @Binding var style: PodcastStyle
+    @Binding var settings: ImmersivePodcastSettings
+    let suggestions: [ImmersiveRecommendation]
+
+    private var voices: Set<String> { Set(settings.cast.map(\.voiceName)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if !suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Suggested for your sources", systemImage: "sparkles")
+                        .font(.headline)
+                    ForEach(suggestions) { suggestion in
+                        suggestionButton(suggestion)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Show", systemImage: "waveform").font(.headline)
+                LabeledContent("Podcast style") {
+                    Picker("Podcast style", selection: $style) {
+                        ForEach(PodcastStyle.allCases) { Text($0.displayName).tag($0) }
+                    }.labelsHidden()
+                }
+                LabeledContent("Language") {
+                    Picker("Language", selection: $settings.language) {
+                        ForEach(ImmersiveLanguage.allCases) { Text($0.displayName).tag($0) }
+                    }.labelsHidden()
+                }
+                LabeledContent("Speaking pace") {
+                    Picker("Speaking pace", selection: $settings.pace) {
+                        ForEach(ImmersivePace.allCases) { Text($0.displayName).tag($0) }
+                    }.labelsHidden()
+                }
+            }
+            .podcastCard()
+
+            castEditor
+
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Sound", systemImage: "music.note").font(.headline)
+                LabeledContent("Music") {
+                    Picker("Music", selection: $settings.music) {
+                        ForEach(ImmersiveMusic.allCases) { Text($0.displayName).tag($0) }
+                    }.labelsHidden()
+                }
+                if settings.music != .off {
+                    Text("Music fades under the voices.").font(.footnote).foregroundStyle(.secondary)
+                }
+                Divider()
+                Toggle("Sound effects", isOn: $settings.effects)
+                    .accessibilityIdentifier("podcast.effects")
+                Text("Add ambience and transitions between topics.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            .podcastCard()
+
+            let count = settings.instructions?.utf16.count ?? 0
+            let limit = ImmersivePodcastSettings.instructionLimit
+            CreatorInstructionsCard(
+                title: "Directions (optional)",
+                placeholder: "Open with the biggest surprise. Explain the evidence behind it.",
+                text: Binding(
+                    get: { settings.instructions ?? "" },
+                    set: { settings.instructions = $0.isEmpty ? nil : $0 }
+                ),
+                accent: MeekerTheme.amber
+            )
+            if count > limit {
+                Text("Shorten the directions to \(limit) characters to preview or create your podcast.")
+                    .font(.footnote).foregroundStyle(.red)
+            }
+        }
+        .font(.subheadline)
+        .tint(MeekerTheme.amber)
+    }
+
+    private func suggestionButton(_ suggestion: ImmersiveRecommendation) -> some View {
+        let selected = style == suggestion.style && settings.music == suggestion.music && settings.pace == suggestion.pace
+        return Button {
+            MeekerHaptics.lightTap()
+            style = suggestion.style
+            settings.music = suggestion.music
+            settings.pace = suggestion.pace
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(suggestion.style.displayName).font(.body.weight(.semibold))
+                    Text("\(suggestion.music.displayName) music · \(suggestion.pace.displayName) pace")
+                        .font(.caption.weight(.semibold)).foregroundStyle(MeekerTheme.amber)
+                    Text(suggestion.reason).font(.footnote).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3).foregroundStyle(selected ? MeekerTheme.amber : Color.secondary)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(14)
+            .background(selected ? MeekerTheme.amber.opacity(0.08) : MeekerTheme.cardBackground,
+                        in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(
+                selected ? MeekerTheme.amber.opacity(0.55) : Color.primary.opacity(0.08)
+            ))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint("Applies this style, music and pace.")
+        .accessibilityIdentifier("podcast.suggestion.\(suggestion.style.rawValue)")
+    }
+
+    private var castEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Cast", systemImage: "person.2").font(.headline)
+            ForEach($settings.cast, id: \.voiceName) { $speaker in
+                let role = speaker == settings.cast.first ? "Host" : (speaker == settings.cast.dropFirst().first ? "Co-host" : "Guest")
+                Divider()
+                LabeledContent(role) {
+                    Picker("\(role) voice", selection: $speaker.voiceName) {
+                        ForEach(MeekerVoicePreset.curated.filter { $0.name == speaker.voiceName || !voices.contains($0.name) }) { voice in
+                            Text(voice.name).tag(voice.name)
+                        }
+                    }.labelsHidden()
+                }
+                .fontWeight(.semibold)
+                LabeledContent("Personality") {
+                    Picker("\(role) personality", selection: $speaker.personality) {
+                        ForEach(ImmersivePersonality.allCases) { Text($0.displayName).tag($0) }
+                    }.labelsHidden()
+                }
+                LabeledContent("Accent") {
+                    Picker("\(role) accent", selection: $speaker.accent) {
+                        ForEach(ImmersiveAccent.allCases) { Text($0.displayName).tag($0) }
+                    }.labelsHidden()
+                }
+            }
+            Divider()
+            if settings.cast.count == 3 {
+                Button("Remove guest", systemImage: "person.badge.minus") { settings.cast.removeLast() }
+            } else if let unused = MeekerVoicePreset.curated.first(where: { !voices.contains($0.name) }) {
+                Button("Add a guest", systemImage: "person.badge.plus") {
+                    settings.cast.append(ImmersiveSpeaker(voiceName: unused.name, personality: .analytical))
+                }
+            }
+        }
+        .podcastCard()
+    }
+}
+
+private extension View {
+    func podcastCard() -> some View {
+        padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+/// A preview belongs to this sheet, report revision and exact set of directions.
+/// Replaying it never re-renders the episode or writes to the full-audio cache.
+private struct ImmersivePreviewBar: View {
+    let style: PodcastStyle
+    let settings: ImmersivePodcastSettings
+    let reportVersion: String
+    let load: @MainActor (PodcastStyle, ImmersivePodcastSettings) async throws -> Data
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var audioId = UUID().uuidString
+    @State private var request: UUID?
+    @State private var clip: Data?
+    @State private var errorMessage: String?
+
+    private var player: AudioBriefPlayer { .shared }
+    private var isActive: Bool { player.isActive(id: audioId) }
+    private var isPlaying: Bool { player.isCurrentlyPlaying(id: audioId) }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if let errorMessage {
+                Text(errorMessage).font(.footnote).foregroundStyle(.red).lineLimit(3)
+            }
+            HStack(spacing: 12) {
+                if request != nil {
+                    ProgressView().controlSize(.small)
+                    Text("Mixing preview…").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel preview") { clear() }
+                } else if let clip {
+                    Button {
+                        toggle(clip)
+                    } label: {
+                        Label(isPlaying ? "Pause" : (isActive ? "Resume" : "Replay"),
+                              systemImage: isPlaying ? "pause.fill" : "play.fill")
+                    }
+                    ProgressView(value: isActive ? min(player.currentTime, 30) : 0, total: 30)
+                        .accessibilityLabel("Preview progress")
+                    Text("0:\(String(format: "%02d", isActive ? Int(player.currentTime) : 0)) / 0:30")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    if isActive {
+                        Button {
+                            player.seek(to: 0)
+                            if !isPlaying { toggle(clip) }
+                        } label: {
+                            Image(systemName: "backward.end.fill").frame(minWidth: 44, minHeight: 44)
+                        }
+                        .accessibilityLabel("Restart preview")
+                    }
+                } else {
+                    Button {
+                        generate()
+                    } label: {
+                        Label("Play 30-second preview", systemImage: "play.circle.fill")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .frame(minHeight: 44)
+        }
+        .tint(MeekerTheme.amber)
+        .padding(.horizontal, 16)
+        .background(.ultraThinMaterial)
+        .task(id: request) {
+            guard let id = request else { return }
+            do {
+                let data = try await load(style, settings)
+                guard !Task.isCancelled, id == request else { return }
+                request = nil
+                clip = data
+                if scenePhase == .active { toggle(data) }
+            } catch {
+                guard !Task.isCancelled, id == request else { return }
+                request = nil
+                errorMessage = "Could not create the preview. \(error.localizedDescription)"
+            }
+        }
+        .onChange(of: settings) { clear() }
+        .onChange(of: style) { clear() }
+        .onChange(of: reportVersion) { clear() }
+        .onDisappear { clear() }
+    }
+
+    private func generate() {
+        clear()
+        request = UUID()
+    }
+
+    private func toggle(_ data: Data) {
+        do {
+            try player.togglePreview(id: audioId, data: data)
+        } catch {
+            clip = nil
+            errorMessage = "Could not play the preview. \(error.localizedDescription)"
+        }
+    }
+
+    private func clear() {
+        request = nil
+        if isActive { player.stop() }
+        clip = nil
+        errorMessage = nil
     }
 }
 
@@ -1474,12 +1816,14 @@ private struct CreatorInstructionsCard: View {
 private struct CreatorBottomCTABar: View {
     let kind: PeerArtifactKind
     let existingCount: Int
+    let isImmersive: Bool
     let onSubmit: () -> Void
 
     private var accent: Color { kind.creatorAccent }
 
     private var buttonLabel: String {
         if kind == .audio && existingCount > 0 { return "Replace audio" }
+        if isImmersive { return "Create full podcast" }
         if kind == .googleSheet && existingCount > 0 { return "Update spreadsheet" }
         if kind == .googleDoc { return "Save to Google Docs" }
         return "Create \(kind.projectLabel.lowercased())"

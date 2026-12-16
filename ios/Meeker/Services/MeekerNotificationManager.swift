@@ -169,15 +169,12 @@ final class MeekerNotificationManager: NSObject {
     func notifyFullAudioReady(report: WhitePaperReport, enabled: Bool) {
         guard enabled else { return }
         let dur = report.formattedFullAudioDuration.map { " (\($0))" } ?? ""
-        let isPodcast = report.fullAudioFormat == .podcast
-        let voice = report.fullAudioVoiceName ?? "Aoede"
-        let cohost = report.fullAudioCohostVoiceName ?? "Puck"
-        let body = isPodcast
-            ? "\(report.title)\(dur) · 2-Host Podcast (\(voice) & \(cohost)). Tap to listen or download."
-            : "\(report.title)\(dur) narrated by \(voice). Tap to listen or download M4A."
+        let format = report.fullAudioFormat ?? .audiobook
+        let cast = report.fullAudioCastLabel.map { " · \($0)" } ?? ""
+        let body = "\(report.title)\(dur)\(cast). Tap to listen or download."
         post(
             identifier: "meeker-audio-ready-\(report.id)",
-            title: isPodcast ? "2-Host Podcast Ready" : "Full White Paper Audio Ready",
+            title: "\(format.displayName) Ready",
             body: body,
             itemId: report.actionItemId,
             threadId: "meeker-audio"

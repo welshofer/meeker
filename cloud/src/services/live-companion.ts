@@ -133,7 +133,7 @@ export function resolveLiveClientConfig(env: NodeJS.ProcessEnv = process.env): {
   const rawLoc = env.GEMINI_LIVE_LOCATION || env.GOOGLE_CLOUD_LOCATION || "us-central1";
   // Vertex AI LlmBidiService runs on regional endpoints (us-central1).
   const location = rawLoc === "global" ? "us-central1" : rawLoc;
-  const model = env.GEMINI_LIVE_MODEL || "gemini-3.8-live";
+  const model = env.GEMINI_LIVE_MODEL || "gemini-4-live";
   return {
     vertexai: true,
     project,
@@ -174,10 +174,11 @@ export function createLiveGenAIClient(forceVertexFallback = false): {
     const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID;
     const rawLoc = process.env.GEMINI_LIVE_LOCATION || process.env.GOOGLE_CLOUD_LOCATION || "us-central1";
     const location = rawLoc === "global" ? "us-central1" : rawLoc;
+    const fallbackModel = process.env.GEMINI_LIVE_VERTEX_FALLBACK_MODEL || "gemini-4-live";
     return {
       ai: new GoogleGenAI({ vertexai: true, project, location }),
-      model: "gemini-3.8-live",
-      supportsThinkingLevel: false,
+      model: fallbackModel,
+      supportsThinkingLevel: fallbackModel.startsWith("gemini-4") || process.env.GEMINI_LIVE_ENABLE_THINKING === "true",
       supportsProactiveVideo: true,
       vertexai: true,
     };
@@ -331,7 +332,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
-        list_name: { type: Type.STRING, description: "Optional Apple Reminders list name (e.g. \"Trader Joe's\", \"Work\", \"Today\"). Omit to search across all lists." },
+        list_name: { type: Type.STRING, description: "Optional Apple Reminders list name. Today includes due and overdue reminders from every list. Omit to search across all lists." },
         query: { type: Type.STRING, description: "Optional keyword to filter reminder titles or notes" },
         filter_due: { type: Type.STRING, description: "Optional due filter: today, overdue, upcoming, or all (defaults to all)" },
         include_completed: { type: Type.BOOLEAN, description: "Include already-completed reminders (defaults to false)" },
@@ -346,7 +347,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
-        list_name: { type: Type.STRING, description: "Target Apple Reminders list name (e.g. \"Trader Joe's\", \"Work\", \"Today\"). Omit to use the user's default list." },
+        list_name: { type: Type.STRING, description: "Target Apple Reminders list name. Today uses the default Apple list and sets today's date unless the user gives another date." },
         create_list_if_missing: { type: Type.BOOLEAN, description: "Create a new Apple Reminders list if no existing list matches list_name (defaults to true)" },
         items: {
           type: Type.ARRAY,
@@ -556,7 +557,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "create_infographic",
     description:
-      "Create a publication-grade visual Infographic (Portrait 3:4 vertical poster/mobile OR Landscape 16:9 widescreen executive 1-pager) from an existing completed White Paper / Research Brief OR from scratch using live Google Search research, rendered in high resolution with Nano Banana Pro and optionally saved to 'Meeker Infographics' in Google Drive. Use whenever the user asks to create an infographic or visual one-page poster.",
+      "Create a publication-grade visual Infographic (Portrait 3:4 vertical poster/mobile OR Landscape 16:9 widescreen executive 1-pager) from an existing completed White Paper / Research Brief OR from scratch using live Google Search research, rendered in high resolution with Nano Banana 3 and optionally saved to 'Meeker Infographics' in Google Drive. Use whenever the user asks to create an infographic or visual one-page poster.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
@@ -1056,10 +1057,14 @@ function sanitizeDeviceReminderLists(raw: unknown): DeviceReminderListSummary[] 
   return out;
 }
 
-export function isTodayReminder(r: Pick<DeviceReminderSummary, "listName" | "dueDate">, todayYmd: string): boolean {
-  if (r.listName.trim().toLowerCase() === "today") return true;
-  if (r.dueDate && r.dueDate.slice(0, 10) <= todayYmd) return true;
-  return false;
+function reminderDay(r: Pick<DeviceReminderSummary, "dueDate">, timeZone: string): string | undefined {
+  if (!r.dueDate || !/^\d{4}-\d{2}-\d{2}(?:$|[T ])/.test(r.dueDate)) return undefined;
+  return eventLocalYmd({ start: r.dueDate }, timeZone);
+}
+
+export function isTodayReminder(r: Pick<DeviceReminderSummary, "listName" | "dueDate">, todayYmd: string, timeZone = "UTC"): boolean {
+  const day = reminderDay(r, timeZone);
+  return day !== undefined && day <= todayYmd;
 }
 
 export function buildLiveSystemInstruction(opts: {
@@ -1154,17 +1159,17 @@ export function buildLiveSystemInstruction(opts: {
 
   const reminderLists = opts.deviceReminderLists || [];
   const openDeviceReminders = (opts.deviceReminders || []).filter(r => !r.isCompleted);
-  const todayReminders = openDeviceReminders.filter(r => isTodayReminder(r, todayYmd));
+  const todayReminders = openDeviceReminders.filter(r => isTodayReminder(r, todayYmd, tz));
   const reminderListsLine = reminderLists.length > 0
     ? reminderLists
-        .map(l => `${l.title} (${l.openCount} open${l.title === opts.defaultReminderListName ? ", default" : ""})`)
+        .map(l => `${l.title} (${l.openCount} open${l.title !== "Today" && l.title === opts.defaultReminderListName ? ", default" : ""})`)
         .join(", ")
     : "Not connected yet (ask user to grant Apple Reminders access in Settings if needed)";
   const todayRemindersSummary = todayReminders.length > 0
     ? todayReminders
         .slice(0, 20)
         .map(r => {
-          const overdue = r.dueDate && r.dueDate.slice(0, 10) < todayYmd ? " [OVERDUE]" : "";
+          const overdue = reminderDay(r, tz) === todayYmd ? "" : " [OVERDUE]";
           const due = r.dueDate ? ` (due ${r.dueDate}${r.dueTime ? ` ${r.dueTime}` : ""})` : "";
           const prio = r.priority && r.priority !== "normal" ? `[${r.priority}] ` : "";
           return `- ${prio}${r.title}${due}${overdue} [${r.listName}]`;
@@ -1193,8 +1198,8 @@ export function buildLiveSystemInstruction(opts: {
     "- When the user asks what calendar you are looking at, explicitly name the connected calendar sources above (e.g. Apple Calendar on iPhone and/or Google Calendar).",
     "- NEVER re-add or duplicate events that are already present on the user's calendar unless they explicitly ask you to create a new event.",
     "- APPLE REMINDERS ACCESS: You have FULL DIRECT READ & WRITE ACCESS to ALL of the user's Apple Reminders lists on iPhone via `list_apple_reminders`, `create_apple_reminders`, `complete_apple_reminder`, `update_apple_reminder`, and `delete_apple_reminder`.",
-    "- Day-to-day, focus on TODAY's reminders below unless the user asks about another list (e.g. \"What's on my Trader Joe's list?\"), in which case call `list_apple_reminders(list_name: ...)` immediately to read the real items.",
-    `- BATCH & MULTI-LIST WRITES: Whenever the user asks to add a reminder or multiple items to a specific Apple Reminders list — such as creating a dinner recipe and following up with \"now add that to my Trader Joe's grocery list as tasks\" — call \`create_apple_reminders\` ONCE with ALL individual items/ingredients in \`items[]\` and the exact \`list_name\` (e.g. \"Trader Joe's\"). Use the user's default list (${opts.defaultReminderListName || "Reminders"}) if no list is named.`,
+    "- Today is a smart list of reminders due today or overdue across all lists. Focus on it by default. Call `list_apple_reminders` with the requested list name for current details.",
+    `- Use \`create_apple_reminders\` once with all requested items and the exact list name (for example, "Trader Joe's"). If no list is named, use "${opts.defaultReminderListName || "Today"}". Keep explicit dates. For an explicitly undated reminder, omit both list_name and due_date unless a physical list was requested.`,
     "- When calling a tool, acknowledge briefly if needed and let non-blocking tools run smoothly.",
     "- If schedule_event returns a conflict with a suggestedStartISO, tell the user clearly what overlaps and ask if they want the suggested free slot; once they say yes, call schedule_event again with that free slot (or resolve_conflict).",
     "- RESEARCH ASSIGNMENTS (ALWAYS CALL run_research): Whenever the user asks you to research a topic, investigate something, compare options, kick off research, or write a white paper/report, you MUST call `run_research` immediately (set `depth: \"whitepaper\"` if they ask for a white paper, full paper, or illustrated report; `\"deepDive\"` for a deep dive; `\"compare\"` for a comparison; `\"brief\"` otherwise). NEVER answer a research assignment from memory or silent web search without calling `run_research`, because `run_research` creates the durable assignment in their Projects tab.",
@@ -1212,7 +1217,7 @@ export function buildLiveSystemInstruction(opts: {
     `USER'S UNIFIED CALENDAR SCHEDULE (EXACT LOCAL TIMES IN ${tz}):`,
     eventsSummary,
     "",
-    "USER'S APPLE REMINDERS FOR TODAY (DUE TODAY / OVERDUE / TODAY LIST):",
+    "USER'S APPLE REMINDERS FOR TODAY (DUE TODAY OR OVERDUE ACROSS ALL LISTS):",
     todayRemindersSummary,
     "",
     "USER'S TOP OPEN MEEKER TASKS:",
@@ -1893,19 +1898,24 @@ export async function executeLiveToolCall(
       const query = String(args.query || "").trim().toLowerCase();
       const filterDue = String(args.filter_due || "all").trim().toLowerCase();
       const tz = ctx.prefs.timeZone || "UTC";
-      const todayYmd = new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
+      const todayYmd = eventLocalYmd({ start: now }, tz);
       let items = (ctx.deviceReminders || []).filter(r => Boolean(args.include_completed) || !r.isCompleted);
-      if (listFilter) {
+      const todayScope = /^(?:(?:my|the)\s+)?today(?:\s+(?:reminders?|tasks?|list))?$/.test(listFilter);
+      if (listFilter && !todayScope) {
         const stripped = listFilter.replace(/[’']/g, "").replace(/\s+(grocery|reminders?|tasks?|list)$/g, "").trim();
         items = items.filter(r => {
           const cand = r.listName.toLowerCase().replace(/[’']/g, "");
           return cand.includes(stripped) || stripped.includes(cand);
         });
       }
-      if (filterDue === "today") {
-        items = items.filter(r => isTodayReminder(r, todayYmd));
-      } else if (filterDue === "overdue") {
-        items = items.filter(r => Boolean(r.dueDate && r.dueDate.slice(0, 10) < todayYmd));
+      if (todayScope || filterDue === "today") {
+        items = items.filter(r => isTodayReminder(r, todayYmd, tz));
+      }
+      if (filterDue === "overdue" || filterDue === "upcoming") {
+        items = items.filter(r => {
+          const day = reminderDay(r, tz);
+          return day !== undefined && (filterDue === "overdue" ? day < todayYmd : day >= todayYmd);
+        });
       }
       if (query) {
         items = items.filter(r => r.title.toLowerCase().includes(query) || (r.notes || "").toLowerCase().includes(query));
@@ -3537,13 +3547,13 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
               if (!isClosing) {
                 console.warn(`[live-companion] Upstream ${activeLiveModel} closed (code=${code}, reason=${reason.slice(0, 140)})`);
                 // Automatic graceful fallback: if Gemini 4 Live on Developer API hits quota/1011 or 1008 before producing audio,
-                // seamlessly switch to paid Vertex AI (gemini-3.8-live) so Live Voice NEVER drops on the user!
+                // seamlessly switch to paid Vertex AI (gemini-4-live) so Live Voice NEVER drops on the user!
                 const canFallbackToVertex = !stopping && !usingVertex
                   && !useVertexFallback
                   && !receivedAnyModelAudio
                   && (code === 1011 || code === 1008 || code === 1006 || /quota|exceeded|not found/i.test(reason));
                 if (canFallbackToVertex) {
-                  console.log("[live-companion] Falling back from Developer API gemini-4-live to Vertex AI gemini-3.8-live...");
+                  console.log("[live-companion] Falling back from Developer API gemini-4-live to Vertex AI gemini-4-live...");
                   liveSession = null;
                   void connectLiveUpstream(true).catch((fbErr: any) => {
                     emitToClient({ type: "error", message: fbErr?.message || reason || "Live fallback failed" });
@@ -3927,14 +3937,20 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     });
     assert.equal(dec14Read.eventCount, 2, "Dec 14 should have ONLY Math Final + Finals Week Starts (NOT History Final)");
 
-    // Verify Apple Reminders Today-only default prompt filtering + on-demand list read + batch recipe write to Trader Joe's!
+    // Today combines due and overdue reminders from any list, including during a device RPC outage.
     const sampleReminders: DeviceReminderSummary[] = [
-      { id: "r1", title: "Pick up dry cleaning", listId: "l1", listName: "Today", isCompleted: false, dueDate: "2026-12-13", priority: "high" },
+      { id: "r1", title: "Pick up dry cleaning", listId: "l1", listName: "Personal", isCompleted: false, dueDate: "2026-12-13", priority: "high" },
       { id: "r2", title: "Sourdough bread", listId: "l2", listName: "Trader Joe’s", isCompleted: false, priority: "normal" },
+      { id: "r3", title: "Review invoices", listId: "l3", listName: "Work", isCompleted: false, dueDate: "2000-01-01", priority: "normal" },
+      { id: "r4", title: "Future deadline", listId: "l4", listName: "Today", isCompleted: false, dueDate: "2999-12-31", priority: "normal" },
+      { id: "r5", title: "Someday", listId: "l4", listName: "Today", isCompleted: false, priority: "normal" },
+      { id: "r6", title: "Done already", listId: "l3", listName: "Work", isCompleted: true, dueDate: "2000-01-01", priority: "normal" },
     ];
     const sampleLists: DeviceReminderListSummary[] = [
-      { id: "l1", title: "Today", isDefault: true, openCount: 1 },
+      { id: "l1", title: "Personal", isDefault: true, openCount: 1 },
       { id: "l2", title: "Trader Joe’s", isDefault: false, openCount: 1 },
+      { id: "l3", title: "Work", isDefault: false, openCount: 1 },
+      { id: "l4", title: "Today", isDefault: false, openCount: 2 },
     ];
     const remInstr = buildLiveSystemInstruction({
       nowISO: tzTestNow,
@@ -3948,6 +3964,9 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       cameraEnabled: false,
     });
     assert.ok(remInstr.includes("Pick up dry cleaning"), "Today reminder should appear in default Today section");
+    assert.ok(remInstr.includes("Review invoices (due 2000-01-01) [OVERDUE]"));
+    assert.doesNotMatch(remInstr, /Future deadline|Someday|Done already|Today \(2 open, default\)/);
+    assert.ok(isTodayReminder({ listName: "Personal", dueDate: "2026-12-14T07:00:00Z" }, "2026-12-13", "America/Los_Angeles"));
     assert.ok(!remInstr.includes("Sourdough bread"), "Non-Today Trader Joe's items should NOT clutter Today section by default");
     assert.ok(remInstr.includes("Trader Joe’s (1 open)"), "List directory should still expose Trader Joe's list");
 
@@ -3958,6 +3977,20 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     });
     assert.equal(marketRead.status, "ok");
     assert.equal(marketRead.count, 1);
+
+    const today = eventLocalYmd({ start: new Date().toISOString() }, "America/Los_Angeles");
+    const reminderContext = {
+      ...ctx,
+      prefs: { ...prefs, timeZone: "America/Los_Angeles" },
+      deviceReminders: sampleReminders.map(r => r.id === "r1" ? { ...r, dueDate: today } : r),
+      deviceReminderLists: sampleLists,
+    };
+    const todayRead = await executeLiveToolCall("list_apple_reminders", { list_name: "Today" }, reminderContext);
+    const dueRead = await executeLiveToolCall("list_apple_reminders", { filter_due: "today" }, reminderContext);
+    assert.deepEqual(todayRead.reminders, [reminderContext.deviceReminders[0], sampleReminders[2]]);
+    assert.deepEqual(dueRead.reminders, todayRead.reminders);
+    const lateRead = await executeLiveToolCall("list_apple_reminders", { list_name: "My Today list", filter_due: "overdue" }, reminderContext);
+    assert.deepEqual(lateRead.reminders, [sampleReminders[2]]);
 
     const rpcCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
     const batchWrite = await executeLiveToolCall("create_apple_reminders", {

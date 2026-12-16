@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-${1:-}}"
 REGION="${REGION:-us-central1}"
 SERVICE_NAME="${SERVICE_NAME:-meeker-cloud}"
-GEMINI_MODEL="${GEMINI_MODEL:-gemini-3.8-flash}"
+GEMINI_MODEL="${GEMINI_MODEL:-gemini-4-hydrogen}"
 AGENT_ENGINE_ID="${VERTEX_AI_AGENT_ENGINE_ID:-}"
 
 if [[ -z "$PROJECT_ID" ]]; then

@@ -87,6 +87,7 @@ import {
 import {
   DEEP_RESEARCH_AGENT,
   WHITEPAPER_AUTHOR_MODEL,
+  WHITEPAPER_CARBON_MODEL,
   WHITEPAPER_DIAGRAM_MODEL,
   WHITEPAPER_IMAGE_MODEL,
   buildWhitePaperZipBundle,
@@ -102,9 +103,11 @@ import {
   whitePaperIdForItem,
 } from "./services/whitepaper";
 import { normalizeReportStyle, renderWhitePaperStandaloneHTML } from "./services/report-html";
+import { ImmersiveSettingsSchema } from "./services/immersive-podcast";
 import {
   FULL_AUDIO_ASSET_ID,
   exportWhitePaperToGoogleDocs,
+  previewImmersivePodcast,
   startFullWhitePaperAudioJob,
 } from "./services/whitepaper-extras";
 import { critiqueWhitePaperSlides, refineGoogleSlidesJob, startGoogleSlidesJob } from "./services/slides-studio";
@@ -119,6 +122,7 @@ import {
 } from "./services/infographic-studio";
 import {
   VIDEO_ASSET_ID,
+  OMNI_VIDEO_MODEL,
   VEO_PRIMARY_MODEL,
   deleteVideoVariant,
   normalizeVideoAspectRatio,
@@ -426,8 +430,10 @@ app.get("/api/config", (_req, res) => {
     liveModel: LIVE_MODEL,
     ttsModel: TTS_MODEL,
     whitePaperAuthorModel: WHITEPAPER_AUTHOR_MODEL,
+    deepReasoningModel: WHITEPAPER_CARBON_MODEL,
     whitePaperImageModel: WHITEPAPER_IMAGE_MODEL,
     whitePaperDiagramModel: WHITEPAPER_DIAGRAM_MODEL,
+    videoOmniModel: OMNI_VIDEO_MODEL,
     videoVeoModel: VEO_PRIMARY_MODEL,
     deepResearchAgent: DEEP_RESEARCH_AGENT,
     liveWebsocketPath: "/ws/live",
@@ -563,7 +569,7 @@ app.get("/r/:token/audio", async (req, res) => {
 
     await streamAssetDescriptor(req, res, descriptor, {
       defaultMimeType: "audio/mp4",
-      cacheControl: "private, max-age=300",
+      cacheControl: "private, no-store",
       extraHeaders: { "X-Robots-Tag": "noindex, nofollow" },
     });
   } catch (err: any) {
@@ -1754,11 +1760,19 @@ const FallbackWhitePaperSchema = z.object({
 
 const FullAudioSchema = z.object({
   voiceName: z.string().max(40).optional(),
-  format: z.enum(["audiobook", "podcast"]).optional(),
+  format: z.enum(["audiobook", "podcast", "immersive"]).optional(),
+  immersive: ImmersiveSettingsSchema.optional(),
   podcastStyle: z.enum(["educational", "conversational", "interview", "storytelling", "debate", "newscast"]).optional(),
   cohostVoiceName: z.string().max(40).optional(),
   force: z.boolean().optional(),
-  fallbackReport: FallbackWhitePaperSchema.optional(),
+  // Oversized fallback metadata (e.g. a long source catalog) shouldn't
+  // prevent rendering a valid stored report. Only accept a validated seed.
+  fallbackReport: FallbackWhitePaperSchema.extend({
+    markdown: z.string().trim().min(1).max(200_000),
+  }).optional().catch(undefined),
+}).refine(data => (data.format === "immersive") === Boolean(data.immersive), {
+  path: ["immersive"],
+  message: "Provide cast and sound settings only for the immersive format.",
 });
 
 const GoogleSlidesSchema = z.object({
@@ -2922,6 +2936,40 @@ api.post("/research/google-sheet", aiRateLimit, async (req, res) => {
   }
 });
 
+api.post("/research/reports/:reportId/audio/preview", aiRateLimit, async (req, res) => {
+  const data = parseOr400(FullAudioSchema, req.body || {}, res);
+  if (!data) return;
+  if (!data.immersive) {
+    res.status(400).json({ error: "Choose Immersive Podcast to generate a preview." });
+    return;
+  }
+  const { userId } = getAuthContext(req);
+  const controller = new AbortController();
+  res.once("close", () => controller.abort());
+  try {
+    const clip = await previewImmersivePodcast({
+      store,
+      userId,
+      reportId: safeSeg(req.params.reportId, "wp"),
+      fallbackReport: data.fallbackReport,
+      immersive: data.immersive,
+      podcastStyle: data.podcastStyle,
+      signal: controller.signal,
+    });
+    if (controller.signal.aborted) return;
+    res.set({
+      "Cache-Control": "private, no-store",
+      "Content-Type": clip.mimeType,
+      "X-Meeker-Audio-Duration": String(clip.durationSeconds),
+    }).send(clip.data);
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    const msg = error instanceof Error ? error.message : "";
+    const status = msg === "Project not found." ? 404 : msg.startsWith("Wait until") ? 409 : 502;
+    res.status(status).json({ error: status === 502 ? "Could not produce the audio preview. Please try again." : msg });
+  }
+});
+
 api.post("/research/reports/:reportId/audio", aiRateLimit, async (req, res) => {
   const data = parseOr400(FullAudioSchema, req.body || {}, res);
   if (!data) return;
@@ -2934,6 +2982,7 @@ api.post("/research/reports/:reportId/audio", aiRateLimit, async (req, res) => {
       reportId,
       voiceName: data.voiceName,
       format: data.format,
+      immersive: data.immersive,
       podcastStyle: data.podcastStyle,
       cohostVoiceName: data.cohostVoiceName,
       force: data.force,
@@ -2999,6 +3048,7 @@ api.get("/research/reports/:reportId/audio/download", async (req, res) => {
   }
   await streamAssetDescriptor(req, res, descriptor, {
     defaultMimeType: "audio/mp4",
+    cacheControl: "private, no-store",
     disposition: "attachment",
     extraHeaders: report.fullAudioDurationSeconds
       ? { "X-Meeker-Audio-Duration": String(report.fullAudioDurationSeconds) }

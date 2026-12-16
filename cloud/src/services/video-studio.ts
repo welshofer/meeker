@@ -2,13 +2,13 @@
 // query into a publication-grade narrated MP4 video in three production modes:
 //   - "explainer": NotebookLM-style 6-scene visual storyboard with locked safe margins,
 //     deterministic vector data charts (chart-svg.ts), artwork-only Ken Burns inside rounded
-//     cutout windows (Nano Banana Pro), and Two-Host or Narrator Gemini 3.8 Flash TTS audio.
+//     cutout windows (Nano Banana 3), and Two-Host or Narrator Gemini 3.8 Flash TTS audio.
 //   - "parallax": 2.5D Multi-Plane Depth mode reusing the Explainer storyboard, narration,
 //     captions, chapters, and vector charts, upgrading the Cover to a full-bleed Z-sandwiched
 //     cinema title card (z-scene -> title -> z-mid -> z-near) and up to 4 visual scenes to
 //     independent 1.0x / 2.2x / 3.8x parallax planes strictly behind the locked slide overlay.
 //   - "cinematic": 5-segment hybrid documentary/keynote production pairing 3 Vertex AI Veo 3.1 Fast
-//     living-motion scenes (animated from Nano Banana Pro keyframes with seamless boomerang timing
+//     living-motion scenes (animated from Nano Banana 3 keyframes with seamless boomerang timing
 //     and translucent lower-thirds) with 2 razor-sharp themed Scorecard & Frontier SVG data plates.
 // Every render embeds a native soft closed-caption track (mov_text SRT) with clause-aware splitting,
 // generates a sidecar WebVTT (.vtt) caption asset + exact crossfade-adjusted chapter markers,
@@ -24,7 +24,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { askAgent, groundedSearcher } from "../agents/agents";
 import type {
   ActionItemRecord,
@@ -143,6 +143,7 @@ async function runFfmpeg(label: string, args: string[], timeoutMs = 180_000): Pr
 
 export const VIDEO_ASSET_ID = "video-main";
 export const MAX_VIDEO_VARIANTS = 6;
+export const OMNI_VIDEO_MODEL = process.env.GEMINI_OMNI_VIDEO_MODEL || "gemini-omni-1.2-flash";
 export const VEO_PRIMARY_MODEL = process.env.GEMINI_VEO_MODEL || "veo-3.1-fast-generate-001";
 export const VEO_FALLBACK_MODEL = process.env.GEMINI_VEO_FALLBACK_MODEL || "veo-3.0-fast-generate-001";
 
@@ -2420,8 +2421,10 @@ async function scriptExplainerStoryboard(
           contents: prompt,
           config: {
             responseMimeType: "application/json",
-            temperature: 0.35,
-            maxOutputTokens: 8192,
+            thinkingConfig: {
+              thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+            },
+            maxOutputTokens: 32_768,
           },
         }),
         { maxAttempts: 3, baseDelayMs: 700, label: `video-studio:explainer-script:${model}` },
@@ -2739,8 +2742,10 @@ async function scriptCinematicStoryboard(
           contents: prompt,
           config: {
             responseMimeType: "application/json",
-            temperature: 0.35,
-            maxOutputTokens: 8192,
+            thinkingConfig: {
+              thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+            },
+            maxOutputTokens: 32_768,
           },
         }),
         { maxAttempts: 3, baseDelayMs: 700, label: `video-studio:cinematic-script:${model}` },
@@ -2878,18 +2883,21 @@ async function scriptCinematicStoryboard(
   return buildFallbackCinematicStoryboard(report, narrationFormat, palette, aspectRatio, brandKit);
 }
 
-// ---- 7. Media Generation Helpers (Nano Banana Pro, Vertex Veo 3.1, TTS) ----
+// ---- 7. Media Generation Helpers (Nano Banana 3, Gemini Omni 1.2 / Vertex Veo 3.1, TTS) ----
 
 async function generateVideoArtworkImage(
   ai: GoogleGenAI,
   prompt: string,
   aspectRatio: "4:3" | "16:9" | "9:16" | "3:4",
 ): Promise<{ data: Buffer; mimeType: string; model: string }> {
-  // For standard ratios supported by generateImageWithGoogleModel, use the shared helper with Pro -> Image fallback
+  // For standard ratios supported by generateImageWithGoogleModel, use the shared helper with Diagram -> Image fallback
   if (aspectRatio !== "9:16") {
     try {
       return await generateImageWithGoogleModel(ai, prompt, WHITEPAPER_DIAGRAM_MODEL, aspectRatio);
     } catch (err: any) {
+      if (WHITEPAPER_DIAGRAM_MODEL === WHITEPAPER_IMAGE_MODEL) {
+        throw err;
+      }
       console.warn(
         `[video-studio] Diagram model (${WHITEPAPER_DIAGRAM_MODEL}) failed for ${aspectRatio}, falling back to ${WHITEPAPER_IMAGE_MODEL}:`,
         String(err?.message || err).slice(0, 160),
@@ -3128,8 +3136,11 @@ function createVeoVertexClient(): GoogleGenAI {
 }
 
 /**
- * Generates an 8s 1080p living-motion clip via Vertex AI Veo 3.1 Fast (fallback Veo 3.0 Fast).
- * Returns null (never throws) if Veo is unavailable or filtered on this scene so ONLY this clip
+ * Generates a 1080p living-motion clip.
+ * Primary (when GEMINI_API_KEY is configured): Gemini Omni 1.2 Flash (`gemini-omni-1.2-flash`)
+ * via Interactions API (first-frame image-to-video, 10s, 1080p, no dialogue/audio).
+ * Fallback: Vertex AI Veo 3.1 Fast (fallback Veo 3.0 Fast).
+ * Returns null (never throws) if unavailable or filtered on this scene so ONLY this clip
  * falls back cleanly to smooth Ken Burns animation of its Nano Banana keyframe!
  */
 async function generateVeoLivingClip(opts: {
@@ -3141,9 +3152,71 @@ async function generateVeoLivingClip(opts: {
   onHeartbeat?: () => void;
 }): Promise<{ mp4: Buffer; model: string } | null> {
   const { keyframeData, keyframeMimeType, motionPrompt, aspectRatio, segmentId, onHeartbeat } = opts;
+  const ratioStr = aspectRatio === "portrait" ? "9:16" : "16:9";
+
+  // 1. Primary: Gemini Omni 1.2 Flash via Interactions API when GEMINI_API_KEY is configured
+  const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (geminiApiKey && process.env.DISABLE_OMNI_VIDEO !== "true") {
+    try {
+      const omniAi = new GoogleGenAI({
+        apiKey: geminiApiKey,
+        vertexai: false,
+        httpOptions: { timeout: 600_000 },
+      });
+      onHeartbeat?.();
+      const interaction: any = await withRetry(
+        () => (omniAi as any).interactions.create({
+          model: OMNI_VIDEO_MODEL,
+          input: [
+            {
+              type: "image",
+              data: keyframeData.toString("base64"),
+              mime_type: keyframeMimeType || "image/png",
+            },
+            {
+              type: "text",
+              text: `Use this image as the starting frame. ${motionPrompt} Single unbroken continuous shot, no scene cuts, no dialogue, no extra sound effects.`,
+            },
+          ],
+          response_format: {
+            type: "video",
+            aspect_ratio: ratioStr,
+            duration: "10s",
+            resolution: "1080p",
+          },
+        }),
+        { maxAttempts: 2, baseDelayMs: 1_000, label: `video-studio:omni:${segmentId}` },
+      );
+      onHeartbeat?.();
+      const videoData = interaction?.output_video?.data;
+      if (typeof videoData === "string" && videoData.length > 10_000) {
+        const buf = Buffer.from(videoData, "base64");
+        if (buf.length > 10_000) {
+          return { mp4: buf, model: OMNI_VIDEO_MODEL };
+        }
+      }
+      const videoUri = interaction?.output_video?.uri;
+      if (typeof videoUri === "string" && /^https?:\/\//i.test(videoUri)) {
+        const res = await fetch(videoUri, { signal: AbortSignal.timeout(45_000) });
+        if (res.ok) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length > 10_000) {
+            return { mp4: buf, model: OMNI_VIDEO_MODEL };
+          }
+        }
+      }
+      throw new Error(`Gemini Omni (${OMNI_VIDEO_MODEL}) returned no video bytes for ${segmentId}`);
+    } catch (omniErr: any) {
+      console.warn(
+        `[video-studio] Gemini Omni (${OMNI_VIDEO_MODEL}) unavailable for ${segmentId}, falling back to Vertex Veo:`,
+        String(omniErr?.message || omniErr).slice(0, 180),
+      );
+    }
+  }
+
+  // 2. Fallback: Vertex AI Veo 3.1 Fast -> Veo 3.0 Fast
   const veoAi = createVeoVertexClient();
   const candidates = [VEO_PRIMARY_MODEL, VEO_FALLBACK_MODEL].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
-  const ratioStr = aspectRatio === "portrait" ? "9:16" : "16:9";
 
   for (const model of candidates) {
     try {
@@ -4818,7 +4891,7 @@ async function runVideoPipeline(opts: {
             );
           }
         } else {
-          // Stage 2 (Explainer Mode): Parallel Nano Banana Pro artwork generation (aspect matched to window!)
+          // Stage 2 (Explainer Mode): Parallel Nano Banana 3 artwork generation (aspect matched to window!)
           if (!(await checkpoint(
             "illustrating",
             `Illustrating ${storyboard.scenes.filter(s => s.hasArtworkWindow).length} custom ${theme.shortName} scenes...`,
@@ -5006,7 +5079,7 @@ async function runVideoPipeline(opts: {
           return null;
         }
 
-        // 1. Generate 3 Nano Banana Pro starting keyframes (16:9 or 9:16) in parallel
+        // 1. Generate 3 Nano Banana 3 starting keyframes (16:9 or 9:16) in parallel
         const keyframeAspect: "16:9" | "9:16" = aspectRatio === "portrait" ? "9:16" : "16:9";
         const keyframeBySegId = new Map<string, { data: Buffer; mimeType: string; filePath: string }>();
         await Promise.all(
