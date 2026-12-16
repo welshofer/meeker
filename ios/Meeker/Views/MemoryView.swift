@@ -49,6 +49,7 @@ struct MemoryView: View {
     }
 
     var body: some View {
+        let waiting = MemoryWaitingIndex(actions: model.actionItems)
         NavigationStack(path: $path) {
             List {
                 HStack {
@@ -94,7 +95,7 @@ struct MemoryView: View {
                             .listRowSeparator(.hidden)
                     } else {
                         sectionTitle("\(matches.count) conversation\(matches.count == 1 ? "" : "s")")
-                        rows(for: matches)
+                        rows(for: matches, waiting: waiting)
                     }
                 } else if model.sessions.isEmpty {
                     ContentUnavailableView("No conversations yet", systemImage: "bubble.left.and.bubble.right",
@@ -105,7 +106,7 @@ struct MemoryView: View {
                     let groups = days
                     ForEach(groups.keys.sorted(by: >), id: \.self) { day in
                         sectionTitle(dayTitle(day))
-                        rows(for: groups[day] ?? [])
+                        rows(for: groups[day] ?? [], waiting: waiting)
                     }
                     Button {
                         previewURL = weeklyDigest(model)
@@ -160,11 +161,10 @@ struct MemoryView: View {
         return date.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
     }
 
-    private func rows(for sessions: [MeekerSession]) -> some View {
+    private func rows(for sessions: [MeekerSession], waiting: MemoryWaitingIndex) -> some View {
         ForEach(sessions) { session in
             NavigationLink(value: MemoryRoute.conversation(session.id)) {
-                let waiting = model.itemsLinked(to: session).filter(\.awaitingResponse).count
-                ConversationRow(session: session, waiting: waiting, search: search)
+                ConversationRow(session: session, waiting: waiting.count(for: session), search: search)
             }
             .contextMenu {
                 if !session.isImportedSource {
