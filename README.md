@@ -18,6 +18,12 @@
 
 ---
 
+## Remembering and correcting details
+
+Open **Memory** to ask about something you said, typed, imported or discussed in Live. For camera conversations, Meeker saves the spoken description in the transcript. It does not save camera frames to memory. Tap an answer’s source to check the wording.
+
+Open a saved conversation and tap **Edit** to change the title, transcript, takeaway or notes. **Find and replace** corrects repeated whole words across that conversation. Tap **Save** to update recall. Linked actions and original documents stay unchanged. If the same error appears in other conversations, open and correct each one.
+
 ## Standing on the Shoulders of Giants — Gratitude to the Google Team Behind Scribant-Agent
 
 **Meeker would not exist without [`milesLV/Scribant-Agent`](https://github.com/milesLV/Scribant-Agent) and the extraordinary folks at Google who built and open-sourced it.**

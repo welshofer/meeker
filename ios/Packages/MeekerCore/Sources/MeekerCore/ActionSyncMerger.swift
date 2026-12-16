@@ -443,7 +443,7 @@ public enum ActionSyncMerger {
         let remoteIds = Set(remote.map(\.id))
         var byId: [String: MeekerSession] = [:]
         for sess in local {
-            if authoritativeRemote && !remoteIds.contains(sess.id) && !protectedSessionIds.contains(sess.id) {
+            if authoritativeRemote && !remoteIds.contains(sess.id) && !protectedSessionIds.contains(sess.id) && sess.pendingMemorySync != true {
                 continue
             }
             byId[sess.id] = sess
@@ -454,7 +454,10 @@ public enum ActionSyncMerger {
                 byId[remoteSess.id] = remoteSess
                 continue
             }
-            if isNewer(remoteSess.updatedAt, than: existing.updatedAt) {
+            if existing.pendingMemorySync == true { continue }
+            if let oldEdit = existing.memoryEditedAt, let edit = remoteSess.memoryEditedAt, edit < oldEdit { continue }
+            let corrected = (remoteSess.memoryEditedAt ?? "") > (existing.memoryEditedAt ?? "")
+            if corrected || isNewer(remoteSess.updatedAt, than: existing.updatedAt) {
                 byId[remoteSess.id] = remoteSess
             }
         }
@@ -565,8 +568,7 @@ public enum ActionSyncMerger {
         return sessions.filter { session in
             let haystack = [
                 session.title,
-                session.rawText,
-                session.correctedText ?? "",
+                session.memoryTranscript,
                 session.liveSummary,
                 session.ideasSummary,
             ].joined(separator: " ").lowercased()

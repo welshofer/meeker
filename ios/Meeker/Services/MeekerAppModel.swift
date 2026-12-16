@@ -745,15 +745,11 @@ final class MeekerAppModel {
             }
 
         case .sessionUpsert(let session):
-            if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
-                sessions[idx] = session
-            } else {
-                sessions.insert(session, at: 0)
-            }
-            sessions.sort { $0.updatedAt > $1.updatedAt }
+            mergeRemoteSession(session)
             persistAndReloadWidgets()
 
         case .sessionDelete(let sessionId):
+            invalidateRecall(for: sessionId)
             sessions.removeAll { $0.id == sessionId }
             persistAndReloadWidgets()
 
@@ -972,6 +968,7 @@ final class MeekerAppModel {
             }
 
             // 1. Flush ALL queued local mutations (creates, deletes, completions, edits) BEFORE pulling Firestore.
+            await syncPendingMemories()
             let flushedCount = await flushPendingCloudMutations()
             if flushedCount > 0 {
                 lastActionsETag = nil
@@ -1010,7 +1007,7 @@ final class MeekerAppModel {
             }
 
             let trimmedDraft = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-            var protectedSessionIds = Set<String>()
+            var protectedSessionIds = Set(sessions.filter { $0.pendingMemorySync == true }.map(\.id))
             if !trimmedDraft.isEmpty && (busyPlan || busySummary || trimmedDraft != lastSyncedTranscript) {
                 protectedSessionIds.insert(activeSessionId)
             }
@@ -1104,12 +1101,19 @@ final class MeekerAppModel {
                 hydrateReportsFromCloud(remoteReports)
             }
             if let remoteSessions {
+                let previous = sessions
                 sessions = ActionSyncMerger.mergeSessions(
                     local: sessions,
                     remote: remoteSessions,
                     authoritativeRemote: true,
                     protectedSessionIds: protectedSessionIds
                 )
+                for record in sessions {
+                    if let edited = record.memoryEditedAt, let old = previous.first(where: { $0.id == record.id }),
+                       edited > (old.memoryEditedAt ?? "") {
+                        applyCorrection(record)
+                    }
+                }
             }
             if let remotePrefs {
                 mergeCloudPreferences(remotePrefs)
@@ -1688,6 +1692,9 @@ final class MeekerAppModel {
                         }
                         self.lastSyncedTranscript = trimmed
                         self.upsertActiveSessionRecord(rawText: trimmed)
+                        if let index = self.sessions.firstIndex(where: { $0.id == targetSessionId }) {
+                            self.sessions[index].pendingMemorySync = nil
+                        }
                         if !startedWhileRecording && !self.speech.isRecording && !self.isFinalizingRecording {
                             await self.runAutonomyPassIfNeeded()
                         }
@@ -1739,6 +1746,9 @@ final class MeekerAppModel {
             self.busySummary = false
             self.busyPlan = false
             self.upsertActiveSessionRecord(rawText: trimmed)
+            if self.hasCloudURL(), let index = self.sessions.firstIndex(where: { $0.id == targetSessionId }) {
+                self.sessions[index].pendingMemorySync = true
+            }
             if !startedWhileRecording && !self.speech.isRecording && !self.isFinalizingRecording {
                 await self.runAutonomyPassIfNeeded()
             }
@@ -9086,31 +9096,158 @@ final class MeekerAppModel {
         showToast("Saved locally (connect Cloud Run + Google to upload to Drive).")
     }
 
+    var memoryAnswerIsLocal = false
+    private var memoryRevision = 0
+    private var syncingMemories = Set<String>()
+
+    private func recall(_ question: String) async -> (answer: String?, matches: [MemoryMatch], local: Bool) {
+        let pending = sessions.filter { $0.pendingMemorySync == true && $0.userId == cloudSettings.userId }
+        let pendingMatches = MemorySearch.matches(query: question, sessions: pending)
+        if pendingMatches.isEmpty, cloudReachable,
+           let response = try? await performAuthedCloudCall({ try await self.api.retrieveMemory(query: question) }),
+           let first = response.memories.first {
+            let answer = response.answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (answer.isEmpty ? MemorySearch.excerptAnswer(first) : answer, response.memories, false)
+        }
+
+        let currentSessions = sessions.filter { $0.userId == cloudSettings.userId }
+        let matches = MemorySearch.matches(query: question, sessions: currentSessions)
+        return (matches.first.map(MemorySearch.excerptAnswer), matches, true)
+    }
+
     func queryMemory() async {
         let q = memoryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        let revision = memoryRevision
         isSearchingMemory = true
-        defer { isSearchingMemory = false }
+        defer { if revision == memoryRevision { isSearchingMemory = false } }
+        let result = await recall(q)
+        guard revision == memoryRevision, memoryQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q else { return }
+        memoryAnswerIsLocal = result.local
+        memoryMatches = result.matches
+        memoryAnswer = result.answer ?? "No matching past captures found on this device."
+    }
 
-        if cloudReachable {
-            do {
-                let res = try await api.retrieveMemory(query: q)
-                memoryAnswer = res.answer
-                memoryMatches = res.memories
-                return
-            } catch {
-                // Fall back to local session search
+    func loadMemorySource(id: String) async throws {
+        let userId = cloudSettings.userId
+        let record = try await performAuthedCloudCall { try await self.api.fetchSession(id: id) }
+        guard userId == cloudSettings.userId, record.userId == userId, record.id == id else { throw CancellationError() }
+        mergeRemoteSession(record)
+        persistAndReloadWidgets(reloadWidgets: false)
+    }
+
+    private func invalidateRecall(for id: String) {
+        memoryRevision += 1
+        isSearchingMemory = false
+        memoryAnswer = nil
+        memoryMatches = []
+        if undoableCapture?.activeSessionId == id { dismissUndoClearBanner() }
+    }
+
+    private func applyCorrection(_ record: MeekerSession) {
+        invalidateRecall(for: record.id)
+        guard activeSessionId == record.id else { return }
+        debounceTask?.cancel()
+        activePipelineTask?.cancel()
+        pipelineGeneration += 1
+        pendingSince = nil
+        busySummary = false
+        busyPlan = false
+        busyProof = false
+        proofResult = nil
+        transcript = record.memoryTranscript
+        lastSentText = transcript
+        lastPlannedText = transcript
+        lastSyncedTranscript = transcript
+        liveSummary = record.liveSummary
+        ideasSummary = record.ideasSummary
+        compaction = TokenMetrics.computeCompaction(rawText: transcript, summaryText: liveSummary)
+    }
+
+    private func mergeRemoteSession(_ incoming: MeekerSession) {
+        guard incoming.userId == cloudSettings.userId else { return }
+        let previous = sessions.first { $0.id == incoming.id }
+        sessions = ActionSyncMerger.mergeSessions(local: sessions, remote: [incoming])
+        if let previous, let edited = incoming.memoryEditedAt, edited > (previous.memoryEditedAt ?? ""),
+           sessions.first(where: { $0.id == incoming.id })?.memoryEditedAt == edited {
+            applyCorrection(incoming)
+        }
+    }
+
+    private enum MemoryEditError: LocalizedError {
+        case busy, changed
+        var errorDescription: String? {
+            switch self {
+            case .busy: return "Finish recording or processing this conversation before saving."
+            case .changed: return "This conversation has changed. Reopen it to edit the latest version."
             }
         }
+    }
 
-        let terms = q.lowercased().split(whereSeparator: \.isWhitespace).map(String.init).filter { $0.count >= 3 }
-        let matched = sessions.filter { s in
-            let hay = "\(s.title) \(s.rawText) \(s.ideasSummary) \(s.liveSummary)".lowercased()
-            return terms.isEmpty || terms.contains { hay.contains($0) }
+    func editMemory(_ session: MeekerSession, title: String, transcript: String,
+                    ideasSummary: String, liveSummary: String) async throws {
+        let userId = cloudSettings.userId
+        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !name.isEmpty, session.userId == userId,
+              let current = sessions.first(where: { $0.id == session.id }),
+              current.rawText == session.rawText, current.correctedText == session.correctedText else {
+            throw MemoryEditError.changed
         }
-        memoryMatches = matched.map { MemoryMatch(text: $0.rawText, author: "You", timestamp: $0.updatedAt) }
-        memoryAnswer = matched.first.map { "From \"\($0.title)\": \($0.ideasSummary.isEmpty ? String($0.rawText.prefix(140)) : $0.ideasSummary)" }
-            ?? "No matching past captures found locally."
+        if activeSessionId == session.id && (speech.isRecording || isFinalizingRecording || busySummary || busyPlan || busyProof) {
+            throw MemoryEditError.busy
+        }
+        var revised = current
+        if hasCloudURL() && current.pendingMemorySync != true {
+            let patch = SessionPatch(title: name, ideasSummary: ideasSummary, liveSummary: liveSummary,
+                                     rawText: text, correctedText: text,
+                                     expectedTranscript: session.memoryTranscript)
+            revised = try await performAuthedCloudCall {
+                guard self.cloudSettings.userId == userId else { throw CancellationError() }
+                return try await self.api.patchSession(id: session.id, patch: patch)
+            }
+        } else {
+            revised.title = name
+            revised.rawText = text
+            revised.correctedText = text
+            revised.ideasSummary = ideasSummary
+            revised.liveSummary = liveSummary
+            revised.wordCount = text.split(whereSeparator: \.isWhitespace).count
+            revised.updatedAt = DateFormatting.isoString()
+            revised.memoryEditedAt = revised.updatedAt
+        }
+        guard cloudSettings.userId == userId, revised.userId == userId,
+              let index = sessions.firstIndex(where: { $0.id == session.id }) else { throw MemoryEditError.changed }
+        sessions[index] = revised
+        sessions.sort { $0.updatedAt > $1.updatedAt }
+        applyCorrection(revised)
+        memoryStats = nil
+        persistAndReloadWidgets(markLocalMutation: true, synchronous: true)
+        MeekerHaptics.actionApproved()
+        showToast(revised.pendingMemorySync == true ? "Memory updated on this device." : "Memory updated.")
+    }
+
+    private func syncPendingMemories() async {
+        let userId = cloudSettings.userId
+        let queue = sessions.filter { $0.userId == userId && $0.pendingMemorySync == true && !$0.rawText.isEmpty }
+        for record in queue {
+            guard cloudSettings.userId == userId, !Task.isCancelled else { return }
+            guard sessions.contains(record), syncingMemories.insert(record.id).inserted else { continue }
+            defer { syncingMemories.remove(record.id) }
+            do {
+                let saved = try await api.archiveCapture(record)
+                guard saved.userId == cloudSettings.userId, saved.id == record.id,
+                      let index = sessions.firstIndex(where: { $0.id == record.id }),
+                      sessions[index].rawText == record.rawText else { continue }
+                sessions[index].pendingMemorySync = nil
+                sessions[index].updatedAt = saved.updatedAt
+                persistAndReloadWidgets(reloadWidgets: false)
+            } catch let error as MeekerAPIError where !error.isTransient {
+                continue
+            } catch {
+                return
+            }
+        }
     }
 
     func refreshBriefing() async {
@@ -9231,6 +9368,15 @@ final class MeekerAppModel {
         cloudSettings.userId = "sandbox_user"
         cloudSettings.userEmail = nil
         cloudSettings.userDisplayName = nil
+        clearCurrentCapture()
+        dismissUndoClearBanner()
+        memoryRevision += 1
+        isSearchingMemory = false
+        memoryAnswer = nil
+        memoryMatches = []
+        memoryQuery = ""
+        memoryAnswerIsLocal = false
+        memoryStats = nil
         cloudSettings.sandboxMode = true
         cloudSettings.suppressAutoCloudIdentityRestore = true
         iCloudIdentityRestored = false
@@ -9432,6 +9578,7 @@ final class MeekerAppModel {
     }
 
     func deleteSession(_ session: MeekerSession) {
+        invalidateRecall(for: session.id)
         let linkedIdSet = Set(session.actionItemIds)
         let nowISO = ISO8601DateFormatter().string(from: Date())
         var appleToRemove: [(kind: ActionItemKind, appleId: String)] = []
@@ -9523,7 +9670,7 @@ final class MeekerAppModel {
         busyPlan = false
         busyProof = false
         activeSessionId = session.id
-        transcript = session.correctedText ?? session.rawText
+        transcript = session.memoryTranscript
         liveSummary = session.liveSummary
         ideasSummary = session.ideasSummary
         proofResult = nil
@@ -10102,11 +10249,8 @@ final class MeekerAppModel {
     }
 
     func applyLiveSavedSession(_ session: MeekerSession) {
-        if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
-            sessions[idx] = session
-        } else {
-            sessions.insert(session, at: 0)
-        }
+        guard session.userId == cloudSettings.userId else { return }
+        mergeRemoteSession(session)
         persistAndReloadWidgets()
         showToast("Saved Live Companion session to Memory.")
     }
@@ -10225,10 +10369,10 @@ final class MeekerAppModel {
         let existing = sessions.first(where: { $0.id == activeSessionId })
         let validCorrected = (proofResult?.corrected == rawText) ? proofResult?.corrected : nil
         let nowISO = ISO8601DateFormatter().string(from: Date())
-        let record = MeekerSession(
+        var record = MeekerSession(
             id: activeSessionId,
             userId: cloudSettings.userId,
-            title: title,
+            title: existing?.memoryEditedAt == nil ? title : (existing?.title ?? title),
             rawText: rawText,
             correctedText: validCorrected,
             liveSummary: liveSummary,
@@ -10238,6 +10382,8 @@ final class MeekerAppModel {
             createdAt: existing?.createdAt ?? nowISO,
             updatedAt: nowISO
         )
+        record.memoryEditedAt = existing?.memoryEditedAt
+        record.pendingMemorySync = existing?.pendingMemorySync
         if let idx = sessions.firstIndex(where: { $0.id == activeSessionId }) {
             sessions[idx] = record
         } else {

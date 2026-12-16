@@ -88,19 +88,22 @@ public struct SessionPatch: Encodable, Sendable {
     public var liveSummary: String?
     public var rawText: String?
     public var correctedText: String?
+    public var expectedTranscript: String?
 
     public init(
         title: String? = nil,
         ideasSummary: String? = nil,
         liveSummary: String? = nil,
         rawText: String? = nil,
-        correctedText: String? = nil
+        correctedText: String? = nil,
+        expectedTranscript: String? = nil
     ) {
         self.title = title
         self.ideasSummary = ideasSummary
         self.liveSummary = liveSummary
         self.rawText = rawText
         self.correctedText = correctedText
+        self.expectedTranscript = expectedTranscript
     }
 }
 
@@ -1788,6 +1791,36 @@ public struct MeekerAPIClient: Sendable {
         struct Res: Decodable { let ok: Bool }
         let req = try makeRequest(path: "/api/actions/\(encodePathSegment(id))", method: "DELETE")
         _ = try await perform(req, as: Res.self)
+    }
+
+    public func fetchSession(id: String) async throws -> MeekerSession {
+        struct Res: Decodable { let session: MeekerSession }
+        let req = try makeRequest(path: "/api/sessions/\(encodePathSegment(id))")
+        return try await perform(req, as: Res.self).session
+    }
+
+    /// Archive a local capture without running the action planner again.
+    public func archiveCapture(_ session: MeekerSession) async throws -> MeekerSession {
+        struct Req: Encodable {
+            let sessionId: String
+            let title: String
+            let text: String
+            let timestamp: String
+            let offlineCapture = true
+            let edited: Bool
+            let ideasSummary: String?
+            let liveSummary: String?
+        }
+        struct Res: Decodable { let session: MeekerSession }
+        let body = try JSONEncoder().encode(Req(
+            sessionId: session.id, title: String(session.title.prefix(120)),
+            text: session.memoryTranscript, timestamp: session.createdAt,
+            edited: session.memoryEditedAt != nil,
+            ideasSummary: session.memoryEditedAt != nil ? session.ideasSummary : nil,
+            liveSummary: session.memoryEditedAt != nil ? session.liveSummary : nil
+        ))
+        let req = try makeRequest(path: "/api/memory/ingest", method: "POST", body: body)
+        return try await perform(req, as: Res.self).session
     }
 
     public func patchSession(id: String, patch: SessionPatch) async throws -> MeekerSession {

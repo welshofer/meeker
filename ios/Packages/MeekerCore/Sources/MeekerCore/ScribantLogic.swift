@@ -232,6 +232,7 @@ public enum LocalFallbackParser {
                 lower.contains("schedule ") || lower.contains("put on my") || lower.contains("look up ") || lower.contains("search for ")
             let uncertain = lower.contains("maybe") || lower.contains("sometime") || lower.contains("might") || lower.contains("probably")
 
+            if CaptureIntent.isRecall(clause) { continue }
             let quick = NaturalDateQuickParser.parse(clause, referenceDate: referenceDate)
             let range = NSRange(clause.startIndex..., in: clause)
             let detectedDate = detector?.firstMatch(in: clause, options: [], range: range)?.date

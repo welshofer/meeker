@@ -18,9 +18,13 @@ import type {
   WhitePaperReport,
   WidgetSnapshot,
 } from "../types";
+import { emitUserSyncEvent } from "./sync-events";
+import { indexedMemory, memoryTerms, rankMemory, sessionMemory } from "./memory-search";
 import { deriveSessionTitle, isSameItem, safeSeg } from "../utils/server-utils";
 
 export interface MemoryMirrorEntry {
+  origin?: "session" | "standalone";
+  editedAt?: string;
   id: string;
   userId: string;
   sessionId: string;
@@ -62,6 +66,15 @@ export interface WhitePaperAssetStreamDescriptor {
   data?: Buffer;
 }
 
+type SessionPatch = Partial<Pick<SessionRecord,
+  "title" | "ideasSummary" | "liveSummary" | "rawText" | "correctedText" | "wordCount" | "actionItemIds" | "memoryEditedAt"
+>>;
+
+function revisedSession(cur: SessionRecord, patch: SessionPatch): SessionRecord {
+  const updatedAt = new Date(Math.max(Date.now(), (Date.parse(cur.updatedAt) || 0) + 1)).toISOString();
+  return { ...cur, ...patch, id: cur.id, userId: cur.userId, updatedAt };
+}
+
 export interface DataStore {
   readonly backend: "firestore" | "memory";
   readonly firestoreDb?: FirebaseFirestore.Firestore;
@@ -69,7 +82,8 @@ export interface DataStore {
   updateSession(
     userId: string,
     sessionId: string,
-    patch: Partial<Pick<SessionRecord, "title" | "ideasSummary" | "liveSummary" | "rawText" | "correctedText" | "wordCount" | "actionItemIds">>,
+    patch: SessionPatch,
+    expectedUpdatedAt?: string,
   ): Promise<SessionRecord | null>;
   listSessions(userId: string, limit?: number): Promise<SessionRecord[]>;
   getSession(userId: string, sessionId: string): Promise<SessionRecord | null>;
@@ -88,7 +102,7 @@ export interface DataStore {
 
   saveMemoryMirror(entry: MemoryMirrorEntry): Promise<void>;
   deleteMemoryMirror(userId: string, sessionId: string): Promise<void>;
-  searchMemoryMirror(userId: string, query: string, limit?: number): Promise<MemoryMirrorEntry[]>;
+  searchMemoryMirror(userId: string, query: string, limit?: number, hints?: string[]): Promise<MemoryMirrorEntry[]>;
 
   upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport>;
   getWhitePaperReport(userId: string, reportId: string): Promise<WhitePaperReport | null>;
@@ -583,6 +597,15 @@ function projectReportArtifactSummary(
   } as WhitePaperReport;
 }
 
+async function deleteSourceMemories(store: DataStore, userId: string, reportId: string) {
+  const report = await store.getWhitePaperReport(userId, reportId);
+  for (const source of report?.userSources ?? []) {
+    if (!source.id.startsWith("src_")) continue;
+    await store.deleteSession(userId, source.id);
+    emitUserSyncEvent(userId, { type: "session_delete", sessionId: source.id });
+  }
+}
+
 // ---- InMemory Store (Local Dev & Self-Checks) ------------------------------
 
 export class InMemoryStore implements DataStore {
@@ -609,24 +632,21 @@ export class InMemoryStore implements DataStore {
       updatedAt: new Date().toISOString(),
     };
     this.sessions.set(this.sk(session.userId, session.id), clean);
+    await this.saveMemoryMirror(sessionMemory(clean));
     return clean;
   }
 
   async updateSession(
     userId: string,
     sessionId: string,
-    patch: Partial<Pick<SessionRecord, "title" | "ideasSummary" | "liveSummary" | "rawText" | "correctedText" | "wordCount" | "actionItemIds">>,
+    patch: SessionPatch,
+    expectedUpdatedAt?: string,
   ): Promise<SessionRecord | null> {
     const cur = this.sessions.get(this.sk(userId, sessionId));
-    if (!cur) return null;
-    const next: SessionRecord = {
-      ...cur,
-      ...patch,
-      id: cur.id,
-      userId: cur.userId,
-      updatedAt: new Date().toISOString(),
-    };
+    if (!cur || (expectedUpdatedAt !== undefined && expectedUpdatedAt !== cur.updatedAt)) return null;
+    const next = revisedSession(cur, patch);
     this.sessions.set(this.sk(userId, sessionId), next);
+    await this.saveMemoryMirror(sessionMemory(next));
     return next;
   }
 
@@ -643,6 +663,7 @@ export class InMemoryStore implements DataStore {
 
   async deleteSession(userId: string, sessionId: string): Promise<void> {
     this.sessions.delete(this.sk(userId, sessionId));
+    await this.deleteMemoryMirror(userId, sessionId);
   }
 
   async syncPlanActionItems(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<ActionItemRecord[]> {
@@ -726,19 +747,11 @@ export class InMemoryStore implements DataStore {
     );
   }
 
-  async searchMemoryMirror(userId: string, query: string, limit = 8): Promise<MemoryMirrorEntry[]> {
-    const terms = query.toLowerCase().split(/\s+/).filter(t => t.length >= 3);
-    return this.memories
-      .filter(m => m.userId === userId)
-      .map(m => {
-        const lower = m.text.toLowerCase();
-        const score = terms.reduce((acc, t) => acc + (lower.includes(t) ? 1 : 0), 0);
-        return { m, score };
-      })
-      .filter(x => x.score > 0 || !terms.length)
-      .sort((a, b) => b.score - a.score || b.m.timestamp.localeCompare(a.m.timestamp))
-      .slice(0, limit)
-      .map(x => x.m);
+  async searchMemoryMirror(userId: string, query: string, limit = 8, hints: string[] = []): Promise<MemoryMirrorEntry[]> {
+    const entries = this.memories.filter(m => m.userId === userId && m.origin !== "session");
+    const sessions = [...this.sessions.values()].filter(s => s.userId === userId);
+    const ids = new Set(sessions.map(s => s.id));
+    return rankMemory([...sessions.map(sessionMemory), ...entries.filter(m => !ids.has(m.sessionId))], query, limit, hints);
   }
 
   async upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport> {
@@ -767,6 +780,7 @@ export class InMemoryStore implements DataStore {
   }
 
   async deleteWhitePaperReport(userId: string, reportId: string): Promise<void> {
+    await deleteSourceMemories(this, userId, reportId);
     this.reports.delete(this.sk(userId, reportId));
     const prefix = `${userId}::${reportId}::`;
     for (const k of [...this.reportAssets.keys()]) {
@@ -1274,28 +1288,33 @@ export class FirestoreStore implements DataStore {
       updatedAt: new Date().toISOString(),
     };
     // Full overwrite (not merge) ensures cleared optional fields like stale correctedText do not persist.
-    await this.userRef(session.userId).collection("sessions").doc(safeSeg(session.id, "session")).set(clean);
+    const user = this.userRef(session.userId);
+    const id = safeSeg(session.id, "session");
+    const batch = this.db.batch();
+    batch.set(user.collection("sessions").doc(id), clean);
+    batch.set(user.collection("memories").doc(id), indexedMemory(sessionMemory(clean)));
+    await batch.commit();
     return clean;
   }
 
   async updateSession(
     userId: string,
     sessionId: string,
-    patch: Partial<Pick<SessionRecord, "title" | "ideasSummary" | "liveSummary" | "rawText" | "correctedText" | "wordCount" | "actionItemIds">>,
+    patch: SessionPatch,
+    expectedUpdatedAt?: string,
   ): Promise<SessionRecord | null> {
     const ref = this.userRef(userId).collection("sessions").doc(safeSeg(sessionId, "session"));
-    const doc = await ref.get();
-    if (!doc.exists) return null;
-    const cur = doc.data() as SessionRecord;
-    const next: SessionRecord = {
-      ...cur,
-      ...patch,
-      id: cur.id,
-      userId: cur.userId,
-      updatedAt: new Date().toISOString(),
-    };
-    await ref.set(next);
-    return next;
+    const mirror = this.userRef(userId).collection("memories").doc(ref.id);
+    return this.db.runTransaction(async tx => {
+      const doc = await tx.get(ref);
+      if (!doc.exists) return null;
+      const cur = doc.data() as SessionRecord;
+      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== cur.updatedAt) return null;
+      const next = revisedSession(cur, patch);
+      tx.set(ref, next);
+      tx.set(mirror, indexedMemory(sessionMemory(next)));
+      return next;
+    });
   }
 
   async listSessions(userId: string, limit = 50): Promise<SessionRecord[]> {
@@ -1309,7 +1328,12 @@ export class FirestoreStore implements DataStore {
   }
 
   async deleteSession(userId: string, sessionId: string): Promise<void> {
-    await this.userRef(userId).collection("sessions").doc(safeSeg(sessionId, "session")).delete();
+    const user = this.userRef(userId);
+    const id = safeSeg(sessionId, "session");
+    const batch = this.db.batch();
+    batch.delete(user.collection("sessions").doc(id));
+    batch.delete(user.collection("memories").doc(id));
+    await batch.commit();
   }
 
   async syncPlanActionItems(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<ActionItemRecord[]> {
@@ -1402,23 +1426,29 @@ export class FirestoreStore implements DataStore {
   }
 
   async saveMemoryMirror(entry: MemoryMirrorEntry): Promise<void> {
-    await this.userRef(entry.userId).collection("memories").doc(safeSeg(entry.id, "mem")).set(entry);
+    await this.userRef(entry.userId).collection("memories").doc(safeSeg(entry.id, "mem")).set(indexedMemory(entry));
   }
 
   async deleteMemoryMirror(userId: string, sessionId: string): Promise<void> {
     await this.userRef(userId).collection("memories").doc(safeSeg(sessionId, "mem")).delete();
   }
 
-  async searchMemoryMirror(userId: string, query: string, limit = 8): Promise<MemoryMirrorEntry[]> {
-    const snap = await this.userRef(userId).collection("memories").orderBy("timestamp", "desc").limit(100).get();
-    const terms = query.toLowerCase().split(/\s+/).filter(t => t.length >= 3);
-    return snap.docs
-      .map(d => d.data() as MemoryMirrorEntry)
-      .map(m => ({ m, score: terms.reduce((acc, t) => acc + (m.text.toLowerCase().includes(t) ? 1 : 0), 0) }))
-      .filter(x => x.score > 0 || !terms.length)
-      .sort((a, b) => b.score - a.score || b.m.timestamp.localeCompare(a.m.timestamp))
-      .slice(0, limit)
-      .map(x => x.m);
+  async searchMemoryMirror(userId: string, query: string, limit = 8, hints: string[] = []): Promise<MemoryMirrorEntry[]> {
+    const user = this.userRef(userId);
+    const terms = memoryTerms([query, ...hints].join(" ")).slice(0, 30);
+    // The session window also covers conversations predating the index, including
+    // old calls with missing or partial mirrors. Ignore orphaned ADK callback rows.
+    const [recent, indexed] = await Promise.all([
+      this.listSessions(userId, 100),
+      terms.length ? user.collection("memories").where("terms", "array-contains-any", terms).limit(100).get() : null,
+    ]);
+    const entries = new Map<string, MemoryMirrorEntry>();
+    for (const doc of indexed?.docs ?? []) {
+      const m = doc.data() as MemoryMirrorEntry;
+      if (m.origin && m.userId === userId) entries.set(m.sessionId, m);
+    }
+    for (const session of recent) entries.set(session.id, sessionMemory(session));
+    return rankMemory([...entries.values()], query, limit, hints);
   }
 
   private reportRef(userId: string, reportId: string) {
@@ -1456,6 +1486,7 @@ export class FirestoreStore implements DataStore {
   }
 
   async deleteWhitePaperReport(userId: string, reportId: string): Promise<void> {
+    await deleteSourceMemories(this, userId, reportId);
     const ref = this.reportRef(userId, reportId);
     const assetsSnap = await ref.collection("assets").get().catch(() => null);
     if (assetsSnap) {

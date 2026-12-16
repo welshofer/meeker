@@ -1670,6 +1670,30 @@ function buildSourceSubtitle(source: UserSourceAttachment): string {
   return `${kindLabel} · ${source.wordCount.toLocaleString("en-US")} words`;
 }
 
+// Keep each import independently editable. Attaching another document must never
+// reindex an earlier source over a user's corrections or restore a deleted memory.
+async function archiveSourceMemory(store: DataStore, userId: string, source: UserSourceAttachment, instructions?: string) {
+  const focus = cleanSingleLine(instructions, 1_500);
+  const rawText = [
+    `Imported ${formatSourceKindLabel(source.kind)} · ${source.title}`,
+    focus && `Your instructions\n${focus}`,
+    `Source text\n${source.extractedExcerpt || source.summary}`,
+  ].filter(Boolean).join("\n\n");
+  const session = await store.upsertSession({
+    id: source.id,
+    userId,
+    title: truncateCleanly(source.title, 120),
+    rawText,
+    liveSummary: (source.keyPoints ?? []).map(point => `- ${point}`).join("\n"),
+    ideasSummary: source.summary,
+    actionItemIds: [],
+    wordCount: countWords(rawText),
+    createdAt: source.addedAt,
+    updatedAt: source.addedAt,
+  });
+  emitUserSyncEvent(userId, { type: "session_upsert", session });
+}
+
 export async function ingestUserSourceToNewResearch(opts: {
   store: DataStore;
   userId: string;
@@ -1770,6 +1794,7 @@ export async function ingestUserSourceToNewResearch(opts: {
 
   emitUserSyncEvent(userId, { type: "report_update", report });
   emitUserSyncEvent(userId, { type: "action_upsert", item });
+  await archiveSourceMemory(store, userId, source, input.instructions);
 
   // Optional non-blocking Studio auto-launch right after BYOS ingestion
   if (autoLaunchArtifact && autoLaunchArtifact !== "research") {
@@ -1936,6 +1961,7 @@ export async function attachUserSourceToReport(opts: {
   if (updatedItem) {
     emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
   }
+  await archiveSourceMemory(store, userId, source, input.instructions);
 
   return { report: updatedReport, source };
 }
@@ -1956,6 +1982,12 @@ export async function deleteUserSourceFromReport(opts: {
   const target = currentSources.find(s => s.id === sourceId);
   if (!target) {
     throw new SourceIngestionError("Attached source not found", 404);
+  }
+
+  // Clear recall before dropping the reference needed to retry a failed delete.
+  if (target.id.startsWith("src_")) {
+    await store.deleteSession(userId, target.id);
+    emitUserSyncEvent(userId, { type: "session_delete", sessionId: target.id });
   }
 
   const nextUserSources = currentSources.filter(s => s.id !== sourceId);
@@ -2199,15 +2231,27 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.ok(created.report.markdown.includes("## Executive Summary"));
       assert.ok(created.report.markdown.includes("## Key Takeaways"));
       assert.ok(created.report.markdown.includes("## Extracted Source Content"));
-      assert.equal(events.length, 2);
-      assert.deepEqual(events.map(e => e.type), ["report_update", "action_upsert"]);
+      assert.deepEqual(events.map(e => e.type), ["report_update", "action_upsert", "session_upsert"]);
+      const primary = await store.getSession(userId, created.source.id);
+      assert.ok(primary);
+      assert.notEqual(primary.id, created.item.sessionId);
+      assert.deepEqual(primary.actionItemIds, []);
+      assert.ok(primary.rawText.includes(created.source.title));
+      assert.ok(primary.rawText.includes("Focus on energy density"));
+      assert.ok(primary.rawText.includes(created.source.extractedExcerpt));
+      assert.equal(primary.wordCount, countWords(primary.rawText));
+      assert.equal((await store.searchMemoryMirror(userId, "cycle retention"))[0]?.sessionId, primary.id);
+      assert.deepEqual(await store.searchMemoryMirror("another_user", "cycle retention"), []);
+      const edited = await store.updateSession(userId, primary.id, {
+        rawText: primary.rawText.replace("1,200 cycle", "1,400 cycle"),
+      });
 
       // Attach a second source (YouTube)
       const attached = await attachUserSourceToReport({
         store,
         userId,
         reportId: created.report.id,
-        input: { kind: "youtube", url: "https://youtu.be/dQw4w9WgXcQ" },
+        input: { kind: "youtube", url: "https://youtu.be/dQw4w9WgXcQ", instructions: "Find production costs" },
         extractOverride: async () => ({
           id: "src_second_2",
           kind: "youtube",
@@ -2230,7 +2274,12 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
       const mirroredItemAfterAttach = await store.getActionItem(userId, created.item.id);
       assert.equal(mirroredItemAfterAttach?.userSourceCount, 2);
-      assert.equal(events.length, 4);
+      assert.deepEqual(events.slice(3).map(e => e.type), ["report_update", "action_upsert", "session_upsert"]);
+      const attachment = await store.getSession(userId, attached.source.id);
+      assert.ok(attachment?.rawText.includes("Find production costs"));
+      assert.ok(attachment?.rawText.includes(attached.source.extractedExcerpt));
+      assert.deepEqual(await store.getSession(userId, primary.id), edited);
+      assert.equal((await store.searchMemoryMirror(userId, "throughput"))[0]?.sessionId, attached.source.id);
 
       // Delete the second source
       const afterDelete = await deleteUserSourceFromReport({
@@ -2247,7 +2296,10 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
       const mirroredItemAfterDelete = await store.getActionItem(userId, created.item.id);
       assert.equal(mirroredItemAfterDelete?.userSourceCount, 1);
-      assert.equal(events.length, 6);
+      assert.deepEqual(events.slice(6).map(e => e.type), ["session_delete", "report_update", "action_upsert"]);
+      assert.equal(await store.getSession(userId, attached.source.id), null);
+      assert.deepEqual(await store.searchMemoryMirror(userId, "throughput"), []);
+      assert.deepEqual(await store.getSession(userId, primary.id), edited);
 
       // Enforce MAX_SOURCES_PER_REPORT (10)
       for (let i = 2; i <= MAX_SOURCES_PER_REPORT; i++) {
@@ -2361,6 +2413,22 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         }),
       });
       assert.equal(attachedToWeb.report.originKind, "hybrid");
+
+      // Scans only contribute their extracted text. The original file stays out of memory and SSE.
+      const encoded = pngBuf.toString("base64");
+      const scan = await attachUserSourceToReport({
+        store, userId, reportId: webReport.id,
+        input: { kind: "image", dataBase64: encoded },
+        extractOverride: async () => ({
+          id: "src_scan", kind: "image", title: "Telemetry ".repeat(15), wordCount: 4,
+          summary: "Chart", extractedExcerpt: "Nominal capacity 92 MWh.", addedAt: new Date().toISOString(),
+        }),
+      });
+      const scanMemory = await store.getSession(userId, scan.source.id);
+      assert.ok(scanMemory && scanMemory.title.length <= 120);
+      assert.ok(scanMemory.rawText.includes(scan.source.extractedExcerpt));
+      assert.ok(!JSON.stringify(scanMemory).includes(encoded));
+      assert.ok(!JSON.stringify(events.at(-1)).includes(encoded));
 
       // Verify non-blocking BYOS autoLaunchArtifact: "whitepaper" invokes generateWhitePaperVariantForReport
       const wpLaunchCalls: Array<{ reportId: string; style?: string; visualThemeId?: string; instructions?: string }> = [];

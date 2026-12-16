@@ -54,7 +54,7 @@ import {
   type WhitePaperAssetStreamDescriptor,
 } from "./services/firebase";
 import {
-  deleteSessionFromMemoryMirror,
+  describeMemory,
   ingestTranscriptToMemoryBank,
   retrieveFromMemoryBank,
   emitMemoryEvent,
@@ -1034,6 +1034,7 @@ api.post("/live", aiRateLimit, async (req, res) => {
       id: sessionId,
       userId,
       title: deriveSessionTitle(effectiveTranscript, latestPlan?.ideasSummary || existingSession?.ideasSummary),
+      memoryEditedAt: existingSession?.memoryEditedAt,
       rawText: data.text,
       correctedText: latestCorrected,
       liveSummary: latestSummary,
@@ -1052,7 +1053,7 @@ api.post("/live", aiRateLimit, async (req, res) => {
       // ALWAYS emit synced (even when empty) so the client drops server-pruned pending/stale items.
       send({ stage: "synced", sessionId, actionItems: syncedItems, compaction });
     }
-    ingestTranscriptToMemoryBank({ text: effectiveTranscript, sessionId, userId }).catch(() => {});
+    ingestTranscriptToMemoryBank({ mirror: false, text: effectiveTranscript, sessionId, userId }).catch(() => {});
   } catch (error: any) {
     send({ stage: "fatal", error: error?.message || "Live pipeline failed." });
   } finally {
@@ -1133,24 +1134,26 @@ api.post("/analyze", aiRateLimit, async (req, res) => {
     );
     const liveSum = summary || data.liveSummary || "";
     const compaction = computeCompaction(data.text, liveSum);
+    const previousSession = await store.getSession(userId, sessionId);
     const session = await store.upsertSession({
       id: sessionId,
       userId,
       title: deriveSessionTitle(data.text, parsed.ideasSummary),
+      memoryEditedAt: previousSession?.memoryEditedAt,
       rawText: data.text,
       liveSummary: liveSum,
       ideasSummary: parsed.ideasSummary,
       actionItemIds: actionItems.filter(i => i.status !== "dismissed").map(i => i.id),
       compactionRatio: compaction.ratioPercent,
       wordCount: data.text.trim().split(/\s+/).length,
-      createdAt: (await store.getSession(userId, sessionId))?.createdAt || new Date().toISOString(),
+      createdAt: previousSession?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
     emitUserSyncEvent(userId, { type: "session_upsert", session });
     for (const item of actionItems) {
       emitUserSyncEvent(userId, { type: "action_upsert", item });
     }
-    ingestTranscriptToMemoryBank({ text: data.text, sessionId, userId }).catch(() => {});
+    ingestTranscriptToMemoryBank({ mirror: false, text: data.text, sessionId, userId }).catch(() => {});
 
     res.json({ sessionId, session, plan: parsed, actionItems, compaction });
   } catch (error: any) {
@@ -2991,9 +2994,14 @@ api.get("/research/reports/:reportId/audio/download", async (req, res) => {
 // ---- Memory Bank Endpoints -------------------------------------------------
 
 const MemoryIngestSchema = z.object({
-  text: z.string().min(1).max(MAX_TRANSCRIPT_CHARS),
+  text: z.string().trim().min(1).max(120_000),
+  title: z.string().trim().min(1).max(120).optional(),
   sessionId: z.string().max(64).optional(),
   timestamp: z.string().max(64).optional(),
+  offlineCapture: z.boolean().optional(),
+  edited: z.boolean().optional(),
+  ideasSummary: z.string().max(50_000).optional(),
+  liveSummary: z.string().max(50_000).optional(),
 });
 
 api.post("/memory/ingest", aiRateLimit, async (req, res) => {
@@ -3001,13 +3009,44 @@ api.post("/memory/ingest", aiRateLimit, async (req, res) => {
   if (!data) return;
   const { userId } = getAuthContext(req);
   try {
-    const result = await ingestTranscriptToMemoryBank({
-      text: data.text,
-      sessionId: safeSeg(data.sessionId, `mem_${Date.now()}`),
-      userId,
-      timestamp: data.timestamp,
-    });
-    res.json(result);
+    const sessionId = safeSeg(data.sessionId, `mem_${crypto.randomUUID()}`);
+    const existing = await store.getSession(userId, sessionId);
+    // Offline replays never roll back a more recent edit, or rerun the planner.
+    const previous = existing?.correctedText || existing?.rawText;
+    if (data.offlineCapture && existing && previous) {
+      if (previous === data.text) {
+        res.json({ ok: true, sessionId, session: existing });
+        return;
+      }
+      if (!data.text.startsWith(previous + "\n\n")) {
+        res.status(409).json({ error: "The saved conversation changed on another device." });
+        return;
+      }
+    }
+    const now = new Date().toISOString();
+    const fields = {
+      title: data.title || existing?.title || deriveSessionTitle(data.text, ""),
+      rawText: data.text, correctedText: undefined, wordCount: data.text.split(/\s+/).length,
+      ...(data.edited && { memoryEditedAt: now, ideasSummary: data.ideasSummary ?? "", liveSummary: data.liveSummary ?? "" }),
+    };
+    const session = existing
+      ? await store.updateSession(userId, sessionId, fields, existing.updatedAt)
+      : await store.upsertSession({
+          id: sessionId, userId, liveSummary: "", ideasSummary: "", actionItemIds: [], ...fields,
+          createdAt: data.timestamp || now, updatedAt: now,
+        });
+    if (!session) {
+      res.status(409).json({ error: "The saved conversation changed on another device." });
+      return;
+    }
+    emitUserSyncEvent(userId, { type: "session_upsert", session });
+    const ingest = ingestTranscriptToMemoryBank({ text: data.text, sessionId, userId, timestamp: data.timestamp, mirror: false });
+    if (data.offlineCapture) {
+      void ingest.catch(() => {});
+      res.json({ ok: true, sessionId, session });
+    } else {
+      res.json({ ...await ingest, session });
+    }
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Memory ingest failed" });
   }
@@ -3029,7 +3068,7 @@ const handleMemoryRetrieve = async (req: express.Request, res: express.Response)
     let answer: string | null = null;
     if (result.memories.length > 0) {
       try {
-        const ctx = result.memories.map((m, i) => `[Memory ${i + 1} (${m.timestamp})]: ${m.text}`).join("\n\n");
+        const ctx = result.memories.map(describeMemory).join("\n");
         const ans = await askAgent(
           memoryAnswerer,
           `User Question: "${rawQuery}"\n\nPast Recorded Memories:\n${ctx}\n\nAnswer directly in 1-2 clear sentences.`,
@@ -3172,7 +3211,7 @@ api.post("/widget/quick-capture", aiRateLimit, async (req, res) => {
       updatedAt: new Date().toISOString(),
     });
     emitUserSyncEvent(userId, { type: "session_upsert", session: quickSession });
-    ingestTranscriptToMemoryBank({ text: data.text, sessionId, userId }).catch(() => {});
+    ingestTranscriptToMemoryBank({ mirror: false, text: data.text, sessionId, userId }).catch(() => {});
 
     const refreshedItems = await store.listActionItems(userId, { sessionId });
     for (const ri of refreshedItems) {
@@ -3538,28 +3577,34 @@ api.get("/sessions/:id", async (req, res) => {
 
 const PatchSessionSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
-  ideasSummary: z.string().max(10_000).optional(),
-  liveSummary: z.string().max(MAX_TRANSCRIPT_CHARS).optional(),
-  rawText: z.string().min(1).max(MAX_TRANSCRIPT_CHARS).optional(),
-  correctedText: z.string().max(MAX_TRANSCRIPT_CHARS).optional(),
+  ideasSummary: z.string().max(50_000).optional(),
+  liveSummary: z.string().max(50_000).optional(),
+  rawText: z.string().trim().min(1).max(120_000).optional(),
+  correctedText: z.string().trim().max(120_000).optional(),
+  expectedTranscript: z.string().max(120_000).optional(),
 }).strict();
 
 api.patch("/sessions/:id", async (req, res) => {
   const data = parseOr400(PatchSessionSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
-  const patch: Record<string, any> = { ...data };
-  if (typeof data.rawText === "string") {
-    patch.wordCount = data.rawText.trim().split(/\s+/).filter(Boolean).length;
-    if (data.correctedText === undefined) {
-      patch.correctedText = undefined;
-    }
+  const { expectedTranscript, ...changes } = data;
+  const current = await store.getSession(userId, req.params.id);
+  if (!current) { res.status(404).json({ error: "Session not found" }); return; }
+  if (expectedTranscript !== undefined && expectedTranscript !== (current.correctedText || current.rawText)) {
+    res.status(409).json({ error: "The transcript has changed. Reopen the conversation to edit the latest version." });
+    return;
   }
-  const updated = await store.updateSession(userId, req.params.id, patch);
-  if (!updated) { res.status(404).json({ error: "Session not found" }); return; }
-  const updatedText = (data.correctedText || data.rawText || "").trim();
+  const updatedText = changes.correctedText || changes.rawText;
+  const patch = {
+    ...changes,
+    ...(changes.rawText && { correctedText: changes.correctedText || undefined }),
+    ...(updatedText && { wordCount: updatedText.split(/\s+/).length, memoryEditedAt: new Date().toISOString() }),
+  };
+  const updated = await store.updateSession(userId, req.params.id, patch, current.updatedAt);
+  if (!updated) { res.status(409).json({ error: "The conversation changed while saving. Reopen it to retry." }); return; }
   if (updatedText) {
-    ingestTranscriptToMemoryBank({ text: updatedText, sessionId: updated.id, userId }).catch(() => {});
+    void ingestTranscriptToMemoryBank({ mirror: false, text: updatedText, sessionId: updated.id, userId }).catch(() => {});
   }
   emitUserSyncEvent(userId, { type: "session_upsert", session: updated });
   res.json({ session: updated });
@@ -3569,7 +3614,7 @@ api.delete("/sessions/:id", async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
   const sessionId = req.params.id;
   await store.deleteSession(userId, sessionId);
-  await deleteSessionFromMemoryMirror(userId, sessionId);
+  emitMemoryEvent(sessionId, "Removed memory", { eventType: "memory:delete", sessionId, userId, status: "success" });
   emitUserSyncEvent(userId, { type: "session_delete", sessionId });
 
   const cascade = req.query.cascadeActions === "true" || req.query.cascadeActions === "1";
@@ -3653,6 +3698,31 @@ api.get("/actions/:id", async (req, res) => {
   res.json({ item });
 });
 
+// Manual entries and Siri Quick Add bypass the Capture pipeline. Give them a
+// separate memory so correcting its wording cannot mutate a task or calendar.
+async function syncManualMemory(item: ActionItemRecord, operation: "create" | "update" | "remove") {
+  if (item.sessionId !== "manual" && item.sessionId !== "siri_quick_task" && !item.sessionId.startsWith("sess_manual_")) return;
+  const id = `manual_${crypto.createHash("sha256").update(item.id).digest("hex").slice(0, 32)}`;
+  const userId = item.userId;
+  if (operation === "remove") {
+    await store.deleteSession(userId, id);
+    emitUserSyncEvent(userId, { type: "session_delete", sessionId: id });
+    return;
+  }
+  const current = await store.getSession(userId, id);
+  if (current?.memoryEditedAt || (operation === "update" && !current)) return;
+  const rawText = [item.title, item.notes, item.start || item.dueDate].filter(Boolean).join("\n");
+  if (current?.rawText === rawText) return;
+  const fields = { title: item.title.slice(0, 120), rawText, wordCount: rawText.split(/\s+/).length };
+  const session = current
+    ? await store.updateSession(userId, id, fields, current.updatedAt)
+    : await store.upsertSession({
+        ...fields, id, userId, createdAt: item.createdAt, updatedAt: item.updatedAt,
+        actionItemIds: [], liveSummary: "", ideasSummary: "",
+      });
+  if (session) emitUserSyncEvent(userId, { type: "session_upsert", session });
+}
+
 const CreateActionSchema = z.object({
   id: z.string().min(1).max(64).optional(),
   kind: z.enum(["calendarEvent", "task", "searchQuery"]),
@@ -3695,6 +3765,7 @@ api.post("/actions", async (req, res) => {
     updatedAt: now,
   };
   const created = await store.upsertActionItem(item);
+  await syncManualMemory(created, "create");
   emitUserSyncEvent(userId, { type: "action_upsert", item: created });
   res.status(201).json({ item: created });
 });
@@ -3788,6 +3859,7 @@ api.patch("/actions/:id", async (req, res) => {
 
   const updated = await store.updateActionItem(userId, req.params.id, patchToApply);
   if (!updated) { res.status(404).json({ error: "Action item not found" }); return; }
+  await syncManualMemory(updated, isRemoving ? "remove" : "update");
 
   if (data.status === "dismissed") {
     // Also clean up any active same-session duplicates with matching kind + title and prune session.actionItemIds
@@ -3889,6 +3961,7 @@ api.post("/actions/:id/undo", async (req, res) => {
     }
   }
   const updated = await store.updateActionItem(userId, item.id, { status: "undone", externalId: undefined });
+  if (updated) await syncManualMemory(updated, "remove");
   if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
   console.log(`[actions] UNDO ${item.id} user=${userId} title=${JSON.stringify(item.title)}`);
   res.json({
@@ -3904,6 +3977,7 @@ api.delete("/actions/:id", async (req, res) => {
   const existing = await store.getActionItem(userId, req.params.id);
   let workspaceWarning: string | undefined;
   if (existing) {
+    await syncManualMemory(existing, "remove");
     workspaceWarning = await cleanupExternalWorkspaceItem(existing, googleAccessToken);
     if (existing.whitePaperId) {
       await store.deleteWhitePaperReport(userId, existing.whitePaperId).catch(() => {});

@@ -61,7 +61,7 @@ public enum MemoryTopicExtractor {
                 (session.title, 2),
                 (session.ideasSummary, 2),
                 (session.liveSummary, 1),
-                (session.rawText, 1),
+                (session.memoryTranscript, 1),
             ]
             for (segment, weight) in weightedSegments {
                 for rawToken in tokenize(segment) {
@@ -165,7 +165,7 @@ public enum MemoryTopicExtractor {
             let linked = actionItems.filter { $0.sessionId == session.id || session.actionItemIds.contains($0.id) }
             let block = MarkdownExporter.formatSession(
                 title: session.title,
-                transcript: session.correctedText ?? session.rawText,
+                transcript: session.memoryTranscript,
                 liveSummary: session.liveSummary,
                 ideasSummary: session.ideasSummary,
                 actionItems: linked,

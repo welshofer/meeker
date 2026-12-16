@@ -490,9 +490,10 @@ export async function finalizeMeetingSession(opts: {
     updatedAt: now,
   });
 
-  // 3. Index into Vertex AI Memory Bank & Firestore memory mirror
+  // 3. Send the full meeting to Vertex after saving the searchable archive.
   ingestTranscriptToMemoryBank({
-    text: `${finalTitle}\n${executiveSummary}\n\n${fullTranscript.slice(0, 12_000)}`,
+    text: session.rawText,
+    mirror: false,
     sessionId: meeting.id,
     userId,
     timestamp: now,

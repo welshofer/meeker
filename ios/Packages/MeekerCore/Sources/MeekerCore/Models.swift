@@ -4722,6 +4722,15 @@ public struct ProofResult: Codable, Hashable, Sendable {
 }
 
 public struct MeekerSession: Codable, Hashable, Sendable, Identifiable {
+    /// True until a locally saved capture has been archived in the cloud.
+    public var pendingMemorySync: Bool?
+    public var memoryEditedAt: String?
+
+    public var memoryTranscript: String {
+        if let correctedText, !correctedText.isEmpty { return correctedText }
+        return rawText
+    }
+
     public var id: String
     public var userId: String
     public var title: String
@@ -5586,12 +5595,16 @@ public struct LiveStreamFrame: Codable, Sendable {
 }
 
 public struct MemoryMatch: Codable, Hashable, Sendable, Identifiable {
-    public var id: String { "\(timestamp)-\(text.prefix(24))" }
+    public var id: String { sessionId ?? "\(timestamp)-\(text.prefix(24))" }
+    public var sessionId: String?
+    public var editedAt: String?
     public var text: String
     public var author: String
     public var timestamp: String
 
-    public init(text: String, author: String, timestamp: String) {
+    public init(text: String, author: String, timestamp: String, sessionId: String? = nil, editedAt: String? = nil) {
+        self.sessionId = sessionId
+        self.editedAt = editedAt
         self.text = text
         self.author = author
         self.timestamp = timestamp

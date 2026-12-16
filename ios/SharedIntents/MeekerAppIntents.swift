@@ -260,33 +260,45 @@ struct CaptureThoughtIntent: AppIntent {
         let state = SharedStore.shared.load()
         let api = MeekerAPIClient(settings: state.cloudSettings)
 
+        let startedAt = ISO8601DateFormatter().string(from: Date())
         if let cloud = try? await api.quickCapture(text: trimmed, source: "siri") {
             SharedStore.shared.mutate { s in
+                guard s.cloudSettings.userId == state.cloudSettings.userId else { return }
                 let existingIds = Set(cloud.actionItems.map(\.id))
                 s.actionItems.removeAll { existingIds.contains($0.id) }
                 s.actionItems.insert(contentsOf: cloud.actionItems, at: 0)
+                // Keep the capture available to Siri if the device goes
+                // offline before the app has fetched its next session list.
+                if !s.sessions.contains(where: { $0.id == cloud.sessionId }) {
+                    s.sessions.insert(MeekerSession(
+                        id: cloud.sessionId, userId: state.cloudSettings.userId,
+                        title: String(trimmed.prefix(48)), rawText: trimmed,
+                        actionItemIds: cloud.actionItems.map(\.id),
+                        createdAt: startedAt, updatedAt: startedAt
+                    ), at: 0)
+                }
             }
             WidgetCenter.shared.reloadAllTimelines()
             return .result(dialog: IntentDialog(stringLiteral: cloud.spokenSummary))
         }
 
         // Offline local fallback so Siri Shortcuts still work without connectivity.
-        let sessionId = "siri_\(Int(Date().timeIntervalSince1970))"
+        let sessionId = "siri_\(UUID().uuidString.lowercased())"
         let parsed = LocalFallbackParser.analyze(text: trimmed, sessionId: sessionId, userId: state.cloudSettings.userId)
         SharedStore.shared.mutate { s in
+            guard s.cloudSettings.userId == state.cloudSettings.userId else { return }
             s.actionItems.insert(contentsOf: parsed.items, at: 0)
-            s.sessions.insert(
-                MeekerSession(
-                    id: sessionId,
-                    userId: state.cloudSettings.userId,
-                    title: String(trimmed.prefix(48)),
-                    rawText: trimmed,
-                    liveSummary: parsed.liveSummary,
-                    ideasSummary: parsed.ideasSummary,
-                    actionItemIds: parsed.items.map(\.id)
-                ),
-                at: 0
+            var session = MeekerSession(
+                id: sessionId,
+                userId: state.cloudSettings.userId,
+                title: String(trimmed.prefix(48)),
+                rawText: trimmed,
+                liveSummary: parsed.liveSummary,
+                ideasSummary: parsed.ideasSummary,
+                actionItemIds: parsed.items.map(\.id)
             )
+            session.pendingMemorySync = true
+            s.sessions.insert(session, at: 0)
         }
         WidgetCenter.shared.reloadAllTimelines()
         let count = parsed.items.count
@@ -299,7 +311,7 @@ struct CaptureThoughtIntent: AppIntent {
 
 struct AskMemoryIntent: AppIntent {
     static let title: LocalizedStringResource = "Ask Meeker Memory"
-    static let description = IntentDescription("Query your Vertex AI Memory Bank across past spoken sessions.")
+    static let description = IntentDescription("Ask about your past conversations.")
 
     @Parameter(title: "Question", requestValueDialog: IntentDialog("What would you like to recall?"))
     var question: String
@@ -308,16 +320,17 @@ struct AskMemoryIntent: AppIntent {
         let state = SharedStore.shared.load()
         let api = MeekerAPIClient(settings: state.cloudSettings)
 
-        if let res = try? await api.retrieveMemory(query: question), let answer = res.answer, !answer.isEmpty {
+        let sessions = state.sessions.filter { $0.userId == state.cloudSettings.userId }
+        let local = MemorySearch.matches(query: question, sessions: sessions, limit: 1).first
+        if let local, sessions.contains(where: { $0.id == local.sessionId && $0.pendingMemorySync == true }) {
+            return .result(dialog: IntentDialog(stringLiteral: MemorySearch.excerptAnswer(local)))
+        }
+        let response = try? await api.retrieveMemory(query: question)
+        if let answer = response?.answer, !answer.isEmpty {
             return .result(dialog: IntentDialog(stringLiteral: answer))
         }
-
-        let terms = question.lowercased().split(whereSeparator: \.isWhitespace).map(String.init).filter { $0.count >= 3 }
-        if let match = state.sessions.first(where: { s in
-            let hay = "\(s.title) \(s.rawText) \(s.ideasSummary)".lowercased()
-            return terms.contains { hay.contains($0) }
-        }) {
-            return .result(dialog: IntentDialog(stringLiteral: "From \(match.title): \(match.rawText.prefix(120))"))
+        if let match = response?.memories.first ?? local {
+            return .result(dialog: IntentDialog(stringLiteral: MemorySearch.excerptAnswer(match)))
         }
 
         return .result(dialog: "I couldn't find a past memory matching that yet.")

@@ -114,6 +114,9 @@ struct LiveCompanionSheet: View {
                 engine.onSessionSaved = { [weak modelRef] session in
                     modelRef?.applyLiveSavedSession(session)
                 }
+                engine.onSessionSaveFailed = { [weak modelRef] in
+                    modelRef?.showToast("Couldn’t save the last part of this conversation to Memory.")
+                }
                 engine.onDeviceToolRequest = { [weak modelRef] tool, args in
                     let defaultListId = modelRef?.preferences.appleRemindersDefaultListId
                     let result = await EventKitBridge.shared.executeLiveReminderTool(
@@ -782,6 +785,10 @@ struct LiveCompanionSheet: View {
     private func submitTextNudge() {
         let trimmed = textNudge.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard trimmed.utf16.count <= 50_000 else {
+            model.showToast("Please split this message into smaller parts.")
+            return
+        }
         engine.sendTextNudge(trimmed)
         textNudge = ""
     }

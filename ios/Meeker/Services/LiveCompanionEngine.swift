@@ -229,6 +229,7 @@ final class LiveCompanionEngine {
 
     var onActionUpsert: (@MainActor (ActionItem) -> Void)?
     var onSessionSaved: (@MainActor (MeekerSession) -> Void)?
+    var onSessionSaveFailed: (@MainActor () -> Void)?
     var onDeviceToolRequest: (@MainActor (String, [String: Any]) async -> [String: Any])?
 
     private static let reconnectBackoffMs: [Int] = [600, 1_400, 3_000, 5_500]
@@ -237,6 +238,7 @@ final class LiveCompanionEngine {
     private var wsTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
     private var pingLoopTask: Task<Void, Never>?
+    private var waitingForSave = false
     private var connectionGeneration = 0
     private var consecutiveReconnectAttempts = 0
     private var consecutivePingFailures = 0
@@ -432,11 +434,25 @@ final class LiveCompanionEngine {
     }
 
     func stop() {
-        connectionGeneration += 1
-        if wsTask != nil {
-            sendJSON(["type": "stop"])
+        // End and onDisappear both call stop. Release the microphone immediately,
+        // but keep the receive loop alive for the server's final archive response.
+        guard !waitingForSave else { return }
+        guard state == .connected, wsTask != nil else {
+            connectionGeneration += 1
+            tearDownInternal(finalState: .idle)
+            return
         }
-        tearDownInternal(finalState: .idle)
+        waitingForSave = true
+        state = .idle
+        pingLoopTask?.cancel()
+        stopAudioPipeline()
+        sendJSON(["type": "stop"])
+        let gen = connectionGeneration
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, self.connectionGeneration == gen, self.waitingForSave else { return }
+            self.tearDownInternal(finalState: .idle)
+        }
     }
 
     func toggleMute() {
@@ -875,6 +891,10 @@ final class LiveCompanionEngine {
                 }
             } catch {
                 guard !Task.isCancelled, gen == connectionGeneration, self.wsTask === task else { return }
+                if waitingForSave {
+                    tearDownInternal(finalState: .idle)
+                    return
+                }
                 await scheduleReconnectOrTearDown(
                     generation: gen,
                     error: error,
@@ -1060,6 +1080,7 @@ final class LiveCompanionEngine {
         guard let data = text.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String else { return }
+        if waitingForSave && type != "session_saved" && type != "session_save_failed" && type != "closed" { return }
 
         switch type {
         case "ready":
@@ -1092,7 +1113,7 @@ final class LiveCompanionEngine {
             let roleRaw = (obj["role"] as? String) ?? "assistant"
             let rawChunk = (obj["text"] as? String) ?? ""
             let interim = (obj["interim"] as? Bool) ?? false
-            guard !rawChunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            guard !rawChunk.isEmpty else { return }
 
             if roleRaw == "user" && interim {
                 interimUserText = rawChunk.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1100,12 +1121,11 @@ final class LiveCompanionEngine {
             }
             let role: LiveTranscriptTurn.Role = roleRaw == "user" ? .user : .assistant
             if role == .user { interimUserText = "" }
-            if let lastIdx = turns.indices.last, turns[lastIdx].role == role {
-                let existing = turns[lastIdx].text
-                let needsSpace = !existing.isEmpty && !existing.hasSuffix(" ") && !rawChunk.hasPrefix(" ") && !(",.;:!?".contains(rawChunk.first ?? " "))
-                turns[lastIdx].text = existing + (needsSpace ? " " : "") + rawChunk
-            } else {
-                turns.append(LiveTranscriptTurn(role: role, text: rawChunk.trimmingCharacters(in: .whitespaces)))
+            let newTurn = (obj["newTurn"] as? Bool) ?? false
+            if !newTurn, let lastIdx = turns.indices.last, turns[lastIdx].role == role {
+                turns[lastIdx].text += rawChunk
+            } else if !rawChunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                turns.append(LiveTranscriptTurn(role: role, text: rawChunk))
             }
 
         case "turn_complete":
@@ -1184,6 +1204,11 @@ final class LiveCompanionEngine {
                let decoded = try? JSONDecoder().decode(MeekerSession.self, from: sessData) {
                 onSessionSaved?(decoded)
             }
+            if waitingForSave { tearDownInternal(finalState: .idle) }
+
+        case "session_save_failed":
+            onSessionSaveFailed?()
+            if waitingForSave { tearDownInternal(finalState: .idle) }
 
         case "closed":
             tearDownInternal(finalState: .idle)
@@ -1203,6 +1228,7 @@ final class LiveCompanionEngine {
     }
 
     private func tearDownInternal(finalState: ConnectionState) {
+        waitingForSave = false
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         pingLoopTask?.cancel()

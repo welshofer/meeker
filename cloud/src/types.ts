@@ -642,6 +642,7 @@ export interface ActionItemRecord {
 }
 
 export interface SessionRecord {
+  memoryEditedAt?: string;
   id: string;
   userId: string;
   title: string;
