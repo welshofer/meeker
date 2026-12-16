@@ -46,7 +46,7 @@ gcloud run deploy "$SERVICE_NAME" \
   --no-cpu-throttling \
   --timeout 1800 \
   --session-affinity \
-  --set-env-vars "$ENV_VARS"
+  --update-env-vars "$ENV_VARS"
 
 URL=$(gcloud run services describe "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" --format 'value(status.url)')
 echo ""

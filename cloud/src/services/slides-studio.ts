@@ -4487,7 +4487,7 @@ async function runVisualQaAndPatch(opts: {
 
     let validIssues: VisionQaIssue[] = [];
 
-    // Prefer calibrated Gemini Decisions API (`gemini-decision-1`) when GEMINI_API_KEY is configured:
+    // Prefer calibrated Gemini Decisions API (`gemini-decision-2`) when GEMINI_API_KEY is configured:
     // ~200ms high-resolution per-slide rubric grading with calibrated probabilities and zero output tokens.
     let usedDecisionsApi = false;
     if (isDecisionsApiEnabled()) {

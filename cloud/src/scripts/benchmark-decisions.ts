@@ -1,4 +1,4 @@
-// Local Benchmark & Side-by-Side Evaluation Harness for Gemini Decisions API (`gemini-decision-1`, v1beta).
+// Local Benchmark & Side-by-Side Evaluation Harness for Gemini Decisions API (`gemini-decision-2`, v1beta).
 // Tests ALL 3 Meeker integrations locally (NO Cloud Run deploy, NO iOS changes):
 //   1. Google Slides Visual QA Grader (5 rendered 16:9 PNG fixtures: clean, overflow, title collision, crowded table, low contrast)
 //   2. White Paper Source Authority & Freshness Grader (10 mixed primary/official vs SEO fluff/stale sources in 1 pass)
@@ -161,11 +161,11 @@ function buildSlideFixtureSvgs(): Array<{
         <rect width="1280" height="720" fill="#FFFFFF"/>
         ${baseHeader("BRAND KIT TEST", "Evaluating custom light accent legibility")}
         <rect x="64" y="190" width="364" height="400" rx="14" fill="#FEF08A"/>
-        <text x="92" y="260" fill="#FFFFFF" font-family="Georgia, serif" font-size="30" font-weight="700">Unreadable White Title</text>
-        <text x="92" y="320" fill="#FFFBEB" font-family="Helvetica, sans-serif" font-size="20">White body copy placed directly on a bright pastel yellow card fails WCAG contrast.</text>
+        <text x="92" y="260" fill="#FFFFFF" font-family="Georgia, serif" font-size="30" font-weight="700">White on Yellow</text>
+        <text x="92" y="320" fill="#FFFBEB" font-family="Helvetica, sans-serif" font-size="20">Hard to read on yellow.</text>
         <rect x="458" y="190" width="364" height="400" rx="14" fill="#F8FAFC" stroke="#E2E8F0"/>
         <text x="486" y="260" fill="#0F172A" font-family="Georgia, serif" font-size="30" font-weight="700">Crisp Dark Title</text>
-        <text x="486" y="320" fill="#475569" font-family="Helvetica, sans-serif" font-size="20">High contrast dark ink on soft slate surface remains effortlessly readable.</text>
+        <text x="486" y="320" fill="#475569" font-family="Helvetica, sans-serif" font-size="20">Easy to read on gray.</text>
         ${footer}
       </svg>`,
     },

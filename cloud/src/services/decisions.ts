@@ -1,4 +1,4 @@
-// Calibrated Multimodal Decision Engine powered by Gemini Decisions API (`gemini-decision-1`, v1beta).
+// Calibrated Multimodal Decision Engine powered by Gemini Decisions API (`gemini-decision-2`, v1beta).
 // Evaluates 1..1,000 atomic `noul` (yes/no), `choice`, and `score` rubric questions in a single forward pass
 // with zero output tokens (~150-250 ms). Strictly opt-in via GEMINI_API_KEY with graceful fallback to Vertex AI.
 import assert from "node:assert/strict";
@@ -31,7 +31,7 @@ export function emitDecisionTelemetry(
   );
 }
 
-export const GEMINI_DECISION_MODEL = (process.env.GEMINI_DECISION_MODEL || "gemini-decision-1").trim();
+export const GEMINI_DECISION_MODEL = process.env.GEMINI_DECISION_MODEL?.trim() || "gemini-decision-2";
 
 // Minimal structural interface matching `@google/genai` >= 3.2 `ai.decisions.create`
 export interface DecisionsClientLike {
@@ -64,7 +64,7 @@ export function getDecisionsClient(apiKeyOverride?: string): DecisionsClientLike
   if (!key) return null;
   if (cachedClient && cachedClientKey === key) return cachedClient;
   // Explicitly disable Vertex AI routing even when GOOGLE_GENAI_USE_VERTEXAI=true is set in env,
-  // since `gemini-decision-1` (`POST /v1beta/decisions`) is served on the Gemini Developer API.
+  // since `gemini-decision-2` (`POST /v1beta/decisions`) is served on the Gemini Developer API.
   const ai = new GoogleGenAI({ apiKey: key, vertexai: false, apiVersion: "v1beta" });
   cachedClientKey = key;
   cachedClient = ai as unknown as DecisionsClientLike;
@@ -73,10 +73,12 @@ export function getDecisionsClient(apiKeyOverride?: string): DecisionsClientLike
 
 function readNoul(answers: Record<string, any> | undefined, key: string): { prob: number; confidence: number } {
   const a = answers?.[key];
-  if (a?.type === "noul" && typeof a.noul === "number") {
+  if (a?.type === "noul" && Number.isFinite(a.noul)) {
+    // Decision 2 uses the full probability range, including values below 0.01 and above 0.99.
+    const prob = Math.max(0, Math.min(1, a.noul));
     return {
-      prob: Math.max(0.01, Math.min(0.99, a.noul)),
-      confidence: typeof a.confidence === "number" ? a.confidence : Math.max(a.noul, 1 - a.noul),
+      prob,
+      confidence: typeof a.confidence === "number" ? a.confidence : Math.max(prob, 1 - prob),
     };
   }
   return { prob: 0.5, confidence: 0.5 };
@@ -151,7 +153,7 @@ export interface SlideVisualQaScore {
 }
 
 /**
- * Evaluates rendered 16:9 slide thumbnails using `gemini-decision-1` at `resolution: "high"`.
+ * Evaluates rendered 16:9 slide thumbnails using `gemini-decision-2` at `resolution: "high"`.
  * Each slide runs as an isolated image pass (no cross-slide bleed) in bounded parallel batches of 4,
  * scoring 6 calibrated visual-design checks simultaneously with zero output tokens.
  */
@@ -269,10 +271,10 @@ export async function evaluateSlideThumbnailsWithDecisions(
 
     if (recommendedFix !== "clean" && (maxDefectProb >= 0.62 || (fix.confidence >= 0.68 && polish.score < 2.6))) {
       selectedIssue = recommendedFix;
-      reason = `decision-1 ${recommendedFix} (overflow=${overflow.prob.toFixed(2)}, collision=${collision.prob.toFixed(2)}, polish=${polish.score.toFixed(2)}/4)`;
+      reason = `${GEMINI_DECISION_MODEL} ${recommendedFix} (overflow=${overflow.prob.toFixed(2)}, collision=${collision.prob.toFixed(2)}, polish=${polish.score.toFixed(2)}/4)`;
     } else if (maxDefectProb >= 0.78 && polish.score < 2.4) {
       selectedIssue = thumb.hasTable ? "shrink_table_text" : "shrink_body_text";
-      reason = `decision-1 defect gate (overflow=${overflow.prob.toFixed(2)}, collision=${collision.prob.toFixed(2)}, polish=${polish.score.toFixed(2)}/4)`;
+      reason = `${GEMINI_DECISION_MODEL} defect gate (overflow=${overflow.prob.toFixed(2)}, collision=${collision.prob.toFixed(2)}, polish=${polish.score.toFixed(2)}/4)`;
     }
 
     return {
@@ -311,7 +313,7 @@ export interface GradedResearchSource extends GroundingSource {
   detectedYearBucket: string;
   authorityScore: number; // 0..3
   relevanceScore: number; // 0..3
-  fluffProb: number; // 0.01..0.99
+  fluffProb: number; // 0..1
   qualityScore: number; // 0..100 composite
   keep: boolean;
 }
@@ -344,7 +346,7 @@ function extractDomainAndYearBucket(source: GroundingSource, currentYear: number
 }
 
 /**
- * Scores up to 32 candidate white paper citations in a SINGLE `gemini-decision-1` forward pass
+ * Scores up to 32 candidate white paper citations in a SINGLE `gemini-decision-2` forward pass
  * (~150-250 ms, 3 questions/source = max 96 parallel questions), ranking authoritative primary sources
  * ahead of SEO blogs and dropping thin/stale filler while preserving at least `minKeep` sources.
  */
@@ -431,7 +433,7 @@ export async function gradeResearchSourcesWithDecisions(
       detectedYearBucket: e.yearBucket,
       authorityScore: Number(auth.toFixed(2)),
       relevanceScore: Number(rel.toFixed(2)),
-      fluffProb: Number(fluff.toFixed(2)),
+      fluffProb: fluff,
       qualityScore,
       keep,
     };
@@ -722,6 +724,10 @@ export async function routeReminderListWithDecisions(opts: {
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   (async () => {
+    for (const noul of [0, 0.004, 0.997, 1]) {
+      assert.equal(readNoul({ answer: { type: "noul", noul } }, "answer").prob, noul);
+    }
+
     // 1. Stubbed Decisions client verifying Slides Visual QA parsing & threshold policy
     const mockSlideClient: DecisionsClientLike = {
       decisions: {
