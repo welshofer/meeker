@@ -206,7 +206,7 @@ final class MeetingCaptureEngine {
             isAudioInterrupted = false
             statusMessage = "Recording & diarizing live in 25s rolling segments (background audio active)..."
             startTimer()
-            LiveActivityManager.shared.start(sessionId: started.id)
+            LiveActivityManager.shared.start(sessionId: started.id, meeting: true)
             updateMeetingLiveActivity(audioLevel: 0.14)
             MeekerHaptics.lightTap()
         } catch {
@@ -339,7 +339,7 @@ final class MeetingCaptureEngine {
         stopTimer()
         elapsedTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isRecording, !self.isPaused else { return }
+                guard let self, self.isRecording, !self.isPaused, !self.isAudioInterrupted else { return }
                 self.elapsedSeconds += 1
             }
         }
@@ -383,7 +383,7 @@ final class MeetingCaptureEngine {
             writer: writer,
             onMeter: { [weak self] rms in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isRecording, !self.isPaused else { return }
+                    guard let self, self.isRecording, !self.isPaused, !self.isAudioInterrupted else { return }
                     self.waveformSamples.removeFirst()
                     self.waveformSamples.append(rms)
                     self.updateMeetingLiveActivity(audioLevel: rms)
@@ -491,12 +491,15 @@ final class MeetingCaptureEngine {
     private func updateMeetingLiveActivity(audioLevel: Double) {
         guard isRecording else { return }
         let latestLine = meeting?.segments.last.map { "\($0.speakerLabel): \($0.text)" }
-            ?? (isPaused ? "Meeting paused" : "Recording meeting live...")
+            ?? ""
         LiveActivityManager.shared.update(
             transcript: latestLine,
             detectedActions: extractedActions.count,
             isAnalyzing: uploadingChunksCount > 0,
-            audioLevel: audioLevel
+            audioLevel: audioLevel,
+            meetingSeconds: elapsedSeconds,
+            paused: isPaused,
+            interrupted: isAudioInterrupted || audioEngine?.isRunning != true
         )
     }
 
@@ -527,9 +530,11 @@ final class MeetingCaptureEngine {
                         self.totalCapturedSecondsSeed = progress.totalSeconds
                     }
                     self.audioEngine?.pause()
+                    self.updateMeetingLiveActivity(audioLevel: 0)
                     self.statusMessage = "Paused for audio interruption (call/Siri) — will resume automatically."
                 case .ended:
                     self.isAudioInterrupted = false
+                    defer { self.updateMeetingLiveActivity(audioLevel: 0) }
                     let shouldResume = rawOpts.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? true
                     guard shouldResume, !self.isPaused, let mtgId = self.activeMeetingId, let model = self.activeModel else { return }
                     do {

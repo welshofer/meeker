@@ -3,120 +3,123 @@ import MeekerCore
 import SwiftUI
 import WidgetKit
 
-/// Dynamic Island & Lock Screen Live Activity shown during an active voice brain dump.
 struct MeekerLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: MeekerCaptureAttributes.self) { context in
-            VStack(alignment: .leading, spacing: 8) {
+            let panel = CapturePanel(context: context)
+            VStack(alignment: .leading, spacing: 9) {
                 HStack {
-                    Label("Meeker \(context.state.statusPhase)", systemImage: context.state.isAnalyzing ? "sparkles" : "waveform")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(WidgetPalette.amber)
-                    Spacer()
-                    liveLevelBars(level: context.state.audioLevel)
-                    Text(context.attributes.startedAt, style: .timer)
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.secondary)
+                    panel.status
+                    Spacer(minLength: 4)
+                    panel.meter
+                    panel.clock
                 }
-
-                Text(context.state.transcriptPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                     ? "Listening for thoughts…"
-                     : context.state.transcriptPreview)
-                    .font(.subheadline)
-                    .lineLimit(2)
-
-                HStack {
-                    Label("\(context.state.wordCount) words", systemImage: "text.alignleft")
-                    Label("\(context.state.detectedActionsCount) actions", systemImage: "bolt.fill")
-                        .foregroundStyle(WidgetPalette.sage)
-                    Spacer()
-                    Link(destination: URL(string: "meeker://capture?action=stop")!) {
-                        Label("Stop", systemImage: "stop.fill")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.red.opacity(0.85), in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    .accessibilityLabel("Stop voice recording")
-                }
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
+                panel.body
             }
-            .padding(14)
-            .activityBackgroundTint(Color(red: 0.14, green: 0.13, blue: 0.12))
+            .padding(16)
+            .foregroundStyle(.white)
+            .activityBackgroundTint(Color(red: 0.105, green: 0.087, blue: 0.075))
             .activitySystemActionForegroundColor(.white)
             .widgetURL(URL(string: "meeker://capture"))
         } dynamicIsland: { context in
-            DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) {
-                    Label(context.state.statusPhase, systemImage: context.state.isAnalyzing ? "sparkles" : "mic.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(WidgetPalette.amber)
-                }
-                DynamicIslandExpandedRegion(.trailing) {
-                    HStack(spacing: 6) {
-                        liveLevelBars(level: context.state.audioLevel)
-                        Text(context.attributes.startedAt, style: .timer)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(context.state.transcriptPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                             ? "Listening for thoughts…"
-                             : context.state.transcriptPreview)
-                            .font(.caption)
-                            .lineLimit(2)
-                        HStack {
-                            Text("\(context.state.wordCount) words")
-                            Label("\(context.state.detectedActionsCount) extracted", systemImage: "sparkles")
-                                .foregroundStyle(WidgetPalette.amber)
-                            Spacer()
-                            Link(destination: URL(string: "meeker://capture?action=stop")!) {
-                                Label("Stop", systemImage: "stop.fill")
-                                    .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 3)
-                                    .background(Color.red.opacity(0.85), in: Capsule())
-                                    .foregroundStyle(.white)
-                            }
-                            .accessibilityLabel("Stop voice recording")
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    }
-                }
+            let panel = CapturePanel(context: context)
+            return DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) { panel.status }
+                DynamicIslandExpandedRegion(.trailing) { panel.clock }
+                DynamicIslandExpandedRegion(.bottom) { panel.body.padding(.top, 5) }
             } compactLeading: {
-                Image(systemName: context.state.isAnalyzing ? "sparkles" : "waveform")
-                    .foregroundStyle(WidgetPalette.amber)
-                    .accessibilityLabel("Meeker \(context.state.statusPhase)")
+                panel.symbol
             } compactTrailing: {
-                Text("\(context.state.detectedActionsCount)")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(WidgetPalette.sage)
-                    .accessibilityLabel("\(context.state.detectedActionsCount) extracted actions")
+                panel.meter
             } minimal: {
-                Image(systemName: "mic.fill")
-                    .foregroundStyle(WidgetPalette.amber)
-                    .accessibilityLabel("Meeker recording active")
+                panel.symbol
             }
+            .keylineTint(panel.accent)
             .widgetURL(URL(string: "meeker://capture"))
         }
     }
+}
 
-    private func liveLevelBars(level: Double) -> some View {
-        let clamped = min(1.0, max(0.1, level))
-        let scales: [Double] = [0.45, 0.85, 1.0, 0.72, 0.5]
-        return HStack(spacing: 2) {
-            ForEach(0..<scales.count, id: \.self) { idx in
-                Capsule()
-                    .fill(WidgetPalette.amber)
-                    .frame(width: 2.5, height: max(4, CGFloat(clamped * scales[idx]) * 14))
+private struct CapturePanel: View {
+    let context: ActivityViewContext<MeekerCaptureAttributes>
+    private var state: MeekerCaptureAttributes.ContentState { context.state }
+    private var phase: CapturePhase { state.displayPhase }
+
+    var accent: Color {
+        phase.suspended ? .yellow : Color(red: 1, green: 0.63, blue: 0.32)
+    }
+
+    var symbol: some View {
+        Image(systemName: phase.suspended ? "pause.fill" : (state.isAnalyzing ? "sparkles" : "waveform"))
+            .foregroundStyle(accent).accessibilityLabel("Meeker, \(phase.title)")
+    }
+
+    var status: some View {
+        HStack(spacing: 6) {
+            symbol.accessibilityHidden(true)
+            Text(phase.title).font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .foregroundStyle(accent)
+    }
+
+    var clock: some View {
+        Group {
+            if let seconds = state.elapsedAtPause {
+                Text(Duration.seconds(seconds), format: .time(pattern: .minuteSecond))
+            } else {
+                Text(state.timerStart ?? context.attributes.startedAt, style: .timer)
+                    .multilineTextAlignment(.trailing)
             }
         }
-        .frame(height: 14)
+        .font(.system(.headline, design: .rounded, weight: .semibold).monospacedDigit())
+        .frame(width: 88, alignment: .trailing)
+        .lineLimit(1).minimumScaleFactor(0.75)
+        .foregroundStyle(.white)
+    }
+
+    var meter: some View {
+        let heights = [6.0, 12, 18, 10, 15, 8, 4]
+        return HStack(spacing: 2) {
+            ForEach(heights.indices, id: \.self) { index in
+                Capsule().fill(accent.gradient)
+                    .frame(width: 2, height: 3 + heights[index] * state.audioLevel)
+            }
+        }
+        .frame(height: 21)
         .accessibilityHidden(true)
+    }
+
+    private var message: String {
+        if phase == .interrupted { return "Open Meeker to check your audio." }
+        if phase == .paused { return "Resume when you’re ready." }
+        if !state.transcriptPreview.isEmpty { return state.transcriptPreview }
+        return phase.isMeeting ? "Recording meeting…" : "Listening for thoughts…"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(message)
+                .font(.subheadline).lineLimit(2).privacySensitive()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 12) {
+                if !phase.isMeeting {
+                    Label(state.wordCount == 1 ? "1 word" : "\(state.wordCount) words", systemImage: "text.alignleft")
+                }
+                Label(state.detectedActionsCount == 1 ? "1 action" : "\(state.detectedActionsCount) actions",
+                      systemImage: "bolt.fill")
+                Spacer(minLength: 0)
+                Link(destination: phase.destination) {
+                    Label(phase.isMeeting ? "Open" : "Stop", systemImage: phase.isMeeting ? "arrow.up.right" : "stop.fill")
+                        .padding(.horizontal, 13).padding(.vertical, 8)
+                        .foregroundStyle(.black)
+                        .background(accent, in: Capsule())
+                }
+                .accessibilityLabel(phase.isMeeting ? "Open meeting" : "Stop voice recording")
+            }
+            .font(.caption.weight(.semibold).monospacedDigit())
+            .foregroundStyle(.white.opacity(0.82))
+            .lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .foregroundStyle(.white)
     }
 }
