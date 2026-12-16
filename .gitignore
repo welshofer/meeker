@@ -21,3 +21,5 @@ ios/Meeker/Resources/GoogleService-Info.plist
 *service-account*.json
 .DS_Store
 *.log
+macos/.build/
+macos/.swiftpm/
