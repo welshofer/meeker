@@ -176,6 +176,7 @@ struct ProjectConversationView: View {
             Text(turn.prompt)
                 .padding(14)
                 .background(MeekerTheme.amber.opacity(0.11), in: RoundedRectangle(cornerRadius: 20))
+                .draggable(turn.prompt)
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.leading, 36)
             HStack(alignment: .top, spacing: 10) {
@@ -185,7 +186,7 @@ struct ProjectConversationView: View {
                     switch turn.result {
                     case let .matches(text):
                         Text("Local project search").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                        Text(text).lineSpacing(3).textSelection(.enabled)
+                        Text(text).lineSpacing(3).textSelection(.enabled).draggable(text)
                         Button("View sources") { onNavigate(.sources) }
                     case let .format(kind):
                         Label(kind.projectLabel, systemImage: kind.iconName).font(.headline)
@@ -266,11 +267,15 @@ struct ProjectConversationView: View {
                     Button(action: send) {
                         Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 44, height: 46)
                     }
+                    .keyboardShortcut(.return, modifiers: .command)
                     .accessibilityLabel("Send")
                 }
             }
             .padding(4)
             .modifier(ComposerSurface())
+            .modifier(DraftDropTarget(draft: $session.draft, enabled: !startingMic && !speech.isRecording) {
+                focused = true
+            })
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
     }

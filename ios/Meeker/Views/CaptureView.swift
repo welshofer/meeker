@@ -3,6 +3,32 @@ import QuickLook
 import SwiftUI
 import UIKit
 
+struct DraftDropTarget: ViewModifier {
+    @Binding var draft: String
+    let enabled: Bool
+    let focus: () -> Void
+    @State private var targeted = false
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .overlay {
+                if targeted && enabled {
+                    RoundedRectangle(cornerRadius: 25)
+                        .strokeBorder(MeekerTheme.amber, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                        .allowsHitTesting(false)
+                }
+            }
+            .dropDestination(for: DraftInsertion.self) { items, _ in
+                guard enabled, let next = DraftInsertion.appending(items, to: draft) else { return false }
+                draft = next
+                focus()
+                MeekerHaptics.lightTap()
+                return true
+            } isTargeted: { targeted = $0 }
+    }
+}
+
 struct CaptureView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
@@ -110,6 +136,7 @@ struct CaptureView: View {
                 Image(systemName: "square.and.pencil").font(.title3)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
+            .keyboardShortcut("n", modifiers: .command)
             .accessibilityLabel("New conversation")
             .disabled(busy || model.pendingRetryAudioURL != nil)
             Spacer()
@@ -130,6 +157,7 @@ struct CaptureView: View {
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .disabled(recording)
+            .keyboardShortcut(",", modifiers: .command)
             .accessibilityLabel("Account and settings")
             .accessibilityIdentifier("capture.settings")
         }
@@ -255,6 +283,9 @@ struct CaptureView: View {
             }
             .buttonStyle(.plain)
             .modifier(ComposerSurface())
+            .modifier(DraftDropTarget(draft: $model.captureDraft, enabled: !busy) {
+                editorFocused = true
+            })
             Button {
                 editorFocused = false
                 if draft.isEmpty {
@@ -273,6 +304,7 @@ struct CaptureView: View {
             }
             .disabled(busy)
             .accessibilityLabel(draft.isEmpty ? "Talk live" : "Send message")
+            .keyboardShortcut(draft.isEmpty ? nil : KeyboardShortcut(.return, modifiers: .command))
             .accessibilityIdentifier("capture.send")
         }
     }
@@ -313,7 +345,9 @@ struct CaptureView: View {
                                 }
                                 .disabled(busy)
                                 .buttonStyle(.plain)
-                                .accessibilityHint("Edit transcript")
+                                .draggable(exchange.text)
+                                .accessibilityIdentifier("capture.message.\(exchange.id)")
+                                .accessibilityHint("Edit transcript. Drag to reuse this message.")
                             }
                         }
                         HStack(alignment: exchange.items.isEmpty ? .top : .center, spacing: 9) {

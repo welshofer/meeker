@@ -166,6 +166,25 @@ final class ConversationTests: XCTestCase {
         add(attachment)
     }
 
+    func testDragMessageIntoDraft() {
+        let message = "Remind me to call Maya tomorrow."
+        send(message)
+        XCTAssertTrue(app.buttons["Add reminder"].firstMatch.waitForExistence(timeout: 10))
+        let field = app.descendants(matching: .any)["capture.composer"].firstMatch
+        field.tap()
+        field.typeText("Also")
+        let source = app.buttons["capture.message.0"]
+        XCTAssertTrue(source.waitForExistence(timeout: 6))
+        XCTAssertTrue(source.wait(for: \.isEnabled, toEqual: true, timeout: 6))
+        source.press(forDuration: 1, thenDragTo: app.buttons["Add to conversation"])
+        let appended = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Also\n" + message),
+                                                  object: field)
+        XCTAssertEqual(XCTWaiter.wait(for: [appended], timeout: 8), .completed)
+        XCTAssertTrue(app.buttons["Add reminder"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["capture.message.1"].exists)
+        snapshot("Reused message")
+    }
+
     func testInlineDecisions() {
         send("Remind me to call Maya tomorrow, book a dive today at 2pm, and research kelp recovery.")
         let add = app.buttons["Add reminder"].firstMatch
