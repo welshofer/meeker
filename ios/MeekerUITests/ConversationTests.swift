@@ -293,6 +293,25 @@ final class ConversationTests: XCTestCase {
         XCTAssertFalse(app.buttons["Add reminder"].exists)
     }
 
+    func testFindSettingsByFeature() {
+        let settings = app.buttons["capture.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 12))
+        settings.tap()
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        snapshot("Settings overview")
+        field.tap()
+        field.typeText("morningz")
+        XCTAssertTrue(app.descendants(matching: .any)["settings.noResults"].firstMatch.waitForExistence(timeout: 5))
+        field.typeText(XCUIKeyboardKey.delete.rawValue)
+        let notifications = app.buttons["Notifications"].firstMatch
+        XCTAssertTrue(notifications.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Apple apps"].exists)
+        notifications.tap()
+        XCTAssertTrue(app.navigationBars["Notifications"].waitForExistence(timeout: 6))
+        snapshot("Morning brief settings")
+    }
+
     func testAccountAndDestinations() {
         let profile = app.buttons["capture.settings"]
         XCTAssertTrue(profile.waitForExistence(timeout: 10))

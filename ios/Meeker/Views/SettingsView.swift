@@ -39,6 +39,42 @@ private enum SettingsPage: String, CaseIterable {
     case storage = "Sync & storage"
     case advanced = "Advanced"
 
+    var tint: Color {
+        switch self {
+        case .account, .apple: .blue
+        case .automation: .orange
+        case .voice, .notifications: .red
+        case .studio: .indigo
+        case .brand: .purple
+        case .widgets: .teal
+        case .privacy: .blue
+        case .storage, .advanced: .gray
+        }
+    }
+
+    var keywords: String {
+        switch self {
+        case .account: "google sign in out identity keychain"
+        case .automation: "approval manual consent auto actions"
+        case .apple: "calendar reminders lists events"
+        case .voice: "language microphone speech transcript speaker"
+        case .studio: "research format theme video slides document audio"
+        case .brand: "logo color typography"
+        case .notifications: "morning brief alerts jobs push schedule"
+        case .widgets: "home lock screen shortcuts live activities"
+        case .privacy: "permissions camera microphone speech"
+        case .storage: "backup export import restore data"
+        case .advanced: "server developer diagnostics google configuration"
+        }
+    }
+
+    func matches(_ search: String) -> Bool {
+        let terms = rawValue + " " + keywords
+        return search.split(whereSeparator: \.isWhitespace).allSatisfy {
+            terms.localizedStandardContains(String($0))
+        }
+    }
+
     var icon: String {
         switch self {
         case .account: "person.crop.circle"
@@ -60,25 +96,62 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var model: MeekerAppModel
 
+    @State private var search = ""
+
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func destinations(_ pages: [SettingsPage]) -> some View {
+        ForEach(pages, id: \.self) { page in
+            NavigationLink(value: page) {
+                Label {
+                    Text(page.rawValue)
+                } icon: {
+                    Image(systemName: page.icon)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(page.tint.gradient, in: RoundedRectangle(cornerRadius: 7))
+                        .accessibilityHidden(true)
+                }
+                .padding(.vertical, 3)
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                NavigationLink(value: SettingsPage.account) {
-                    SettingsProfile(model: model)
-                        .padding(.vertical, 14)
-                }
-                ForEach(SettingsPage.allCases.filter { $0 != .account && $0 != .advanced }, id: \.self) { page in
-                    NavigationLink(value: page) {
-                        Label(page.rawValue, systemImage: page.icon)
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .padding(.vertical, 5)
+                if query.isEmpty {
+                    Section {
+                        NavigationLink(value: SettingsPage.account) {
+                            SettingsProfile(model: model)
+                                .padding(.vertical, 8)
+                        }
+                    }
+                    Section("Everyday") {
+                        destinations([.automation, .apple, .voice, .notifications, .widgets])
+                    }
+                    Section("Creation") {
+                        destinations([.studio, .brand])
+                    }
+                    Section("Your data") {
+                        destinations([.privacy, .storage])
+                    }
+                } else {
+                    let results = SettingsPage.allCases.filter { $0.matches(query) }
+                    if results.isEmpty {
+                        ContentUnavailableView.search(text: query)
+                            .listRowBackground(Color.clear)
+                            .accessibilityIdentifier("settings.noResults")
+                    } else {
+                        destinations(results)
                     }
                 }
             }
-            .listStyle(.plain)
+            .listStyle(.insetGrouped)
             .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "Search settings")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -173,7 +246,7 @@ private struct SettingsDetail: View {
             case .advanced: advanced
             }
         }
-        .listStyle(.plain)
+        .listStyle(.insetGrouped)
         .environment(\.defaultMinListRowHeight, 52)
         .navigationTitle(page.rawValue)
         .navigationBarTitleDisplayMode(.inline)
