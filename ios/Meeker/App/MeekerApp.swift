@@ -19,21 +19,15 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
             let work = Task {
                 let state = SharedStore.shared.load()
                 let prefs = state.preferences
-                let headline = state.dailyBriefing?.headline
-                await MainActor.run {
-                    MeekerNotificationManager.shared.syncMorningBriefingSchedule(
-                        enabled: prefs.morningBriefingEnabled,
-                        hour: prefs.morningBriefingHour,
-                        minute: prefs.morningBriefingMinute,
-                        headline: headline
-                    )
-                }
-                refreshTask.setTaskCompleted(success: true)
+                let schedule = await MeekerNotificationManager.shared.syncMorningBriefingSchedule(
+                    enabled: prefs.morningBriefingEnabled,
+                    hour: prefs.morningBriefingHour,
+                    minute: prefs.morningBriefingMinute
+                )
+                await schedule.value
+                refreshTask.setTaskCompleted(success: !Task.isCancelled)
             }
-            refreshTask.expirationHandler = {
-                work.cancel()
-                refreshTask.setTaskCompleted(success: false)
-            }
+            refreshTask.expirationHandler = { work.cancel() }
         }
         Self.scheduleNextMorningBriefingRefresh()
         return true
