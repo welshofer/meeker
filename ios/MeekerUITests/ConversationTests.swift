@@ -12,7 +12,7 @@ final class TextPasteTests: XCTestCase {
     }
 
     private func paste(_ text: String, into field: XCUIElement, expected: String? = nil, focus: Bool = true) {
-        UIPasteboard.general.string = text
+        UIPasteboard.general.setItems([["public.utf8-plain-text": Data(text.utf8)]], options: [.localOnly: true])
         XCTAssertTrue(field.waitForExistence(timeout: 8))
         if focus { field.tap() }
         let paste = app.descendants(matching: .any)["editing.paste"].firstMatch
@@ -40,10 +40,9 @@ final class TextPasteTests: XCTestCase {
         let field = app.descendants(matching: .any)["capture.composer"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 8))
         field.tap()
-        field.typeText("Call Maya")
-        field.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
-            .withOffset(CGVector(dx: 13, dy: 0)).doubleTap()
-        paste("Meet", into: field, expected: "Meet Maya", focus: false)
+        field.typeText("Read 2026")
+        field.typeKey(.leftArrow, modifierFlags: [.option, .shift])
+        paste("2027", into: field, expected: "Read 2027", focus: false)
     }
 
     func testPastePreservesTypedDraft() {
