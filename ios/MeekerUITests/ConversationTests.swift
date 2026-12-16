@@ -11,13 +11,15 @@ final class TextPasteTests: XCTestCase {
         app.launch()
     }
 
-    private func paste(_ text: String, into field: XCUIElement, expected: String? = nil, focus: Bool = true) {
+    private func paste(_ text: String, into field: XCUIElement, expected: String? = nil, focus: Bool = true,
+                       select: () -> Void = {}) {
         UIPasteboard.general.setItems([["public.utf8-plain-text": Data(text.utf8)]], options: [.localOnly: true])
         XCTAssertTrue(field.waitForExistence(timeout: 8))
         if focus { field.tap() }
         let paste = app.descendants(matching: .any)["editing.paste"].firstMatch
         XCTAssertTrue(paste.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(paste.wait(for: \.isEnabled, toEqual: true, timeout: 4))
+        select()
         paste.tap()
         let inserted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expected ?? text), object: field)
         XCTAssertEqual(XCTWaiter.wait(for: [inserted], timeout: 5), .completed, app.debugDescription)
@@ -40,9 +42,12 @@ final class TextPasteTests: XCTestCase {
         let field = app.descendants(matching: .any)["capture.composer"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 8))
         field.tap()
-        field.typeText("Read 2026")
-        field.typeKey(.leftArrow, modifierFlags: [.option, .shift])
-        paste("2027", into: field, expected: "Read 2027", focus: false)
+        field.typeText("Read notes")
+        paste("books", into: field, expected: "Read books", focus: false) {
+            field.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+                .withOffset(CGVector(dx: 63, dy: 0)).doubleTap()
+            XCTAssertTrue(app.menuItems["Copy"].firstMatch.waitForExistence(timeout: 4), app.debugDescription)
+        }
     }
 
     func testPastePreservesTypedDraft() {
