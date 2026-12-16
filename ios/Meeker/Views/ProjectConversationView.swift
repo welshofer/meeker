@@ -270,7 +270,7 @@ struct ProjectConversationView: View {
                 }
             }
             .padding(4)
-            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 25))
+            .modifier(ComposerSurface())
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
     }

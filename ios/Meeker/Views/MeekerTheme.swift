@@ -131,6 +131,53 @@ struct WorkspaceStyle: ViewModifier {
     }
 }
 
+/// Limit glass to the control layer. Keep a defined edge against white and
+/// black canvases when the user requests less transparency or more contrast.
+struct ComposerSurface: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 25, style: .continuous)
+        if opaque || contrast == .increased {
+            content
+                .background(Color(uiColor: .secondarySystemBackground), in: shape)
+                .overlay { shape.strokeBorder(.primary.opacity(0.35)).allowsHitTesting(false) }
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26, *) {
+                content.glassEffect(.regular, in: shape)
+            } else {
+                content.background(.regularMaterial, in: shape)
+            }
+            #else
+            content.background(.regularMaterial, in: shape)
+            #endif
+        }
+    }
+}
+
+struct CaptureActionSurface: ViewModifier {
+    @Environment(\.workspaceAccent) private var accent
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let icon = content.foregroundStyle(scheme == .dark ? Color.black : .white)
+        #if compiler(>=6.2)
+        if #available(iOS 26, *), !opaque, contrast == .standard {
+            icon.glassEffect(.regular.tint(accent.swatch).interactive(!reduceMotion), in: Circle())
+        } else {
+            icon.background(accent.swatch, in: Circle())
+        }
+        #else
+        icon.background(accent.swatch, in: Circle())
+        #endif
+    }
+}
+
 enum MeekerTheme {
     static let amber = Color(uiColor: UIColor { traits in
         traits[AccentTrait.self].color(dark: traits.userInterfaceStyle == .dark)

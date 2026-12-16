@@ -345,6 +345,7 @@ private struct ConversationRow: View {
 }
 
 private struct MemoryComposer: View {
+    @Environment(\.colorScheme) private var scheme
     @Binding var text: String
     let busy: Bool
     var followUp = false
@@ -367,12 +368,12 @@ private struct MemoryComposer: View {
             Button(action: submit) {
                 Group {
                     if busy {
-                        ProgressView().tint(.white)
+                        ProgressView().tint(scheme == .dark ? .black : .white)
                     } else {
                         Image(systemName: "arrow.right").font(.headline)
                     }
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(scheme == .dark ? Color.black : .white)
                 .frame(width: 34, height: 34)
                 .background(MeekerTheme.amber, in: Circle())
                 .frame(width: 44, height: 44)
@@ -383,7 +384,7 @@ private struct MemoryComposer: View {
         }
         .padding(.leading, 12).padding(.trailing, 5)
         .padding(.vertical, 6)
-        .background(MeekerTheme.field, in: Capsule())
+        .modifier(ComposerSurface())
     }
 }
 
