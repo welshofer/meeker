@@ -77,6 +77,36 @@ final class ProjectsTests: XCTestCase {
         app.navigationBars["Audio"].buttons["Cancel"].tap()
     }
 
+    func testStudyCards() {
+        openKelpProject()
+        let entry = app.buttons["study.open"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 6))
+        entry.tap()
+        let reveal = app.buttons["study.reveal"]
+        let answer = app.staticTexts["study.answer"]
+        let again = app.buttons["study.again"]
+        XCTAssertTrue(reveal.waitForExistence(timeout: 5))
+        XCTAssertFalse(answer.exists)
+        XCTAssertFalse(again.exists)
+        reveal.tap()
+        XCTAssertTrue(again.waitForExistence(timeout: 5))
+        XCTAssertEqual(answer.label, "The north site recovered first.")
+        again.tap()
+        let retry = app.buttons["study.retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        retry.tap()
+        XCTAssertTrue(reveal.waitForExistence(timeout: 5))
+        XCTAssertFalse(answer.exists)
+        reveal.tap()
+        app.buttons["study.gotIt"].tap()
+        XCTAssertTrue(app.buttons["study.restart"].waitForExistence(timeout: 5))
+        XCTAssertFalse(retry.exists)
+        app.buttons["study.restart"].tap()
+        XCTAssertTrue(reveal.waitForExistence(timeout: 5))
+        app.navigationBars["Study cards"].buttons["Done"].tap()
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+    }
+
     func testProjectQuestionAndStudio() {
         openKelpProject()
 
