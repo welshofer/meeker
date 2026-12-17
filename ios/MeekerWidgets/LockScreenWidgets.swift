@@ -34,6 +34,7 @@ private struct LockScreenWidgetView: View {
             }
             .gaugeStyle(.accessoryCircularCapacity)
             .accessibilityLabel("Meeker Voice Capture, \(entry.snapshot.openTasksCount) open tasks, \(entry.snapshot.overdueTasksCount) overdue")
+            .privacySensitive()
             .widgetURL(URL(string: "meeker://capture?autostart=true"))
 
         case .accessoryRectangular:
@@ -52,15 +53,15 @@ private struct LockScreenWidgetView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                if let evt = entry.snapshot.nextEvent {
-                    Text(evt.title).privacySensitive()
+                if let event = entry.schedule.first {
+                    Text(event.item.title).privacySensitive()
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
-                    if let label = evt.formattedScheduleLabel {
-                        Text(label)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+                    Text(WidgetTiming.schedule(event, at: entry.date))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .privacySensitive()
                 } else if let task = entry.snapshot.topTasks.first {
                     Text(task.title).privacySensitive()
                         .font(.caption.weight(.semibold))
@@ -71,12 +72,14 @@ private struct LockScreenWidgetView: View {
                 }
             }
             .accessibilityElement(children: .combine)
+            .privacySensitive()
             .widgetURL((entry.snapshot.nextEvent ?? entry.snapshot.topTasks.first)?.todayWidgetLink ?? URL(string: "meeker://capture?autostart=true"))
 
         default:
             if entry.snapshot.overdueTasksCount > 0 {
                 Label("Meeker · \(entry.snapshot.overdueTasksCount) overdue · \(entry.snapshot.openTasksCount) open", systemImage: "exclamationmark.circle.fill")
                     .accessibilityLabel("Meeker: \(entry.snapshot.overdueTasksCount) overdue tasks, \(entry.snapshot.openTasksCount) open")
+                    .privacySensitive()
                     .widgetURL(URL(string: "meeker://today?bucket=tasks"))
             } else if let evt = entry.snapshot.nextEvent {
                 Label("\(evt.title) · \(entry.snapshot.openTasksCount) tasks", systemImage: "sparkles")
