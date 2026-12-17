@@ -18,9 +18,7 @@ final class ProjectsTests: XCTestCase {
     }
 
     private func openKelpProject() {
-        let projects = app.tabBars.buttons["Projects"]
-        XCTAssertTrue(projects.waitForExistence(timeout: 10))
-        projects.tap()
+        app.tapMeekerTab("Projects")
 
         let row = app.buttons.matching(NSPredicate(
             format: "label CONTAINS %@ AND NOT (label BEGINSWITH %@)", "Kelp recovery", "Actions for"
