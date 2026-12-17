@@ -19,6 +19,10 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
             Self.scheduleNextMorningBriefingRefresh()
             let work = Task { @MainActor in
                 let state = SharedStore.shared.load()
+                guard !state.isReadOnlySnapshot else {
+                    refreshTask.setTaskCompleted(success: false)
+                    return
+                }
                 let prefs = state.preferences
                 let schedule = MeekerNotificationManager.shared.syncMorningBriefingSchedule(
                     enabled: prefs.morningBriefingEnabled,
@@ -72,7 +76,29 @@ struct MeekerApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup { workspace }
+    }
+
+    @ViewBuilder private var workspace: some View {
+        if model.storageUnavailable {
+            ContentUnavailableView {
+                Label("Can’t open Meeker", systemImage: "externaldrive.badge.exclamationmark")
+            } description: {
+                Text("Your conversations are unavailable. Unlock your device or check available storage, then try again.")
+                    .foregroundStyle(Color.primary.opacity(0.78))
+                    .frame(maxWidth: 420)
+            } actions: {
+                Button { model.openWorkspace() } label: {
+                    Label("Try again", systemImage: "arrow.clockwise")
+                        .font(.headline)
+                        .foregroundStyle(MeekerTheme.onAccent)
+                }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("storage.retry")
+            }
+            .modifier(WorkspaceStyle())
+        } else {
             ZStack(alignment: .bottom) {
                 TabView(selection: tabSelection) {
                     CaptureView(model: model)

@@ -21,6 +21,10 @@ public final class SharedStore: @unchecked Sendable {
         public var hasSeededDemo: Bool
         public var pendingMutations: [PendingCloudMutation]
         public var stateVersion: Int
+
+        /// A failed transaction can return the last readable local content for display.
+        /// Never use this transient, token-free snapshot to replace a live session.
+        public fileprivate(set) var isReadOnlySnapshot = false
         public var lastLocalMutationAtISO: String?
         public var lastWidgetCloudFetchISO: String?
 
@@ -107,20 +111,23 @@ public final class SharedStore: @unchecked Sendable {
         self.decoder = JSONDecoder()
     }
 
-    /// Acquires both an intra-process NSLock and a POSIX `flock()` on the App Group lockfile so
-    /// the main iOS app, WidgetKit timelines, and App Intents never suffer lost-update races.
-    private func withCrossProcessLock<T>(_ body: () -> T) -> T {
+    static func retryInterrupted(_ operation: () -> Int32) -> Int32 {
+        var result: Int32
+        repeat { result = operation() } while result == -1 && errno == EINTR
+        return result
+    }
+
+    // Even a load can migrate credentials and rewrite JSON. Only the fallback
+    // below may read without the cross-process lock.
+    private func withCrossProcessLock(_ body: () -> PersistedState) -> PersistedState {
         lock.lock()
         defer { lock.unlock() }
-        let fd = open(lockFileURL.path, O_CREAT | O_RDWR, 0o600)
-        if fd >= 0 {
-            _ = flock(fd, LOCK_EX)
-            defer {
-                _ = flock(fd, LOCK_UN)
-                close(fd)
-            }
-            return body()
-        }
+        let path = lockFileURL.path
+        let fd = Self.retryInterrupted { open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600) }
+        guard fd >= 0 else { return readOnlySnapshot() }
+        defer { close(fd) }
+        guard Self.retryInterrupted({ flock(fd, LOCK_EX) }) == 0 else { return readOnlySnapshot() }
+        defer { _ = flock(fd, LOCK_UN) }
         return body()
     }
 
@@ -134,19 +141,27 @@ public final class SharedStore: @unchecked Sendable {
     public func mutate(_ transform: (inout PersistedState) -> Void) -> PersistedState {
         withCrossProcessLock {
             var state = readLocked()
-            let wasSignedOut = state.cloudSettings.explicitlySignedOut
+            guard !state.isReadOnlySnapshot else { return state }
+            let previous = state.cloudSettings
+            let wasSignedOut = previous.explicitlySignedOut
             transform(&state)
             state.stateVersion += 1
             let signedOut = state.cloudSettings.explicitlySignedOut
             if signedOut { state.cloudSettings.clearLocalTokens() }
-            if (signedOut && !wasSignedOut) || (wasSignedOut && state.credentialNamespace == nil) {
+            // The new file can outlive an interrupted Keychain update. A direct
+            // account switch must never look up the previous account's slots.
+            let hadIdentity = previous.userId != "sandbox_user" || previous.firebaseIdToken != nil
+                || previous.firebaseRefreshToken != nil || previous.googleAccessToken != nil
+                || previous.googleRefreshToken != nil
+            let switching = !wasSignedOut && hadIdentity && previous.userId != state.cloudSettings.userId
+            if switching || (signedOut && !wasSignedOut) || (wasSignedOut && state.credentialNamespace == nil) {
                 let oldSlots = [TokenAccount.firebaseIdToken, TokenAccount.firebaseRefreshToken,
                                 TokenAccount.googleAccessToken, TokenAccount.googleRefreshToken].map(state.slot)
                 state.credentialNamespace = UUID()
-                writeLocked(state)
+                guard writeLocked(state) else { return readOnlySnapshot() }
                 for slot in oldSlots { tokenStore.delete(account: slot) }
             } else {
-                writeLocked(state)
+                guard writeLocked(state) else { return readOnlySnapshot() }
             }
             return state
         }
@@ -154,7 +169,8 @@ public final class SharedStore: @unchecked Sendable {
 
     public func seedStarterDataIfNeeded() -> PersistedState {
         let existing = load()
-        guard !existing.hasSeededDemo && existing.actionItems.isEmpty && existing.sessions.isEmpty else {
+        guard !existing.isReadOnlySnapshot, !existing.hasSeededDemo,
+              existing.actionItems.isEmpty, existing.sessions.isEmpty else {
             return existing
         }
         return mutate { state in
@@ -240,7 +256,7 @@ public final class SharedStore: @unchecked Sendable {
     @discardableResult
     public func toggleTaskCompletion(itemId: String) -> ActionItem? {
         var updated: ActionItem?
-        mutate { state in
+        let result = mutate { state in
             guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
             var item = state.actionItems[idx]
             if item.status == .completed {
@@ -255,13 +271,13 @@ public final class SharedStore: @unchecked Sendable {
             updated = item
             Self.pruneDailyBriefing(in: &state, removedTitle: item.status == .completed ? item.title : nil)
         }
-        return updated
+        return result.isReadOnlySnapshot ? nil : updated
     }
 
     @discardableResult
     public func approveActionLocally(itemId: String, externalId: String? = nil) -> ActionItem? {
         var updated: ActionItem?
-        mutate { state in
+        let result = mutate { state in
             guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
             var item = state.actionItems[idx]
             switch item.kind {
@@ -278,13 +294,13 @@ public final class SharedStore: @unchecked Sendable {
             updated = item
             Self.pruneDailyBriefing(in: &state)
         }
-        return updated
+        return result.isReadOnlySnapshot ? nil : updated
     }
 
     @discardableResult
     public func dismissActionLocally(itemId: String) -> ActionItem? {
         var updated: ActionItem?
-        mutate { state in
+        let result = mutate { state in
             guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
             let removedTitle = state.actionItems[idx].title
             let nowISO = DateFormatting.isoString()
@@ -295,14 +311,14 @@ public final class SharedStore: @unchecked Sendable {
             updated = state.actionItems[idx]
             Self.pruneDailyBriefing(in: &state, removedTitle: removedTitle)
         }
-        return updated
+        return result.isReadOnlySnapshot ? nil : updated
     }
 
     @discardableResult
     public func snoozeTask(itemId: String, byDays days: Int = 1, referenceDate: Date = Date()) -> ActionItem? {
         var updated: ActionItem?
         let cal = Calendar.current
-        mutate { state in
+        let result = mutate { state in
             guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
             var item = state.actionItems[idx]
             let due = ReminderDeadline(item.dueDate, referenceDate: referenceDate, calendar: cal)
@@ -315,7 +331,7 @@ public final class SharedStore: @unchecked Sendable {
             updated = item
             Self.pruneDailyBriefing(in: &state, referenceDate: referenceDate)
         }
-        return updated
+        return result.isReadOnlySnapshot ? nil : updated
     }
 
     /// Reconciles `state.dailyBriefing` in place against current `state.actionItems` so dismissed,
@@ -446,7 +462,7 @@ public final class SharedStore: @unchecked Sendable {
     @discardableResult
     public func togglePin(itemId: String) -> ActionItem? {
         var updated: ActionItem?
-        mutate { state in
+        let result = mutate { state in
             guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
             var item = state.actionItems[idx]
             let nowISO = DateFormatting.isoString()
@@ -456,28 +472,22 @@ public final class SharedStore: @unchecked Sendable {
             state.lastLocalMutationAtISO = nowISO
             updated = item
         }
-        return updated
+        return result.isReadOnlySnapshot ? nil : updated
     }
 
     @discardableResult
     public func cycleAutonomyMode() -> AutonomyMode {
-        var nextMode: AutonomyMode = .consent
         mutate { state in
-            nextMode = state.preferences.autonomyMode.next
-            state.preferences.autonomyMode = nextMode
+            state.preferences.autonomyMode = state.preferences.autonomyMode.next
             state.preferences.updatedAt = DateFormatting.isoString()
-        }
-        return nextMode
+        }.preferences.autonomyMode
     }
 
     @discardableResult
     public func cycleWidgetFilter() -> WidgetFilterMode {
-        var nextFilter: WidgetFilterMode = .today
         mutate { state in
-            nextFilter = state.widgetFilter.next
-            state.widgetFilter = nextFilter
-        }
-        return nextFilter
+            state.widgetFilter = state.widgetFilter.next
+        }.widgetFilter
     }
 
     // MARK: - Widget Snapshot Builder
@@ -583,14 +593,31 @@ public final class SharedStore: @unchecked Sendable {
         )
     }
 
-    private func readLocked() -> PersistedState {
-        var state: PersistedState
-        if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? decoder.decode(PersistedState.self, from: data) {
-            state = decoded
-        } else {
-            state = PersistedState()
+    private func decodeSnapshot() -> PersistedState {
+        do {
+            let data = try Data(contentsOf: fileURL)
+            // Preserve existing corrupt-JSON recovery while distinguishing a
+            // file that cannot be opened from an empty first launch.
+            return (try? decoder.decode(PersistedState.self, from: data)) ?? PersistedState()
+        } catch CocoaError.fileReadNoSuchFile {
+            return PersistedState()
+        } catch {
+            var unavailable = PersistedState()
+            unavailable.isReadOnlySnapshot = true
+            return unavailable
         }
+    }
+
+    private func readOnlySnapshot() -> PersistedState {
+        var state = decodeSnapshot()
+        state.isReadOnlySnapshot = true
+        state.cloudSettings.clearLocalTokens()
+        return state
+    }
+
+    private func readLocked() -> PersistedState {
+        var state = decodeSnapshot()
+        guard !state.isReadOnlySnapshot else { return state }
 
         // Migrate any legacy plaintext tokens found on disk into secure Keychain storage
         // and immediately rewrite the scrubbed JSON so secrets never remain in cleartext.
@@ -638,26 +665,30 @@ public final class SharedStore: @unchecked Sendable {
         return state
     }
 
-    private func writeLocked(_ state: PersistedState) {
-        if state.cloudSettings.explicitlySignedOut {
-            writeScrubbedJSONLocked(state)
-            return
-        }
+    private func writeLocked(_ state: PersistedState) -> Bool {
+        guard writeScrubbedJSONLocked(state) else { return false }
+        guard !state.cloudSettings.explicitlySignedOut else { return true }
         tokenStore.write(state.cloudSettings.firebaseIdToken, account: state.slot(TokenAccount.firebaseIdToken))
         tokenStore.write(state.cloudSettings.firebaseRefreshToken, account: state.slot(TokenAccount.firebaseRefreshToken))
         tokenStore.write(state.cloudSettings.googleAccessToken, account: state.slot(TokenAccount.googleAccessToken))
         tokenStore.write(state.cloudSettings.googleRefreshToken, account: state.slot(TokenAccount.googleRefreshToken))
-        writeScrubbedJSONLocked(state)
+        return true
     }
 
-    private func writeScrubbedJSONLocked(_ state: PersistedState) {
+    @discardableResult
+    private func writeScrubbedJSONLocked(_ state: PersistedState) -> Bool {
         var scrubbed = state
         scrubbed.cloudSettings.clearLocalTokens()
-        guard let data = try? encoder.encode(scrubbed) else { return }
-        #if os(iOS)
-        try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        #else
-        try? data.write(to: fileURL, options: [.atomic])
-        #endif
+        do {
+            let data = try encoder.encode(scrubbed)
+            #if os(iOS)
+            try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            #else
+            try data.write(to: fileURL, options: [.atomic])
+            #endif
+            return true
+        } catch {
+            return false
+        }
     }
 }

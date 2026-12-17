@@ -409,6 +409,53 @@ final class ConversationTests: XCTestCase {
         XCTAssertTrue(app.segmentedControls.buttons["System"].isSelected)
     }
 
+    func testStorageRecovery() {
+        app.terminate()
+        app.launchArguments = ["--ui-testing", "--unavailable-at-launch"]
+        app.launch()
+        let retry = app.buttons["storage.retry"].firstMatch
+        let field = app.descendants(matching: .any)["capture.composer"].firstMatch
+        XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        XCTAssertFalse(field.exists)
+        snapshot("Storage recovery")
+        retry.tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        XCTAssertFalse(retry.exists)
+    }
+
+    private func signOutFromFixture(blocked: Bool) {
+        app.terminate()
+        app.launchArguments = ["--ui-testing", "--storage-account-fixture", "--open-url", "meeker://settings"]
+        if blocked { app.launchArguments.append("--unavailable-at-sign-out") }
+        app.launch()
+        let account = app.buttons["settings.profile"].firstMatch
+        XCTAssertTrue(account.waitForExistence(timeout: 10))
+        account.tap()
+        let signOut = app.buttons["Sign out"].firstMatch
+        XCTAssertTrue(signOut.waitForExistence(timeout: 8))
+        signOut.tap()
+        let confirm = app.buttons["This device only"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 6))
+        confirm.tap()
+    }
+
+    func testFailedSignOutKeepsCurrentAccount() {
+        signOutFromFixture(blocked: true)
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 8))
+        XCTAssertTrue(alert.staticTexts["Couldn’t sign out"].firstMatch.exists)
+        snapshot("Account retained")
+        alert.buttons["OK"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Sign out"].firstMatch.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["fixture@example.invalid"].firstMatch.exists)
+    }
+
+    func testSignOutAfterSaving() {
+        signOutFromFixture(blocked: false)
+        XCTAssertTrue(app.buttons["Sign in with Google"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["Sign out"].firstMatch.exists)
+    }
+
     func testFindSettingsByFeature() {
         let settings = app.buttons["capture.settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 12))

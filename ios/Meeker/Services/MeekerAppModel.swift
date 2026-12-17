@@ -132,6 +132,7 @@ final class MeekerAppModel {
     let isUITest = false
     #endif
     private let store: SharedStore
+    private(set) var storageUnavailable = true
     private let wpCache = WhitePaperAssetCache.shared
     private let persistQueue = DispatchQueue(label: "com.meeker.persist", qos: .utility)
     private let initializedAt = Date()
@@ -200,9 +201,17 @@ final class MeekerAppModel {
 
     init() {
         #if DEBUG
+        var fixtureLock: URL?
         if isUITest {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             store = SharedStore(directoryURL: dir, tokenStore: InMemoryTokenBackend())
+            let target = dir.appendingPathComponent("meeker-state-v1.lock")
+            if ProcessInfo.processInfo.arguments.contains("--unavailable-at-launch") {
+                try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+                fixtureLock = target
+            } else if ProcessInfo.processInfo.arguments.contains("--unavailable-at-sign-out") {
+                fixtureLock = target
+            }
         } else {
             store = .shared
         }
@@ -221,8 +230,23 @@ final class MeekerAppModel {
             }
             self.recentOpenedArtifactIds = cleaned
         }
+        openWorkspace()
+        #if DEBUG
+        // Only this launch's unique temporary UI test directory can reach this fixture.
+        if let fixtureLock {
+            try? FileManager.default.removeItem(at: fixtureLock)
+            if ProcessInfo.processInfo.arguments.contains("--unavailable-at-sign-out") {
+                try? FileManager.default.createDirectory(at: fixtureLock, withIntermediateDirectories: false)
+            }
+        }
+        #endif
+    }
+
+    func openWorkspace() {
+        guard storageUnavailable else { return }
+        let initial: SharedStore.PersistedState
         if isUITest {
-            applyState(store.mutate { state in
+            initial = store.mutate { state in
                 if ProcessInfo.processInfo.arguments.contains("--project-fixture") {
                     state.actionItems = [ActionItem(
                         id: "fixture-kelp", sessionId: "fixture", kind: .searchQuery,
@@ -231,13 +255,23 @@ final class MeekerAppModel {
                         sources: [GroundingSource(uri: "https://example.org/kelp", title: "Site survey")]
                     )]
                 }
+                if ProcessInfo.processInfo.arguments.contains("--storage-account-fixture") {
+                    state.cloudSettings = CloudSettings(userId: "fixture", firebaseRefreshToken: "test",
+                        googleAccessToken: "test")
+                    state.cloudSettings.userEmail = "fixture@example.invalid"
+                }
                 state.preferences.syncAppleCalendar = false
                 state.preferences.syncAppleReminders = false
                 state.cloudSettings.serverURL = ""
                 state.hasSeededDemo = true
-            })
+            }
         } else {
-            applyState(store.seedStarterDataIfNeeded())
+            initial = store.seedStarterDataIfNeeded()
+        }
+        guard !initial.isReadOnlySnapshot else { return }
+        applyState(initial)
+        storageUnavailable = false
+        if !isUITest {
             migrateLocalhostServerURLIfNeeded()
             loadBundledFirebasePlistDefaults()
         }
@@ -456,7 +490,7 @@ final class MeekerAppModel {
             let diskState = storeRef.load()
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if diskState.stateVersion > self.lastAppliedStoreVersion {
+                if !diskState.isReadOnlySnapshot, diskState.stateVersion > self.lastAppliedStoreVersion {
                     let sameAccount = diskState.cloudSettings.userId == self.cloudSettings.userId
                         && diskState.cloudSettings.suppressAutoCloudIdentityRestore == self.cloudSettings.suppressAutoCloudIdentityRestore
                     if !sameAccount { self.accountSession.invalidate() }
@@ -881,6 +915,7 @@ final class MeekerAppModel {
         let pendingSnap = pendingMutations
         let nowISO = markLocalMutation ? DateFormatting.isoString() : nil
         let storeRef = store
+        let revision = localWriteRevision
 
         if synchronous {
             // Finish queued snapshots before the final background checkpoint.
@@ -895,6 +930,10 @@ final class MeekerAppModel {
                 if let nowISO {
                     state.lastLocalMutationAtISO = nowISO
                 }
+            }
+            guard !persisted.isReadOnlySnapshot else {
+                showToast("Couldn’t save changes on this device. Please try again.")
+                return
             }
             lastAppliedStoreVersion = max(lastAppliedStoreVersion, persisted.stateVersion)
         } else {
@@ -911,8 +950,15 @@ final class MeekerAppModel {
                     }
                 }
                 let version = persisted.stateVersion
+                let failed = persisted.isReadOnlySnapshot
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    guard !failed else {
+                        if self.localWriteRevision == revision {
+                            self.showToast("Couldn’t save changes on this device. Please try again.")
+                        }
+                        return
+                    }
                     self.lastAppliedStoreVersion = max(self.lastAppliedStoreVersion, version)
                 }
             }
@@ -9714,7 +9760,36 @@ final class MeekerAppModel {
         }
     }
 
-    func signOutGoogle(clearICloudSync: Bool = false) {
+    func signOutGoogle(clearICloudSync: Bool = false) -> Bool {
+        var signedOut = cloudSettings
+        signedOut.googleAccessToken = nil
+        signedOut.googleRefreshToken = nil
+        signedOut.googleTokenExpiresAtISO = nil
+        signedOut.firebaseIdToken = nil
+        signedOut.firebaseRefreshToken = nil
+        signedOut.firebaseTokenExpiresAtISO = nil
+        signedOut.userId = "sandbox_user"
+        signedOut.userEmail = nil
+        signedOut.userDisplayName = nil
+        signedOut.userPicture = nil
+        signedOut.sandboxMode = true
+        signedOut.suppressAutoCloudIdentityRestore = true
+
+        // Finish queued saves, then commit before clearing the live identity
+        // or removing credentials from other devices.
+        persistQueue.sync {}
+        let result = store.mutate { state in
+            state.sessions = []
+            state.actionItems = []
+            state.preferences = preferences
+            state.cloudSettings = signedOut
+            state.dailyBriefing = nil
+            state.pendingMutations = []
+            state.lastLocalMutationAtISO = DateFormatting.isoString()
+        }
+        guard !result.isReadOnlySnapshot else { return false }
+        localWriteRevision += 1
+        lastAppliedStoreVersion = max(lastAppliedStoreVersion, result.stateVersion)
         accountSession.invalidate()
         projectChats.reset()
         for write in pendingActionWrites.values { write.task.cancel() }
@@ -9724,16 +9799,8 @@ final class MeekerAppModel {
         if clearICloudSync {
             ICloudKeychainIdentitySync.shared.delete()
         }
-        cloudSettings.googleAccessToken = nil
-        cloudSettings.googleRefreshToken = nil
-        cloudSettings.googleTokenExpiresAtISO = nil
-        cloudSettings.firebaseIdToken = nil
-        cloudSettings.firebaseRefreshToken = nil
-        cloudSettings.firebaseTokenExpiresAtISO = nil
-        cloudSettings.userId = "sandbox_user"
-        cloudSettings.userEmail = nil
-        cloudSettings.userDisplayName = nil
-        cloudSettings.userPicture = nil
+        cloudSettings = signedOut
+        activeFocusSession = nil
         clearCurrentCapture()
         dismissUndoClearBanner()
         captureDraft = ""
@@ -9745,8 +9812,6 @@ final class MeekerAppModel {
         memoryQuery = ""
         deepLinkedResearchItem = nil
         requestedProjectID = nil
-        cloudSettings.sandboxMode = true
-        cloudSettings.suppressAutoCloudIdentityRestore = true
         iCloudIdentityRestored = false
         dismissedGuestSyncBanner = false
         stopLiveSyncStream()
@@ -9777,9 +9842,9 @@ final class MeekerAppModel {
         try? FileManager.default.removeItem(at: videoMediaDirectoryURL())
         try? FileManager.default.removeItem(at: videoThumbnailDirectoryURL())
         dailyBriefing = nil
-        // Drain prior snapshots and commit the signed-out state before returning.
-        persistAndReloadWidgets(markLocalMutation: true, synchronous: true)
+        scheduleWidgetTimelineReload()
         showToast(clearICloudSync ? "Signed out across all synced devices." : "Signed out on this device.")
+        return true
     }
 
     func updatePreferences(_ mutatePrefs: (inout UserPreferences) -> Void) {
@@ -9806,7 +9871,7 @@ final class MeekerAppModel {
             proofResult: proofResult,
             compaction: compaction
         )
-        speech.stopRecording()
+        if speech.isRecording { speech.stopRecording() }
         LiveActivityManager.shared.end()
         debounceTask?.cancel()
         activePipelineTask?.cancel()
