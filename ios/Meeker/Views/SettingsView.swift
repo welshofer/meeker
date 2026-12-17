@@ -39,6 +39,59 @@ private enum SettingsPage: String, CaseIterable {
     case storage = "Sync & storage"
     case advanced = "Advanced"
 
+    var tint: Color {
+        switch self {
+        case .account, .apple: .blue
+        case .automation: .orange
+        case .voice, .notifications: .red
+        case .studio: .indigo
+        case .brand: .purple
+        case .widgets: .teal
+        case .privacy: .blue
+        case .storage, .advanced: .gray
+        }
+    }
+
+    // Search only the controls we offer, never account details or user content.
+    var summary: String {
+        switch self {
+        case .account: "Google sign-in and account sync"
+        case .automation: "Manual, consent and automatic actions"
+        case .apple: "Calendar sync and Reminders lists"
+        case .voice: "Voice, thinking, speakers and haptics"
+        case .studio: "Reports, themes, slides and video"
+        case .brand: "Logo, colors and typography"
+        case .notifications: "Morning brief and completion alerts"
+        case .widgets: "Home Screen, Lock Screen and shortcuts"
+        case .privacy: "Live Activity transcripts and permissions"
+        case .storage: "Retry sync, clear PDF cache and export backup"
+        case .advanced: "Cloud connection and pipeline events"
+        }
+    }
+
+    var keywords: String {
+        switch self {
+        case .account: "google sign in out identity keychain"
+        case .automation: "approval uncertain auto act"
+        case .apple: "access default events tasks"
+        case .voice: "identify vibration speech speaker"
+        case .studio: "research format style editorial voice captions poster orientation aspect documents infographic"
+        case .brand: "primary secondary fonts"
+        case .notifications: "briefing jobs push schedule reminder test"
+        case .widgets: "quick capture control center command"
+        case .privacy: "show transcript in live activities preview lock screen dynamic island camera microphone speech recognition"
+        case .storage: "json data files offline changes"
+        case .advanced: "server developer diagnostics google configuration logs"
+        }
+    }
+
+    func matches(_ search: String) -> Bool {
+        let terms = [rawValue, summary, keywords].joined(separator: " ")
+        return search.split(whereSeparator: \.isWhitespace).allSatisfy {
+            terms.localizedStandardContains(String($0))
+        }
+    }
+
     var icon: String {
         switch self {
         case .account: "person.crop.circle"
@@ -60,25 +113,72 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var model: MeekerAppModel
 
+    @State private var search = ""
+
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func destinations(_ pages: [SettingsPage]) -> some View {
+        ForEach(pages, id: \.self) { page in
+            NavigationLink(value: page) {
+                Label {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(page.rawValue)
+                        if !query.isEmpty {
+                            Text(page.summary)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } icon: {
+                    Image(systemName: page.icon)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(page.tint.gradient, in: RoundedRectangle(cornerRadius: 7))
+                        .accessibilityHidden(true)
+                }
+                .padding(.vertical, 3)
+            }
+            .accessibilityLabel(Text(page.rawValue))
+            .accessibilityHint(Text(page.summary))
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                NavigationLink(value: SettingsPage.account) {
-                    SettingsProfile(model: model)
-                        .padding(.vertical, 14)
-                }
-                ForEach(SettingsPage.allCases.filter { $0 != .account && $0 != .advanced }, id: \.self) { page in
-                    NavigationLink(value: page) {
-                        Label(page.rawValue, systemImage: page.icon)
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .padding(.vertical, 5)
+                if query.isEmpty {
+                    Section {
+                        NavigationLink(value: SettingsPage.account) {
+                            SettingsProfile(model: model)
+                                .padding(.vertical, 8)
+                        }
+                    }
+                    Section("Everyday") {
+                        destinations([.automation, .apple, .voice, .notifications, .widgets])
+                    }
+                    Section("Creation") {
+                        destinations([.studio, .brand])
+                    }
+                    Section("Your data") {
+                        destinations([.privacy, .storage])
+                    }
+                } else {
+                    let results = SettingsPage.allCases.filter { $0.matches(query) }
+                    if results.isEmpty {
+                        ContentUnavailableView.search(text: query)
+                            .listRowBackground(Color.clear)
+                            .accessibilityIdentifier("settings.noResults")
+                    } else {
+                        destinations(results)
                     }
                 }
             }
-            .listStyle(.plain)
+            .listStyle(.insetGrouped)
             .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "Search settings")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -174,7 +274,7 @@ private struct SettingsDetail: View {
             case .advanced: advanced
             }
         }
-        .listStyle(.plain)
+        .listStyle(.insetGrouped)
         .environment(\.defaultMinListRowHeight, 52)
         .navigationTitle(page.rawValue)
         .navigationBarTitleDisplayMode(.inline)
