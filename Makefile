@@ -1,10 +1,10 @@
-.PHONY: help setup doctor cloud-install cloud-dev cloud-build cloud-check memory-bank deploy ios-gen ios-test ios-build check
+.PHONY: mac-build mac-test help setup doctor cloud-install cloud-dev cloud-build cloud-check memory-bank deploy ios-gen ios-test ios-build check
 
 .DEFAULT_GOAL := help
 
 help:
 	@echo "======================================================================"
-	@echo "                     MEEKER — iOS + CLOUD WORKFLOWS                   "
+	@echo "                    MEEKER — APPLE + CLOUD WORKFLOWS                  "
 	@echo "======================================================================"
 	@echo "Bootstrap & Diagnostics:"
 	@echo "  make setup          Copy missing local config templates (.env, Local.xcconfig, etc.)"
@@ -22,6 +22,10 @@ help:
 	@echo "  make ios-gen        Generate ios/Meeker.xcodeproj from ios/project.yml"
 	@echo "  make ios-test       Run MeekerCore Swift unit test suite"
 	@echo "  make ios-build      Compile Meeker app & MeekerWidgets extension (generic/platform=iOS)"
+	@echo ""
+	@echo "macOS:"
+	@echo "  make mac-build        Build the Meeker Archive reader app"
+	@echo "  make mac-test         Run the Mac archive tests"
 	@echo ""
 	@echo "All:"
 	@echo "  make check          Run cloud-check + cloud-build + ios-test + ios-build"
@@ -60,3 +64,9 @@ ios-build:
 	set -o pipefail && xcodebuild -project ios/Meeker.xcodeproj -scheme Meeker -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 
 check: cloud-check cloud-build ios-test ios-build
+
+mac-build:
+	bash macos/build.sh
+
+mac-test:
+	swift test --package-path macos --jobs 4
