@@ -107,6 +107,44 @@ final class ProjectsTests: XCTestCase {
         XCTAssertTrue(entry.waitForExistence(timeout: 5))
     }
 
+    func testShareStudyCard() {
+        openKelpProject()
+        let entry = app.buttons["study.open"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 6))
+        entry.tap()
+        let reveal = app.buttons["study.reveal"]
+        XCTAssertTrue(reveal.waitForExistence(timeout: 6))
+        let share = app.buttons["study.export"]
+        let toggle = app.switches["study.includeAnswer"]
+        let preview = app.images["study.preview"]
+        let done = app.navigationBars["Share card"].buttons["Done"]
+        let answer = "The north site recovered first."
+
+        share.tap()
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertTrue(preview.label.contains("Kelp recovery"))
+        XCTAssertFalse(preview.label.contains(answer))
+        XCTAssertFalse(toggle.exists)
+        done.tap()
+        reveal.tap()
+        XCTAssertTrue(app.buttons["study.again"].waitForExistence(timeout: 5))
+
+        share.tap()
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertFalse(preview.label.contains(answer))
+        let control = toggle.switches.firstMatch
+        (control.exists ? control : toggle).tap()
+        XCTAssertTrue(app.images.matching(NSPredicate(format: "label CONTAINS %@", answer))
+            .firstMatch.waitForExistence(timeout: 5))
+        done.tap()
+        share.tap()
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertFalse(preview.label.contains(answer))
+        XCTAssertEqual(toggle.value as? String, "0")
+        done.tap()
+        XCTAssertTrue(app.buttons["study.again"].waitForExistence(timeout: 5))
+    }
+
     func testProjectQuestionAndStudio() {
         openKelpProject()
 

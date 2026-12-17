@@ -1,6 +1,7 @@
 import MeekerCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Per-Artifact Visual Identity & Formatting Helpers
 
@@ -2615,6 +2616,7 @@ private struct ProjectStudySheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var focus: Focus?
     @State var session: ProjectStudySession
+    @State private var export: StudyShareRequest?
 
     private enum Focus { case prompt, answer, result }
 
@@ -2657,6 +2659,19 @@ private struct ProjectStudySheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
+                if let card = session.current {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            export = StudyShareRequest(card: card, canIncludeAnswer: session.revealed)
+                        } label: {
+                            Label("Share card", systemImage: "square.and.arrow.up")
+                        }
+                        .accessibilityIdentifier("study.export")
+                    }
+                }
+            }
+            .sheet(item: $export) { request in
+                StudyShareEditor(request: request)
             }
             .onChange(of: session.revealed) {
                 if session.revealed { focus = .answer }
@@ -2790,6 +2805,252 @@ private struct StudyActionStyle: ButtonStyle {
             .foregroundStyle(primary ? MeekerTheme.onAccent : Color.primary)
             .background(primary ? MeekerTheme.amber : MeekerTheme.field, in: RoundedRectangle(cornerRadius: 18))
             .opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
+private struct StudyShareRequest: Identifiable {
+    let id = UUID()
+    let card: ProjectStudyCard
+    let canIncludeAnswer: Bool
+}
+
+// Keep all project content except the finished pixels out of both transfer paths.
+private struct StudyPrint: Transferable {
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .png) { $0.data }
+            .suggestedFileName("Meeker Study Card.png")
+    }
+
+    @MainActor static func render(_ design: StudyDesign) -> Self? {
+        let renderer = ImageRenderer(content: StudyPoster(design: design)
+            .environment(\.dynamicTypeSize, .large)
+            .environment(\.colorScheme, .light))
+        renderer.isOpaque = true
+        renderer.scale = 3
+        // Long input can contain hundreds of line breaks. Measure before allocating a bitmap.
+        var fits = false
+        renderer.render { size, _ in
+            fits = size.width == 360 && size.height > 0 && size.height <= 1600
+        }
+        guard fits, let png = renderer.uiImage?.pngData() else { return nil }
+        return pixelsOnly(png)
+    }
+
+    // Use only our own generated bitmap. ImageIO adds EXIF (including orientation)
+    // even to a fresh canvas. Copy whole PNG chunks, keeping their CRCs and dropping
+    // metadata and any byte-offset tables that no longer describe the file.
+    private static func pixelsOnly(_ png: Data) -> Self? {
+        let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+        guard png.starts(with: signature) else { return nil }
+        let keep: Set<String> = ["IHDR", "PLTE", "tRNS", "sRGB", "iCCP", "gAMA", "cHRM", "cICP", "IDAT", "IEND"]
+        var result = Data(signature)
+        var index = png.startIndex + signature.count
+        while png.endIndex - index >= 12 {
+            let length = png[index..<(index + 4)].reduce(0) { $0 * 256 + Int($1) }
+            guard length <= png.endIndex - index - 12 else { return nil }
+            let type = String(decoding: png[(index + 4)..<(index + 8)], as: UTF8.self)
+            let next = index + 12 + length
+            if keep.contains(type) { result.append(contentsOf: png[index..<next]) }
+            if type == "IEND" { return Self(data: result) }
+            index = next
+        }
+        return nil
+    }
+}
+
+private struct StudyDesign: Hashable {
+    enum Palette: String, CaseIterable { case paper = "Paper", midnight = "Midnight" }
+
+    let palette: Palette
+    let category: String
+    let prompt: String
+    let answer: String?
+
+    init(card: ProjectStudyCard, includesAnswer: Bool, palette: Palette) {
+        self.palette = palette
+        category = card.source.rawValue
+        prompt = card.prompt
+        answer = includesAnswer ? card.answer : nil
+    }
+
+    var imageDescription: String {
+        [category, prompt, answer].compactMap { $0 }.joined(separator: "\n")
+    }
+}
+
+private struct StudyPoster: View {
+    let design: StudyDesign
+    private var dark: Bool { design.palette == .midnight }
+    private var paper: Color {
+        dark ? Color(red: 0.055, green: 0.10, blue: 0.19) : Color(red: 1, green: 0.965, blue: 0.88)
+    }
+    private var ink: Color {
+        dark ? Color(red: 1, green: 0.965, blue: 0.89) : Color(red: 0.15, green: 0.12, blue: 0.09)
+    }
+    private var accent: Color {
+        dark ? Color(red: 0.52, green: 0.9, blue: 0.84) : Color(red: 0.64, green: 0.22, blue: 0.07)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Circle().fill(accent).frame(width: 11, height: 11)
+                    Text("MEEKER").tracking(2)
+                    Spacer()
+                    Text(verbatim: design.category.uppercased()).tracking(1.5)
+                }
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .foregroundStyle(accent)
+                Rectangle().fill(accent).frame(height: 1).padding(.top, 16)
+
+                Spacer(minLength: 30)
+                Text(verbatim: design.prompt)
+                    .font(.system(size: 33, weight: .semibold, design: .serif))
+                    .fixedSize(horizontal: false, vertical: true)
+                if let answer = design.answer {
+                    Text("ANSWER")
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .tracking(2)
+                        .foregroundStyle(accent)
+                        .padding(.top, 24)
+                    Text(verbatim: answer)
+                        .font(.system(size: 19, weight: .medium))
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 8)
+                }
+                Spacer(minLength: 20)
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 30)
+            landscape
+        }
+        .foregroundStyle(ink)
+        .frame(width: 360)
+        .frame(minHeight: 450)
+        .background(paper)
+    }
+
+    private var landscape: some View {
+        Canvas { context, size in
+            let sun = Path(ellipseIn: CGRect(x: size.width - 116, y: 4, width: 72, height: 72))
+            context.fill(sun, with: .color(dark ? Color(red: 1, green: 0.75, blue: 0.44) : .orange))
+            for index in 0..<23 {
+                let depth = CGFloat(index)
+                let y = 49 + depth * 4.5
+                var wave = Path()
+                wave.move(to: CGPoint(x: -1, y: y))
+                wave.addCurve(
+                    to: CGPoint(x: size.width + 1, y: y + 4),
+                    control1: CGPoint(x: size.width * 0.36, y: y + 104 - depth * 4),
+                    control2: CGPoint(x: size.width * 0.68, y: y - 63 + depth * 5)
+                )
+                if index == 0 {
+                    var fill = wave
+                    fill.addLine(to: CGPoint(x: size.width + 1, y: size.height))
+                    fill.addLine(to: CGPoint(x: -1, y: size.height))
+                    fill.closeSubpath()
+                    context.fill(fill, with: .color(paper))
+                }
+                context.stroke(wave, with: .color(accent.opacity(0.86)), lineWidth: 1.15)
+            }
+        }
+        .frame(height: 132)
+    }
+}
+
+private struct StudyShareEditor: View {
+    let request: StudyShareRequest
+    @Environment(\.dismiss) private var dismiss
+    @State private var palette = StudyDesign.Palette.paper
+    @State private var includesAnswer = false
+    @State private var output: Output?
+    @State private var failed: StudyDesign?
+
+    private struct Output {
+        let design: StudyDesign
+        let file: StudyPrint
+        let image: UIImage
+
+        @MainActor init?(_ design: StudyDesign) {
+            guard let file = StudyPrint.render(design), let image = UIImage(data: file.data) else { return nil }
+            self.design = design
+            self.file = file
+            self.image = image
+        }
+    }
+
+    private var design: StudyDesign {
+        StudyDesign(card: request.card, includesAnswer: request.canIncludeAnswer && includesAnswer, palette: palette)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    Picker("Design", selection: $palette) {
+                        ForEach(StudyDesign.Palette.allCases, id: \.self) { style in
+                            Text(style.rawValue).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    if request.canIncludeAnswer {
+                        Toggle("Include answer", isOn: $includesAnswer)
+                            .accessibilityIdentifier("study.includeAnswer")
+                    }
+                    if let output, output.design == design {
+                        preview(output)
+                            .id(output.design)
+                    } else if failed == design {
+                        ContentUnavailableView("Can’t create this image", systemImage: "photo",
+                                               description: Text("The card may be too tall. Try a shorter card."))
+                    } else {
+                        ProgressView("Preparing image…")
+                    }
+                }
+                .frame(maxWidth: 420)
+                .padding(20)
+                .frame(maxWidth: .infinity)
+            }
+            .background(MeekerTheme.canvas)
+            .navigationTitle("Share card")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onChange(of: design, initial: true) { _, next in
+                output = Output(next)
+                failed = output == nil ? next : nil
+            }
+        }
+    }
+
+    private func preview(_ output: Output) -> some View {
+        let image = Image(uiImage: output.image)
+        return VStack(spacing: 16) {
+            image.resizable()
+                .scaledToFit()
+                .frame(maxWidth: 328)
+                .overlay { Rectangle().strokeBorder(Color.primary.opacity(0.16)) }
+                .accessibilityLabel(Text(verbatim: output.design.imageDescription))
+                .accessibilityIdentifier("study.preview")
+                .draggable(output.file)
+            Text("Check the text before sharing. You can also drag this image to another app.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            ShareLink(item: output.file, preview: SharePreview("Meeker Study Card", image: image)) {
+                Label("Share PNG", systemImage: "square.and.arrow.up")
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(StudyActionStyle())
+            .accessibilityIdentifier("study.sharePNG")
+        }
     }
 }
 
