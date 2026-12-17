@@ -173,7 +173,7 @@ final class MeekerAppModel {
     private var lastCloudSyncAt: Date?
     private var activeReminderRefresh: UUID?
     private var lastAppleRemindersRefreshAt: Date?
-    private var lastMirroredICloudFingerprint: String?
+    private var identityMirrorTask: Task<Void, Never>?
     private var pipelineGeneration: Int = 0
     private var pendingSince: Date?
     private var lastSentText = ""
@@ -1316,11 +1316,6 @@ final class MeekerAppModel {
               !cloudSettings.userId.isEmpty, cloudSettings.userId != "sandbox_user" else {
             return
         }
-        let fingerprint = "\(cloudSettings.userId)|\(fbRefresh)|\(cloudSettings.googleRefreshToken ?? "")|\(cloudSettings.userEmail ?? "")"
-        if lastMirroredICloudFingerprint == fingerprint {
-            return
-        }
-        lastMirroredICloudFingerprint = fingerprint
         let serverToSync: String? = {
             let trimmed = cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.hasPrefix("https://") else { return nil }
@@ -1334,12 +1329,16 @@ final class MeekerAppModel {
             googleRefreshToken: cloudSettings.googleRefreshToken,
             serverURL: serverToSync
         )
-        Task.detached(priority: .utility) {
+        identityMirrorTask?.cancel()
+        identityMirrorTask = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
             let existing = ICloudKeychainIdentitySync.shared.read()
             if existing?.userId == record.userId,
                existing?.firebaseRefreshToken == record.firebaseRefreshToken,
                existing?.googleRefreshToken == record.googleRefreshToken,
-               existing?.userEmail == record.userEmail {
+               existing?.userEmail == record.userEmail,
+               existing?.userDisplayName == record.userDisplayName,
+               existing?.serverURL == record.serverURL {
                 return
             }
             _ = ICloudKeychainIdentitySync.shared.write(record)
@@ -9665,6 +9664,8 @@ final class MeekerAppModel {
         projectChats.reset()
         for write in pendingActionWrites.values { write.task.cancel() }
         pendingActionWrites.removeAll()
+        identityMirrorTask?.cancel()
+        identityMirrorTask = nil
         if clearICloudSync {
             ICloudKeychainIdentitySync.shared.delete()
         }
