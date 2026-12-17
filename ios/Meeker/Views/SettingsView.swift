@@ -27,6 +27,7 @@ private struct SettingsBackup: Transferable {
 }
 
 private enum SettingsPage: String, CaseIterable {
+    case appearance = "Appearance"
     case account = "Account & sync"
     case automation = "Automation"
     case apple = "Apple apps"
@@ -41,6 +42,7 @@ private enum SettingsPage: String, CaseIterable {
 
     var tint: Color {
         switch self {
+        case .appearance: .indigo
         case .account, .apple: .blue
         case .automation: .orange
         case .voice, .notifications: .red
@@ -55,6 +57,7 @@ private enum SettingsPage: String, CaseIterable {
     // Search only the controls we offer, never account details or user content.
     var summary: String {
         switch self {
+        case .appearance: "Light and dark mode, accent and typeface"
         case .account: "Google sign-in and account sync"
         case .automation: "Manual, consent and automatic actions"
         case .apple: "Calendar sync and Reminders lists"
@@ -71,6 +74,7 @@ private enum SettingsPage: String, CaseIterable {
 
     var keywords: String {
         switch self {
+        case .appearance: "theme system color font typography rounded serif amber ocean pine iris rose graphite"
         case .account: "google sign in out identity keychain"
         case .automation: "approval uncertain auto act"
         case .apple: "access default events tasks"
@@ -94,6 +98,7 @@ private enum SettingsPage: String, CaseIterable {
 
     var icon: String {
         switch self {
+        case .appearance: "circle.lefthalf.filled"
         case .account: "person.crop.circle"
         case .automation: "bolt"
         case .apple: "square.on.square"
@@ -156,7 +161,7 @@ struct SettingsView: View {
                         }
                     }
                     Section("Everyday") {
-                        destinations([.automation, .apple, .voice, .notifications, .widgets])
+                        destinations([.appearance, .automation, .apple, .voice, .notifications, .widgets])
                     }
                     Section("Creation") {
                         destinations([.studio, .brand])
@@ -189,7 +194,117 @@ struct SettingsView: View {
             }
         }
         .presentationDragIndicator(.visible)
-        .tint(MeekerTheme.amber)
+    }
+}
+
+private struct AppearanceSettings: View {
+    @AppStorage("meeker.appearance") private var appearance = WorkspaceAppearance.system
+    @AppStorage("meeker.accent") private var accent = WorkspaceAccent.amber
+    @AppStorage("meeker.type") private var type = WorkspaceType.system
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    private var schemePicker: some View {
+        Picker("Appearance", selection: $appearance) {
+            ForEach(WorkspaceAppearance.allCases, id: \.self) { choice in
+                Text(choice.rawValue.capitalized).tag(choice)
+            }
+        }
+    }
+
+    var body: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 7) {
+                Label("Today", systemImage: "calendar")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(accent.swatch)
+                Text("A morning walk").font(.title2.bold())
+                Text("Meet at the park before breakfast.").foregroundStyle(.secondary)
+            }
+            .fontDesign(type.design)
+            .padding(.vertical, 10)
+            .accessibilityElement(children: .combine)
+            .listRowBackground(LinearGradient(
+                colors: [Color(uiColor: .secondarySystemGroupedBackground), accent.swatch.opacity(0.12)],
+                startPoint: .leading, endPoint: .trailing
+            ))
+            if textSize.isAccessibilitySize {
+                schemePicker.pickerStyle(.menu)
+            } else {
+                schemePicker.pickerStyle(.segmented)
+            }
+        }
+
+        Section("Accent") {
+            let count = textSize.isAccessibilitySize ? 1 : 3
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: count)) {
+                ForEach(WorkspaceAccent.allCases, id: \.self) { choice in
+                    Button {
+                        accent = choice
+                    } label: {
+                        VStack(spacing: 6) {
+                            Circle().fill(choice.swatch.gradient)
+                                .frame(width: 36, height: 36)
+                                .overlay {
+                                    if accent == choice {
+                                        Image(systemName: "checkmark").font(.system(size: 17, weight: .bold))
+                                            .foregroundStyle(MeekerTheme.onAccent)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                            Text(choice.rawValue.capitalized).font(.caption).foregroundStyle(.primary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("accent." + choice.rawValue)
+                    .accessibilityAddTraits(accent == choice ? .isSelected : [])
+                }
+            }
+        }
+
+        Section("Typeface") {
+            ForEach(WorkspaceType.allCases, id: \.self) { choice in
+                Button {
+                    type = choice
+                } label: {
+                    HStack(spacing: 14) {
+                        if !textSize.isAccessibilitySize {
+                            Text("Aa")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(accent.swatch)
+                                .accessibilityHidden(true)
+                        }
+                        Text(choice.rawValue.capitalized)
+                        Spacer()
+                        if type == choice {
+                            Image(systemName: "checkmark")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(accent.swatch)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    // Override the inherited workspace design for each specimen.
+                    .fontDesign(choice.design ?? .default)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("type." + choice.rawValue)
+                .accessibilityAddTraits(type == choice ? .isSelected : [])
+            }
+        }
+
+        Section {
+            Button("Reset appearance") {
+                appearance = .system
+                accent = .amber
+                type = .system
+            }
+        } footer: {
+            Text("These choices apply to Meeker on this device. Studio exports use their own themes.")
+        }
     }
 }
 
@@ -261,6 +376,7 @@ private struct SettingsDetail: View {
     var body: some View {
         List {
             switch page {
+            case .appearance: AppearanceSettings()
             case .account: account
             case .automation: automation
             case .apple: apple
@@ -285,6 +401,7 @@ private struct SettingsDetail: View {
                     dismiss()
                 } label: {
                     Text("Save").font(.headline).frame(maxWidth: .infinity, minHeight: 34)
+                        .foregroundStyle(MeekerTheme.onAccent)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(selectedLogoItem != nil)
@@ -377,6 +494,7 @@ private struct SettingsDetail: View {
                 }
                 .font(.headline)
                 .frame(maxWidth: .infinity, minHeight: 34)
+                .foregroundStyle(MeekerTheme.onAccent)
             }
             .buttonStyle(.borderedProminent)
             .disabled(model.isSigningInWithGoogle)
@@ -759,6 +877,7 @@ private struct SettingsDetail: View {
 
         Button(action: openSettings) {
             Text("Open iOS Settings").font(.headline).frame(maxWidth: .infinity, minHeight: 34)
+                .foregroundStyle(MeekerTheme.onAccent)
         }
         .buttonStyle(.borderedProminent)
     }
@@ -797,6 +916,7 @@ private struct SettingsDetail: View {
                 }
                 .font(.headline)
                 .frame(maxWidth: .infinity, minHeight: 34)
+                .foregroundStyle(MeekerTheme.onAccent)
             }
             .buttonStyle(.borderedProminent)
             .disabled(flushingQueue)
