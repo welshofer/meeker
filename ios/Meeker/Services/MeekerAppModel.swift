@@ -10842,8 +10842,7 @@ final class MeekerAppModel {
         MeekerNotificationManager.shared.syncMorningBriefingSchedule(
             enabled: preferences.morningBriefingEnabled,
             hour: preferences.morningBriefingHour,
-            minute: preferences.morningBriefingMinute,
-            headline: dailyBriefing?.headline
+            minute: preferences.morningBriefingMinute
         )
     }
 

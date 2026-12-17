@@ -75,6 +75,16 @@ final class DayPlanTests: XCTestCase {
         assertTodayOverview()
     }
 
+    func testMorningBriefLinkOpensBrief() {
+        launch(opening: "meeker://today?bucket=brief")
+        XCTAssertTrue(app.navigationBars["Morning brief"].waitForExistence(timeout: 10))
+    }
+
+    func testRemindersActionOpensReminders() {
+        launch(opening: "meeker://today?bucket=reminders")
+        XCTAssertTrue(app.buttons["Sort and filter reminders"].firstMatch.waitForExistence(timeout: 10))
+    }
+
     func testScheduleLinkOpensCalendar() {
         launch(opening: "meeker://today?bucket=schedule")
         XCTAssertTrue(app.buttons["Next day"].firstMatch.waitForExistence(timeout: 10))

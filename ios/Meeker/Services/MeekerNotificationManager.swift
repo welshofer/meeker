@@ -19,9 +19,10 @@ final class MeekerNotificationManager: NSObject {
     /// Cached APNs device token hex string (registered with Cloud Run `/api/devices/register`).
     private(set) var apnsDeviceTokenHex: String? = UserDefaults.standard.string(forKey: "meeker.apnsDeviceTokenHex")
 
-    private var onDeepLink: (@MainActor (URL) -> Void)?
+    private let navigation = NotificationNavigation()
     private var onDeviceTokenUpdated: (@MainActor (String) -> Void)?
     private var isConfigured = false
+    private let briefingSchedule = BriefingSchedule()
 
     private override init() {
         super.init()
@@ -31,10 +32,13 @@ final class MeekerNotificationManager: NSObject {
         onDeepLink: @escaping @MainActor (URL) -> Void,
         onDeviceTokenUpdated: (@MainActor (String) -> Void)? = nil
     ) {
-        self.onDeepLink = onDeepLink
+        navigation.bind(onDeepLink)
         if let onDeviceTokenUpdated {
             self.onDeviceTokenUpdated = onDeviceTokenUpdated
         }
+    }
+
+    func registerCategories() {
         guard !isConfigured else { return }
         isConfigured = true
         let center = UNUserNotificationCenter.current()
@@ -45,7 +49,17 @@ final class MeekerNotificationManager: NSObject {
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([videoCategory])
+        let briefingCategory = UNNotificationCategory(
+            identifier: BriefingAction.category,
+            actions: BriefingAction.allCases.map { action in
+                UNNotificationAction(identifier: action.rawValue, title: action.title, options: .foreground,
+                                     icon: UNNotificationActionIcon(systemImageName: action.symbol))
+            },
+            intentIdentifiers: [],
+            hiddenPreviewsBodyPlaceholder: "Morning brief",
+            options: []
+        )
+        center.setNotificationCategories([videoCategory, briefingCategory])
     }
 
     func registerForRemoteNotificationsIfAuthorized() async {
@@ -64,28 +78,28 @@ final class MeekerNotificationManager: NSObject {
 
     /// Schedules (or cancels) a repeating native iOS daily Morning Briefing notification at the user's
     /// chosen local hour/minute so briefings fire reliably even offline or without an APNs server key.
-    func syncMorningBriefingSchedule(
-        enabled: Bool,
-        hour: Int,
-        minute: Int,
-        headline: String? = nil
-    ) {
-        let center = UNUserNotificationCenter.current()
-        let identifier = "meeker-morning-briefing-daily"
-        center.removePendingNotificationRequests(withIdentifiers: [identifier])
-        guard enabled else { return }
-
-        Task {
-            let status = await authorizationStatus()
-            guard status == .authorized || status == .provisional || status == .ephemeral else { return }
+    @discardableResult
+    func syncMorningBriefingSchedule(enabled: Bool, hour: Int, minute: Int) -> Task<Bool, Never> {
+        briefingSchedule.replace {
+            let center = UNUserNotificationCenter.current()
+            let identifier = "meeker-morning-briefing-daily"
+            guard enabled else {
+                center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                return true
+            }
+            let status = await self.authorizationStatus()
+            guard !Task.isCancelled else { return false }
+            guard status == .authorized || status == .provisional || status == .ephemeral else {
+                center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                return true
+            }
 
             let content = UNMutableNotificationContent()
-            content.title = "Good Morning — Meeker Briefing"
-            let cleanHeadline = (headline ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            content.body = cleanHeadline.isEmpty
-                ? "Your schedule, priority tasks, and overdue reminders are ready to review."
-                : cleanHeadline
+            content.title = "Good morning"
+            // Repeating notifications can fire days after our last refresh.
+            content.body = "Check today’s schedule, priorities and reminders."
             content.sound = .default
+            content.categoryIdentifier = BriefingAction.category
             content.threadIdentifier = "meeker-morning-briefing"
             content.interruptionLevel = .active
             content.userInfo = [
@@ -97,7 +111,13 @@ final class MeekerNotificationManager: NSObject {
             comps.minute = max(0, min(59, minute))
             let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
             let req = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
-            try? await center.add(req)
+            // Reuse the identifier so an update replaces the prior request.
+            do {
+                try await center.add(req)
+                return true
+            } catch {
+                return false
+            }
         }
     }
 
@@ -109,6 +129,7 @@ final class MeekerNotificationManager: NSObject {
             content.title = title
             content.body = body
             content.sound = .default
+            content.categoryIdentifier = BriefingAction.category
             content.threadIdentifier = "meeker-morning-briefing"
             content.interruptionLevel = .active
             content.userInfo = ["deepLink": "meeker://today"]
@@ -304,10 +325,8 @@ final class MeekerNotificationManager: NSObject {
             if let categoryIdentifier, !categoryIdentifier.isEmpty {
                 content.categoryIdentifier = categoryIdentifier
             }
-            var info: [String: String] = [
-                "itemId": itemId,
-                "deepLink": "meeker://research?id=\(itemId)",
-            ]
+            var info = ["itemId": itemId]
+            info["deepLink"] = BriefingAction.researchDestination(id: itemId)?.absoluteString
             if let reportId, !reportId.isEmpty {
                 info["reportId"] = reportId
             }
@@ -339,11 +358,14 @@ extension MeekerNotificationManager: UNUserNotificationCenterDelegate {
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let userInfo = response.notification.request.content.userInfo
-        if let link = userInfo["deepLink"] as? String, let url = URL(string: link) {
-            await MainActor.run {
-                MeekerNotificationManager.shared.onDeepLink?(url)
-            }
+        let content = response.notification.request.content
+        let action = response.actionIdentifier
+        if let url = BriefingAction.destination(
+            category: content.categoryIdentifier,
+            action: action == UNNotificationDefaultActionIdentifier ? nil : action,
+            defaultLink: content.userInfo["deepLink"] as? String
+        ) {
+            await MeekerNotificationManager.shared.navigation.receive(url)
         }
     }
 }

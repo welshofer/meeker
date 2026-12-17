@@ -10,30 +10,29 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        MeekerNotificationManager.shared.registerCategories()
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.morningBriefingTaskId, using: nil) { task in
             guard let refreshTask = task as? BGAppRefreshTask else {
                 task.setTaskCompleted(success: false)
                 return
             }
             Self.scheduleNextMorningBriefingRefresh()
-            let work = Task {
+            let work = Task { @MainActor in
                 let state = SharedStore.shared.load()
                 let prefs = state.preferences
-                let headline = state.dailyBriefing?.headline
-                await MainActor.run {
-                    MeekerNotificationManager.shared.syncMorningBriefingSchedule(
-                        enabled: prefs.morningBriefingEnabled,
-                        hour: prefs.morningBriefingHour,
-                        minute: prefs.morningBriefingMinute,
-                        headline: headline
-                    )
+                let schedule = MeekerNotificationManager.shared.syncMorningBriefingSchedule(
+                    enabled: prefs.morningBriefingEnabled,
+                    hour: prefs.morningBriefingHour,
+                    minute: prefs.morningBriefingMinute
+                )
+                let success = await withTaskCancellationHandler {
+                    await schedule.value
+                } onCancel: {
+                    schedule.cancel()
                 }
-                refreshTask.setTaskCompleted(success: true)
+                refreshTask.setTaskCompleted(success: success && !Task.isCancelled)
             }
-            refreshTask.expirationHandler = {
-                work.cancel()
-                refreshTask.setTaskCompleted(success: false)
-            }
+            refreshTask.expirationHandler = { work.cancel() }
         }
         Self.scheduleNextMorningBriefingRefresh()
         return true
