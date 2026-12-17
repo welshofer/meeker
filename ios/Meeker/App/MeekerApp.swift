@@ -4,12 +4,17 @@ import SwiftUI
 import UIKit
 
 final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
+    static let switcherKey = "meeker.hideInAppSwitcher"
     static let morningBriefingTaskId = "com.meeker.morning-briefing"
 
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        for name in [UIScene.willDeactivateNotification, UIScene.didEnterBackgroundNotification,
+                     UIScene.didActivateNotification, UIScene.didDisconnectNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(updatePreview(_:)), name: name, object: nil)
+        }
         MeekerNotificationManager.shared.registerCategories()
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.morningBriefingTaskId, using: nil) { task in
             guard let refreshTask = task as? BGAppRefreshTask else {
@@ -52,11 +57,66 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
         // Non-fatal on Simulator or when Push entitlement isn't provisioned
     }
 
+    // UIKit can snapshot a scene as soon as it backgrounds. Cover its windows
+    // synchronously so a presented sheet cannot appear above the privacy view.
+    @objc private func updatePreview(_ notification: Notification) {
+        guard let scene = notification.object as? UIWindowScene else { return }
+        let leaving = notification.name == UIScene.willDeactivateNotification
+            || notification.name == UIScene.didEnterBackgroundNotification
+        let hide = leaving && (UserDefaults.standard.object(forKey: Self.switcherKey) as? Bool ?? true)
+        UIView.performWithoutAnimation {
+            for window in scene.windows {
+                let existing = window.subviews.first { $0 is SwitcherCover }
+                guard hide, window.windowLevel == .normal else {
+                    existing?.removeFromSuperview()
+                    continue
+                }
+                let cover = existing ?? SwitcherCover(frame: window.bounds)
+                if existing == nil { window.addSubview(cover) }
+                window.bringSubviewToFront(cover)
+                cover.frame = window.bounds
+                cover.layoutIfNeeded()
+            }
+        }
+    }
+
     static func scheduleNextMorningBriefingRefresh() {
         let req = BGAppRefreshTaskRequest(identifier: morningBriefingTaskId)
         req.earliestBeginDate = Date(timeIntervalSinceNow: 6 * 3600)
         try? BGTaskScheduler.shared.submit(req)
     }
+}
+
+private final class SwitcherCover: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        backgroundColor = UIColor(red: 17 / 255, green: 29 / 255, blue: 53 / 255, alpha: 1)
+        isUserInteractionEnabled = false
+        accessibilityElementsHidden = true
+
+        let style = UIImage.SymbolConfiguration(pointSize: 46, weight: .medium)
+        let waveform = UIImageView(image: UIImage(systemName: "waveform", withConfiguration: style))
+        waveform.tintColor = UIColor(red: 1, green: 0.65, blue: 0.33, alpha: 1)
+        let name = UILabel()
+        name.text = "Meeker"
+        name.font = .preferredFont(forTextStyle: .title1)
+        name.adjustsFontForContentSizeCategory = true
+        name.textColor = .white
+        let mark = UIStackView(arrangedSubviews: [waveform, name])
+        mark.axis = .vertical
+        mark.alignment = .center
+        mark.spacing = 12
+        mark.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(mark)
+        NSLayoutConstraint.activate([
+            mark.centerXAnchor.constraint(equalTo: centerXAnchor),
+            mark.centerYAnchor.constraint(equalTo: centerYAnchor),
+            mark.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
 }
 
 @main
