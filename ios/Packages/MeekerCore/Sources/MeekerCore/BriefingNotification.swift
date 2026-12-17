@@ -1,5 +1,28 @@
 import Foundation
 
+/// The system notification is deliberately anonymous. The request date and
+/// the fixed route are sufficient, even when the device is locked.
+public struct FocusFinishAlert: Equatable, Sendable {
+    public static let category = "MEEKER_FOCUS"
+    public static let identifier = "meeker-focus-finish"
+    public static let title = "Focus timer finished"
+    public static let body = "Open Meeker to wrap up or add five minutes."
+
+    public let deadline: Date
+
+    public init?(_ timer: FocusSessionState?, now: Date = .now) {
+        guard let timer, timer.alertEnabled, !timer.isPaused else { return nil }
+        let end = timer.startedAt.addingTimeInterval(Double(timer.totalDurationSeconds))
+        guard end > now else { return nil }
+        deadline = end
+    }
+
+    public func delay(at now: Date) -> TimeInterval? {
+        let remaining = deadline.timeIntervalSince(now)
+        return remaining > 0 ? max(1, remaining) : nil
+    }
+}
+
 /// Category shared with the briefing payload sent by the cloud service.
 public enum BriefingAction: String, CaseIterable, Sendable {
     public static let category = "MEEKER_BRIEFING"
@@ -34,6 +57,10 @@ public enum BriefingAction: String, CaseIterable, Sendable {
     }
 
     public static func destination(category: String, action: String?, defaultLink: String?) -> URL? {
+        if category == FocusFinishAlert.category {
+            guard action == nil, defaultLink == FocusActivityState.destination.absoluteString else { return nil }
+            return FocusActivityState.destination
+        }
         guard let action else {
             // The app also handles voice capture commands. A notification may
             // only navigate to destinations that our notification producers use.
@@ -78,16 +105,19 @@ public final class NotificationNavigation {
     }
 }
 
-/// Serialize writes to the single repeating request. A submitted system add
-/// may complete even after cancellation, so a later removal must wait for it.
+/// Use a separate queue for each notification identifier. A submitted system
+/// add can finish after cancellation, so removal must wait for it.
 @MainActor
 public final class BriefingSchedule {
     private var latest: Task<Bool, Never>?
 
     public init() {}
 
-    public func replace(_ operation: @escaping @MainActor () async -> Bool) -> Task<Bool, Never> {
-        guard !Task.isCancelled else { return Task { false } }
+    public func replace(
+        committed: Bool = false, _ operation: @escaping @MainActor () async -> Bool
+    ) -> Task<Bool, Never> {
+        // A saved timer change outlives the view or task that initiated it.
+        guard committed || !Task.isCancelled else { return Task { false } }
         let previous = latest
         previous?.cancel()
         let work = Task { @MainActor in

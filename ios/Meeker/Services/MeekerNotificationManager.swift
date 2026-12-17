@@ -23,6 +23,7 @@ final class MeekerNotificationManager: NSObject {
     private var onDeviceTokenUpdated: (@MainActor (String) -> Void)?
     private var isConfigured = false
     private let briefingSchedule = BriefingSchedule()
+    private let focusSchedule = BriefingSchedule()
 
     private override init() {
         super.init()
@@ -59,7 +60,11 @@ final class MeekerNotificationManager: NSObject {
             hiddenPreviewsBodyPlaceholder: "Morning brief",
             options: []
         )
-        center.setNotificationCategories([videoCategory, briefingCategory])
+        let focusCategory = UNNotificationCategory(
+            identifier: FocusFinishAlert.category, actions: [], intentIdentifiers: [],
+            hiddenPreviewsBodyPlaceholder: "Focus timer", options: []
+        )
+        center.setNotificationCategories([videoCategory, briefingCategory, focusCategory])
     }
 
     func registerForRemoteNotificationsIfAuthorized() async {
@@ -116,6 +121,44 @@ final class MeekerNotificationManager: NSObject {
                 try await center.add(req)
                 return true
             } catch {
+                return false
+            }
+        }
+    }
+
+    /// Permission is requested only by the bell button. Restoring a timer or
+    /// changing its clock must never produce a system permission prompt.
+    func syncFocusAlert(_ timer: FocusSessionState?, unavailable: @escaping @MainActor (String) -> Void) {
+        let alert = FocusFinishAlert(timer)
+        let enabled = timer?.alertEnabled == true && timer?.isFinished() == false
+        _ = focusSchedule.replace(committed: true) {
+            let center = UNUserNotificationCenter.current()
+            let identifier = FocusFinishAlert.identifier
+            center.removePendingNotificationRequests(withIdentifiers: [identifier])
+            if !enabled || alert != nil {
+                center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            }
+            guard enabled else { return true }
+            let status = await self.authorizationStatus()
+            guard !Task.isCancelled else { return false }
+            guard status == .authorized || status == .provisional || status == .ephemeral else {
+                unavailable("Finish alert unavailable. Allow notifications in Settings.")
+                return false
+            }
+            // A paused session remembers the choice without scheduling anything.
+            guard let delay = alert?.delay(at: .now) else { return true }
+            let content = UNMutableNotificationContent()
+            content.title = FocusFinishAlert.title
+            content.body = FocusFinishAlert.body
+            content.categoryIdentifier = FocusFinishAlert.category
+            content.userInfo = ["deepLink": FocusActivityState.destination.absoluteString]
+            content.sound = .default
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
+            do {
+                try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
+                return true
+            } catch {
+                if !Task.isCancelled { unavailable("Couldn’t set the finish alert. Turn it off and on to try again.") }
                 return false
             }
         }

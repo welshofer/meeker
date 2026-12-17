@@ -1411,6 +1411,65 @@ private struct FocusSessionView: View {
     let model: MeekerAppModel
     @Environment(\.dismiss) private var dismiss
     @State private var choosingDuration = false
+    @State private var needsPermission = false
+    @Environment(\.openURL) private var openURL
+
+    private func bell(_ session: FocusSessionState) -> some View {
+        let enabled = session.alertEnabled
+        let issue = model.focusAlertIssue
+        let icon = issue != nil ? "bell.badge" : enabled ? "bell.fill" : "bell.slash"
+        let title = issue != nil ? "Alert unavailable" : enabled ? "Alert on" : "Alert off"
+        return Button {
+            Task {
+                if !(await model.toggleFinishAlert(for: session.id)) { needsPermission = true }
+            }
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(enabled ? MeekerTheme.amber : Color.secondary)
+        .accessibilityLabel(enabled ? "Turn off finish alert" : "Notify when timer ends")
+        .accessibilityValue(title)
+        .accessibilityHint("Applies to this session only. Pausing holds the alert until you resume.")
+        .accessibilityIdentifier("focus.alert")
+        .disabled(model.requestingFocusAlert)
+    }
+
+    @ViewBuilder private func timing(_ session: FocusSessionState, date: Date, wide: Bool) -> some View {
+        let finished = session.isFinished(at: date)
+        let summary = Group {
+            if session.isPaused || finished {
+                Text("\(session.totalDurationSeconds / 60) min total")
+            } else {
+                let finish = session.startedAt.addingTimeInterval(TimeInterval(session.totalDurationSeconds))
+                Text("Ends at \(finish, style: .time)")
+            }
+        }
+        .font(wide ? .title3 : .body)
+        .foregroundStyle(.secondary)
+        if finished {
+            summary
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 14) {
+                    summary
+                    Divider().frame(height: 18)
+                    bell(session)
+                }
+                .fixedSize()
+                VStack(spacing: 0) {
+                    summary
+                    bell(session)
+                }
+            }
+            if let issue = model.focusAlertIssue {
+                Text(issue).font(.callout).multilineTextAlignment(.center)
+            }
+        }
+    }
 
     @ViewBuilder private func controls(_ session: FocusSessionState, date: Date) -> some View {
         if !session.isFinished(at: date) {
@@ -1434,16 +1493,7 @@ private struct FocusSessionView: View {
                 VStack(spacing: wide ? 28 : 18) {
                     FocusDial(session: session, date: date)
                         .frame(maxWidth: wide ? 430 : 290)
-                    Group {
-                        if session.isPaused || session.isFinished(at: date) {
-                            Text("\(session.totalDurationSeconds / 60) min total")
-                        } else {
-                            let finish = session.startedAt.addingTimeInterval(TimeInterval(session.totalDurationSeconds))
-                            Text("Ends at \(finish, style: .time)")
-                        }
-                    }
-                    .font(wide ? .title3 : .body)
-                    .foregroundStyle(.secondary)
+                    timing(session, date: date, wide: wide)
                     ViewThatFits(in: .horizontal) {
                         HStack { controls(session, date: date) }.fixedSize()
                         VStack { controls(session, date: date) }
@@ -1480,6 +1530,14 @@ private struct FocusSessionView: View {
             .scrollBounceBehavior(.basedOnSize)
         }
         .navigationTitle("Focus").navigationBarTitleDisplayMode(.inline)
+        .alert("Allow finish alerts", isPresented: $needsPermission) {
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Allow notifications for Meeker in Settings, then turn on the bell for this timer.")
+        }
         .toolbar {
             Button("Restart timer", systemImage: "timer") { choosingDuration = true }
                 .disabled(model.savingFocus || model.activeFocusSession == nil)
