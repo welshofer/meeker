@@ -153,4 +153,90 @@ struct ArchiveTests {
         #expect(archive.matching("Private").isEmpty)
         #expect(archive.matching("Undo").isEmpty)
     }
+
+    @MainActor @Test func searchShowsOnlyCurrentDisplayFieldsAndKeepsRelevantSelection() async throws {
+        var note = MeekerSession(id: "n", title: "Notebook", rawText: "superseded",
+                                 correctedText: "A café\nby the sea", updatedAt: "2026-12-16T09:00:00Z")
+        note.composerDraft = "Unsent"
+        note.captureAnswers = ["q": "Hidden"]
+        let titled = MeekerSession(id: "t", title: "Café", rawText: "Lunch", updatedAt: "2026-12-17T09:00:00Z")
+        let task = ActionItem(id: "a", sessionId: "n", kind: .task, title: "Send the brochure")
+        let hidden = ActionItem(id: "b", sessionId: "n", kind: .task, title: "Retired", status: .undone)
+        let bytes = try MeekerBackupCodec.encode(sessions: [note, titled], actionItems: [task, hidden], preferences: .init())
+        let url = try fixture(bytes)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let reader = ArchiveReader()
+        await reader.open(url).value
+        defer { reader.close() }
+        #expect(reader.results.map(\.id) == [1, 0])
+        reader.selection = 0
+        reader.search = "  CAFE\n"
+        await reader.searchTask?.value
+        #expect(reader.results.map(\.id) == [1, 0])
+        #expect(reader.selection == 0)
+        let first = try #require(reader.results.first)
+        let second = try #require(reader.results.last)
+        #expect(reader.match(for: first)?.source == .title)
+        let hint = try #require(reader.match(for: second))
+        #expect(hint.source == .note)
+        #expect(hint.excerpt.match == "café")
+        #expect(hint.excerpt.suffix == " by the sea")
+        reader.search = "brochure"
+        await reader.searchTask?.value
+        #expect(reader.results.map(\.id) == [0])
+        #expect(reader.match(for: second)?.source == .action)
+        #expect(reader.match(for: first) == nil)
+        for word in ["Unsent", "Hidden", "superseded", "Retired"] {
+            reader.search = word
+            await reader.searchTask?.value
+            #expect(reader.results.isEmpty && reader.selection == nil)
+        }
+        reader.search = "\n   "
+        #expect(!reader.hasQuery && reader.searchTask == nil)
+        #expect(reader.results.count == 2 && reader.selection == 1)
+        #expect(try Data(contentsOf: url) == bytes)
+    }
+
+    @MainActor @Test func rapidQueriesClearingReplacementAndCloseDiscardOldResults() async throws {
+        let first = try fixture(MeekerBackupCodec.encode(
+            sessions: [MeekerSession(rawText: "Harbor"), MeekerSession(rawText: "Orchard")],
+            actionItems: [], preferences: .init()))
+        let second = try fixture(MeekerBackupCodec.encode(
+            sessions: [MeekerSession(rawText: "Canyon")], actionItems: [], preferences: .init()))
+        defer { for url in [first, second] { try? FileManager.default.removeItem(at: url) } }
+        let reader = ArchiveReader()
+        await reader.open(first).value
+        reader.search = "Harbor"
+        let stale = reader.searchTask
+        for query in ["orch", "no match", "har", "Orchard"] { reader.search = query }
+        await reader.searchTask?.value
+        await stale?.value
+        #expect(reader.results.map(\.transcript) == ["Orchard"])
+        #expect(reader.selection == 1)
+        reader.search = "No"
+        let cleared = reader.searchTask
+        reader.search = ""
+        await cleared?.value
+        #expect(reader.results.count == 2 && reader.selection == 1)
+        reader.search = "Harbor"
+        let previous = reader.searchTask
+        await reader.open(second).value
+        await previous?.value
+        #expect(reader.results.map(\.transcript) == ["Canyon"])
+        #expect(reader.search.isEmpty && reader.searchTask == nil)
+        reader.search = "Canyon"
+        let last = reader.searchTask
+        reader.close()
+        await last?.value
+        #expect(reader.results.isEmpty && reader.archive == nil && reader.selection == nil)
+    }
+
+    @Test func boundedExcerptPreservesGraphemesAndMarksBothEdges() throws {
+        let word = String(repeating: "🌱", count: 60)
+        let hit = try #require(ArchiveMatch(word, in: String(repeating: "Å", count: 72) + word + " trailing", source: .note))
+        let part = hit.excerpt
+        #expect(part.prefix.first == "…" && part.prefix.count == 25)
+        #expect(part.match == String(repeating: "🌱", count: 44))
+        #expect(part.suffix == "…")
+    }
 }

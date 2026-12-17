@@ -45,8 +45,19 @@ struct ArchiveWindow: View {
     @State private var targeted = false
     @FocusState private var searching: Bool
 
-    private var results: [Archive.Entry] {
-        reader.archive?.matching(reader.search) ?? []
+    @ViewBuilder
+    private func matchHint(_ match: ArchiveMatch) -> some View {
+        let part = match.excerpt
+        let symbol = match.source == .action ? "checklist" : "text.alignleft"
+        let source = match.source == .action ? "Action" : "Transcript"
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: symbol).imageScale(.small).accessibilityHidden(true)
+            Text("\(part.prefix)\(Text(part.match).bold())\(part.suffix)")
+                .lineLimit(2)
+        }
+        .font(.callout)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(source) match. \(part.prefix)\(part.match)\(part.suffix)")
     }
 
     var body: some View {
@@ -79,11 +90,21 @@ struct ArchiveWindow: View {
     }
 
     private var browser: some View {
-        let rows = results
+        let rows = reader.results
+        let selected = reader.selection
         return NavigationSplitView {
             List(rows, selection: $reader.selection) { entry in
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(entry.title).font(.headline).lineLimit(2)
+                    let hit = reader.match(for: entry)
+                    if let hit, hit.source == .title {
+                        let part = hit.excerpt
+                        Text("\(part.prefix)\(Text(part.match).underline())\(part.suffix)")
+                            .font(.headline).lineLimit(2)
+                            .accessibilityLabel(entry.title)
+                    } else {
+                        Text(entry.title).font(.headline).lineLimit(2)
+                        if let hit { matchHint(hit) }
+                    }
                     HStack(spacing: 8) {
                         if let date = entry.date {
                             Text(date, format: .dateTime.month().day().year())
@@ -102,9 +123,15 @@ struct ArchiveWindow: View {
             .listStyle(.inset)
             .safeAreaInset(edge: .top, spacing: 0) {
                 HStack {
-                    Text(reader.search.isEmpty ? "Archive" : "Results").font(.headline)
-                    Spacer()
-                    Text(rows.count, format: .number).monospacedDigit().foregroundStyle(.secondary)
+                    if reader.searchTask != nil {
+                        Text("Searching…").font(.headline)
+                        Spacer()
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(reader.hasQuery ? "Results" : "Archive").font(.headline)
+                        Spacer()
+                        Text(rows.count, format: .number).monospacedDigit().foregroundStyle(.secondary)
+                    }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .background(.bar)
@@ -120,11 +147,13 @@ struct ArchiveWindow: View {
                 }
             }
         } detail: {
-            if let entry = rows.first(where: { $0.id == reader.selection }) {
+            if let entry = rows.first(where: { $0.id == selected }) {
                 TranscriptView(entry: entry)
                     .id(entry.id)
                     .id(reader.archive?.id)
-            } else if rows.isEmpty && !reader.search.isEmpty {
+            } else if reader.searchTask != nil {
+                ProgressView("Searching…")
+            } else if rows.isEmpty && reader.hasQuery {
                 ContentUnavailableView.search(text: reader.search)
             } else if rows.isEmpty {
                 ContentUnavailableView("Empty backup", systemImage: "tray",
@@ -135,9 +164,6 @@ struct ArchiveWindow: View {
         }
         .searchable(text: $reader.search, placement: .toolbar, prompt: "Search conversations and actions")
         .searchFocused($searching)
-        .onChange(of: reader.search) {
-            if !rows.contains(where: { $0.id == reader.selection }) { reader.selection = rows.first?.id }
-        }
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button("Open Backup", systemImage: "folder") { reader.chooseBackup() }
