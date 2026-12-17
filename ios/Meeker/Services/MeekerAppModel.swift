@@ -1095,7 +1095,11 @@ final class MeekerAppModel {
             FocusCheckpoint($0, accountID: account).restore(accountID: account, actions: actionItems)
         }
         guard saved.cloudSettings.userId == account else { return false }
+        let previousTiming = activeFocusSession.map(FocusActivityState.init)
         activeFocusSession = current
+        if previousTiming != current.map(FocusActivityState.init) {
+            WidgetCenter.shared.reloadTimelines(ofKind: FocusWidgetTimeline.kind)
+        }
         guard changed, current?.id == next?.id else {
             showToast("The reminder or timer has changed.")
             return false

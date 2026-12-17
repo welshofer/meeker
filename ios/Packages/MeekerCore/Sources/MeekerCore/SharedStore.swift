@@ -174,6 +174,14 @@ public final class SharedStore: @unchecked Sendable {
         return body()
     }
 
+    /// The pinned clock never needs to hydrate credentials, migrate a file,
+    /// seed an empty account or contact the server.
+    public func focusWidgetTiming() -> FocusActivityState? {
+        let state = withCrossProcessLock { decodeSnapshot() }
+        guard !state.isReadOnlySnapshot else { return nil }
+        return state.activeFocusSession.map(FocusActivityState.init)
+    }
+
     public func load() -> PersistedState {
         withCrossProcessLock {
             readLocked()
