@@ -197,8 +197,8 @@ struct CaptureView: View {
                 Text(start, style: .timer).monospacedDigit().foregroundStyle(.secondary)
             }
             Button(action: record) {
-                Image(systemName: "stop.fill").font(.title2).foregroundStyle(.white)
-                    .frame(width: 62, height: 62).background(MeekerTheme.amber, in: Circle())
+                Image(systemName: "stop.fill").font(.title2)
+                    .frame(width: 62, height: 62).modifier(CaptureActionSurface())
             }
             .accessibilityLabel("Stop recording")
             Button("Cancel", role: .cancel) { model.cancelCurrentRecording() }
@@ -254,7 +254,7 @@ struct CaptureView: View {
                 .disabled(busy || model.pendingRetryAudioURL != nil)
             }
             .buttonStyle(.plain)
-            .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 25))
+            .modifier(ComposerSurface(isFocused: editorFocused))
             Button {
                 editorFocused = false
                 if draft.isEmpty {
@@ -266,13 +266,16 @@ struct CaptureView: View {
                 }
             } label: {
                 Image(systemName: draft.isEmpty ? "waveform" : "arrow.up")
-                    .font(.title3.weight(.semibold)).foregroundStyle(.white)
-                    .frame(width: 48, height: 48).background(MeekerTheme.amber, in: Circle())
+                    .font(.title3.weight(.semibold))
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .frame(width: 48, height: 48)
+                    .modifier(CaptureActionSurface())
             }
             .disabled(busy)
             .accessibilityLabel(draft.isEmpty ? "Talk live" : "Send message")
             .accessibilityIdentifier("capture.send")
         }
+        .modifier(ComposerControls())
     }
 
     private func record() {
@@ -598,7 +601,8 @@ struct CaptureView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(MeekerTheme.amber, in: Capsule())
-                    .foregroundStyle(.white)
+                    .foregroundStyle(MeekerTheme.onAccent)
+                    .frame(minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Undo clear capture")
@@ -609,7 +613,7 @@ struct CaptureView: View {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
-                    .padding(6)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss undo banner")
@@ -903,7 +907,7 @@ private struct ApprovalPill: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.subheadline.weight(.medium))
             .padding(.horizontal, 14).padding(.vertical, 7)
-            .foregroundStyle(primary ? Color.white : Color.primary)
+            .foregroundStyle(primary ? MeekerTheme.onAccent : Color.primary)
             .background(primary ? MeekerTheme.amber : MeekerTheme.field, in: Capsule())
             .frame(minHeight: 44).contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.6 : 1)

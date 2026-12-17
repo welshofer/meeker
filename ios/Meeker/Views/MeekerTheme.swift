@@ -125,6 +125,95 @@ struct WorkspaceStyle: ViewModifier {
     }
 }
 
+/// Render adjacent controls together, keeping their shapes separate at rest.
+struct ComposerControls: ViewModifier {
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 6) { content }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+struct ComposerSurface: ViewModifier {
+    let isFocused: Bool
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var solid: Bool { opaque || contrast == .increased }
+    private let shape = RoundedRectangle(cornerRadius: 25, style: .continuous)
+
+    func body(content: Content) -> some View {
+        // Keep the field in the same structural position when an accessibility
+        // setting changes. Only the background, glass and stroke need to vary.
+        surface(content)
+            .overlay {
+                shape.strokeBorder(
+                    isFocused ? MeekerTheme.amber.opacity(solid ? 1 : 0.6) : Color.primary.opacity(solid ? 0.5 : 0),
+                    lineWidth: isFocused && solid ? 2 : 1
+                )
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+    }
+
+    @ViewBuilder private func surface(_ content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26, *) {
+            content
+                .background {
+                    if solid { shape.fill(Color(uiColor: .secondarySystemBackground)) }
+                }
+                .glassEffect(solid ? .identity : .regular, in: shape)
+        } else {
+            material(content)
+        }
+        #else
+        material(content)
+        #endif
+    }
+
+    private func material(_ content: Content) -> some View {
+        content.background {
+            if solid {
+                shape.fill(Color(uiColor: .secondarySystemBackground))
+            } else {
+                shape.fill(.regularMaterial)
+            }
+        }
+    }
+}
+
+struct CaptureActionSurface: ViewModifier {
+    @Environment(\.workspaceAccent) private var accent
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.isEnabled) private var enabled
+
+    func body(content: Content) -> some View {
+        let icon = content.foregroundStyle(MeekerTheme.onAccent)
+        #if compiler(>=6.2)
+        if #available(iOS 26, *) {
+            let solid = opaque || contrast == .increased
+            icon
+                .background { if solid { Circle().fill(accent.swatch) } }
+                .glassEffect(solid ? .identity : .regular.tint(accent.swatch).interactive(enabled && !reduceMotion),
+                             in: Circle())
+        } else {
+            icon.background(accent.swatch, in: Circle())
+        }
+        #else
+        icon.background(accent.swatch, in: Circle())
+        #endif
+    }
+}
+
 enum MeekerTheme {
     static let amber = Color(uiColor: UIColor { traits in
         traits[AccentTrait.self].color(for: traits)
@@ -374,6 +463,7 @@ private struct EditingPasteControl: ViewModifier {
                 }
                 .labelStyle(.iconOnly)
                 .buttonBorderShape(.circle)
+                .foregroundStyle(MeekerTheme.onAccent)
                 .accessibilityIdentifier("editing.paste")
             }
         }
