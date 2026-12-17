@@ -21,10 +21,6 @@ private extension MeekerSession {
     var archiveDate: Date { DateFormatting.parseISO(updatedAt) ?? .distantPast }
 }
 
-private extension ActionItem {
-    var awaitingResponse: Bool { status == .pending && !isAnyBackgroundJobActive }
-}
-
 struct MemoryView: View {
     @Bindable var model: MeekerAppModel
     @State private var path: [MemoryRoute] = []
@@ -40,8 +36,9 @@ struct MemoryView: View {
     private var filtering: Bool { focused == .search || !search.isEmpty || selectedTopic != nil }
 
     private var results: [MeekerSession] {
-        let byTopic = ActionSyncMerger.filterSessions(model.sessions, query: selectedTopic?.id ?? "")
-        return ActionSyncMerger.filterSessions(byTopic, query: search)
+        // filterSessions already requires every whitespace-delimited term.
+        let query = selectedTopic.map { "\($0.id) \(search)" } ?? search
+        return ActionSyncMerger.filterSessions(model.sessions, query: query)
     }
 
     private var days: [Date: [MeekerSession]] {
@@ -49,6 +46,7 @@ struct MemoryView: View {
     }
 
     var body: some View {
+        let waiting = model.memoryWaiting
         NavigationStack(path: $path) {
             List {
                 HStack {
@@ -94,7 +92,7 @@ struct MemoryView: View {
                             .listRowSeparator(.hidden)
                     } else {
                         sectionTitle("\(matches.count) conversation\(matches.count == 1 ? "" : "s")")
-                        rows(for: matches)
+                        rows(for: matches, waiting: waiting)
                     }
                 } else if model.sessions.isEmpty {
                     ContentUnavailableView("No conversations yet", systemImage: "bubble.left.and.bubble.right",
@@ -105,7 +103,7 @@ struct MemoryView: View {
                     let groups = days
                     ForEach(groups.keys.sorted(by: >), id: \.self) { day in
                         sectionTitle(dayTitle(day))
-                        rows(for: groups[day] ?? [])
+                        rows(for: groups[day] ?? [], waiting: waiting)
                     }
                     Button {
                         previewURL = weeklyDigest(model)
@@ -160,11 +158,10 @@ struct MemoryView: View {
         return date.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
     }
 
-    private func rows(for sessions: [MeekerSession]) -> some View {
+    private func rows(for sessions: [MeekerSession], waiting: MemoryWaitingIndex) -> some View {
         ForEach(sessions) { session in
             NavigationLink(value: MemoryRoute.conversation(session.id)) {
-                let waiting = model.itemsLinked(to: session).filter(\.awaitingResponse).count
-                ConversationRow(session: session, waiting: waiting, search: search)
+                ConversationRow(session: session, waiting: waiting.count(for: session), search: search)
             }
             .contextMenu {
                 if !session.isImportedSource {
@@ -231,7 +228,7 @@ struct MemoryView: View {
     }
 
     private var topicFilters: some View {
-        let topics = MemoryTopicExtractor.extractTopTopics(from: model.sessions, limit: 8)
+        let topics = model.memoryTopics
         return HStack {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
