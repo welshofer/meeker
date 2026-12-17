@@ -166,10 +166,12 @@ struct ArchiveWindow: View {
                 }
             }
         } detail: {
-            if let entry = rows.first(where: { $0.id == selected }) {
-                TranscriptView(entry: entry, reading: reading)
-                    .id(entry.id)
-                    .id(reader.archive?.id)
+            if let archiveID = reader.archive?.id, let entry = rows.first(where: { $0.id == selected }) {
+                TranscriptView(entry: entry, reading: reading, narration: reader.narration) {
+                    reader.toggleNarration(archiveID: archiveID, entryID: entry.id)
+                }
+                .id(entry.id)
+                .id(archiveID)
             } else if reader.searchTask != nil {
                 ProgressView("Searching…")
             } else if rows.isEmpty && reader.hasQuery {
@@ -237,6 +239,8 @@ struct ArchiveWindow: View {
 private struct TranscriptView: View {
     let entry: Archive.Entry
     let reading: ReadingPreferences
+    let narration: ReadAloud
+    let toggleReading: () -> Void
     @State private var previewingPDF = false
 
     var body: some View {
@@ -289,9 +293,17 @@ private struct TranscriptView: View {
             .frame(maxWidth: .infinity)
         }
         .background(reading.paper.background)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !entry.transcript.isEmpty {
+                ReadAloudBar(narration: narration, toggle: toggleReading)
+            }
+        }
         .sheet(isPresented: $previewingPDF) { ReadingCopySheet(entry: entry) }
         .toolbar {
-            Button("Preview PDF", systemImage: "doc.richtext") { previewingPDF = true }
+            Button("Preview PDF", systemImage: "doc.richtext") {
+                narration.stop()
+                previewingPDF = true
+            }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .help("Preview a PDF of this note and its actions (⇧⌘E)")
             if !entry.transcript.isEmpty {

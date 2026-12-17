@@ -175,7 +175,21 @@ private actor ArchiveLoader {
 final class ArchiveReader {
     private(set) var archive: Archive?
     private(set) var loading = false
-    var selection: Int?
+    let narration: ReadAloud
+    var selection: Int? {
+        didSet { if oldValue != selection { narration.stop() } }
+    }
+
+    init(narration: ReadAloud = ReadAloud()) {
+        self.narration = narration
+    }
+
+    func toggleNarration(archiveID: UUID, entryID: Int) {
+        guard archive?.id == archiveID, selection == entryID,
+              let entry = results.first(where: { $0.id == entryID }) else { return }
+        narration.toggle(entry.transcript)
+    }
+
     var search = "" {
         didSet {
             if oldValue != search { updateSearch() }
@@ -248,6 +262,7 @@ final class ArchiveReader {
             guard !Task.isCancelled else { return }
             switch result {
             case .success(let document):
+                self.narration.stop()
                 self.archive = document
                 self.resetSearch()
             case .failure(let issue):
@@ -257,6 +272,7 @@ final class ArchiveReader {
     }
 
     func close() {
+        narration.stop()
         request = UUID()
         worker?.cancel()
         worker = nil

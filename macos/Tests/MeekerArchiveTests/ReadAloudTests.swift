@@ -1,0 +1,128 @@
+import AVFoundation
+import Foundation
+import MeekerCore
+import Testing
+@testable import MeekerArchive
+
+@MainActor
+private final class SilentReader: ReadingEngine {
+    var plays: [String] = []
+    var speeds: [ReadingPace] = []
+    var stops = 0
+    var available = true
+    var acceptsControl = true
+    var receive: ((ReadingEvent) -> Void)?
+
+    func begin(_ text: String, pace: ReadingPace, receive: @escaping (ReadingEvent) -> Void) -> Bool {
+        self.receive = receive
+        guard available else { return false }
+        plays.append(text)
+        speeds.append(pace)
+        return true
+    }
+
+    func pause() -> Bool { acceptsControl }
+    func resume() -> Bool { acceptsControl }
+    func stop() { stops += 1 }
+}
+
+@MainActor
+struct ReadAloudTests {
+    @Test func playbackRespectsEngineStateAndIgnoresObsoleteCallbacks() throws {
+        let engine = SilentReader()
+        let narration = ReadAloud { engine }
+        narration.pace = .brisk
+        let text = "Field 🌊 log"
+        narration.toggle(text)
+        #expect(narration.phase == .reading)
+        #expect(engine.speeds == [.brisk])
+        let old = try #require(engine.receive)
+        old(.position(6))
+        #expect(narration.progress == 6 / Double(text.utf16.count))
+        old(.position(1))
+        old(.position(NSNotFound))
+        #expect(narration.progress == 6 / Double(text.utf16.count))
+        engine.acceptsControl = false
+        narration.toggle(text)
+        #expect(narration.phase == .reading)
+        engine.acceptsControl = true
+        narration.toggle(text)
+        #expect(narration.phase == .paused)
+        engine.acceptsControl = false
+        narration.toggle(text)
+        #expect(narration.phase == .paused)
+        engine.acceptsControl = true
+        narration.toggle(text)
+        #expect(narration.phase == .reading)
+        #expect(engine.plays == [text])
+        narration.stop()
+        #expect(engine.stops == 1 && narration.phase == .idle && narration.progress == 0)
+        narration.toggle("Next")
+        old(.position(2))
+        old(.ended)
+        #expect(narration.phase == .reading && narration.progress == 0)
+        engine.receive?(.ended)
+        #expect(narration.phase == .idle)
+    }
+
+    @Test func noTruncationOrPlaybackWhenInputIsUnsuitable() {
+        let engine = SilentReader()
+        let narration = ReadAloud { engine }
+        narration.toggle("  \n")
+        #expect(narration.phase == .idle)
+        let text = String(repeating: "海", count: 22_000)
+        narration.toggle(text)
+        #expect(narration.issue != nil && engine.plays.isEmpty)
+        engine.available = false
+        narration.toggle("No voice")
+        #expect(narration.issue != nil && narration.phase == .idle && engine.plays.isEmpty)
+        engine.available = true
+        narration.toggle("Again")
+        #expect(narration.issue == nil && engine.plays == ["Again"])
+        #expect(ReadingPace.relaxed.rate < ReadingPace.standard.rate)
+        #expect(ReadingPace.brisk.rate > ReadingPace.standard.rate)
+        #expect(ReadingPace.standard.rate == AVSpeechUtteranceDefaultSpeechRate)
+    }
+
+    @Test func onlyTheCurrentTranscriptCanPlayAndChangingNotesStopsIt() async throws {
+        var first = MeekerSession(id: "alpha", title: "Hidden title", rawText: "Old", correctedText: "Final words")
+        first.composerDraft = "Not ready"
+        first.captureAnswers = ["cached": "Hidden answer"]
+        let bytes = try MeekerBackupCodec.encode(
+            sessions: [first, MeekerSession(id: "beta", title: "Other note", rawText: "Second")],
+            actionItems: [ActionItem(id: "a", sessionId: "alpha", kind: .task, title: "Hidden action")],
+            preferences: .init()
+        )
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try bytes.write(to: url)
+        let engine = SilentReader()
+        let narration = ReadAloud { engine }
+        let reader = ArchiveReader(narration: narration)
+        await reader.open(url).value
+        let archive = try #require(reader.archive)
+        let selected = try #require(archive.entries.first { $0.transcript == "Final words" })
+        let other = try #require(archive.entries.first { $0.transcript == "Second" })
+        reader.selection = selected.id
+        reader.toggleNarration(archiveID: archive.id, entryID: other.id)
+        #expect(engine.plays.isEmpty)
+        reader.toggleNarration(archiveID: archive.id, entryID: selected.id)
+        #expect(engine.plays == ["Final words"])
+        reader.search = "Second"
+        await reader.searchTask?.value
+        #expect(reader.selection == other.id && narration.phase == .idle && engine.stops == 1)
+        reader.search = ""
+        reader.selection = selected.id
+        reader.toggleNarration(archiveID: archive.id, entryID: selected.id)
+        await reader.open(url).value
+        #expect(narration.phase == .idle && engine.stops == 2)
+        reader.selection = selected.id
+        reader.toggleNarration(archiveID: archive.id, entryID: selected.id)
+        #expect(engine.plays.count == 2)
+        let replacement = try #require(reader.archive)
+        reader.toggleNarration(archiveID: replacement.id, entryID: selected.id)
+        reader.close()
+        #expect(engine.stops == 3 && narration.phase == .idle)
+        #expect(try Data(contentsOf: url) == bytes)
+    }
+}
