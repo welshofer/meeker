@@ -24,6 +24,14 @@ public final class SharedStore: @unchecked Sendable {
         public var lastLocalMutationAtISO: String?
         public var lastWidgetCloudFetchISO: String?
 
+        // Legacy snapshots use the original four account names. After a
+        // sign-out, new sessions must not reuse slots that failed to delete.
+        fileprivate var credentialNamespace: UUID?
+
+        fileprivate func slot(_ name: String) -> String {
+            credentialNamespace.map { "\(name).\($0.uuidString)" } ?? name
+        }
+
         public init(
             sessions: [MeekerSession] = [],
             actionItems: [ActionItem] = [],
@@ -52,7 +60,7 @@ public final class SharedStore: @unchecked Sendable {
 
         private enum CodingKeys: String, CodingKey {
             case sessions, actionItems, preferences, cloudSettings, widgetFilter, dailyBriefing, hasSeededDemo, pendingMutations
-            case stateVersion, lastLocalMutationAtISO, lastWidgetCloudFetchISO
+            case stateVersion, lastLocalMutationAtISO, lastWidgetCloudFetchISO, credentialNamespace
         }
 
         public init(from decoder: Decoder) throws {
@@ -68,6 +76,7 @@ public final class SharedStore: @unchecked Sendable {
             self.stateVersion = try c.decodeIfPresent(Int.self, forKey: .stateVersion) ?? 0
             self.lastLocalMutationAtISO = try c.decodeIfPresent(String.self, forKey: .lastLocalMutationAtISO)
             self.lastWidgetCloudFetchISO = try c.decodeIfPresent(String.self, forKey: .lastWidgetCloudFetchISO)
+            credentialNamespace = try c.decodeIfPresent(UUID.self, forKey: .credentialNamespace)
         }
     }
 
@@ -125,9 +134,20 @@ public final class SharedStore: @unchecked Sendable {
     public func mutate(_ transform: (inout PersistedState) -> Void) -> PersistedState {
         withCrossProcessLock {
             var state = readLocked()
+            let wasSignedOut = state.cloudSettings.explicitlySignedOut
             transform(&state)
             state.stateVersion += 1
-            writeLocked(state)
+            let signedOut = state.cloudSettings.explicitlySignedOut
+            if signedOut { state.cloudSettings.clearLocalTokens() }
+            if (signedOut && !wasSignedOut) || (wasSignedOut && state.credentialNamespace == nil) {
+                let oldSlots = [TokenAccount.firebaseIdToken, TokenAccount.firebaseRefreshToken,
+                                TokenAccount.googleAccessToken, TokenAccount.googleRefreshToken].map(state.slot)
+                state.credentialNamespace = UUID()
+                writeLocked(state)
+                for slot in oldSlots { tokenStore.delete(account: slot) }
+            } else {
+                writeLocked(state)
+            }
             return state
         }
     }
@@ -580,52 +600,59 @@ public final class SharedStore: @unchecked Sendable {
             !(state.cloudSettings.googleAccessToken ?? "").isEmpty ||
             !(state.cloudSettings.googleRefreshToken ?? "").isEmpty
 
+        if state.cloudSettings.explicitlySignedOut {
+            state.cloudSettings.clearLocalTokens()
+            if hadPlaintextSecrets { writeScrubbedJSONLocked(state) }
+            return state
+        }
+
         if hadPlaintextSecrets {
             if let idToken = state.cloudSettings.firebaseIdToken, !idToken.isEmpty {
-                tokenStore.write(idToken, account: TokenAccount.firebaseIdToken)
+                tokenStore.write(idToken, account: state.slot(TokenAccount.firebaseIdToken))
             }
             if let refreshToken = state.cloudSettings.firebaseRefreshToken, !refreshToken.isEmpty {
-                tokenStore.write(refreshToken, account: TokenAccount.firebaseRefreshToken)
+                tokenStore.write(refreshToken, account: state.slot(TokenAccount.firebaseRefreshToken))
             }
             if let googleToken = state.cloudSettings.googleAccessToken, !googleToken.isEmpty {
-                tokenStore.write(googleToken, account: TokenAccount.googleAccessToken)
+                tokenStore.write(googleToken, account: state.slot(TokenAccount.googleAccessToken))
             }
             if let googleRefresh = state.cloudSettings.googleRefreshToken, !googleRefresh.isEmpty {
-                tokenStore.write(googleRefresh, account: TokenAccount.googleRefreshToken)
+                tokenStore.write(googleRefresh, account: state.slot(TokenAccount.googleRefreshToken))
             }
             writeScrubbedJSONLocked(state)
         }
 
         // Hydrate sensitive tokens from Keychain (falling back to migrated values if backend is unavailable).
-        if let storedId = tokenStore.read(account: TokenAccount.firebaseIdToken) {
+        if let storedId = tokenStore.read(account: state.slot(TokenAccount.firebaseIdToken)) {
             state.cloudSettings.firebaseIdToken = storedId
         }
-        if let storedRefresh = tokenStore.read(account: TokenAccount.firebaseRefreshToken) {
+        if let storedRefresh = tokenStore.read(account: state.slot(TokenAccount.firebaseRefreshToken)) {
             state.cloudSettings.firebaseRefreshToken = storedRefresh
         }
-        if let storedGoogle = tokenStore.read(account: TokenAccount.googleAccessToken) {
+        if let storedGoogle = tokenStore.read(account: state.slot(TokenAccount.googleAccessToken)) {
             state.cloudSettings.googleAccessToken = storedGoogle
         }
-        if let storedGoogleRefresh = tokenStore.read(account: TokenAccount.googleRefreshToken) {
+        if let storedGoogleRefresh = tokenStore.read(account: state.slot(TokenAccount.googleRefreshToken)) {
             state.cloudSettings.googleRefreshToken = storedGoogleRefresh
         }
         return state
     }
 
     private func writeLocked(_ state: PersistedState) {
-        tokenStore.write(state.cloudSettings.firebaseIdToken, account: TokenAccount.firebaseIdToken)
-        tokenStore.write(state.cloudSettings.firebaseRefreshToken, account: TokenAccount.firebaseRefreshToken)
-        tokenStore.write(state.cloudSettings.googleAccessToken, account: TokenAccount.googleAccessToken)
-        tokenStore.write(state.cloudSettings.googleRefreshToken, account: TokenAccount.googleRefreshToken)
+        if state.cloudSettings.explicitlySignedOut {
+            writeScrubbedJSONLocked(state)
+            return
+        }
+        tokenStore.write(state.cloudSettings.firebaseIdToken, account: state.slot(TokenAccount.firebaseIdToken))
+        tokenStore.write(state.cloudSettings.firebaseRefreshToken, account: state.slot(TokenAccount.firebaseRefreshToken))
+        tokenStore.write(state.cloudSettings.googleAccessToken, account: state.slot(TokenAccount.googleAccessToken))
+        tokenStore.write(state.cloudSettings.googleRefreshToken, account: state.slot(TokenAccount.googleRefreshToken))
         writeScrubbedJSONLocked(state)
     }
 
     private func writeScrubbedJSONLocked(_ state: PersistedState) {
         var scrubbed = state
-        scrubbed.cloudSettings.firebaseIdToken = nil
-        scrubbed.cloudSettings.firebaseRefreshToken = nil
-        scrubbed.cloudSettings.googleAccessToken = nil
-        scrubbed.cloudSettings.googleRefreshToken = nil
+        scrubbed.cloudSettings.clearLocalTokens()
         guard let data = try? encoder.encode(scrubbed) else { return }
         #if os(iOS)
         try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
