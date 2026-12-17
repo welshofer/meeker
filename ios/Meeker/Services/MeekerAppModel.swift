@@ -76,6 +76,10 @@ final class MeekerAppModel {
     var cloudSettings: CloudSettings = CloudSettings() {
         didSet {
             if cloudSettings.userId != oldValue.userId { activeFocusSession = nil }
+            if cloudSettings.userId != oldValue.userId || cloudSettings.serverURL != oldValue.serverURL
+                || cloudSettings.userEmail != oldValue.userEmail {
+                AudioBriefPlayer.shared.stop()
+            }
         }
     }
     var dailyBriefing: DailyBriefing?
@@ -9888,6 +9892,7 @@ final class MeekerAppModel {
         if clearICloudSync {
             ICloudKeychainIdentitySync.shared.delete()
         }
+        AudioBriefPlayer.shared.stop()
         cloudSettings = signedOut
         activeFocusSession = nil
         clearCurrentCapture()

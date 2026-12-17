@@ -149,6 +149,7 @@ final class SpeechCaptureEngine {
         lastCapturedAudioURL = nil
 
         do {
+            AudioBriefPlayer.shared.stop()
             let audioSession = AVAudioSession.sharedInstance()
             try audioSession.setCategory(
                 .playAndRecord,

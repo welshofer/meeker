@@ -375,6 +375,7 @@ final class MeetingCaptureEngine {
 
     private func startAudioCapture(meetingId: String, model: MeekerAppModel) throws {
         stopAudioInternal()
+        AudioBriefPlayer.shared.stop()
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord,
