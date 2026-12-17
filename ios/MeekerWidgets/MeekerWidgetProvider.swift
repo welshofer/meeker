@@ -113,6 +113,7 @@ struct MeekerTimelineProvider: TimelineProvider {
             persisted.lastWidgetCloudFetchISO = nowISO
         }
 
+        guard !claimed.isReadOnlySnapshot else { return }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 3
         config.timeoutIntervalForResource = 3
@@ -226,6 +227,7 @@ struct MeekerTimelineProvider: TimelineProvider {
                         SharedStore.pruneDailyBriefing(in: &persisted)
                     }
                 }
+                guard !afterFlush.isReadOnlySnapshot else { return }
                 hasUnflushedMutations = !afterFlush.pendingMutations.isEmpty
             }
         }
@@ -234,7 +236,9 @@ struct MeekerTimelineProvider: TimelineProvider {
         guard !hasUnflushedMutations else { return }
 
         // Snapshot stateVersion right before GET so any concurrent app/intent mutation invalidates stale GET data.
-        let preFetchVersion = SharedStore.shared.load().stateVersion
+        let beforeFetch = SharedStore.shared.load()
+        guard !beforeFetch.isReadOnlySnapshot else { return }
+        let preFetchVersion = beforeFetch.stateVersion
         guard let remoteActions = try? await client.fetchActions() else { return }
 
         SharedStore.shared.mutate { persisted in

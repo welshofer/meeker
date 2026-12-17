@@ -159,6 +159,7 @@ struct SettingsView: View {
                             SettingsProfile(model: model)
                                 .padding(.vertical, 8)
                         }
+                        .accessibilityIdentifier("settings.profile")
                     }
                     Section("Everyday") {
                         destinations([.appearance, .automation, .apple, .voice, .notifications, .widgets])
@@ -348,6 +349,7 @@ private struct SettingsDetail: View {
     @State private var diagnosticsRefreshTick = 0
     @State private var cachedPDFCount = 0
     @State private var showSignOutConfirm = false
+    @State private var signOutFailed = false
     @State private var notificationStatus: PermissionBadgeState = .notAsked
     @State private var sendingTestBriefing = false
     @State private var selectedLogoItem: PhotosPickerItem?
@@ -457,14 +459,19 @@ private struct SettingsDetail: View {
             titleVisibility: .visible
         ) {
             Button("This device only", role: .destructive) {
-                model.signOutGoogle(clearICloudSync: false)
+                signOutFailed = !model.signOutGoogle(clearICloudSync: false)
             }
             Button("All synced devices", role: .destructive) {
-                model.signOutGoogle(clearICloudSync: true)
+                signOutFailed = !model.signOutGoogle(clearICloudSync: true)
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Your conversations, tasks, and memory stay safely stored in your cloud account. Signing out all devices also clears iCloud Keychain auto-sync.")
+        }
+        .alert("Couldn’t sign out", isPresented: $signOutFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Meeker couldn’t save the change. You’re still signed in. Try again when storage is available.")
         }
         .confirmationDialog("Clear pipeline events?", isPresented: $showClearLog, titleVisibility: .visible) {
             Button("Clear log", role: .destructive) { Task { await model.clearAdkEvents() } }
