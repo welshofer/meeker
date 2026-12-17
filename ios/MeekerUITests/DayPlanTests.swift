@@ -85,6 +85,40 @@ final class DayPlanTests: XCTestCase {
         XCTAssertTrue(app.buttons["Sort and filter reminders"].firstMatch.waitForExistence(timeout: 10))
     }
 
+    #if targetEnvironment(simulator)
+    /// Exercise the system delegate completion, which a direct URL launch skips.
+    func testMorningBriefNotificationAction() {
+        launch(opening: "meeker://settings")
+        let notifications = app.buttons["Notifications"].firstMatch
+        XCTAssertTrue(notifications.waitForExistence(timeout: 10))
+        if !notifications.isHittable { app.swipeUp() }
+        notifications.tap()
+        let morning = app.switches.matching(NSPredicate(format: "label CONTAINS[c] 'Morning brief'")).firstMatch
+        XCTAssertTrue(morning.waitForExistence(timeout: 6))
+        if morning.value as? String != "1" { morning.switches.firstMatch.tap() }
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let prompt = system.alerts.firstMatch
+        if prompt.waitForExistence(timeout: 4), prompt.label.contains("Meeker"), prompt.label.contains("Notifications") {
+            prompt.buttons["Allow"].tap()
+        }
+        let send = app.buttons["Send test"].firstMatch
+        XCTAssertTrue(send.waitForExistence(timeout: 6))
+        send.tap()
+        let banner = system.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS[c] 'Meeker Briefing'")).firstMatch
+        XCTAssertTrue(banner.waitForExistence(timeout: 8))
+        // Pull down to expand on either device. A long press can leave
+        // the short banner collapsed on iPad.
+        let handle = banner.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        handle.press(forDuration: 0.12, thenDragTo: handle.withOffset(CGVector(dx: 0, dy: 210)))
+        let schedule = system.buttons["View schedule"].firstMatch
+        XCTAssertTrue(schedule.waitForExistence(timeout: 5))
+        schedule.tap()
+        XCTAssertTrue(app.buttons["Next day"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertEqual(app.state, .runningForeground)
+    }
+    #endif
+
     func testScheduleLinkOpensCalendar() {
         launch(opening: "meeker://today?bucket=schedule")
         XCTAssertTrue(app.buttons["Next day"].firstMatch.waitForExistence(timeout: 10))

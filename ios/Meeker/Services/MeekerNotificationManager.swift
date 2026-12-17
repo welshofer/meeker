@@ -343,29 +343,35 @@ final class MeekerNotificationManager: NSObject {
 }
 
 extension MeekerNotificationManager: UNUserNotificationCenterDelegate {
+    // UIKit may update its snapshot from the response completion. The async
+    // delegate thunk can resume off-main even if navigation ran on MainActor.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void
+    ) {
         let itemId = notification.request.content.userInfo["itemId"] as? String
-        let isViewingSameItem = await MainActor.run {
-            itemId != nil && MeekerNotificationManager.shared.activeVisibleResearchItemId == itemId
+        Task { @MainActor in
+            let visible = itemId != nil && self.activeVisibleResearchItemId == itemId
+            completionHandler(visible ? [] : [.banner, .list, .sound])
         }
-        return isViewingSameItem ? [] : [.banner, .list, .sound]
     }
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping @Sendable () -> Void
+    ) {
         let content = response.notification.request.content
         let action = response.actionIdentifier
-        if let url = BriefingAction.destination(
+        let url = BriefingAction.destination(
             category: content.categoryIdentifier,
             action: action == UNNotificationDefaultActionIdentifier ? nil : action,
             defaultLink: content.userInfo["deepLink"] as? String
-        ) {
-            await MeekerNotificationManager.shared.navigation.receive(url)
+        )
+        Task { @MainActor in
+            defer { completionHandler() }
+            if let url { self.navigation.receive(url) }
         }
     }
 }
