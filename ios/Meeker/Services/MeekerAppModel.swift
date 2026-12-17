@@ -173,6 +173,7 @@ final class MeekerAppModel {
     private var lastCloudSyncAt: Date?
     private var activeReminderRefresh: UUID?
     private var lastAppleRemindersRefreshAt: Date?
+    @ObservationIgnored private var accountSession = AccountSession()
     private var identityMirrorTask: Task<Void, Never>?
     private var pipelineGeneration: Int = 0
     private var pendingSince: Date?
@@ -320,17 +321,22 @@ final class MeekerAppModel {
     @discardableResult
     private func performAuthedCloudCall<T: Sendable>(_ op: @MainActor () async throws -> T) async throws -> T {
         guard hasCloudURL() else { throw MeekerAPIError.offline }
+        let generation = accountSession.generation
         await ensureFirebaseAuthSession()
+        guard generation == accountSession.generation, !Task.isCancelled else { throw CancellationError() }
+        let request = accountSession.request(for: cloudSettings)
+        let result: T
         do {
-            let result = try await op()
-            cloudReachable = true
-            return result
+            result = try await op()
         } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized {
+            guard accountSession.accepts(request, in: cloudSettings) else { throw CancellationError() }
             await ensureFirebaseAuthSession(forceRefresh: true)
-            let result = try await op()
-            cloudReachable = true
-            return result
+            guard accountSession.accepts(request, in: cloudSettings) else { throw CancellationError() }
+            result = try await op()
         }
+        guard accountSession.accepts(request, in: cloudSettings) else { throw CancellationError() }
+        cloudReachable = true
+        return result
     }
 
     private func isClientDropError(_ error: Error) -> Bool {
@@ -447,11 +453,14 @@ final class MeekerAppModel {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if diskState.stateVersion > self.lastAppliedStoreVersion {
-                    let mergedFromDisk = ActionSyncMerger.mergeActions(
+                    let sameAccount = diskState.cloudSettings.userId == self.cloudSettings.userId
+                        && diskState.cloudSettings.suppressAutoCloudIdentityRestore == self.cloudSettings.suppressAutoCloudIdentityRestore
+                    if !sameAccount { self.accountSession.invalidate() }
+                    let mergedFromDisk = sameAccount ? ActionSyncMerger.mergeActions(
                         local: self.actionItems,
                         remote: diskState.actionItems,
                         pendingMutations: self.pendingMutations + diskState.pendingMutations
-                    )
+                    ) : diskState.actionItems
                     self.applyState(diskState)
                     self.actionItems = mergedFromDisk
                     self.lastActionsETag = nil
@@ -1010,12 +1019,14 @@ final class MeekerAppModel {
             }
         }
 
+        let generation = accountSession.generation
         let pingStart = Date()
         // Run public /api/config probe in parallel with Firebase auth refresh so cloudReachable flips immediately.
         async let configTask = api.fetchConfig()
         await ensureFirebaseAuthSession()
         do {
             let cfg = try await configTask
+            guard generation == accountSession.generation, !Task.isCancelled else { return }
             lastHealthLatencyMs = max(1, Int((Date().timeIntervalSince(pingStart) * 1000).rounded()))
             cloudConfig = cfg
             cloudReachable = true
@@ -1024,8 +1035,11 @@ final class MeekerAppModel {
             }
 
             // 1. Flush ALL queued local mutations (creates, deletes, completions, edits) BEFORE pulling Firestore.
+            let syncRequest = accountSession.request(for: cloudSettings)
             await syncPendingMemories()
+            guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
             let flushedCount = await flushPendingCloudMutations()
+            guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
             if flushedCount > 0 {
                 lastActionsETag = nil
             }
@@ -1040,11 +1054,14 @@ final class MeekerAppModel {
             do {
                 actionsResult = try await api.fetchActionsConditional(ifNoneMatch: etagToSend)
             } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized {
+                guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
                 await ensureFirebaseAuthSession(forceRefresh: true)
+                guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
                 actionsResult = try? await api.fetchActionsConditional(ifNoneMatch: etagToSend)
             } catch {
                 actionsResult = nil
             }
+            guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
             async let remoteSessionsTask = try? api.fetchSessions(limit: 100)
             async let remoteStatsTask = try? api.fetchMemoryStats()
             async let remoteReportsTask = try? api.fetchWhitePaperReports(limit: 50)
@@ -1056,6 +1073,7 @@ final class MeekerAppModel {
                 remotePrefsTask
             )
 
+            guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
             if localWriteRevision != preFetchRevision {
                 // User mutated state while GET was in flight — discard this stale snapshot and re-sync cleanly.
                 pendingResyncRequested = true
@@ -1243,7 +1261,8 @@ final class MeekerAppModel {
     }
 
     private func ensureFirebaseAuthSession(forceRefresh: Bool = false) async {
-        guard !isUITest else { return }
+        guard !isUITest, !Task.isCancelled else { return }
+        let request = accountSession.request(for: cloudSettings)
         // Transparently refresh Google Workspace access token when near expiry.
         if (forceRefresh || cloudSettings.needsGoogleTokenRefresh()),
            let gRefresh = cloudSettings.googleRefreshToken, !gRefresh.isEmpty,
@@ -1252,6 +1271,8 @@ final class MeekerAppModel {
                 refreshToken: gRefresh,
                 clientId: cloudSettings.googleIosClientId
             ) {
+                guard accountSession.accepts(request, in: cloudSettings),
+                      cloudSettings.googleRefreshToken == gRefresh else { return }
                 cloudSettings.googleAccessToken = refreshedGoogle.accessToken
                 cloudSettings.googleTokenExpiresAtISO = ISO8601DateFormatter().string(
                     from: Date().addingTimeInterval(TimeInterval(max(300, refreshedGoogle.expiresIn - 60)))
@@ -1260,6 +1281,7 @@ final class MeekerAppModel {
             }
         }
 
+        guard accountSession.accepts(request, in: cloudSettings) else { return }
         var key = cloudSettings.firebaseWebApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if key.isEmpty {
             loadBundledFirebasePlistDefaults()
@@ -1270,12 +1292,13 @@ final class MeekerAppModel {
         // 1. Cross-device Apple continuity: if this device is still in Guest / Anonymous mode and the user
         // hasn't explicitly signed out this device, automatically restore their verified Google Meeker
         // identity from iCloud Keychain BEFORE creating or continuing a separate anonymous guest bucket.
-        if cloudSettings.isGuestSession && !cloudSettings.suppressAutoCloudIdentityRestore {
+        if !isSigningInWithGoogle && cloudSettings.isGuestSession && !cloudSettings.suppressAutoCloudIdentityRestore {
             if await tryRestoreIdentityFromICloudKeychain(firebaseWebApiKey: key) {
                 return
             }
         }
 
+        guard accountSession.accepts(request, in: cloudSettings) else { return }
         // If already signed in with a verified non-anonymous account, keep iCloud Keychain seeded for
         // any new iPhone/iPad installed under the same Apple ID.
         if cloudSettings.isCloudAccountSignedIn {
@@ -1287,6 +1310,8 @@ final class MeekerAppModel {
         let expiryISO = ISO8601DateFormatter().string(from: Date().addingTimeInterval(55 * 60))
         if let refresh = cloudSettings.firebaseRefreshToken, !refresh.isEmpty {
             if let refreshed = try? await GoogleAuthManager.shared.refreshFirebaseIdToken(refreshToken: refresh, firebaseWebApiKey: key) {
+                guard accountSession.accepts(request, in: cloudSettings),
+                      cloudSettings.firebaseRefreshToken == refresh else { return }
                 cloudSettings.firebaseIdToken = refreshed.idToken
                 cloudSettings.firebaseRefreshToken = refreshed.refreshToken
                 cloudSettings.firebaseTokenExpiresAtISO = expiryISO
@@ -1296,10 +1321,12 @@ final class MeekerAppModel {
                 return
             }
         }
+        guard accountSession.accepts(request, in: cloudSettings) else { return }
         // Never overwrite a signed-in Google user with a random anonymous UID on a transient refresh error.
         let hasGoogleIdentity = cloudSettings.isGoogleConnected || !(cloudSettings.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if !hasGoogleIdentity && (forceRefresh || cloudSettings.firebaseIdToken == nil || cloudSettings.firebaseIdToken?.isEmpty == true) {
             if let anon = try? await GoogleAuthManager.shared.signInAnonymously(firebaseWebApiKey: key) {
+                guard accountSession.accepts(request, in: cloudSettings) else { return }
                 cloudSettings.firebaseIdToken = anon.idToken
                 cloudSettings.firebaseRefreshToken = anon.refreshToken
                 cloudSettings.firebaseTokenExpiresAtISO = expiryISO
@@ -1346,6 +1373,7 @@ final class MeekerAppModel {
     }
 
     private func tryRestoreIdentityFromICloudKeychain(firebaseWebApiKey: String) async -> Bool {
+        let request = accountSession.request(for: cloudSettings)
         guard let synced = ICloudKeychainIdentitySync.shared.read(),
               !synced.firebaseRefreshToken.isEmpty else {
             return false
@@ -1362,7 +1390,9 @@ final class MeekerAppModel {
         ) else {
             return false
         }
-        guard CloudSettings.decodeFirebaseSignInProvider(refreshed.idToken) != "anonymous" else {
+        guard accountSession.accepts(request, in: cloudSettings),
+              !cloudSettings.suppressAutoCloudIdentityRestore, refreshed.userId == synced.userId,
+              CloudSettings.decodeFirebaseSignInProvider(refreshed.idToken) != "anonymous" else {
             return false
         }
 
@@ -1383,6 +1413,12 @@ final class MeekerAppModel {
             }
         }
 
+        let restored = accountSession.request(for: cloudSettings)
+        if previousUserId != refreshed.userId {
+            cloudSettings.googleAccessToken = nil
+            cloudSettings.googleRefreshToken = nil
+            cloudSettings.googleTokenExpiresAtISO = nil
+        }
         if let gRefresh = synced.googleRefreshToken, !gRefresh.isEmpty {
             cloudSettings.googleRefreshToken = gRefresh
             if !cloudSettings.googleIosClientId.isEmpty,
@@ -1390,6 +1426,8 @@ final class MeekerAppModel {
                    refreshToken: gRefresh,
                    clientId: cloudSettings.googleIosClientId
                ) {
+                guard accountSession.accepts(restored, in: cloudSettings),
+                      cloudSettings.googleRefreshToken == gRefresh else { return false }
                 cloudSettings.googleAccessToken = refreshedGoogle.accessToken
                 cloudSettings.googleTokenExpiresAtISO = ISO8601DateFormatter().string(
                     from: Date().addingTimeInterval(TimeInterval(max(300, refreshedGoogle.expiresIn - 60)))
@@ -1397,6 +1435,7 @@ final class MeekerAppModel {
             }
         }
 
+        guard accountSession.accepts(restored, in: cloudSettings) else { return false }
         iCloudIdentityRestored = true
         dismissedGuestSyncBanner = false
         lastActionsETag = nil
@@ -1409,6 +1448,7 @@ final class MeekerAppModel {
             }
         }
 
+        guard accountSession.accepts(restored, in: cloudSettings) else { return false }
         if let label = cloudSettings.userEmail ?? cloudSettings.userDisplayName {
             showToast("Synced Meeker account (\(label)) via iCloud Keychain.")
         }
@@ -9591,7 +9631,9 @@ final class MeekerAppModel {
     }
 
     func signInWithGoogle() async {
-        guard !isSigningInWithGoogle else { return }
+        guard !isSigningInWithGoogle, !Task.isCancelled else { return }
+        accountSession.invalidate()
+        let attempt = accountSession.generation
         isSigningInWithGoogle = true
         defer { isSigningInWithGoogle = false }
 
@@ -9612,13 +9654,18 @@ final class MeekerAppModel {
             }
         }
 
+        guard accountSession.generation == attempt, !Task.isCancelled else { return }
         do {
             let tokens = try await GoogleAuthManager.shared.signIn(
                 clientId: cloudSettings.googleIosClientId,
                 firebaseWebApiKey: cloudSettings.firebaseWebApiKey
             )
+            guard accountSession.generation == attempt, !Task.isCancelled else { return }
+            accountSession.invalidate()
+            let signedIn = accountSession.generation
+            let existingRefresh = cloudSettings.userId == tokens.userId ? cloudSettings.googleRefreshToken : nil
             cloudSettings.googleAccessToken = tokens.googleAccessToken
-            cloudSettings.googleRefreshToken = tokens.googleRefreshToken ?? cloudSettings.googleRefreshToken
+            cloudSettings.googleRefreshToken = tokens.googleRefreshToken ?? existingRefresh
             cloudSettings.googleTokenExpiresAtISO = ISO8601DateFormatter().string(
                 from: Date().addingTimeInterval(TimeInterval(max(300, tokens.googleExpiresInSeconds - 60)))
             )
@@ -9632,6 +9679,7 @@ final class MeekerAppModel {
                 cloudSettings.firebaseTokenExpiresAtISO = nil
                 await ensureFirebaseAuthSession(forceRefresh: true)
             }
+            guard accountSession.generation == signedIn, !Task.isCancelled else { return }
             cloudSettings.userEmail = tokens.email
             cloudSettings.userDisplayName = tokens.displayName
             cloudSettings.userPicture = tokens.picture
@@ -9648,6 +9696,7 @@ final class MeekerAppModel {
                     try await self.api.mergeAnonymousAccount(previousFirebaseIdToken: anonToken)
                 }
             }
+            guard accountSession.generation == signedIn, !Task.isCancelled else { return }
             if previousUserId != cloudSettings.userId {
                 stopLiveSyncStream()
                 startLiveSyncStream()
@@ -9656,11 +9705,13 @@ final class MeekerAppModel {
             showToast("Signed in as \(tokens.email ?? tokens.displayName ?? "Google user") — syncing across devices!")
             await checkCloudHealthAndSync()
         } catch {
+            guard accountSession.generation == attempt, !Task.isCancelled else { return }
             showToast("Google sign-in: \(error.localizedDescription)")
         }
     }
 
     func signOutGoogle(clearICloudSync: Bool = false) {
+        accountSession.invalidate()
         projectChats.reset()
         for write in pendingActionWrites.values { write.task.cancel() }
         pendingActionWrites.removeAll()
@@ -9722,7 +9773,8 @@ final class MeekerAppModel {
         try? FileManager.default.removeItem(at: videoMediaDirectoryURL())
         try? FileManager.default.removeItem(at: videoThumbnailDirectoryURL())
         dailyBriefing = nil
-        persistAndReloadWidgets(markLocalMutation: true)
+        // Drain prior snapshots and commit the signed-out state before returning.
+        persistAndReloadWidgets(markLocalMutation: true, synchronous: true)
         showToast(clearICloudSync ? "Signed out across all synced devices." : "Signed out on this device.")
     }
 
