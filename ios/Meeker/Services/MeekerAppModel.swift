@@ -135,10 +135,13 @@ final class MeekerAppModel {
             // Also handle removal by a widget, completion, account changes and restore.
             if oldValue != activeFocusSession {
                 FocusLiveActivityManager.shared.reconcile(activeFocusSession)
+                refreshFocusAlert()
             }
         }
     }
     private(set) var savingFocus = false
+    private(set) var focusAlertIssue: String?
+    private(set) var requestingFocusAlert = false
     var toastMessage: String?
     var isSavingDrive = false
     var isSigningInWithGoogle = false
@@ -291,7 +294,10 @@ final class MeekerAppModel {
         }
         guard !initial.isReadOnlySnapshot else { return }
         applyState(initial)
-        if activeFocusSession == nil { FocusLiveActivityManager.shared.reconcile(nil) }
+        if activeFocusSession == nil {
+            FocusLiveActivityManager.shared.reconcile(nil)
+            refreshFocusAlert()
+        }
         storageUnavailable = false
         if !isUITest {
             migrateLocalhostServerURLIfNeeded()
@@ -493,6 +499,7 @@ final class MeekerAppModel {
     // MARK: - Lifecycle & Sync
 
     func handleAppBecameActive() {
+        if activeFocusSession?.alertEnabled == true { refreshFocusAlert() }
         let isInitialColdLaunch = Date().timeIntervalSince(initializedAt) < 1.5
         if isInitialColdLaunch {
             // `init()` just loaded SharedStore and `MeekerApp.task` already starts `checkCloudHealthAndSync()`.
@@ -1029,6 +1036,32 @@ final class MeekerAppModel {
     }
 
     // MARK: - Focus Sprint Timer
+
+    private func refreshFocusAlert() {
+        focusAlertIssue = nil
+        MeekerNotificationManager.shared.syncFocusAlert(activeFocusSession) { [weak self] message in
+            self?.focusAlertIssue = message
+        }
+    }
+
+    /// Return false only for a permission failure. Bind the response to the
+    /// same session, even if a permission dialog outlasts its original view.
+    func toggleFinishAlert(for id: UUID) async -> Bool {
+        guard !requestingFocusAlert, let timer = activeFocusSession, timer.id == id,
+              !timer.isFinished() else { return true }
+        requestingFocusAlert = true
+        defer { requestingFocusAlert = false }
+        let enabling = !timer.alertEnabled
+        if enabling {
+            let allowed = await MeekerNotificationManager.shared.requestAuthorizationIfNeeded()
+            guard activeFocusSession?.id == id else { return true }
+            guard allowed else { return false }
+        }
+        guard let current = activeFocusSession, current.id == id, !current.isFinished(),
+              current.alertEnabled != enabling else { return true }
+        if await saveFocus(current.withFinishAlert(enabling)) { MeekerHaptics.lightTap() }
+        return true
+    }
 
     // Queue only the timer change behind previous reminder saves. A timer
     // control must not replace newer actions from a widget with a UI snapshot.

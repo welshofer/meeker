@@ -96,6 +96,49 @@ final class DayPlanTests: XCTestCase {
         XCTAssertFalse(app.buttons["focus.reopen"].firstMatch.exists)
     }
 
+    #if targetEnvironment(simulator)
+    func testFinishAlertIsScopedToOneSession() {
+        openNewFocusTimer()
+        let bell = app.buttons["focus.alert"].firstMatch
+        XCTAssertTrue(bell.waitForExistence(timeout: 6))
+        XCTAssertEqual(bell.label, "Notify when timer ends")
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        XCTAssertFalse(system.alerts.firstMatch.exists)
+        bell.tap()
+        let prompt = system.alerts.firstMatch
+        if prompt.waitForExistence(timeout: 4), prompt.label.contains("Meeker"), prompt.label.contains("Notifications") {
+            prompt.buttons["Allow"].tap()
+        }
+        func expectBell(_ label: String) {
+            let expected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", label), object: bell)
+            XCTAssertEqual(XCTWaiter.wait(for: [expected], timeout: 8), .completed)
+        }
+        expectBell("Turn off finish alert")
+        app.buttons["Pause"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Resume"].firstMatch.waitForExistence(timeout: 6))
+        app.terminate()
+        launch(opening: "meeker://today?bucket=focus")
+        XCTAssertTrue(app.buttons["Resume"].firstMatch.waitForExistence(timeout: 10))
+        expectBell("Turn off finish alert")
+        timerSnapshot("Paused with alert")
+        bell.tap()
+        expectBell("Notify when timer ends")
+        bell.tap()
+        expectBell("Turn off finish alert")
+        app.buttons["focus.duration"].firstMatch.tap()
+        let option = app.buttons["15 minutes"].firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 6))
+        option.tap()
+        expectBell("Notify when timer ends")
+        XCTAssertTrue(app.buttons["Pause"].firstMatch.waitForExistence(timeout: 6))
+        timerSnapshot("New timer is quiet")
+        let end = app.buttons["End session"].firstMatch
+        if !end.isHittable { app.swipeUp() }
+        end.tap()
+        XCTAssertTrue(end.waitForNonExistence(timeout: 5))
+    }
+    #endif
+
     func testFocusRecovery() {
         openNewFocusTimer()
         let time = app.staticTexts["focus.time"].firstMatch

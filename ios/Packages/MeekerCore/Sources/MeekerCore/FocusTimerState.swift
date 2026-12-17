@@ -8,6 +8,7 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
     public let totalDurationSeconds: Int
     public let startedAt: Date
     public let pausedRemainingSeconds: Int?
+    public let alertEnabled: Bool
 
     public init(
         itemId: String,
@@ -15,7 +16,8 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
         durationSeconds: Int = 25 * 60,
         startedAt: Date = Date(),
         pausedRemainingSeconds: Int? = nil,
-        id: UUID = UUID()
+        id: UUID = UUID(),
+        alertEnabled: Bool = false
     ) {
         self.id = id
         self.itemId = itemId
@@ -23,6 +25,7 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
         self.totalDurationSeconds = max(60, durationSeconds)
         self.startedAt = startedAt
         self.pausedRemainingSeconds = pausedRemainingSeconds
+        self.alertEnabled = alertEnabled
     }
 
     public var isPaused: Bool {
@@ -53,6 +56,13 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
         return String(format: "%02d:%02d", rem / 60, rem % 60)
     }
 
+    public func withFinishAlert(_ enabled: Bool) -> FocusSessionState {
+        FocusSessionState(
+            itemId: itemId, itemTitle: itemTitle, durationSeconds: totalDurationSeconds,
+            startedAt: startedAt, pausedRemainingSeconds: pausedRemainingSeconds, id: id, alertEnabled: enabled
+        )
+    }
+
     public func paused(at now: Date = Date()) -> FocusSessionState {
         guard !isPaused else { return self }
         return FocusSessionState(
@@ -61,7 +71,7 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
             durationSeconds: totalDurationSeconds,
             startedAt: startedAt,
             pausedRemainingSeconds: remainingSeconds(at: now),
-            id: id
+            id: id, alertEnabled: alertEnabled
         )
     }
 
@@ -74,7 +84,7 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
             durationSeconds: totalDurationSeconds,
             startedAt: now.addingTimeInterval(-TimeInterval(elapsed)),
             pausedRemainingSeconds: nil,
-            id: id
+            id: id, alertEnabled: alertEnabled
         )
     }
 
@@ -87,7 +97,7 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
                 durationSeconds: totalDurationSeconds + clampedExtra,
                 startedAt: startedAt,
                 pausedRemainingSeconds: paused + clampedExtra,
-                id: id
+                id: id, alertEnabled: alertEnabled
             )
         }
         let rem = remainingSeconds(at: now)
@@ -99,7 +109,7 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
             durationSeconds: newTotal,
             startedAt: now.addingTimeInterval(-TimeInterval(elapsed)),
             pausedRemainingSeconds: nil,
-            id: id
+            id: id, alertEnabled: alertEnabled
         )
     }
 }
@@ -113,6 +123,7 @@ public struct FocusCheckpoint: Codable, Equatable, Sendable {
     private let startedAt: Date
     private let duration: Int
     private let pausedSeconds: Int?
+    private let alertEnabled: Bool?
 
     public init(_ session: FocusSessionState, accountID: String) {
         id = session.id
@@ -121,6 +132,8 @@ public struct FocusCheckpoint: Codable, Equatable, Sendable {
         startedAt = session.startedAt
         duration = session.totalDurationSeconds
         pausedSeconds = session.pausedRemainingSeconds
+        // Keep disabled checkpoints equivalent to records written before this field existed.
+        alertEnabled = session.alertEnabled ? true : nil
     }
 
     public func restore(accountID current: String, actions: [ActionItem]) -> FocusSessionState? {
@@ -134,7 +147,7 @@ public struct FocusCheckpoint: Codable, Equatable, Sendable {
               task.userId == current || task.userId == "local" else { return nil }
         return FocusSessionState(
             itemId: itemID, itemTitle: task.title, durationSeconds: duration,
-            startedAt: startedAt, pausedRemainingSeconds: pausedSeconds, id: id
+            startedAt: startedAt, pausedRemainingSeconds: pausedSeconds, id: id, alertEnabled: alertEnabled ?? false
         )
     }
 }
