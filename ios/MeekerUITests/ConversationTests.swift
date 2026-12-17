@@ -30,6 +30,25 @@ final class TextPasteTests: XCTestCase {
         let message = "Plan the trip\nCall Zoë ☕️"
         paste(message, into: field)
         XCTAssertEqual(app.buttons["capture.send"].label, "Send message")
+        let image = XCTAttachment(screenshot: app.screenshot())
+        image.name = "Multiline composer"
+        image.lifetime = .keepAlways
+        add(image)
+        // The system paste banner can temporarily cover the account button.
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let banner = system.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "pasted from")).firstMatch
+        XCTAssertTrue(banner.waitForNonExistence(timeout: 8))
+        let settings = app.buttons["capture.settings"]
+        let done = app.buttons["Done"]
+        settings.tap()
+        if !done.waitForExistence(timeout: 4), settings.isHittable {
+            // Some simulator runtimes render the banner outside the AX tree.
+            settings.tap()
+        }
+        XCTAssertTrue(done.waitForExistence(timeout: 6))
+        done.tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 6))
+        XCTAssertEqual(field.value as? String, message)
     }
 
     func testPasteIntoSingleLineSearch() {

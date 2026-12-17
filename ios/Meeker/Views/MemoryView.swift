@@ -71,7 +71,8 @@ struct MemoryView: View {
 
                 VStack(spacing: 14) {
                     if !filtering {
-                        MemoryComposer(text: $question, busy: model.isSearchingMemory, submit: ask)
+                        MemoryComposer(text: $question, busy: model.isSearchingMemory,
+                                       isFocused: focused == .question, submit: ask)
                             .focused($focused, equals: .question)
                         if focused == .question && question.isEmpty {
                             promptSuggestions
@@ -345,6 +346,7 @@ private struct MemoryComposer: View {
     @Binding var text: String
     let busy: Bool
     var followUp = false
+    let isFocused: Bool
     let submit: () -> Void
 
     var body: some View {
@@ -364,12 +366,12 @@ private struct MemoryComposer: View {
             Button(action: submit) {
                 Group {
                     if busy {
-                        ProgressView().tint(.white)
+                        ProgressView().tint(MeekerTheme.onAccent)
                     } else {
                         Image(systemName: "arrow.right").font(.headline)
                     }
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(MeekerTheme.onAccent)
                 .frame(width: 34, height: 34)
                 .background(MeekerTheme.amber, in: Circle())
                 .frame(width: 44, height: 44)
@@ -380,7 +382,7 @@ private struct MemoryComposer: View {
         }
         .padding(.leading, 12).padding(.trailing, 5)
         .padding(.vertical, 6)
-        .background(MeekerTheme.field, in: Capsule())
+        .modifier(ComposerSurface(isFocused: isFocused))
     }
 }
 
@@ -476,7 +478,8 @@ private struct MemoryAnswerView: View {
             await model.queryMemory()
         }
         .safeAreaInset(edge: .bottom) {
-            MemoryComposer(text: $followUp, busy: model.isSearchingMemory || retrying, followUp: true) {
+            MemoryComposer(text: $followUp, busy: model.isSearchingMemory || retrying,
+                           followUp: true, isFocused: focused) {
                 let text = followUp.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty, !model.isSearchingMemory, !retrying else { return }
                 focused = false

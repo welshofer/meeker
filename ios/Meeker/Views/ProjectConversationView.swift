@@ -246,7 +246,7 @@ struct ProjectConversationView: View {
             if let micWarning { Text(micWarning).font(.footnote).foregroundStyle(.secondary) }
             HStack(spacing: 4) {
                 Button { stopDictation(); focused = false; onAttach() } label: {
-                    Image(systemName: "paperclip").frame(width: 42, height: 46)
+                    Image(systemName: "paperclip").frame(width: 44, height: 46).contentShape(Rectangle())
                 }
                 .accessibilityLabel("Add a source")
                 TextField(speech.isRecording ? "Listening…" : "Ask this project", text: $session.draft, axis: .vertical)
@@ -258,7 +258,7 @@ struct ProjectConversationView: View {
                     if speech.isRecording { stopDictation() } else { beginDictation() }
                 } label: {
                     Image(systemName: speech.isRecording ? "stop.circle.fill" : "mic")
-                        .font(.title3).frame(width: 42, height: 46)
+                        .font(.title3).frame(width: 44, height: 46).contentShape(Rectangle())
                 }
                 .disabled(startingMic)
                 .accessibilityLabel(speech.isRecording ? "Stop dictation" : "Dictate")
@@ -270,7 +270,7 @@ struct ProjectConversationView: View {
                 }
             }
             .padding(4)
-            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 25))
+            .modifier(ComposerSurface(isFocused: focused))
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
     }
