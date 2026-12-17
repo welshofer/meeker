@@ -237,6 +237,7 @@ struct ArchiveWindow: View {
 private struct TranscriptView: View {
     let entry: Archive.Entry
     let reading: ReadingPreferences
+    @State private var previewingPDF = false
 
     var body: some View {
         ScrollView {
@@ -288,7 +289,11 @@ private struct TranscriptView: View {
             .frame(maxWidth: .infinity)
         }
         .background(reading.paper.background)
+        .sheet(isPresented: $previewingPDF) { ReadingCopySheet(entry: entry) }
         .toolbar {
+            Button("Preview PDF", systemImage: "doc.richtext") { previewingPDF = true }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .help("Preview a PDF of this note and its actions (⇧⌘E)")
             if !entry.transcript.isEmpty {
                 Button("Copy Transcript", systemImage: "doc.on.doc") {
                     NSPasteboard.general.clearContents()
