@@ -1,4 +1,6 @@
+import AVFoundation
 import MeekerCore
+import VisionKit
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -254,6 +256,7 @@ struct ImportSourceSheet: View {
     @State private var instructionsText: String = ""
     @State private var postImportAction: PostImportStudioAction = .importOnly
 
+    @State private var showPages = false
     @State private var showFileImporter = false
     @State private var selectedFile: SelectedFileAttachment?
 
@@ -297,7 +300,7 @@ struct ImportSourceSheet: View {
     }
 
     private var canSubmit: Bool {
-        guard !isSubmitting, !isProcessingPhoto else { return false }
+        guard !isSubmitting, !isProcessingPhoto, !showPages else { return false }
         switch mode {
         case .url:
             return ImportSourceFormatting.normalizedURLString(urlText) != nil
@@ -370,6 +373,17 @@ struct ImportSourceSheet: View {
                         .disabled(isSubmitting)
                 }
             }
+            .sheet(isPresented: $showPages) {
+                PageComposer(replacing: selectedFile != nil) { data in
+                    guard showPages, mode == .file, !isSubmitting else { return }
+                    selectedFile = SelectedFileAttachment(
+                        kind: .pdf, fileName: "Scanned pages.pdf", mimeType: "application/pdf",
+                        data: data, utf8Text: nil
+                    )
+                    errorMessage = nil
+                    showPages = false
+                }
+            }
             .fileImporter(
                 isPresented: $showFileImporter,
                 allowedContentTypes: Self.allowedFileTypes,
@@ -416,6 +430,10 @@ struct ImportSourceSheet: View {
             ImportFilePanelView(
                 selectedFile: selectedFile,
                 customTitle: $customTitle,
+                onMakePDF: {
+                    guard !isSubmitting else { return }
+                    showPages = true
+                },
                 onChooseFile: {
                     MeekerHaptics.lightTap()
                     errorMessage = nil
@@ -662,7 +680,7 @@ struct ImportSourceSheet: View {
     }
 
     private func handleSubmit() {
-        guard !isSubmitting else { return }
+        guard !isSubmitting, !showPages else { return }
         errorMessage = nil
         let built = buildPreparedPayload()
         let payload: PreparedSourcePayload
@@ -939,6 +957,7 @@ private struct ImportURLPanelView: View {
 private struct ImportFilePanelView: View {
     let selectedFile: SelectedFileAttachment?
     @Binding var customTitle: String
+    let onMakePDF: () -> Void
     let onChooseFile: () -> Void
     let onClearFile: () -> Void
 
@@ -1029,6 +1048,16 @@ private struct ImportFilePanelView: View {
                 .buttonStyle(.plain)
             }
 
+            Button(action: onMakePDF) {
+                Label("Make a PDF", systemImage: "doc.on.doc")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Combine photos or scanned pages into a single file.")
+            .accessibilityIdentifier("file.pages")
+
             TextField("Custom title (optional)", text: $customTitle)
                 .font(.caption)
                 .meekerPaste()
@@ -1042,6 +1071,308 @@ private struct ImportFilePanelView: View {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 1)
         )
+    }
+}
+
+// MARK: - Scan or combine pages
+
+private actor PageRenderer {
+    static let shared = PageRenderer()
+
+    func photo(_ url: URL) throws -> PageDocument.Page {
+        try PageDocument.Page(photo: url)
+    }
+
+    func scan(_ image: UIImage) throws -> PageDocument.Page {
+        try Task.checkCancellation()
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { throw PageDocument.Failure.unreadable }
+        let scale = min(image.scale, CGFloat(PageDocument.longEdge) / max(size.width, size.height))
+        let bounds = CGRect(x: 0, y: 0, width: size.width * scale, height: size.height * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let upright = UIGraphicsImageRenderer(size: bounds.size, format: format).image { _ in
+            image.draw(in: bounds)
+        }
+        guard let pixels = upright.cgImage else { throw PageDocument.Failure.unreadable }
+        return try PageDocument.Page(pixels: pixels)
+    }
+
+    func pdf(_ pages: [PageDocument.Page]) throws -> Data {
+        try PageDocument.pdf(pages)
+    }
+}
+
+private struct PickedPage: Transferable {
+    let page: PageDocument.Page
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { received in
+            let page = try await PageRenderer.shared.photo(received.file)
+            return PickedPage(page: page)
+        }
+    }
+}
+
+private struct PageComposer: View {
+    let replacing: Bool
+    let onUse: (Data) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var pages: [PageDocument.Page] = []
+    @State private var photos: [PhotosPickerItem] = []
+    @State private var scanning = false
+    @State private var preview: PageDocument.Page?
+    @State private var job: Task<Void, Never>?
+    @State private var message: String?
+
+    private var available: Int { PageDocument.limit - pages.count }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if available > 0 {
+                        if VNDocumentCameraViewController.isSupported {
+                            Button("Scan pages", systemImage: "doc.viewfinder", action: openCamera)
+                        }
+                        PhotosPicker(
+                            selection: $photos, maxSelectionCount: available,
+                            selectionBehavior: .ordered, matching: .images
+                        ) {
+                            Label("Choose pages", systemImage: "photo.on.rectangle.angled")
+                        }
+                    }
+                    if job != nil { ProgressView("Preparing PDF pages…") }
+                    if let message { Text(message).foregroundStyle(.secondary) }
+                } footer: {
+                    if available == 0 {
+                        Text("All eight pages are in use. Remove a page to add another.")
+                    } else if replacing {
+                        Text("Your current file stays selected until you tap Replace File.")
+                    } else {
+                        Text("Choose up to eight pages in reading order. Review them here before importing.")
+                    }
+                }
+
+                if pages.isEmpty {
+                    ContentUnavailableView(
+                        "Make a PDF", systemImage: "doc.on.doc",
+                        description: Text("Turn notes, receipts or whiteboards into a single source.")
+                    )
+                    .listRowBackground(Color.clear)
+                } else {
+                    Section("Page order") {
+                        ForEach(Array(pages.enumerated()), id: \.element.id) { index, page in
+                            row(page, at: index)
+                        }
+                    }
+                }
+            }
+            .disabled(job != nil)
+            .navigationTitle("PDF pages")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(job != nil)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        job?.cancel()
+                        dismiss()
+                    }
+                    .accessibilityIdentifier("pages.cancel")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(replacing ? "Replace File" : "Create PDF") {
+                        run {
+                            let data = try await PageRenderer.shared.pdf(pages)
+                            try Task.checkCancellation()
+                            onUse(data)
+                        }
+                    }
+                    .disabled(job != nil || pages.isEmpty)
+                    .accessibilityIdentifier("pages.confirm")
+                }
+            }
+            .sheet(item: $preview) { page in
+                NavigationStack {
+                    if let image = UIImage(data: page.jpeg) {
+                        Image(uiImage: image).resizable().scaledToFit()
+                            .accessibilityLabel("Page preview")
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Done") { preview = nil }
+                                }
+                            }
+                    }
+                }
+            }
+            .onChange(of: photos) { _, selection in
+                guard !selection.isEmpty else { return }
+                photos = []
+                add(count: selection.count) { index in
+                    guard let transfer = try await selection[index].loadTransferable(type: PickedPage.self)
+                    else { throw PageDocument.Failure.unreadable }
+                    return transfer.page
+                }
+            }
+            .fullScreenCover(isPresented: $scanning) {
+                PageScanner { outcome in
+                    scanning = false
+                    switch outcome {
+                    case .cancelled: break
+                    case .failed: message = "Scanning failed. Try again or choose photos."
+                    case .complete(let scan):
+                        add(count: scan.pageCount) { index in
+                            try await PageRenderer.shared.scan(scan.imageOfPage(at: index))
+                        }
+                    }
+                }
+                .ignoresSafeArea()
+            }
+            .onDisappear { job?.cancel() }
+        }
+    }
+
+    private func row(_ page: PageDocument.Page, at index: Int) -> some View {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
+        return layout {
+            Button {
+                preview = page
+            } label: {
+                HStack {
+                    if let image = UIImage(data: page.preview) {
+                        Image(uiImage: image).resizable().scaledToFit()
+                            .frame(width: 68, height: 80)
+                            .shadow(color: .black.opacity(0.16), radius: 2, y: 1)
+                    }
+                    Text("Page \(index + 1)").font(.headline)
+                }
+                .foregroundStyle(.primary)
+            }
+            .accessibilityLabel("Preview page \(index + 1)")
+            .accessibilityIdentifier("pages.preview.\(index)")
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+            HStack(spacing: 0) {
+                Button { move(page, by: -1) } label: {
+                    Image(systemName: "arrow.up").frame(width: 44, height: 44)
+                }
+                .disabled(index == 0)
+                .accessibilityLabel("Move page \(index + 1) up")
+                .accessibilityIdentifier("pages.up.\(index)")
+                Button { move(page, by: 1) } label: {
+                    Image(systemName: "arrow.down").frame(width: 44, height: 44)
+                }
+                .disabled(index + 1 == pages.count)
+                .accessibilityLabel("Move page \(index + 1) down")
+                .accessibilityIdentifier("pages.down.\(index)")
+                Button(role: .destructive) {
+                    pages.removeAll { $0.id == page.id }
+                    message = nil
+                } label: {
+                    Image(systemName: "trash").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Remove page \(index + 1)")
+                .accessibilityIdentifier("pages.remove.\(index)")
+            }
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private func move(_ page: PageDocument.Page, by offset: Int) {
+        guard let current = pages.firstIndex(where: { $0.id == page.id }),
+              pages.indices.contains(current + offset) else { return }
+        pages.swapAt(current, current + offset)
+        MeekerHaptics.lightTap()
+    }
+
+    private func openCamera() {
+        run {
+            let allowed = await AVCaptureDevice.requestAccess(for: .video)
+            try Task.checkCancellation()
+            if allowed {
+                scanning = true
+            } else {
+                message = "Allow camera access in Settings to scan, or choose photos instead."
+            }
+        }
+    }
+
+    private func add(count: Int, load: @escaping @MainActor (Int) async throws -> PageDocument.Page) {
+        guard count > 0, count <= available else {
+            message = "That selection won’t fit. You can add up to \(available) more."
+            return
+        }
+        run {
+            var batch: [PageDocument.Page] = []
+            for index in 0..<count {
+                try Task.checkCancellation()
+                batch.append(try await load(index))
+            }
+            try Task.checkCancellation()
+            pages += batch
+        }
+    }
+
+    private func run(_ work: @escaping @MainActor () async throws -> Void) {
+        guard job == nil else { return }
+        message = nil
+        job = Task {
+            defer { job = nil }
+            do {
+                try Task.checkCancellation()
+                try await work()
+            } catch {
+                if !Task.isCancelled {
+                    message = "Couldn’t prepare those pages. Try smaller photos or a different selection."
+                }
+            }
+        }
+    }
+}
+
+private struct PageScanner: UIViewControllerRepresentable {
+    // VisionKit supplies an immutable scan. Pass it once to the main actor before reading any page.
+    enum Outcome: @unchecked Sendable {
+        case complete(VNDocumentCameraScan), cancelled, failed
+    }
+
+    let receive: @MainActor @Sendable (Outcome) -> Void
+
+    func makeCoordinator() -> Delegate { Delegate(receive: receive) }
+
+    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
+        let controller = VNDocumentCameraViewController()
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ controller: VNDocumentCameraViewController, context: Context) {}
+
+    final class Delegate: NSObject, VNDocumentCameraViewControllerDelegate {
+        let receive: @MainActor @Sendable (Outcome) -> Void
+
+        init(receive: @escaping @MainActor @Sendable (Outcome) -> Void) {
+            self.receive = receive
+        }
+
+        private func finish(_ outcome: Outcome) {
+            Task { @MainActor [receive] in receive(outcome) }
+        }
+
+        func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
+            finish(.cancelled)
+        }
+
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) {
+            finish(.failed)
+        }
+
+        func documentCameraViewController(
+            _ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan
+        ) {
+            finish(.complete(scan))
+        }
     }
 }
 
