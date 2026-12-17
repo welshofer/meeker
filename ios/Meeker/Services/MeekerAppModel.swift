@@ -59,8 +59,12 @@ final class MeekerAppModel {
     @ObservationIgnored let projectChats = ProjectChatStore()
 
     // Persisted domain state (mirrored in SharedStore App Group)
-    var sessions: [MeekerSession] = []
-    var actionItems: [ActionItem] = []
+    var sessions: [MeekerSession] = [] {
+        didSet { cachedMemoryTopics = nil }
+    }
+    var actionItems: [ActionItem] = [] {
+        didSet { cachedMemoryWaiting = nil }
+    }
     var preferences: UserPreferences = UserPreferences()
     var cloudSettings: CloudSettings = CloudSettings()
     var dailyBriefing: DailyBriefing?
@@ -9918,6 +9922,27 @@ final class MeekerAppModel {
             actionItems: actionItems,
             memoryBankConfigured: cloudConfig?.agentEngineId != nil
         )
+    }
+
+    // Read the observable source on cache hits too. A view that re-renders for
+    // a keystroke must still observe the next edit to a conversation or action.
+    @ObservationIgnored private var cachedMemoryWaiting: MemoryWaitingIndex?
+    @ObservationIgnored private var cachedMemoryTopics: [MemoryTopic]?
+
+    var memoryWaiting: MemoryWaitingIndex {
+        let items = actionItems
+        if let cachedMemoryWaiting { return cachedMemoryWaiting }
+        let index = MemoryWaitingIndex(actions: items)
+        cachedMemoryWaiting = index
+        return index
+    }
+
+    var memoryTopics: [MemoryTopic] {
+        let archive = sessions
+        if let cachedMemoryTopics { return cachedMemoryTopics }
+        let topics = MemoryTopicExtractor.extractTopTopics(from: archive, limit: 8)
+        cachedMemoryTopics = topics
+        return topics
     }
 
     func itemsLinked(to session: MeekerSession) -> [ActionItem] {
