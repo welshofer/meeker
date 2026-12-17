@@ -21,6 +21,28 @@ public final class SharedStore: @unchecked Sendable {
         public var hasSeededDemo: Bool
         public var pendingMutations: [PendingCloudMutation]
         public var stateVersion: Int
+        fileprivate var focusCheckpoint: FocusCheckpoint?
+
+        public internal(set) var activeFocusSession: FocusSessionState? {
+            get { focusCheckpoint?.restore(accountID: cloudSettings.userId, actions: actionItems) }
+            set { focusCheckpoint = newValue.map { FocusCheckpoint($0, accountID: cloudSettings.userId) } }
+        }
+
+        /// Call inside mutate. If another process finished the reminder or a
+        /// different session took its place, leave the current timer intact.
+        public mutating func replaceFocus(
+            _ expected: FocusCheckpoint?, with next: FocusSessionState?, accountID: String
+        ) -> Bool {
+            guard cloudSettings.userId == accountID, focusCheckpoint == expected else { return false }
+            let proposed = next.map { FocusCheckpoint($0, accountID: accountID) }
+            if let proposed, proposed.restore(accountID: accountID, actions: actionItems) == nil { return false }
+            focusCheckpoint = proposed
+            return true
+        }
+
+        fileprivate mutating func reconcileFocus() {
+            if focusCheckpoint != nil, activeFocusSession == nil { focusCheckpoint = nil }
+        }
 
         /// A failed transaction can return the last readable local content for display.
         /// Never use this transient, token-free snapshot to replace a live session.
@@ -64,7 +86,7 @@ public final class SharedStore: @unchecked Sendable {
 
         private enum CodingKeys: String, CodingKey {
             case sessions, actionItems, preferences, cloudSettings, widgetFilter, dailyBriefing, hasSeededDemo, pendingMutations
-            case stateVersion, lastLocalMutationAtISO, lastWidgetCloudFetchISO, credentialNamespace
+            case stateVersion, lastLocalMutationAtISO, lastWidgetCloudFetchISO, credentialNamespace, focusCheckpoint
         }
 
         public init(from decoder: Decoder) throws {
@@ -81,6 +103,9 @@ public final class SharedStore: @unchecked Sendable {
             self.lastLocalMutationAtISO = try c.decodeIfPresent(String.self, forKey: .lastLocalMutationAtISO)
             self.lastWidgetCloudFetchISO = try c.decodeIfPresent(String.self, forKey: .lastWidgetCloudFetchISO)
             credentialNamespace = try c.decodeIfPresent(UUID.self, forKey: .credentialNamespace)
+            // A malformed optional timer must never invalidate a conversation.
+            focusCheckpoint = try? c.decodeIfPresent(FocusCheckpoint.self, forKey: .focusCheckpoint)
+            reconcileFocus()
         }
     }
 
@@ -145,6 +170,7 @@ public final class SharedStore: @unchecked Sendable {
             let previous = state.cloudSettings
             let wasSignedOut = previous.explicitlySignedOut
             transform(&state)
+            state.reconcileFocus()
             state.stateVersion += 1
             let signedOut = state.cloudSettings.explicitlySignedOut
             if signedOut { state.cloudSettings.clearLocalTokens() }

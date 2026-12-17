@@ -63,10 +63,21 @@ final class MeekerAppModel {
         didSet { cachedMemoryTopics = nil }
     }
     var actionItems: [ActionItem] = [] {
-        didSet { cachedMemoryWaiting = nil }
+        didSet {
+            cachedMemoryWaiting = nil
+            if let timer = activeFocusSession {
+                let account = cloudSettings.userId
+                let updated = FocusCheckpoint(timer, accountID: account).restore(accountID: account, actions: actionItems)
+                if updated != timer { activeFocusSession = updated }
+            }
+        }
     }
     var preferences: UserPreferences = UserPreferences()
-    var cloudSettings: CloudSettings = CloudSettings()
+    var cloudSettings: CloudSettings = CloudSettings() {
+        didSet {
+            if cloudSettings.userId != oldValue.userId { activeFocusSession = nil }
+        }
+    }
     var dailyBriefing: DailyBriefing?
 
     // Active brain-dump studio state
@@ -119,7 +130,8 @@ final class MeekerAppModel {
     var cloudConfig: CloudConfigResponse?
     var lastHealthLatencyMs: Int?
     var pendingMutations: [PendingCloudMutation] = []
-    var activeFocusSession: FocusSessionState?
+    private(set) var activeFocusSession: FocusSessionState?
+    private(set) var savingFocus = false
     var toastMessage: String?
     var isSavingDrive = false
     var isSigningInWithGoogle = false
@@ -203,7 +215,9 @@ final class MeekerAppModel {
         #if DEBUG
         var fixtureLock: URL?
         if isUITest {
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            // A UI test can relaunch into its own temporary workspace.
+            let testID = ProcessInfo.processInfo.environment["MEEKER_TEST_WORKSPACE"].flatMap(UUID.init(uuidString:))
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent((testID ?? UUID()).uuidString)
             store = SharedStore(directoryURL: dir, tokenStore: InMemoryTokenBackend())
             let target = dir.appendingPathComponent("meeker-state-v1.lock")
             if ProcessInfo.processInfo.arguments.contains("--unavailable-at-launch") {
@@ -890,6 +904,7 @@ final class MeekerAppModel {
         self.actionItems = state.actionItems
         self.preferences = state.preferences
         self.cloudSettings = state.cloudSettings
+        self.activeFocusSession = state.activeFocusSession
         self.dailyBriefing = state.dailyBriefing
         self.pendingMutations = state.pendingMutations
         self.lastActionsETag = nil
@@ -1007,42 +1022,74 @@ final class MeekerAppModel {
 
     // MARK: - Focus Sprint Timer
 
-    func startFocusSession(for item: ActionItem, minutes: Int = 25) {
-        guard item.kind == .task, item.status != .completed else { return }
-        activeFocusSession = FocusSessionState(
-            itemId: item.id,
-            itemTitle: item.title,
-            durationSeconds: max(5, minutes) * 60
-        )
+    // Queue only the timer change behind previous reminder saves. A timer
+    // control must not replace newer actions from a widget with a UI snapshot.
+    private func saveFocus(_ next: FocusSessionState?) async -> Bool {
+        guard !savingFocus else { return false }
+        savingFocus = true
+        defer { savingFocus = false }
+        let account = cloudSettings.userId
+        let generation = accountSession.generation
+        let previous = activeFocusSession.map { FocusCheckpoint($0, accountID: account) }
+        let storeRef = store
+        let (saved, changed): (SharedStore.PersistedState, Bool) = await withCheckedContinuation { continuation in
+            persistQueue.async {
+                var applied = false
+                let snapshot = storeRef.mutate { state in
+                    applied = state.replaceFocus(previous, with: next, accountID: account)
+                }
+                continuation.resume(returning: (snapshot, applied))
+            }
+        }
+        guard generation == accountSession.generation, account == cloudSettings.userId else { return false }
+        guard !saved.isReadOnlySnapshot else {
+            showToast("Couldn’t save the timer. Please try again.")
+            return false
+        }
+        let current = saved.activeFocusSession.flatMap {
+            FocusCheckpoint($0, accountID: account).restore(accountID: account, actions: actionItems)
+        }
+        guard saved.cloudSettings.userId == account else { return false }
+        activeFocusSession = current
+        guard changed, current?.id == next?.id else {
+            showToast("The reminder or timer has changed.")
+            return false
+        }
+        return true
+    }
+
+    func startFocusSession(for item: ActionItem, minutes: Int = 25) async -> Bool {
+        guard item.kind == .task, item.status == .created else { return false }
+        let timer = FocusSessionState(itemId: item.id, itemTitle: item.title, durationSeconds: max(5, minutes) * 60)
+        guard await saveFocus(timer) else { return false }
         MeekerHaptics.actionApproved()
-        showToast("Focus sprint (\(minutes)m) started for \"\(item.title)\"")
+        return true
     }
 
-    func toggleFocusPause() {
+    func restartFocus(minutes: Int) async {
+        guard let timer = activeFocusSession, let task = actionItems.first(where: { $0.id == timer.itemId }) else { return }
+        _ = await startFocusSession(for: task, minutes: minutes)
+    }
+
+    func toggleFocusPause() async {
+        guard let session = activeFocusSession, !session.isFinished() else { return }
+        if await saveFocus(session.isPaused ? session.resumed() : session.paused()) { MeekerHaptics.lightTap() }
+    }
+
+    func extendFocusSession(minutes: Int = 5) async {
         guard let session = activeFocusSession else { return }
-        activeFocusSession = session.isPaused ? session.resumed() : session.paused()
-        MeekerHaptics.lightTap()
+        if await saveFocus(session.extended(bySeconds: minutes * 60)) { MeekerHaptics.lightTap() }
     }
 
-    func extendFocusSession(minutes: Int = 5) {
-        guard let session = activeFocusSession else { return }
-        activeFocusSession = session.extended(bySeconds: minutes * 60)
-        MeekerHaptics.lightTap()
-    }
-
-    func endFocusSession() {
-        activeFocusSession = nil
-        MeekerHaptics.lightTap()
+    func endFocusSession() async {
+        if await saveFocus(nil) { MeekerHaptics.lightTap() }
     }
 
     func completeFocusedTask() async {
-        guard let session = activeFocusSession else { return }
-        activeFocusSession = nil
-        if let item = actionItems.first(where: { $0.id == session.itemId }), item.status != .completed {
-            await toggleTaskCompleted(item)
-        } else {
-            MeekerHaptics.actionApproved()
-        }
+        guard let session = activeFocusSession, await saveFocus(nil),
+              let item = actionItems.first(where: { $0.id == session.itemId }),
+              item.kind == .task, item.status == .created else { return }
+        await toggleTaskCompleted(item)
     }
 
     private static func isLegacyOfflineStubAnswer(_ text: String?) -> Bool {
