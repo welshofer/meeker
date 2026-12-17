@@ -262,7 +262,9 @@ final class SpeechCaptureEngine {
     /// Stops recording and returns the captured WAV file URL (if audio buffers were captured).
     @discardableResult
     func stopRecording() -> URL? {
-        let url = stopRecordingInternal(deactivateSession: true)
+        // Text-only conversations also call stop. Leave the shared audio session
+        // available for other playback when this recorder is idle.
+        let url = isRecording ? stopRecordingInternal(deactivateSession: true) : nil
         lastCapturedAudioURL = url
         return url
     }
