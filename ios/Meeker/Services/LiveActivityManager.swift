@@ -101,3 +101,44 @@ final class LiveActivityManager {
         }
     }
 }
+
+/// Keep Focus independent from recording. Serialize ActivityKit calls across
+/// quick pause, restart and end actions, including the first load after a quit.
+@MainActor
+final class FocusLiveActivityManager {
+    static let shared = FocusLiveActivityManager()
+    private var pending: Task<Void, Never>?
+
+    func reconcile(_ timer: FocusSessionState?, allowStart: Bool = false) {
+        let previous = pending
+        // Keep non-Sendable Activity handles on the same executor as their
+        // asynchronous update and dismissal calls. Only immutable input crosses.
+        pending = Task.detached { [previous, timer, allowStart] in
+            await previous?.value
+            let activities = Activity<MeekerFocusAttributes>.activities.filter {
+                $0.activityState == .active || $0.activityState == .stale
+            }
+            let plan = FocusActivityPlan(
+                existing: activities.map { ($0.id, $0.attributes.sessionID, $0.content.state) },
+                current: timer, allowStart: allowStart && ActivityAuthorizationInfo().areActivitiesEnabled
+            )
+            for change in plan.changes {
+                switch change {
+                case .end(let id):
+                    await activities.first(where: { $0.id == id })?.end(nil, dismissalPolicy: .immediate)
+                case .update(let id, let state):
+                    await activities.first(where: { $0.id == id })?.update(
+                        ActivityContent(state: state, staleDate: state.staleDate)
+                    )
+                case .request(let id, let state):
+                    // Activity limits and system settings must never prevent a local timer.
+                    _ = try? Activity.request(
+                        attributes: MeekerFocusAttributes(sessionID: id),
+                        content: ActivityContent(state: state, staleDate: state.staleDate),
+                        pushType: nil
+                    )
+                }
+            }
+        }
+    }
+}
