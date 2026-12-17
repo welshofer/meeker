@@ -127,6 +127,7 @@ public struct MeekerAPIClient: Sendable {
     public let settings: CloudSettings
     private let session: URLSession
     private let maxGetRetries: Int
+    private var widgetRequest: (store: SharedStore, snapshot: SharedStore.PersistedState)?
     private let baseRetryDelayNanos: UInt64
 
     public init(
@@ -139,6 +140,36 @@ public struct MeekerAPIClient: Sendable {
         self.session = session
         self.maxGetRetries = max(0, maxGetRetries)
         self.baseRetryDelayNanos = baseRetryDelayNanos
+    }
+
+    /// Widget action replay and the subsequent list request each belong to
+    /// one saved revision. Foreground clients keep the regular URLSession path.
+    public init(widgetStore: SharedStore, matching snapshot: SharedStore.PersistedState, session: URLSession) {
+        self.init(settings: snapshot.cloudSettings, session: session, maxGetRetries: 0)
+        widgetRequest = (widgetStore, snapshot)
+    }
+
+    private func requestData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        guard let widgetRequest else { return try await session.data(for: request) }
+        let (replies, continuation) = AsyncThrowingStream<(Data, URLResponse), Error>.makeStream()
+        let task = session.dataTask(with: request) { data, response, error in
+            if let error {
+                continuation.finish(throwing: error)
+            } else if let data, let response {
+                continuation.yield((data, response))
+                continuation.finish()
+            } else {
+                continuation.finish(throwing: MeekerAPIError.offline)
+            }
+        }
+        // The task starts suspended. Never wait for transport under the store
+        // lock. A cancelled consumer also cancels a task already in flight.
+        defer { task.cancel() }
+        guard widgetRequest.store.startWidgetTask(task, matching: widgetRequest.snapshot) else {
+            throw CancellationError()
+        }
+        for try await reply in replies { return reply }
+        throw CancellationError()
     }
 
     private func encodePathSegment(_ raw: String) -> String {
@@ -223,7 +254,7 @@ public struct MeekerAPIClient: Sendable {
         var lastError: Error = MeekerAPIError.offline
         for attempt in 0..<attemptsAllowed {
             do {
-                let (data, response) = try await session.data(for: req)
+                let (data, response) = try await requestData(for: req)
                 guard let http = response as? HTTPURLResponse else {
                     throw MeekerAPIError.offline
                 }
@@ -1946,7 +1977,7 @@ public struct MeekerAPIClient: Sendable {
         var lastError: Error = MeekerAPIError.offline
         for attempt in 0..<attemptsAllowed {
             do {
-                let (data, response) = try await session.data(for: req)
+                let (data, response) = try await requestData(for: req)
                 guard let http = response as? HTTPURLResponse else {
                     throw MeekerAPIError.offline
                 }

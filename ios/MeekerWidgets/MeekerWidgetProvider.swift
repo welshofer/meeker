@@ -84,9 +84,7 @@ struct MeekerTimelineProvider: TimelineProvider {
     private static func refreshFromCloudIfAvailable() async {
         let now = Date()
         let initial = SharedStore.shared.load()
-        guard let token = initial.cloudSettings.firebaseIdToken,
-              !token.isEmpty,
-              !initial.cloudSettings.needsFirebaseTokenRefresh() else { return }
+        guard initial.matchesWidgetRefresh(initial, now: now) else { return }
 
         // 1. Respect foreground app / AppIntent cooldown: if a local mutation happened within the last 12s,
         //    the foreground app or intent already owns the live HTTP call and wrote fresh state to SharedStore.
@@ -109,68 +107,57 @@ struct MeekerTimelineProvider: TimelineProvider {
 
         // Stamp fetch claim atomically under cross-process flock before hitting the network.
         let nowISO = ISO8601DateFormatter().string(from: now)
-        let claimed = SharedStore.shared.mutate { persisted in
+        let claim = SharedStore.shared.applyWidgetRefresh(matching: initial) { persisted in
             persisted.lastWidgetCloudFetchISO = nowISO
         }
 
-        guard !claimed.isReadOnlySnapshot else { return }
+        guard let claimed = claim else { return }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 3
         config.timeoutIntervalForResource = 3
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 
-        let client = MeekerAPIClient(settings: claimed.cloudSettings, session: session, maxGetRetries: 0)
-
         // Drain up to 5 queued offline mutations within the 3-second extension budget.
         let queued = Array(claimed.pendingMutations.prefix(5))
-        var hasUnflushedMutations = !queued.isEmpty
+        var expected = claimed
         if !queued.isEmpty {
+            let client = MeekerAPIClient(widgetStore: SharedStore.shared, matching: claimed, session: session)
             var completedIds: Set<String> = []
             var droppedDismissItemIds: Set<String> = []
             var failedIds: [String] = []
             var updatedItems: [ActionItem] = []
 
             for mutation in queued {
+                // Never send another account's local fields, even when a queued
+                // mutation happens to reference the same action identifier.
+                var matches = claimed.actionItems.lazy.filter { $0.id == mutation.itemId }.makeIterator()
+                guard let localItem = matches.next() else {
+                    if mutation.kind == .create || mutation.kind == .update {
+                        completedIds.insert(mutation.id)
+                        continue
+                    }
+                    break
+                }
+                guard matches.next() == nil, localItem.userId == claimed.cloudSettings.userId else { break }
                 do {
+                    let reply: ActionItem?
                     switch mutation.kind {
                     case .create:
-                        guard let localItem = claimed.actionItems.first(where: { $0.id == mutation.itemId }) else {
-                            completedIds.insert(mutation.id)
-                            continue
-                        }
-                        let created = try await client.createAction(localItem)
-                        completedIds.insert(mutation.id)
-                        updatedItems.append(created)
+                        reply = try await client.createAction(localItem)
                     case .approve:
-                        let response = try await client.approveAction(id: mutation.itemId)
-                        completedIds.insert(mutation.id)
-                        if let item = response.item { updatedItems.append(item) }
-                    case .complete:
-                        let response = try await client.completeAction(id: mutation.itemId, completed: true)
-                        completedIds.insert(mutation.id)
-                        if let item = response.item { updatedItems.append(item) }
-                    case .uncomplete:
-                        let response = try await client.completeAction(id: mutation.itemId, completed: false)
-                        completedIds.insert(mutation.id)
-                        if let item = response.item { updatedItems.append(item) }
+                        reply = try await client.approveAction(id: mutation.itemId).item
+                    case .complete, .uncomplete:
+                        reply = try await client.completeAction(id: mutation.itemId, completed: mutation.kind == .complete).item
                     case .undo:
-                        let response = try await client.undoAction(id: mutation.itemId)
-                        completedIds.insert(mutation.id)
-                        if let item = response.item { updatedItems.append(item) }
+                        reply = try await client.undoAction(id: mutation.itemId).item
                     case .dismiss:
-                        let response = try await client.patchAction(
+                        reply = try await client.patchAction(
                             id: mutation.itemId,
                             patch: ActionItemPatch(status: .dismissed)
-                        )
-                        completedIds.insert(mutation.id)
-                        if let item = response.item { updatedItems.append(item) }
+                        ).item
                     case .update:
-                        guard let localItem = claimed.actionItems.first(where: { $0.id == mutation.itemId }) else {
-                            completedIds.insert(mutation.id)
-                            continue
-                        }
-                        let response = try await client.patchAction(
+                        reply = try await client.patchAction(
                             id: mutation.itemId,
                             patch: ActionItemPatch(
                                 title: localItem.title,
@@ -185,10 +172,13 @@ struct MeekerTimelineProvider: TimelineProvider {
                                 priority: localItem.priority,
                                 tags: localItem.tags
                             )
-                        )
-                        completedIds.insert(mutation.id)
-                        if let item = response.item { updatedItems.append(item) }
+                        ).item
                     }
+                    if let reply {
+                        guard reply.userId == claimed.cloudSettings.userId, reply.id == mutation.itemId else { break }
+                        updatedItems.append(reply)
+                    }
+                    completedIds.insert(mutation.id)
                 } catch let apiErr as MeekerAPIError {
                     if apiErr.isTransient || apiErr.isUnauthorized {
                         // Stop flushing immediately on offline/rate-limit/auth errors to preserve budget & queue.
@@ -208,7 +198,7 @@ struct MeekerTimelineProvider: TimelineProvider {
             }
 
             if !completedIds.isEmpty || !failedIds.isEmpty || !updatedItems.isEmpty {
-                let afterFlush = SharedStore.shared.mutate { persisted in
+                let afterFlush = SharedStore.shared.applyWidgetRefresh(matching: claimed) { persisted in
                     if !completedIds.isEmpty {
                         persisted.pendingMutations.removeAll { completedIds.contains($0.id) }
                     }
@@ -227,23 +217,19 @@ struct MeekerTimelineProvider: TimelineProvider {
                         SharedStore.pruneDailyBriefing(in: &persisted)
                     }
                 }
-                guard !afterFlush.isReadOnlySnapshot else { return }
-                hasUnflushedMutations = !afterFlush.pendingMutations.isEmpty
+                guard let afterFlush else { return }
+                expected = afterFlush
             }
         }
 
-        // Never pull a full GET /api/actions snapshot while offline mutations remain unflushed.
-        guard !hasUnflushedMutations else { return }
+        // Carry our own successful writes forward. A new arbitrary snapshot
+        // must never become the baseline for requests made by an older client.
+        let client = MeekerAPIClient(widgetStore: SharedStore.shared, matching: expected, session: session)
+        guard expected.pendingMutations.isEmpty,
+              let remoteActions = try? await client.fetchActions(),
+              remoteActions.allSatisfy({ $0.userId == expected.cloudSettings.userId }) else { return }
 
-        // Snapshot stateVersion right before GET so any concurrent app/intent mutation invalidates stale GET data.
-        let beforeFetch = SharedStore.shared.load()
-        guard !beforeFetch.isReadOnlySnapshot else { return }
-        let preFetchVersion = beforeFetch.stateVersion
-        guard let remoteActions = try? await client.fetchActions() else { return }
-
-        SharedStore.shared.mutate { persisted in
-            // Optimistic concurrency guard: discard GET snapshot if the user mutated state while GET was in flight!
-            guard persisted.stateVersion == preFetchVersion, persisted.pendingMutations.isEmpty else { return }
+        SharedStore.shared.applyWidgetRefresh(matching: expected) { persisted in
             persisted.actionItems = ActionSyncMerger.mergeActions(
                 local: persisted.actionItems,
                 remote: remoteActions,
