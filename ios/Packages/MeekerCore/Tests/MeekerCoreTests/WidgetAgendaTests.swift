@@ -1,0 +1,105 @@
+import Foundation
+import Testing
+@testable import MeekerCore
+
+struct WidgetAgendaTests {
+    @Test func transitionsFollowInstantsAndExcludeSuggestions() throws {
+        let now = try #require(DateFormatting.parseISO("2026-01-01T18:00:00Z"))
+        func event(_ id: String, _ start: String, _ end: String) -> ActionItem {
+            ActionItem(id: id, kind: .calendarEvent, title: id, status: .scheduled, start: start, end: end)
+        }
+        let agenda = WidgetAgenda(.init(actionItems: [
+            event("later", "2026-01-01T10:10:00-08:00", "2026-01-01T18:12:00Z"),
+            event("soon", "2026-01-01T18:05:00Z", "2026-01-01T18:10:00Z"),
+            event("now", "2026-01-01T17:55:00Z", "2026-01-01T18:05:00Z"),
+            ActionItem(kind: .calendarEvent, title: "Pending", start: "2026-01-01T18:02:00Z"),
+            ActionItem(kind: .task, title: "Pending"),
+            ActionItem(kind: .task, title: "Real", status: .created)
+        ]))
+        #expect(agenda.schedule(at: now).map(\.id) == ["now", "soon", "later"])
+        let dates = agenda.timeline(from: now, through: now.addingTimeInterval(900)).dates
+        #expect(dates.map { $0.timeIntervalSince(now) } == [0, 300, 600, 720])
+        #expect(dates.map { agenda.snapshot(at: $0).nextEvent?.id } == ["now", "soon", "later", nil])
+        #expect(agenda.visibleTasks(at: now).map(\.title) == ["Real"])
+        #expect(agenda.snapshot(at: now).pendingApprovalsCount == 0)
+    }
+
+    @Test func midnightReplacesAllDayEventWithNewTasks() throws {
+        let midnight = Calendar.current.startOfDay(for: Date())
+        let now = midnight.addingTimeInterval(-60)
+        let agenda = WidgetAgenda(.init(actionItems: [
+            ActionItem(kind: .calendarEvent, title: "Trip", status: .scheduled,
+                       start: DateFormatting.ymdString(now), allDay: true),
+            ActionItem(kind: .task, title: "Pack", status: .created, dueDate: DateFormatting.ymdString(midnight))
+        ]))
+        #expect(agenda.timeline(from: now, through: midnight).dates == [now, midnight])
+        #expect(agenda.schedule(at: now).count == 1)
+        #expect(agenda.schedule(at: midnight).isEmpty)
+        #expect(agenda.visibleTasks(at: now).isEmpty)
+        #expect(agenda.visibleTasks(at: midnight).count == 1)
+    }
+
+    @Test func taskMembershipUsesLocalDaysAndKeepsPins() throws {
+        let day = Calendar.current.startOfDay(for: Date())
+        let noon = day.addingTimeInterval(12 * 3600)
+        let tomorrow = try #require(Calendar.current.date(byAdding: .day, value: 1, to: day))
+        func task(_ id: String, _ due: String?) -> ActionItem {
+            ActionItem(id: id, kind: .task, title: id, status: .created, dueDate: due)
+        }
+        var pin = task("pinned", nil)
+        pin.pinned = true
+        var state = SharedStore.PersistedState(actionItems: [
+            task("utc", DateFormatting.isoString(day.addingTimeInterval(22 * 3600))),
+            task("local", DateFormatting.localISOString(noon)),
+            task("old", DateFormatting.isoString(day.addingTimeInterval(-3600))),
+            task("future", DateFormatting.ymdString(tomorrow)),
+            pin
+        ])
+        let today = WidgetAgenda(state)
+        #expect(today.visibleTasks(at: noon).map(\.id) == ["pinned", "old", "local", "utc"])
+        #expect(today.snapshot(at: noon).overdueTasksCount == 1)
+        state.widgetFilter = .all
+        #expect(WidgetAgenda(state).visibleTasks(at: noon).count == 5)
+    }
+
+    @Test func denseTimelineIsBoundedAndEndsWithCurrentState() {
+        let now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(3600)
+        let events = (1...27).map { index in
+            ActionItem(kind: .calendarEvent, title: "Item \(index)", status: .scheduled,
+                       start: DateFormatting.isoString(now.addingTimeInterval(Double(30 * index))),
+                       end: DateFormatting.isoString(now.addingTimeInterval(Double(30 * index + 25))))
+        }
+        let agenda = WidgetAgenda(.init(actionItems: events))
+        let horizon = now.addingTimeInterval(900)
+        let first = agenda.timeline(from: now, through: horizon)
+        #expect(first.dates.count == 48)
+        #expect(first.dates.first == now)
+        #expect(first.dates.last == first.refresh)
+        #expect(first.refresh < horizon)
+        let next = agenda.timeline(from: first.refresh, through: horizon)
+        #expect(next.dates.first == first.refresh)
+        #expect(next.refresh == horizon)
+        let dates = first.dates.dropLast() + next.dates
+        #expect(dates.count == 55)
+        #expect(Array(dates) == Set(dates).sorted())
+        #expect(agenda.schedule(at: dates.last ?? now).isEmpty)
+    }
+
+    @Test func busyEveningPreservesMidnightAndIntermediateEnds() {
+        let midnight = Calendar.current.startOfDay(for: Date())
+        let now = midnight.addingTimeInterval(-360)
+        let events = [10, 40, 70, 100, 130, 160, 420].map { offset in
+            ActionItem(kind: .calendarEvent, title: "Event \(offset)", status: .scheduled,
+                       start: DateFormatting.isoString(now.addingTimeInterval(Double(offset))),
+                       end: DateFormatting.isoString(now.addingTimeInterval(Double(offset + 20))))
+        }
+        let task = ActionItem(kind: .task, title: "Pack", status: .created, dueDate: DateFormatting.ymdString(midnight))
+        let agenda = WidgetAgenda(.init(actionItems: events + [task]))
+        let dates = agenda.timeline(from: now, through: now.addingTimeInterval(900)).dates
+        let sixthEnd = now.addingTimeInterval(180)
+        #expect(dates.contains(sixthEnd))
+        #expect(agenda.schedule(at: sixthEnd).first?.item.title == "Event 420")
+        #expect(dates.contains(midnight))
+        #expect(agenda.visibleTasks(at: midnight).first?.id == task.id)
+    }
+}

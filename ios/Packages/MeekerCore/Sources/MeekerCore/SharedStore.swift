@@ -325,8 +325,8 @@ public final class SharedStore: @unchecked Sendable {
 
         let todayYmd = DateFormatting.ymdString(referenceDate)
         let overdueCount = openTasks.filter { task in
-            guard let due = task.dueDate, !due.isEmpty else { return false }
-            return due < todayYmd
+            guard let day = ReminderDay.dayKey(task.dueDate) else { return false }
+            return day < todayYmd
         }.count
 
         var staleTitles = state.actionItems
@@ -491,8 +491,8 @@ public final class SharedStore: @unchecked Sendable {
 
         let todayYmd = DateFormatting.ymdString(referenceDate)
         let overdueTasksCount = openTasks.filter { task in
-            guard let due = task.dueDate, !due.isEmpty else { return false }
-            return due < todayYmd
+            guard let day = ReminderDay.dayKey(task.dueDate) else { return false }
+            return day < todayYmd
         }.count
 
         let completedToday = state.actionItems.filter { item in
