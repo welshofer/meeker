@@ -283,6 +283,67 @@ final class ConversationTests: XCTestCase {
         XCTAssertFalse(corrected.label.contains("Jo "))
     }
 
+    func testPickerAppendsAndUndoesOnlyTheTemplate() {
+        let composer = app.descendants(matching: .any)["capture.composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        let text = "Original field notes"
+        composer.tap()
+        composer.typeText(text)
+        app.buttons["Add to conversation"].firstMatch.tap()
+        let picker = app.buttons["Choose a template"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 6))
+        picker.tap()
+        let first = app.buttons["capture.picker.brain-dump"].firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 6))
+        snapshot("Template chooser")
+        first.tap()
+        let undo = app.buttons["capture.starter.undo"].firstMatch
+        XCTAssertTrue(undo.waitForExistence(timeout: 8))
+        XCTAssertEqual(composer.value as? String, text + "\nTop priorities right now: ")
+        XCTAssertEqual(app.buttons["capture.send"].firstMatch.label, "Send message")
+        snapshot("Template appended")
+        undo.tap()
+        let restored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", text), object: composer)
+        XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 5), .completed)
+        XCTAssertFalse(undo.exists)
+    }
+
+    func testWideCaptureStarters() throws {
+        let composer = app.descendants(matching: .any)["capture.composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        try XCTSkipUnless(app.frame.width >= 760, "Requires the wide Capture layout")
+        let outline = app.buttons["capture.starter.project-outline"].firstMatch
+        XCTAssertTrue(outline.waitForExistence(timeout: 6))
+        snapshot("Capture starters")
+        outline.tap()
+        let undo = app.buttons["capture.starter.undo"].firstMatch
+        XCTAssertTrue(undo.waitForExistence(timeout: 6))
+        XCTAssertEqual(composer.value as? String, "Project goal: \nMilestones: \nNext steps: ")
+        snapshot("Editable project outline")
+        composer.tap()
+        composer.typeText("Site visit")
+        XCTAssertTrue(undo.waitForNonExistence(timeout: 5))
+        XCTAssertTrue((composer.value as? String)?.contains("Site visit") == true)
+        XCTAssertEqual(app.buttons["capture.send"].firstMatch.label, "Send message")
+    }
+
+    func testWideStarterShortcut() throws {
+        let meeting = app.buttons["capture.starter.meeting-notes"].firstMatch
+        let composer = app.descendants(matching: .any)["capture.composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        try XCTSkipUnless(app.frame.width >= 760, "Requires the wide Capture layout")
+        XCTAssertTrue(meeting.waitForExistence(timeout: 6))
+        app.typeKey("2", modifierFlags: [.command, .option])
+        let undo = app.buttons["capture.starter.undo"].firstMatch
+        XCTAssertTrue(undo.waitForExistence(timeout: 6))
+        XCTAssertTrue((composer.value as? String)?.hasPrefix("Meeting notes") == true)
+        _ = app.keyboards.firstMatch.waitForExistence(timeout: 2)
+        snapshot("Meeting notes by keyboard")
+        undo.tap()
+        XCTAssertTrue(undo.waitForNonExistence(timeout: 6))
+        XCTAssertEqual(app.buttons["capture.send"].firstMatch.label, "Talk live")
+    }
+
     func testCaptureToolsAndDraft() {
         let tools = app.buttons["Add to conversation"]
         XCTAssertTrue(tools.waitForExistence(timeout: 8))

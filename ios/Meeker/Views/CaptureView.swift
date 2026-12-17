@@ -15,6 +15,7 @@ struct CaptureView: View {
     @State private var showingMeetingMode = false
     private enum CaptureTool { case meeting, options, compose, source(ImportSourceSheet.Start) }
     @State private var nextTool: CaptureTool?
+    @State private var lastInsertion: CaptureTemplate.Insertion?
     @State private var sourceStart = ImportSourceSheet.Start.link
     @State private var importing = false
     @State private var importedProject: ActionItem?
@@ -55,7 +56,14 @@ struct CaptureView: View {
                     voicePanel
                 } secondary: {
                     VStack(spacing: 10) {
-                        if hasText { thread } else { Spacer() }
+                        if hasText {
+                            thread
+                        } else if !busy && model.pendingRetryAudioURL == nil {
+                            CaptureStarterGallery { template in insert(template, fromTools: false) }
+                                .disabled(showingTools || model.showSettings || model.selectedTab != .capture)
+                        } else {
+                            Spacer()
+                        }
                         footer
                     }
                 } compact: {
@@ -88,7 +96,11 @@ struct CaptureView: View {
             }
             .sheet(isPresented: $showingMicHelp) { microphoneHelp }
             .quickLookPreview($exportedPDFURL)
+            .onChange(of: model.captureDraft) {
+                if previousDraft == nil { lastInsertion = nil }
+            }
             .onChange(of: model.activeSessionId) {
+                lastInsertion = nil
                 selection = []
                 selectingExchange = nil
                 lastDismissed = nil
@@ -222,6 +234,20 @@ struct CaptureView: View {
                 }.font(.subheadline).padding(14).background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 18))
             } else if !hasText && !recording && !editorFocused {
                 GuestSyncBanner(model: model)
+            }
+            if !busy, previousDraft != nil {
+                HStack {
+                    Spacer()
+                    Button("Undo template", systemImage: "arrow.uturn.backward") {
+                        guard let previousDraft else { return }
+                        lastInsertion = nil
+                        model.captureDraft = previousDraft
+                        editorFocused = true
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("capture.starter.undo")
+                }
             }
             composer.disabled(recording || requestingMic)
         }
@@ -415,6 +441,20 @@ struct CaptureView: View {
         }
     }
 
+    private var previousDraft: String? {
+        lastInsertion?.previousDraft(ifUnchanged: model.captureDraft, sessionID: model.activeSessionId)
+    }
+
+    private func insert(_ template: CaptureTemplate, fromTools: Bool) {
+        guard !busy, model.selectedTab == .capture, !model.showSettings,
+              fromTools == showingTools else { return }
+        let insertion = template.inserting(into: model.captureDraft, sessionID: model.activeSessionId)
+        lastInsertion = insertion
+        model.captureDraft = insertion.draft
+        MeekerHaptics.lightTap()
+        if fromTools { choose(.compose) } else { editorFocused = true }
+    }
+
     private func choose(_ tool: CaptureTool) {
         nextTool = tool
         showingTools = false
@@ -440,13 +480,22 @@ struct CaptureView: View {
                     NavigationLink {
                         List(CaptureTemplate.presets) { template in
                             Button {
-                                if !draft.isEmpty { model.captureDraft += "\n" }
-                                model.captureDraft += template.starterText
-                                choose(.compose)
+                                insert(template, fromTools: true)
                             } label: {
-                                Label(template.title, systemImage: template.iconName)
+                                Label {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(template.title).font(.headline).foregroundStyle(Color.primary)
+                                        Text(template.subtitle).font(.subheadline).foregroundStyle(Color.primary.opacity(0.75))
+                                    }
+                                    .padding(.vertical, 4)
+                                } icon: {
+                                    Image(systemName: template.iconName).foregroundStyle(template.starterColor)
+                                }
                             }
-                            .accessibilityHint(template.subtitle)
+                            .disabled(busy)
+                            .accessibilityLabel(template.title)
+                            .accessibilityHint("Adds an editable template to your draft.")
+                            .accessibilityIdentifier("capture.picker.\(template.id)")
                         }
                         .navigationTitle("Templates")
                     } label: { Label("Choose a template", systemImage: "square.stack.3d.up") }
@@ -757,6 +806,94 @@ struct CaptureView: View {
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
+}
+
+private extension CaptureTemplate {
+    var starterColor: Color {
+        switch id {
+        case "meeting-notes": .indigo
+        case "daily-standup": .orange
+        case "research-brief": .teal
+        case "project-outline": .purple
+        case "trip-plan": .blue
+        default: MeekerTheme.amber
+        }
+    }
+}
+
+private struct CaptureStarterGallery: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorSchemeContrast) private var contrast
+    let choose: (CaptureTemplate) -> Void
+
+    var body: some View {
+        GeometryReader { geometry in
+            let columns = geometry.size.width < 430 || typeSize >= .xxLarge ? 1 : 2
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Start a draft").font(.title.bold()).accessibilityAddTraits(.isHeader)
+                        Text("Add an outline and edit it before sending.")
+                            .font(.body).foregroundStyle(Color.primary.opacity(contrast == .increased ? 1 : 0.75))
+                    }
+                    Grid(horizontalSpacing: 14, verticalSpacing: 14) {
+                        ForEach(Array(stride(from: 0, to: CaptureTemplate.presets.count, by: columns)), id: \.self) { start in
+                            GridRow {
+                                ForEach(start..<min(start + columns, CaptureTemplate.presets.count), id: \.self) { i in
+                                    card(CaptureTemplate.presets[i], index: i)
+                                }
+                            }
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: 620, alignment: .leading)
+                .padding(.horizontal, 20).padding(.vertical, 18)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.interactively)
+        }
+    }
+
+    private func card(_ template: CaptureTemplate, index: Int) -> some View {
+        let color = template.starterColor
+        let shape = RoundedRectangle(cornerRadius: 21, style: .continuous)
+        let number = String(index + 1)
+        return Button {
+            choose(template)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Image(systemName: template.iconName)
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(contrast == .increased ? Color.primary : color)
+                    Spacer(minLength: 8)
+                    if !typeSize.isAccessibilitySize {
+                        Text("⌥⌘\(number)").font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.bottom, 8)
+                Text(template.title).font(.title3.weight(.semibold)).foregroundStyle(.primary)
+                Text(template.subtitle).font(.subheadline)
+                    .foregroundStyle(Color.primary.opacity(contrast == .increased ? 1 : 0.75))
+            }
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(17)
+            .frame(maxWidth: .infinity, minHeight: 162, alignment: .topLeading)
+            .background(color.opacity(0.085), in: shape)
+            .overlay(shape.strokeBorder(contrast == .increased ? Color.primary : color.opacity(0.20)))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .keyboardShortcut(KeyEquivalent(number.first ?? "1"), modifiers: [.command, .option])
+        .accessibilityLabel(template.title)
+        .accessibilityHint("\(template.subtitle). Adds an editable template to your draft.")
+        .accessibilityIdentifier("capture.starter.\(template.id)")
+    }
 }
 
 private struct CaptureActionRow: View {
