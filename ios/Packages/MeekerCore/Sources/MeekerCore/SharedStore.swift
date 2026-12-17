@@ -54,6 +54,24 @@ public final class SharedStore: @unchecked Sendable {
         // sign-out, new sessions must not reuse slots that failed to delete.
         fileprivate var credentialNamespace: UUID?
 
+        /// A widget request may outlive a foreground save, a credential rotation,
+        /// or a full sign-out and sign-in of the same account.
+        public func matchesWidgetRefresh(_ expected: Self, now: Date = .now) -> Bool {
+            let settings = cloudSettings
+            guard !Task.isCancelled, !isReadOnlySnapshot, !expected.isReadOnlySnapshot,
+                  stateVersion == expected.stateVersion, credentialNamespace == expected.credentialNamespace,
+                  settings == expected.cloudSettings, pendingMutations == expected.pendingMutations,
+                  settings.shortAccountTag != nil, !settings.explicitlySignedOut,
+                  !settings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let token = settings.firebaseIdToken,
+                  !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !settings.needsFirebaseTokenRefresh(now: now) else { return false }
+            // Legacy opaque credentials use the existing expiry checks. A decoded
+            // subject can veto a request, never establish authentication.
+            if let subject = CloudSettings.decodeJWTSubject(token) { return subject == settings.userId }
+            return true
+        }
+
         fileprivate func slot(_ name: String) -> String {
             credentialNamespace.map { "\(name).\($0.uuidString)" } ?? name
         }
@@ -164,12 +182,51 @@ public final class SharedStore: @unchecked Sendable {
 
     @discardableResult
     public func mutate(_ transform: (inout PersistedState) -> Void) -> PersistedState {
+        update { state in
+            transform(&state)
+            return true
+        }
+    }
+
+    /// Order request submission with account changes, including switches that
+    /// happen while the API client is still preparing a request.
+    func startWidgetTask(_ task: URLSessionDataTask, matching expected: PersistedState) -> Bool {
+        var started = false
+        _ = withCrossProcessLock {
+            let current = readLocked()
+            if current.matchesWidgetRefresh(expected) {
+                task.resume()
+                started = true
+            }
+            return current
+        }
+        return started
+    }
+
+    /// Check and write under the same cross-process lock. A rejected refresh
+    /// must not increment the revision, reconcile a timer or rewrite credentials.
+    @discardableResult
+    public func applyWidgetRefresh(
+        matching expected: PersistedState,
+        _ transform: (inout PersistedState) -> Void
+    ) -> PersistedState? {
+        var accepted = false
+        let result = update { state in
+            guard state.matchesWidgetRefresh(expected) else { return false }
+            transform(&state)
+            accepted = true
+            return true
+        }
+        return accepted && !result.isReadOnlySnapshot ? result : nil
+    }
+
+    private func update(_ apply: (inout PersistedState) -> Bool) -> PersistedState {
         withCrossProcessLock {
             var state = readLocked()
             guard !state.isReadOnlySnapshot else { return state }
             let previous = state.cloudSettings
             let wasSignedOut = previous.explicitlySignedOut
-            transform(&state)
+            guard apply(&state) else { return state }
             state.reconcileFocus()
             state.stateVersion += 1
             let signedOut = state.cloudSettings.explicitlySignedOut
