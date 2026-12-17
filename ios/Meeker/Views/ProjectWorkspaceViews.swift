@@ -2522,6 +2522,8 @@ private struct WorkspaceBriefTabView: View {
                     WorkspaceInlineErrorBanner(message: enrichErr)
                 }
 
+                ProjectStudyButton(snapshot: snapshot)
+
                 ForEach(snapshot.takeaways) { point in
                     Divider()
                     VStack(alignment: .leading, spacing: 6) {
@@ -2567,6 +2569,227 @@ private struct WorkspaceBriefTabView: View {
             .padding(.top, 14)
             .padding(.bottom, 32)
         }
+    }
+}
+
+private struct ProjectStudyButton: View {
+    let snapshot: WorkspaceProjectSnapshot
+    @State private var session: ProjectStudySession?
+
+    var body: some View {
+        let cards = ProjectStudyCard.deck(
+            title: snapshot.title, summary: snapshot.abstract,
+            findings: snapshot.takeaways.map { ($0.heading, $0.detail) }, metrics: snapshot.keyMetrics
+        )
+        if !cards.isEmpty {
+            Button {
+                session = ProjectStudySession(cards: cards)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "rectangle.stack.fill")
+                        .font(.title3)
+                        .foregroundStyle(MeekerTheme.amber)
+                    Text("Study cards").font(.headline)
+                    Spacer(minLength: 0)
+                    Text("\(cards.count)").font(.subheadline.monospacedDigit())
+                    Image(systemName: "chevron.right").font(.footnote.bold())
+                }
+                .foregroundStyle(.primary)
+                .padding(15)
+                .background(MeekerTheme.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 18))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Study cards")
+            .accessibilityValue(cards.count == 1 ? "1 card" : "\(cards.count) cards")
+            .accessibilityIdentifier("study.open")
+            .sheet(item: $session) { round in
+                ProjectStudySheet(session: round)
+            }
+        }
+    }
+}
+
+private struct ProjectStudySheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AccessibilityFocusState private var focus: Focus?
+    @State var session: ProjectStudySession
+
+    private enum Focus { case prompt, answer, result }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    if let card = session.current {
+                        header
+                        face(card)
+                        if session.revealed {
+                            grading
+                        } else {
+                            Button {
+                                MeekerHaptics.lightTap()
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                                    session.reveal()
+                                }
+                            } label: {
+                                Label("Reveal answer", systemImage: "eye")
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                            }
+                            .buttonStyle(StudyActionStyle())
+                            .keyboardShortcut(.space, modifiers: [])
+                            .accessibilityIdentifier("study.reveal")
+                        }
+                    } else {
+                        results
+                    }
+                }
+                .frame(maxWidth: 540)
+                .padding(20)
+                .frame(maxWidth: .infinity)
+            }
+            .id(session.graded)
+            .background(MeekerTheme.canvas)
+            .navigationTitle("Study cards")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onChange(of: session.revealed) {
+                if session.revealed { focus = .answer }
+            }
+            .onChange(of: session.graded, initial: true) {
+                focus = session.current == nil ? .result : .prompt
+            }
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Card \(session.graded + 1) of \(session.count)")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                ForEach(0..<session.count, id: \.self) { index in
+                    Capsule()
+                        .fill(index <= session.graded ? MeekerTheme.amber : MeekerTheme.field)
+                        .frame(height: 6)
+                }
+            }
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func face(_ card: ProjectStudyCard) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Label(card.source.rawValue, systemImage: card.source == .metric ? "chart.bar" : "rectangle.stack")
+                .font(.headline)
+                .foregroundStyle(MeekerTheme.amber)
+            Text(verbatim: card.prompt)
+                .font(.title.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($focus, equals: .prompt)
+                .accessibilityIdentifier("study.prompt")
+            if session.revealed {
+                Divider()
+                Text(verbatim: card.answer)
+                    .font(.title3)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityFocused($focus, equals: .answer)
+                    .accessibilityIdentifier("study.answer")
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, minHeight: 240, alignment: .leading)
+        .background(MeekerTheme.amber.opacity(0.065), in: RoundedRectangle(cornerRadius: 28))
+        .overlay { RoundedRectangle(cornerRadius: 28).strokeBorder(MeekerTheme.amber.opacity(0.3)) }
+    }
+
+    private var grading: some View {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            Button { grade(false) } label: {
+                Label("Again", systemImage: "arrow.counterclockwise")
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(StudyActionStyle(primary: false))
+            .keyboardShortcut("1", modifiers: [.command, .shift])
+            .accessibilityHint("Add this card to the next round.")
+            .accessibilityIdentifier("study.again")
+            Button { grade(true) } label: {
+                Label("Got it", systemImage: "checkmark")
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(StudyActionStyle())
+            .keyboardShortcut("2", modifiers: [.command, .shift])
+            .accessibilityIdentifier("study.gotIt")
+        }
+    }
+
+    private func grade(_ remembered: Bool) {
+        session.grade(remembered: remembered)
+        if session.current == nil {
+            MeekerHaptics.actionApproved()
+        } else {
+            MeekerHaptics.lightTap()
+        }
+    }
+
+    private var results: some View {
+        VStack(spacing: 18) {
+            Image(systemName: session.retryCount == 0 ? "checkmark.seal.fill" : "rectangle.stack.fill")
+                .font(.largeTitle)
+                .foregroundStyle(MeekerTheme.amber)
+                .accessibilityHidden(true)
+            Text("Round complete")
+                .font(.title.bold())
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($focus, equals: .result)
+            Text("Remembered \(session.count - session.retryCount) of \(session.count)")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+            if session.retryCount > 0 {
+                Button {
+                    session.retryMissed()
+                } label: {
+                    Text(session.retryCount == 1 ? "Review 1 card" : "Review \(session.retryCount) cards")
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .buttonStyle(StudyActionStyle())
+                .accessibilityIdentifier("study.retry")
+            }
+            Button { session.restart() } label: {
+                Label("Start over", systemImage: "arrow.counterclockwise")
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(StudyActionStyle(primary: session.retryCount == 0))
+            .accessibilityIdentifier("study.restart")
+            Text("Closing this sheet clears your progress.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.center)
+        .padding(.top, 32)
+    }
+}
+
+private struct StudyActionStyle: ButtonStyle {
+    var primary = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline)
+            .multilineTextAlignment(.center)
+            .padding(10)
+            .foregroundStyle(primary ? MeekerTheme.onAccent : Color.primary)
+            .background(primary ? MeekerTheme.amber : MeekerTheme.field, in: RoundedRectangle(cornerRadius: 18))
+            .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
 
