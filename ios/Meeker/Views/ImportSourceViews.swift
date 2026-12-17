@@ -1,6 +1,7 @@
 import AVFoundation
 import MeekerCore
 import VisionKit
+import PencilKit
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -256,6 +257,7 @@ struct ImportSourceSheet: View {
     @State private var instructionsText: String = ""
     @State private var postImportAction: PostImportStudioAction = .importOnly
 
+    @State private var sketch: SketchPaper?
     @State private var showPages = false
     @State private var showFileImporter = false
     @State private var selectedFile: SelectedFileAttachment?
@@ -300,7 +302,7 @@ struct ImportSourceSheet: View {
     }
 
     private var canSubmit: Bool {
-        guard !isSubmitting, !isProcessingPhoto, !showPages else { return false }
+        guard !isSubmitting, !isProcessingPhoto, !showPages, sketch == nil else { return false }
         switch mode {
         case .url:
             return ImportSourceFormatting.normalizedURLString(urlText) != nil
@@ -371,6 +373,16 @@ struct ImportSourceSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                         .disabled(isSubmitting)
+                }
+            }
+            .fullScreenCover(item: $sketch) { paper in
+                SketchEditor(paper: paper) { result in
+                    guard sketch?.id == paper.id, mode == .photo, !isSubmitting, !isProcessingPhoto,
+                          selectedPhoto?.data == paper.original?.data else { return }
+                    selectedPhotoItem = nil
+                    selectedPhoto = result
+                    errorMessage = nil
+                    sketch = nil
                 }
             }
             .sheet(isPresented: $showPages) {
@@ -450,6 +462,14 @@ struct ImportSourceSheet: View {
                 selectedPhoto: selectedPhoto,
                 isProcessing: isProcessingPhoto,
                 customTitle: $customTitle,
+                onSketch: {
+                    guard !isProcessingPhoto, !isSubmitting else { return }
+                    if let paper = SketchPaper(photo: selectedPhoto) {
+                        sketch = paper
+                    } else {
+                        errorMessage = "Couldn’t open this photo. Try another image."
+                    }
+                },
                 onClearPhoto: {
                     MeekerHaptics.lightTap()
                     selectedPhotoItem = nil
@@ -680,7 +700,7 @@ struct ImportSourceSheet: View {
     }
 
     private func handleSubmit() {
-        guard !isSubmitting, !showPages else { return }
+        guard !isSubmitting, !showPages, sketch == nil else { return }
         errorMessage = nil
         let built = buildPreparedPayload()
         let payload: PreparedSourcePayload
@@ -1376,11 +1396,344 @@ private struct PageScanner: UIViewControllerRepresentable {
     }
 }
 
+// MARK: - PencilKit sources
+
+private struct SketchPaper: Identifiable {
+    let id = UUID()
+    let original: SelectedPhotoAttachment?
+    let image: UIImage?
+    let size: CGSize
+
+    init?(photo: SelectedPhotoAttachment?) {
+        original = photo
+        if let photo {
+            guard let source = UIImage(data: photo.data), source.size.width > 0, source.size.height > 0 else {
+                return nil
+            }
+            image = source
+            let factor = 960 / max(source.size.width, source.size.height)
+            size = CGSize(width: source.size.width * factor, height: source.size.height * factor)
+        } else {
+            image = nil
+            size = CGSize(width: 720, height: 960)
+        }
+    }
+}
+
+private actor SketchRenderer {
+    static let shared = SketchRenderer()
+
+    func image(drawing: PKDrawing, paper: CGSize, photo: UIImage?) -> SelectedPhotoAttachment? {
+        guard !Task.isCancelled, !drawing.strokes.isEmpty else { return nil }
+        let bounds = CGRect(origin: .zero, size: paper)
+        let scale = photo.map { max($0.size.width, $0.size.height) * $0.scale / max(paper.width, paper.height) } ?? 2
+        var result: SelectedPhotoAttachment?
+        // PencilKit can adapt ink to the current interface style. Match the white paper in the editor.
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            let marks = drawing.image(from: bounds, scale: scale)
+            guard !Task.isCancelled else { return }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scale
+            format.opaque = true
+            format.preferredRange = .standard
+            let image = UIGraphicsImageRenderer(size: paper, format: format).image { context in
+                UIColor.white.setFill()
+                context.fill(bounds)
+                photo?.draw(in: bounds)
+                marks.draw(in: bounds)
+            }
+            result = DocumentPhotoProcessor.process(image)
+        }
+        return result
+    }
+}
+
+private enum SketchColor: String, CaseIterable {
+    case midnight = "Midnight", ocean = "Teal", orange = "Orange", plum = "Plum"
+
+    var color: UIColor {
+        switch self {
+        case .midnight: return UIColor(red: 0.09, green: 0.18, blue: 0.32, alpha: 1)
+        case .ocean: return UIColor(red: 0.01, green: 0.48, blue: 0.45, alpha: 1)
+        case .orange: return UIColor(red: 0.90, green: 0.28, blue: 0.04, alpha: 1)
+        case .plum: return UIColor(red: 0.50, green: 0.22, blue: 0.69, alpha: 1)
+        }
+    }
+}
+
+private enum SketchTool: String, CaseIterable {
+    case pen = "Pen", marker = "Marker", eraser = "Eraser"
+
+    var symbol: String {
+        switch self {
+        case .pen: return "pencil.tip"
+        case .marker: return "highlighter"
+        case .eraser: return "eraser"
+        }
+    }
+}
+
+private final class SketchCanvas: PKCanvasView {
+    // Keep undo scoped to strokes. The presenting form may have its own text edits.
+    private let history = UndoManager()
+    override var undoManager: UndoManager? { history }
+}
+
+@MainActor
+private final class SketchSession: NSObject, ObservableObject, PKCanvasViewDelegate {
+    let canvas = SketchCanvas()
+    @Published private(set) var hasInk = false
+    @Published private(set) var drawing = false
+    @Published private(set) var tool = SketchTool.pen
+    @Published private(set) var tone = SketchColor.midnight
+
+    override init() {
+        super.init()
+        canvas.backgroundColor = .clear
+        canvas.isOpaque = false
+        canvas.overrideUserInterfaceStyle = .light
+        canvas.drawingPolicy = .anyInput
+        canvas.isScrollEnabled = false
+        canvas.contentInsetAdjustmentBehavior = .never
+        canvas.accessibilityIdentifier = "sketch.canvas"
+        canvas.accessibilityLabel = "Drawing area"
+        canvas.delegate = self
+        select(.pen, color: .midnight)
+    }
+
+    func select(_ newTool: SketchTool, color: SketchColor) {
+        tool = newTool
+        tone = color
+        switch tool {
+        case .pen: canvas.tool = PKInkingTool(.pen, color: color.color, width: 7)
+        case .marker: canvas.tool = PKInkingTool(.marker, color: color.color, width: 28)
+        case .eraser: canvas.tool = PKEraserTool(.vector)
+        }
+    }
+
+    func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) { drawing = true }
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) { drawing = false }
+    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+        hasInk = !canvasView.drawing.strokes.isEmpty
+    }
+}
+
+private struct SketchSurface: UIViewRepresentable {
+    let paper: SketchPaper
+    let canvas: SketchCanvas
+
+    func makeUIView(context: Context) -> Board {
+        let view = Board()
+        view.size = paper.size
+        view.canvas = canvas
+        view.addSubview(canvas)
+        return view
+    }
+
+    func updateUIView(_ uiView: Board, context: Context) {}
+
+    final class Board: UIView {
+        var size = CGSize.zero
+        var canvas: SketchCanvas?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let canvas, bounds.width > 0, bounds.height > 0 else { return }
+            // Resize the surface, never the stroke coordinates, during rotation and window changes.
+            let scale = min(bounds.width / size.width, bounds.height / size.height)
+            canvas.bounds = CGRect(origin: .zero, size: size)
+            canvas.center = CGPoint(x: bounds.midX, y: bounds.midY)
+            canvas.transform = CGAffineTransform(scaleX: scale, y: scale)
+        }
+    }
+}
+
+private struct SketchEditor: View {
+    let paper: SketchPaper
+    let onUse: (SelectedPhotoAttachment) -> Void
+
+    private struct Preview: Identifiable {
+        let id = UUID()
+        let image: UIImage
+        let attachment: SelectedPhotoAttachment
+        let drawing: PKDrawing
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var session = SketchSession()
+    @State private var preview: Preview?
+    @State private var rendering: Task<Void, Never>?
+    @State private var showDiscard = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                SketchSurface(paper: paper, canvas: session.canvas)
+                    .aspectRatio(paper.size, contentMode: .fit)
+                    .background {
+                        if let image = paper.image {
+                            Image(uiImage: image).resizable().scaledToFit().accessibilityHidden(true)
+                        }
+                    }
+                    .background(.white)
+                    .clipped()
+                    .shadow(color: .black.opacity(0.13), radius: 9, y: 3)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let error { Text(error).font(.callout) }
+                palette
+            }
+            .padding(14)
+            .background(MeekerTheme.groupedBackground)
+            .disabled(rendering != nil)
+            .overlay { if rendering != nil { ProgressView("Preparing preview…").padding().background(.regularMaterial) } }
+            .navigationTitle(paper.image == nil ? "Sketch" : "Markup")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        if session.hasInk { showDiscard = true } else { dismiss() }
+                    }
+                    .accessibilityIdentifier("sketch.cancel")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Preview", action: render)
+                        .disabled(!session.hasInk || session.drawing || rendering != nil)
+                        .accessibilityIdentifier("sketch.preview")
+                }
+            }
+            .confirmationDialog("Discard drawing?", isPresented: $showDiscard, titleVisibility: .visible) {
+                Button("Discard drawing", role: .destructive) { dismiss() }
+                Button("Keep editing", role: .cancel) {}
+            }
+            .sheet(item: $preview) { copy in
+                NavigationStack {
+                    VStack {
+                        Image(uiImage: copy.image).resizable().scaledToFit()
+                            .accessibilityLabel("Drawing preview")
+                        Text("Only this flattened image will be attached.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .padding()
+                    .navigationTitle("Preview")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Edit") { preview = nil }
+                                .accessibilityIdentifier("sketch.edit")
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Use Image") {
+                                guard copy.drawing == session.canvas.drawing else {
+                                    preview = nil
+                                    error = "Your drawing changed. Preview it again."
+                                    return
+                                }
+                                onUse(copy.attachment)
+                            }
+                            .accessibilityIdentifier("sketch.use")
+                        }
+                    }
+                }
+            }
+            .onDisappear { rendering?.cancel() }
+        }
+    }
+
+    private var palette: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) { tools; colors; history }
+            VStack(spacing: 4) {
+                HStack { tools; Spacer(); history }
+                colors
+            }
+        }
+        .disabled(session.drawing)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    private var tools: some View {
+        HStack(spacing: 0) {
+            ForEach(SketchTool.allCases, id: \.self) { tool in
+                Button {
+                    session.select(tool, color: session.tone)
+                } label: {
+                    Image(systemName: tool.symbol).font(.title3)
+                        .frame(width: 44, height: 44)
+                        .background(session.tool == tool ? Color.primary.opacity(0.10) : .clear, in: Circle())
+                }
+                .accessibilityLabel(tool.rawValue)
+                .accessibilityAddTraits(tool == session.tool ? .isSelected : [])
+            }
+        }
+        .fixedSize()
+    }
+
+    private var colors: some View {
+        HStack(spacing: 0) {
+            ForEach(SketchColor.allCases, id: \.self) { tone in
+                Button {
+                    session.select(session.tool == .eraser ? .pen : session.tool, color: tone)
+                } label: {
+                    Circle().fill(Color(uiColor: tone.color))
+                        .frame(width: 29, height: 29)
+                        .overlay {
+                            if tone == session.tone {
+                                Image(systemName: "checkmark").font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("\(tone.rawValue) ink")
+                .accessibilityAddTraits(tone == session.tone ? .isSelected : [])
+            }
+        }
+        .fixedSize()
+    }
+
+    private var history: some View {
+        HStack(spacing: 0) {
+            Button { session.canvas.undoManager?.undo() } label: {
+                Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Undo stroke")
+            .disabled(session.canvas.undoManager?.canUndo != true)
+            Button { session.canvas.undoManager?.redo() } label: {
+                Image(systemName: "arrow.uturn.forward").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Redo stroke")
+            .disabled(session.canvas.undoManager?.canRedo != true)
+        }
+        .fixedSize()
+    }
+
+    private func render() {
+        guard rendering == nil, !session.drawing else { return }
+        error = nil
+        let drawing = session.canvas.drawing
+        rendering = Task {
+            defer { rendering = nil }
+            let result = await SketchRenderer.shared.image(drawing: drawing, paper: paper.size, photo: paper.image)
+            guard !Task.isCancelled else { return }
+            guard let result, let image = UIImage(data: result.data) else {
+                error = "Couldn’t prepare the image. Try fewer strokes or a smaller photo."
+                return
+            }
+            preview = Preview(image: image, attachment: result, drawing: drawing)
+        }
+    }
+}
+
 private struct ImportPhotoPanelView: View {
     @Binding var selectedPhotoItem: PhotosPickerItem?
     let selectedPhoto: SelectedPhotoAttachment?
     let isProcessing: Bool
     @Binding var customTitle: String
+    let onSketch: () -> Void
     let onClearPhoto: () -> Void
 
     var body: some View {
@@ -1475,6 +1828,17 @@ private struct ImportPhotoPanelView: View {
                             )
                     )
                 }
+            }
+
+            if !isProcessing {
+                Button(action: onSketch) {
+                    Label(selectedPhoto == nil ? "Draw a sketch" : "Mark up photo", systemImage: "pencil.tip.crop.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("photo.sketch")
             }
 
             TextField("Custom title (optional)", text: $customTitle)

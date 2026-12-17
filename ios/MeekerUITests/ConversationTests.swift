@@ -344,6 +344,58 @@ final class ConversationTests: XCTestCase {
         XCTAssertEqual(app.buttons["capture.send"].firstMatch.label, "Talk live")
     }
 
+    func testSketchForProject() {
+        let add = app.buttons["Add to conversation"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        add.tap()
+        let attach = app.buttons["Attach a source"].firstMatch
+        XCTAssertTrue(attach.waitForExistence(timeout: 6))
+        attach.tap()
+        let photo = app.segmentedControls.buttons["Photo"].firstMatch
+        XCTAssertTrue(photo.waitForExistence(timeout: 6))
+        photo.tap()
+        let open = app.buttons["photo.sketch"].firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 6))
+        open.tap()
+
+        let canvas = app.descendants(matching: .any).matching(identifier: "sketch.canvas").firstMatch
+        let preview = app.buttons["sketch.preview"].firstMatch
+        XCTAssertTrue(canvas.waitForExistence(timeout: 8))
+        XCTAssertFalse(preview.isEnabled)
+        let start = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.3))
+        let end = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.62))
+        start.press(forDuration: 0.08, thenDragTo: end, withVelocity: 360, thenHoldForDuration: 0.05)
+        XCTAssertTrue(preview.wait(for: \.isEnabled, toEqual: true, timeout: 6))
+        let undo = app.buttons["Undo stroke"].firstMatch
+        XCTAssertTrue(undo.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        undo.tap()
+        XCTAssertTrue(preview.wait(for: \.isEnabled, toEqual: false, timeout: 6))
+        let redo = app.buttons["Redo stroke"].firstMatch
+        XCTAssertTrue(redo.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        redo.tap()
+        XCTAssertTrue(preview.wait(for: \.isEnabled, toEqual: true, timeout: 6))
+        preview.tap()
+        let edit = app.buttons["sketch.edit"].firstMatch
+        XCTAssertTrue(edit.waitForExistence(timeout: 8))
+        edit.tap()
+        XCTAssertTrue(preview.waitForExistence(timeout: 6))
+        XCTAssertTrue(preview.isEnabled)
+        preview.tap()
+        let use = app.buttons["sketch.use"].firstMatch
+        XCTAssertTrue(use.waitForExistence(timeout: 8))
+        use.tap()
+        let remove = app.buttons["Remove"].firstMatch
+        XCTAssertTrue(remove.waitForExistence(timeout: 8))
+        let dimensions = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "×")).firstMatch
+        XCTAssertTrue(dimensions.waitForExistence(timeout: 4))
+        let pixels = dimensions.label.prefix { $0 != "·" }.filter { $0.isNumber || $0 == "×" }
+        XCTAssertEqual(String(pixels), "1440×1920")
+        snapshot("Sketch ready for review")
+        remove.tap()
+        XCTAssertTrue(remove.waitForNonExistence(timeout: 6))
+        XCTAssertTrue(open.exists)
+    }
+
     func testCaptureToolsAndDraft() {
         let tools = app.buttons["Add to conversation"]
         XCTAssertTrue(tools.waitForExistence(timeout: 8))
