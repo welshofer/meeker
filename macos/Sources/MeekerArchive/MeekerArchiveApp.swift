@@ -5,10 +5,12 @@ import UniformTypeIdentifiers
 @main
 struct MeekerArchiveApp: App {
     @State private var reader = ArchiveReader()
+    @State private var reading = ReadingPreferences()
 
     var body: some Scene {
         Window("Meeker Archive", id: "archive") {
-            ArchiveWindow(reader: reader)
+            ArchiveWindow(reader: reader, reading: reading)
+                .preferredColorScheme(reading.paper.scheme)
                 .frame(minWidth: 760, minHeight: 480)
                 .onOpenURL { url in reader.open(url) }
                 .onDisappear { reader.close() }
@@ -16,6 +18,18 @@ struct MeekerArchiveApp: App {
         .defaultSize(width: 1020, height: 700)
         .commands {
             SidebarCommands()
+            CommandGroup(after: .toolbar) {
+                Divider()
+                Button("Larger Text") { reading.setSize(reading.pointSize + 1) }
+                    .keyboardShortcut("+")
+                    .disabled(!reading.canIncrease)
+                Button("Smaller Text") { reading.setSize(reading.pointSize - 1) }
+                    .keyboardShortcut("-")
+                    .disabled(!reading.canDecrease)
+                Button("Actual Text Size") { reading.setSize(ReadingPreferences.defaultSize) }
+                    .keyboardShortcut("0")
+                    .disabled(reading.pointSize == ReadingPreferences.defaultSize)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Open Backup…") { reader.chooseBackup() }
                     .keyboardShortcut("o")
@@ -23,6 +37,10 @@ struct MeekerArchiveApp: App {
                     .keyboardShortcut("w", modifiers: [.command, .shift])
                     .disabled(reader.archive == nil && !reader.loading)
             }
+        }
+
+        Settings {
+            ReadingSettings(reading: reading)
         }
     }
 }
@@ -41,6 +59,7 @@ private extension ArchiveReader {
 
 struct ArchiveWindow: View {
     @Bindable var reader: ArchiveReader
+    let reading: ReadingPreferences
     @Environment(\.colorScheme) private var colorScheme
     @State private var targeted = false
     @FocusState private var searching: Bool
@@ -148,7 +167,7 @@ struct ArchiveWindow: View {
             }
         } detail: {
             if let entry = rows.first(where: { $0.id == selected }) {
-                TranscriptView(entry: entry)
+                TranscriptView(entry: entry, reading: reading)
                     .id(entry.id)
                     .id(reader.archive?.id)
             } else if reader.searchTask != nil {
@@ -171,6 +190,10 @@ struct ArchiveWindow: View {
             }
             ToolbarItem {
                 if reader.loading { ProgressView().controlSize(.small) }
+                SettingsLink {
+                    Label("Reading Settings", systemImage: "textformat.size")
+                }
+                .help("Reading settings (⌘,)")
                 Button("Find", systemImage: "text.magnifyingglass") { searching = true }
                     .keyboardShortcut("f")
             }
@@ -213,23 +236,27 @@ struct ArchiveWindow: View {
 
 private struct TranscriptView: View {
     let entry: Archive.Entry
+    let reading: ReadingPreferences
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let date = entry.date {
                     Text(date, format: .dateTime.weekday(.wide).month().day().year().hour().minute())
-                        .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                        .font(.subheadline.weight(.medium)).foregroundStyle(reading.paper.ink.opacity(0.78))
                 }
                 Text(entry.title)
-                    .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                    .font(reading.titleFont)
+                    .foregroundStyle(reading.paper.ink)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 if !entry.transcript.isEmpty {
                     Text(entry.transcript)
-                        .font(.system(size: 16)).lineSpacing(6)
+                        .font(reading.bodyFont).lineSpacing(reading.leading)
+                        .foregroundStyle(reading.paper.ink)
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     Label("Drag transcript", systemImage: "hand.draw")
-                        .font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                        .font(.callout.weight(.medium)).foregroundStyle(reading.paper.ink.opacity(0.78))
                         .padding(.horizontal, 12).padding(.vertical, 7)
                         .background(.quaternary, in: Capsule())
                         .draggable(entry.transcript) { Label(entry.title, systemImage: "text.quote").padding() }
@@ -240,22 +267,27 @@ private struct TranscriptView: View {
                     ForEach(entry.actions) { action in
                         HStack(alignment: .firstTextBaseline) {
                             Label {
-                                Text(action.title).textSelection(.enabled)
+                                Text(action.title)
+                                    .font(reading.bodyFont)
+                                    .foregroundStyle(reading.paper.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
                             } icon: {
-                                Image(systemName: action.symbol).foregroundStyle(.secondary)
+                                Image(systemName: action.symbol).foregroundStyle(reading.paper.ink.opacity(0.78))
                             }
                             Spacer(minLength: 20)
-                            Text(action.status).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                            Text(action.status).font(.callout.weight(.medium)).foregroundStyle(reading.paper.ink.opacity(0.78))
                                 .fixedSize()
                         }
                         .draggable(action.title)
                     }
                 }
             }
-            .frame(maxWidth: 680, alignment: .leading)
+            .frame(maxWidth: reading.width.points, alignment: .leading)
             .padding(36)
             .frame(maxWidth: .infinity)
         }
+        .background(reading.paper.background)
         .toolbar {
             if !entry.transcript.isEmpty {
                 Button("Copy Transcript", systemImage: "doc.on.doc") {
