@@ -16,6 +16,29 @@ public struct CaptureTemplate: Identifiable, Hashable, Sendable {
         self.starterText = starterText
     }
 
+    /// The original draft is kept only for this insertion, in this conversation.
+    public struct Insertion: Sendable {
+        public let draft: String
+        private let previous: String
+        private let sessionID: String
+
+        fileprivate init(template: CaptureTemplate, original: String, sessionID: String) {
+            self.sessionID = sessionID
+            previous = original
+            let separator = original.isEmpty || original.last?.isNewline == true ? "" : "\n"
+            draft = original + separator + template.starterText
+        }
+
+        public func previousDraft(ifUnchanged current: String, sessionID: String) -> String? {
+            guard self.sessionID == sessionID, draft.utf8.elementsEqual(current.utf8) else { return nil }
+            return previous
+        }
+    }
+
+    public func inserting(into draft: String, sessionID: String) -> Insertion {
+        Insertion(template: self, original: draft, sessionID: sessionID)
+    }
+
     public static let presets: [CaptureTemplate] = [
         CaptureTemplate(
             id: "brain-dump",
@@ -44,6 +67,20 @@ public struct CaptureTemplate: Identifiable, Hashable, Sendable {
             iconName: "magnifyingglass.circle.fill",
             subtitle: "Grounded web answers & comparisons",
             starterText: "Look up and compare "
+        ),
+        CaptureTemplate(
+            id: "project-outline",
+            title: "Project Outline",
+            iconName: "rectangle.3.group.fill",
+            subtitle: "Goal, milestones & next steps",
+            starterText: "Project goal: \nMilestones: \nNext steps: "
+        ),
+        CaptureTemplate(
+            id: "trip-plan",
+            title: "Trip Plan",
+            iconName: "airplane",
+            subtitle: "Dates, places & reservations",
+            starterText: "Destination: \nTravel dates: \nPlaces to visit: \nThings to book: "
         ),
     ]
 }

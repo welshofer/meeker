@@ -612,10 +612,31 @@ struct MeekerCoreTests {
         #expect(snap.topTasks.map(\.id) == ["t-pin", "t-urg", "t-norm"])
     }
 
+    @Test func insertingTemplatesKeepsTheOriginalDraftAndNeverUndoesEdits() {
+        for template in CaptureTemplate.presets {
+            let empty = template.inserting(into: "", sessionID: "one")
+            #expect(empty.draft == template.starterText)
+            #expect(empty.previousDraft(ifUnchanged: empty.draft, sessionID: "one") == "")
+            let original = "  Café 🏝️\nThings to do  "
+            let inserted = template.inserting(into: original, sessionID: "one")
+            #expect(inserted.draft == original + "\n" + template.starterText)
+            #expect(inserted.previousDraft(ifUnchanged: inserted.draft, sessionID: "one") == original)
+            #expect(inserted.previousDraft(ifUnchanged: inserted.draft, sessionID: "two") == nil)
+            #expect(inserted.previousDraft(ifUnchanged: inserted.draft + "edit", sessionID: "one") == nil)
+            let normalized = inserted.draft.decomposedStringWithCanonicalMapping
+            #expect(inserted.previousDraft(ifUnchanged: normalized, sessionID: "one") == nil)
+            for ending in ["\n", "\r\n", "\n\n"] {
+                let line = original + ending
+                #expect(template.inserting(into: line, sessionID: "one").draft == line + template.starterText)
+            }
+        }
+    }
+
     @Test("CaptureTemplate presets and CaptureUndoSnapshot expiry behave deterministically")
     func captureTemplatesAndUndoSnapshot() {
-        #expect(CaptureTemplate.presets.count == 4)
-        #expect(Set(CaptureTemplate.presets.map(\.id)).count == 4)
+        #expect(CaptureTemplate.presets.map(\.id) == [
+            "brain-dump", "meeting-notes", "daily-standup", "research-brief", "project-outline", "trip-plan"
+        ])
         #expect(CaptureTemplate.presets.allSatisfy { !$0.starterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
 
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
