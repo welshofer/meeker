@@ -1,6 +1,20 @@
 import XCTest
 
 @MainActor
+extension XCUIApplication {
+    func tapMeekerTab(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
+        // Regular-width iPad navigation can expose buttons outside a tab bar.
+        let tab = tabBars.buttons[name].firstMatch
+        let button = tab.exists ? tab : buttons[name].firstMatch
+        guard button.waitForExistence(timeout: 10) else {
+            XCTFail("Could not find the \(name) tab", file: file, line: line)
+            return
+        }
+        button.tap()
+    }
+}
+
+@MainActor
 final class DayPlanTests: XCTestCase {
     private let app = XCUIApplication()
 
@@ -12,14 +26,6 @@ final class DayPlanTests: XCTestCase {
         app.launchArguments = ["--ui-testing"]
         if let url { app.launchArguments += ["--open-url", url] }
         app.launch()
-    }
-
-    private func tapTab(_ name: String) {
-        // iPad can present the tabs as buttons in the top toolbar.
-        let tab = app.tabBars.buttons[name].firstMatch
-        let button = tab.exists ? tab : app.buttons[name].firstMatch
-        XCTAssertTrue(button.waitForExistence(timeout: 10))
-        button.tap()
     }
 
     private func assertTodayOverview() {
@@ -55,7 +61,7 @@ final class DayPlanTests: XCTestCase {
         XCTAssertTrue(add.waitForExistence(timeout: 10))
         add.tap()
         XCTAssertTrue(app.buttons["Undo"].firstMatch.waitForExistence(timeout: 10))
-        tapTab("Today")
+        app.tapMeekerTab("Today")
         openReminders()
         let start = app.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] 'Focus on'")).firstMatch
         XCTAssertTrue(start.waitForExistence(timeout: 8))
@@ -195,14 +201,14 @@ final class DayPlanTests: XCTestCase {
 
     func testReturningToTodayFromRemindersShowsOverview() {
         launch()
-        tapTab("Today")
+        app.tapMeekerTab("Today")
         assertTodayOverview()
         openReminders()
         let filter = app.buttons["Sort and filter reminders"].firstMatch
         XCTAssertTrue(filter.waitForExistence(timeout: 8))
-        tapTab("Capture")
+        app.tapMeekerTab("Capture")
         XCTAssertTrue(app.descendants(matching: .any)["capture.composer"].firstMatch.waitForExistence(timeout: 8))
-        tapTab("Today")
+        app.tapMeekerTab("Today")
         assertTodayOverview()
         XCTAssertTrue(filter.waitForNonExistence(timeout: 5))
     }
@@ -279,7 +285,7 @@ final class DayPlanTests: XCTestCase {
         send("Tell me about my day tomorrow.")
         XCTAssertTrue(containing("turn on sync").waitForExistence(timeout: 8))
         XCTAssertTrue(containing("Tomorrow").exists)
-        tapTab("Today")
+        app.tapMeekerTab("Today")
         XCTAssertTrue(app.buttons["Schedule"].firstMatch.waitForExistence(timeout: 10))
         app.buttons["Schedule"].firstMatch.tap()
         let next = app.buttons["Next day"].firstMatch
@@ -297,7 +303,7 @@ final class DayPlanTests: XCTestCase {
         XCTAssertTrue(app.buttons["Add reminder"].waitForExistence(timeout: 10))
         app.buttons["Add reminder"].tap()
         XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 10))
-        tapTab("Today")
+        app.tapMeekerTab("Today")
         openReminders()
         XCTAssertTrue(app.staticTexts["Nothing due today"].waitForExistence(timeout: 8))
         app.buttons["See all open reminders"].firstMatch.tap()

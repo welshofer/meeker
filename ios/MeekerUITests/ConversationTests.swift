@@ -175,12 +175,12 @@ final class ConversationTests: XCTestCase {
         snapshot("Inline decisions")
         add.tap()
         XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
-        app.tabBars.buttons["Today"].tap()
+        app.tapMeekerTab("Today")
         XCTAssertTrue(app.staticTexts["Reminders"].waitForExistence(timeout: 5) || app.buttons["Reminders"].exists)
         XCTAssertFalse(app.buttons["Start research"].exists)
         XCTAssertFalse(app.buttons["Find time"].exists)
         snapshot("Today")
-        app.tabBars.buttons["Capture"].tap()
+        app.tapMeekerTab("Capture")
         XCTAssertTrue(app.buttons["Start research"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Undo"].exists)
     }
@@ -229,7 +229,7 @@ final class ConversationTests: XCTestCase {
         app.buttons["Save"].tap()
         XCTAssertTrue(app.buttons["Add reminder"].waitForExistence(timeout: 6))
         app.buttons["New conversation"].tap()
-        app.tabBars.buttons["Memory"].tap()
+        app.tapMeekerTab("Memory")
         let session = app.buttons["memory.session"].firstMatch
         XCTAssertTrue(session.waitForExistence(timeout: 6))
         snapshot("Conversation archive")
@@ -245,7 +245,7 @@ final class ConversationTests: XCTestCase {
 
     func testCorrectMemoryFromAnswer() {
         send("My friend Jo lives in Jordan. Jo grows roses.")
-        app.tabBars.buttons["Memory"].tap()
+        app.tapMeekerTab("Memory")
         let ask = app.textFields["Ask Memory"].firstMatch
         XCTAssertTrue(ask.waitForExistence(timeout: 6))
         ask.tap()
@@ -412,7 +412,7 @@ final class ConversationTests: XCTestCase {
         composer.tap()
         composer.typeText("Unsent note about the tide")
         app.buttons["New conversation"].tap()
-        app.tabBars.buttons["Memory"].tap()
+        app.tapMeekerTab("Memory")
         let row = app.buttons["memory.session"].firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 6))
         row.tap()
@@ -573,10 +573,10 @@ final class ConversationTests: XCTestCase {
         XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
         snapshot("Settings")
         app.buttons["Done"].tap()
-        app.tabBars.buttons["Projects"].tap()
+        app.tapMeekerTab("Projects")
         XCTAssertTrue(app.staticTexts["Projects"].waitForExistence(timeout: 5))
         snapshot("Projects")
-        app.tabBars.buttons["Memory"].tap()
+        app.tapMeekerTab("Memory")
         XCTAssertTrue(app.staticTexts["Memory"].waitForExistence(timeout: 5))
         snapshot("Memory")
     }
