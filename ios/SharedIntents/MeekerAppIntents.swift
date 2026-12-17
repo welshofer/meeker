@@ -3,32 +3,6 @@ import Foundation
 import MeekerCore
 import WidgetKit
 
-// Build counts and agenda rows from committed work only. Filtering after the
-// snapshot is built could still leak suggestions through totals and headlines.
-extension SharedStore.PersistedState {
-    var agendaItems: [ActionItem] {
-        actionItems.filter { item in
-            switch item.kind {
-            case .task: item.status == .created || item.status == .completed
-            case .calendarEvent: item.status == .scheduled
-            case .searchQuery: false
-            }
-        }
-    }
-
-    func agendaSnapshot(at date: Date = Date()) -> WidgetSnapshot {
-        var agenda = self
-        agenda.actionItems = agendaItems.filter { item in
-            guard item.kind == .calendarEvent else { return true }
-            guard let start = item.start.flatMap(DateFormatting.parseISO) else { return false }
-            if item.allDay == true { return start >= Calendar.current.startOfDay(for: date) }
-            return (item.end.flatMap(DateFormatting.parseISO) ?? start) >= date
-        }
-        agenda.dailyBriefing = nil
-        return SharedStore.makeWidgetSnapshot(from: agenda, referenceDate: date)
-    }
-}
-
 // MARK: - Interactive Widget Intents (Home Screen, Lock Screen, Control Center & Shortcuts)
 
 struct ToggleTaskCompletionIntent: AppIntent {
@@ -381,7 +355,7 @@ struct TodayBriefingIntent: AppIntent {
             return .result(dialog: IntentDialog(stringLiteral: lines.joined(separator: " ")))
         }
 
-        let snap = state.agendaSnapshot()
+        let snap = WidgetAgenda(state).snapshot(at: Date())
         var parts: [String] = [snap.dailyHeadline + "."]
         if let nextEvt = snap.nextEvent {
             let when = nextEvt.formattedScheduleLabel.map { " at \($0)" } ?? ""

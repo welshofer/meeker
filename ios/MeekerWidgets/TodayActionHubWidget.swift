@@ -14,7 +14,7 @@ struct TodayActionHubWidget: Widget {
         }
         .configurationDisplayName("Meeker Today")
         .description("See upcoming events, check off tasks and start a voice capture.")
-        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge])
     }
 }
 
@@ -22,18 +22,7 @@ private struct TodayActionHubView: View {
     @Environment(\.widgetFamily) private var family
     let entry: MeekerWidgetEntry
 
-    private var displayedItems: [ActionItem] {
-        let today = DateFormatting.ymdString(entry.date)
-        return entry.allItems.filter { item in
-            guard item.kind == .task, item.status == .created else { return false }
-            guard entry.filter != .all, let due = item.dueDate, !due.isEmpty else { return true }
-            return due <= today
-        }.sorted { a, b in
-            if (a.pinned == true) != (b.pinned == true) { return a.pinned == true }
-            if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
-            return (a.dueDate ?? "9999") < (b.dueDate ?? "9999")
-        }
-    }
+    private var displayedItems: [ActionItem] { entry.tasks }
 
     private var bucketDeepLink: URL {
         if family == .systemSmall, let item = displayedItems.first { return item.todayWidgetLink }
@@ -47,11 +36,55 @@ private struct TodayActionHubView: View {
                 smallView
             case .systemMedium:
                 mediumView
+            case .systemExtraLarge:
+                HStack(spacing: 20) {
+                    scheduleColumn
+                    Divider()
+                    largeView
+                }
             default:
                 largeView
             }
         }
         .widgetURL(bucketDeepLink)
+    }
+
+    private var scheduleColumn: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(entry.date, format: .dateTime.weekday(.wide).month().day())
+                .font(.title2.bold())
+                .widgetAccentable()
+            if entry.schedule.isEmpty {
+                Label("No upcoming events", systemImage: "calendar.badge.checkmark")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(entry.schedule) { event in
+                Link(destination: event.item.todayWidgetLink) {
+                    HStack(spacing: 10) {
+                        Capsule().fill(WidgetPalette.cobalt).frame(width: 4, height: 36)
+                            .widgetAccentable()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(event.item.title).font(.headline).lineLimit(1).privacySensitive()
+                            if event.start <= entry.date && event.item.allDay != true {
+                                Text("Now · Ends \(event.end, style: .time)")
+                                    .foregroundStyle(WidgetPalette.sage)
+                            } else if event.item.allDay == true {
+                                Text("All day · \(event.start, style: .date)")
+                            } else {
+                                Text(event.start, format: .dateTime.month().day().hour().minute())
+                            }
+                        }
+                        .font(.caption.monospacedDigit())
+                        .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            Spacer(minLength: 0)
+            Link("Open Today", destination: URL(string: "meeker://today")!)
+                .font(.subheadline.bold()).foregroundStyle(WidgetPalette.amber)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     // MARK: - Small Widget
@@ -84,12 +117,12 @@ private struct TodayActionHubView: View {
                                 .font(.caption2)
                                 .foregroundStyle(WidgetPalette.amber)
                         }
-                        Text(first.title)
+                        Text(first.title).privacySensitive()
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(2)
                     }
                     if let sched = first.formattedScheduleLabel {
-                        let overdue = first.kind == .task && (first.dueDate.map { $0 < DateFormatting.ymdString(entry.date) } ?? false)
+                        let overdue = first.kind == .task && (ReminderDay.dayKey(first.dueDate).map { $0 < DateFormatting.ymdString(entry.date) } ?? false)
                         Text(overdue ? "Overdue · \(sched)" : sched)
                             .font(.caption2)
                             .foregroundStyle(overdue ? .red : .secondary)
@@ -219,7 +252,7 @@ private struct TodayActionHubView: View {
             }
 
             // Next Event Banner
-            if let nextEvt = entry.snapshot.nextEvent {
+            if family != .systemExtraLarge, let nextEvt = entry.snapshot.nextEvent {
                 HStack(spacing: 8) {
                     Link(destination: nextEvt.todayWidgetLink) {
                         HStack(spacing: 8) {
@@ -229,7 +262,7 @@ private struct TodayActionHubView: View {
                                 .frame(width: 24, height: 24)
                                 .background(WidgetPalette.cobalt, in: RoundedRectangle(cornerRadius: 6))
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(nextEvt.title)
+                                Text(nextEvt.title).privacySensitive()
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
@@ -287,7 +320,7 @@ private struct TodayActionHubView: View {
     @ViewBuilder
     private func interactiveRow(_ item: ActionItem, compact: Bool) -> some View {
         let isOverdue: Bool = {
-            guard item.kind == .task, item.status != .completed, let due = item.dueDate, !due.isEmpty else { return false }
+            guard item.kind == .task, item.status != .completed, let due = ReminderDay.dayKey(item.dueDate) else { return false }
             return due < DateFormatting.ymdString(entry.date)
         }()
 
@@ -299,6 +332,7 @@ private struct TodayActionHubView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Complete \(item.title)")
+            .privacySensitive()
 
             Link(destination: item.todayWidgetLink) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -317,7 +351,7 @@ private struct TodayActionHubView: View {
                                 .font(.system(size: 8))
                                 .foregroundStyle(WidgetPalette.amber)
                         }
-                        Text(item.title)
+                        Text(item.title).privacySensitive()
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
                     }
@@ -334,7 +368,7 @@ private struct TodayActionHubView: View {
                                     .foregroundStyle(WidgetPalette.sage)
                             }
                             if let tag = item.tags?.first, !tag.isEmpty {
-                                Text("#\(tag)")
+                                Text("#\(tag)").privacySensitive()
                                     .font(.system(size: 9, weight: .semibold))
                                     .foregroundStyle(WidgetPalette.cobalt)
                             }
@@ -355,6 +389,7 @@ private struct TodayActionHubView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Snooze \(item.title) by 1 day")
+                .privacySensitive()
 
                 Button(intent: TogglePinActionIntent(itemId: item.id)) {
                     Image(systemName: item.pinned == true ? "pin.fill" : "pin")
@@ -365,6 +400,7 @@ private struct TodayActionHubView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(item.pinned == true ? "Unpin \(item.title)" : "Pin \(item.title)")
+                .privacySensitive()
             }
         }
     }

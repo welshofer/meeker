@@ -12,16 +12,17 @@ struct MeekerWidgetEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetSnapshot
     let filter: WidgetFilterMode
-    let allItems: [ActionItem]
+    let tasks: [ActionItem]
+    let schedule: [WidgetAgenda.Event]
     let suggestionCount: Int
 
-    init(state: SharedStore.PersistedState, date: Date = Date()) {
+    init(agenda: WidgetAgenda, date: Date = Date()) {
         self.date = date
-        snapshot = state.agendaSnapshot(at: date)
-        // Older installations may have saved the retired review filter.
-        filter = state.widgetFilter == .all ? .all : .today
-        allItems = state.agendaItems
-        suggestionCount = state.actionItems.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }.count
+        snapshot = agenda.snapshot(at: date)
+        filter = agenda.filter
+        tasks = Array(agenda.visibleTasks(at: date).prefix(5))
+        schedule = agenda.schedule(at: date)
+        suggestionCount = agenda.suggestionCount
     }
 
     static var placeholder: MeekerWidgetEntry {
@@ -52,7 +53,7 @@ struct MeekerWidgetEntry: TimelineEntry {
                 ),
             ]
         )
-        return MeekerWidgetEntry(state: seeded)
+        return MeekerWidgetEntry(agenda: WidgetAgenda(seeded))
     }
 }
 
@@ -62,40 +63,20 @@ struct MeekerTimelineProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (MeekerWidgetEntry) -> Void) {
-        completion(loadEntry())
+        completion(context.isPreview ? .placeholder : MeekerWidgetEntry(agenda: WidgetAgenda(SharedStore.shared.seedStarterDataIfNeeded())))
     }
 
     func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<MeekerWidgetEntry>) -> Void) {
         Task {
             await Self.refreshFromCloudIfAvailable()
-            let entry = Self.loadEntry()
-            let nextRefresh = Self.nextRefreshDate(for: entry, now: Date())
-            completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+            let agenda = WidgetAgenda(SharedStore.shared.seedStarterDataIfNeeded())
+            let now = Date()
+            let window = agenda.timeline(from: now, through: now.addingTimeInterval(900))
+            let entries = window.dates.map {
+                MeekerWidgetEntry(agenda: agenda, date: $0)
+            }
+            completion(Timeline(entries: entries, policy: .after(window.refresh)))
         }
-    }
-
-    private func loadEntry() -> MeekerWidgetEntry {
-        Self.loadEntry()
-    }
-
-    private static func loadEntry() -> MeekerWidgetEntry {
-        let state = SharedStore.shared.seedStarterDataIfNeeded()
-        return MeekerWidgetEntry(state: state)
-    }
-
-    /// Schedules the next WidgetKit reload right after an imminent calendar event starts (within 15 min)
-    /// so Lock/Home Screen widgets transition promptly without over-polling.
-    private static func nextRefreshDate(for entry: MeekerWidgetEntry, now: Date) -> Date {
-        let defaultRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: now) ?? now.addingTimeInterval(900)
-        guard let nextStart = entry.snapshot.nextEvent?.start,
-              let startDate = DateFormatting.parseISO(nextStart) else {
-            return defaultRefresh
-        }
-        let delta = startDate.timeIntervalSince(now)
-        if delta >= 60 && delta < 870 {
-            return startDate.addingTimeInterval(30)
-        }
-        return defaultRefresh
     }
 
     /// Best-effort 3-second Cloud Run sync: drains queued offline widget mutations and pulls authoritative

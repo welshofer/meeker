@@ -53,7 +53,7 @@ private struct LockScreenWidgetView: View {
                     }
                 }
                 if let evt = entry.snapshot.nextEvent {
-                    Text(evt.title)
+                    Text(evt.title).privacySensitive()
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                     if let label = evt.formattedScheduleLabel {
@@ -62,7 +62,7 @@ private struct LockScreenWidgetView: View {
                             .foregroundStyle(.secondary)
                     }
                 } else if let task = entry.snapshot.topTasks.first {
-                    Text(task.title)
+                    Text(task.title).privacySensitive()
                         .font(.caption.weight(.semibold))
                         .lineLimit(2)
                 } else {
@@ -81,6 +81,7 @@ private struct LockScreenWidgetView: View {
             } else if let evt = entry.snapshot.nextEvent {
                 Label("\(evt.title) · \(entry.snapshot.openTasksCount) tasks", systemImage: "sparkles")
                     .accessibilityLabel("Next event: \(evt.title), \(entry.snapshot.openTasksCount) open tasks")
+                    .privacySensitive()
                     .widgetURL(evt.todayWidgetLink)
             } else {
                 Label("Meeker · Tap to speak", systemImage: "mic.fill")
