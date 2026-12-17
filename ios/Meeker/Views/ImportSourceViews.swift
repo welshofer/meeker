@@ -1423,8 +1423,9 @@ private struct SketchPaper: Identifiable {
 private actor SketchRenderer {
     static let shared = SketchRenderer()
 
-    func image(drawing: PKDrawing, paper: CGSize, photo: UIImage?) -> SelectedPhotoAttachment? {
-        guard !Task.isCancelled, !drawing.strokes.isEmpty else { return nil }
+    func image(snapshot: Data, paper: CGSize, photo: UIImage?) -> SelectedPhotoAttachment? {
+        guard !Task.isCancelled, let drawing = try? PKDrawing(data: snapshot),
+              !drawing.strokes.isEmpty else { return nil }
         let bounds = CGRect(origin: .zero, size: paper)
         let scale = photo.map { max($0.size.width, $0.size.height) * $0.scale / max(paper.width, paper.height) } ?? 2
         var result: SelectedPhotoAttachment?
@@ -1717,7 +1718,9 @@ private struct SketchEditor: View {
         let drawing = session.canvas.drawing
         rendering = Task {
             defer { rendering = nil }
-            let result = await SketchRenderer.shared.image(drawing: drawing, paper: paper.size, photo: paper.image)
+            // Older SDKs cannot share a PKDrawing between the renderer and the editor's preview.
+            let snapshot = drawing.dataRepresentation()
+            let result = await SketchRenderer.shared.image(snapshot: snapshot, paper: paper.size, photo: paper.image)
             guard !Task.isCancelled else { return }
             guard let result, let image = UIImage(data: result.data) else {
                 error = "Couldn’t prepare the image. Try fewer strokes or a smaller photo."
