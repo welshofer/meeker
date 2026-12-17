@@ -66,7 +66,7 @@ private enum SettingsPage: String, CaseIterable {
         case .brand: "Logo, colors and typography"
         case .notifications: "Morning brief and completion alerts"
         case .widgets: "Home Screen, Lock Screen and shortcuts"
-        case .privacy: "Live Activity transcripts and permissions"
+        case .privacy: "App Switcher, Live Activities and permissions"
         case .storage: "Retry sync, clear PDF cache and export backup"
         case .advanced: "Cloud connection and pipeline events"
         }
@@ -83,7 +83,7 @@ private enum SettingsPage: String, CaseIterable {
         case .brand: "primary secondary fonts"
         case .notifications: "briefing jobs push schedule reminder test"
         case .widgets: "quick capture control center command"
-        case .privacy: "show transcript in live activities preview lock screen dynamic island camera microphone speech recognition"
+        case .privacy: "hide previews show transcript in live activities live activity lock screen dynamic island camera microphone speech recognition"
         case .storage: "json data files offline changes"
         case .advanced: "server developer diagnostics google configuration logs"
         }
@@ -340,6 +340,7 @@ private struct SettingsDetail: View {
     @Environment(\.scenePhase) private var scenePhase
     @Bindable var model: MeekerAppModel
     let page: SettingsPage
+    @AppStorage(MeekerAppDelegate.switcherKey) private var hideInSwitcher = true
     @AppStorage(LiveActivityManager.previewKey) private var showRecordingPreview = false
     @State private var brandDraft = BrandKit()
     @State private var loadedBrand = false
@@ -868,6 +869,11 @@ private struct SettingsDetail: View {
     }
 
     @ViewBuilder private var privacy: some View {
+        Toggle("Hide in App Switcher", isOn: $hideInSwitcher)
+            .accessibilityIdentifier("privacy.switcher")
+        Text("Hide your work when Meeker becomes inactive. Anyone using your unlocked device can still open Meeker.")
+            .font(.footnote).foregroundStyle(.secondary)
+
         Toggle("Show transcript in Live Activities", isOn: $showRecordingPreview)
             .onChange(of: showRecordingPreview) { _, enabled in
                 if !enabled { LiveActivityManager.shared.clearPreview() }

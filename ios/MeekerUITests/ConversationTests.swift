@@ -527,6 +527,22 @@ final class ConversationTests: XCTestCase {
         snapshot("Morning brief settings")
     }
 
+    func testReturnToCaptureDraft() {
+        let field = app.descendants(matching: .any)["capture.composer"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        let draft = "Mint"
+        field.tap()
+        field.typeText(draft)
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 8))
+        XCTAssertEqual(field.value as? String, draft)
+        field.tap()
+        field.typeText(" tea")
+        XCTAssertEqual(field.value as? String, draft + " tea")
+    }
+
     func testFindLiveActivityPrivacy() {
         let settings = app.buttons["capture.settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 12))
@@ -545,6 +561,7 @@ final class ConversationTests: XCTestCase {
         let preview = app.switches.matching(NSPredicate(
             format: "label CONTAINS[c] 'Show transcript in Live Activities'")).firstMatch
         XCTAssertTrue(preview.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.switches["privacy.switcher"].firstMatch.waitForExistence(timeout: 5))
         snapshot("Recording privacy")
     }
 
