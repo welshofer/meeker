@@ -1,7 +1,8 @@
 import Foundation
 
 /// Immutable, deterministic Pomodoro / focus sprint timer state for executing a Meeker task.
-public struct FocusSessionState: Equatable, Sendable {
+public struct FocusSessionState: Equatable, Sendable, Identifiable {
+    public let id: UUID
     public let itemId: String
     public let itemTitle: String
     public let totalDurationSeconds: Int
@@ -13,8 +14,10 @@ public struct FocusSessionState: Equatable, Sendable {
         itemTitle: String,
         durationSeconds: Int = 25 * 60,
         startedAt: Date = Date(),
-        pausedRemainingSeconds: Int? = nil
+        pausedRemainingSeconds: Int? = nil,
+        id: UUID = UUID()
     ) {
+        self.id = id
         self.itemId = itemId
         self.itemTitle = itemTitle
         self.totalDurationSeconds = max(60, durationSeconds)
@@ -57,7 +60,8 @@ public struct FocusSessionState: Equatable, Sendable {
             itemTitle: itemTitle,
             durationSeconds: totalDurationSeconds,
             startedAt: startedAt,
-            pausedRemainingSeconds: remainingSeconds(at: now)
+            pausedRemainingSeconds: remainingSeconds(at: now),
+            id: id
         )
     }
 
@@ -69,7 +73,8 @@ public struct FocusSessionState: Equatable, Sendable {
             itemTitle: itemTitle,
             durationSeconds: totalDurationSeconds,
             startedAt: now.addingTimeInterval(-TimeInterval(elapsed)),
-            pausedRemainingSeconds: nil
+            pausedRemainingSeconds: nil,
+            id: id
         )
     }
 
@@ -81,7 +86,8 @@ public struct FocusSessionState: Equatable, Sendable {
                 itemTitle: itemTitle,
                 durationSeconds: totalDurationSeconds + clampedExtra,
                 startedAt: startedAt,
-                pausedRemainingSeconds: paused + clampedExtra
+                pausedRemainingSeconds: paused + clampedExtra,
+                id: id
             )
         }
         let rem = remainingSeconds(at: now)
@@ -92,7 +98,43 @@ public struct FocusSessionState: Equatable, Sendable {
             itemTitle: itemTitle,
             durationSeconds: newTotal,
             startedAt: now.addingTimeInterval(-TimeInterval(elapsed)),
-            pausedRemainingSeconds: nil
+            pausedRemainingSeconds: nil,
+            id: id
+        )
+    }
+}
+
+/// Local timing metadata. Resolve the title from the current reminder so a
+/// rename takes effect immediately and a removed reminder cannot reappear.
+public struct FocusCheckpoint: Codable, Equatable, Sendable {
+    public let id: UUID
+    private let accountID: String
+    private let itemID: String
+    private let startedAt: Date
+    private let duration: Int
+    private let pausedSeconds: Int?
+
+    public init(_ session: FocusSessionState, accountID: String) {
+        id = session.id
+        self.accountID = accountID
+        itemID = session.itemId
+        startedAt = session.startedAt
+        duration = session.totalDurationSeconds
+        pausedSeconds = session.pausedRemainingSeconds
+    }
+
+    public func restore(accountID current: String, actions: [ActionItem]) -> FocusSessionState? {
+        guard current == accountID, !itemID.isEmpty, !accountID.isEmpty,
+              (60...Int(Int32.max)).contains(duration),
+              (Date.distantPast...Date.distantFuture).contains(startedAt),
+              pausedSeconds.map({ (0...duration).contains($0) }) ?? true else { return nil }
+        var matches = actions.lazy.filter { $0.id == itemID }.makeIterator()
+        guard let task = matches.next(), matches.next() == nil,
+              task.kind == .task, task.status == .created,
+              task.userId == current || task.userId == "local" else { return nil }
+        return FocusSessionState(
+            itemId: itemID, itemTitle: task.title, durationSeconds: duration,
+            startedAt: startedAt, pausedRemainingSeconds: pausedSeconds, id: id
         )
     }
 }

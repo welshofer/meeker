@@ -863,16 +863,26 @@ struct TodayInboxView: View {
     private var activeFocus: some View {
         if let active = model.activeFocusSession {
             Button { path.append(.focus) } label: {
-                HStack {
-                    Image(systemName: "timer")
-                    Text(active.itemTitle).lineLimit(1)
-                    Spacer()
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(active.formattedRemaining(at: context.date)).monospacedDigit()
+                FocusClock(session: active) { date in
+                    HStack(spacing: 12) {
+                        Image(systemName: active.symbol(at: date))
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(MeekerTheme.amber)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(active.phase(at: date)).font(.caption.weight(.semibold)).foregroundStyle(MeekerTheme.amber)
+                            Text(active.itemTitle).font(.headline).lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                        Text(active.formattedRemaining(at: date))
+                            .font(.title3.weight(.semibold)).monospacedDigit().layoutPriority(1)
+                        Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.secondary)
                     }
-                    Image(systemName: "chevron.right")
-                }.padding(12).background(MeekerTheme.amber.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
-            }.buttonStyle(.plain)
+                    .padding(14).background(MeekerTheme.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 18))
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens the focus timer.")
+            .accessibilityIdentifier("focus.reopen")
         }
     }
 
@@ -884,8 +894,9 @@ struct TodayInboxView: View {
     }
 
     private func beginFocus(_ item: ActionItem) {
-        model.startFocusSession(for: item)
-        path.append(.focus)
+        Task {
+            if await model.startFocusSession(for: item), path.last != .focus { path.append(.focus) }
+        }
     }
 
     private func newProposal(from item: ActionItem, action: () -> Void) -> ActionItem? {
@@ -1332,41 +1343,156 @@ private struct BriefPlayback: View {
     }
 }
 
+private extension FocusSessionState {
+    func phase(at now: Date) -> String {
+        isFinished(at: now) ? "Time’s up" : isPaused ? "Paused" : "Focusing"
+    }
+
+    func symbol(at now: Date) -> String {
+        isFinished(at: now) ? "checkmark.circle" : isPaused ? "pause.circle.fill" : "timer"
+    }
+}
+
+/// A paused timer has no reason to redraw every second.
+private struct FocusClock<Content: View>: View {
+    let session: FocusSessionState
+    @ViewBuilder let content: (Date) -> Content
+
+    var body: some View {
+        if session.isPaused || session.isFinished() {
+            content(.now)
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { tick in content(tick.date) }
+        }
+    }
+}
+
+private struct FocusDial: View {
+    let session: FocusSessionState
+    let date: Date
+    @ScaledMetric(relativeTo: .largeTitle) private var digits: CGFloat = 52
+
+    var body: some View {
+        let remaining = 1 - session.progress(at: date)
+        let accent = MeekerTheme.amber
+        GeometryReader { geometry in
+            let size = min(geometry.size.width, geometry.size.height)
+            ZStack {
+                Circle().fill(accent.opacity(0.055))
+                Circle().strokeBorder(.primary.opacity(0.09), lineWidth: 12)
+                Circle().inset(by: 6).trim(from: 0, to: remaining)
+                    .stroke(accent.gradient, style: StrokeStyle(lineWidth: 12, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                ForEach(0..<12, id: \.self) { index in
+                    Capsule().fill(.primary.opacity(index.isMultiple(of: 3) ? 0.45 : 0.2))
+                        .frame(width: 2, height: index.isMultiple(of: 3) ? 9 : 5)
+                        .offset(y: -size * 0.408)
+                        .rotationEffect(.degrees(Double(index) * 30))
+                }
+                VStack(spacing: 5) {
+                    Image(systemName: session.symbol(at: date)).font(.title2.weight(.semibold))
+                    Text(session.formattedRemaining(at: date))
+                        .font(.system(size: digits * size / 290, weight: .semibold, design: .rounded))
+                        .monospacedDigit().foregroundStyle(Color.primary)
+                        .accessibilityIdentifier("focus.time")
+                    Text(session.phase(at: date)).font(size > 350 ? .title2.weight(.medium) : .headline)
+                }
+                .lineLimit(1).minimumScaleFactor(0.45)
+                .foregroundStyle(accent)
+                .frame(width: size * 0.70, height: size * 0.63)
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
 private struct FocusSessionView: View {
     let model: MeekerAppModel
     @Environment(\.dismiss) private var dismiss
+    @State private var choosingDuration = false
 
-    var body: some View {
-        ScrollView {
-            if let session = model.activeFocusSession {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let finished = session.isFinished(at: context.date)
-                    VStack(spacing: 28) {
-                        Text(session.itemTitle).font(.title2.bold()).multilineTextAlignment(.center)
-                        ZStack {
-                            Circle().stroke(.primary.opacity(0.07), lineWidth: 12)
-                            Circle().trim(from: 0, to: session.progress(at: context.date))
-                                .stroke(MeekerTheme.amber, style: .init(lineWidth: 12, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
-                            VStack {
-                                Text(session.formattedRemaining(at: context.date)).font(.system(size: 52, weight: .medium)).monospacedDigit()
-                                Text(finished ? "Time’s up" : session.isPaused ? "Paused" : "Focusing").foregroundStyle(.secondary)
-                            }
-                        }.aspectRatio(1, contentMode: .fit).frame(maxWidth: 290).padding(10)
-                        HStack {
-                            if !finished {
-                                Button(session.isPaused ? "Resume" : "Pause") { model.toggleFocusPause() }
-                            }
-                            Button("+5 min") { model.extendFocusSession(minutes: 5) }
-                        }.buttonStyle(.bordered).controlSize(.large)
-                        Button("Complete reminder") { Task { await model.completeFocusedTask() } }
-                            .buttonStyle(.borderedProminent).controlSize(.large)
-                        Button("End session", role: .destructive) { model.endFocusSession() }
-                    }.frame(maxWidth: .infinity).padding(24)
+    @ViewBuilder private func controls(_ session: FocusSessionState, date: Date) -> some View {
+        if !session.isFinished(at: date) {
+            Button {
+                Task { await model.toggleFocusPause() }
+            } label: {
+                Label(session.isPaused ? "Resume" : "Pause", systemImage: session.isPaused ? "play.fill" : "pause.fill")
+            }
+        }
+        Button("+5 min") { Task { await model.extendFocusSession() } }
+            .accessibilityHint("Adds five minutes to this timer.")
+    }
+
+    private func panel(_ session: FocusSessionState, wide: Bool) -> some View {
+        VStack(spacing: wide ? 34 : 20) {
+            Text(session.itemTitle)
+                .font(wide ? .largeTitle.bold() : .title2.bold())
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 620)
+            FocusClock(session: session) { date in
+                VStack(spacing: wide ? 28 : 18) {
+                    FocusDial(session: session, date: date)
+                        .frame(maxWidth: wide ? 430 : 290)
+                    Group {
+                        if session.isPaused || session.isFinished(at: date) {
+                            Text("\(session.totalDurationSeconds / 60) min total")
+                        } else {
+                            let finish = session.startedAt.addingTimeInterval(TimeInterval(session.totalDurationSeconds))
+                            Text("Ends at \(finish, style: .time)")
+                        }
+                    }
+                    .font(wide ? .title3 : .body)
+                    .foregroundStyle(.secondary)
+                    ViewThatFits(in: .horizontal) {
+                        HStack { controls(session, date: date) }.fixedSize()
+                        VStack { controls(session, date: date) }
+                    }
+                    .buttonStyle(.bordered).controlSize(.large)
                 }
             }
-        }.navigationTitle("Focus")
-            .onChange(of: model.activeFocusSession == nil, initial: true) { _, ended in if ended { dismiss() } }
+            VStack(spacing: 12) {
+                Button {
+                    Task { await model.completeFocusedTask() }
+                } label: {
+                    Label("Complete reminder", systemImage: "checkmark.circle")
+                        .font(.headline).foregroundStyle(MeekerTheme.onAccent)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+                Button("End session", role: .destructive) { Task { await model.endFocusSession() } }
+                    .frame(minHeight: 44)
+            }
+            .frame(maxWidth: wide ? 380 : 325)
+        }
+        .disabled(model.savingFocus)
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            ScrollView {
+                if let session = model.activeFocusSession {
+                    panel(session, wide: geometry.size.width >= 620 && geometry.size.height >= 800)
+                        .padding(20)
+                        .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .navigationTitle("Focus").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            Button("Restart timer", systemImage: "timer") { choosingDuration = true }
+                .disabled(model.savingFocus || model.activeFocusSession == nil)
+                .accessibilityIdentifier("focus.duration")
+                .confirmationDialog("Restart the timer?", isPresented: $choosingDuration, titleVisibility: .visible) {
+                    ForEach([10, 15, 25, 45, 60], id: \.self) { minutes in
+                        Button("\(minutes) minutes") { Task { await model.restartFocus(minutes: minutes) } }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Choose a new duration for this reminder. The countdown will start over.")
+                }
+        }
+        .onChange(of: model.activeFocusSession == nil, initial: true) { _, ended in if ended { dismiss() } }
     }
 }
 
