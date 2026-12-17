@@ -152,6 +152,7 @@ final class MeetingCaptureEngine {
     var waveformSamples: [Double] = Array(repeating: 0.08, count: 16)
     var statusMessage = "Ready to capture a multi-speaker meeting."
     var lastError: String?
+    private(set) var microphoneError: String?
 
     private var audioEngine: AVAudioEngine?
     private var tapWriter: MeetingRollingTapWriter?
@@ -177,6 +178,7 @@ final class MeetingCaptureEngine {
         guard !isRecording, !isStarting else { return }
         isStarting = true
         lastError = nil
+        microphoneError = nil
         finalizedReport = nil
         extractedActions = []
         elapsedSeconds = 0
@@ -206,7 +208,7 @@ final class MeetingCaptureEngine {
             isAudioInterrupted = false
             statusMessage = "Recording & diarizing live in 25s rolling segments (background audio active)..."
             startTimer()
-            LiveActivityManager.shared.start(sessionId: started.id)
+            LiveActivityManager.shared.start(sessionId: started.id, meeting: true)
             updateMeetingLiveActivity(audioLevel: 0.14)
             MeekerHaptics.lightTap()
         } catch {
@@ -218,14 +220,33 @@ final class MeetingCaptureEngine {
     }
 
     func togglePause() {
-        guard isRecording else { return }
+        guard isRecording, !isAudioInterrupted else { return }
+        if isPaused && audioEngine?.isRunning != true {
+            guard restartMeetingAudio() else { return }
+        }
         isPaused.toggle()
         tapWriter?.setPaused(isPaused)
+        if isPaused, let progress = tapWriter?.snapshotProgress() { elapsedSeconds = Int(progress.totalSeconds) }
         statusMessage = isPaused
             ? "Paused — tap Resume when discussion continues."
             : "Recording & diarizing live in 25s rolling segments (background audio active)..."
         updateMeetingLiveActivity(audioLevel: isPaused ? 0.05 : 0.2)
         MeekerHaptics.lightTap()
+    }
+
+    private func restartMeetingAudio() -> Bool {
+        guard let id = activeMeetingId, let model = activeModel else { return false }
+        do {
+            try startAudioCapture(meetingId: id, model: model)
+            microphoneError = nil
+            return true
+        } catch {
+            isPaused = true
+            stopAudioInternal()
+            microphoneError = "Could not resume the microphone. Tap Resume to try again. \(error.localizedDescription)"
+            updateMeetingLiveActivity(audioLevel: 0)
+            return false
+        }
     }
 
     func renameSpeaker(speakerId: String, newName: String, model: MeekerAppModel) async {
@@ -252,6 +273,7 @@ final class MeetingCaptureEngine {
     func finishAndSynthesize(titleOverride: String?, model: MeekerAppModel) async {
         guard let mtgId = meeting?.id, !isFinalizing else { return }
         isFinalizing = true
+        microphoneError = nil
         lastError = nil
         statusMessage = "Flushing final audio segment..."
         stopTimer()
@@ -339,8 +361,9 @@ final class MeetingCaptureEngine {
         stopTimer()
         elapsedTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isRecording, !self.isPaused else { return }
-                self.elapsedSeconds += 1
+                guard let self, self.isRecording, !self.isPaused, !self.isAudioInterrupted else { return }
+                guard self.audioEngine?.isRunning == true, let progress = self.tapWriter?.snapshotProgress() else { return }
+                self.elapsedSeconds = Int(progress.totalSeconds)
             }
         }
     }
@@ -375,6 +398,9 @@ final class MeetingCaptureEngine {
             startingChunkIndex: nextChunkIndexSeed,
             startingOffsetSeconds: totalCapturedSecondsSeed
         )
+        // A route rebuild or manual recovery must respect a user pause
+        // before the first audio buffer can arrive.
+        writer.setPaused(isPaused)
         self.tapWriter = writer
 
         Self.installRollingTap(
@@ -383,7 +409,7 @@ final class MeetingCaptureEngine {
             writer: writer,
             onMeter: { [weak self] rms in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isRecording, !self.isPaused else { return }
+                    guard let self, self.isRecording, !self.isPaused, !self.isAudioInterrupted else { return }
                     self.waveformSamples.removeFirst()
                     self.waveformSamples.append(rms)
                     self.updateMeetingLiveActivity(audioLevel: rms)
@@ -491,12 +517,15 @@ final class MeetingCaptureEngine {
     private func updateMeetingLiveActivity(audioLevel: Double) {
         guard isRecording else { return }
         let latestLine = meeting?.segments.last.map { "\($0.speakerLabel): \($0.text)" }
-            ?? (isPaused ? "Meeting paused" : "Recording meeting live...")
+            ?? ""
         LiveActivityManager.shared.update(
             transcript: latestLine,
             detectedActions: extractedActions.count,
             isAnalyzing: uploadingChunksCount > 0,
-            audioLevel: audioLevel
+            audioLevel: audioLevel,
+            meetingSeconds: elapsedSeconds,
+            paused: isPaused,
+            interrupted: isAudioInterrupted || (!isPaused && audioEngine?.isRunning != true)
         )
     }
 
@@ -525,18 +554,23 @@ final class MeetingCaptureEngine {
                     if let progress = self.tapWriter?.snapshotProgress() {
                         self.nextChunkIndexSeed = progress.nextChunkIndex
                         self.totalCapturedSecondsSeed = progress.totalSeconds
+                        self.elapsedSeconds = Int(progress.totalSeconds)
                     }
                     self.audioEngine?.pause()
-                    self.statusMessage = "Paused for audio interruption (call/Siri) — will resume automatically."
+                    self.updateMeetingLiveActivity(audioLevel: 0)
+                    self.statusMessage = "Audio interrupted. Waiting for the microphone."
                 case .ended:
+                    guard self.isAudioInterrupted else { return }
                     self.isAudioInterrupted = false
-                    let shouldResume = rawOpts.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? true
-                    guard shouldResume, !self.isPaused, let mtgId = self.activeMeetingId, let model = self.activeModel else { return }
-                    do {
-                        try self.startAudioCapture(meetingId: mtgId, model: model)
-                        self.statusMessage = "Audio recovered — recording & diarizing live..."
-                    } catch {
-                        self.lastError = "Could not resume audio after interruption: \(error.localizedDescription)"
+                    defer { self.updateMeetingLiveActivity(audioLevel: 0) }
+                    let allowed = AVAudioSession.InterruptionOptions(rawValue: rawOpts ?? 0).contains(.shouldResume)
+                    guard MeetingActivityClock.shouldResume(wasPaused: self.isPaused, systemAllows: allowed) else {
+                        self.isPaused = true
+                        self.statusMessage = "Paused. Tap Resume when you’re ready."
+                        return
+                    }
+                    if self.restartMeetingAudio() {
+                        self.statusMessage = "Audio recovered. Recording meeting."
                     }
                 @unknown default:
                     break
@@ -554,7 +588,8 @@ final class MeetingCaptureEngine {
                 guard let self, self.isRecording, !self.isAudioInterrupted else { return }
                 guard let rawReason, let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
                 guard reason == .newDeviceAvailable || reason == .oldDeviceUnavailable else { return }
-                // Flush cleanly and rebuild AVAudioEngine on the new hardware sample rate (e.g. AirPods connect/disconnect)
+                // Stop appending before sealing the previous route's final segment.
+                self.tapWriter?.setPaused(true)
                 if let flushed = self.tapWriter?.flushFinal(), let mtgId = self.activeMeetingId, let model = self.activeModel {
                     self.enqueueChunkUpload(flushed, meetingId: mtgId, model: model)
                 }
@@ -562,14 +597,12 @@ final class MeetingCaptureEngine {
                     self.nextChunkIndexSeed = progress.nextChunkIndex
                     self.totalCapturedSecondsSeed = progress.totalSeconds
                 }
-                if let mtgId = self.activeMeetingId, let model = self.activeModel {
-                    do {
-                        try self.startAudioCapture(meetingId: mtgId, model: model)
-                        self.tapWriter?.setPaused(self.isPaused)
-                    } catch {
-                        self.lastError = "Audio route switch error: \(error.localizedDescription)"
-                    }
+                if self.isPaused {
+                    self.stopAudioInternal()
+                } else {
+                    _ = self.restartMeetingAudio()
                 }
+                self.updateMeetingLiveActivity(audioLevel: 0)
             }
         }
     }

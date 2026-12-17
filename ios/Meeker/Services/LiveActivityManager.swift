@@ -6,19 +6,25 @@ import MeekerCore
 @MainActor
 final class LiveActivityManager {
     static let shared = LiveActivityManager()
+    static let previewKey = "meeker.activity.transcriptPreview"
+    private var clock = MeetingActivityClock()
+    private var latestState: MeekerCaptureAttributes.ContentState?
     private var currentActivityId: String?
     private var lastUpdateDate: Date = .distantPast
     private var lastActionsCount: Int = -1
-    private var lastAnalyzing: Bool = false
+    private var lastPhase: CapturePhase?
+    private var updateTask: Task<Void, Never>?
 
-    func start(sessionId: String) {
+    func start(sessionId: String, meeting: Bool = false) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         end()
         lastUpdateDate = .distantPast
         lastActionsCount = -1
-        lastAnalyzing = false
+        lastPhase = nil
+        clock = MeetingActivityClock()
         let attrs = MeekerCaptureAttributes(sessionId: sessionId, startedAt: Date())
-        let state = MeekerCaptureAttributes.ContentState()
+        var state = MeekerCaptureAttributes.ContentState(transcriptPreview: "")
+        state.phase = meeting ? .meeting : .listening
         if let activity = try? Activity.request(
             attributes: attrs,
             content: ActivityContent(state: state, staleDate: nil),
@@ -28,39 +34,68 @@ final class LiveActivityManager {
         }
     }
 
-    func update(transcript: String, detectedActions: Int, isAnalyzing: Bool, audioLevel: Double) {
+    func update(transcript: String, detectedActions: Int, isAnalyzing: Bool, audioLevel: Double,
+                meetingSeconds: Int? = nil, paused: Bool = false, interrupted: Bool = false) {
         guard let id = currentActivityId else { return }
         let now = Date()
-        let stateChanged = detectedActions != lastActionsCount || isAnalyzing != lastAnalyzing
+        let phase = CapturePhase(meeting: meetingSeconds != nil, analyzing: isAnalyzing,
+                                 paused: paused, interrupted: interrupted)
+        let stateChanged = detectedActions != lastActionsCount || phase != lastPhase
         guard stateChanged || now.timeIntervalSince(lastUpdateDate) >= 0.4 else { return }
         lastUpdateDate = now
         lastActionsCount = detectedActions
-        lastAnalyzing = isAnalyzing
+        lastPhase = phase
 
-        let words = transcript.split(whereSeparator: \.isWhitespace)
-        let preview = words.suffix(12).joined(separator: " ")
-        let phase = isAnalyzing ? "Analyzing" : "Listening"
-        let state = MeekerCaptureAttributes.ContentState(
-            transcriptPreview: preview.isEmpty ? "Listening..." : preview,
-            wordCount: words.count,
+        let preview = CapturePhase.excerpt(
+            transcript, allowed: !phase.suspended && UserDefaults.standard.bool(forKey: Self.previewKey)
+        )
+        var state = MeekerCaptureAttributes.ContentState(
+            transcriptPreview: preview.text,
+            wordCount: preview.words,
             detectedActionsCount: detectedActions,
             isAnalyzing: isAnalyzing,
-            audioLevel: min(1.0, max(0.05, audioLevel)),
-            statusPhase: phase
+            audioLevel: phase.suspended ? 0 : min(1, max(0.05, audioLevel)),
+            statusPhase: phase.title
         )
-        Task.detached {
-            if let activity = Activity<MeekerCaptureAttributes>.activities.first(where: { $0.id == id }) {
-                await activity.update(ActivityContent(state: state, staleDate: nil))
-            }
+        state.phase = phase
+        if let seconds = meetingSeconds {
+            clock.update(elapsed: seconds, suspended: phase.suspended, now: now)
+            state.timerStart = clock.start
+            state.elapsedAtPause = clock.frozenSeconds
+        }
+        publish(state, id: id)
+    }
+
+    func clearPreview() {
+        guard let id = currentActivityId, var state = latestState else { return }
+        state.transcriptPreview = ""
+        publish(state, id: id)
+    }
+
+    private func publish(_ state: MeekerCaptureAttributes.ContentState, id: String) {
+        latestState = state
+        let previous = updateTask
+        previous?.cancel()
+        updateTask = Task.detached { [state, id, previous] in
+            await previous?.value
+            guard !Task.isCancelled,
+                  let activity = Activity<MeekerCaptureAttributes>.activities.first(where: { $0.id == id }) else { return }
+            await activity.update(ActivityContent(state: state, staleDate: nil))
         }
     }
 
     func end() {
         guard let id = currentActivityId else { return }
+        let previous = updateTask
+        previous?.cancel()
+        updateTask = nil
+        latestState = nil
         currentActivityId = nil
-        Task.detached {
+        Task.detached { [id, previous] in
+            await previous?.value
             if let activity = Activity<MeekerCaptureAttributes>.activities.first(where: { $0.id == id }) {
-                let finalState = activity.content.state
+                var finalState = activity.content.state
+                finalState.transcriptPreview = ""
                 await activity.end(ActivityContent(state: finalState, staleDate: nil), dismissalPolicy: .immediate)
             }
         }

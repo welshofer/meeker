@@ -124,6 +124,7 @@ private struct SettingsDetail: View {
     @Environment(\.scenePhase) private var scenePhase
     @Bindable var model: MeekerAppModel
     let page: SettingsPage
+    @AppStorage(LiveActivityManager.previewKey) private var showRecordingPreview = false
     @State private var brandDraft = BrandKit()
     @State private var loadedBrand = false
     @State private var showClearLog = false
@@ -642,6 +643,13 @@ private struct SettingsDetail: View {
     }
 
     @ViewBuilder private var privacy: some View {
+        Toggle("Show transcript in Live Activities", isOn: $showRecordingPreview)
+            .onChange(of: showRecordingPreview) { _, enabled in
+                if !enabled { LiveActivityManager.shared.clearPreview() }
+            }
+        Text("Show recent words on this device’s Lock Screen and Dynamic Island. Paused meetings always hide the transcript.")
+            .font(.footnote).foregroundStyle(.secondary)
+
         permissionRow(title: "Microphone", icon: "mic.fill", status: microphoneStatus)
         permissionRow(title: "Speech recognition", icon: "waveform", status: speechStatus)
         permissionRow(title: "Camera", icon: "camera.fill", status: cameraStatus)

@@ -229,7 +229,7 @@ struct MeetingModeSheet: View {
     }
 
     @ViewBuilder private var errorStatus: some View {
-        if let error = engine.lastError ?? exportError {
+        if let error = engine.microphoneError ?? engine.lastError ?? exportError {
             Text(error).font(.subheadline).foregroundStyle(.red).lineLimit(5).textSelection(.enabled)
             if AVAudioApplication.shared.recordPermission == .denied,
                let url = URL(string: UIApplication.openSettingsURLString) {
@@ -279,6 +279,7 @@ struct MeetingModeSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.primary)
+                .disabled(engine.isAudioInterrupted)
                 Button {
                     showDiscardConfirmation = true
                 } label: {
