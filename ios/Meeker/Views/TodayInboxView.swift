@@ -357,6 +357,7 @@ struct TodayInboxView: View {
         case "events", "schedule": scheduleDay = today; showAllDates = false; scheduleSearch = ""; path = [.schedule]
         case "done": path = [.reminders, .completed]
         case "brief", "briefing": path = [.brief]
+        case "focus": path = model.activeFocusSession == nil ? [] : [.focus]
         default: path = []
         }
     }

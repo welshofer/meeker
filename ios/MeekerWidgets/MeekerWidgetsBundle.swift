@@ -8,6 +8,7 @@ struct MeekerWidgetsBundle: WidgetBundle {
         QuickCaptureWidget()
         MeekerLockScreenWidget()
         MeekerLiveActivityWidget()
+        MeekerFocusLiveActivity()
         QuickCaptureControlWidget()
     }
 }

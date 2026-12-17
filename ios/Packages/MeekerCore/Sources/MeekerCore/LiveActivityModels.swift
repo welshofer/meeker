@@ -85,8 +85,76 @@ public struct MeetingActivityClock: Sendable {
     }
 }
 
+/// Timing is all the Lock Screen needs. Keep the reminder, title and account
+/// out of both the attributes and the changing payload.
+public struct FocusActivityState: Codable, Hashable, Sendable {
+    public let start: Date
+    public let duration: Int
+    public let pausedSeconds: Int?
+
+    public init(_ timer: FocusSessionState) {
+        start = timer.startedAt
+        duration = timer.totalDurationSeconds
+        pausedSeconds = timer.pausedRemainingSeconds
+    }
+
+    public var interval: ClosedRange<Date> {
+        start...start.addingTimeInterval(Double(max(0, duration)))
+    }
+
+    public var staleDate: Date? { pausedSeconds == nil ? interval.upperBound : nil }
+    public static let destination = URL(string: "meeker://today?bucket=focus")!
+
+    public enum Phase: Equatable, Sendable { case running, paused, finished }
+
+    public func phase(stale: Bool, at now: Date = .now) -> Phase {
+        if let pausedSeconds { return pausedSeconds > 0 ? .paused : .finished }
+        return stale || now >= interval.upperBound ? .finished : .running
+    }
+}
+
+/// Reconcile the extension's list with the app's one saved timer. A missing
+/// activity can mean the person dismissed it. Only an explicit start may
+/// request a new one, never restoration or an edit to an existing timer.
+public struct FocusActivityPlan: Equatable, Sendable {
+    public enum Change: Equatable, Sendable {
+        case end(String)
+        case update(String, FocusActivityState)
+        case request(UUID, FocusActivityState)
+    }
+
+    public let changes: [Change]
+
+    public init(
+        existing: [(id: String, session: UUID, state: FocusActivityState)],
+        current: FocusSessionState?, allowStart: Bool, now: Date = .now
+    ) {
+        var commands: [Change] = []
+        var keptID: String?
+        for activity in existing {
+            guard let current, activity.session == current.id, keptID == nil else {
+                commands.append(.end(activity.id))
+                continue
+            }
+            keptID = activity.id
+            let next = FocusActivityState(current)
+            if activity.state != next { commands.append(.update(activity.id, next)) }
+        }
+        if keptID == nil, allowStart, let current, !current.isFinished(at: now) {
+            commands.append(.request(current.id, FocusActivityState(current)))
+        }
+        changes = commands
+    }
+}
+
 #if canImport(ActivityKit) && os(iOS)
 import ActivityKit
+
+public struct MeekerFocusAttributes: ActivityAttributes, Sendable {
+    public typealias ContentState = FocusActivityState
+    public let sessionID: UUID
+    public init(sessionID: UUID) { self.sessionID = sessionID }
+}
 
 /// Live Activity & Dynamic Island state shown while Meeker is capturing spoken thoughts.
 public struct MeekerCaptureAttributes: ActivityAttributes, Sendable {

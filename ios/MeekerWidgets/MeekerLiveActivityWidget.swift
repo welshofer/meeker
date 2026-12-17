@@ -182,3 +182,175 @@ private struct CapturePanel: View {
         .foregroundStyle(.white)
     }
 }
+
+struct MeekerFocusLiveActivity: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: MeekerFocusAttributes.self) { context in
+            FocusLockScreen(state: context.state, stale: context.isStale)
+                .activityBackgroundTint(Color(red: 0.08, green: 0.073, blue: 0.07))
+                .activitySystemActionForegroundColor(.white)
+                .widgetURL(FocusActivityState.destination)
+        } dynamicIsland: { context in
+            let ribbon = FocusRibbon(state: context.state, stale: context.isStale)
+            return DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) { ribbon.status }
+                DynamicIslandExpandedRegion(.trailing) { ribbon.clock }
+                DynamicIslandExpandedRegion(.bottom) { ribbon.detail.padding(.top, 6) }
+            } compactLeading: {
+                ribbon.symbol
+            } compactTrailing: {
+                ribbon.compact
+            } minimal: {
+                ribbon.symbol
+            }
+            .keylineTint(ribbon.accent)
+            .widgetURL(FocusActivityState.destination)
+        }
+        .supplementalActivityFamilies([.small])
+    }
+}
+
+private struct FocusLockScreen: View {
+    @Environment(\.activityFamily) private var family
+    let state: FocusActivityState
+    let stale: Bool
+
+    var body: some View {
+        let ribbon = FocusRibbon(state: state, stale: stale)
+        if family == .small { ribbon.small } else { ribbon }
+    }
+}
+
+private struct FocusRibbon: View {
+    let state: FocusActivityState
+    let stale: Bool
+
+    private var phase: FocusActivityState.Phase { state.phase(stale: stale) }
+
+    var accent: Color {
+        switch phase {
+        case .running: Color(red: 1.0, green: 0.65, blue: 0.36)
+        case .paused: Color(red: 1.0, green: 0.83, blue: 0.42)
+        case .finished: Color(red: 0.45, green: 0.91, blue: 0.84)
+        }
+    }
+
+    private var title: String {
+        switch phase {
+        case .running: "Focusing"
+        case .paused: "Paused"
+        case .finished: "Time’s up"
+        }
+    }
+
+    private var icon: String {
+        switch phase {
+        case .running: "timer"
+        case .paused: "pause.fill"
+        case .finished: "bell.fill"
+        }
+    }
+
+    var symbol: some View {
+        Image(systemName: icon).foregroundStyle(accent)
+            .accessibilityLabel("Meeker Focus, \(title)")
+    }
+
+    var status: some View {
+        HStack(spacing: 7) {
+            symbol.accessibilityHidden(true)
+            Text(title).lineLimit(1).minimumScaleFactor(0.72)
+        }
+        .font(.headline)
+        .foregroundStyle(accent)
+        .accessibilityLabel("Meeker Focus, \(title)")
+    }
+
+    @ViewBuilder private var time: some View {
+        if phase == .running {
+            Text(timerInterval: state.interval, countsDown: true, showsHours: false)
+                .multilineTextAlignment(.trailing)
+        } else {
+            Text(Duration.seconds(state.pausedSeconds ?? 0), format: .time(pattern: .minuteSecond))
+        }
+    }
+
+    var clock: some View {
+        time.font(.system(.title, design: .rounded, weight: .semibold).monospacedDigit())
+            .lineLimit(1).minimumScaleFactor(0.58)
+            .foregroundStyle(.white)
+            .frame(width: 108, alignment: .trailing)
+    }
+
+    var compact: some View {
+        time.font(.system(.caption, design: .rounded, weight: .semibold).monospacedDigit())
+            .lineLimit(1).minimumScaleFactor(0.62)
+            .foregroundStyle(accent)
+            .frame(width: 44, alignment: .trailing)
+    }
+
+    @ViewBuilder private var progress: some View {
+        Group {
+            if phase == .running {
+                ProgressView(timerInterval: state.interval, countsDown: false)
+            } else {
+                ProgressView(value: Double(state.duration - (state.pausedSeconds ?? 0)), total: Double(state.duration))
+            }
+        }
+        .progressViewStyle(.linear).labelsHidden()
+        .tint(accent)
+        .accessibilityHidden(true)
+    }
+
+    var detail: some View {
+        VStack(spacing: 9) {
+            progress
+            HStack(spacing: 4) {
+                Text("\(state.duration / 60) min focus")
+                Spacer(minLength: 4)
+                switch phase {
+                case .running:
+                    Text("Ends at \(state.interval.upperBound, style: .time)")
+                case .paused:
+                    Text("Resume in Meeker")
+                case .finished:
+                    Text("Open to finish")
+                }
+                Image(systemName: "arrow.up.right").accessibilityHidden(true)
+            }
+            .font(.subheadline.weight(.medium))
+            .lineLimit(1).minimumScaleFactor(0.72)
+            .foregroundStyle(.white.opacity(0.82))
+        }
+    }
+
+    var small: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 3) {
+                symbol
+                Text(title).font(.caption.bold()).foregroundStyle(.white)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .accessibilityHidden(true)
+                Spacer(minLength: 1)
+                compact
+            }
+            progress
+        }
+        .padding(.horizontal, 8)
+        .dynamicTypeSize(...DynamicTypeSize.large)
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 6) {
+                status
+                Spacer(minLength: 4)
+                clock
+            }
+            detail
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+}

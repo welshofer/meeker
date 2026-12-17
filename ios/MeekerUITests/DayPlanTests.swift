@@ -76,6 +76,26 @@ final class DayPlanTests: XCTestCase {
         XCTAssertTrue(app.buttons["Schedule"].firstMatch.waitForExistence(timeout: 10))
     }
 
+    func testFocusActivityLinkOpensOnlyAnExistingSession() {
+        openNewFocusTimer()
+        app.buttons["Pause"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Resume"].firstMatch.waitForExistence(timeout: 6))
+        let clock = app.staticTexts["focus.time"].firstMatch
+        let remaining = clock.label
+        app.terminate()
+        launch(opening: "meeker://today?bucket=focus")
+        XCTAssertTrue(app.buttons["Resume"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertEqual(clock.label, remaining)
+        timerSnapshot("Activity destination")
+        app.buttons["End session"].firstMatch.tap()
+        XCTAssertTrue(clock.waitForNonExistence(timeout: 5))
+        app.terminate()
+        launch(opening: "meeker://today?bucket=focus")
+        assertTodayOverview()
+        XCTAssertFalse(clock.exists)
+        XCTAssertFalse(app.buttons["focus.reopen"].firstMatch.exists)
+    }
+
     func testFocusRecovery() {
         openNewFocusTimer()
         let time = app.staticTexts["focus.time"].firstMatch

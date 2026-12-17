@@ -130,7 +130,14 @@ final class MeekerAppModel {
     var cloudConfig: CloudConfigResponse?
     var lastHealthLatencyMs: Int?
     var pendingMutations: [PendingCloudMutation] = []
-    private(set) var activeFocusSession: FocusSessionState?
+    private(set) var activeFocusSession: FocusSessionState? {
+        didSet {
+            // Also handle removal by a widget, completion, account changes and restore.
+            if oldValue != activeFocusSession {
+                FocusLiveActivityManager.shared.reconcile(activeFocusSession)
+            }
+        }
+    }
     private(set) var savingFocus = false
     var toastMessage: String?
     var isSavingDrive = false
@@ -284,6 +291,7 @@ final class MeekerAppModel {
         }
         guard !initial.isReadOnlySnapshot else { return }
         applyState(initial)
+        if activeFocusSession == nil { FocusLiveActivityManager.shared.reconcile(nil) }
         storageUnavailable = false
         if !isUITest {
             migrateLocalhostServerURLIfNeeded()
@@ -1061,7 +1069,8 @@ final class MeekerAppModel {
     func startFocusSession(for item: ActionItem, minutes: Int = 25) async -> Bool {
         guard item.kind == .task, item.status == .created else { return false }
         let timer = FocusSessionState(itemId: item.id, itemTitle: item.title, durationSeconds: max(5, minutes) * 60)
-        guard await saveFocus(timer) else { return false }
+        guard await saveFocus(timer), let active = activeFocusSession, active.id == timer.id else { return false }
+        FocusLiveActivityManager.shared.reconcile(active, allowStart: true)
         MeekerHaptics.actionApproved()
         return true
     }
