@@ -3789,6 +3789,8 @@ private struct WorkspaceAudioPlayerSheet: View {
                     )
                     .tint(PeerArtifactPalette.audioAccent)
                     .disabled(!isThisActive || player.duration <= 0)
+                    .accessibilityLabel("Playback position")
+                    .accessibilityValue(WorkspaceFormatters.formatAudioTime(isThisActive ? player.currentTime : 0))
 
                     HStack {
                         Text(WorkspaceFormatters.formatAudioTime(isThisActive ? player.currentTime : 0))
@@ -3809,7 +3811,8 @@ private struct WorkspaceAudioPlayerSheet: View {
                             .background(Color.primary.opacity(0.07), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!isThisActive)
+                    .accessibilityLabel("Back 15 seconds")
+                    .disabled(!isThisActive || player.duration <= 0)
 
                     Button {
                         MeekerHaptics.lightTap()
@@ -3832,6 +3835,7 @@ private struct WorkspaceAudioPlayerSheet: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(isThisActive && player.isLoading ? "Cancel download" : isPlaying ? "Pause" : "Play")
 
                     Button {
                         player.skip(by: 15)
@@ -3842,7 +3846,8 @@ private struct WorkspaceAudioPlayerSheet: View {
                             .background(Color.primary.opacity(0.07), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!isThisActive)
+                    .accessibilityLabel("Forward 15 seconds")
+                    .disabled(!isThisActive || player.duration <= 0)
                 }
 
                 HStack(spacing: 10) {

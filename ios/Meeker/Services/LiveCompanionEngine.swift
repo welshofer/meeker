@@ -517,6 +517,7 @@ final class LiveCompanionEngine {
     private func startAudioPipeline() throws {
         stopAudioPipeline()
 
+        AudioBriefPlayer.shared.stop()
         let session = AVAudioSession.sharedInstance()
         // CRITICAL: Do NOT include .allowBluetoothA2DP with .voiceChat — A2DP is output-only and
         // forces split input/output audio clocks, disabling hardware Acoustic Echo Cancellation (AEC).

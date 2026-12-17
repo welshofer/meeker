@@ -2,6 +2,8 @@ import AVFoundation
 import CryptoKit
 import Foundation
 import MeekerCore
+import MediaPlayer
+import UIKit
 import Observation
 
 /// Lightweight studio-grade audio brief player backed by Meeker Cloud's Gemini 3.8 Flash TTS
@@ -29,6 +31,66 @@ final class AudioBriefPlayer: NSObject {
     private var activeTask: Task<Void, Never>?
     private var progressTask: Task<Void, Never>?
 
+    @ObservationIgnored private var reportControls: ReportControls?
+
+    var reportPlayback: ReportPlayback? {
+        guard let reportControls, let player = avPlayer else { return nil }
+        return ReportPlayback(sessionID: reportControls.sessionID, duration: player.duration,
+                              elapsed: player.currentTime, rate: Double(playbackRate), playing: isPlaying)
+    }
+
+    private func updateNowPlaying() {
+        // MediaPlayer advances elapsed time using the published rate.
+        // Send changes, never the four progress ticks per second.
+        if let reportPlayback { reportControls?.publish(reportPlayback) }
+    }
+
+    func controlReport(_ command: ReportPlayback.Command, from session: UUID) {
+        guard let state = reportPlayback, let action = state.resolve(command, from: session),
+              let player = avPlayer else { return }
+        switch action {
+        case .play:
+            guard isPaused else { return }
+            let audio = AVAudioSession.sharedInstance()
+            guard audio.category == .playback, audio.mode == .spokenAudio else {
+                stop()
+                return
+            }
+            do {
+                try audio.setActive(true)
+                player.rate = playbackRate
+                guard player.play() else {
+                    lastError = "Unable to resume this recording."
+                    stop()
+                    return
+                }
+                isPlaying = true
+                isPaused = false
+                startProgressTicker()
+            } catch {
+                lastError = error.localizedDescription
+                stop()
+                return
+            }
+        case .pause:
+            guard isPlaying else { return }
+            player.pause()
+            currentTime = player.currentTime
+            isPlaying = false
+            isPaused = true
+            stopProgressTicker()
+        case .stop:
+            stop()
+            return
+        case .seek(let time):
+            seek(to: time)
+            return
+        case .forward, .backward, .toggle:
+            return // Normalized by ReportPlayback.resolve.
+        }
+        updateNowPlaying()
+    }
+
     private var memoryCache: [String: Data] = [:]
     private var inflightFetches: [String: Task<Data, Error>] = [:]
     private let cacheDirectory: URL
@@ -51,6 +113,10 @@ final class AudioBriefPlayer: NSObject {
 
     private func toggleActivePlayback(id: String, rate: Float) -> Bool {
         if activeItemId == id {
+            if let reportControls {
+                controlReport(.toggle, from: reportControls.sessionID)
+                return true
+            }
             if isPlaying {
                 avPlayer?.pause()
                 isPlaying = false
@@ -112,10 +178,11 @@ final class AudioBriefPlayer: NSObject {
     }
 
     func seek(to time: TimeInterval) {
-        guard let player = avPlayer else { return }
+        guard let player = avPlayer, time.isFinite else { return }
         let clamped = max(0, min(player.duration, time))
         player.currentTime = clamped
         currentTime = clamped
+        updateNowPlaying()
     }
 
     func skip(by delta: TimeInterval) {
@@ -130,6 +197,7 @@ final class AudioBriefPlayer: NSObject {
         if let player = avPlayer {
             player.enableRate = true
             player.rate = playbackRate
+            updateNowPlaying()
         }
     }
 
@@ -249,8 +317,17 @@ final class AudioBriefPlayer: NSObject {
         activeTask?.cancel()
         activeTask = nil
         stopProgressTicker()
+        avPlayer?.delegate = nil
         avPlayer?.stop()
         avPlayer = nil
+        if let controls = reportControls {
+            reportControls = nil
+            controls.remove()
+            let audio = AVAudioSession.sharedInstance()
+            if audio.category == .playback, audio.mode == .spokenAudio {
+                try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
         if let synth = speechSynthesizer, synth.isSpeaking {
             synth.stopSpeaking(at: .immediate)
         }
@@ -269,7 +346,7 @@ final class AudioBriefPlayer: NSObject {
         progressTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
-                guard let self, let player = self.avPlayer else { return }
+                guard !Task.isCancelled, let self, let player = self.avPlayer else { return }
                 self.currentTime = player.currentTime
                 self.duration = player.duration
                 if !player.isPlaying && !self.isPaused {
@@ -357,16 +434,18 @@ final class AudioBriefPlayer: NSObject {
     }
 
     private func playAudioFileURL(_ url: URL) throws {
+        let player = try AVAudioPlayer(contentsOf: url)
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try session.setCategory(.playback, mode: .spokenAudio)
         try session.setActive(true)
 
-        let player = try AVAudioPlayer(contentsOf: url)
-        player.delegate = self
+        let controls = ReportControls()
+        player.delegate = controls
         player.enableRate = true
         player.rate = playbackRate
         player.prepareToPlay()
         guard player.play() else {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
             throw NSError(domain: "MeekerTTS", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to play audio file."])
         }
         self.avPlayer = player
@@ -376,6 +455,9 @@ final class AudioBriefPlayer: NSObject {
         self.isPlaying = true
         self.isPaused = false
         self.usingOfflineVoice = false
+        reportControls = controls
+        controls.install()
+        updateNowPlaying()
         startProgressTicker()
     }
 
@@ -463,14 +545,16 @@ final class AudioBriefPlayer: NSObject {
 extension AudioBriefPlayer: AVAudioPlayerDelegate {
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
-            self?.stop()
+            guard let self, self.reportControls == nil else { return }
+            self.stop()
         }
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
         Task { @MainActor [weak self] in
-            self?.lastError = error?.localizedDescription
-            self?.stop()
+            guard let self, self.reportControls == nil else { return }
+            self.lastError = error?.localizedDescription
+            self.stop()
         }
     }
 }
@@ -478,7 +562,157 @@ extension AudioBriefPlayer: AVAudioPlayerDelegate {
 extension AudioBriefPlayer: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
-            self?.stop()
+            guard let self, self.reportControls == nil else { return }
+            self.stop()
+        }
+    }
+}
+
+/// Owns the MediaPlayer targets and delegate for one local narration file.
+/// Previews, the synthesizer and short briefs never install these controls.
+@MainActor
+private final class ReportControls: NSObject, AVAudioPlayerDelegate {
+    nonisolated let sessionID = UUID()
+    private var cleanup: [() -> Void] = []
+    private let artwork = MPMediaItemArtwork(
+        boundsSize: CGSize(width: 640, height: 640), requestHandler: ReportControls.cover
+    )
+
+    func install() {
+        let commands = MPRemoteCommandCenter.shared()
+        let forward = commands.skipForwardCommand
+        let backward = commands.skipBackwardCommand
+        let oldForward = forward.preferredIntervals
+        let oldBackward = backward.preferredIntervals
+        forward.preferredIntervals = [NSNumber(value: ReportPlayback.skipInterval)]
+        backward.preferredIntervals = forward.preferredIntervals
+        cleanup.append {
+            forward.preferredIntervals = oldForward
+            backward.preferredIntervals = oldBackward
+        }
+        register(commands.playCommand) { _ in .play }
+        register(commands.pauseCommand) { _ in .pause }
+        register(commands.togglePlayPauseCommand) { _ in .toggle }
+        register(commands.stopCommand) { _ in .stop }
+        register(forward) { _ in .forward }
+        register(backward) { _ in .backward }
+        register(commands.changePlaybackPositionCommand) { event in
+            guard let seconds = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime,
+                  seconds.isFinite else { return nil }
+            return .seek(seconds)
+        }
+
+        let id = sessionID
+        let session = AVAudioSession.sharedInstance()
+        let center = NotificationCenter.default
+        let interrupt = center.addObserver(forName: AVAudioSession.interruptionNotification,
+                                           object: session, queue: .main) { note in
+            guard let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: value) == .began else { return }
+            Self.send(.pause, from: id)
+        }
+        let disconnect = center.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                            object: session, queue: .main) { note in
+            guard let value = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  AVAudioSession.RouteChangeReason(rawValue: value) == .oldDeviceUnavailable else { return }
+            Self.send(.pause, from: id)
+        }
+        cleanup.append {
+            center.removeObserver(interrupt)
+            center.removeObserver(disconnect)
+        }
+    }
+
+    private func register(
+        _ remote: MPRemoteCommand,
+        decode: @escaping @Sendable (MPRemoteCommandEvent) -> ReportPlayback.Command?
+    ) {
+        let id = sessionID
+        let wasEnabled = remote.isEnabled
+        let token = remote.addTarget { @Sendable event in
+            guard let command = decode(event) else { return .commandFailed }
+            Self.send(command, from: id)
+            return .success
+        }
+        remote.isEnabled = true
+        cleanup.append {
+            remote.removeTarget(token)
+            remote.isEnabled = wasEnabled
+        }
+    }
+
+    private nonisolated static func send(_ command: ReportPlayback.Command, from id: UUID) {
+        Task { @MainActor in
+            AudioBriefPlayer.shared.controlReport(command, from: id)
+        }
+    }
+
+    func publish(_ state: ReportPlayback) {
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: ReportPlayback.title,
+            MPMediaItemPropertyArtwork: artwork,
+            MPMediaItemPropertyPlaybackDuration: state.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: state.elapsed,
+            MPNowPlayingInfoPropertyPlaybackRate: state.rate,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue
+        ]
+    }
+
+    func remove() {
+        for action in cleanup.reversed() { action() }
+        cleanup.removeAll()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Self.send(.stop, from: sessionID)
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let id = sessionID
+        let message = error?.localizedDescription
+        Task { @MainActor in
+            let owner = AudioBriefPlayer.shared
+            guard owner.reportPlayback?.sessionID == id else { return }
+            owner.lastError = message
+            owner.stop()
+        }
+    }
+
+    /// The same abstract cover for every topic, including a locked device.
+    private nonisolated static func cover(_ size: CGSize) -> UIImage {
+        let side = min(1024, max(1, max(size.width, size.height)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { renderer in
+            let context = renderer.cgContext
+            context.scaleBy(x: side / 640, y: side / 640)
+            let ink = CGColor(red: 0.10, green: 0.055, blue: 0.16, alpha: 1)
+            let wine = CGColor(red: 0.64, green: 0.11, blue: 0.15, alpha: 1)
+            let gold = CGColor(red: 1, green: 0.63, blue: 0.17, alpha: 1)
+            context.setFillColor(ink)
+            context.fill(CGRect(x: 0, y: 0, width: 640, height: 640))
+            if let glow = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                     colors: [gold, wine, ink] as CFArray, locations: [0, 0.54, 1]) {
+                context.drawRadialGradient(glow, startCenter: CGPoint(x: 100, y: 645), startRadius: 0,
+                                            endCenter: CGPoint(x: 100, y: 645), endRadius: 760, options: [])
+            }
+            context.setLineWidth(2)
+            context.setStrokeColor(CGColor(gray: 1, alpha: 0.18))
+            for radius in stride(from: CGFloat(182), through: 380, by: 22) {
+                context.strokeEllipse(in: CGRect(x: 320 - radius, y: 320 - radius, width: 2 * radius, height: 2 * radius))
+            }
+            context.setLineCap(.round)
+            context.setLineWidth(30)
+            context.setStrokeColor(CGColor(gray: 1, alpha: 1))
+            let heights: [CGFloat] = [18, 68, 116, 48, 91, 36, 15]
+            for (index, height) in heights.enumerated() {
+                let x = 320 + CGFloat(index - 3) * 44
+                context.move(to: CGPoint(x: x, y: 320 - height))
+                context.addLine(to: CGPoint(x: x, y: 320 + height))
+                context.strokePath()
+            }
         }
     }
 }
