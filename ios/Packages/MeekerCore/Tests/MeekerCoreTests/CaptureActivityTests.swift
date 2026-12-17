@@ -3,6 +3,17 @@ import Testing
 @testable import MeekerCore
 
 struct CaptureActivityTests {
+    @Test func collapsedPhasesHaveUniqueSymbolsAndNames() {
+        let phases = CapturePhase.allCases
+        #expect(Set(phases.map(\.symbolName)).count == phases.count)
+        #expect(Set(phases.map(\.title)).count == phases.count)
+        #expect(Set(phases.map(\.compactTitle)).count == phases.count)
+        #expect(phases.allSatisfy { !$0.symbolName.isEmpty && (1...12).contains($0.compactTitle.count) })
+        #expect(CapturePhase.interrupted.symbolName == "mic.slash.fill")
+        #expect(CapturePhase.paused.compactTitle == "Paused")
+        #expect(CapturePhase.meeting.symbolName == "person.2.fill")
+    }
+
     @Test func meetingControlsNeverStopSpeech() {
         let phase = CapturePhase(meeting: true, analyzing: true, paused: true)
         #expect(phase == .paused)

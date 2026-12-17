@@ -6,7 +6,39 @@ import WidgetKit
 struct MeekerLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: MeekerCaptureAttributes.self) { context in
+            CaptureActivityView(context: context)
+                .activityBackgroundTint(Color(red: 0.105, green: 0.087, blue: 0.075))
+                .activitySystemActionForegroundColor(.white)
+                .widgetURL(URL(string: "meeker://capture"))
+        } dynamicIsland: { context in
             let panel = CapturePanel(context: context)
+            return DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) { panel.status }
+                DynamicIslandExpandedRegion(.trailing) { panel.clock }
+                DynamicIslandExpandedRegion(.bottom) { panel.body.padding(.top, 5) }
+            } compactLeading: {
+                panel.symbol
+            } compactTrailing: {
+                panel.compactTrailing
+            } minimal: {
+                panel.symbol
+            }
+            .keylineTint(panel.accent)
+            .widgetURL(URL(string: "meeker://capture"))
+        }
+        .supplementalActivityFamilies([.small])
+    }
+}
+
+private struct CaptureActivityView: View {
+    @Environment(\.activityFamily) private var family
+    let context: ActivityViewContext<MeekerCaptureAttributes>
+
+    var body: some View {
+        let panel = CapturePanel(context: context)
+        if family == .small {
+            panel.small
+        } else {
             VStack(alignment: .leading, spacing: 9) {
                 HStack {
                     panel.status
@@ -18,24 +50,6 @@ struct MeekerLiveActivityWidget: Widget {
             }
             .padding(16)
             .foregroundStyle(.white)
-            .activityBackgroundTint(Color(red: 0.105, green: 0.087, blue: 0.075))
-            .activitySystemActionForegroundColor(.white)
-            .widgetURL(URL(string: "meeker://capture"))
-        } dynamicIsland: { context in
-            let panel = CapturePanel(context: context)
-            return DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { panel.status }
-                DynamicIslandExpandedRegion(.trailing) { panel.clock }
-                DynamicIslandExpandedRegion(.bottom) { panel.body.padding(.top, 5) }
-            } compactLeading: {
-                panel.symbol
-            } compactTrailing: {
-                panel.meter
-            } minimal: {
-                panel.symbol
-            }
-            .keylineTint(panel.accent)
-            .widgetURL(URL(string: "meeker://capture"))
         }
     }
 }
@@ -46,11 +60,13 @@ private struct CapturePanel: View {
     private var phase: CapturePhase { state.displayPhase }
 
     var accent: Color {
-        phase.suspended ? .yellow : Color(red: 1, green: 0.63, blue: 0.32)
+        if phase.suspended { return Color(red: 1, green: 0.83, blue: 0.36) }
+        if phase.isMeeting { return Color(red: 0.45, green: 0.91, blue: 0.84) }
+        return Color(red: 1, green: 0.63, blue: 0.32)
     }
 
     var symbol: some View {
-        Image(systemName: phase.suspended ? "pause.fill" : (state.isAnalyzing ? "sparkles" : "waveform"))
+        Image(systemName: phase.symbolName)
             .foregroundStyle(accent).accessibilityLabel("Meeker, \(phase.title)")
     }
 
@@ -62,22 +78,65 @@ private struct CapturePanel: View {
         .foregroundStyle(accent)
     }
 
-    var clock: some View {
+    /// Keep speech, action counts and transport links off mirrored surfaces.
+    var small: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                symbol.accessibilityHidden(true)
+                Text(phase.compactTitle)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .accessibilityLabel(phase.title)
+            }
+            .font(.subheadline.bold())
+            .foregroundStyle(accent)
+            HStack(spacing: 4) {
+                elapsed(trailing: false)
+                Spacer(minLength: 0)
+                meter
+            }
+        }
+        .padding(.horizontal, 8)
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+
+    @ViewBuilder var compactTrailing: some View {
+        if let seconds = state.elapsedAtPause {
+            frozenTime(seconds)
+                .font(.caption2.bold().monospacedDigit())
+                .lineLimit(1).minimumScaleFactor(0.65)
+                .frame(maxWidth: 44)
+                .foregroundStyle(accent)
+        } else {
+            meter
+        }
+    }
+
+    private func frozenTime(_ seconds: Int) -> Text {
+        Text(Duration.seconds(seconds), format: .time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond))
+    }
+
+    var clock: some View { elapsed(trailing: true) }
+
+    private func elapsed(trailing: Bool) -> some View {
         Group {
             if let seconds = state.elapsedAtPause {
-                Text(Duration.seconds(seconds), format: .time(pattern: .minuteSecond))
+                frozenTime(seconds)
             } else {
                 Text(state.timerStart ?? context.attributes.startedAt, style: .timer)
-                    .multilineTextAlignment(.trailing)
+                    .multilineTextAlignment(trailing ? .trailing : .leading)
             }
         }
         .font(.system(.headline, design: .rounded, weight: .semibold).monospacedDigit())
-        .frame(width: 88, alignment: .trailing)
+        .frame(width: 88, alignment: trailing ? .trailing : .leading)
         .lineLimit(1).minimumScaleFactor(0.75)
         .foregroundStyle(.white)
     }
 
-    var meter: some View {
+    @ViewBuilder var meter: some View {
+        if !phase.suspended { bars }
+    }
+
+    private var bars: some View {
         let heights = [6.0, 12, 18, 10, 15, 8, 4]
         return HStack(spacing: 2) {
             ForEach(heights.indices, id: \.self) { index in

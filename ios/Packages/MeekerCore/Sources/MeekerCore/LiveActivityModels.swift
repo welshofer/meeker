@@ -1,6 +1,6 @@
 import Foundation
 
-public enum CapturePhase: String, Codable, Sendable {
+public enum CapturePhase: String, Codable, Sendable, CaseIterable {
     case listening, analyzing, meeting, transcribing, paused, interrupted
 
     public init(meeting: Bool, analyzing: Bool, paused: Bool = false, interrupted: Bool = false) {
@@ -20,6 +20,26 @@ public enum CapturePhase: String, Codable, Sendable {
         case .analyzing: "Analyzing"
         case .paused: "Meeting paused"
         case .interrupted: "Audio interrupted"
+        }
+    }
+
+    /// Distinct silhouettes keep the collapsed activity legible without color.
+    public var symbolName: String {
+        switch self {
+        case .listening: "waveform"
+        case .analyzing: "sparkles"
+        case .meeting: "person.2.fill"
+        case .transcribing: "text.bubble.fill"
+        case .paused: "pause.fill"
+        case .interrupted: "mic.slash.fill"
+        }
+    }
+
+    public var compactTitle: String {
+        switch self {
+        case .paused: "Paused"
+        case .interrupted: "Interrupted"
+        default: title
         }
     }
 
