@@ -575,19 +575,21 @@ public enum ActionSyncMerger {
         }
     }
 
-    /// Case-insensitive multi-field search filter for Memory archived sessions.
+    /// Use the same comparisons for filtering and for ranges in the displayed text.
+    public static let archiveSearchOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+
     public static func filterSessions(_ sessions: [MeekerSession], query: String) -> [MeekerSession] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return sessions }
-        let terms = trimmed.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        let terms = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
         return sessions.filter { session in
             let haystack = [
                 session.title,
                 session.memoryTranscript,
                 session.liveSummary,
                 session.ideasSummary,
-            ].joined(separator: " ").lowercased()
-            return terms.allSatisfy { haystack.contains($0) }
+            ].joined(separator: " ")
+            return terms.allSatisfy { haystack.range(of: $0, options: archiveSearchOptions) != nil }
         }
     }
 
