@@ -80,7 +80,7 @@ public enum MarkdownExporter {
             if !queries.isEmpty {
                 actionLines.append("### Research")
                 for q in queries {
-                    if let ans = q.condensedAnswer, !ans.isEmpty {
+                    if let ans = q.exportAnswer {
                         actionLines.append("- **\(q.title)**: \(ans)")
                     } else {
                         actionLines.append("- **\(q.title)**")
@@ -101,5 +101,20 @@ public enum MarkdownExporter {
 
     public static func wordCount(_ text: String) -> Int {
         text.split(whereSeparator: \.isWhitespace).count
+    }
+}
+
+extension ActionItem {
+    /// Prefer the short answer and keep a detail-only report useful in conversation lists.
+    var exportAnswer: String? {
+        if let summary = condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            return summary
+        }
+        guard let detail = detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty else {
+            return nil
+        }
+        let excerpt = detail.prefix(220)
+        let line = excerpt.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return excerpt.endIndex < detail.endIndex ? line + "…" : line
     }
 }

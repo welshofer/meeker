@@ -185,10 +185,8 @@ public enum ResearchMarkdownHTMLConverter {
         let researchItems = items.filter {
             $0.kind == .searchQuery && $0.status != .dismissed && $0.status != .undone
         }
-        let answered = researchItems.filter {
-            !($0.condensedAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !($0.detailedAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+        let answered = researchItems.map { $0.exportAnswer != nil }
+        let answeredCount = answered.count { $0 }
 
         var uniqueURIs: Set<String> = []
         var uniqueSources: [GroundingSource] = []
@@ -201,7 +199,7 @@ public enum ResearchMarkdownHTMLConverter {
         var sections: [String] = []
         sections.append("# Meeker Research Library")
         sections.append(
-            "*Compiled \(DateFormatting.ymdString(generatedAt)) · \(researchItems.count) topic\(researchItems.count == 1 ? "" : "s") · \(answered.count) answered · \(uniqueSources.count) verified source\(uniqueSources.count == 1 ? "" : "s")*"
+            "*Compiled \(DateFormatting.ymdString(generatedAt)) · \(researchItems.count) topic\(researchItems.count == 1 ? "" : "s") · \(answeredCount) answered · \(uniqueSources.count) verified source\(uniqueSources.count == 1 ? "" : "s")*"
         )
 
         guard !researchItems.isEmpty else {
@@ -210,7 +208,7 @@ public enum ResearchMarkdownHTMLConverter {
         }
 
         let toc = researchItems.enumerated().map { idx, item in
-            let badge = (item.condensedAnswer?.isEmpty == false) ? "Answered" : "Pending"
+            let badge = answered[idx] ? "Answered" : "Pending"
             return "\(idx + 1). **\(item.title)** (\(badge))"
         }.joined(separator: "\n")
         sections.append("## Contents\n\n\(toc)")
@@ -222,7 +220,7 @@ public enum ResearchMarkdownHTMLConverter {
             }
             if let detailed = item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !detailed.isEmpty {
                 body.append(detailed)
-            } else if (item.condensedAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            } else if !answered[idx] {
                 body.append("_Pending grounded search._")
             }
             if let sources = item.sources, !sources.isEmpty {
