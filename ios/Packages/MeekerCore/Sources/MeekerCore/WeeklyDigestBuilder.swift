@@ -52,51 +52,53 @@ public enum WeeklyDigestBuilder {
         let startYMD = ymdString(windowStart, calendar: calendar)
         let endYMD = ymdString(startOfToday, calendar: calendar)
 
+        let window = windowStart..<windowEnd
+        func activityDate(_ value: String) -> Date? {
+            if value.count != 10, let instant = DateFormatting.parseISO(value) { return instant }
+            // Floating dates belong to the report calendar, including on clock-change days.
+            let day = String(value.prefix(10))
+            let parts = day.split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 3,
+                  let date = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])),
+                  ymdString(date, calendar: calendar) == day else { return nil }
+            return date
+        }
+
         let recentSessions = sessions
-            .filter { s in
-                if let d = DateFormatting.parseISO(s.updatedAt) ?? DateFormatting.parseISO(s.createdAt) {
-                    return d >= windowStart && d <= windowEnd
-                }
-                let prefix = String(s.updatedAt.prefix(10))
-                return prefix >= startYMD && prefix <= endYMD
+            .compactMap { session -> (MeekerSession, Date)? in
+                guard let date = activityDate(session.updatedAt) ?? activityDate(session.createdAt),
+                      window.contains(date) else { return nil }
+                return (session, date)
             }
-            .sorted { $0.updatedAt > $1.updatedAt }
+            .sorted { $0.1 > $1.1 }
+            .map(\.0)
 
         let visibleItems = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
 
         let recentCompletedTasks = visibleItems.filter { item in
-            guard item.kind == .task, item.status == .completed else { return false }
-            if let d = DateFormatting.parseISO(item.updatedAt) {
-                return d >= windowStart && d <= windowEnd
-            }
-            return String(item.updatedAt.prefix(10)) >= startYMD
+            item.kind == .task && item.status == .completed && activityDate(item.updatedAt).map(window.contains) == true
         }
 
-        let openTasks = visibleItems
-            .filter { $0.kind == .task && $0.status == .created }
-            .sorted { lhs, rhs in
-                if (lhs.pinned ?? false) != (rhs.pinned ?? false) { return lhs.pinned == true }
-                if lhs.effectivePriority != rhs.effectivePriority { return lhs.effectivePriority > rhs.effectivePriority }
-                return (lhs.dueDate ?? "9999-99-99") < (rhs.dueDate ?? "9999-99-99")
-            }
+        let openTasks = ActionSyncMerger.sortTasks(
+            visibleItems.filter { $0.kind == .task && $0.status == .created }, by: .smart
+        )
 
         let upcomingEvents = visibleItems
-            .filter { item in
+            .compactMap { item -> (ActionItem, Date)? in
                 guard item.kind == .calendarEvent, item.status == .scheduled,
-                      let start = item.start.flatMap(DateFormatting.parseISO) else { return false }
-                return start >= windowStart
+                      let start = item.start.flatMap(DateFormatting.parseISO), start >= windowStart else { return nil }
+                return (item, start)
             }
-            .sorted { ($0.start ?? "9999") < ($1.start ?? "9999") }
+            .sorted { $0.1 < $1.1 }
+            .map(\.0)
 
-        let researchBriefs = visibleItems.filter { item in
-            guard item.kind == .searchQuery else { return false }
-            let hasAnswer = !(item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                || !(item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            guard hasAnswer else { return false }
-            if let d = DateFormatting.parseISO(item.updatedAt) {
-                return d >= windowStart && d <= windowEnd
-            }
-            return true
+        let researchBriefs = visibleItems.compactMap { item -> (brief: ActionItem, snippet: String)? in
+            guard item.kind == .searchQuery, let date = activityDate(item.updatedAt),
+                  window.contains(date) else { return nil }
+            let short = item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !short.isEmpty { return (item, short) }
+            let detail = item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return detail.isEmpty ? nil : (item, String(detail.prefix(220)))
         }
 
         let totalTrackedTasks = recentCompletedTasks.count + openTasks.count
@@ -113,14 +115,14 @@ public enum WeeklyDigestBuilder {
 
         var seenURIs = Set<String>()
         var allSources: [GroundingSource] = []
-        for brief in researchBriefs {
+        for (brief, _) in researchBriefs {
             for src in brief.sources ?? [] where !src.uri.isEmpty && seenURIs.insert(src.uri).inserted {
                 allSources.append(src)
             }
         }
 
         let executiveSummary: String
-        if recentSessions.isEmpty && visibleItems.isEmpty {
+        if recentSessions.isEmpty && totalTrackedTasks == 0 && upcomingEvents.isEmpty && researchBriefs.isEmpty {
             executiveSummary = "Quiet week with no recorded voice captures or open actions yet. Tap the microphone in Meeker whenever thoughts strike to start building your weekly digest."
         } else {
             var summaryBits: [String] = [
@@ -193,9 +195,7 @@ public enum WeeklyDigestBuilder {
         // 5. Grounded Research Highlights
         if !researchBriefs.isEmpty {
             var lines = ["## Grounded Research Highlights"]
-            for brief in researchBriefs.prefix(8) {
-                let snippet = brief.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? String((brief.detailedAnswer ?? "").prefix(220))
+            for (brief, snippet) in researchBriefs.prefix(8) {
                 lines.append("### \(brief.title)\n\(snippet)")
             }
             sections.append(lines.joined(separator: "\n\n"))
