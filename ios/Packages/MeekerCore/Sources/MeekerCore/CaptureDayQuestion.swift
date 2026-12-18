@@ -131,7 +131,7 @@ public struct CaptureDayQuestion: Sendable {
                 let message = overdueOnly ? "No overdue reminders" : "No open reminders due"
                 sections.append(message + (reminderAccess == .available ? "." : " in Meeker."))
             }
-            if scope == .reminders, let guidance = accessMessage(reminderAccess, source: "Reminders") { sections.append(guidance) }
+            if let guidance = accessMessage(reminderAccess, source: "Reminders") { sections.append(guidance) }
         }
         return sections.joined(separator: "\n\n")
     }
