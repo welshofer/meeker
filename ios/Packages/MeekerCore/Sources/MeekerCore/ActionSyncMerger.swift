@@ -588,7 +588,7 @@ public enum ActionSyncMerger {
             let haystack = [
                 session.title,
                 session.memoryTranscript,
-                session.liveSummary,
+                session.shareableSummary,
                 session.ideasSummary,
             ].joined(separator: " ")
             return terms.allSatisfy { haystack.range(of: $0, options: archiveSearchOptions) != nil }

@@ -326,7 +326,7 @@ private struct ConversationRow: View {
 
     private var snippet: AttributedString {
         let terms = search.split(whereSeparator: \.isWhitespace).map(String.init)
-        for text in [session.memoryTranscript, session.ideasSummary, session.liveSummary, session.title] {
+        for text in [session.memoryTranscript, session.ideasSummary, session.shareableSummary, session.title] {
             for term in terms {
                 guard let hit = text.range(of: term, options: ActionSyncMerger.archiveSearchOptions) else { continue }
                 let start = text.index(hit.lowerBound, offsetBy: -24, limitedBy: text.startIndex) ?? text.startIndex
@@ -403,7 +403,7 @@ private struct MemoryAnswerView: View {
         let direct = model.sessions.filter { $0.updatedAt == match.timestamp && $0.memoryTranscript == match.text }
         if direct.count == 1 { return direct.first }
         let candidates = model.sessions.filter { session in
-            [session.memoryTranscript, session.ideasSummary, session.liveSummary].contains {
+            [session.memoryTranscript, session.ideasSummary, session.shareableSummary].contains {
                 $0 == text || (text.count >= 16 && $0.localizedCaseInsensitiveContains(text))
             }
         }
@@ -600,10 +600,10 @@ private struct ConversationDetail: View {
                 }
                 .padding(.vertical, 12)
             }
-            if !session.liveSummary.isEmpty {
+            if !session.shareableSummary.isEmpty {
                 NavigationLink {
                     ScrollView {
-                        MarkdownOutlineView(markdown: session.liveSummary)
+                        MarkdownOutlineView(markdown: session.shareableSummary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                     }
