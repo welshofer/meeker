@@ -128,7 +128,13 @@ struct TodayInboxView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var quickAdd: NewPlanItem?
     @State private var savedPlan: ActionItem?
-    @State private var editing: ActionItem?
+    private struct EditRequest: Identifiable {
+        let item: ActionItem
+        var calendarFileItem: ActionItem?
+        var id: String { item.id }
+    }
+
+    @State private var editing: EditRequest?
     @State private var editingApple: AppleReminderItem?
     @State private var afterEdit: (() -> Void)?
     @State private var conversion: ActionItem?
@@ -236,14 +242,15 @@ struct TodayInboxView: View {
             let followUp = afterEdit
             afterEdit = nil
             followUp?()
-        }) { item in
+        }) { request in
+            let item = request.item
             EditActionSheet(item: item, onSave: { edited in
                 model.saveEditedAction(edited)
                 savedPlan = edited
                 afterEdit = finishPlanChange
             }, onDelete: {
                 afterEdit = { deleting = item }
-            }, extraActions: AnyView(itemActions(item, inEditor: true)))
+            }, extraActions: AnyView(itemActions(item, calendarFileItem: request.calendarFileItem, inEditor: true)))
         }
         .sheet(item: $conversion, onDismiss: finishPlanChange) { item in
             ConversionSheet(item: item) { start, end in
@@ -348,7 +355,7 @@ struct TodayInboxView: View {
                 path = item.status == .completed ? [.reminders, .completed] : [.reminders]
                 resetFilters()
             }
-            editing = item
+            editing = EditRequest(item: item)
             return
         }
         switch link {
@@ -759,7 +766,7 @@ struct TodayInboxView: View {
                     }.accessibilityLabel("Complete \(row.title)")
                     Button {
                         switch row.source {
-                        case .meeker(let item): editing = item
+                        case .meeker(let item): editing = EditRequest(item: item)
                         case .apple(let item): editingApple = item
                         }
                     } label: {
@@ -838,7 +845,7 @@ struct TodayInboxView: View {
                 Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(MeekerTheme.amber)
                     .frame(width: 44, height: 44)
             }.accessibilityLabel("Reopen \(item.title)")
-            Button { editing = item } label: {
+            Button { editing = EditRequest(item: item) } label: {
                 Text(item.title).strikethrough().frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             }
             Menu { itemActions(item) } label: {
@@ -912,14 +919,18 @@ struct TodayInboxView: View {
     }
 
     @ViewBuilder
-    private func itemActions(_ item: ActionItem, inEditor: Bool = false) -> some View {
+    private func itemActions(_ item: ActionItem, calendarFileItem: ActionItem? = nil, inEditor: Bool = false) -> some View {
         let task = item.kind == .task
         let completed = item.status == .completed
         let perform: (@escaping () -> Void) -> Void = { operation in
             if inEditor { afterEdit = operation; editing = nil }
             else { operation() }
         }
-        if !inEditor { Button("Edit", systemImage: "pencil") { editing = item } }
+        if !inEditor {
+            Button("Edit", systemImage: "pencil") {
+                editing = EditRequest(item: item, calendarFileItem: calendarFileItem)
+            }
+        }
         if task {
             Button(completed ? "Reopen" : "Complete", systemImage: "checkmark.circle") {
                 perform { toggleCompletion(item) }
@@ -937,7 +948,9 @@ struct TodayInboxView: View {
                     perform { model.moveEventToNextFreeSlot(item) }
                 }
             }
-            Button("Share calendar file", systemImage: "square.and.arrow.up") { perform { exportCalendar([item]) } }
+            Button("Share calendar file", systemImage: "square.and.arrow.up") {
+                perform { exportCalendar([calendarFileItem ?? item]) }
+            }
         }
         Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = [item.title, item.notes].joined(separator: "\n") }
         Button("Duplicate in Capture", systemImage: "plus.square.on.square") {
@@ -991,7 +1004,7 @@ struct TodayInboxView: View {
                         notice
                         let plan = DaySchedule(day: scheduleDay, events: rows)
                         let visible = (showAllDates ? rows : plan.events).filter { $0.matches(scheduleSearch) }
-                        let exportable = visible.filter { !$0.isNative }.map(\.item)
+                        let exportable = visible.filter { !$0.isNative }
                         Group {
                             if showAllDates {
                                 allEvents(visible, loading: loading)
@@ -1005,7 +1018,7 @@ struct TodayInboxView: View {
                         }
                         .toolbar {
                             if !exportable.isEmpty {
-                                Button { exportCalendar(exportable) } label: {
+                                Button { exportCalendar(exportable.compactMap(\.calendarFileItem)) } label: {
                                     Label("Export visible Meeker events", systemImage: "square.and.arrow.up")
                                 }
                             }
@@ -1123,21 +1136,24 @@ struct TodayInboxView: View {
     }
 
     private func openEvent(_ event: CalendarAgendaEvent) {
-        if event.isNative { selectedEvent = event } else { editing = event.item }
+        if event.isNative { selectedEvent = event }
+        else {
+            editing = EditRequest(item: event.item, calendarFileItem: event.calendarFileItem)
+        }
     }
 
     private func eventRow(_ event: CalendarAgendaEvent, day: Date? = nil, compact: Bool = false) -> some View {
         HStack(spacing: 8) {
             Button { openEvent(event) } label: { AgendaLabel(event: event, day: day, compact: compact) }
             if !compact && !event.isNative {
-                Menu { itemActions(event.item) } label: { Image(systemName: "ellipsis").foregroundStyle(.secondary).frame(width: 36, height: 44) }
+                Menu { itemActions(event.item, calendarFileItem: event.calendarFileItem) } label: { Image(systemName: "ellipsis").foregroundStyle(.secondary).frame(width: 36, height: 44) }
                     .accessibilityLabel("More actions for \(event.item.title)")
             }
         }
         .buttonStyle(.plain)
         .contextMenu {
             if event.isNative { Button("View details", systemImage: "calendar") { openEvent(event) } }
-            else { itemActions(event.item) }
+            else { itemActions(event.item, calendarFileItem: event.calendarFileItem) }
         }
     }
 

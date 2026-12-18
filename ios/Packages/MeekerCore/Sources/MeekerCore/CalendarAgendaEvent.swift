@@ -15,6 +15,7 @@ public struct CalendarAgendaEvent: Identifiable, Hashable, Sendable {
     public let isBusy: Bool
 
     private var eventIdentifier: String?
+    private var linkedOccurrence = false
     private let occurrenceDate: Date?
 
     public init(item: ActionItem, calendar: Calendar = .current) {
@@ -71,11 +72,24 @@ public struct CalendarAgendaEvent: Identifiable, Hashable, Sendable {
         return end > interval.start || start == interval.start
     }
 
+    /// Share the visible time without changing the editable action or copying device-only text.
+    public var calendarFileItem: ActionItem? {
+        guard !isNative else { return nil }
+        guard linkedOccurrence, let start, let end else { return item }
+        var copy = item
+        copy.start = isAllDay ? DateFormatting.ymdString(start) : DateFormatting.isoString(start)
+        copy.end = isAllDay ? DateFormatting.ymdString(end) : DateFormatting.isoString(end)
+        copy.allDay = isAllDay
+        return copy
+    }
+
     public func matches(_ query: String) -> Bool {
         let terms = query.split(whereSeparator: \.isWhitespace)
         guard !terms.isEmpty else { return true }
         let tags = (item.tags ?? []).map { "#\($0)" }.joined(separator: " ")
-        let fields = [item.title, item.notes, item.sourceText, tags, calendarName, location, item.start, item.end]
+        let from = linkedOccurrence ? start.map(DateFormatting.localISOString) : item.start
+        let until = linkedOccurrence ? end.map(DateFormatting.localISOString) : item.end
+        let fields = [item.title, item.notes, item.sourceText, tags, calendarName, location, from, until]
         let text = fields.compactMap { $0 }.joined(separator: " ")
         return terms.allSatisfy { text.localizedStandardContains(String($0)) }
     }
@@ -105,6 +119,7 @@ public struct CalendarAgendaEvent: Identifiable, Hashable, Sendable {
             }
             guard linked.insert(match.id).inserted else { continue }
             // Retain the original editable action. Calendar-only details never enter that action.
+            match.linkedOccurrence = true
             match.item = item
             match.eventIdentifier = nil
             rows.append(match)
