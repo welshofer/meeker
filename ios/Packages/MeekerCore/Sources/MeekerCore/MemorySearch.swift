@@ -40,7 +40,8 @@ public enum MemorySearch {
     public static func matches(query: String, sessions: [MeekerSession], limit: Int = 6) -> [MemoryMatch] {
         let terms = Set(keywords(in: query))
         guard !terms.isEmpty, limit > 0 else { return [] }
-        let results = sessions.compactMap { session -> (score: Int, match: MemoryMatch)? in
+        typealias Ranked = (score: Int, edited: Date, updated: Date, match: MemoryMatch)
+        let results = sessions.compactMap { session -> Ranked? in
             guard let passage = bestPassage(in: session, terms: terms) else { return nil }
             let author: String
             if session.id.hasPrefix("src_") { author = "Imported source" }
@@ -52,14 +53,15 @@ public enum MemorySearch {
                 text: passage.text, author: author, timestamp: session.updatedAt,
                 sessionId: session.id, editedAt: session.memoryEditedAt
             )
-            return (passage.hits.count, match)
+            // Offset and fractional timestamps need instant ordering. Keep originals for citations.
+            let edited = match.editedAt.flatMap(DateFormatting.parseISO) ?? .distantPast
+            let updated = DateFormatting.parseISO(match.timestamp) ?? .distantPast
+            return (passage.hits.count, edited, updated, match)
         }
         return results.sorted { lhs, rhs in
             if lhs.score != rhs.score { return lhs.score > rhs.score }
-            if lhs.match.editedAt != rhs.match.editedAt {
-                return (lhs.match.editedAt ?? "") > (rhs.match.editedAt ?? "")
-            }
-            if lhs.match.timestamp != rhs.match.timestamp { return lhs.match.timestamp > rhs.match.timestamp }
+            if lhs.edited != rhs.edited { return lhs.edited > rhs.edited }
+            if lhs.updated != rhs.updated { return lhs.updated > rhs.updated }
             return lhs.match.id < rhs.match.id
         }.prefix(limit).map(\.match)
     }
