@@ -447,6 +447,20 @@ public final class SharedStore: @unchecked Sendable {
         return result.isReadOnlySnapshot ? nil : updated
     }
 
+    /// Select commitments before applying row limits so proposals cannot crowd them out.
+    public static func briefingSelection(
+        from items: [ActionItem], at now: Date
+    ) -> (events: [ActionItem], tasks: [ActionItem], pendingCount: Int) {
+        let events = items.compactMap { item -> (item: ActionItem, start: Date)? in
+            guard item.kind == .calendarEvent, item.status == .scheduled else { return nil }
+            let event = CalendarAgendaEvent(item: item)
+            guard let start = event.start, let end = event.end, end > now else { return nil }
+            return (item, start)
+        }.sorted { $0.start < $1.start }.map(\.item)
+        let tasks = items.filter { $0.kind == .task && $0.status == .created }
+        return (events, ActionSyncMerger.sortTasks(tasks, by: .smart), items.count { $0.awaitingResponse })
+    }
+
     /// Reconciles `state.dailyBriefing` in place against current `state.actionItems` so dismissed,
     /// undone, completed, or edited items never linger in Today Hub or Home Screen widgets.
     public static func pruneDailyBriefing(
@@ -456,12 +470,7 @@ public final class SharedStore: @unchecked Sendable {
     ) {
         guard var briefing = state.dailyBriefing else { return }
 
-        let active = state.actionItems.filter { $0.status != .dismissed && $0.status != .undone }
-        let pending = active.filter { $0.status == .pending }
-        let upcomingEvents = active
-            .filter { $0.kind == .calendarEvent }
-            .sorted { ($0.start ?? "9999") < ($1.start ?? "9999") }
-        let openTasks = rankedOpenTasks(in: active)
+        let (upcomingEvents, openTasks, pendingCount) = briefingSelection(from: state.actionItems, at: referenceDate)
 
         let todayYmd = DateFormatting.ymdString(referenceDate)
         let overdueCount = openTasks.filter { task in
@@ -472,6 +481,10 @@ public final class SharedStore: @unchecked Sendable {
         var staleTitles = state.actionItems
             .filter { $0.status == .dismissed || $0.status == .undone }
             .map(\.title)
+        let currentTitles = Set((upcomingEvents + openTasks).map { $0.title.lowercased() })
+        for old in briefing.upcomingEvents + briefing.priorityTasks where !currentTitles.contains(old.title.lowercased()) {
+            staleTitles.append(old.title)
+        }
         if let removedTitle, !removedTitle.isEmpty {
             staleTitles.append(removedTitle)
         }
@@ -479,17 +492,18 @@ public final class SharedStore: @unchecked Sendable {
         let activeEventTitles = Set(upcomingEvents.map { $0.title.lowercased() })
         briefing.upcomingEvents = Array(upcomingEvents.prefix(5))
         briefing.priorityTasks = Array(openTasks.prefix(5))
-        briefing.pendingApprovalsCount = pending.count
+        briefing.pendingApprovalsCount = pendingCount
         briefing.conflicts = briefing.conflicts.filter { conflict in
             activeEventTitles.contains(conflict.proposedTitle.lowercased())
                 && !textMentionsAnyTitle(conflict.proposedTitle, titles: staleTitles)
         }
 
         let cleanedBullets = briefing.focusBullets.filter { bullet in
-            !textMentionsAnyTitle(bullet, titles: staleTitles)
+            if bullet.hasPrefix("Schedule: ") { return upcomingEvents.prefix(2).contains { bullet == "Schedule: \($0.title)" } }
+            if bullet.hasPrefix("Focus: ") { return openTasks.prefix(2).contains { bullet == "Focus: \($0.title)" } }
+            return !textMentionsAnyTitle(bullet, titles: staleTitles)
         }
-        let bulletsChanged = cleanedBullets.count != briefing.focusBullets.count
-        if cleanedBullets.isEmpty || (bulletsChanged && active.isEmpty) {
+        if cleanedBullets.isEmpty {
             let rebuilt = upcomingEvents.prefix(2).map { "Schedule: \($0.title)" }
                 + openTasks.prefix(2).map { "Focus: \($0.title)" }
             briefing.focusBullets = rebuilt.isEmpty
@@ -502,16 +516,17 @@ public final class SharedStore: @unchecked Sendable {
         let headlineMentionsStale = textMentionsAnyTitle(briefing.headline, titles: staleTitles)
         let headlineLower = briefing.headline.lowercased()
         let headlineMentionsStaleCount =
-            (pending.isEmpty && (headlineLower.contains("ready to approve") || headlineLower.contains("waiting for review")))
+            (pendingCount == 0 && (headlineLower.contains("ready to approve") || headlineLower.contains("waiting for review")))
             || (openTasks.isEmpty && (headlineLower.contains("focus task") || headlineLower.contains("open task") || headlineLower.contains("overdue task")))
-        let noActionableItems = pending.isEmpty && upcomingEvents.isEmpty && openTasks.isEmpty
+        let noActionableItems = pendingCount == 0 && upcomingEvents.isEmpty && openTasks.isEmpty
 
         if briefing.headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (briefing.headline.hasPrefix("Up next: ") && briefing.headline != upcomingEvents.first.map { "Up next: \($0.title)" })
             || noActionableItems
             || headlineMentionsStale
             || headlineMentionsStaleCount {
             briefing.headline = deterministicBriefingHeadline(
-                pendingCount: pending.count,
+                pendingCount: pendingCount,
                 overdueCount: overdueCount,
                 nextEventTitle: upcomingEvents.first?.title,
                 openTasksCount: openTasks.count

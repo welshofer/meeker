@@ -10988,10 +10988,7 @@ final class MeekerAppModel {
     private func buildLocalBriefingFallback(persist: Bool = true) {
         let hour = Calendar.current.component(.hour, from: Date())
         let greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening"
-        let active = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
-        let pending = active.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }
-        let upcoming = active.filter { $0.kind == .calendarEvent && $0.status == .scheduled }.sorted { ($0.start ?? "") < ($1.start ?? "") }
-        let tasks = active.filter { $0.kind == .task && $0.status == .created }.sorted { ($0.dueDate ?? "9999") < ($1.dueDate ?? "9999") }
+        let (upcoming, tasks, awaitingReview) = SharedStore.briefingSelection(from: actionItems, at: Date())
 
         let headline: String
         if let next = upcoming.first {
@@ -11010,7 +11007,7 @@ final class MeekerAppModel {
             conflicts: [],
             upcomingEvents: Array(upcoming.prefix(5)),
             priorityTasks: Array(tasks.prefix(5)),
-            pendingApprovalsCount: pending.count
+            pendingApprovalsCount: awaitingReview
         )
         if persist {
             persistAndReloadWidgets()
