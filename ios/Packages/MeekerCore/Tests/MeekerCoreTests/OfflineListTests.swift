@@ -22,4 +22,11 @@ struct OfflineListTests {
             "Research tides, wind, and waves", "Schedule a meeting tomorrow at 2pm", "call Jules"
         ])
     }
+
+    @Test func personalFollowUpStaysSeparateFromShopping() {
+        for prefix in ["I should", "we should"] {
+            let result = LocalFallbackParser.analyze(text: "Buy milk, and \(prefix) call Jules.", sessionId: "tasks")
+            #expect(result.items.map(\.title) == ["Buy milk", "Call Jules"])
+        }
+    }
 }

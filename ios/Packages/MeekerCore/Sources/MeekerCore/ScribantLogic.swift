@@ -362,7 +362,7 @@ public enum LocalFallbackParser {
         // A serial comma can introduce the last noun in a list. Only split
         // before a new command. Original newlines were consumed above.
         let command = #"book|schedule|remind me|research|look up|search for"#
-        let task = #"buy|email|call|send|renew|finish|pay|clean|water|order|pick up|follow up|review|prepare|fix|submit|make sure|todo|to-do|(?:i )?(?:need to|have to)|don'?t forget|add to my|put on my"#
+        let task = #"buy|email|call|send|renew|finish|pay|clean|water|order|pick up|follow up|review|prepare|fix|submit|make sure|todo|to-do|(?:i )?(?:need to|have to)|(?:i|we) should|don'?t forget|add to my|put on my"#
         let boundary = #"(?i),\s+(?:(?:and\s+)?(?=(?:\#(command))\s)|and\s+(?=(?:\#(task))\s))"#
         return chunks
             .flatMap {

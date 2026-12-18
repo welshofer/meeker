@@ -59,6 +59,10 @@ public enum MeekerBackupCodec {
             sessions: sessions.map { session in
                 var copy = session
                 copy.composerDraft = nil
+                // A recall reply can also be the current Capture summary.
+                if copy.captureAnswers?.values.contains(copy.liveSummary) == true {
+                    copy.liveSummary = ""
+                }
                 copy.captureAnswers = nil
                 return copy
             },

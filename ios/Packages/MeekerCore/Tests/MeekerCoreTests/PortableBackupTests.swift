@@ -44,4 +44,15 @@ struct PortableBackupTests {
         let oldBackup = try MeekerBackupCodec.decode(oldData)
         #expect(oldBackup.sessions == sessions)
     }
+
+    @Test func mirroredRecallAnswerIsRemovedFromSummary() throws {
+        var session = MeekerSession(rawText: "What did I say?", liveSummary: "private-recall-result")
+        session.captureAnswers = [session.rawText: session.liveSummary]
+        let bytes = try MeekerBackupCodec.encode(sessions: [session], actionItems: [], preferences: UserPreferences())
+        #expect(!String(decoding: bytes, as: UTF8.self).contains("private-recall-result"))
+        let decoded = try MeekerBackupCodec.decode(bytes)
+        #expect(decoded.sessions.first?.liveSummary == "")
+        #expect(decoded.sessions.first?.rawText == session.rawText)
+        #expect(session.liveSummary == "private-recall-result")
+    }
 }
