@@ -196,6 +196,28 @@ public final class SharedStore: @unchecked Sendable {
         }
     }
 
+    /// Offline captures can coexist with unrelated edits, but must still belong
+    /// to the same account session when the file is written.
+    @discardableResult
+    public func applyShortcut(
+        matching expected: PersistedState,
+        _ transform: (inout PersistedState) -> Void
+    ) -> PersistedState? {
+        var accepted = false
+        let result = update { state in
+            guard !Task.isCancelled, !expected.isReadOnlySnapshot,
+                  state.credentialNamespace == expected.credentialNamespace,
+                  state.cloudSettings.userId == expected.cloudSettings.userId,
+                  state.cloudSettings.serverURL == expected.cloudSettings.serverURL,
+                  state.cloudSettings.explicitlySignedOut == expected.cloudSettings.explicitlySignedOut
+            else { return false }
+            transform(&state)
+            accepted = true
+            return true
+        }
+        return accepted && !result.isReadOnlySnapshot ? result : nil
+    }
+
     /// Order request submission with account changes, including switches that
     /// happen while the API client is still preparing a request.
     func startWidgetTask(_ task: URLSessionDataTask, matching expected: PersistedState) -> Bool {
