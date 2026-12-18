@@ -30,7 +30,7 @@ flowchart TB
 
     subgraph CLOUD["Google Cloud Run (cloud/src/) — Express + TypeScript + @google/adk"]
         ORCH["agents/orchestrator.ts<br/>SequentialAgent + ParallelAgent (NDJSON)"]
-        LIVESRV["services/live-companion.ts (/ws/live)<br/>Gemini 4 Live · 23 Tools + EventKit RPC"]
+        LIVESRV["services/live-companion.ts (/ws/live)<br/>Gemini Live · 23 Tools + EventKit RPC"]
         BYOS["services/source-ingestion.ts<br/>SSRF Guard · Magic Bytes · Gemini Multimodal Extract · originKind"]
         THEMES["services/visual-themes.ts<br/>20 Light & Dark Themes · WCAG Tokens"]
         WP["services/whitepaper.ts & whitepaper-extras.ts<br/>5 Voices · Multi-Variant Editions (≤ 6, wp-md-*) · Web Enrichment · Docs · Podcast"]
@@ -45,7 +45,7 @@ flowchart TB
     end
 
     subgraph GCP["Google Cloud, Vertex AI & Firebase"]
-        VERTEX["Vertex AI + Gemini Decisions API<br/>Gemini 4 Hydrogen · Neon · Carbon · 4 Live · TTS · gemini-decision-2<br/>Omni 1.2 / Veo 3.1 · Nano Banana 3 & 2.1 · Memory Bank"]
+        VERTEX["Vertex AI + Gemini Decisions API<br/>Gemini 4 Hydrogen · Neon · Carbon · 3.8 Live · TTS · gemini-decision-2<br/>Omni 1.2 / Veo 3.1 · Nano Banana 3 & 2.1 · Memory Bank"]
         FS["Cloud Firestore + Firebase Auth<br/>users/{uid}/... · .select() Projection · _meta/sync_signal"]
         GCS["Cloud Storage (RESEARCH_STORAGE_BUCKET)<br/>Zero-Heap 206 Byte-Range Media Streaming"]
         GWS["Google Workspace<br/>Calendar · Tasks · Drive · Docs · Slides · Sheets"]
@@ -108,7 +108,7 @@ flowchart TB
 | Module | Responsibility |
 | :--- | :--- |
 | `agents/orchestrator.ts`, `agents.ts`, `skills.ts`, `transcriber.ts` | Canonical `@google/adk` `SequentialAgent` + `ParallelAgent` capture pipeline, disfluency guard, rolling summary, intent classifier, and `chrono-node` temporal resolver. |
-| `services/live-companion.ts` | Stateful `/ws/live` proxy for Gemini 4 Live (Developer API `v1beta` & Vertex AI) with Proactive Video, **23 non-blocking tools** (including `create_parallax_story`), and bidirectional On-Device EventKit RPC. |
+| `services/live-companion.ts` | Stateful `/ws/live` proxy for Gemini Live on Vertex AI and the Developer API with Proactive Video, **23 non-blocking tools** (including `create_parallax_story`), and bidirectional On-Device EventKit RPC. |
 | `services/source-ingestion.ts` | **BYOS Source Ingestion Pipeline** — SSRF-guarded URL fetching, YouTube extraction, magic-byte validation for PDF/image uploads, Gemini multimodal summarization/excerpting (`userSources`), `ProjectOriginKind` tracking (`user_sources` → `hybrid` when combined with web research), and one-tap "After Import" studio auto-launch (including `whitepaper` strictly from private BYOS sources and `parallax_story`). |
 | `services/visual-themes.ts` | Canonical catalog of **20 curated light & dark Visual Themes** across 5 categories (`executive`, `editorial`, `technical`, `illustrated`, `dark`) powering Multi-Variant White Papers, 2.5D Parallax Stories, Infographics, Slides, Google Docs, and Video Studio. |
 | `services/parallax-studio.ts` | **Interactive 2.5D Parallax Story Studio (v2.7.0)** — 3–5 chapter layered storyboards, Vertex AI `gemini-nano-banana-3` native 4-channel RGBA transparency (`Background.OPAQUE` `z-scene` + reference-conditioned `Background.TRANSPARENT` `z-mid` & `z-near`), pure-FFmpeg alpha-haze cleaner (`cleanRgbaPngBuffer`), monumental Z-sandwiched cover title, per-request 128-bit CSP-nonce interactive HTML renderer (`renderParallaxStoryHTML`), strict layer allowlisting (`getAllowedStoryLayerAssetIds`), `prefers-reduced-motion` support, and up to 6 themed variants per report. |
@@ -157,13 +157,15 @@ flowchart LR
 
 ## 3. Bidirectional Gemini Live Voice/Vision + On-Device EventKit RPC
 
-Meeker's Cloud Run server acts as a stateful authenticated proxy between the iPhone and Gemini 4 Live (`gemini-4-live`, supporting `v1beta` Developer API and Vertex AI with `thinkingLevel` & `interactionStatus`) (`cloud/src/services/live-companion.ts`):
+Cloud Run authenticates the iOS WebSocket and selects the Live model in [live-companion.ts](../cloud/src/services/live-companion.ts). Vertex AI defaults to `gemini-3.8-live` in `us-central1` when the project location is `global`. The optional Developer API (`v1beta`) defaults to `gemini-4-live` and accepts the app’s thinking level.
+
+`GEMINI_LIVE_MODEL` overrides the primary model. If the Developer API hits a quota or connection error before returning audio, the server can retry once on Vertex AI. That retry uses `GEMINI_LIVE_VERTEX_FALLBACK_MODEL` or `gemini-3.8-live`, independently of the primary override. The server waits for setup to succeed or both attempts to fail before reporting the initial connection result to iOS.
 
 ```mermaid
 sequenceDiagram
     participant iOS as iPhone (LiveCompanionEngine + EventKitBridge)
     participant CR as Cloud Run (/ws/live)
-    participant GL as Gemini Live (Gemini 4 Live)
+    participant GL as Gemini Live
 
     iOS->>CR: WebSocket connect + start (Firebase JWT, TZ, Calendar & Reminders snapshot)
     CR->>GL: Open Live session (Today reminders + list directory + 23 NON_BLOCKING tools)
@@ -473,7 +475,7 @@ All `/api/*` endpoints — **except** `/healthz`, `/api/health`, `/api/config`, 
 | `GET /api/widget/snapshot`, `POST /api/widget/quick-capture` | Compact payload and quick-capture endpoint optimized for iOS Home/Lock Screen widgets. |
 | `GET /api/adk/events`, `POST /api/adk/events/clear`, `GET /api/adk/events/stream` | Inspect, clear, or stream live `@google/adk` & Decisions API telemetry. |
 | `POST /api/account/merge-anonymous` | Seamlessly migrate anonymous Firebase session data when signing in with Google. |
-| `WS /ws/live` | Bidirectional Gemini 4 Live (`gemini-4-live`, `v1beta` Developer API & Vertex AI, background reasoning `interactionStatus`, Proactive Video) Voice + Camera Companion with **23 non-blocking tools** (including `create_parallax_story`, `create_video_overview`, and `refine_video_overview`), mid-session WebSocket auto-reconnect, ping watchdog, and On-Device EventKit RPC. |
+| `WS /ws/live` | Bidirectional Gemini Live (`gemini-3.8-live` on Vertex AI or `gemini-4-live` on the Developer API, Proactive Video) Voice + Camera Companion with **23 non-blocking tools** (including `create_parallax_story`, `create_video_overview`, and `refine_video_overview`), mid-session WebSocket auto-reconnect, ping watchdog, and On-Device EventKit RPC. |
 
 ### Immersive Podcast request
 

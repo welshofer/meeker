@@ -23,7 +23,7 @@ public enum ICSExporter {
                   item.status != .dismissed,
                   item.status != .undone,
                   let startStr = item.start,
-                  let startDate = DateFormatting.parseISO(startStr) else {
+                  let startDate = eventDate(startStr, allDay: item.allDay == true) else {
                 continue
             }
 
@@ -33,12 +33,11 @@ public enum ICSExporter {
             lines.append("DTSTAMP:\(stamp)")
 
             if item.allDay == true {
-                let startYMD = formatAllDayDate(startDate)
-                let endDate = item.end.flatMap(DateFormatting.parseISO) ?? startDate
-                var utcCal = Calendar(identifier: .gregorian)
-                utcCal.timeZone = TimeZone(identifier: "UTC")!
-                let exclusiveEnd = utcCal.date(byAdding: .day, value: 1, to: max(startDate, endDate)) ?? startDate.addingTimeInterval(86_400)
-                lines.append("DTSTART;VALUE=DATE:\(startYMD)")
+                // Today stores the first day *after* the event as its end.
+                let end = item.end.flatMap { eventDate($0, allDay: true) }
+                let exclusiveEnd = end.flatMap { $0 > startDate ? $0 : nil }
+                    ?? startDate.addingTimeInterval(86_400)
+                lines.append("DTSTART;VALUE=DATE:\(formatAllDayDate(startDate))")
                 lines.append("DTEND;VALUE=DATE:\(formatAllDayDate(exclusiveEnd))")
             } else {
                 let rawEnd = item.end.flatMap(DateFormatting.parseISO) ?? startDate.addingTimeInterval(1800)
@@ -115,6 +114,26 @@ public enum ICSExporter {
         if !current.isEmpty { chunks.append(current) }
         return chunks.enumerated().map { idx, seg in idx == 0 ? seg : " \(seg)" }.joined(separator: "\r\n")
     }
+
+    private static func eventDate(_ value: String, allDay: Bool) -> Date? {
+        guard allDay else { return DateFormatting.parseISO(value) }
+        // Parse the written day in UTC. Local midnight can be skipped by a
+        // clock change, and converting an offset timestamp can shift its day.
+        let day = String(value.prefix(while: { $0 != "T" }))
+        // Foundation can normalize impossible dates such as February 30.
+        guard day.count == 10, let date = allDayParser.date(from: day),
+              allDayParser.string(from: date) == day else { return nil }
+        return date
+    }
+
+    private static let allDayParser: DateFormatter = {
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.calendar = Calendar(identifier: .gregorian)
+        parser.timeZone = TimeZone(identifier: "UTC")
+        parser.dateFormat = "yyyy-MM-dd"
+        return parser
+    }()
 
     private static func formatUTCDateTime(_ date: Date) -> String {
         let fmt = DateFormatter()

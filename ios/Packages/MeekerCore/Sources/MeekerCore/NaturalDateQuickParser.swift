@@ -31,7 +31,7 @@ public struct ParsedQuickAdd: Equatable, Sendable {
 
 /// Pure Swift natural-language shorthand parser for typed Quick Add inputs.
 /// Recognizes `#tag`, `!urgent`/`!high`/`!low`, relative dates (`today`, `tomorrow`, weekdays, `+3d`),
-/// clock times (`3pm`, `14:30`, `9:15am`), and durations (`30m`, `45min`, `1h`, `2hr`).
+/// clock times (`3pm`, `3 pm`, `14:30`, `9:15am`), and durations (`30m`, `45min`, `1h`, `2hr`).
 public enum NaturalDateQuickParser {
     private static let weekdayMap: [String: Int] = [
         "sun": 1, "sunday": 1,
@@ -136,15 +136,23 @@ public enum NaturalDateQuickParser {
                 continue
             }
 
-            // 7. Clock time: 3pm, 9:30am, 14:30
-            if resolvedHourMinute == nil, let hm = parseTimeToken(lower) {
-                // Drop preceding bare preposition "at" if it was just kept
-                if kept.last?.lowercased() == "at" {
-                    kept.removeLast()
+            // Read a separate meridiem before interpreting 9:30 as a 24-hour clock.
+            if resolvedHourMinute == nil, lower.first?.isNumber == true {
+                var clock = lower
+                var consumed = 1
+                if i + 1 < tokens.count, lower.last?.isNumber == true {
+                    let next = tokens[i + 1].lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ",.;"))
+                    if next == "am" || next == "pm" {
+                        clock += next
+                        consumed = 2
+                    }
                 }
-                resolvedHourMinute = hm
-                i += 1
-                continue
+                if let hm = parseTimeToken(clock) {
+                    if kept.last?.lowercased() == "at" { kept.removeLast() }
+                    resolvedHourMinute = hm
+                    i += consumed
+                    continue
+                }
             }
 
             kept.append(tok)

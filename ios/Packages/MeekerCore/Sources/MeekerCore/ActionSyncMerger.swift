@@ -542,25 +542,36 @@ public enum ActionSyncMerger {
 
     /// Sorts open tasks deterministically by Smart (pin -> priority -> due date), Due Date, or Newest.
     public static func sortTasks(_ tasks: [ActionItem], by order: TaskSortOrder) -> [ActionItem] {
-        tasks.sorted { lhs, rhs in
-            switch order {
-            case .smart:
-                if (lhs.pinned ?? false) != (rhs.pinned ?? false) { return lhs.pinned == true }
-                if lhs.effectivePriority != rhs.effectivePriority { return lhs.effectivePriority > rhs.effectivePriority }
-                let da = lhs.dueDate ?? "9999-99-99"
-                let db = rhs.dueDate ?? "9999-99-99"
-                if da != db { return da < db }
-                return lhs.updatedAt > rhs.updatedAt
-            case .dueDate:
-                let da = lhs.dueDate ?? "9999-99-99"
-                let db = rhs.dueDate ?? "9999-99-99"
-                if da != db { return da < db }
-                if lhs.effectivePriority != rhs.effectivePriority { return lhs.effectivePriority > rhs.effectivePriority }
-                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
-            case .newest:
+        if order == .newest {
+            return tasks.sorted { lhs, rhs in
                 if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
                 return lhs.createdAt > rhs.createdAt
             }
+        }
+        return tasksByDeadline(tasks, smart: order == .smart).map(\.item)
+    }
+
+    // Parse each deadline once. Widget timelines also use these instants to filter each entry.
+    static func tasksByDeadline(_ tasks: [ActionItem], smart: Bool) -> [(item: ActionItem, due: Date?)] {
+        tasks.map { item in
+            let due = item.dueDate.flatMap { raw in
+                DateFormatting.parseISO(raw.count == 16 && raw.contains("T") ? raw + ":00" : raw)
+            }
+            return (item: item, due: due)
+        }.sorted { lhs, rhs in
+            let a = lhs.item, b = rhs.item
+            if smart {
+                if (a.pinned == true) != (b.pinned == true) { return a.pinned == true }
+                if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
+            }
+            if lhs.due != rhs.due {
+                guard let left = lhs.due else { return false }
+                guard let right = rhs.due else { return true }
+                return left < right
+            }
+            if smart { return a.updatedAt > b.updatedAt }
+            if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
+            return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
         }
     }
 

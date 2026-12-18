@@ -106,6 +106,36 @@ struct CaptureDayQuestionTests {
         }
     }
 
+    @Test func dayAnswersExplainMissingRemindersWithoutExposingCachedRows() throws {
+        let now = try #require(DateFormatting.parseISO("2026-12-15T17:52:00"))
+        let day = try #require(CaptureDayQuestion.parse("Tell me about my day tomorrow", referenceDate: now))
+        let calendar = try #require(CaptureDayQuestion.parse("What’s on my calendar?", referenceDate: now))
+        let local = ActionItem(kind: .task, title: "Local task", status: .created, dueDate: "2026-12-16")
+        let cached = AppleReminderItem(id: "private", title: "Private task", listId: "a", listName: "A",
+                                       dueDate: "2026-12-16")
+        func answer(_ question: CaptureDayQuestion, _ access: CaptureDayQuestion.Access) -> String {
+            question.answer(actions: [local], events: [], reminders: [cached],
+                            calendarAccess: .available, reminderAccess: access)
+        }
+
+        for (access, guidance) in [(CaptureDayQuestion.Access.disabled, "turn on sync"),
+                                   (.needsPermission, "allow full Reminders access")] {
+            let text = answer(day, access)
+            #expect(text.components(separatedBy: "To include Apple Reminders").count == 2)
+            #expect(text.contains(guidance))
+            #expect(text.contains("Local task"))
+            #expect(!text.contains("Private task"))
+            #expect(!answer(calendar, access).contains("Reminders"))
+            let empty = day.answer(actions: [], events: [], reminders: [cached],
+                                   calendarAccess: .available, reminderAccess: access)
+            #expect(empty.contains(guidance))
+            #expect(!empty.contains("Private task"))
+        }
+        let restored = answer(day, .available)
+        #expect(restored.contains("Private task"))
+        #expect(!restored.contains("To include Apple Reminders"))
+    }
+
     @Test("A question never receives an old action or turns into a proposal on the next offline turn")
     func readOnlyTurns() {
         let question = "What's on my calendar tomorrow?"

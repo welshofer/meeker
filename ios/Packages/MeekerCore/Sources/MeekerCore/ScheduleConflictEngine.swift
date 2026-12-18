@@ -313,17 +313,10 @@ public enum ScheduleConflictEngine {
     }
 
     private static func alignUpTo15Minutes(_ date: Date, calendar: Calendar) -> Date {
-        let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-        let minute = comps.minute ?? 0
-        let second = comps.second ?? 0
-        let remainder = minute % 15
-        let addMinutes: Int
-        if remainder == 0 && second == 0 {
-            addMinutes = 0
-        } else {
-            addMinutes = 15 - remainder
-        }
-        let base = calendar.date(bySetting: .second, value: 0, of: date) ?? date
-        return calendar.date(byAdding: .minute, value: addMinutes, to: base) ?? date
+        // Setting seconds to zero can advance to the next minute before rounding.
+        guard let minuteStart = calendar.dateInterval(of: .minute, for: date)?.start else { return date }
+        let remainder = calendar.component(.minute, from: minuteStart) % 15
+        if remainder == 0 && date == minuteStart { return date }
+        return calendar.date(byAdding: .minute, value: 15 - remainder, to: minuteStart) ?? date
     }
 }

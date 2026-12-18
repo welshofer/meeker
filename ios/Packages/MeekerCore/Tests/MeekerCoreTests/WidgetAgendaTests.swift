@@ -24,6 +24,37 @@ struct WidgetAgendaTests {
         #expect(agenda.snapshot(at: now).pendingApprovalsCount == 0)
     }
 
+    @Test func ongoingEventsMatchTodayWhenTheEndIsMissingOrInvalid() throws {
+        let start = try #require(DateFormatting.parseISO("2026-05-11T10:00:00"))
+        let during = start.addingTimeInterval(15 * 60)
+        let end = start.addingTimeInterval(30 * 60)
+        let next = ActionItem(id: "next", kind: .calendarEvent, title: "Review", status: .scheduled,
+                              start: DateFormatting.isoString(end))
+        for rawEnd in [nil, "invalid", DateFormatting.isoString(start), DateFormatting.isoString(start.addingTimeInterval(-60))] {
+            let item = ActionItem(id: "first", kind: .calendarEvent, title: "Workshop", status: .scheduled,
+                                  start: DateFormatting.isoString(start), end: rawEnd)
+            let agenda = WidgetAgenda(.init(actionItems: [item, next]))
+            let active = try #require(agenda.schedule(at: during).first)
+            #expect(active.id == item.id)
+            #expect(active.end == CalendarAgendaEvent(item: item).end)
+            #expect(WidgetTiming.schedule(active, at: during) == "Now")
+            #expect(agenda.snapshot(at: during).nextEvent?.id == item.id)
+            #expect(agenda.schedule(at: end).map(\.id) == [next.id])
+            #expect(agenda.snapshot(at: end).nextEvent?.id == next.id)
+            #expect(agenda.timeline(from: start, through: end).dates == [start, end])
+        }
+    }
+
+    @Test func shortExplicitEventsStillEndOnTime() throws {
+        let start = try #require(DateFormatting.parseISO("2026-05-11T10:00:00"))
+        let end = start.addingTimeInterval(60)
+        let item = ActionItem(kind: .calendarEvent, title: "Quick call", status: .scheduled,
+                              start: DateFormatting.isoString(start), end: DateFormatting.isoString(end))
+        let agenda = WidgetAgenda(.init(actionItems: [item]))
+        #expect(agenda.schedule(at: start).first?.end == end)
+        #expect(agenda.schedule(at: end).isEmpty)
+    }
+
     @Test func midnightReplacesAllDayEventWithNewTasks() throws {
         let midnight = Calendar.current.startOfDay(for: Date())
         let now = midnight.addingTimeInterval(-60)

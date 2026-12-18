@@ -73,7 +73,7 @@ public enum WeeklyDigestBuilder {
         }
 
         let openTasks = visibleItems
-            .filter { $0.kind == .task && $0.status != .completed }
+            .filter { $0.kind == .task && $0.status == .created }
             .sorted { lhs, rhs in
                 if (lhs.pinned ?? false) != (rhs.pinned ?? false) { return lhs.pinned == true }
                 if lhs.effectivePriority != rhs.effectivePriority { return lhs.effectivePriority > rhs.effectivePriority }
@@ -82,12 +82,9 @@ public enum WeeklyDigestBuilder {
 
         let upcomingEvents = visibleItems
             .filter { item in
-                guard item.kind == .calendarEvent else { return false }
-                guard let startStr = item.start else { return true }
-                if let parsed = DateFormatting.parseISO(startStr) {
-                    return parsed >= windowStart
-                }
-                return String(startStr.prefix(10)) >= startYMD
+                guard item.kind == .calendarEvent, item.status == .scheduled,
+                      let start = item.start.flatMap(DateFormatting.parseISO) else { return false }
+                return start >= windowStart
             }
             .sorted { ($0.start ?? "9999") < ($1.start ?? "9999") }
 
@@ -107,7 +104,11 @@ public enum WeeklyDigestBuilder {
             ? Int((Double(recentCompletedTasks.count) / Double(totalTrackedTasks) * 100.0).rounded())
             : 0
 
-        let totalWords = recentSessions.reduce(0) { $0 + max($1.wordCount, MarkdownExporter.wordCount($1.rawText)) }
+        let totalWords = recentSessions.reduce(0) { total, session in
+            let words = MarkdownExporter.wordCount(session.memoryTranscript)
+            // Stored counts can describe the original, uncorrected dictation.
+            return total + (session.correctedText?.isEmpty == false ? words : max(session.wordCount, words))
+        }
         let topTopics = MemoryTopicExtractor.extractTopTopics(from: recentSessions, limit: 6)
 
         var seenURIs = Set<String>()
@@ -208,7 +209,7 @@ public enum WeeklyDigestBuilder {
                     ? session.ideasSummary.trimmingCharacters(in: .whitespacesAndNewlines)
                     : (!session.liveSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? session.liveSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-                        : String(session.rawText.prefix(180)))
+                        : String(session.memoryTranscript.prefix(180)))
                 lines.append("### \(session.title) *(\(String(session.updatedAt.prefix(10))))*\n\(note)")
             }
             sections.append(lines.joined(separator: "\n\n"))

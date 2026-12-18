@@ -439,16 +439,7 @@ public final class SharedStore: @unchecked Sendable {
         let upcomingEvents = active
             .filter { $0.kind == .calendarEvent }
             .sorted { ($0.start ?? "9999") < ($1.start ?? "9999") }
-        let openTasks = active
-            .filter { $0.kind == .task && $0.status != .completed }
-            .sorted { a, b in
-                if (a.pinned ?? false) != (b.pinned ?? false) { return a.pinned == true }
-                if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
-                let da = a.dueDate ?? "9999-12-31"
-                let db = b.dueDate ?? "9999-12-31"
-                if da != db { return da < db }
-                return a.updatedAt > b.updatedAt
-            }
+        let openTasks = rankedOpenTasks(in: active)
 
         let todayYmd = DateFormatting.ymdString(referenceDate)
         let overdueCount = openTasks.filter { task in
@@ -588,7 +579,17 @@ public final class SharedStore: @unchecked Sendable {
         return Self.makeWidgetSnapshot(from: state, referenceDate: referenceDate)
     }
 
+    private static func rankedOpenTasks(in active: [ActionItem]) -> [ActionItem] {
+        ActionSyncMerger.sortTasks(active.filter { $0.kind == .task && $0.status != .completed }, by: .smart)
+    }
+
     public static func makeWidgetSnapshot(from state: PersistedState, referenceDate: Date = Date()) -> WidgetSnapshot {
+        makeWidgetSnapshot(from: state, referenceDate: referenceDate, orderedOpenTasks: nil)
+    }
+
+    static func makeWidgetSnapshot(
+        from state: PersistedState, referenceDate: Date, orderedOpenTasks: [ActionItem]?
+    ) -> WidgetSnapshot {
         let cal = Calendar.current
         let active = state.actionItems.filter { $0.status != .dismissed && $0.status != .undone }
 
@@ -599,16 +600,7 @@ public final class SharedStore: @unchecked Sendable {
                 return $0.updatedAt > $1.updatedAt
             }
 
-        let openTasks = active
-            .filter { $0.kind == .task && $0.status != .completed }
-            .sorted { a, b in
-                if (a.pinned ?? false) != (b.pinned ?? false) { return a.pinned == true }
-                if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
-                let da = a.dueDate ?? "9999-12-31"
-                let db = b.dueDate ?? "9999-12-31"
-                if da != db { return da < db }
-                return a.updatedAt > b.updatedAt
-            }
+        let openTasks = orderedOpenTasks ?? rankedOpenTasks(in: active)
 
         let todayYmd = DateFormatting.ymdString(referenceDate)
         let overdueTasksCount = openTasks.filter { task in

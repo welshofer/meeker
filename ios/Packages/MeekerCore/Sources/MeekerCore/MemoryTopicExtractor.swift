@@ -137,16 +137,44 @@ public enum MemoryTopicExtractor {
         return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
     }
 
+    /// Store offsets so legacy actions with the same ID remain distinct.
+    /// A row linked both directly and by ID should still appear only once.
+    struct ArchiveActionIndex {
+        private var bySession: [String: [Int]] = [:]
+        private var byID: [String: [Int]] = [:]
+
+        init(actions: some Sequence<ActionItem>) {
+            for (offset, item) in actions.enumerated() {
+                bySession[item.sessionId, default: []].append(offset)
+                byID[item.id, default: []].append(offset)
+            }
+        }
+
+        func offsets(for session: MeekerSession) -> [Int] {
+            let owned = bySession[session.id] ?? []
+            guard !session.actionItemIds.isEmpty else { return owned }
+            var matches = Set(owned)
+            for id in Set(session.actionItemIds) {
+                if let linked = byID[id] { matches.formUnion(linked) }
+            }
+            return matches.sorted()
+        }
+    }
+
     /// Exports the entire Second Brain archive as a clean, self-contained Markdown document.
     public static func formatFullArchiveMarkdown(
         sessions: [MeekerSession],
         actionItems: [ActionItem],
         exportedAt: Date = Date()
     ) -> String {
-        let stats = ActionSyncMerger.computeLocalMemoryStats(sessions: sessions, actionItems: actionItems)
+        // Stored analytics can still describe the transcript before a correction.
+        let totalWords = sessions.reduce(0) { $0 + MarkdownExporter.wordCount($1.memoryTranscript) }
+        let openActions = actionItems.count {
+            $0.status != .completed && $0.status != .dismissed && $0.status != .undone
+        }
         var parts: [String] = [
             "# Meeker Second Brain Archive",
-            "*Exported \(DateFormatting.ymdString(exportedAt)) · \(stats.sessionCount) sessions · \(stats.totalWords) words · \(stats.openActionsCount) open actions*",
+            "*Exported \(DateFormatting.ymdString(exportedAt)) · \(sessions.count) sessions · \(totalWords) words · \(openActions) open actions*",
         ]
 
         let topics = extractTopTopics(from: sessions, limit: 8)
@@ -160,9 +188,10 @@ public enum MemoryTopicExtractor {
             return parts.joined(separator: "\n\n")
         }
 
+        let index = ArchiveActionIndex(actions: actionItems)
         let sorted = sessions.sorted { $0.updatedAt > $1.updatedAt }
         for session in sorted {
-            let linked = actionItems.filter { $0.sessionId == session.id || session.actionItemIds.contains($0.id) }
+            let linked = index.offsets(for: session).map { actionItems[$0] }
             let block = MarkdownExporter.formatSession(
                 title: session.title,
                 transcript: session.memoryTranscript,
