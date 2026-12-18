@@ -234,7 +234,7 @@ struct MemoryView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
                     ForEach(topics) { topic in
-                        let active = selectedTopic == topic
+                        let active = selectedTopic?.id == topic.id
                         Button {
                             selectedTopic = active ? nil : topic
                         } label: {
