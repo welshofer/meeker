@@ -44,4 +44,19 @@ struct ArchiveExportTests {
         #expect(markdown.contains("## Full Transcript\nRevised"))
         #expect(!markdown.contains("Superseded"))
     }
+
+    @Test func archiveWordTotalMatchesTheExportedTranscripts() {
+        let revised = MeekerSession(id: "edited", rawText: "Superseded", correctedText: "Three revised words",
+                                    wordCount: 42)
+        let original = MeekerSession(id: "raw", rawText: "Two\nwords", correctedText: "")
+        let actions = [ActionItemStatus.created, .pending, .completed, .dismissed, .undone].map {
+            ActionItem(kind: .task, title: $0.rawValue, status: $0)
+        }
+        let markdown = MemoryTopicExtractor.formatFullArchiveMarkdown(sessions: [revised, original], actionItems: actions)
+        #expect(markdown.contains("2 sessions · 5 words · 2 open actions"))
+        #expect(markdown.contains("3 words (~"))
+        #expect(markdown.contains("2 words (~"))
+        #expect(markdown.contains("Three revised words"))
+        #expect(!markdown.contains("Superseded"))
+    }
 }

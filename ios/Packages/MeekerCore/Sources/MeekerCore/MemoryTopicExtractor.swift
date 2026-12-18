@@ -167,10 +167,14 @@ public enum MemoryTopicExtractor {
         actionItems: [ActionItem],
         exportedAt: Date = Date()
     ) -> String {
-        let stats = ActionSyncMerger.computeLocalMemoryStats(sessions: sessions, actionItems: actionItems)
+        // Stored analytics can still describe the transcript before a correction.
+        let totalWords = sessions.reduce(0) { $0 + MarkdownExporter.wordCount($1.memoryTranscript) }
+        let openActions = actionItems.count {
+            $0.status != .completed && $0.status != .dismissed && $0.status != .undone
+        }
         var parts: [String] = [
             "# Meeker Second Brain Archive",
-            "*Exported \(DateFormatting.ymdString(exportedAt)) · \(stats.sessionCount) sessions · \(stats.totalWords) words · \(stats.openActionsCount) open actions*",
+            "*Exported \(DateFormatting.ymdString(exportedAt)) · \(sessions.count) sessions · \(totalWords) words · \(openActions) open actions*",
         ]
 
         let topics = extractTopTopics(from: sessions, limit: 8)
