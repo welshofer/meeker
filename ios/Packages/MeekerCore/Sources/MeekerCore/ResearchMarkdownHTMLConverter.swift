@@ -38,6 +38,24 @@ public struct WhitePaperAssetPayload: Sendable {
 /// exporting gorgeous multi-page Meeker Research Brief PDFs.
 public enum ResearchMarkdownHTMLConverter {
 
+    /// The reader splits headings first and figures second. Both passes must agree
+    /// about code, including examples that contain shorter runs of backticks.
+    private struct BacktickFence {
+        private var length = 0
+
+        mutating func consume(_ trimmed: String) -> Bool {
+            guard trimmed.hasPrefix("```") else { return length > 0 }
+            let ticks = trimmed.prefix { $0 == "`" }.count
+            if length == 0 {
+                guard !trimmed.dropFirst(ticks).contains("`") else { return false }
+                length = ticks
+            } else if ticks >= length && ticks == trimmed.count {
+                length = 0
+            }
+            return true
+        }
+    }
+
     /// Splits a Markdown brief into ordered sections at top-level `## ` headings (ignoring fenced code blocks).
     public static func splitSections(_ markdown: String) -> [MarkdownSectionSlice] {
         let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -47,16 +65,11 @@ public enum ResearchMarkdownHTMLConverter {
         var sections: [(heading: String?, lines: [String])] = []
         var currentHeading: String? = nil
         var currentLines: [String] = []
-        var inFence = false
+        var fence = BacktickFence()
 
         for line in lines {
             let stripped = line.trimmingCharacters(in: .whitespaces)
-            if stripped.hasPrefix("```") {
-                inFence.toggle()
-                currentLines.append(line)
-                continue
-            }
-            if !inFence && stripped.hasPrefix("## ") {
+            if !fence.consume(stripped) && stripped.hasPrefix("## ") {
                 if !currentLines.isEmpty {
                     sections.append((currentHeading, currentLines))
                 }
@@ -104,9 +117,10 @@ public enum ResearchMarkdownHTMLConverter {
             buffer.removeAll()
         }
 
+        var fence = BacktickFence()
         while i < lines.count {
             let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
-            if let img = parseStandaloneImageLine(trimmed) {
+            if !fence.consume(trimmed), let img = parseStandaloneImageLine(trimmed) {
                 let cleanFile = img.src.replacingOccurrences(of: "assets/", with: "")
                 if let asset = assets.first(where: { $0.fileName == cleanFile || $0.id == cleanFile }) {
                     flushBuffer()
@@ -185,10 +199,8 @@ public enum ResearchMarkdownHTMLConverter {
         let researchItems = items.filter {
             $0.kind == .searchQuery && $0.status != .dismissed && $0.status != .undone
         }
-        let answered = researchItems.filter {
-            !($0.condensedAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !($0.detailedAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+        let answered = researchItems.map { $0.exportAnswer != nil }
+        let answeredCount = answered.count { $0 }
 
         var uniqueURIs: Set<String> = []
         var uniqueSources: [GroundingSource] = []
@@ -201,7 +213,7 @@ public enum ResearchMarkdownHTMLConverter {
         var sections: [String] = []
         sections.append("# Meeker Research Library")
         sections.append(
-            "*Compiled \(DateFormatting.ymdString(generatedAt)) · \(researchItems.count) topic\(researchItems.count == 1 ? "" : "s") · \(answered.count) answered · \(uniqueSources.count) verified source\(uniqueSources.count == 1 ? "" : "s")*"
+            "*Compiled \(DateFormatting.ymdString(generatedAt)) · \(researchItems.count) topic\(researchItems.count == 1 ? "" : "s") · \(answeredCount) answered · \(uniqueSources.count) verified source\(uniqueSources.count == 1 ? "" : "s")*"
         )
 
         guard !researchItems.isEmpty else {
@@ -210,7 +222,7 @@ public enum ResearchMarkdownHTMLConverter {
         }
 
         let toc = researchItems.enumerated().map { idx, item in
-            let badge = (item.condensedAnswer?.isEmpty == false) ? "Answered" : "Pending"
+            let badge = answered[idx] ? "Answered" : "Pending"
             return "\(idx + 1). **\(item.title)** (\(badge))"
         }.joined(separator: "\n")
         sections.append("## Contents\n\n\(toc)")
@@ -222,7 +234,7 @@ public enum ResearchMarkdownHTMLConverter {
             }
             if let detailed = item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !detailed.isEmpty {
                 body.append(detailed)
-            } else if (item.condensedAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            } else if !answered[idx] {
                 body.append("_Pending grounded search._")
             }
             if let sources = item.sources, !sources.isEmpty {

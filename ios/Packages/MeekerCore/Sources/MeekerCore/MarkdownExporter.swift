@@ -2,6 +2,23 @@ import Foundation
 
 /// Pure Markdown formatter for exporting voice sessions via iOS ShareLink, clipboard, or Drive.
 public enum MarkdownExporter {
+    /// Archived conversations keep their capture date when shared again later.
+    public static func formatSession(
+        _ session: MeekerSession,
+        actionItems: [ActionItem],
+        exportedAt: Date = Date()
+    ) -> String {
+        let captured = DateFormatting.parseISO(session.createdAt) ?? DateFormatting.parseISO(session.updatedAt)
+        return formatSession(
+            title: session.title,
+            transcript: session.memoryTranscript,
+            liveSummary: session.shareableSummary,
+            ideasSummary: session.ideasSummary,
+            actionItems: actionItems,
+            exportedAt: captured ?? exportedAt
+        )
+    }
+
     public static func formatSession(
         title: String,
         transcript: String,
@@ -63,7 +80,7 @@ public enum MarkdownExporter {
             if !queries.isEmpty {
                 actionLines.append("### Research")
                 for q in queries {
-                    if let ans = q.condensedAnswer, !ans.isEmpty {
+                    if let ans = q.exportAnswer {
                         actionLines.append("- **\(q.title)**: \(ans)")
                     } else {
                         actionLines.append("- **\(q.title)**")
@@ -84,5 +101,20 @@ public enum MarkdownExporter {
 
     public static func wordCount(_ text: String) -> Int {
         text.split(whereSeparator: \.isWhitespace).count
+    }
+}
+
+extension ActionItem {
+    /// Prefer the short answer and keep a detail-only report useful in conversation lists.
+    var exportAnswer: String? {
+        if let summary = condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            return summary
+        }
+        guard let detail = detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty else {
+            return nil
+        }
+        let excerpt = detail.prefix(220)
+        let line = excerpt.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return excerpt.endIndex < detail.endIndex ? line + "…" : line
     }
 }

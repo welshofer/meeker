@@ -257,9 +257,8 @@ struct TodayInboxView: View {
             deleteAfterAppleEdit = nil
         }) { reminder in
             EditAppleReminderSheet(reminder: reminder, lists: model.appleReminderLists) { title, notes, due, time, priority, list in
-                Task {
-                    await model.updateAppleReminder(reminder, title: title, notes: notes, dueDate: due, dueTime: .some(time), priority: priority, listId: list)
-                }
+                try await model.updateAppleReminder(reminder, title: title, notes: notes, dueDate: due,
+                                                    dueTime: .some(time), priority: priority, listId: list)
             } onDelete: {
                 deleteAfterAppleEdit = reminder
             }
@@ -794,8 +793,12 @@ struct TodayInboxView: View {
                 ForEach(model.appleReminderLists) { list in
                     Button(list.title) {
                         Task {
-                            await model.updateAppleReminder(item, title: item.title, notes: item.notes, dueDate: item.dueDate,
-                                                            priority: item.priority, listId: list.id)
+                            do {
+                                try await model.updateAppleReminder(item, title: item.title, notes: item.notes,
+                                                                    dueDate: item.dueDate, priority: item.priority, listId: list.id)
+                            } catch {
+                                model.showToast("Could not update reminder: \(error.localizedDescription)")
+                            }
                         }
                     }.disabled(list.id == item.listId)
                 }
@@ -1149,9 +1152,10 @@ private struct EditAppleReminderSheet: View {
     @Environment(\.dismiss) private var dismiss
     let reminder: AppleReminderItem
     let lists: [AppleReminderList]
-    let onSave: (String, String, String?, String?, ActionPriority, String?) -> Void
+    let onSave: (String, String, String?, String?, ActionPriority, String?) async throws -> Void
     let onDelete: () -> Void
 
+    @State private var submission = ReminderSaveState()
     @State private var title: String
     @State private var notes: String
     @State private var hasDueDate: Bool
@@ -1163,7 +1167,7 @@ private struct EditAppleReminderSheet: View {
     init(
         reminder: AppleReminderItem,
         lists: [AppleReminderList],
-        onSave: @escaping (String, String, String?, String?, ActionPriority, String?) -> Void,
+        onSave: @escaping (String, String, String?, String?, ActionPriority, String?) async throws -> Void,
         onDelete: @escaping () -> Void
     ) {
         self.reminder = reminder
@@ -1231,25 +1235,34 @@ private struct EditAppleReminderSheet: View {
                     }
                 }
             }
+            .disabled(submission.saving)
+            .interactiveDismissDisabled(submission.saving)
+            .alert("Couldn’t save reminder", isPresented: isShowing($submission.failure), presenting: submission.failure) { _ in
+                Button("OK", role: .cancel) {}
+            } message: { Text($0) }
             .navigationTitle("Edit Reminder")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismiss() }.disabled(submission.saving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        onSave(
-                            title.trimmingCharacters(in: .whitespacesAndNewlines),
-                            notes.trimmingCharacters(in: .whitespacesAndNewlines),
-                            hasDueDate ? DateFormatting.ymdString(dueDate) : nil,
-                            hasDueDate && hasTime ? String(DateFormatting.localISOString(dueDate).dropFirst(11).prefix(5)) : nil,
-                            priority,
-                            selectedListId
-                        )
-                        dismiss()
+                        Task {
+                            let saved = await submission.submit {
+                                try await onSave(
+                                    title.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    notes.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    hasDueDate ? DateFormatting.ymdString(dueDate) : nil,
+                                    hasDueDate && hasTime ? String(DateFormatting.localISOString(dueDate).dropFirst(11).prefix(5)) : nil,
+                                    priority,
+                                    selectedListId
+                                )
+                            }
+                            if saved { dismiss() }
+                        }
                     }
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(submission.saving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .fontWeight(.semibold)
                 }
             }
@@ -1620,6 +1633,7 @@ private struct PlanComposer: View {
     @State private var priority: ActionPriority = .normal
     @State private var tags = ""
     @State private var listID: String?
+    @State private var submission = ReminderSaveState()
     @State private var saving = false
     @State private var conflict: ConflictAssessment?
     private var event: Bool { kind == .calendarEvent }
@@ -1742,6 +1756,9 @@ private struct PlanComposer: View {
                 }
             }
             .interactiveDismissDisabled(saving)
+            .alert("Couldn’t save reminder", isPresented: isShowing($submission.failure), presenting: submission.failure) { _ in
+                Button("OK", role: .cancel) {}
+            } message: { Text($0) }
             .confirmationDialog("Schedule conflict", isPresented: isShowing($conflict), titleVisibility: .visible, presenting: conflict) { assessment in
                 if let alternate = assessment.suggestedStart, let finish = assessment.suggestedEnd {
                     Button("Use \(alternate.formatted(date: .abbreviated, time: .shortened))") { start = alternate; end = finish }
@@ -1786,8 +1803,14 @@ private struct PlanComposer: View {
         Task {
             if let listID, !event {
                 let time = String(format: "%02d:%02d", Calendar.current.component(.hour, from: start), Calendar.current.component(.minute, from: start))
-                await model.createAppleReminder(title: cleanTitle, notes: notes, dueDate: hasDue ? day : nil,
-                                                dueTime: hasDue && hasTime ? time : nil, priority: priority, listId: listID)
+                let saved = await submission.submit {
+                    try await model.createAppleReminder(title: cleanTitle, notes: notes, dueDate: hasDue ? day : nil,
+                                                        dueTime: hasDue && hasTime ? time : nil, priority: priority, listId: listID)
+                }
+                guard saved else {
+                    saving = false
+                    return
+                }
             } else {
                 if let saved = await model.addManualAction(
                     kind: kind, title: cleanTitle, notes: notes, dueDate: event ? nil : due,
@@ -2054,9 +2077,8 @@ struct ProjectsView: View {
 
     private func exportLibrary(_ items: [ActionItem]) {
         let content = ResearchMarkdownHTMLConverter.formatResearchCompendium(items: items)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Meeker-Research-Library.md")
         do {
-            try content.write(to: url, atomically: true, encoding: .utf8)
+            let url = try TemporaryExport.write(Data(content.utf8), filename: "Meeker-Research-Library.md")
             share = IdentifiableURL(url: url)
         } catch { model.showToast(error.localizedDescription) }
     }

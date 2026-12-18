@@ -543,10 +543,13 @@ public enum ActionSyncMerger {
     /// Sorts open tasks deterministically by Smart (pin -> priority -> due date), Due Date, or Newest.
     public static func sortTasks(_ tasks: [ActionItem], by order: TaskSortOrder) -> [ActionItem] {
         if order == .newest {
-            return tasks.sorted { lhs, rhs in
-                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-                return lhs.createdAt > rhs.createdAt
-            }
+            return tasks.map { item in
+                (item: item, updated: DateFormatting.parseISO(item.updatedAt) ?? .distantPast,
+                 created: DateFormatting.parseISO(item.createdAt) ?? .distantPast)
+            }.sorted { lhs, rhs in
+                if lhs.updated != rhs.updated { return lhs.updated > rhs.updated }
+                return lhs.created > rhs.created
+            }.map(\.item)
         }
         return tasksByDeadline(tasks, smart: order == .smart).map(\.item)
     }
@@ -555,7 +558,8 @@ public enum ActionSyncMerger {
     static func tasksByDeadline(_ tasks: [ActionItem], smart: Bool) -> [(item: ActionItem, due: Date?)] {
         tasks.map { item in
             let due = item.dueDate.flatMap(DateFormatting.parseReminderDeadline)
-            return (item: item, due: due)
+            let updated = smart ? DateFormatting.parseISO(item.updatedAt) : nil
+            return (item: item, due: due, updated: updated ?? Date.distantPast)
         }.sorted { lhs, rhs in
             let a = lhs.item, b = rhs.item
             if smart {
@@ -567,10 +571,10 @@ public enum ActionSyncMerger {
                 guard let right = rhs.due else { return true }
                 return left < right
             }
-            if smart { return a.updatedAt > b.updatedAt }
+            if smart { return lhs.updated > rhs.updated }
             if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
             return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
-        }
+        }.map { (item: $0.item, due: $0.due) }
     }
 
     /// Use the same comparisons for filtering and for ranges in the displayed text.
@@ -602,9 +606,9 @@ public enum ActionSyncMerger {
         var compactedTokens = 0
 
         for s in sessions {
-            let raw = s.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summary = s.liveSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-            totalWords += s.wordCount > 0 ? s.wordCount : MarkdownExporter.wordCount(raw)
+            let raw = s.memoryTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = s.shareableSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            totalWords += MarkdownExporter.wordCount(raw)
             let rawTok = TokenMetrics.estimateTokens(raw)
             let compTok = summary.isEmpty ? rawTok : TokenMetrics.estimateTokens(summary)
             rawTokens += rawTok

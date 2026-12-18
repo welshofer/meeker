@@ -1714,7 +1714,7 @@ final class MeekerAppModel {
             guard revision == memoryRevision else { return }
             captureAnswers[text] = result
             lastPlannedText = transcript
-            liveSummary = result
+            // The answer is already visible in the conversation. Keep it out of the next pipeline input.
             checkpointActiveDraft()
         } else if text.count < 4 {
             checkpointActiveDraft()
@@ -9637,7 +9637,7 @@ final class MeekerAppModel {
         lastPlannedText = transcript
         lastSyncedTranscript = transcript
         captureAnswers = [:]
-        liveSummary = record.liveSummary
+        liveSummary = record.shareableSummary
         ideasSummary = record.ideasSummary
         compaction = TokenMetrics.computeCompaction(rawText: transcript, summaryText: liveSummary)
     }
@@ -10239,7 +10239,7 @@ final class MeekerAppModel {
         busyProof = false
         activeSessionId = session.id
         transcript = session.memoryTranscript
-        liveSummary = session.liveSummary
+        liveSummary = session.shareableSummary
         ideasSummary = session.ideasSummary
         proofResult = nil
         compaction = TokenMetrics.computeCompaction(rawText: transcript, summaryText: liveSummary)
@@ -10759,7 +10759,7 @@ final class MeekerAppModel {
         dueTime: String? = nil,
         priority: ActionPriority = .normal,
         listId: String? = nil
-    ) async {
+    ) async throws {
         do {
             let created = try await EventKitBridge.shared.createNativeReminder(
                 title: title,
@@ -10775,7 +10775,7 @@ final class MeekerAppModel {
             showToast("Added \"\(created.title)\" to \(created.listName)")
         } catch {
             MeekerHaptics.warning()
-            showToast("Could not add reminder: \(error.localizedDescription)")
+            throw error
         }
     }
 
@@ -10787,7 +10787,7 @@ final class MeekerAppModel {
         dueTime: String?? = nil,
         priority: ActionPriority,
         listId: String?
-    ) async {
+    ) async throws {
         do {
             let updated = try await EventKitBridge.shared.updateNativeReminder(
                 id: reminder.id,
@@ -10803,7 +10803,7 @@ final class MeekerAppModel {
             showToast("Updated \"\(updated.title)\" (\(updated.listName))")
         } catch {
             MeekerHaptics.warning()
-            showToast("Could not update reminder: \(error.localizedDescription)")
+            throw error
         }
     }
 
@@ -10988,10 +10988,7 @@ final class MeekerAppModel {
     private func buildLocalBriefingFallback(persist: Bool = true) {
         let hour = Calendar.current.component(.hour, from: Date())
         let greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening"
-        let active = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
-        let pending = active.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }
-        let upcoming = active.filter { $0.kind == .calendarEvent && $0.status == .scheduled }.sorted { ($0.start ?? "") < ($1.start ?? "") }
-        let tasks = active.filter { $0.kind == .task && $0.status == .created }.sorted { ($0.dueDate ?? "9999") < ($1.dueDate ?? "9999") }
+        let (upcoming, tasks, awaitingReview) = SharedStore.briefingSelection(from: actionItems, at: Date())
 
         let headline: String
         if let next = upcoming.first {
@@ -11010,7 +11007,7 @@ final class MeekerAppModel {
             conflicts: [],
             upcomingEvents: Array(upcoming.prefix(5)),
             priorityTasks: Array(tasks.prefix(5)),
-            pendingApprovalsCount: pending.count
+            pendingApprovalsCount: awaitingReview
         )
         if persist {
             persistAndReloadWidgets()

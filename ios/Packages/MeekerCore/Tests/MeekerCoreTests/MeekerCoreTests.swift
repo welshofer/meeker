@@ -1812,7 +1812,7 @@ struct MeekerCoreTests {
             kind: .calendarEvent,
             title: "Team Standup",
             status: .scheduled,
-            start: "2026-12-14T10:00:00"
+            start: DateFormatting.isoString(Date().addingTimeInterval(3600))
         )
 
         store.mutate { state in

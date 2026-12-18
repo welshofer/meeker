@@ -571,10 +571,7 @@ private struct ConversationDetail: View {
     private var items: [ActionItem] { model.itemsLinked(to: session) }
 
     private var markdown: String {
-        MarkdownExporter.formatSession(
-            title: session.title, transcript: session.memoryTranscript, liveSummary: session.liveSummary,
-            ideasSummary: session.ideasSummary, actionItems: items
-        )
+        MarkdownExporter.formatSession(session, actionItems: items)
     }
 
     var body: some View {
@@ -619,7 +616,7 @@ private struct ConversationDetail: View {
                 NavigationLink {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
-                            Text("\(session.wordCount) words").font(.subheadline).foregroundStyle(.secondary)
+                            Text("\(MarkdownExporter.wordCount(session.memoryTranscript)) words").font(.subheadline).foregroundStyle(.secondary)
                             Text(session.memoryTranscript).textSelection(.enabled).lineSpacing(4)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -716,7 +713,7 @@ private struct ConversationDetail: View {
     private func exportPDF() {
         do {
             previewURL = try ResearchPDFExporter.exportSessionPDF(
-                title: session.title, transcript: session.memoryTranscript, liveSummary: session.liveSummary,
+                title: session.title, transcript: session.memoryTranscript, liveSummary: session.shareableSummary,
                 ideasSummary: session.ideasSummary, actionItems: items, style: model.preferences.reportStyle
             )
             MeekerHaptics.actionApproved()
@@ -762,7 +759,7 @@ private struct MemoryEditor: View {
         self.model = model
         self.session = session
         let value = Draft(title: session.title, transcript: session.memoryTranscript,
-                          takeaway: session.ideasSummary, notes: session.liveSummary)
+                          takeaway: session.ideasSummary, notes: session.shareableSummary)
         original = value
         _draft = State(initialValue: value)
     }
@@ -1039,6 +1036,14 @@ private func weeklyDigest(_ model: MeekerAppModel) -> URL? {
     }
 }
 
+private struct ArchiveTransfer: Transferable {
+    let snapshot: ArchiveMarkdownExport
+
+    static var transferRepresentation: some TransferRepresentation {
+        ProxyRepresentation(exporting: { (value: Self) in value.snapshot.markdown() })
+    }
+}
+
 private struct MemoryExports: View {
     let model: MeekerAppModel
     @State private var previewURL: URL?
@@ -1074,7 +1079,10 @@ private struct MemoryExports: View {
             } label: {
                 Label("Weekly digest · PDF", systemImage: "doc")
             }
-            ShareLink(item: MemoryTopicExtractor.formatFullArchiveMarkdown(sessions: model.sessions, actionItems: model.actionItems)) {
+            ShareLink(
+                item: ArchiveTransfer(snapshot: ArchiveMarkdownExport(sessions: model.sessions, actionItems: model.actionItems)),
+                preview: SharePreview("All conversations · Markdown")
+            ) {
                 Label("All conversations · Markdown", systemImage: "chevron.left.forwardslash.chevron.right")
             }
             .disabled(model.sessions.isEmpty)

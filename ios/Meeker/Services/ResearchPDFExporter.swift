@@ -74,14 +74,9 @@ enum ResearchPDFExporter {
 
     static func writeBundleZip(data: Data, title: String) throws -> URL {
         guard !data.isEmpty else { throw ExportError.emptyContent }
-        let exportDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("meeker-exports", isDirectory: true)
-        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
         let pdfName = ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: title)
         let stem = pdfName.hasSuffix(".pdf") ? String(pdfName.dropLast(4)) : pdfName
-        let destination = exportDir.appendingPathComponent("\(stem)-whitepaper.zip")
-        try data.write(to: destination, options: [.atomic])
-        return destination
+        return try TemporaryExport.write(data, filename: "\(stem)-whitepaper.zip")
     }
 
     static func exportSessionPDF(
@@ -167,7 +162,7 @@ enum ResearchPDFExporter {
         )
     }
 
-    /// Removes temporary rendered PDFs from the app's export cache and returns the count removed.
+    /// Removes temporary files and share directories from the app's export cache and returns the count removed.
     @discardableResult
     static func clearExportCache() -> Int {
         let exportDir = FileManager.default.temporaryDirectory
@@ -196,14 +191,8 @@ enum ResearchPDFExporter {
     }
 
     private static func writePDFData(_ pdfData: Data, documentTitle: String) throws -> URL {
-        let exportDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("meeker-exports", isDirectory: true)
-        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
-
         let filename = ResearchMarkdownHTMLConverter.suggestedPDFFilename(for: documentTitle)
-        let destination = exportDir.appendingPathComponent(filename)
-        try pdfData.write(to: destination, options: [.atomic])
-        return destination
+        return try TemporaryExport.write(pdfData, filename: filename)
     }
 
     private static func renderWebKitHTMLToPDFData(
