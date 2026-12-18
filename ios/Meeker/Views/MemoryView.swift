@@ -1039,6 +1039,14 @@ private func weeklyDigest(_ model: MeekerAppModel) -> URL? {
     }
 }
 
+private struct ArchiveTransfer: Transferable {
+    let snapshot: ArchiveMarkdownExport
+
+    static var transferRepresentation: some TransferRepresentation {
+        ProxyRepresentation(exporting: { (value: Self) in value.snapshot.markdown() })
+    }
+}
+
 private struct MemoryExports: View {
     let model: MeekerAppModel
     @State private var previewURL: URL?
@@ -1074,7 +1082,10 @@ private struct MemoryExports: View {
             } label: {
                 Label("Weekly digest · PDF", systemImage: "doc")
             }
-            ShareLink(item: MemoryTopicExtractor.formatFullArchiveMarkdown(sessions: model.sessions, actionItems: model.actionItems)) {
+            ShareLink(
+                item: ArchiveTransfer(snapshot: ArchiveMarkdownExport(sessions: model.sessions, actionItems: model.actionItems)),
+                preview: SharePreview("All conversations · Markdown")
+            ) {
                 Label("All conversations · Markdown", systemImage: "chevron.left.forwardslash.chevron.right")
             }
             .disabled(model.sessions.isEmpty)
