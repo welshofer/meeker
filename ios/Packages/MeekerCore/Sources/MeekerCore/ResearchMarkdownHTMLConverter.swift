@@ -38,6 +38,24 @@ public struct WhitePaperAssetPayload: Sendable {
 /// exporting gorgeous multi-page Meeker Research Brief PDFs.
 public enum ResearchMarkdownHTMLConverter {
 
+    /// The reader splits headings first and figures second. Both passes must agree
+    /// about code, including examples that contain shorter runs of backticks.
+    private struct BacktickFence {
+        private var length = 0
+
+        mutating func consume(_ trimmed: String) -> Bool {
+            guard trimmed.hasPrefix("```") else { return length > 0 }
+            let ticks = trimmed.prefix { $0 == "`" }.count
+            if length == 0 {
+                guard !trimmed.dropFirst(ticks).contains("`") else { return false }
+                length = ticks
+            } else if ticks >= length && ticks == trimmed.count {
+                length = 0
+            }
+            return true
+        }
+    }
+
     /// Splits a Markdown brief into ordered sections at top-level `## ` headings (ignoring fenced code blocks).
     public static func splitSections(_ markdown: String) -> [MarkdownSectionSlice] {
         let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -47,16 +65,11 @@ public enum ResearchMarkdownHTMLConverter {
         var sections: [(heading: String?, lines: [String])] = []
         var currentHeading: String? = nil
         var currentLines: [String] = []
-        var inFence = false
+        var fence = BacktickFence()
 
         for line in lines {
             let stripped = line.trimmingCharacters(in: .whitespaces)
-            if stripped.hasPrefix("```") {
-                inFence.toggle()
-                currentLines.append(line)
-                continue
-            }
-            if !inFence && stripped.hasPrefix("## ") {
+            if !fence.consume(stripped) && stripped.hasPrefix("## ") {
                 if !currentLines.isEmpty {
                     sections.append((currentHeading, currentLines))
                 }
@@ -104,9 +117,10 @@ public enum ResearchMarkdownHTMLConverter {
             buffer.removeAll()
         }
 
+        var fence = BacktickFence()
         while i < lines.count {
             let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
-            if let img = parseStandaloneImageLine(trimmed) {
+            if !fence.consume(trimmed), let img = parseStandaloneImageLine(trimmed) {
                 let cleanFile = img.src.replacingOccurrences(of: "assets/", with: "")
                 if let asset = assets.first(where: { $0.fileName == cleanFile || $0.id == cleanFile }) {
                     flushBuffer()
