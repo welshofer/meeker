@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { ResearchDepth } from "./server-utils";
 
 export const MEEKER_CAPABILITIES_SUMMARY = `
-Meeker is an open-source (Apache 2.0) native iOS 18+ voice-to-action assistant and AI Research & Artifact Studio powered by Google Cloud Run, Google ADK, Gemini 4 Hydrogen / Gemini 4 Neon / Gemini 4 Carbon, Gemini 4 Live, Nano Banana 3 (image generation with native 4K & RGBA transparency), Gemini Omni 1.2 Flash / Veo 3.1, Vertex AI Memory Bank, and Firebase/Firestore.
+Meeker is an open-source (Apache 2.0) native iOS 18+ voice-to-action assistant and AI Research & Artifact Studio powered by Google Cloud Run, Google ADK, Gemini 4 Hydrogen / Gemini 4 Neon / Gemini 4 Carbon, Gemini Live, Nano Banana 3 (image generation with native 4K & RGBA transparency), Gemini Omni 1.2 Flash / Veo 3.1, Vertex AI Memory Bank, and Firebase/Firestore.
 
 NAVIGATION:
 Open Capture to speak or type. Approve, edit or dismiss each proposed action directly in that conversation. Unfinished suggestions remain in their original conversations in Memory. The account avatar at the top right of Capture opens Settings. Today holds reminders, calendar items and the morning brief. Projects holds research, sources and Studio outputs. Memory lets you search, ask questions, open the source of an answer and continue a conversation. Open a saved conversation and tap Edit to correct the transcript, title, takeaway or notes. Find and replace fixes repeated whole words in that conversation. Tap Save to apply corrections. Linked actions and original imported documents are unchanged.

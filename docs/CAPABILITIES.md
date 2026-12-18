@@ -30,7 +30,9 @@ This guide documents **every single capability** built into Meeker through **v2.
 
 ## 2. Live Voice & Camera Companion (`Talk Live with Meeker`)
 
-Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (`gemini-4-live` on both Developer API `v1beta` and Vertex AI with `thinkingLevel` background reasoning & `interactionStatus` lifecycle):
+Talk live streams voice and camera input over `/ws/live`. It uses **Gemini 3.8 Live** on Vertex AI by default. The optional Developer API uses **Gemini 4 Live** and can fall back to Vertex AI before the first audio response.
+
+New calls start in American English. Ask Meeker to switch languages at any time. Asking for a translation leaves the conversation language unchanged.
 
 - **Zero-Self-Interruption Half-Duplex Echo Guard:** Hardware Voice Processing (`AVAudioSession.Mode.voiceChat` + voice-processing I/O) combined with intelligent playback echo gating ensures Meeker never hears her own speaker output, interrupts herself, or loops in conversation (while keeping full-duplex wide open on AirPods/headphones).
 - **Mid-Session Auto-Reconnect, Ping Watchdog & Hardware Audio Recovery:**
@@ -38,7 +40,7 @@ Real-time duplex conversational AI over `/ws/live` backed by **Gemini 4 Live** (
   - **Keepalive Ping Watchdog:** Continuously probes connection liveness and closes half-open cellular blackholes after 2 consecutive unanswered pings so reconnect triggers immediately instead of stalling silently.
   - **`AVAudioEngineConfigurationChange` & Interruption Recovery:** Automatically rebuilds and resumes the audio pipeline when Bluetooth headsets/AirPods connect or disconnect mid-call, or after phone call / Siri audio interruptions.
 - **8 Selectable Curated Gemini Voices:** `Aoede` (default), `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr` — selectable live inside the call or in Settings.
-- **Configurable Thinking Depth:** Tune Gemini Live reasoning latency vs depth (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH` — Fast / Balanced / Deep).
+- **Configurable Thinking Depth** on Gemini 4 Live lets you adjust reasoning latency and depth (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH` — Fast / Balanced / Deep).
 - **Live Camera "Point & Organize" Mode with Proactive Video:**
   - Toggle the camera live during any voice call (supports rear & front camera switching and graceful portrait/landscape rotation) with **Proactive Video** enabled (`proactivity: { proactiveVideo: true }`).
   - Streams throttled JPEG frames straight to Gemini Live so you can point at whiteboards, event flyers, conference schedules, receipts, or handwritten lists and say *"Put all of those dates on my calendar"* or *"Add those ingredients to my grocery list"*.

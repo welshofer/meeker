@@ -99,7 +99,7 @@ export class LiveTranscript {
       title: deriveSessionTitle(this.turns.find(t => t.role === "user")?.text || rawText, summary),
       rawText,
       correctedText: rawText,
-      liveSummary: summary || "- Hands-free Gemini 4 Live session",
+      liveSummary: summary || "- Hands-free Gemini Live session",
       ideasSummary: summary || "- Live Companion conversation",
       actionItemIds: Array.from(this.actionIds),
       wordCount: rawText.split(/\s+/).filter(Boolean).length,

@@ -1,4 +1,4 @@
-// Gemini 4 Live Companion WebSocket bridge — full-duplex 16kHz/24kHz PCM voice + live camera frames
+// Gemini Live Companion WebSocket bridge — full-duplex 16kHz/24kHz PCM voice + live camera frames
 // + NON_BLOCKING Meeker Workspace/Memory/Research tools over /ws/live.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -78,6 +78,7 @@ export const CURATED_MEEKER_VOICES = [
 
 export const DEFAULT_VOICE_NAME = "Aoede";
 export const DEFAULT_LIVE_THINKING_LEVEL: LiveThinkingLevel = "LOW";
+const DEFAULT_LIVE_LANGUAGE = "en-US";
 
 const MAX_AUDIO_CHUNK_BYTES = 192_000; // ~6 seconds of 16kHz mono PCM16
 const MAX_VIDEO_FRAME_BYTES = 512_000; // 512 KB JPEG cap per camera frame
@@ -107,7 +108,7 @@ export function mapThinkingLevelEnum(level: LiveThinkingLevel): ThinkingLevel {
   }
 }
 
-export function resolveLiveClientConfig(env: NodeJS.ProcessEnv = process.env): {
+export function resolveLiveClientConfig(env: NodeJS.ProcessEnv = process.env, forceVertexFallback = false): {
   vertexai: boolean;
   project?: string;
   location?: string;
@@ -119,7 +120,7 @@ export function resolveLiveClientConfig(env: NodeJS.ProcessEnv = process.env): {
   const apiKey = (env.GEMINI_API_KEY || "").trim();
   const forceDeveloperApi = env.GOOGLE_GENAI_USE_VERTEXAI === "false"
     || Boolean(apiKey && env.GEMINI_LIVE_PREFER_API_KEY === "true");
-  if (forceDeveloperApi && apiKey) {
+  if (!forceVertexFallback && forceDeveloperApi && apiKey) {
     const model = env.GEMINI_LIVE_MODEL || "gemini-4-live";
     return {
       vertexai: false,
@@ -133,7 +134,10 @@ export function resolveLiveClientConfig(env: NodeJS.ProcessEnv = process.env): {
   const rawLoc = env.GEMINI_LIVE_LOCATION || env.GOOGLE_CLOUD_LOCATION || "us-central1";
   // Vertex AI LlmBidiService runs on regional endpoints (us-central1).
   const location = rawLoc === "global" ? "us-central1" : rawLoc;
-  const model = env.GEMINI_LIVE_MODEL || "gemini-4-live";
+  // Regional Vertex Live and the Developer API have different model catalogs.
+  // A Developer API override must never carry over to the Vertex retry.
+  const model = (forceVertexFallback ? env.GEMINI_LIVE_VERTEX_FALLBACK_MODEL : env.GEMINI_LIVE_MODEL)
+    || "gemini-3.8-live";
   return {
     vertexai: true,
     project,
@@ -170,20 +174,7 @@ export function createLiveGenAIClient(forceVertexFallback = false): {
   supportsProactiveVideo: boolean;
   vertexai: boolean;
 } {
-  if (forceVertexFallback) {
-    const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID;
-    const rawLoc = process.env.GEMINI_LIVE_LOCATION || process.env.GOOGLE_CLOUD_LOCATION || "us-central1";
-    const location = rawLoc === "global" ? "us-central1" : rawLoc;
-    const fallbackModel = process.env.GEMINI_LIVE_VERTEX_FALLBACK_MODEL || "gemini-4-live";
-    return {
-      ai: new GoogleGenAI({ vertexai: true, project, location }),
-      model: fallbackModel,
-      supportsThinkingLevel: fallbackModel.startsWith("gemini-4") || process.env.GEMINI_LIVE_ENABLE_THINKING === "true",
-      supportsProactiveVideo: true,
-      vertexai: true,
-    };
-  }
-  const cfg = resolveLiveClientConfig();
+  const cfg = resolveLiveClientConfig(process.env, forceVertexFallback);
   // Explicitly pass `vertexai: false` + `apiVersion: "v1beta"` for Developer API so
   // GOOGLE_GENAI_USE_VERTEXAI=true in env never hijacks gemini-4-live WebSockets!
   const ai = cfg.vertexai
@@ -1183,6 +1174,7 @@ export function buildLiveSystemInstruction(opts: {
 
   return [
     "You are Meeker Live Companion — a sharp, warm, low-latency personal chief of staff speaking with the user hands-free on iPhone.",
+    "The user's selected conversation language is American English (en-US). RESPOND IN ENGLISH from the first word, including greetings, confirmations and tool results.",
     `Current local date/time: ${localNowLabel} (Today is ${todayYmd}; Tomorrow is ${tomorrowYmd}; timezone: ${tz}).`,
     `User autonomy mode: ${opts.autonomyMode} (manual = stage everything for review unless user explicitly confirms; consent = execute explicit spoken commands; auto = execute immediately).`,
     `CONNECTED CALENDAR SOURCES: ${sourcesLine}.`,
@@ -1225,6 +1217,8 @@ export function buildLiveSystemInstruction(opts: {
     "",
     "USER'S RECENT RESEARCH PAPERS & BRIEFS (READY FOR GOOGLE SLIDES):",
     recentResearchSummary,
+    "",
+    "LANGUAGE RULE: Stay in English unless the user explicitly asks you to speak a different language. Even if the entire question is in another language, answer it in English. Never infer a language change from the input language, background audio, names, camera text or saved content. For example, answer ‘¿Qué hora es?’ with ‘It is ...’ in English. Translate on request, then resume the conversation language.",
   ].join("\n");
 }
 
@@ -3104,7 +3098,11 @@ export async function executeLiveToolCall(
   return { error: `Unknown tool: ${name}` };
 }
 
-export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStore): WebSocketServer {
+export function attachLiveCompanionWebSocket(
+  server: HttpServer,
+  store: DataStore,
+  createClient = createLiveGenAIClient,
+): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
 
   server.on("upgrade", (req: IncomingMessage, socket, head) => {
@@ -3134,6 +3132,7 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
     const publicBaseUrl = resolvePublicBaseUrl(req.headers);
     const sessionId = `sess_live_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
     let liveSession: Session | null = null;
+    let sentReady = false;
     let isClosing = false;
     let stopping = false;
     let currentCameraEnabled = false;
@@ -3208,6 +3207,16 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
       emitToClient({ type: "error", message: "Live session reached maximum 28-minute limit. Reconnect anytime." });
       void cleanup().then(() => ws.close(1000, "Session time limit"));
     }, MAX_SESSION_MS);
+
+    const failSetup = (err: unknown) => {
+      if (isClosing || stopping) return;
+      console.warn("[live-companion] Setup failed:", err instanceof Error ? err.message : String(err));
+      emitToClient({ type: "error", message: "Talk live couldn’t connect. Please try again in a moment." });
+      void cleanup().then(() => {
+        // After ready, iOS treats an error as a status update and waits for closed.
+        if (sentReady) emitToClient({ type: "closed", code: 1011, reason: "Live session closed" });
+      });
+    };
 
     const startUpstreamSession = async (startOpts: {
       voiceName?: string;
@@ -3331,18 +3340,29 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
       });
 
       const connectLiveUpstream = async (useVertexFallback: boolean): Promise<void> => {
+        if (isClosing || stopping) return;
         const {
           ai,
           model: activeLiveModel,
           supportsThinkingLevel,
           supportsProactiveVideo,
           vertexai: usingVertex,
-        } = createLiveGenAIClient(useVertexFallback);
+        } = createClient(useVertexFallback);
         const attachScheduling = shouldAttachToolScheduling(activeLiveModel, supportsThinkingLevel, thinkingLevel);
         const enableProactiveVideo = Boolean(currentCameraEnabled && supportsProactiveVideo);
         let setupDone = false;
+        let setupCloseCode = 0;
         let receivedAnyModelAudio = false;
         let lastCachedTokens = 0;
+
+        const tryVertexFallback = (code: number, reason: string) => {
+          if (isClosing || stopping || usingVertex || receivedAnyModelAudio) return false;
+          if (![1006, 1008, 1011].includes(code) && !/quota|exceeded|not found/i.test(reason)) return false;
+          console.log(`[live-companion] Developer API ${activeLiveModel} unavailable. Trying Vertex AI.`);
+          liveSession = null;
+          void connectLiveUpstream(true).catch(failSetup);
+          return true;
+        };
 
         emitAdkEvent(createEvent({
           author: "live_companion",
@@ -3350,7 +3370,7 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
           content: {
             role: "model",
             parts: [{
-              text: `Starting ${activeLiveModel} (${voiceName}, ${usingVertex ? "Vertex AI" : "Gemini 4 Live v1beta"}${enableProactiveVideo ? ", Proactive Video" : ""}, ${unifiedCalendarEvents.length} calendar events from ${connectedCalendarSources.join(" + ")})`,
+              text: `Starting ${activeLiveModel} (${voiceName}, ${usingVertex ? "Vertex AI" : "Developer API v1beta"}${enableProactiveVideo ? ", Proactive Video" : ""}, ${unifiedCalendarEvents.length} calendar events from ${connectedCalendarSources.join(" + ")})`,
             }],
           },
           actions: createEventActions({
@@ -3395,14 +3415,15 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
           config: {
             responseModalities: [Modality.AUDIO],
             speechConfig: {
+              languageCode: DEFAULT_LIVE_LANGUAGE,
               voiceConfig: {
                 prebuiltVoiceConfig: { voiceName },
               },
             },
             ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: mapThinkingLevelEnum(thinkingLevel) } } : {}),
             ...(enableProactiveVideo ? { proactivity: { proactiveVideo: true } } : {}),
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
+            inputAudioTranscription: { languageCodes: [DEFAULT_LIVE_LANGUAGE] },
+            outputAudioTranscription: { languageCodes: [DEFAULT_LIVE_LANGUAGE] },
             contextWindowCompression: {
               slidingWindow: {},
             },
@@ -3425,6 +3446,7 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
 
               if (msg.setupComplete && !setupDone) {
                 setupDone = true;
+                sentReady = true;
                 emitToClient({
                   type: "ready",
                   sessionId,
@@ -3539,46 +3561,34 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
             },
             onerror: (err: any) => {
               console.warn(`[live-companion] Upstream ${activeLiveModel} error:`, err?.message || err);
-              emitToClient({ type: "error", message: err?.message || "Gemini Live stream error" });
+              if (!setupDone) {
+                setupCloseCode = 1006;
+                return;
+              }
+              emitToClient({ type: "error", message: "Talk live lost its connection." });
             },
             onclose: (evt: any) => {
               const code = Number(evt?.code ?? 0);
               const reason = String(evt?.reason || "");
-              if (!isClosing) {
-                console.warn(`[live-companion] Upstream ${activeLiveModel} closed (code=${code}, reason=${reason.slice(0, 140)})`);
-                // Automatic graceful fallback: if Gemini 4 Live on Developer API hits quota/1011 or 1008 before producing audio,
-                // seamlessly switch to paid Vertex AI (gemini-4-live) so Live Voice NEVER drops on the user!
-                const canFallbackToVertex = !stopping && !usingVertex
-                  && !useVertexFallback
-                  && !receivedAnyModelAudio
-                  && (code === 1011 || code === 1008 || code === 1006 || /quota|exceeded|not found/i.test(reason));
-                if (canFallbackToVertex) {
-                  console.log("[live-companion] Falling back from Developer API gemini-4-live to Vertex AI gemini-4-live...");
-                  liveSession = null;
-                  void connectLiveUpstream(true).catch((fbErr: any) => {
-                    emitToClient({ type: "error", message: fbErr?.message || reason || "Live fallback failed" });
-                    void cleanup();
-                  });
-                  return;
-                }
-                if (!setupDone) {
-                  emitToClient({
-                    type: "error",
-                    message: reason || `Upstream Live session closed during setup (code ${code || "unknown"})`,
-                  });
-                }
-                void cleanup().then(() => {
-                  if (setupDone) emitToClient({
-                    type: "closed",
-                    code,
-                    reason: reason || "Upstream Live session closed",
-                  });
-                });
+              if (isClosing) return;
+              console.warn(`[live-companion] Upstream ${activeLiveModel} closed (code=${code}, reason=${reason.slice(0, 140)})`);
+              // The SDK also rejects connect() before setup completes. Only its rejection
+              // should trigger a retry or notify iOS, which disconnects on the first error.
+              if (!setupDone) {
+                setupCloseCode = code;
+                return;
               }
+              if (tryVertexFallback(code, reason)) return;
+              void cleanup().then(() => {
+                emitToClient({ type: "closed", code, reason: "Live session closed" });
+              });
             },
           },
+        }).catch((err: unknown) => {
+          if (!tryVertexFallback(setupCloseCode, String(err))) throw err;
         });
 
+        if (!session) return;
         if (isClosing || stopping) session.close();
         else liveSession = session;
       };
@@ -3622,9 +3632,7 @@ export function attachLiveCompanionWebSocket(server: HttpServer, store: DataStor
           deviceReminders: msg.deviceReminders,
           deviceReminderLists: msg.deviceReminderLists,
           defaultReminderListName: msg.defaultReminderListName,
-        }).catch((err: any) => {
-          emitToClient({ type: "error", message: err?.message || "Failed to connect to Gemini 4 Live" });
-        });
+        }).catch(failSetup);
         return;
       }
 
@@ -4238,8 +4246,20 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(sheetCalls.length, 1);
     assert.equal(sheetCalls[0].freshDataQuery, "Top 10 2026 EV SUVs with range and MSRP");
 
-    // Verify Gemini 4 Live protocol rules (v1beta Developer API resolution + scheduling guard for LOW/MEDIUM/HIGH)
-    const devCfg = resolveLiveClientConfig({ GEMINI_API_KEY: "AIza-test", GEMINI_LIVE_PREFER_API_KEY: "true" } as any);
+    // Production uses regional Vertex even when a key is present for other APIs.
+    const vertexEnv = {
+      GOOGLE_GENAI_USE_VERTEXAI: "true", GOOGLE_CLOUD_PROJECT: "test-project",
+      GOOGLE_CLOUD_LOCATION: "global", GEMINI_API_KEY: "test-key",
+    };
+    const vertexCfg = resolveLiveClientConfig(vertexEnv);
+    assert.equal(vertexCfg.vertexai, true);
+    assert.equal(vertexCfg.location, "us-central1");
+    assert.equal(vertexCfg.model, "gemini-3.8-live");
+    assert.equal(vertexCfg.supportsThinkingLevel, false);
+    assert.equal(resolveLiveClientConfig({ ...vertexEnv, GEMINI_LIVE_MODEL: "custom-primary" }).model, "custom-primary");
+
+    const devEnv = { ...vertexEnv, GEMINI_LIVE_PREFER_API_KEY: "true" };
+    const devCfg = resolveLiveClientConfig(devEnv);
     assert.equal(devCfg.vertexai, false);
     assert.equal(devCfg.model, "gemini-4-live");
     assert.equal(devCfg.supportsThinkingLevel, true);
@@ -4248,6 +4268,56 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(shouldAttachToolScheduling("gemini-4-live", true, "MEDIUM"), false);
     assert.equal(shouldAttachToolScheduling("gemini-4-live", true, "MINIMAL"), true, "gemini-4-live MINIMAL fast mode supports scheduling");
     assert.equal(shouldAttachToolScheduling("gemini-3.8-live", false, "LOW"), true);
+    assert.deepEqual(resolveLiveClientConfig({ ...devEnv, GEMINI_LIVE_MODEL: "gemini-4-live" }, true), vertexCfg);
+    assert.equal(resolveLiveClientConfig({ ...devEnv, GEMINI_LIVE_VERTEX_FALLBACK_MODEL: "custom-backup" }, true).model, "custom-backup");
+
+    // A rejected SDK setup can call onerror and onclose before rejecting connect().
+    // iOS disconnects on any setup error, even if the next frame would be ready.
+    const { createServer } = await import("node:http");
+    const { EventEmitter } = await import("node:events");
+    for (const backupSucceeds of [true, false]) {
+      const attempts: string[] = [];
+      const languages: (string | undefined)[] = [];
+      const frames: { type: string; model?: string; message?: string }[] = [];
+      const bridge = attachLiveCompanionWebSocket(createServer(), new InMemoryStore(), fallback => {
+        const cfg = resolveLiveClientConfig(devEnv, fallback);
+        const ai = new GoogleGenAI({ vertexai: false, apiKey: "test-key" });
+        ai.live.connect = async ({ model, config, callbacks }) => {
+          attempts.push(model);
+          languages.push(config?.speechConfig?.languageCode);
+          assert.deepEqual(config?.inputAudioTranscription?.languageCodes, ["en-US"]);
+          assert.deepEqual(config?.outputAudioTranscription?.languageCodes, ["en-US"]);
+          assert.match(JSON.stringify(config?.systemInstruction), /Even if the entire question is in another language, answer it in English/);
+          if (fallback && backupSucceeds) {
+            assert.equal(config?.thinkingConfig, undefined);
+            callbacks.onmessage({ setupComplete: {} } as LiveServerMessage);
+            return { close() {} } as Session;
+          }
+          const reason = "Publisher model projects/test-project/locations/us-central1 was not found";
+          callbacks.onerror?.({ message: reason });
+          callbacks.onclose?.({ code: 1008, reason });
+          throw new Error(reason);
+        };
+        return { ...cfg, ai };
+      });
+      const socket = Object.assign(new EventEmitter(), {
+        readyState: WebSocket.OPEN,
+        send: (data: string) => frames.push(JSON.parse(data)),
+      });
+      try {
+        bridge.emit("connection", socket, { headers: { host: "localhost" } }, { userId: "test" });
+        socket.emit("message", Buffer.from(JSON.stringify({ type: "start", voiceName: "Aoede", thinkingLevel: "LOW" })), false);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(attempts, ["gemini-4-live", "gemini-3.8-live"]);
+        assert.deepEqual(languages, ["en-US", "en-US"]);
+        assert.deepEqual(frames.map(f => f.type), [backupSucceeds ? "ready" : "error"]);
+        if (backupSucceeds) assert.equal(frames[0].model, "gemini-3.8-live");
+        else assert.doesNotMatch(frames[0].message || "", /Publisher model|projects\//);
+      } finally {
+        socket.emit("close");
+        bridge.close();
+      }
+    }
 
     // Verify refine_google_slides, refine_google_sheet, and refine_white_paper Live tools
     await store.upsertWhitePaperReport({
