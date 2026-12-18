@@ -326,7 +326,7 @@ struct ProjectConversationView: View {
     private func request(_ prompt: String) -> ProjectTurn.Result {
         let request = ProjectFormat(prompt)
         let words = request.words
-        guard let target = request.target else { return .matches(localPassages(Set(words))) }
+        guard let target = request.target else { return .matches(localPassages(prompt)) }
         guard target == .slides else { return .format(target) }
         let report = model.googleSlidesReport(for: item)
         let editingDeck = request.isRevision || (words.contains("slide") && ProjectDeckDraft.requestedCount(words) == nil)
@@ -343,9 +343,8 @@ struct ProjectConversationView: View {
     }
 
     @inline(never)
-    private func localPassages(_ words: Set<String>) -> String {
-        let ignored: Set<String> = ["what", "where", "which", "from", "about", "this", "these", "that", "have", "does", "project", "with", "show", "your", "tell", "give", "findings", "summary", "summarize", "sources"]
-        let keywords = words.subtracting(ignored).filter { $0.count > 3 }
+    private func localPassages(_ prompt: String) -> String {
+        let keywords = ProjectPassageSearch.keywords(in: prompt)
         let report = model.whitePaperReport(for: item)
         var search = ProjectPassageSearch(keywords: keywords)
         search.include(report?.abstract ?? item.condensedAnswer ?? "", source: "Brief")
