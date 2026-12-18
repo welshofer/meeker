@@ -786,7 +786,7 @@ struct MeekerCoreTests {
         #expect(!empty.markdownBody.isEmpty)
     }
 
-    @Test("SharedStore recovers cleanly from corrupt disk JSON while preserving Keychain tokens")
+    @Test("SharedStore quarantines corrupt disk JSON as read-only while preserving Keychain tokens")
     func sharedStoreCorruptJSONRecovery() throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-corrupt-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -796,20 +796,26 @@ struct MeekerCoreTests {
         backend.write("saved-id-token", account: TokenAccount.firebaseIdToken)
         backend.write("saved-g-refresh", account: TokenAccount.googleRefreshToken)
 
+        let corruptBytes = Data("{corrupted-truncated-json".utf8)
         let stateURL = tmpDir.appendingPathComponent("meeker-state-v1.json")
-        try Data("{corrupted-truncated-json".utf8).write(to: stateURL)
+        try corruptBytes.write(to: stateURL)
 
         let store = SharedStore(directoryURL: tmpDir, tokenStore: backend)
         let recovered = store.load()
+        #expect(recovered.isReadOnlySnapshot)
+        #expect(recovered.isCorruptSnapshot)
         #expect(recovered.sessions.isEmpty)
-        #expect(recovered.cloudSettings.firebaseIdToken == "saved-id-token")
-        #expect(recovered.cloudSettings.googleRefreshToken == "saved-g-refresh")
+        #expect(backend.read(account: TokenAccount.firebaseIdToken) == "saved-id-token")
+        #expect(backend.read(account: TokenAccount.googleRefreshToken) == "saved-g-refresh")
 
-        // Subsequent mutation heals the corrupt file on disk cleanly.
-        store.mutate { $0.sessions.append(MeekerSession(id: "healed", title: "Fresh", rawText: "Recovered cleanly")) }
-        let reloaded = SharedStore(directoryURL: tmpDir, tokenStore: backend).load()
-        #expect(reloaded.sessions.count == 1)
-        #expect(reloaded.sessions.first?.id == "healed")
+        // Subsequent mutation must refuse to overwrite the corrupt file on disk.
+        let attempted = store.mutate { $0.sessions.append(MeekerSession(id: "healed", title: "Fresh", rawText: "Should not overwrite")) }
+        #expect(attempted.isReadOnlySnapshot)
+        #expect(try Data(contentsOf: stateURL) == corruptBytes)
+        let quarantined = try FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("meeker-state-v1.corrupt-") && $0.pathExtension == "json" }
+        #expect(quarantined.count == 1)
+        #expect(try Data(contentsOf: try #require(quarantined.first)) == corruptBytes)
     }
 
     @Test("ResearchMarkdownHTMLConverter handles CJK, emoji, unclosed code fences, malformed pipe tables, and hyphen filenames")
@@ -1514,13 +1520,13 @@ struct MeekerCoreTests {
                 serverURL: "https://meeker-cloud.example.run.app/",
                 userId: "uid_123",
                 firebaseIdToken: "fb_tok",
-                googleAccessToken: "g_tok"
+                googleAccessToken: "ya29.valid-live-token"
             )
         )
         let wsReq = try client.makeLiveWebSocketRequest()
         #expect(wsReq.url?.absoluteString == "wss://meeker-cloud.example.run.app/ws/live")
         #expect(wsReq.value(forHTTPHeaderField: "Authorization") == "Bearer fb_tok")
-        #expect(wsReq.value(forHTTPHeaderField: "X-Meeker-Workspace-Token") == "g_tok")
+        #expect(wsReq.value(forHTTPHeaderField: "X-Meeker-Workspace-Token") == "ya29.valid-live-token")
         #expect(wsReq.value(forHTTPHeaderField: "X-Google-Access-Token") == nil)
         #expect(wsReq.value(forHTTPHeaderField: "X-Meeker-User-Id") == "uid_123")
     }
@@ -6363,5 +6369,803 @@ struct MeekerCoreTests {
         #expect(enrichedDefault.status == "running")
         let enrichDefaultBody = try parseJSON(V280StubProtocol.records[4].body)
         #expect(enrichDefaultBody["instructions"] == nil)
+    }
+
+    // MARK: - Lift-Up 2.1.0 Security, Reliability, Usability & Functionality Tests
+
+    @Test("SEC-1: ResearchMarkdownHTMLConverter sanitizes active SVGs, validates data URI mimeTypes, and emits strict CSP")
+    func liftUpSec1SVGSanitizationMimeTypeAndCSP() {
+        let hostileSVG = """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60">
+          <script>alert(1)</script>
+          <scr<script>x</script>ipt>alert(2)</scr</script>ipt>
+          <foreignObject width="100" height="50"><body xmlns="http://www.w3.org/1999/xhtml"><img src="x" onerror="alert(3)"/></body></foreignObject>
+          <iframe src="https://evil.example"></iframe>
+          <object data="https://evil.example/a"></object>
+          <embed src="https://evil.example/b"/>
+          <rect onload="fetch('https://evil.example')" onclick='alert(4)' onmouseover=alert(5) width="100" height="40" fill="url(#safeGrad)"/>
+          <a xlink:href="javascript:alert(6)"><text>click</text></a>
+          <a href="&#106;avascript:alert(7)"><text>enc</text></a>
+          <image href="https://evil.example/pixel.png" width="10" height="10"/>
+          <image href="data:text/html,<script>alert(8)</script>"/>
+          <use href="#safeGrad"/>
+          <image href="data:image/png;base64,iVBORw0="/>
+        </svg>
+        """
+        let cleanSVG = ResearchMarkdownHTMLConverter.sanitizeSVG(hostileSVG)
+        #expect(!cleanSVG.lowercased().contains("<script"))
+        #expect(!cleanSVG.lowercased().contains("<foreignobject"))
+        #expect(!cleanSVG.lowercased().contains("<iframe"))
+        #expect(!cleanSVG.lowercased().contains("<object"))
+        #expect(!cleanSVG.lowercased().contains("<embed"))
+        #expect(!cleanSVG.lowercased().contains("onload="))
+        #expect(!cleanSVG.lowercased().contains("onclick="))
+        #expect(!cleanSVG.lowercased().contains("onmouseover="))
+        #expect(!cleanSVG.lowercased().contains("javascript:"))
+        #expect(!cleanSVG.lowercased().contains("https://evil.example"))
+        #expect(!cleanSVG.lowercased().contains("data:text/html"))
+        #expect(cleanSVG.contains("xmlns=\"http://www.w3.org/2000/svg\""))
+        #expect(cleanSVG.contains("fill=\"url(#safeGrad)\""))
+        #expect(cleanSVG.contains("href=\"#safeGrad\""))
+        #expect(cleanSVG.contains("href=\"data:image/png;base64,iVBORw0=\""))
+
+        let report = WhitePaperReport(
+            id: "wp_sec1",
+            actionItemId: "act_sec1",
+            query: "Security check",
+            title: "Security Check",
+            abstract: "Abstract",
+            markdown: """
+            ## Figures
+
+            ![Chart](assets/chart.svg)
+
+            ![Bad Mime](assets/bad.png)
+
+            ![Good Mime](assets/good.png)
+            """,
+            sources: [],
+            assets: [
+                WhitePaperAsset(id: "cover", kind: .cover, title: "Cover", caption: "Cover", fileName: "cover.png", mimeType: "image/png"),
+                WhitePaperAsset(id: "fig1", kind: .chart, figureNumber: 1, title: "Chart", caption: "Chart", fileName: "chart.svg", mimeType: "image/svg+xml"),
+                WhitePaperAsset(id: "fig2", kind: .photo, figureNumber: 2, title: "Bad", caption: "Bad", fileName: "bad.png", mimeType: "image/png"),
+                WhitePaperAsset(id: "fig3", kind: .photo, figureNumber: 3, title: "Good", caption: "Good", fileName: "good.png", mimeType: "image/png"),
+            ],
+            style: .consulting,
+            status: .completed,
+            stageLabel: "Ready",
+            progressPercent: 100,
+            wordCount: 50,
+            estimatedReadMinutes: 1
+        )
+
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47])
+        let html = ResearchMarkdownHTMLConverter.buildWhitePaperPrintableHTML(
+            report: report,
+            assetsByFileName: [
+                "cover.png": WhitePaperAssetPayload(mimeType: #"image/png" onerror="alert(9)"#, data: pngBytes),
+                "chart.svg": WhitePaperAssetPayload(mimeType: "image/svg+xml; charset=utf-8", data: Data(hostileSVG.utf8)),
+                "bad.png": WhitePaperAssetPayload(mimeType: #"image/png" onerror="alert(10)"#, data: pngBytes),
+                "good.png": WhitePaperAssetPayload(mimeType: "IMAGE/PNG; charset=binary", data: pngBytes),
+            ]
+        )
+
+        #expect(html.contains(#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';" />"#))
+        #expect(!html.contains("<script"))
+        #expect(!html.contains("onerror="))
+        #expect(!html.contains("onload="))
+        #expect(!html.contains("<div class=\"cover-hero-wrap\">"))
+        #expect(!html.contains("<img class=\"cover-hero\""))
+        #expect(html.contains("<div class=\"svg-frame\"><svg"))
+        #expect(html.contains("data:image/png;base64,\(pngBytes.base64EncodedString())"))
+
+        let briefHTML = ResearchMarkdownHTMLConverter.buildPrintableHTML(
+            title: "Brief",
+            condensed: "Summary",
+            detailed: "Body",
+            sources: nil
+        )
+        #expect(briefHTML.contains("Content-Security-Policy"))
+    }
+
+    @Test("USE-3: ResearchMarkdownHTMLConverter preserves link hrefs, handles nested 4-backtick fences, and renders H5/H6")
+    func liftUpUse3LinkHrefNestedFencesAndH5H6() {
+        let inline1 = ResearchMarkdownHTMLConverter.renderInline(
+            "See [Python init](https://docs.python.org/3/reference/datamodel.html#object.__init__) and [ref](https://example.com/v1/[2]/a*b*c/~~old~~) [1]."
+        )
+        #expect(inline1.contains(#"href="https://docs.python.org/3/reference/datamodel.html#object.__init__""#))
+        #expect(!inline1.contains("object.<strong>init</strong>"))
+        #expect(inline1.contains(#"href="https://example.com/v1/[2]/a*b*c/~~old~~""#))
+        #expect(inline1.contains(#"<sup class="cite">[1]</sup>"#))
+
+        let inlineLabelFormatting = ResearchMarkdownHTMLConverter.renderInline(
+            "[**Bold** and `__init__`](https://docs.python.org/3/reference/datamodel.html#object.__init__)"
+        )
+        #expect(inlineLabelFormatting == #"<a href="https://docs.python.org/3/reference/datamodel.html#object.__init__"><strong>Bold</strong> and <code>__init__</code></a>"#)
+
+        let md = """
+        ##### Appendix Note
+
+        ###### Fine Print
+
+        ````markdown
+        ```swift
+        let x = 42
+        ```
+        ````
+
+        After fence.
+        """
+        let rendered = ResearchMarkdownHTMLConverter.renderMarkdownBlocks(md)
+        #expect(rendered.contains("<h5>Appendix Note</h5>"))
+        #expect(rendered.contains("<h6>Fine Print</h6>"))
+        let preCount = rendered.components(separatedBy: "<pre><code>").count - 1
+        #expect(preCount == 1)
+        #expect(rendered.contains("<pre><code>```swift\nlet x = 42\n```</code></pre>"))
+        #expect(rendered.contains("<p>After fence.</p>"))
+    }
+
+    @Test("SEC-5: MeekerAPIClient enforces HTTPS/WSS for remote URLs, allows loopback HTTP, and sanitizes Workspace tokens")
+    func liftUpSec5HTTPSEnforcementAndTokenSanitization() async throws {
+        // Remote cleartext HTTP and non-HTTP schemes must be rejected.
+        for badURL in [
+            "http://api.example.com",
+            "http://localhost.evil.com:8080",
+            "ws://api.example.com",
+            "ftp://example.com",
+            "",
+        ] {
+            let client = MeekerAPIClient(
+                settings: CloudSettings(serverURL: badURL, firebaseIdToken: "secret_jwt", googleAccessToken: "ya29.valid-secret-token")
+            )
+            await #expect(throws: MeekerAPIError.self) {
+                _ = try await client.fetchConfig()
+            }
+            #expect(throws: MeekerAPIError.self) {
+                _ = try client.makeLiveWebSocketRequest()
+            }
+        }
+
+        // Loopback cleartext URLs remain allowed for local dev.
+        for localURL in ["http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"] {
+            let client = MeekerAPIClient(settings: CloudSettings(serverURL: localURL, firebaseIdToken: "tok"))
+            let wsReq = try client.makeLiveWebSocketRequest()
+            #expect(wsReq.url?.scheme == "ws")
+        }
+
+        // Placeholder ("sandbox") and short tokens must be omitted from headers and all 6 Workspace POST payloads.
+        final class Sec5StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var headers: [[String: String]] = []
+            nonisolated(unsafe) static var bodies: [String] = []
+
+            static func reset() {
+                lock.lock()
+                defer { lock.unlock() }
+                headers = []
+                bodies = []
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let url = request.url!
+                var bodyData = request.httpBody ?? Data()
+                if bodyData.isEmpty, let stream = request.httpBodyStream {
+                    stream.open()
+                    let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+                    defer { buf.deallocate(); stream.close() }
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(buf, maxLength: 4096)
+                        if read > 0 { bodyData.append(buf, count: read) } else { break }
+                    }
+                }
+                Self.lock.lock()
+                Self.headers.append(request.allHTTPHeaderFields ?? [:])
+                Self.bodies.append(String(data: bodyData, encoding: .utf8) ?? "")
+                Self.lock.unlock()
+
+                let sampleReport = WhitePaperReport(
+                    id: "wp_1",
+                    userId: "u1",
+                    actionItemId: "act_1",
+                    query: "Q",
+                    title: "T",
+                    abstract: "A",
+                    markdown: "M",
+                    sources: [],
+                    assets: [],
+                    style: .editorial,
+                    status: .completed,
+                    stageLabel: "Ready",
+                    progressPercent: 100,
+                    wordCount: 10,
+                    estimatedReadMinutes: 1
+                )
+                let sampleItem = ActionItem(
+                    id: "act_1",
+                    userId: "u1",
+                    sessionId: "s1",
+                    kind: .searchQuery,
+                    title: "Q",
+                    status: .completed
+                )
+                let enc = JSONEncoder()
+                let payloadData: Data
+                if url.path.hasSuffix("/google-doc") {
+                    struct DocEnv: Encodable {
+                        let ok = true
+                        let report: WhitePaperReport
+                        let googleDocId = "doc1"
+                        let googleDocUrl = "https://docs.google.com/document/d/doc1"
+                    }
+                    payloadData = (try? enc.encode(DocEnv(report: sampleReport))) ?? Data()
+                } else if url.path == "/api/research/google-sheet" {
+                    struct SheetEnv: Encodable {
+                        let item: ActionItem
+                        let report: WhitePaperReport
+                    }
+                    payloadData = (try? enc.encode(SheetEnv(item: sampleItem, report: sampleReport))) ?? Data()
+                } else {
+                    struct ReportEnv: Encodable { let report: WhitePaperReport }
+                    payloadData = (try? enc.encode(ReportEnv(report: sampleReport))) ?? Data()
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: payloadData)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        Sec5StubProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [Sec5StubProtocol.self]
+        let sandboxClient = MeekerAPIClient(
+            settings: CloudSettings(
+                serverURL: "https://meeker.example.run.app",
+                userId: "u1",
+                firebaseIdToken: "fb_tok",
+                googleAccessToken: "sandbox"
+            ),
+            session: URLSession(configuration: cfg)
+        )
+        let wsSandbox = try sandboxClient.makeLiveWebSocketRequest()
+        #expect(wsSandbox.value(forHTTPHeaderField: "X-Meeker-Workspace-Token") == nil)
+
+        _ = try await sandboxClient.exportWhitePaperToGoogleDocs(reportId: "wp_1")
+        _ = try await sandboxClient.startWhitePaperGoogleSlides(reportId: "wp_1")
+        _ = try await sandboxClient.startWhitePaperGoogleSheet(reportId: "wp_1")
+        _ = try await sandboxClient.startStandaloneGoogleSheet(query: "EV sales")
+        _ = try await sandboxClient.refineWhitePaperGoogleSlides(reportId: "wp_1", instructions: "tighten")
+        _ = try await sandboxClient.refineWhitePaperGoogleSheet(reportId: "wp_1", instructions: "add totals")
+
+        #expect(Sec5StubProtocol.headers.count == 6)
+        for hdrs in Sec5StubProtocol.headers {
+            #expect(hdrs["X-Meeker-Workspace-Token"] == nil)
+        }
+        for rawBody in Sec5StubProtocol.bodies {
+            let obj = try #require(try JSONSerialization.jsonObject(with: Data(rawBody.utf8)) as? [String: Any])
+            #expect(obj["accessToken"] == nil)
+        }
+
+        // Valid OAuth token (>= 10 chars, non-sandbox) IS forwarded on headers and Workspace JSON payloads.
+        Sec5StubProtocol.reset()
+        let validClient = MeekerAPIClient(
+            settings: CloudSettings(
+                serverURL: "https://meeker.example.run.app",
+                userId: "u1",
+                firebaseIdToken: "fb_tok",
+                googleAccessToken: "ya29.valid-oauth-token"
+            ),
+            session: URLSession(configuration: cfg)
+        )
+        _ = try await validClient.exportWhitePaperToGoogleDocs(reportId: "wp_1")
+        #expect(Sec5StubProtocol.headers.first?["X-Meeker-Workspace-Token"] == "ya29.valid-oauth-token")
+        let validBody = try #require(try JSONSerialization.jsonObject(with: Data((Sec5StubProtocol.bodies.first ?? "").utf8)) as? [String: Any])
+        #expect(validBody["accessToken"] as? String == "ya29.valid-oauth-token")
+    }
+
+    @Test("REL-4: MeekerAPIClient cancels retry backoff cleanly, retries binary GETs with 429 handling, and streams video with range integrity")
+    func liftUpRel4RetryCancellationBinaryGetsAndStreamingVideo() async throws {
+        // 1. Cancelled GET retry aborts during backoff with CancellationError without issuing attempt #2.
+        final class CancelBackoffStubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var requestCount = 0
+
+            static func reset() {
+                lock.lock(); defer { lock.unlock() }
+                requestCount = 0
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.lock.lock()
+                Self.requestCount += 1
+                Self.lock.unlock()
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(#"{"error":"transient"}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        CancelBackoffStubProtocol.reset()
+        let cancelCfg = URLSessionConfiguration.ephemeral
+        cancelCfg.protocolClasses = [CancelBackoffStubProtocol.self]
+        let slowRetryClient = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok"),
+            session: URLSession(configuration: cancelCfg),
+            maxGetRetries: 3,
+            baseRetryDelayNanos: 5_000_000_000 // 5s backoff so cancellation happens during sleep
+        )
+
+        let fetchTask = Task {
+            try await slowRetryClient.fetchConfig()
+        }
+        // Wait briefly for request 1 to hit the stub and enter retry backoff sleep.
+        for _ in 0..<40 {
+            if CancelBackoffStubProtocol.requestCount >= 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(CancelBackoffStubProtocol.requestCount == 1)
+        fetchTask.cancel()
+        do {
+            _ = try await fetchTask.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected!
+        } catch {
+            Issue.record("Expected CancellationError, got \(error)")
+        }
+        #expect(CancelBackoffStubProtocol.requestCount == 1)
+
+        // 2. All 5 binary GET endpoints retry 503, surface 429 .rateLimited, and sanitize Content-Disposition filenames.
+        final class BinaryRetryStubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var force429 = false
+            nonisolated(unsafe) static var attemptsByPath: [String: Int] = [:]
+
+            static func reset(force429: Bool) {
+                lock.lock(); defer { lock.unlock() }
+                self.force429 = force429
+                self.attemptsByPath = [:]
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let url = request.url!
+                Self.lock.lock()
+                let is429 = Self.force429
+                let attempt = (Self.attemptsByPath[url.path] ?? 0) + 1
+                Self.attemptsByPath[url.path] = attempt
+                Self.lock.unlock()
+
+                if is429 {
+                    let resp = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "42", "Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data(#"{"error":"Slow down"}"#.utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                if attempt == 1 {
+                    let resp = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data(#"{"error":"Try again"}"#.utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                var headers: [String: String] = ["Content-Type": "application/octet-stream"]
+                if url.path.hasSuffix("/audio/download") {
+                    headers["Content-Type"] = "audio/mp4"
+                    headers["Content-Disposition"] = #"attachment; filename="../../dir\audio-track.m4a""#
+                } else if url.path.hasSuffix("/infographic/image") {
+                    headers["Content-Type"] = "image/png; charset=binary"
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data([0x01, 0x02, 0x03, 0x04]))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        let binCfg = URLSessionConfiguration.ephemeral
+        binCfg.protocolClasses = [BinaryRetryStubProtocol.self]
+        let binClient = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok"),
+            session: URLSession(configuration: binCfg),
+            maxGetRetries: 2,
+            baseRetryDelayNanos: 0
+        )
+
+        BinaryRetryStubProtocol.reset(force429: false)
+        let asset = try await binClient.fetchWhitePaperAssetData(reportId: "r1", assetId: "a1")
+        #expect(asset.data == Data([0x01, 0x02, 0x03, 0x04]))
+        let zip = try await binClient.downloadWhitePaperBundleZip(reportId: "r1", style: .editorial)
+        #expect(zip.count == 4)
+        let info = try await binClient.fetchWhitePaperInfographicImage(reportId: "r1")
+        #expect(info.mimeType == "image/png")
+        let thumb = try await binClient.fetchWhitePaperVideoThumbnail(reportId: "r1")
+        #expect(thumb.count == 4)
+        let audio = try await binClient.downloadWhitePaperFullAudio(reportId: "r1")
+        #expect(audio.data.count == 4)
+        #expect(!audio.fileName.contains("/"))
+        #expect(!audio.fileName.contains("\\"))
+        #expect(!audio.fileName.contains(".."))
+        #expect(!audio.fileName.contains("\r"))
+        #expect(!audio.fileName.contains("\n"))
+        #expect(audio.fileName == "audio-track.m4a")
+
+        BinaryRetryStubProtocol.reset(force429: true)
+        do {
+            _ = try await binClient.fetchWhitePaperAssetData(reportId: "r1", assetId: "a1")
+            Issue.record("Expected rateLimited error")
+        } catch let MeekerAPIError.rateLimited(retryAfterSeconds: secs, message: _) {
+            #expect(secs == 42)
+        }
+        do {
+            _ = try await binClient.downloadWhitePaperBundleZip(reportId: "r1", style: .editorial)
+            Issue.record("Expected rateLimited error")
+        } catch let MeekerAPIError.rateLimited(retryAfterSeconds: secs, message: _) {
+            #expect(secs == 42)
+        }
+        do {
+            _ = try await binClient.downloadWhitePaperFullAudio(reportId: "r1")
+            Issue.record("Expected rateLimited error")
+        } catch let MeekerAPIError.rateLimited(retryAfterSeconds: secs, message: _) {
+            #expect(secs == 42)
+        }
+
+        // Filename traversal & control-char sanitization edge cases.
+        #expect(MeekerAPIClient.parseContentDispositionFilename(#"attachment; filename="../../..""#, defaultName: "fallback.mp4") == "fallback.mp4")
+        #expect(MeekerAPIClient.parseContentDispositionFilename(#"attachment; filename="../../secret/video.mp4""#, defaultName: "fallback.mp4") == "video.mp4")
+        #expect(MeekerAPIClient.parseContentDispositionFilename("attachment; filename=\"../../dir\\bad\r\nname.m4a\"", defaultName: "fallback.m4a") == "badname.m4a")
+
+        // 3. Streaming downloadWhitePaperVideoToFile: sends If-Range, retries transient chunk 503, and throws on stalled Content-Range.
+        final class VideoStreamStubProtocol: URLProtocol, @unchecked Sendable {
+            enum Mode { case retryChunk2, stalledChunk2 }
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var mode: Mode = .retryChunk2
+            nonisolated(unsafe) static var chunk2Attempts = 0
+            nonisolated(unsafe) static var observedIfRanges: [String] = []
+            nonisolated(unsafe) static var fullPayload = Data()
+
+            static func configure(mode: Mode, payload: Data) {
+                lock.lock(); defer { lock.unlock() }
+                self.mode = mode
+                self.chunk2Attempts = 0
+                self.observedIfRanges = []
+                self.fullPayload = payload
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let url = request.url!
+                let range = request.value(forHTTPHeaderField: "Range") ?? ""
+                let ifRange = request.value(forHTTPHeaderField: "If-Range")
+
+                Self.lock.lock()
+                let currentMode = Self.mode
+                let payload = Self.fullPayload
+                if let ifRange { Self.observedIfRanges.append(ifRange) }
+                let isChunk2 = !range.hasPrefix("bytes=0-")
+                var attempt = 0
+                if isChunk2 {
+                    Self.chunk2Attempts += 1
+                    attempt = Self.chunk2Attempts
+                }
+                Self.lock.unlock()
+
+                let chunkSize = 8 * 1024 * 1024
+                if !isChunk2 {
+                    let end = min(chunkSize - 1, payload.count - 1)
+                    let headers = [
+                        "Content-Type": "video/mp4",
+                        "Content-Range": "bytes 0-\(end)/\(payload.count)",
+                        "ETag": "\"etag-video-v1\"",
+                        "Content-Disposition": #"attachment; filename="streamed.mp4""#,
+                    ]
+                    let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: headers)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: payload.subdata(in: 0..<(end + 1)))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                switch currentMode {
+                case .retryChunk2:
+                    if attempt == 1 {
+                        let resp = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                        client?.urlProtocol(self, didLoad: Data(#"{"error":"transient chunk error"}"#.utf8))
+                        client?.urlProtocolDidFinishLoading(self)
+                        return
+                    }
+                    let start = chunkSize
+                    let end = payload.count - 1
+                    let headers = [
+                        "Content-Type": "video/mp4",
+                        "Content-Range": "bytes \(start)-\(end)/\(payload.count)",
+                        "ETag": "\"etag-video-v1\"",
+                    ]
+                    let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: headers)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: payload.subdata(in: start..<(end + 1)))
+                    client?.urlProtocolDidFinishLoading(self)
+
+                case .stalledChunk2:
+                    // Return a stalled/repeated range bytes 0-100 instead of advancing past 8 MiB.
+                    let headers = [
+                        "Content-Type": "video/mp4",
+                        "Content-Range": "bytes 0-100/\(payload.count)",
+                        "ETag": "\"etag-video-v1\"",
+                    ]
+                    let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: headers)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: payload.subdata(in: 0..<101))
+                    client?.urlProtocolDidFinishLoading(self)
+                }
+            }
+
+            override func stopLoading() {}
+        }
+
+        let payloadSize = 8 * 1024 * 1024 + 512
+        let videoBytes = Data((0..<payloadSize).map { UInt8(($0 &* 17 &+ 3) & 0xFF) })
+        let videoCfg = URLSessionConfiguration.ephemeral
+        videoCfg.protocolClasses = [VideoStreamStubProtocol.self]
+        let videoClient = MeekerAPIClient(
+            settings: CloudSettings(serverURL: "https://meeker.example.run.app", firebaseIdToken: "tok"),
+            session: URLSession(configuration: videoCfg),
+            maxGetRetries: 2,
+            baseRetryDelayNanos: 0
+        )
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-vid-stream-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let destURL = tmpDir.appendingPathComponent("overview.mp4")
+
+        VideoStreamStubProtocol.configure(mode: .retryChunk2, payload: videoBytes)
+        let streamed = try await videoClient.downloadWhitePaperVideoToFile(reportId: "r_vid", destinationURL: destURL)
+        #expect(streamed.fileURL == destURL)
+        #expect(streamed.fileName == "streamed.mp4")
+        #expect(try Data(contentsOf: destURL) == videoBytes)
+        #expect(VideoStreamStubProtocol.observedIfRanges == ["\"etag-video-v1\"", "\"etag-video-v1\""])
+        #expect(VideoStreamStubProtocol.chunk2Attempts == 2)
+
+        // Stalled range MUST throw rather than silently returning truncated data.
+        let badDestURL = tmpDir.appendingPathComponent("stalled.mp4")
+        VideoStreamStubProtocol.configure(mode: .stalledChunk2, payload: videoBytes)
+        await #expect(throws: MeekerAPIError.self) {
+            _ = try await videoClient.downloadWhitePaperVideoToFile(reportId: "r_vid", destinationURL: badDestURL)
+        }
+        #expect(!FileManager.default.fileExists(atPath: badDestURL.path))
+    }
+
+    @Test("REL-3: Firebase token refresh exchanges refresh token, persists under account fence, and aborts on mid-flight switch")
+    func liftUpRel3FirebaseTokenRefreshAndAccountFence() async throws {
+        final class FirebaseRefreshStubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var requestCount = 0
+            nonisolated(unsafe) static var lastURL: String = ""
+            nonisolated(unsafe) static var lastBody: String = ""
+            nonisolated(unsafe) static var onRequest: (@Sendable () -> Void)?
+
+            static func reset(onRequest: (@Sendable () -> Void)? = nil) {
+                lock.lock(); defer { lock.unlock() }
+                self.requestCount = 0
+                self.lastURL = ""
+                self.lastBody = ""
+                self.onRequest = onRequest
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let url = request.url!
+                var bodyData = request.httpBody ?? Data()
+                if bodyData.isEmpty, let stream = request.httpBodyStream {
+                    stream.open()
+                    let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 1024)
+                    defer { buf.deallocate(); stream.close() }
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(buf, maxLength: 1024)
+                        if read > 0 { bodyData.append(buf, count: read) } else { break }
+                    }
+                }
+                Self.lock.lock()
+                Self.requestCount += 1
+                Self.lastURL = url.absoluteString
+                Self.lastBody = String(data: bodyData, encoding: .utf8) ?? ""
+                let hook = Self.onRequest
+                Self.lock.unlock()
+
+                hook?()
+
+                let json = #"{"id_token":"fresh_id_tok_999","refresh_token":"rotated_refresh_888","expires_in":"3600","user_id":"uid_alpha"}"#
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [FirebaseRefreshStubProtocol.self]
+        let session = URLSession(configuration: cfg)
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-rel3-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let backend = InMemoryTokenBackend()
+        let store = SharedStore(directoryURL: tmpDir, tokenStore: backend)
+
+        // 1. Expired Firebase ID token triggers securetoken refresh and persists updated token.
+        let expiredISO = DateFormatting.isoString(Date().addingTimeInterval(-600))
+        let seeded = store.mutate {
+            $0.cloudSettings = CloudSettings(
+                serverURL: "https://meeker.example.run.app",
+                userId: "uid_alpha",
+                firebaseIdToken: "expired_id_tok",
+                firebaseRefreshToken: "ref_tok_123+abc",
+                firebaseTokenExpiresAtISO: expiredISO,
+                firebaseWebApiKey: "AIzaFakeKey123",
+                sandboxMode: false
+            )
+        }
+        let accountKey = AccountSession.key(for: seeded.cloudSettings)
+
+        FirebaseRefreshStubProtocol.reset()
+        let result = try #require(
+            await MeekerAPIClient.clientWithFreshFirebaseToken(
+                store: store,
+                expectedAccountKey: accountKey,
+                session: session
+            )
+        )
+        #expect(result.refreshed == true)
+        #expect(result.client.settings.firebaseIdToken == "fresh_id_tok_999")
+        #expect(result.client.settings.firebaseRefreshToken == "rotated_refresh_888")
+        #expect(FirebaseRefreshStubProtocol.lastURL == "https://securetoken.googleapis.com/v1/token?key=AIzaFakeKey123")
+        #expect(FirebaseRefreshStubProtocol.lastBody == "grant_type=refresh_token&refresh_token=ref_tok_123%2Babc")
+
+        let persisted = store.load().cloudSettings
+        #expect(persisted.firebaseIdToken == "fresh_id_tok_999")
+        #expect(persisted.firebaseRefreshToken == "rotated_refresh_888")
+        #expect(!persisted.needsFirebaseTokenRefresh())
+
+        // 2. Subsequent call without forceRefresh skips network round-trip.
+        let cached = try #require(
+            await MeekerAPIClient.clientWithFreshFirebaseToken(
+                store: store,
+                expectedAccountKey: accountKey,
+                session: session
+            )
+        )
+        #expect(cached.refreshed == false)
+        #expect(FirebaseRefreshStubProtocol.requestCount == 1)
+
+        // 3. Mid-flight account switch prevents stale refreshed token from overwriting the new account.
+        FirebaseRefreshStubProtocol.reset {
+            store.mutate {
+                $0.cloudSettings = CloudSettings(
+                    serverURL: "https://meeker.example.run.app",
+                    userId: "uid_beta",
+                    firebaseIdToken: "beta_id_tok",
+                    firebaseRefreshToken: "beta_refresh",
+                    firebaseTokenExpiresAtISO: DateFormatting.isoString(Date().addingTimeInterval(3600)),
+                    firebaseWebApiKey: "AIzaFakeKey123",
+                    sandboxMode: false
+                )
+            }
+        }
+        let fenced = await MeekerAPIClient.clientWithFreshFirebaseToken(
+            store: store,
+            expectedAccountKey: accountKey,
+            forceRefresh: true,
+            session: session
+        )
+        #expect(fenced == nil)
+        #expect(store.load().cloudSettings.userId == "uid_beta")
+        #expect(store.load().cloudSettings.firebaseIdToken == "beta_id_tok")
+    }
+
+    @Test("FUNC-1: ReminderMatcher blocks stop-word false positives, missing-list fallback, and destructive ambiguity")
+    func liftUpFunc1ReminderMatcherSafetyAndPrecision() {
+        let items: [ReminderCandidate] = [
+            ReminderCandidate(id: "r1", title: "Prepare deck for board", listName: "Work", isCompleted: false, dueDate: "2026-12-20"),
+            ReminderCandidate(id: "r2", title: "Call Maya Monday", listName: "Personal", isCompleted: false, dueDate: "2026-12-18"),
+            ReminderCandidate(id: "r3", title: "Call Maya Friday", listName: "Personal", isCompleted: false, dueDate: "2026-12-22"),
+            ReminderCandidate(id: "r4", title: "Buy oat milk", listName: "Groceries", isCompleted: false, dueDate: "2026-12-18"),
+            ReminderCandidate(id: "r5", title: "Buy oat milk", listName: "Groceries", isCompleted: true, dueDate: "2026-12-10"),
+            ReminderCandidate(id: "r6", title: "Dentist", listName: "Personal", isCompleted: false, dueDate: nil),
+        ]
+
+        // 1. Stop-word-only overlap ("for") must NEVER match unrelated reminder.
+        #expect(ReminderMatcher.bestMatch(in: items, titleQuery: "buy milk for dinner", listName: "Work", preferIncomplete: true, strictness: .standard) == nil)
+        #expect(ReminderMatcher.bestMatch(in: [items[0]], titleQuery: "buy milk for dinner", listName: nil, preferIncomplete: true, strictness: .standard) == nil)
+        #expect(ReminderMatcher.bestMatch(in: [items[0]], titleQuery: "buy milk for dinner", listName: nil, preferIncomplete: true, strictness: .destructive) == nil)
+
+        // 2. Explicit missing listName must NEVER fall back to all lists.
+        #expect(ReminderMatcher.bestMatch(in: items, titleQuery: "Prepare deck for board", listName: "Costco", preferIncomplete: true, strictness: .standard) == nil)
+        #expect(ReminderMatcher.bestMatch(in: items, titleQuery: "Dentist", listName: "Costco", preferIncomplete: true, strictness: .destructive) == nil)
+
+        // 3. Today list scopes strictly to ReminderDay.isToday with no fallback when empty.
+        let todayMilk = ReminderMatcher.bestMatch(in: items, titleQuery: "oat milk", listName: "Today", preferIncomplete: true, strictness: .destructive, todayYMD: "2026-12-18")
+        #expect(todayMilk?.id == "r4")
+        #expect(ReminderMatcher.bestMatch(in: items, titleQuery: "Prepare deck for board", listName: "due today", preferIncomplete: true, strictness: .standard, todayYMD: "2026-12-18") == nil)
+        #expect(ReminderMatcher.bestMatch(in: [items[0]], titleQuery: "Prepare deck for board", listName: "today's", preferIncomplete: true, strictness: .standard, todayYMD: "2026-12-18") == nil)
+
+        // 4. Ambiguous substring matches return nil in destructive mode.
+        #expect(ReminderMatcher.bestMatch(in: items, titleQuery: "call maya", listName: "Personal", preferIncomplete: true, strictness: .destructive) == nil)
+
+        // 5. Exact match and unique substring work smoothly, and preferIncomplete picks open item.
+        #expect(ReminderMatcher.bestMatch(in: items, titleQuery: "dentist", listName: nil, preferIncomplete: true, strictness: .destructive)?.id == "r6")
+        #expect(ReminderMatcher.bestMatch(in: items, titleQuery: "Buy oat milk", listName: "Groceries", preferIncomplete: true, strictness: .destructive)?.id == "r4")
+        #expect(ReminderMatcher.bestMatch(in: items, titleQuery: "call maya monday", listName: "Personal", preferIncomplete: true, strictness: .destructive)?.id == "r2")
+
+        // 6. Token coverage thresholds: 2/2 tokens (1.0) matches destructive; 2/4 tokens (0.5) rejected.
+        #expect(ReminderMatcher.bestMatch(in: items, titleQuery: "buy milk", listName: "Groceries", preferIncomplete: true, strictness: .destructive)?.id == "r4")
+        #expect(ReminderMatcher.bestMatch(in: items, titleQuery: "buy milk tomorrow morning", listName: "Groceries", preferIncomplete: true, strictness: .destructive) == nil)
+
+        // 7. Ambiguous single-token tie returns nil even in standard mode.
+        let tiePool = [
+            ReminderCandidate(id: "t1", title: "Renew passport", listName: "Admin", isCompleted: false, dueDate: nil),
+            ReminderCandidate(id: "t2", title: "Renew driver license", listName: "Admin", isCompleted: false, dueDate: nil),
+        ]
+        #expect(ReminderMatcher.bestMatch(in: tiePool, titleQuery: "renew", listName: nil, preferIncomplete: true, strictness: .standard) == nil)
+    }
+
+    @Test("SEC-2: ParallaxStoryCache.clearAll synchronously deletes all cached story bundles from disk")
+    func liftUpSec2ParallaxStoryCacheClearAll() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-story-clear-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let cache = ParallaxStoryCache(rootDirectory: tmpRoot, maxDiskBytes: 1024 * 1024)
+
+        _ = try cache.writeParallaxStoryBundle(
+            reportId: "rep_1",
+            variantId: "v1",
+            htmlData: Data("<html>story 1</html>".utf8),
+            layers: [("scene_01.png", Data([0x89, 0x50, 0x4E, 0x47]))]
+        )
+        _ = try cache.writeParallaxStoryBundle(
+            reportId: "rep_2",
+            variantId: "v2",
+            htmlData: Data("<html>story 2</html>".utf8),
+            layers: [("scene_02.png", Data([0x89, 0x50, 0x4E, 0x47]))]
+        )
+        #expect(cache.cachedParallaxStoryIndexURL(reportId: "rep_1", variantId: "v1", expectedLayerFiles: ["scene_01.png"]) != nil)
+        #expect(cache.cachedParallaxStoryIndexURL(reportId: "rep_2", variantId: "v2", expectedLayerFiles: ["scene_02.png"]) != nil)
+
+        cache.clearAll()
+
+        #expect(cache.cachedParallaxStoryIndexURL(reportId: "rep_1", variantId: "v1", expectedLayerFiles: ["scene_01.png"]) == nil)
+        #expect(cache.cachedParallaxStoryIndexURL(reportId: "rep_2", variantId: "v2", expectedLayerFiles: ["scene_02.png"]) == nil)
+        #expect(!FileManager.default.fileExists(atPath: cache.storiesRootDirectory.path))
+
+        // Writing a new bundle after clearAll works cleanly.
+        let recreated = try cache.writeParallaxStoryBundle(
+            reportId: "rep_3",
+            variantId: "v1",
+            htmlData: Data("<html>story 3</html>".utf8),
+            layers: [("scene_03.png", Data([0x89, 0x50, 0x4E, 0x47]))]
+        )
+        #expect(FileManager.default.fileExists(atPath: recreated.path))
     }
 }

@@ -147,4 +147,121 @@ struct SharedStoreLockTests {
         #expect(result.stateVersion == 24)
         #expect(Set(result.actionItems.map(\.title)) == Set((1...24).map { String($0) }))
     }
+
+    @Test func corruptJSONIsQuarantinedReadOnlyAndNeverOverwritten() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: directory) }
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let backend = InMemoryTokenBackend()
+        backend.write("existing-token", account: TokenAccount.firebaseIdToken)
+        let store = SharedStore(directoryURL: directory, tokenStore: backend)
+
+        // Fresh directory (ENOENT) remains writable on first launch.
+        let fresh = store.load()
+        #expect(!fresh.isReadOnlySnapshot)
+        #expect(!fresh.isCorruptSnapshot)
+
+        let stateURL = directory.appendingPathComponent("meeker-state-v1.json")
+        let corruptBytes = Data("{truncated-json-payload-with-user-data".utf8)
+        try corruptBytes.write(to: stateURL)
+
+        let loaded = store.load()
+        #expect(loaded.isReadOnlySnapshot)
+        #expect(loaded.isCorruptSnapshot)
+
+        // Mutations must refuse to overwrite the corrupt file.
+        var transformRan = false
+        let mutated = store.mutate { state in
+            transformRan = true
+            state.sessions.append(MeekerSession(id: "overwrite", rawText: "Should not persist"))
+        }
+        #expect(!transformRan)
+        #expect(mutated.isReadOnlySnapshot)
+        #expect(mutated.isCorruptSnapshot)
+        #expect(try Data(contentsOf: stateURL) == corruptBytes)
+
+        // A quarantine backup file exists beside meeker-state-v1.json with identical corrupt bytes.
+        let entries = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let quarantined = entries.filter {
+            $0.lastPathComponent.hasPrefix("meeker-state-v1.corrupt-") && $0.pathExtension == "json"
+        }
+        #expect(quarantined.count == 1)
+        #expect(try Data(contentsOf: try #require(quarantined.first)) == corruptBytes)
+
+        // Repeated loads do not spam duplicate quarantine copies for the same corrupt bytes.
+        _ = store.load()
+        let entriesAfterSecondLoad = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let quarantinedAfterSecondLoad = entriesAfterSecondLoad.filter {
+            $0.lastPathComponent.hasPrefix("meeker-state-v1.corrupt-") && $0.pathExtension == "json"
+        }
+        #expect(quarantinedAfterSecondLoad.count == 1)
+        #expect(backend.read(account: TokenAccount.firebaseIdToken) == "existing-token")
+    }
+
+    @Test func mutateIfAccountMatchesRejectsAccountSwitchSignOutAndReadOnlyStore() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: directory) }
+        let backend = InMemoryTokenBackend()
+        let store = SharedStore(directoryURL: directory, tokenStore: backend)
+
+        let stateA = store.mutate {
+            $0.cloudSettings = CloudSettings(
+                serverURL: "https://meeker.example.run.app/",
+                userId: "user_a",
+                firebaseIdToken: "tok_a"
+            )
+        }
+        let keyA = AccountSession.key(for: stateA.cloudSettings)
+        #expect(!keyA.isEmpty)
+
+        // Matching account succeeds and writes.
+        let accepted = store.mutateIfAccountMatches(expectedAccountKey: keyA) { state in
+            state.actionItems.append(ActionItem(id: "a1", kind: .task, title: "User A task"))
+        }
+        #expect(accepted)
+        #expect(store.load().actionItems.map(\.id) == ["a1"])
+
+        // Switching accounts causes writes fenced to User A to be rejected without mutating disk.
+        let stateB = store.mutate {
+            $0.cloudSettings = CloudSettings(
+                serverURL: "https://meeker.example.run.app",
+                userId: "user_b",
+                firebaseIdToken: "tok_b"
+            )
+            $0.actionItems = []
+        }
+        let versionB = stateB.stateVersion
+        let rejectedAfterSwitch = store.mutateIfAccountMatches(expectedAccountKey: keyA) { state in
+            state.actionItems.append(ActionItem(id: "stale_a", kind: .task, title: "Leaked from A"))
+        }
+        #expect(!rejectedAfterSwitch)
+        let afterReject = store.load()
+        #expect(afterReject.stateVersion == versionB)
+        #expect(afterReject.actionItems.isEmpty)
+
+        // Signing out rejects User B's previous active key.
+        let keyB = AccountSession.key(for: stateB.cloudSettings)
+        let signedOut = store.mutate {
+            $0.cloudSettings.userId = "sandbox_user"
+            $0.cloudSettings.suppressAutoCloudIdentityRestore = true
+        }
+        let rejectedAfterSignOut = store.mutateIfAccountMatches(expectedAccountKey: keyB) { state in
+            state.actionItems.append(ActionItem(id: "stale_b", kind: .task, title: "Leaked after sign-out"))
+        }
+        #expect(!rejectedAfterSignOut)
+        #expect(store.load().stateVersion == signedOut.stateVersion)
+
+        // Corrupt/read-only snapshot also rejects mutateIfAccountMatches.
+        let signedOutKey = AccountSession.key(for: signedOut.cloudSettings)
+        let stateURL = directory.appendingPathComponent("meeker-state-v1.json")
+        try Data("{corrupt".utf8).write(to: stateURL)
+        let rejectedOnCorrupt = store.mutateIfAccountMatches(expectedAccountKey: signedOutKey) { state in
+            state.actionItems.append(ActionItem(id: "nope", kind: .task, title: "Nope"))
+        }
+        #expect(!rejectedOnCorrupt)
+        #expect(try Data(contentsOf: stateURL) == Data("{corrupt".utf8))
+    }
 }

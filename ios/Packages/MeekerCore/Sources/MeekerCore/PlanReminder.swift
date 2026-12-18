@@ -97,3 +97,154 @@ public struct PlanReminder: Identifiable, Sendable {
         }
     }
 }
+
+public enum ReminderMatchStrictness: Sendable, Equatable {
+    case standard
+    case destructive
+}
+
+public struct ReminderCandidate: Equatable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let listName: String
+    public let isCompleted: Bool
+    public let dueDate: String?
+
+    public init(id: String, title: String, listName: String, isCompleted: Bool, dueDate: String?) {
+        self.id = id
+        self.title = title
+        self.listName = listName
+        self.isCompleted = isCompleted
+        self.dueDate = dueDate
+    }
+}
+
+public enum ReminderMatcher {
+    public typealias ReminderCandidate = MeekerCore.ReminderCandidate
+
+    private static let stopWords: Set<String> = [
+        "to", "for", "the", "my", "in", "on", "at", "of", "and", "or",
+        "by", "with", "from", "a", "an", "is", "be", "do", "it",
+        "this", "that", "me", "up", "out",
+    ]
+
+    private static func isTodayListName(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "today"
+            || lower == "today's"
+            || lower == "today\u{2019}s"
+            || lower == "due today"
+    }
+
+    private static func meaningfulTokens(in text: String) -> Set<String> {
+        let words = text
+            .lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+        return Set(words.filter { $0.count >= 2 && !stopWords.contains($0) })
+    }
+
+    public static func bestMatch(
+        in items: [ReminderCandidate],
+        titleQuery: String,
+        listName: String?,
+        preferIncomplete: Bool,
+        strictness: ReminderMatchStrictness = .standard,
+        todayYMD: String? = nil
+    ) -> ReminderCandidate? {
+        let q = titleQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return nil }
+
+        var pool = items
+        if let rawList = listName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawList.isEmpty {
+            if isTodayListName(rawList) {
+                let today = todayYMD ?? DateFormatting.ymdString()
+                pool = items.filter { ReminderDay.isToday($0.dueDate, todayYMD: today) }
+                guard !pool.isEmpty else { return nil }
+            } else {
+                let lf = rawList.lowercased()
+                pool = items.filter {
+                    let t = $0.listName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return !t.isEmpty && (t == lf || t.contains(lf) || lf.contains(t))
+                }
+                guard !pool.isEmpty else { return nil }
+            }
+        }
+
+        if preferIncomplete {
+            let openOnly = pool.filter { !$0.isCompleted }
+            if !openOnly.isEmpty { pool = openOnly }
+        }
+
+        // 1. Exact title match wins immediately.
+        if let exact = pool.first(where: { $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == q }) {
+            return exact
+        }
+
+        // 2. Substring match only when query is >= 4 chars (or exact single-word title) AND unique.
+        let qMeaningful = meaningfulTokens(in: q)
+        let substrMatches = pool.filter { item in
+            let t = item.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !t.isEmpty else { return false }
+            let isSingleWordTitle = !t.contains(where: \.isWhitespace)
+            if q.count >= 4 {
+                if t.contains(q) { return true }
+                if t.count >= 4 && q.contains(t) { return true }
+                if isSingleWordTitle && t.count >= 2 && !stopWords.contains(t) && qMeaningful.contains(t) {
+                    return true
+                }
+                return false
+            } else {
+                return isSingleWordTitle && !stopWords.contains(q) && q.count >= 2 && (t == q || (q.count >= 3 && t.contains(q)))
+            }
+        }
+        if substrMatches.count == 1 {
+            return substrMatches[0]
+        }
+        if substrMatches.count > 1, strictness == .destructive {
+            return nil
+        }
+
+        // 3. Stop-word-filtered token overlap with coverage & ambiguity checks.
+        guard !qMeaningful.isEmpty else { return nil }
+
+        struct ScoredCandidate {
+            let item: ReminderCandidate
+            let overlap: Int
+            let coverage: Double
+            let titleCoverage: Double
+        }
+
+        let minCoverage = strictness == .destructive ? 0.75 : 0.6
+        let scored: [ScoredCandidate] = pool.compactMap { item in
+            let tTokens = meaningfulTokens(in: item.title)
+            guard !tTokens.isEmpty else { return nil }
+            let overlap = qMeaningful.intersection(tTokens).count
+            guard overlap > 0 else { return nil }
+            let coverage = Double(overlap) / Double(qMeaningful.count)
+            guard coverage >= minCoverage else { return nil }
+            if strictness == .destructive && qMeaningful.count >= 2 && overlap < 2 {
+                return nil
+            }
+            let titleCoverage = Double(overlap) / Double(tTokens.count)
+            return ScoredCandidate(item: item, overlap: overlap, coverage: coverage, titleCoverage: titleCoverage)
+        }.sorted { lhs, rhs in
+            if lhs.overlap != rhs.overlap { return lhs.overlap > rhs.overlap }
+            if lhs.coverage != rhs.coverage { return lhs.coverage > rhs.coverage }
+            return lhs.titleCoverage > rhs.titleCoverage
+        }
+
+        guard let best = scored.first else { return nil }
+        let hasTopTie = scored.count > 1 && scored[1].overlap == best.overlap && scored[1].coverage == best.coverage
+
+        switch strictness {
+        case .destructive:
+            return hasTopTie ? nil : best.item
+        case .standard:
+            if best.overlap == 1 && hasTopTie {
+                return nil
+            }
+            return best.item
+        }
+    }
+}

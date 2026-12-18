@@ -156,6 +156,24 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         try? FileManager.default.removeItem(at: bundleDir)
     }
 
+    /// Synchronously removes all cached 2.5D Parallax Story bundles on disk (e.g., on sign-out).
+    public func clearAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        let fm = FileManager.default
+        let storiesRoot = storiesRootDirectory
+        guard fm.fileExists(atPath: storiesRoot.path) else { return }
+        do {
+            try fm.removeItem(at: storiesRoot)
+        } catch {
+            if let entries = try? fm.contentsOfDirectory(at: storiesRoot, includingPropertiesForKeys: nil) {
+                for entry in entries {
+                    try? fm.removeItem(at: entry)
+                }
+            }
+        }
+    }
+
     /// Manually runs the bounded-LRU story eviction pass against `maxDiskBytes`.
     public func pruneStoriesIfNeeded() {
         lock.lock()

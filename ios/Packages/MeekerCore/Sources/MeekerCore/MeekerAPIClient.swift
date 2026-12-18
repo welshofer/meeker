@@ -122,6 +122,18 @@ public struct ConditionalActionsResponse: Equatable, Sendable {
     }
 }
 
+public struct RefreshedFirebaseToken: Equatable, Sendable {
+    public let idToken: String
+    public let refreshToken: String
+    public let expiresAtISO: String
+
+    public init(idToken: String, refreshToken: String, expiresAtISO: String) {
+        self.idToken = idToken
+        self.refreshToken = refreshToken
+        self.expiresAtISO = expiresAtISO
+    }
+}
+
 /// Zero-dependency async/await client for Meeker Cloud Run + Firebase + Vertex AI backend.
 public struct MeekerAPIClient: Sendable {
     public let settings: CloudSettings
@@ -199,8 +211,41 @@ public struct MeekerAPIClient: Sendable {
         return raw
     }
 
+    private static let allowedCleartextLoopbackHosts: Set<String> = [
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "[::1]",
+    ]
+
+    /// Permits `https://` for any non-empty host, and cleartext `http://` ONLY for explicit
+    /// loopback hosts (`localhost`, `127.0.0.1`, `::1`, `[::1]`). Rejects remote cleartext
+    /// `http://` and non-HTTP schemes to prevent credential leakage over unencrypted links.
+    private static func validateBaseURL(_ raw: String) throws -> URL {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            throw MeekerAPIError.invalidURL(raw)
+        }
+        switch scheme {
+        case "https":
+            return url
+        case "http":
+            guard allowedCleartextLoopbackHosts.contains(host) else {
+                throw MeekerAPIError.invalidURL(raw)
+            }
+            return url
+        default:
+            throw MeekerAPIError.invalidURL(raw)
+        }
+    }
+
     private func makeRequest(path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 45) throws -> URLRequest {
-        let base = settings.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let baseURL = try Self.validateBaseURL(settings.serverURL)
+        let base = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: "\(base)\(path)") else {
             throw MeekerAPIError.invalidURL("\(base)\(path)")
         }
@@ -214,7 +259,7 @@ public struct MeekerAPIClient: Sendable {
         if let token = settings.firebaseIdToken, !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if let gToken = settings.googleAccessToken, !gToken.isEmpty {
+        if let gToken = sanitizedGoogleAccessToken {
             // Google Frontend (Cloud Run edge) strips `X-Google-*` headers, so use `X-Meeker-Workspace-Token`.
             req.setValue(gToken, forHTTPHeaderField: "X-Meeker-Workspace-Token")
         }
@@ -230,7 +275,7 @@ public struct MeekerAPIClient: Sendable {
 
     private func rateLimitError(_ http: HTTPURLResponse, data: Data) -> MeekerAPIError {
         let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
-        let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+        let headerRetry = Self.headerValue("Retry-After", in: http).flatMap(Int.init)
         let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
         let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
         return .rateLimited(retryAfterSeconds: retrySecs, message: msg)
@@ -247,12 +292,25 @@ public struct MeekerAPIClient: Sendable {
         }
     }
 
+    private func sleepRetryBackoff(attempt: Int) async throws {
+        try Task.checkCancellation()
+        guard baseRetryDelayNanos > 0 else { return }
+        let clampedShift = UInt64(min(max(attempt, 0), 6))
+        let (scaled, overflow) = baseRetryDelayNanos.multipliedReportingOverflow(by: 1 << clampedShift)
+        let baseNanos = overflow ? UInt64.max : scaled
+        let jitterFactor = Double.random(in: 0.8...1.2)
+        let jittered = UInt64(min(Double(UInt64.max), max(1.0, Double(baseNanos) * jitterFactor)))
+        try await Task.sleep(nanoseconds: jittered)
+        try Task.checkCancellation()
+    }
+
     private func perform<T: Decodable>(_ req: URLRequest, as type: T.Type) async throws -> T {
         let isIdempotentGet = (req.httpMethod?.uppercased() ?? "GET") == "GET"
         let attemptsAllowed = isIdempotentGet ? (1 + maxGetRetries) : 1
 
         var lastError: Error = MeekerAPIError.offline
         for attempt in 0..<attemptsAllowed {
+            try Task.checkCancellation()
             do {
                 let (data, response) = try await requestData(for: req)
                 guard let http = response as? HTTPURLResponse else {
@@ -268,8 +326,7 @@ public struct MeekerAPIClient: Sendable {
                     let apiErr = MeekerAPIError.httpError(http.statusCode, msg)
                     if isIdempotentGet && Self.retryableStatusCodes.contains(http.statusCode) && attempt + 1 < attemptsAllowed {
                         lastError = apiErr
-                        let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
-                        if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                        try await sleepRetryBackoff(attempt: attempt)
                         continue
                     }
                     throw apiErr
@@ -282,8 +339,7 @@ public struct MeekerAPIClient: Sendable {
             } catch let urlErr as URLError {
                 if isIdempotentGet && shouldRetry(urlError: urlErr) && attempt + 1 < attemptsAllowed {
                     lastError = urlErr
-                    let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
-                    if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                    try await sleepRetryBackoff(attempt: attempt)
                     continue
                 }
                 throw urlErr
@@ -437,13 +493,8 @@ public struct MeekerAPIClient: Sendable {
             path: "/api/research/reports/\(encodePathSegment(reportId))/assets/\(encodePathSegment(assetId))",
             timeout: 45
         )
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
-        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
-            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error) ?? "Could not load visual asset"
-            throw MeekerAPIError.httpError(http.statusCode, msg)
-        }
-        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+        let (data, http) = try await performDataGetWithResponse(req, defaultErrorMessage: "Could not load visual asset")
+        let mime = Self.headerValue("Content-Type", in: http) ?? "application/octet-stream"
         return (data, mime)
     }
 
@@ -468,13 +519,7 @@ public struct MeekerAPIClient: Sendable {
             path: "/api/research/reports/\(encodePathSegment(reportId))/bundle.zip?style=\(style.rawValue)",
             timeout: 90
         )
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
-        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
-            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error) ?? "Could not download white paper bundle"
-            throw MeekerAPIError.httpError(http.statusCode, msg)
-        }
-        return data
+        return try await performDataGet(req, defaultErrorMessage: "Could not download white paper bundle")
     }
 
     /// Exports a completed White Paper + ALL embedded visuals straight to the user's Google Drive
@@ -493,7 +538,7 @@ public struct MeekerAPIClient: Sendable {
             Req(
                 style: style?.rawValue,
                 visualTheme: cleanOptionalString(visualTheme),
-                accessToken: settings.googleAccessToken
+                accessToken: sanitizedGoogleAccessToken
             )
         )
         let req = try makeRequest(
@@ -577,7 +622,7 @@ public struct MeekerAPIClient: Sendable {
                 audience: audience,
                 instructions: instructions,
                 freshTopicQuery: freshTopicQuery,
-                accessToken: settings.googleAccessToken,
+                accessToken: sanitizedGoogleAccessToken,
                 force: force,
                 fallbackReport: FallbackWhitePaperPayload(from: fallbackReport)
             )
@@ -614,7 +659,7 @@ public struct MeekerAPIClient: Sendable {
             Req(
                 style: style?.rawValue,
                 freshDataQuery: cleanFreshQuery,
-                accessToken: settings.googleAccessToken,
+                accessToken: sanitizedGoogleAccessToken,
                 force: force,
                 fallbackReport: FallbackWhitePaperPayload(
                     from: fallbackReport,
@@ -654,7 +699,7 @@ public struct MeekerAPIClient: Sendable {
                 query: query,
                 style: style?.rawValue,
                 actionItemId: cleanActionItemId,
-                accessToken: settings.googleAccessToken
+                accessToken: sanitizedGoogleAccessToken
             )
         )
         let req = try makeRequest(
@@ -695,7 +740,7 @@ public struct MeekerAPIClient: Sendable {
                 createNewVariant: createNewVariant,
                 deckMode: deckMode?.rawValue,
                 targetSlideCount: targetSlideCount,
-                accessToken: settings.googleAccessToken
+                accessToken: sanitizedGoogleAccessToken
             )
         )
         let req = try makeRequest(
@@ -905,21 +950,8 @@ public struct MeekerAPIClient: Sendable {
             timeout: 60
         )
         req.setValue("image/*, application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
-        if http.statusCode == 429 {
-            let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
-            let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-            let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
-            let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
-            throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
-        }
-        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
-            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
-                ?? "Could not load infographic image"
-            throw MeekerAPIError.httpError(http.statusCode, msg)
-        }
-        let rawMime = http.value(forHTTPHeaderField: "Content-Type") ?? "image/png"
+        let (data, http) = try await performDataGetWithResponse(req, defaultErrorMessage: "Could not load infographic image")
+        let rawMime = Self.headerValue("Content-Type", in: http) ?? "image/png"
         let mime = rawMime
             .split(separator: ";")
             .first
@@ -1051,99 +1083,177 @@ public struct MeekerAPIClient: Sendable {
             timeout: 45
         )
         req.setValue("image/*, application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
-        if http.statusCode == 429 {
-            let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
-            let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-            let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
-            let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
-            throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
-        }
-        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
-            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
-                ?? "Could not load video thumbnail"
-            throw MeekerAPIError.httpError(http.statusCode, msg)
-        }
-        return data
+        return try await performDataGet(req, defaultErrorMessage: "Could not load video thumbnail")
     }
 
-    /// Downloads the rendered MP4 video binary for local AVPlayer playback, Photos save, or sharing.
-    /// Uses 8 MiB HTTP `206 Partial Content` Range chunks so large (>32 MiB) Cinematic Veo renders
-    /// stay comfortably under Cloud Run's 32 MiB HTTP/1.1 non-chunked response ceiling while
-    /// seamlessly returning full `200 OK` responses for small videos or non-range servers.
-    public func downloadWhitePaperVideo(
+    /// Streams the rendered MP4 video directly to `destinationURL` using 8 MiB HTTP `206 Partial Content`
+    /// Range chunks (with per-chunk transient retries, `If-Range` validator checks, and exact byte-count
+    /// verification) so large Cinematic Veo renders never buffer 256+ MiB in RAM or truncate silently.
+    public func downloadWhitePaperVideoToFile(
         reportId: String,
-        assetId: String? = nil
-    ) async throws -> (data: Data, fileName: String) {
+        assetId: String? = nil,
+        destinationURL: URL
+    ) async throws -> (fileURL: URL, fileName: String) {
         var path = "/api/research/reports/\(encodePathSegment(reportId))/video/media"
         if let cleanAssetId = cleanOptionalString(assetId) {
             path += "?assetId=\(encodeQueryValue(cleanAssetId))"
         }
 
         let chunkSize = 8 * 1024 * 1024 // 8 MiB
+        let fm = FileManager.default
+        let parentDir = destinationURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
-        func fetchRange(start: Int, end: Int) async throws -> (Data, HTTPURLResponse) {
+        let tempURL = parentDir.appendingPathComponent(".\(destinationURL.lastPathComponent).tmp-\(UUID().uuidString)")
+        var movedToDestination = false
+        defer {
+            if !movedToDestination {
+                try? fm.removeItem(at: tempURL)
+            }
+        }
+
+        func fetchRange(start: Int, end: Int, ifRange: String?) async throws -> (Data, HTTPURLResponse) {
             var req = try makeRequest(
                 path: path,
                 timeout: 180
             )
             req.setValue("video/mp4, application/octet-stream, application/json", forHTTPHeaderField: "Accept")
             req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-            let (data, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
-            if http.statusCode == 429 {
-                let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
-                let headerRetry = Self.headerValue("Retry-After", in: http).flatMap(Int.init)
-                let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
-                let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
-                throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+            if let ifRange {
+                req.setValue(ifRange, forHTTPHeaderField: "If-Range")
             }
-            guard (200..<300).contains(http.statusCode), !data.isEmpty else {
-                let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
-                    ?? "Could not download video"
-                throw MeekerAPIError.httpError(http.statusCode, msg)
-            }
-            return (data, http)
+            return try await performDataGetWithResponse(req, defaultErrorMessage: "Could not download video")
         }
 
-        let (firstData, firstHTTP) = try await fetchRange(start: 0, end: chunkSize - 1)
+        let (firstData, firstHTTP) = try await fetchRange(start: 0, end: chunkSize - 1, ifRange: nil)
         let fileName = Self.parseContentDispositionFilename(
             Self.headerValue("Content-Disposition", in: firstHTTP),
             defaultName: "meeker-video-overview.mp4"
         )
 
+        guard fm.createFile(atPath: tempURL.path, contents: nil) else {
+            throw MeekerAPIError.httpError(500, "Could not create temporary video file")
+        }
+        let handle = try FileHandle(forWritingTo: tempURL)
+        var handleClosed = false
+        defer {
+            if !handleClosed {
+                try? handle.close()
+            }
+        }
+
         if firstHTTP.statusCode != 206 {
-            return (data: firstData, fileName: fileName)
+            try handle.write(contentsOf: firstData)
+            try handle.close()
+            handleClosed = true
+            try Self.replaceFileAtomically(tempURL: tempURL, destinationURL: destinationURL)
+            movedToDestination = true
+            return (fileURL: destinationURL, fileName: fileName)
         }
 
         guard let firstRange = Self.headerValue("Content-Range", in: firstHTTP).flatMap(Self.parseContentRange) else {
-            return (data: firstData, fileName: fileName)
+            throw MeekerAPIError.httpError(firstHTTP.statusCode, "Invalid Content-Range header on partial video response")
+        }
+        let expectedFirstLen = firstRange.end - firstRange.start + 1
+        guard firstRange.start == 0, firstData.count == expectedFirstLen else {
+            throw MeekerAPIError.httpError(firstHTTP.statusCode, "Mismatched or truncated initial video chunk")
         }
 
-        let totalBytes = firstRange.total
-        var combined = Data()
-        combined.reserveCapacity(min(totalBytes, 256 * 1024 * 1024))
-        combined.append(firstData)
+        let firstETag = cleanOptionalString(Self.headerValue("ETag", in: firstHTTP))
+        let firstLastModified = cleanOptionalString(Self.headerValue("Last-Modified", in: firstHTTP))
+        let ifRangeValidator = firstETag ?? firstLastModified
 
+        let totalBytes = firstRange.total
+        try handle.write(contentsOf: firstData)
+        var totalWritten = firstData.count
         var nextStart = firstRange.end + 1
+
         while nextStart < totalBytes {
+            try Task.checkCancellation()
             let rangeEnd = min(nextStart + chunkSize - 1, totalBytes - 1)
-            let (chunkData, chunkHTTP) = try await fetchRange(start: nextStart, end: rangeEnd)
+            let (chunkData, chunkHTTP) = try await fetchRange(start: nextStart, end: rangeEnd, ifRange: ifRangeValidator)
+
             if chunkHTTP.statusCode == 200 {
-                return (data: chunkData, fileName: fileName)
+                // Server restarted with a full representation (e.g. validator changed on If-Range).
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                try handle.write(contentsOf: chunkData)
+                try handle.close()
+                handleClosed = true
+                try Self.replaceFileAtomically(tempURL: tempURL, destinationURL: destinationURL)
+                movedToDestination = true
+                return (fileURL: destinationURL, fileName: fileName)
             }
-            combined.append(chunkData)
+
+            guard chunkHTTP.statusCode == 206 else {
+                throw MeekerAPIError.httpError(chunkHTTP.statusCode, "Unexpected status during chunked video download")
+            }
+
+            if let firstETag,
+               let chunkETag = cleanOptionalString(Self.headerValue("ETag", in: chunkHTTP)),
+               chunkETag != firstETag {
+                throw MeekerAPIError.httpError(412, "Video asset changed during chunked download")
+            }
+
             if let chunkRange = Self.headerValue("Content-Range", in: chunkHTTP).flatMap(Self.parseContentRange) {
                 let nextCursor = chunkRange.end + 1
-                guard nextCursor > nextStart else { break }
+                let expectedLen = chunkRange.end - chunkRange.start + 1
+                guard chunkRange.total == totalBytes,
+                      chunkRange.start == nextStart,
+                      chunkData.count == expectedLen,
+                      nextCursor > nextStart else {
+                    throw MeekerAPIError.httpError(chunkHTTP.statusCode, "Stalled or mismatched video Content-Range chunk")
+                }
+                try handle.write(contentsOf: chunkData)
+                totalWritten += chunkData.count
                 nextStart = nextCursor
             } else {
+                guard !chunkData.isEmpty else {
+                    throw MeekerAPIError.httpError(chunkHTTP.statusCode, "Empty video chunk received")
+                }
+                try handle.write(contentsOf: chunkData)
+                totalWritten += chunkData.count
                 nextStart += chunkData.count
             }
         }
 
-        return (data: combined, fileName: fileName)
+        guard totalWritten == totalBytes else {
+            throw MeekerAPIError.httpError(206, "Incomplete video download (\(totalWritten) of \(totalBytes) bytes)")
+        }
+
+        try handle.close()
+        handleClosed = true
+        try Self.replaceFileAtomically(tempURL: tempURL, destinationURL: destinationURL)
+        movedToDestination = true
+        return (fileURL: destinationURL, fileName: fileName)
+    }
+
+    /// Downloads the rendered MP4 video binary for local AVPlayer playback, Photos save, or sharing.
+    /// Streams chunks to a temporary file via `downloadWhitePaperVideoToFile` and maps it into `Data`
+    /// to remain source-compatible while avoiding a large in-memory accumulation buffer.
+    public func downloadWhitePaperVideo(
+        reportId: String,
+        assetId: String? = nil
+    ) async throws -> (data: Data, fileName: String) {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeker-video-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let result = try await downloadWhitePaperVideoToFile(
+            reportId: reportId,
+            assetId: assetId,
+            destinationURL: tempURL
+        )
+        let data = try Data(contentsOf: result.fileURL, options: .mappedIfSafe)
+        return (data: data, fileName: result.fileName)
+    }
+
+    private static func replaceFileAtomically(tempURL: URL, destinationURL: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
+        } else {
+            try fm.moveItem(at: tempURL, to: destinationURL)
+        }
     }
 
     private static func headerValue(_ name: String, in response: HTTPURLResponse) -> String? {
@@ -1180,17 +1290,51 @@ public struct MeekerAPIClient: Sendable {
         return (start, end, total)
     }
 
-    private static func parseContentDispositionFilename(_ disposition: String?, defaultName: String) -> String {
+    static func parseContentDispositionFilename(_ disposition: String?, defaultName: String) -> String {
         guard let disposition, !disposition.isEmpty else { return defaultName }
+        let extracted: String?
         if let range = disposition.range(of: #"filename="([^"]+)""#, options: .regularExpression) {
             let matched = String(disposition[range])
-            let stripped = matched
+            extracted = matched
                 .replacingOccurrences(of: "filename=\"", with: "")
                 .replacingOccurrences(of: "\"", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !stripped.isEmpty { return stripped }
+        } else if let range = disposition.range(of: #"filename=([^\s;]+)"#, options: .regularExpression) {
+            let matched = String(disposition[range])
+            extracted = matched.replacingOccurrences(of: "filename=", with: "")
+        } else {
+            extracted = nil
         }
-        return defaultName
+        guard let extracted else { return defaultName }
+        return sanitizeDownloadFilename(extracted, fallback: defaultName)
+    }
+
+    static func sanitizeDownloadFilename(_ raw: String, fallback: String) -> String {
+        let noControls = String(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !noControls.isEmpty else { return fallback }
+        let slashNormalized = noControls.replacingOccurrences(of: "\\", with: "/")
+        let basename = (slashNormalized as NSString).lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !basename.isEmpty,
+              basename != ".",
+              basename != "..",
+              !basename.contains(".."),
+              !basename.contains("/"),
+              !basename.contains("\\"),
+              !basename.hasPrefix(".") else {
+            return fallback
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._- "))
+        let cleaned = String(basename.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty,
+              cleaned != ".",
+              cleaned != "..",
+              !cleaned.contains(".."),
+              !cleaned.hasPrefix(".") else {
+            return fallback
+        }
+        return String(cleaned.prefix(180))
     }
 
     /// Surgically refines an existing Video Overview in-place (or into a new gallery variant) from voice/text instructions.
@@ -1259,21 +1403,21 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: Res.self).report
     }
 
-    private func performDataGet(_ req: URLRequest, defaultErrorMessage: String) async throws -> Data {
+    private func performDataGetWithResponse(
+        _ req: URLRequest,
+        defaultErrorMessage: String
+    ) async throws -> (data: Data, response: HTTPURLResponse) {
         let attemptsAllowed = 1 + maxGetRetries
         var lastError: Error = MeekerAPIError.offline
         for attempt in 0..<attemptsAllowed {
+            try Task.checkCancellation()
             do {
-                let (data, response) = try await session.data(for: req)
+                let (data, response) = try await requestData(for: req)
                 guard let http = response as? HTTPURLResponse else {
                     throw MeekerAPIError.offline
                 }
                 if http.statusCode == 429 {
-                    let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
-                    let headerRetry = Self.headerValue("Retry-After", in: http).flatMap(Int.init)
-                    let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
-                    let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
-                    throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+                    throw rateLimitError(http, data: data)
                 }
                 if !(200..<300).contains(http.statusCode) {
                     let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
@@ -1281,8 +1425,7 @@ public struct MeekerAPIClient: Sendable {
                     let apiErr = MeekerAPIError.httpError(http.statusCode, msg)
                     if Self.retryableStatusCodes.contains(http.statusCode) && attempt + 1 < attemptsAllowed {
                         lastError = apiErr
-                        let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
-                        if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                        try await sleepRetryBackoff(attempt: attempt)
                         continue
                     }
                     throw apiErr
@@ -1290,18 +1433,21 @@ public struct MeekerAPIClient: Sendable {
                 guard !data.isEmpty else {
                     throw MeekerAPIError.httpError(http.statusCode, defaultErrorMessage)
                 }
-                return data
+                return (data, http)
             } catch let urlErr as URLError {
                 if shouldRetry(urlError: urlErr) && attempt + 1 < attemptsAllowed {
                     lastError = urlErr
-                    let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
-                    if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                    try await sleepRetryBackoff(attempt: attempt)
                     continue
                 }
                 throw urlErr
             }
         }
         throw lastError
+    }
+
+    private func performDataGet(_ req: URLRequest, defaultErrorMessage: String) async throws -> Data {
+        try await performDataGetWithResponse(req, defaultErrorMessage: defaultErrorMessage).data
     }
 
     // MARK: - 2.5D Parallax Story Studio (v2.7.0)
@@ -1565,7 +1711,7 @@ public struct MeekerAPIClient: Sendable {
             Req(
                 instructions: instructions,
                 style: style?.rawValue,
-                accessToken: settings.googleAccessToken
+                accessToken: sanitizedGoogleAccessToken
             )
         )
         let req = try makeRequest(
@@ -1769,24 +1915,13 @@ public struct MeekerAPIClient: Sendable {
         )
         // Every render shares this URL. Only the explicit per-recording disk cache is revision-aware.
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw MeekerAPIError.offline }
-        guard (200..<300).contains(http.statusCode), !data.isEmpty else {
-            let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error) ?? "Could not download white paper audio"
-            throw MeekerAPIError.httpError(http.statusCode, msg)
-        }
-        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? "audio/mp4"
+        let (data, http) = try await performDataGetWithResponse(req, defaultErrorMessage: "Could not download white paper audio")
+        let mime = Self.headerValue("Content-Type", in: http) ?? "audio/mp4"
         let ext = mime.lowercased().contains("wav") ? "wav" : "m4a"
-        let disposition = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
-        var fileName = "meeker-whitepaper-audiobook.\(ext)"
-        if let range = disposition.range(of: #"filename="([^"]+)""#, options: .regularExpression) {
-            let matched = String(disposition[range])
-            let stripped = matched
-                .replacingOccurrences(of: "filename=\"", with: "")
-                .replacingOccurrences(of: "\"", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !stripped.isEmpty { fileName = stripped }
-        }
+        let fileName = Self.parseContentDispositionFilename(
+            Self.headerValue("Content-Disposition", in: http),
+            defaultName: "meeker-whitepaper-audiobook.\(ext)"
+        )
         return (data, mime, fileName)
     }
 
@@ -1976,13 +2111,14 @@ public struct MeekerAPIClient: Sendable {
         let attemptsAllowed = 1 + maxGetRetries
         var lastError: Error = MeekerAPIError.offline
         for attempt in 0..<attemptsAllowed {
+            try Task.checkCancellation()
             do {
                 let (data, response) = try await requestData(for: req)
                 guard let http = response as? HTTPURLResponse else {
                     throw MeekerAPIError.offline
                 }
                 if http.statusCode == 304 {
-                    let respETag = cleanOptionalString(http.value(forHTTPHeaderField: "ETag"))
+                    let respETag = cleanOptionalString(Self.headerValue("ETag", in: http))
                     return ConditionalActionsResponse(
                         items: nil,
                         etag: respETag ?? cleanIfNoneMatch,
@@ -1990,11 +2126,7 @@ public struct MeekerAPIClient: Sendable {
                     )
                 }
                 if http.statusCode == 429 {
-                    let body = try? JSONDecoder().decode(APIErrorBody.self, from: data)
-                    let headerRetry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-                    let retrySecs = max(1, headerRetry ?? body?.retryAfterSeconds ?? 30)
-                    let msg = body?.error ?? "Rate limit exceeded. Retry in \(retrySecs)s."
-                    throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: msg)
+                    throw rateLimitError(http, data: data)
                 }
                 if !(200..<300).contains(http.statusCode) {
                     let msg = (try? JSONDecoder().decode(APIErrorBody.self, from: data).error)
@@ -2003,13 +2135,12 @@ public struct MeekerAPIClient: Sendable {
                     let apiErr = MeekerAPIError.httpError(http.statusCode, msg)
                     if Self.retryableStatusCodes.contains(http.statusCode) && attempt + 1 < attemptsAllowed {
                         lastError = apiErr
-                        let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
-                        if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                        try await sleepRetryBackoff(attempt: attempt)
                         continue
                     }
                     throw apiErr
                 }
-                let respETag = cleanOptionalString(http.value(forHTTPHeaderField: "ETag"))
+                let respETag = cleanOptionalString(Self.headerValue("ETag", in: http))
                 do {
                     let decoded = try JSONDecoder().decode(ActionItemsResponse.self, from: data)
                     return ConditionalActionsResponse(
@@ -2023,8 +2154,7 @@ public struct MeekerAPIClient: Sendable {
             } catch let urlErr as URLError {
                 if shouldRetry(urlError: urlErr) && attempt + 1 < attemptsAllowed {
                     lastError = urlErr
-                    let backoff = baseRetryDelayNanos * UInt64(1 << attempt)
-                    if backoff > 0 { try? await Task.sleep(nanoseconds: backoff) }
+                    try await sleepRetryBackoff(attempt: attempt)
                     continue
                 }
                 throw urlErr
@@ -2123,16 +2253,15 @@ public struct MeekerAPIClient: Sendable {
         return PCM16AudioCodec.ensureWAVContainer(data, sampleRate: 24_000, channels: 1)
     }
 
-    /// Builds an authenticated wss:// (or ws://) URLRequest targeting Meeker Cloud's Gemini 4 Live bridge.
+    /// Builds an authenticated wss:// (or loopback ws://) URLRequest targeting Meeker Cloud's Gemini 4 Live bridge.
     public func makeLiveWebSocketRequest(path: String = "/ws/live") throws -> URLRequest {
-        let base = settings.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let baseURL = try Self.validateBaseURL(settings.serverURL)
+        let base = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let wsBase: String
-        if base.lowercased().hasPrefix("https://") {
+        if baseURL.scheme?.lowercased() == "https" {
             wsBase = "wss://" + base.dropFirst("https://".count)
-        } else if base.lowercased().hasPrefix("http://") {
-            wsBase = "ws://" + base.dropFirst("http://".count)
         } else {
-            throw MeekerAPIError.invalidURL(base)
+            wsBase = "ws://" + base.dropFirst("http://".count)
         }
         let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
         guard let url = URL(string: "\(wsBase)\(cleanPath)") else {
@@ -2142,13 +2271,172 @@ public struct MeekerAPIClient: Sendable {
         if let token = settings.firebaseIdToken, !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if let gToken = settings.googleAccessToken, !gToken.isEmpty {
+        if let gToken = sanitizedGoogleAccessToken {
             // Google Frontend (Cloud Run edge) strips `X-Google-*` headers, so use `X-Meeker-Workspace-Token`.
             req.setValue(gToken, forHTTPHeaderField: "X-Meeker-Workspace-Token")
         }
         req.setValue(settings.userId, forHTTPHeaderField: "X-Meeker-User-Id")
         req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-Request-Id")
         return req
+    }
+
+    // MARK: - Firebase ID Token Refresh (Shared by Widgets, AppIntents & App)
+
+    private static func formEncode(_ value: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    /// Exchanges a Firebase refresh token for a fresh Firebase ID token via `securetoken.googleapis.com`.
+    public static func refreshFirebaseIdToken(
+        refreshToken: String,
+        webApiKey: String,
+        session: URLSession = .shared
+    ) async throws -> RefreshedFirebaseToken {
+        let trimmedRefresh = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = webApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRefresh.isEmpty, !trimmedKey.isEmpty else {
+            throw MeekerAPIError.httpError(401, "Missing Firebase API key or refresh token.")
+        }
+
+        var comps = URLComponents(string: "https://securetoken.googleapis.com/v1/token")
+        comps?.queryItems = [URLQueryItem(name: "key", value: trimmedKey)]
+        guard let url = comps?.url else {
+            throw MeekerAPIError.invalidURL("https://securetoken.googleapis.com/v1/token")
+        }
+
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let bodyString = "grant_type=refresh_token&refresh_token=\(formEncode(trimmedRefresh))"
+        req.httpBody = Data(bodyString.utf8)
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw MeekerAPIError.offline
+        }
+        if http.statusCode == 429 {
+            let headerRetry = headerValue("Retry-After", in: http).flatMap(Int.init)
+            let retrySecs = max(1, headerRetry ?? 30)
+            throw MeekerAPIError.rateLimited(retryAfterSeconds: retrySecs, message: "Firebase token refresh rate limited.")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            struct FirebaseErrorEnvelope: Decodable {
+                struct Nested: Decodable { let message: String? }
+                let error: Nested?
+            }
+            let nestedMsg = try? JSONDecoder().decode(FirebaseErrorEnvelope.self, from: data).error?.message
+            let flatMsg = try? JSONDecoder().decode(APIErrorBody.self, from: data).error
+            let msg = nestedMsg ?? flatMsg ?? "Firebase token refresh failed."
+            throw MeekerAPIError.httpError(http.statusCode, msg)
+        }
+
+        struct SecureTokenResponse: Decodable {
+            let id_token: String?
+            let refresh_token: String?
+            let expires_in: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case id_token, refresh_token, expires_in
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                self.id_token = try c.decodeIfPresent(String.self, forKey: .id_token)
+                self.refresh_token = try c.decodeIfPresent(String.self, forKey: .refresh_token)
+                if let str = try? c.decodeIfPresent(String.self, forKey: .expires_in) {
+                    self.expires_in = str
+                } else if let num = try? c.decodeIfPresent(Int.self, forKey: .expires_in) {
+                    self.expires_in = String(num)
+                } else {
+                    self.expires_in = nil
+                }
+            }
+        }
+
+        let decoded: SecureTokenResponse
+        do {
+            decoded = try JSONDecoder().decode(SecureTokenResponse.self, from: data)
+        } catch {
+            throw MeekerAPIError.decodingError(error.localizedDescription)
+        }
+        guard let idToken = decoded.id_token?.trimmingCharacters(in: .whitespacesAndNewlines), !idToken.isEmpty else {
+            throw MeekerAPIError.decodingError("Firebase token refresh response missing id_token.")
+        }
+        let nextRefreshRaw = decoded.refresh_token?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextRefresh = (nextRefreshRaw?.isEmpty == false) ? nextRefreshRaw! : trimmedRefresh
+
+        let expiresAtISO: String
+        if let jwtExp = CloudSettings.decodeJWTExpiration(idToken) {
+            expiresAtISO = DateFormatting.isoString(jwtExp)
+        } else {
+            let secs = decoded.expires_in.flatMap(Double.init) ?? 3600
+            expiresAtISO = DateFormatting.isoString(Date().addingTimeInterval(max(60, secs)))
+        }
+
+        return RefreshedFirebaseToken(
+            idToken: idToken,
+            refreshToken: nextRefresh,
+            expiresAtISO: expiresAtISO
+        )
+    }
+
+    /// Loads `CloudSettings` for `expectedAccountKey`, proactively refreshes the Firebase ID token if missing,
+    /// within 5 minutes of expiry, or `forceRefresh == true` (when `firebaseRefreshToken` + `firebaseWebApiKey`
+    /// exist), persists the refreshed token under the matching account fence, and returns an updated client.
+    /// Returns `nil` if the store is read-only or the active account no longer matches `expectedAccountKey`.
+    public static func clientWithFreshFirebaseToken(
+        store: SharedStore = .shared,
+        expectedAccountKey: String,
+        forceRefresh: Bool = false,
+        session: URLSession = .shared
+    ) async -> (client: MeekerAPIClient, refreshed: Bool)? {
+        let state = store.load()
+        guard !state.isReadOnlySnapshot,
+              AccountSession.key(for: state.cloudSettings) == expectedAccountKey else {
+            return nil
+        }
+
+        let settings = state.cloudSettings
+        let shouldRefresh = forceRefresh || settings.needsFirebaseTokenRefresh()
+        let refreshTok = settings.firebaseRefreshToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let apiKey = settings.firebaseWebApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canRefresh = !refreshTok.isEmpty && !apiKey.isEmpty && !settings.explicitlySignedOut
+
+        guard shouldRefresh && canRefresh else {
+            return (client: MeekerAPIClient(settings: settings, session: session), refreshed: false)
+        }
+
+        do {
+            let refreshed = try await refreshFirebaseIdToken(
+                refreshToken: refreshTok,
+                webApiKey: apiKey,
+                session: session
+            )
+            if let subject = CloudSettings.decodeJWTSubject(refreshed.idToken),
+               !settings.userId.isEmpty,
+               settings.userId != "sandbox_user",
+               subject != settings.userId {
+                return nil
+            }
+            var updatedSettings = settings
+            let persisted = store.mutateIfAccountMatches(expectedAccountKey: expectedAccountKey) { current in
+                current.cloudSettings.firebaseIdToken = refreshed.idToken
+                current.cloudSettings.firebaseRefreshToken = refreshed.refreshToken
+                current.cloudSettings.firebaseTokenExpiresAtISO = refreshed.expiresAtISO
+                updatedSettings = current.cloudSettings
+            }
+            guard persisted else { return nil }
+            return (client: MeekerAPIClient(settings: updatedSettings, session: session), refreshed: true)
+        } catch {
+            let after = store.load()
+            guard !after.isReadOnlySnapshot,
+                  AccountSession.key(for: after.cloudSettings) == expectedAccountKey else {
+                return nil
+            }
+            return (client: MeekerAPIClient(settings: after.cloudSettings, session: session), refreshed: false)
+        }
     }
 
     // MARK: - Opt-In Shareable Web Reader Links

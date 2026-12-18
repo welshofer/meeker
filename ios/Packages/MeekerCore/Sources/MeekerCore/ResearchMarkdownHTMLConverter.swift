@@ -42,6 +42,7 @@ public enum ResearchMarkdownHTMLConverter {
     /// about code, including examples that contain shorter runs of backticks.
     private struct BacktickFence {
         private var length = 0
+        var isOpen: Bool { length > 0 }
 
         mutating func consume(_ trimmed: String) -> Bool {
             guard trimmed.hasPrefix("```") else { return length > 0 }
@@ -55,6 +56,52 @@ public enum ResearchMarkdownHTMLConverter {
             return true
         }
     }
+
+    // MARK: - Precompiled Regular Expressions (PERF-2)
+
+    private static let filenameUnsafeCharsRegex = try! NSRegularExpression(pattern: #"[^A-Za-z0-9\s-]"#)
+    private static let horizontalRuleRegex = try! NSRegularExpression(pattern: #"^(-{3,}|\*{3,}|_{3,})$"#)
+    private static let orderedListPrefixRegex = try! NSRegularExpression(pattern: #"^(\d+)\.\s+"#)
+    private static let inlineCodeRegex = try! NSRegularExpression(pattern: #"`([^`]+)`"#)
+    private static let markdownLinkRegex = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\(([^)\s]+)\)"#)
+    private static let boldItalicRegex = try! NSRegularExpression(pattern: #"\*\*\*(.+?)\*\*\*"#)
+    private static let boldAsteriskRegex = try! NSRegularExpression(pattern: #"\*\*(.+?)\*\*"#)
+    private static let boldUnderscoreRegex = try! NSRegularExpression(pattern: #"__(.+?)__"#)
+    private static let italicRegex = try! NSRegularExpression(pattern: #"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)"#)
+    private static let strikethroughRegex = try! NSRegularExpression(pattern: #"~~(.+?)~~"#)
+    private static let citationRegex = try! NSRegularExpression(pattern: #"\[(\d{1,2})\]"#)
+    private static let standaloneImageRegex = try! NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(([^)\s]+)\)$"#)
+    private static let headingPrefixRegex = try! NSRegularExpression(pattern: #"^(#{1,6})\s+"#)
+    private static let figurePrefixRegex = try! NSRegularExpression(pattern: #"(?i)^figure\s+\d+\s*[:.—–-]\s*"#)
+    private static let sourcePrefixRegex = try! NSRegularExpression(pattern: #"(?i)^source:\s*"#)
+    private static let trailingSourceRegex = try! NSRegularExpression(pattern: #"(?i)\s*\(source:\s*[^)]+\)\s*$"#)
+    private static let tableSeparatorCellRegex = try! NSRegularExpression(pattern: #"^:?-{3,}:?$"#)
+
+    private static let svgDangerousPairedTagRegex = try! NSRegularExpression(
+        pattern: #"(?is)<(script|foreignObject|iframe|object|embed)\b[^>]*>[\s\S]*?</\1\s*>"#
+    )
+    private static let svgDangerousSingleTagRegex = try! NSRegularExpression(
+        pattern: #"(?is)</?(script|foreignObject|iframe|object|embed)\b[^>]*\/?>"#
+    )
+    private static let svgEventHandlerAttrRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:[\s/]+)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#
+    )
+    private static let svgHrefOrSrcAttrRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:[\s/]+)(?:xlink:)?(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
+    )
+    private static let svgUnsafeCSSUrlRegex = try! NSRegularExpression(
+        pattern: #"(?i)url\(\s*['"]?\s*(?:https?:|//|javascript:|vbscript:|data:text/html|data:image/svg)[^)]*\)"#
+    )
+    private static let svgCSSImportRegex = try! NSRegularExpression(pattern: #"(?i)@import\s+[^;]+;?"#)
+    private static let svgNumericCharRefRegex = try! NSRegularExpression(pattern: #"&#(?:x([0-9a-fA-F]+)|(\d+));?"#)
+
+    private static let allowedRasterDataURIMimeTypes: Set<String> = [
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/webp",
+        "image/gif",
+    ]
 
     /// Splits a Markdown brief into ordered sections at top-level `## ` headings (ignoring fenced code blocks).
     public static func splitSections(_ markdown: String) -> [MarkdownSectionSlice] {
@@ -152,9 +199,8 @@ public enum ResearchMarkdownHTMLConverter {
 
     /// Builds a clean, safe PDF filename (ending in `.pdf`) from a research query title.
     public static func suggestedPDFFilename(for title: String) -> String {
-        let cleaned = title
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: #"[^A-Za-z0-9\s-]"#, with: "", options: .regularExpression)
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = replaceRegex(trimmed, regex: filenameUnsafeCharsRegex, template: "")
             .split(whereSeparator: \.isWhitespace)
             .prefix(8)
             .joined(separator: "-")
@@ -293,8 +339,9 @@ public enum ResearchMarkdownHTMLConverter {
 
         var coverHTML = ""
         if let cover = report.coverAsset,
-           let payload = assetsByFileName[cover.fileName] ?? assetsByFileName[cover.id] {
-            let dataURI = "data:\(payload.mimeType);base64,\(payload.data.base64EncodedString())"
+           let payload = assetsByFileName[cover.fileName] ?? assetsByFileName[cover.id],
+           let safeMime = safeDataURIMimeType(payload.mimeType) {
+            let dataURI = "data:\(safeMime);base64,\(payload.data.base64EncodedString())"
             coverHTML = """
             <div class="cover-hero-wrap">
               <img class="cover-hero" src="\(dataURI)" alt="\(escapeHTML(cover.title))" />
@@ -406,6 +453,7 @@ public enum ResearchMarkdownHTMLConverter {
         <html lang="en">
         <head>
           <meta charset="utf-8" />
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';" />
           <meta name="viewport" content="width=device-width, initial-scale=1.0" />
           <title>\(escapedTitle)</title>
           <style>
@@ -655,7 +703,7 @@ public enum ResearchMarkdownHTMLConverter {
           font-size: 10.4pt;
           color: \(ink);
         }
-        h1, h2, h3, h4 {
+        h1, h2, h3, h4, h5, h6 {
           font-family: \(headingFont);
           color: \(ink);
           page-break-after: avoid;
@@ -671,6 +719,8 @@ public enum ResearchMarkdownHTMLConverter {
         }
         h3 { font-size: 11.4pt; margin: 15px 0 6px 0; color: \(ink); }
         h4 { font-size: 10.5pt; margin: 12px 0 4px 0; color: \(muted); }
+        h5 { font-size: 9.8pt; margin: 10px 0 4px 0; color: \(muted); }
+        h6 { font-size: 9.2pt; margin: 9px 0 4px 0; color: \(muted); text-transform: uppercase; letter-spacing: 0.04em; }
         p { margin: 0 0 10px 0; text-align: \(paragraphAlign); orphans: 3; widows: 3; }
         ul, ol { margin: 0 0 12px 0; padding-left: 22px; }
         ul.nested-list { margin: 6px 0 4px 0; padding-left: 18px; }
@@ -853,15 +903,21 @@ public enum ResearchMarkdownHTMLConverter {
                 continue
             }
 
-            // 1. Fenced code block
-            if trimmed.hasPrefix("```") {
+            // 1. Fenced code block (supports nested 4+ backtick fences via BacktickFence)
+            var fence = BacktickFence()
+            if fence.consume(trimmed) {
                 var codeLines: [String] = []
                 i += 1
-                while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                while i < lines.count {
+                    let innerTrimmed = lines[i].trimmingCharacters(in: .whitespaces)
+                    _ = fence.consume(innerTrimmed)
+                    if !fence.isOpen {
+                        i += 1
+                        break
+                    }
                     codeLines.append(escapeHTML(lines[i]))
                     i += 1
                 }
-                if i < lines.count { i += 1 }
                 html.append("<pre><code>\(codeLines.joined(separator: "\n"))</code></pre>")
                 continue
             }
@@ -891,13 +947,19 @@ public enum ResearchMarkdownHTMLConverter {
                     : ""
                 let visualHTML: String
                 if let payload {
-                    if payload.mimeType.lowercased().contains("svg"),
+                    let normMime = normalizedMimeType(payload.mimeType)
+                    if (normMime == "image/svg+xml" || normMime == "image/svg"),
                        let svgString = String(data: payload.data, encoding: .utf8),
-                       svgString.contains("<svg") {
-                        visualHTML = "<div class=\"svg-frame\">\(svgString)</div>"
-                    } else {
-                        let uri = "data:\(payload.mimeType);base64,\(payload.data.base64EncodedString())"
+                       svgString.lowercased().contains("<svg") {
+                        let sanitizedSVG = sanitizeSVG(svgString)
+                        visualHTML = sanitizedSVG.lowercased().contains("<svg")
+                            ? "<div class=\"svg-frame\">\(sanitizedSVG)</div>"
+                            : ""
+                    } else if let safeMime = safeDataURIMimeType(payload.mimeType) {
+                        let uri = "data:\(safeMime);base64,\(payload.data.base64EncodedString())"
                         visualHTML = "<img src=\"\(uri)\" alt=\"\(escapeHTML(img.alt))\" />"
+                    } else {
+                        visualHTML = ""
                     }
                 } else if let safeURL = sanitizeURL(img.src) {
                     visualHTML = "<img src=\"\(escapeHTML(safeURL))\" alt=\"\(escapeHTML(img.alt))\" />"
@@ -922,13 +984,13 @@ public enum ResearchMarkdownHTMLConverter {
             }
 
             // 2. Horizontal rule
-            if trimmed.range(of: #"^(-{3,}|\*{3,}|_{3,})$"#, options: .regularExpression) != nil {
+            if matchesRegex(trimmed, regex: horizontalRuleRegex) {
                 html.append("<hr />")
                 i += 1
                 continue
             }
 
-            // 3. ATX Heading (# .. ####)
+            // 3. ATX Heading (# .. ######)
             if let heading = parseHeading(trimmed) {
                 html.append("<h\(heading.level)>\(renderInline(heading.text))</h\(heading.level)>")
                 i += 1
@@ -998,8 +1060,7 @@ public enum ResearchMarkdownHTMLConverter {
                 var listItems: [String] = []
                 while i < lines.count {
                     let lTrim = lines[i].trimmingCharacters(in: .whitespaces)
-                    guard let range = lTrim.range(of: #"^\d+\.\s+"#, options: .regularExpression) else { break }
-                    let content = String(lTrim[range.upperBound...])
+                    guard let content = orderedListContent(lTrim) else { break }
                     var itemHTML = renderInline(content)
                     i += 1
 
@@ -1042,7 +1103,8 @@ public enum ResearchMarkdownHTMLConverter {
             var paraLines: [String] = []
             while i < lines.count {
                 let pTrim = lines[i].trimmingCharacters(in: .whitespaces)
-                if pTrim.isEmpty || pTrim.hasPrefix("```") || pTrim.hasPrefix(">")
+                var fenceProbe = BacktickFence()
+                if pTrim.isEmpty || fenceProbe.consume(pTrim) || pTrim.hasPrefix(">")
                     || parseStandaloneImageLine(pTrim) != nil
                     || parseHeading(pTrim) != nil || isUnorderedListItem(pTrim) || isOrderedListItem(pTrim) {
                     break
@@ -1069,59 +1131,221 @@ public enum ResearchMarkdownHTMLConverter {
         // Protect inline code spans first so symbols inside code are never formatted as bold/italic.
         var codePlaceholders: [String] = []
         var working = raw
-        if let codeRegex = try? NSRegularExpression(pattern: #"`([^`]+)`"#) {
+        do {
             let ns = working as NSString
-            let matches = codeRegex.matches(in: working, range: NSRange(location: 0, length: ns.length))
-            var rebuilt = ""
-            var cursor = 0
-            for m in matches {
-                rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
-                let inner = ns.substring(with: m.range(at: 1))
-                let token = "@@MEEKERCODE\(codePlaceholders.count)@@"
-                codePlaceholders.append("<code>\(escapeHTML(inner))</code>")
-                rebuilt += token
-                cursor = m.range.location + m.range.length
+            let matches = inlineCodeRegex.matches(in: working, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var rebuilt = ""
+                var cursor = 0
+                for m in matches {
+                    rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                    let inner = ns.substring(with: m.range(at: 1))
+                    let token = "@@MEEKERCODE\(codePlaceholders.count)@@"
+                    codePlaceholders.append("<code>\(escapeHTML(inner))</code>")
+                    rebuilt += token
+                    cursor = m.range.location + m.range.length
+                }
+                rebuilt += ns.substring(from: cursor)
+                working = rebuilt
             }
-            rebuilt += ns.substring(from: cursor)
-            working = rebuilt
         }
 
         // Escape all raw HTML first to prevent XSS/HTML injection.
         var out = escapeHTML(working)
 
-        // Markdown links [label](url)
-        if let linkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\(([^)\s]+)\)"#) {
+        // Markdown links [label](url): protect emitted anchor tags with placeholders before running
+        // emphasis/citation regexes so URLs containing __, *, ~~, or [1] are never corrupted,
+        // while still applying inline formatting to link labels (e.g. [**bold**](url)).
+        var linkPlaceholders: [String] = []
+        do {
             let ns = out as NSString
-            let matches = linkRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
-            var rebuilt = ""
-            var cursor = 0
-            for m in matches {
-                rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
-                let label = ns.substring(with: m.range(at: 1))
-                let rawURL = ns.substring(with: m.range(at: 2)).replacingOccurrences(of: "&amp;", with: "&")
-                if let safeHref = sanitizeURL(rawURL) {
-                    rebuilt += "<a href=\"\(escapeHTML(safeHref))\">\(label)</a>"
-                } else {
-                    rebuilt += label
+            let matches = markdownLinkRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var rebuilt = ""
+                var cursor = 0
+                for m in matches {
+                    rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                    let label = ns.substring(with: m.range(at: 1))
+                    let rawURL = ns.substring(with: m.range(at: 2)).replacingOccurrences(of: "&amp;", with: "&")
+                    let formattedLabel = applyInlineFormatting(label)
+                    if let safeHref = sanitizeURL(rawURL) {
+                        let token = "@@MEEKERLINK\(linkPlaceholders.count)@@"
+                        linkPlaceholders.append("<a href=\"\(escapeHTML(safeHref))\">\(formattedLabel)</a>")
+                        rebuilt += token
+                    } else {
+                        rebuilt += formattedLabel
+                    }
+                    cursor = m.range.location + m.range.length
                 }
-                cursor = m.range.location + m.range.length
+                rebuilt += ns.substring(from: cursor)
+                out = rebuilt
             }
-            rebuilt += ns.substring(from: cursor)
-            out = rebuilt
         }
 
-        // Bold+Italic, Bold, Italic, Strikethrough
-        out = replaceRegex(out, pattern: #"\*\*\*(.+?)\*\*\*"#, template: "<strong><em>$1</em></strong>")
-        out = replaceRegex(out, pattern: #"\*\*(.+?)\*\*"#, template: "<strong>$1</strong>")
-        out = replaceRegex(out, pattern: #"__(.+?)__"#, template: "<strong>$1</strong>")
-        out = replaceRegex(out, pattern: #"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)"#, template: "<em>$1</em>")
-        out = replaceRegex(out, pattern: #"~~(.+?)~~"#, template: "<del>$1</del>")
-        out = replaceRegex(out, pattern: #"\[(\d{1,2})\]"#, template: "<sup class=\"cite\">[$1]</sup>")
+        // Bold+Italic, Bold, Italic, Strikethrough, Citations
+        out = applyInlineFormatting(out)
 
+        // Restore links before code spans so inline code inside link labels renders properly.
+        for (idx, htmlLink) in linkPlaceholders.enumerated() {
+            out = out.replacingOccurrences(of: "@@MEEKERLINK\(idx)@@", with: htmlLink)
+        }
         for (idx, htmlCode) in codePlaceholders.enumerated() {
             out = out.replacingOccurrences(of: "@@MEEKERCODE\(idx)@@", with: htmlCode)
         }
         return out
+    }
+
+    private static func applyInlineFormatting(_ input: String) -> String {
+        var out = input
+        out = replaceRegex(out, regex: boldItalicRegex, template: "<strong><em>$1</em></strong>")
+        out = replaceRegex(out, regex: boldAsteriskRegex, template: "<strong>$1</strong>")
+        out = replaceRegex(out, regex: boldUnderscoreRegex, template: "<strong>$1</strong>")
+        out = replaceRegex(out, regex: italicRegex, template: "<em>$1</em>")
+        out = replaceRegex(out, regex: strikethroughRegex, template: "<del>$1</del>")
+        out = replaceRegex(out, regex: citationRegex, template: "<sup class=\"cite\">[$1]</sup>")
+        return out
+    }
+
+    /// Strips active elements (`<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`),
+    /// inline `on*` event handlers, and unsafe `href`/`xlink:href`/`src` or CSS URLs from SVG markup
+    /// while preserving clean vector graphics and local `#id` fragment references.
+    public static func sanitizeSVG(_ raw: String) -> String {
+        var out = raw
+        // Iterate tag removal to defeat nested tag obfuscation like `<scr<script></script>ipt>`.
+        for _ in 0..<5 {
+            let before = out
+            out = replaceRegex(out, regex: svgDangerousPairedTagRegex, template: "")
+            out = replaceRegex(out, regex: svgDangerousSingleTagRegex, template: "")
+            if out == before { break }
+        }
+
+        // Remove inline `on*` event handler attributes.
+        do {
+            let ns = out as NSString
+            let matches = svgEventHandlerAttrRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var rebuilt = ""
+                var cursor = 0
+                for m in matches {
+                    rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                    let afterLoc = m.range.location + m.range.length
+                    if afterLoc < ns.length {
+                        let nextChar = ns.character(at: afterLoc)
+                        let needsSpace = nextChar != 0x20 && nextChar != 0x09 && nextChar != 0x0A
+                            && nextChar != 0x0D && nextChar != 0x2F && nextChar != 0x3E
+                        if needsSpace {
+                            rebuilt += " "
+                        }
+                    }
+                    cursor = afterLoc
+                }
+                rebuilt += ns.substring(from: cursor)
+                out = rebuilt
+            }
+        }
+
+        // Strip unsafe `href`, `xlink:href`, and `src` attribute values (keep only `#fragment` and safe raster data URIs).
+        do {
+            let ns = out as NSString
+            let matches = svgHrefOrSrcAttrRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var rebuilt = ""
+                var cursor = 0
+                for m in matches {
+                    rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                    let valRange: NSRange
+                    if m.range(at: 1).location != NSNotFound {
+                        valRange = m.range(at: 1)
+                    } else if m.range(at: 2).location != NSNotFound {
+                        valRange = m.range(at: 2)
+                    } else {
+                        valRange = m.range(at: 3)
+                    }
+                    let attrVal = valRange.location != NSNotFound ? ns.substring(with: valRange) : ""
+                    if isSafeSVGHrefValue(attrVal) {
+                        rebuilt += ns.substring(with: m.range)
+                    } else {
+                        let afterLoc = m.range.location + m.range.length
+                        if afterLoc < ns.length {
+                            let nextChar = ns.character(at: afterLoc)
+                            let needsSpace = nextChar != 0x20 && nextChar != 0x09 && nextChar != 0x0A
+                                && nextChar != 0x0D && nextChar != 0x2F && nextChar != 0x3E
+                            if needsSpace {
+                                rebuilt += " "
+                            }
+                        }
+                    }
+                    cursor = m.range.location + m.range.length
+                }
+                rebuilt += ns.substring(from: cursor)
+                out = rebuilt
+            }
+        }
+
+        // Neutralize external or script CSS url(...) and @import rules inside SVG style blocks/attributes.
+        out = replaceRegex(out, regex: svgUnsafeCSSUrlRegex, template: "none")
+        out = replaceRegex(out, regex: svgCSSImportRegex, template: "")
+        return out
+    }
+
+    private static func normalizedMimeType(_ raw: String) -> String {
+        let base = raw.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+        return base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func safeDataURIMimeType(_ raw: String) -> String? {
+        let normalized = normalizedMimeType(raw)
+        return allowedRasterDataURIMimeTypes.contains(normalized) ? normalized : nil
+    }
+
+    private static func decodeBasicHTMLReferences(_ raw: String) -> String {
+        var out = raw
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&colon;", with: ":")
+            .replacingOccurrences(of: "&tab;", with: "\t")
+            .replacingOccurrences(of: "&newline;", with: "\n")
+        let ns = out as NSString
+        let matches = svgNumericCharRefRegex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return out }
+        var rebuilt = ""
+        var cursor = 0
+        for m in matches {
+            rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            let scalarValue: UInt32?
+            if m.range(at: 1).location != NSNotFound {
+                scalarValue = UInt32(ns.substring(with: m.range(at: 1)), radix: 16)
+            } else if m.range(at: 2).location != NSNotFound {
+                scalarValue = UInt32(ns.substring(with: m.range(at: 2)), radix: 10)
+            } else {
+                scalarValue = nil
+            }
+            if let scalarValue, let scalar = UnicodeScalar(scalarValue) {
+                rebuilt.unicodeScalars.append(scalar)
+            }
+            cursor = m.range.location + m.range.length
+        }
+        rebuilt += ns.substring(from: cursor)
+        out = rebuilt
+        return out
+    }
+
+    private static func isSafeSVGHrefValue(_ raw: String) -> Bool {
+        let decoded = decodeBasicHTMLReferences(raw)
+        let compact = String(decoded.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.whitespacesAndNewlines.contains($0)
+        })
+        guard !compact.isEmpty else { return false }
+        if compact.hasPrefix("#") {
+            return compact.count > 1 && !compact.contains(":")
+        }
+        let lower = compact.lowercased()
+        guard lower.hasPrefix("data:") else { return false }
+        let afterData = String(lower.dropFirst(5))
+        guard let commaIdx = afterData.firstIndex(of: ",") else { return false }
+        let meta = String(afterData[..<commaIdx])
+        guard meta.hasSuffix(";base64") else { return false }
+        let mime = String(meta.dropLast(";base64".count))
+        return allowedRasterDataURIMimeTypes.contains(mime)
     }
 
     public static func escapeHTML(_ text: String) -> String {
@@ -1144,23 +1368,25 @@ public enum ResearchMarkdownHTMLConverter {
     }
 
     private static func parseStandaloneImageLine(_ line: String) -> (alt: String, src: String)? {
-        guard line.hasPrefix("!["),
-              let regex = try? NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(([^)\s]+)\)$"#) else {
-            return nil
-        }
+        guard line.hasPrefix("![") else { return nil }
         let ns = line as NSString
-        guard let m = regex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else {
+        guard let m = standaloneImageRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else {
             return nil
         }
         return (ns.substring(with: m.range(at: 1)), ns.substring(with: m.range(at: 2)))
     }
 
     private static func parseHeading(_ line: String) -> (level: Int, text: String)? {
-        guard let range = line.range(of: #"^(#{1,4})\s+"#, options: .regularExpression) else { return nil }
-        let hashes = line[range].filter { $0 == "#" }.count
-        let text = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return nil }
-        return (hashes, text)
+        guard line.hasPrefix("#") else { return nil }
+        let ns = line as NSString
+        guard let m = headingPrefixRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else {
+            return nil
+        }
+        let hashes = m.range(at: 1).length
+        let rest = ns.substring(from: m.range.location + m.range.length)
+            .trimmingCharacters(in: .whitespaces)
+        guard !rest.isEmpty else { return nil }
+        return (hashes, rest)
     }
 
     /// Strips redundant leading `Figure N:` prefixes and trailing `(Source: ...)` clauses so
@@ -1170,23 +1396,48 @@ public enum ResearchMarkdownHTMLConverter {
         while s.hasPrefix("*") && s.hasSuffix("*") && s.count > 2 {
             s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        s = replaceRegex(s, pattern: #"(?i)^figure\s+\d+\s*[:.—–-]\s*"#, template: "")
+        s = replaceRegex(s, regex: figurePrefixRegex, template: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let src = sourceNote?.trimmingCharacters(in: .whitespacesAndNewlines), !src.isEmpty {
-            let escapedFull = NSRegularExpression.escapedPattern(for: src)
-            s = replaceRegex(s, pattern: #"(?i)\s*\("# + escapedFull + #"\)\s*$"#, template: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let bare = replaceRegex(src, pattern: #"(?i)^source:\s*"#, template: "")
+            s = stripTrailingParenthesizedSource(s, target: src, allowOptionalSourcePrefix: false)
+            let bare = replaceRegex(src, regex: sourcePrefixRegex, template: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !bare.isEmpty {
-                let escapedBare = NSRegularExpression.escapedPattern(for: bare)
-                s = replaceRegex(s, pattern: #"(?i)\s*\((?:source:\s*)?"# + escapedBare + #"\)\s*$"#, template: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                s = stripTrailingParenthesizedSource(s, target: bare, allowOptionalSourcePrefix: true)
             }
         }
-        s = replaceRegex(s, pattern: #"(?i)\s*\(source:\s*[^)]+\)\s*$"#, template: "")
+        s = replaceRegex(s, regex: trailingSourceRegex, template: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return s
+    }
+
+    private static func stripTrailingParenthesizedSource(
+        _ text: String,
+        target: String,
+        allowOptionalSourcePrefix: Bool
+    ) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix(")") else { return trimmed }
+        let withoutClose = String(trimmed.dropLast())
+        let lowerWithoutClose = withoutClose.lowercased()
+        let lowerTarget = target.lowercased()
+        guard lowerWithoutClose.hasSuffix(lowerTarget) else { return trimmed }
+        let prefixEnd = withoutClose.index(withoutClose.endIndex, offsetBy: -target.count)
+        let beforeTarget = String(withoutClose[..<prefixEnd])
+        if beforeTarget.hasSuffix("(") {
+            return String(beforeTarget.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if allowOptionalSourcePrefix {
+            let trimmedBefore = beforeTarget.trimmingCharacters(in: .whitespaces)
+            if trimmedBefore.lowercased().hasSuffix("source:") {
+                let beforeSourceEnd = trimmedBefore.index(trimmedBefore.endIndex, offsetBy: -"source:".count)
+                let beforeSource = String(trimmedBefore[..<beforeSourceEnd])
+                if beforeSource.hasSuffix("(") {
+                    return String(beforeSource.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        return trimmed
     }
 
     private static func formatSourceDisplayLine(_ uri: String) -> String {
@@ -1214,12 +1465,23 @@ public enum ResearchMarkdownHTMLConverter {
     }
 
     private static func isOrderedListItem(_ line: String) -> Bool {
-        line.range(of: #"^\d+\.\s+"#, options: .regularExpression) != nil
+        matchesRegex(line, regex: orderedListPrefixRegex)
     }
 
     private static func orderedListStartNumber(_ line: String) -> Int? {
-        guard let range = line.range(of: #"^\d+(?=\.\s+)"#, options: .regularExpression) else { return nil }
-        return Int(line[range])
+        let ns = line as NSString
+        guard let m = orderedListPrefixRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else {
+            return nil
+        }
+        return Int(ns.substring(with: m.range(at: 1)))
+    }
+
+    private static func orderedListContent(_ line: String) -> String? {
+        let ns = line as NSString
+        guard let m = orderedListPrefixRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else {
+            return nil
+        }
+        return ns.substring(from: m.range.location + m.range.length)
     }
 
     private static func isTableSeparator(_ line: String) -> Bool {
@@ -1228,7 +1490,7 @@ public enum ResearchMarkdownHTMLConverter {
         let cells = splitTableCells(trimmed)
         guard !cells.isEmpty else { return false }
         return cells.allSatisfy { cell in
-            cell.range(of: #"^:?-{3,}:?$"#, options: .regularExpression) != nil
+            matchesRegex(cell, regex: tableSeparatorCellRegex)
         }
     }
 
@@ -1276,8 +1538,12 @@ public enum ResearchMarkdownHTMLConverter {
         return rows.count <= 8 ? "<div class=\"table-keep\">\n\(tableHTML)\n</div>" : tableHTML
     }
 
-    private static func replaceRegex(_ text: String, pattern: String, template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+    private static func matchesRegex(_ text: String, regex: NSRegularExpression) -> Bool {
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+
+    private static func replaceRegex(_ text: String, regex: NSRegularExpression, template: String) -> String {
         let range = NSRange(location: 0, length: (text as NSString).length)
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }

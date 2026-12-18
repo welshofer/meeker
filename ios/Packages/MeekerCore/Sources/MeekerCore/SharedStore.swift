@@ -47,6 +47,9 @@ public final class SharedStore: @unchecked Sendable {
         /// A failed transaction can return the last readable local content for display.
         /// Never use this transient, token-free snapshot to replace a live session.
         public fileprivate(set) var isReadOnlySnapshot = false
+        /// True when `meeker-state-v1.json` existed on disk but failed JSON decoding
+        /// and was quarantined instead of being overwritten with an empty state.
+        public fileprivate(set) var isCorruptSnapshot = false
         public var lastLocalMutationAtISO: String?
         public var lastWidgetCloudFetchISO: String?
 
@@ -194,6 +197,28 @@ public final class SharedStore: @unchecked Sendable {
             transform(&state)
             return true
         }
+    }
+
+    /// Mutates and persists state only if the store is writable and still belongs
+    /// to `expectedAccountKey` (`AccountSession.key(for:)`). Returns `false` without
+    /// writing if the snapshot is read-only or the active account changed mid-flight.
+    @discardableResult
+    public func mutateIfAccountMatches(
+        expectedAccountKey: String,
+        _ transform: (inout PersistedState) -> Void
+    ) -> Bool {
+        guard !expectedAccountKey.isEmpty else { return false }
+        var accepted = false
+        let result = update { state in
+            guard !state.isReadOnlySnapshot,
+                  AccountSession.key(for: state.cloudSettings) == expectedAccountKey else {
+                return false
+            }
+            transform(&state)
+            accepted = true
+            return true
+        }
+        return accepted && !result.isReadOnlySnapshot
     }
 
     /// Offline captures can coexist with unrelated edits, but must still belong
@@ -713,12 +738,10 @@ public final class SharedStore: @unchecked Sendable {
         )
     }
 
-    private func decodeSnapshot() -> PersistedState {
+    private func decodeSnapshot(quarantineOnCorruption: Bool = true) -> PersistedState {
+        let data: Data
         do {
-            let data = try Data(contentsOf: fileURL)
-            // Preserve existing corrupt-JSON recovery while distinguishing a
-            // file that cannot be opened from an empty first launch.
-            return (try? decoder.decode(PersistedState.self, from: data)) ?? PersistedState()
+            data = try Data(contentsOf: fileURL)
         } catch CocoaError.fileReadNoSuchFile {
             return PersistedState()
         } catch {
@@ -726,10 +749,43 @@ public final class SharedStore: @unchecked Sendable {
             unavailable.isReadOnlySnapshot = true
             return unavailable
         }
+
+        do {
+            return try decoder.decode(PersistedState.self, from: data)
+        } catch {
+            if quarantineOnCorruption {
+                quarantineCorruptSnapshotLocked(data: data)
+            }
+            var corrupt = PersistedState()
+            corrupt.isReadOnlySnapshot = true
+            corrupt.isCorruptSnapshot = true
+            return corrupt
+        }
+    }
+
+    private func quarantineCorruptSnapshotLocked(data: Data) {
+        let fm = FileManager.default
+        let dir = fileURL.deletingLastPathComponent()
+        let stem = fileURL.deletingPathExtension().lastPathComponent
+        let prefix = "\(stem).corrupt-"
+        if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for url in existing where url.lastPathComponent.hasPrefix(prefix) && url.pathExtension == "json" {
+                if let existingData = try? Data(contentsOf: url), existingData == data {
+                    return
+                }
+            }
+        }
+        let timestamp = Int(Date().timeIntervalSince1970)
+        var quarantineURL = fileURL.deletingPathExtension().appendingPathExtension("corrupt-\(timestamp).json")
+        if fm.fileExists(atPath: quarantineURL.path) {
+            let suffix = UUID().uuidString.prefix(8)
+            quarantineURL = fileURL.deletingPathExtension().appendingPathExtension("corrupt-\(timestamp)-\(suffix).json")
+        }
+        try? fm.copyItem(at: fileURL, to: quarantineURL)
     }
 
     private func readOnlySnapshot() -> PersistedState {
-        var state = decodeSnapshot()
+        var state = decodeSnapshot(quarantineOnCorruption: false)
         state.isReadOnlySnapshot = true
         state.cloudSettings.clearLocalTokens()
         return state
@@ -810,5 +866,17 @@ public final class SharedStore: @unchecked Sendable {
         } catch {
             return false
         }
+    }
+}
+
+public extension AccountSession {
+    /// Stable account identity key derived from `CloudSettings` so interactive widget
+    /// intents and background token refreshes can fence mutations against account switches
+    /// or sign-outs.
+    static func key(for settings: CloudSettings) -> String {
+        let userId = settings.userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let server = settings.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let mode = settings.explicitlySignedOut ? "signed_out" : "active"
+        return "\(mode)|\(userId)|\(server)"
     }
 }
