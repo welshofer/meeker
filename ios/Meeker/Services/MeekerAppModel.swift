@@ -10759,7 +10759,7 @@ final class MeekerAppModel {
         dueTime: String? = nil,
         priority: ActionPriority = .normal,
         listId: String? = nil
-    ) async {
+    ) async throws {
         do {
             let created = try await EventKitBridge.shared.createNativeReminder(
                 title: title,
@@ -10775,7 +10775,7 @@ final class MeekerAppModel {
             showToast("Added \"\(created.title)\" to \(created.listName)")
         } catch {
             MeekerHaptics.warning()
-            showToast("Could not add reminder: \(error.localizedDescription)")
+            throw error
         }
     }
 
@@ -10787,7 +10787,7 @@ final class MeekerAppModel {
         dueTime: String?? = nil,
         priority: ActionPriority,
         listId: String?
-    ) async {
+    ) async throws {
         do {
             let updated = try await EventKitBridge.shared.updateNativeReminder(
                 id: reminder.id,
@@ -10803,7 +10803,7 @@ final class MeekerAppModel {
             showToast("Updated \"\(updated.title)\" (\(updated.listName))")
         } catch {
             MeekerHaptics.warning()
-            showToast("Could not update reminder: \(error.localizedDescription)")
+            throw error
         }
     }
 
