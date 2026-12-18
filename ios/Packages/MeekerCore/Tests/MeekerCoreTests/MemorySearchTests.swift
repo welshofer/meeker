@@ -36,6 +36,18 @@ struct MemorySearchTests {
         #expect(MemorySearch.excerptAnswer(first).contains("stoneware"))
     }
 
+    @Test func questionFillerCannotTurnIntoAnAnimalMatch() {
+        let animal = MeekerSession(id: "animal", rawText: "A doe crossed the meadow.")
+        let verb = MeekerSession(id: "verb", rawText: "The radio does work.")
+        let unrelated = [animal, verb]
+        let query = "DOES my telescope have a case?"
+        #expect(MemorySearch.keywords(in: "Does it?").isEmpty)
+        #expect(MemorySearch.matches(query: query, sessions: unrelated).isEmpty)
+        #expect(MemorySearch.matches(query: "doe", sessions: unrelated).map(\.sessionId) == [animal.id])
+        let answer = MeekerSession(id: "answer", rawText: "The telescope has a padded case.")
+        #expect(MemorySearch.matches(query: query, sessions: unrelated + [answer]).map(\.sessionId) == [answer.id])
+    }
+
     @Test func normalizesPluralAndPossessiveWordsAcrossBoundaries() {
         let message = String(repeating: "filler ", count: 39) + "Maya’s shelves are oak."
         let saved = MeekerSession(id: "s", rawText: message)
