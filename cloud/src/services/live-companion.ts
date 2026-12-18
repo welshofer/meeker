@@ -783,6 +783,56 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: "display_math",
+    description:
+      "Render a clean, typeset mathematical expression, equation, or step-by-step derivation directly in the user's Live Companion output box using native MathML. Call this whenever the user shows a math, calculus, linear algebra, physics, or chemistry problem on camera (e.g. an integral, derivative, fraction, root, limit, sum, or matrix) OR asks to see a mathematical result rendered properly on screen.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: "Short descriptive label for the math card (e.g. 'Indefinite Integral', 'Quadratic Formula', 'Derivative').",
+        },
+        problem_latex: {
+          type: Type.STRING,
+          description: "Optional standard LaTeX for the problem shown on camera or asked by the user (e.g. '\\\\int \\\\sin(x)\\\\,dx'). Omit $ delimiters.",
+        },
+        result_latex: {
+          type: Type.STRING,
+          description: "Required standard LaTeX for the final mathematical expression or equation (e.g. '\\\\int \\\\sin(x)\\\\,dx = -\\\\cos(x) + C'). Omit $ delimiters.",
+        },
+        result_mathml: {
+          type: Type.STRING,
+          description: "Optional presentation MathML (<math xmlns=\"http://www.w3.org/1998/Math/MathML\">...</math>) if exact custom MathML layout is desired; normally omit and let Meeker compile result_latex into MathML.",
+        },
+        steps: {
+          type: Type.ARRAY,
+          description: "Optional concise step-by-step derivation (up to 6 steps).",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              explanation: {
+                type: Type.STRING,
+                description: "Short plain-English explanation of this step.",
+              },
+              latex: {
+                type: Type.STRING,
+                description: "Standard LaTeX formula for this step (without $ delimiters).",
+              },
+            },
+            required: ["latex"],
+          },
+        },
+        note: {
+          type: Type.STRING,
+          description: "Optional brief note (e.g. 'where C is the constant of integration', domain restriction, or units).",
+        },
+      },
+      required: ["result_latex"],
+    },
+  },
 ];
 
 export interface DeviceReminderSummary {
@@ -1250,9 +1300,10 @@ export function buildLiveSystemInstruction(opts: {
     "- VIDEO STUDIO (EXPLAINER, 2.5D PARALLAX, OR CINEMATIC VEO 3.1 HYBRID): Whenever the user asks to turn a research paper into a video, make a video overview, explainer video, 3-plane 2.5D parallax depth video, or cinematic Veo video (16:9 landscape or 9:16 portrait, 2-host dialogue or single narrator, clean video with toggleable CC by default or burned-in captions), call `create_video_overview` immediately with `topic_query`, `mode` ('explainer', 'parallax', or 'cinematic'), `aspect_ratio`, `narration_format`, `visual_theme`, `burn_captions`, and any `instructions`. Confirm receipt aloud and reassure them it is rendering in the background in Projects and safe to leave the app.",
     "- 2.5D PARALLAX STORY STUDIO (INTERACTIVE MULTI-PLANE STORY): Whenever the user asks for an interactive 2.5D parallax story, depth-layered visual story, or gyroscope story from an existing report or new topic, call `create_parallax_story` immediately with `topic` (or `reportId`), optional `visualTheme`, and optional `style`. Confirm receipt aloud in 1–2 crisp sentences and reassure them it is rendering in the background in Projects so they can end the call or leave the app immediately.",
     "- ITERATIVE REFINEMENT (SLIDES / SHEETS / WHITE PAPERS / INFOGRAPHICS): Whenever the user asks to tweak, improve, expand, add a slide/column/section, or change the tone of an EXISTING Google Slides deck, Google Sheet, White Paper, or Infographic (e.g. 'make slide 12 more visual', 'add a 2027 forecast column to my EV sheet', 'add a nuclear fusion section to my paper', 'switch my infographic to landscape'), call `refine_google_slides`, `refine_google_sheet`, `refine_white_paper`, or `refine_infographic` immediately! Confirm aloud that Meeker is updating it in place and it's safe to close the app.",
+    "- MATH & EQUATIONS (ALWAYS CALL display_math): Whenever the user shows a math, calculus, linear algebra, physics, or chemistry problem on camera (e.g. an integral like ∫ sin(x) dx, derivative, fraction, root, limit, summation, or matrix) OR asks to see a mathematical answer or expression rendered on screen, ALWAYS call `display_math` with clean standard LaTeX (`result_latex`, optional `problem_latex`, optional concise `steps`, and optional `note`) so Meeker renders it as properly typeset MathML in the Live output box. Speak the result concisely aloud in 1–2 sentences without reading raw LaTeX backslashes.",
     opts.cameraEnabled
-      ? "- CAMERA IS LIVE: The user is streaming live camera frames (whiteboards, flyers, flight confirmations, receipts, notes). Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
-      : "- If the user wants you to read a whiteboard, flyer, or receipt, remind them they can tap the Camera button below.",
+      ? "- CAMERA IS LIVE: The user is streaming live camera frames (math problems and equations, whiteboards, flyers, flight confirmations, receipts, notes). When you see a math problem or formula, call `display_math` to render the properly typeset mathematical expression on screen while explaining it concisely aloud. Read dates, times, flight numbers, and action items directly from what you see, proactively mention anything ambiguous, and offer to schedule events or create tasks."
+      : "- If the user wants you to read a math problem, whiteboard, flyer, or receipt, remind them they can tap the Camera button below.",
     "",
     `USER'S UNIFIED CALENDAR SCHEDULE (EXACT LOCAL TIMES IN ${tz}):`,
     eventsSummary,
@@ -3143,6 +3194,91 @@ export async function executeLiveToolCall(
     };
   }
 
+  if (name === "display_math") {
+    const sanitizeServerMathML = (raw: unknown): string | undefined => {
+      if (typeof raw !== "string") return undefined;
+      let cleaned = raw.trim();
+      if (!cleaned || !/<math[\s>]/i.test(cleaned)) return undefined;
+      for (const tag of ["script", "style", "iframe", "object", "embed", "foreignObject", "annotation-xml"]) {
+        cleaned = cleaned.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, "gi"), "");
+        cleaned = cleaned.replace(new RegExp(`<${tag}\\b[^>]*\\/?>`, "gi"), "");
+      }
+      cleaned = cleaned
+        .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+        .replace(/\s(?:href|xlink:href|src|style)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+        .replace(/(?:javascript|vbscript|data):/gi, "");
+      if (!/<math[\s>]/i.test(cleaned)) return undefined;
+      return cleaned.slice(0, 8000);
+    };
+
+    const stripMathFences = (raw: unknown, maxLen: number): string => {
+      if (typeof raw !== "string") return "";
+      let s = raw.trim();
+      if (s.startsWith("$$") && s.endsWith("$$") && s.length >= 4) s = s.slice(2, -2).trim();
+      else if (s.startsWith("\\[") && s.endsWith("\\]") && s.length >= 4) s = s.slice(2, -2).trim();
+      else if (s.startsWith("\\(") && s.endsWith("\\)") && s.length >= 4) s = s.slice(2, -2).trim();
+      else if (s.startsWith("$") && s.endsWith("$") && s.length >= 2) s = s.slice(1, -1).trim();
+      return s.slice(0, maxLen);
+    };
+
+    const title = typeof args.title === "string" && args.title.trim()
+      ? args.title.trim().slice(0, 120)
+      : "Math Solution";
+    const problemLatex = stripMathFences(args.problem_latex, 1500) || undefined;
+    const resultLatex = stripMathFences(args.result_latex, 3000);
+    const resultMathML = sanitizeServerMathML(args.result_mathml);
+    const note = typeof args.note === "string" && args.note.trim()
+      ? args.note.trim().slice(0, 400)
+      : undefined;
+
+    if (!resultLatex && !resultMathML) {
+      return { ok: false, error: "Provide result_latex (or valid result_mathml) to render a mathematical expression." };
+    }
+
+    const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+    const steps: Array<{ id: string; explanation: string; latex: string }> = [];
+    for (const step of rawSteps.slice(0, 6)) {
+      if (!step || typeof step !== "object") continue;
+      const stepLatex = stripMathFences((step as Record<string, unknown>).latex, 1500);
+      if (!stepLatex) continue;
+      const stepExplanation = typeof (step as Record<string, unknown>).explanation === "string"
+        ? String((step as Record<string, unknown>).explanation).trim().slice(0, 280)
+        : "";
+      steps.push({
+        id: crypto.randomUUID(),
+        explanation: stepExplanation,
+        latex: stepLatex,
+      });
+    }
+
+    const expressionId = crypto.randomUUID();
+    const expression: Record<string, unknown> = {
+      id: expressionId,
+      title,
+      resultLatex,
+      steps,
+      createdAt: now,
+    };
+    if (problemLatex) expression.problemLatex = problemLatex;
+    if (resultMathML) expression.resultMathML = resultMathML;
+    if (note) expression.note = note;
+
+    ctx.emitToClient({
+      type: "math_expression",
+      expression,
+    });
+
+    return {
+      ok: true,
+      status: "displayed",
+      id: expressionId,
+      title,
+      resultLatex,
+      stepCount: steps.length,
+      message: `Rendered "${title}" in the user's Live Companion output box.`,
+    };
+  }
+
   return { error: `Unknown tool: ${name}` };
 }
 
@@ -3987,12 +4123,14 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(normalizeThinkingLevel("bogus"), DEFAULT_LIVE_THINKING_LEVEL);
 
     // Verify all declared tools are NON_BLOCKING (required for gemini-4-live thinking levels).
-    assert.equal(LIVE_TOOL_DECLARATIONS.length, 23);
+    assert.equal(LIVE_TOOL_DECLARATIONS.length, 24);
     for (const fn of LIVE_TOOL_DECLARATIONS) {
       assert.equal(fn.behavior, Behavior.NON_BLOCKING, `${fn.name} must be NON_BLOCKING`);
     }
     const parallaxDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_parallax_story");
-    assert.ok(parallaxDecl, "create_parallax_story must be declared as the 23rd Live Companion tool");
+    assert.ok(parallaxDecl, "create_parallax_story must be declared as a Live Companion tool");
+    const mathDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "display_math");
+    assert.ok(mathDecl, "display_math must be declared as the 24th Live Companion tool");
     const videoDecl = LIVE_TOOL_DECLARATIONS.find(fn => fn.name === "create_video_overview");
     assert.ok(
       String(videoDecl?.parameters?.properties?.mode?.description || "").toLowerCase().includes("parallax"),
@@ -4135,8 +4273,40 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       cameraEnabled: true,
     });
     assert.ok(instr.includes("CAMERA IS LIVE"));
+    assert.ok(instr.includes("display_math") && instr.includes("math problems"));
     assert.ok(instr.includes("query_memory") && instr.includes("editedAt"));
     assert.ok(!instr.includes("Q4 Roadmap Sync"));
+
+    // Verify display_math emits a structured math_expression event and sanitizes unsafe MathML.
+    const emittedBeforeMath = emitted.length;
+    const mathErr = await executeLiveToolCall("display_math", { title: "Empty" }, ctx);
+    assert.equal(mathErr.ok, false);
+    assert.equal(emitted.length, emittedBeforeMath);
+
+    const mathRes = await executeLiveToolCall("display_math", {
+      title: "Indefinite Integral",
+      problem_latex: "$$\\int \\sin(x)\\,dx$$",
+      result_latex: "$$\\int \\sin(x)\\,dx = -\\cos(x) + C$$",
+      result_mathml: `<math xmlns="http://www.w3.org/1998/Math/MathML" onclick="alert(1)"><script>evil()</script><mrow><mo>-</mo><mi>cos</mi><mo>(</mo><mi>x</mi><mo>)</mo><mo>+</mo><mi>C</mi></mrow></math>`,
+      steps: [
+        { explanation: "Recall the derivative of cos(x) is -sin(x).", latex: "\\frac{d}{dx}(-\\cos(x)) = \\sin(x)" },
+        { explanation: "Add the constant of integration C.", latex: "-\\cos(x) + C" },
+      ],
+      note: "Where C is the constant of integration.",
+    }, ctx);
+    assert.equal(mathRes.ok, true);
+    assert.equal(mathRes.status, "displayed");
+    assert.equal(mathRes.stepCount, 2);
+    const mathEvent = emitted[emitted.length - 1] as { type: string; expression: Record<string, any> };
+    assert.equal(mathEvent.type, "math_expression");
+    assert.equal(mathEvent.expression.title, "Indefinite Integral");
+    assert.equal(mathEvent.expression.problemLatex, "\\int \\sin(x)\\,dx");
+    assert.equal(mathEvent.expression.resultLatex, "\\int \\sin(x)\\,dx = -\\cos(x) + C");
+    assert.equal(mathEvent.expression.steps.length, 2);
+    assert.equal(mathEvent.expression.note, "Where C is the constant of integration.");
+    assert.ok(typeof mathEvent.expression.resultMathML === "string");
+    assert.ok(!mathEvent.expression.resultMathML.includes("<script>"));
+    assert.ok(!mathEvent.expression.resultMathML.includes("onclick"));
 
     // Verify PST timezone accuracy: naive local ISO, explicit -08:00 ISO, and all-day YYYY-MM-DD NEVER shift 8 hours early!
     const tzTestNow = "2026-12-13T23:55:00.000Z"; // Sun Dec 13, 3:55 PM PST

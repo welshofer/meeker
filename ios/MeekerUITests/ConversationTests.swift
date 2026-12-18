@@ -139,6 +139,42 @@ final class LiveCameraRotationTests: XCTestCase {
         app.buttons["End live conversation and return"].tap()
         XCTAssertTrue(live.waitForExistence(timeout: 5))
     }
+
+    func testLiveMathCardRendersAndExpandsSteps() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--live-math-fixture"]
+        app.launch()
+
+        let live = app.buttons["capture.send"]
+        XCTAssertTrue(live.waitForExistence(timeout: 10))
+        XCTAssertTrue(live.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        live.tap()
+
+        let preview = app.otherElements["live.preview"].firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+
+        let title = app.staticTexts["Indefinite Integral"]
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["where C is the constant of integration."].exists)
+
+        let stepsToggle = app.buttons["live.math.stepsToggle"]
+        XCTAssertTrue(stepsToggle.waitForExistence(timeout: 5))
+        stepsToggle.tap()
+
+        let step1 = app.staticTexts["Recall that the derivative of cos(x) is -sin(x)."]
+        XCTAssertTrue(step1.waitForExistence(timeout: 5))
+
+        let copyButton = app.buttons["Copy LaTeX expression"]
+        XCTAssertTrue(copyButton.waitForExistence(timeout: 5))
+        copyButton.tap()
+        XCTAssertTrue(app.buttons["LaTeX copied"].waitForExistence(timeout: 3))
+
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "live-math-expanded"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
 }
 
 @MainActor

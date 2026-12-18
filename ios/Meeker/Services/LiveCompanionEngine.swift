@@ -7,6 +7,7 @@ struct LiveTranscriptTurn: Identifiable, Hashable, Sendable {
     let id: UUID
     let role: Role
     var text: String
+    var mathExpression: LiveMathExpression?
     let timestamp: Date
 
     enum Role: String, Sendable {
@@ -14,10 +15,17 @@ struct LiveTranscriptTurn: Identifiable, Hashable, Sendable {
         case assistant
     }
 
-    init(id: UUID = UUID(), role: Role, text: String, timestamp: Date = Date()) {
+    init(
+        id: UUID = UUID(),
+        role: Role,
+        text: String,
+        mathExpression: LiveMathExpression? = nil,
+        timestamp: Date = Date()
+    ) {
         self.id = id
         self.role = role
         self.text = text
+        self.mathExpression = mathExpression
         self.timestamp = timestamp
     }
 }
@@ -1123,10 +1131,21 @@ final class LiveCompanionEngine {
             let role: LiveTranscriptTurn.Role = roleRaw == "user" ? .user : .assistant
             if role == .user { interimUserText = "" }
             let newTurn = (obj["newTurn"] as? Bool) ?? false
-            if !newTurn, let lastIdx = turns.indices.last, turns[lastIdx].role == role {
+            if !newTurn, let lastIdx = turns.indices.last, turns[lastIdx].role == role, turns[lastIdx].mathExpression == nil {
                 turns[lastIdx].text += rawChunk
             } else if !rawChunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 turns.append(LiveTranscriptTurn(role: role, text: rawChunk))
+            }
+
+        case "math_expression":
+            if let exprObj = obj["expression"],
+               let exprData = try? JSONSerialization.data(withJSONObject: exprObj),
+               let decoded = try? JSONDecoder().decode(LiveMathExpression.self, from: exprData) {
+                let hasLatex = !decoded.resultLatex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let hasMathML = !(decoded.resultMathML?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                guard hasLatex || hasMathML else { return }
+                turns.append(LiveTranscriptTurn(role: .assistant, text: "", mathExpression: decoded))
+                MeekerHaptics.actionApproved()
             }
 
         case "turn_complete":
@@ -1267,6 +1286,7 @@ final class LiveCompanionEngine {
         case "complete_apple_reminder": return "Checking off Apple Reminder..."
         case "update_apple_reminder": return "Updating Apple Reminder..."
         case "delete_apple_reminder": return "Deleting Apple Reminder..."
+        case "display_math": return "Writing equation..."
         default: return "Working..."
         }
     }

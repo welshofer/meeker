@@ -97,7 +97,8 @@ struct LiveCompanionSheet: View {
             }
             .task {
                 #if DEBUG
-                if model.isUITest && ProcessInfo.processInfo.arguments.contains("--live-camera-fixture") {
+                if model.isUITest && (ProcessInfo.processInfo.arguments.contains("--live-camera-fixture")
+                    || ProcessInfo.processInfo.arguments.contains("--live-math-fixture")) {
                     // Exercise the real preview hierarchy without a camera, microphone or network.
                     fixtureWidth = 390
                     preparingConnection = false
@@ -107,6 +108,35 @@ struct LiveCompanionSheet: View {
                     camera.preview.isAccessibilityElement = true
                     camera.preview.accessibilityIdentifier = "live.preview"
                     camera.preview.accessibilityValue = UUID().uuidString
+                    if ProcessInfo.processInfo.arguments.contains("--live-math-fixture") {
+                        engine.turns = [
+                            LiveTranscriptTurn(role: .user, text: "What is the integral I’m showing you?"),
+                            LiveTranscriptTurn(
+                                role: .assistant,
+                                text: "The indefinite integral of sine of x dx is negative cosine of x plus C."
+                            ),
+                            LiveTranscriptTurn(
+                                role: .assistant,
+                                text: "",
+                                mathExpression: LiveMathExpression(
+                                    title: "Indefinite Integral",
+                                    problemLatex: #"\int \sin(x)\,dx"#,
+                                    resultLatex: #"\int \sin(x)\,dx = -\cos(x) + C"#,
+                                    steps: [
+                                        LiveMathStep(
+                                            explanation: "Recall that the derivative of cos(x) is -sin(x).",
+                                            latex: #"\frac{d}{dx}\left(-\cos(x)\right) = \sin(x)"#
+                                        ),
+                                        LiveMathStep(
+                                            explanation: "Add the constant of integration C.",
+                                            latex: #"-\cos(x) + C"#
+                                        ),
+                                    ],
+                                    note: "where C is the constant of integration."
+                                )
+                            ),
+                        ]
+                    }
                     return
                 }
                 #endif
@@ -430,11 +460,15 @@ struct LiveCompanionSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(engine.turns) { turn in
-                        let user = turn.role == .user
-                        Text(user ? "“\(turn.text)”" : turn.text)
-                            .font(user ? .headline : .body)
-                            .textSelection(.enabled)
-                            .accessibilityLabel("\(user ? "You" : "Meeker"), \(turn.text)")
+                        if let math = turn.mathExpression {
+                            MathExpressionCardView(expression: math)
+                        } else {
+                            let user = turn.role == .user
+                            Text(user ? "“\(turn.text)”" : turn.text)
+                                .font(user ? .headline : .body)
+                                .textSelection(.enabled)
+                                .accessibilityLabel("\(user ? "You" : "Meeker"), \(turn.text)")
+                        }
                     }
                     if !engine.interimUserText.isEmpty {
                         Text(engine.interimUserText).foregroundStyle(.secondary)
@@ -449,6 +483,11 @@ struct LiveCompanionSheet: View {
                 .padding(.vertical, 12)
             }
             .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                if hasConversation {
+                    proxy.scrollTo("latest", anchor: .bottom)
+                }
+            }
             .onChange(of: engine.turns.count + engine.liveActions.count) { _, _ in
                 withAnimation(reduceMotion ? nil : .snappy) {
                     proxy.scrollTo("latest", anchor: .bottom)
