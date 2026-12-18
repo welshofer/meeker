@@ -106,7 +106,15 @@ public enum NaturalDateQuickParser {
                 continue
             }
 
-            // 4. "today" / "tomorrow" / "tmrw"
+            // 4. Consume the full phrase before its final word can resolve to just one day.
+            if lower == "day", i + 2 < tokens.count,
+               tokens[i + 1].lowercased() == "after",
+               tokens[i + 2].lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ",.;")) == "tomorrow" {
+                if i > 0, tokens[i - 1].lowercased() == "the" { kept.removeLast() }
+                resolvedDay = calendar.date(byAdding: .day, value: 2, to: todayStart)
+                i += 3
+                continue
+            }
             if lower == "today" {
                 resolvedDay = todayStart
                 i += 1
