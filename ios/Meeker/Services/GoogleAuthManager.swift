@@ -157,13 +157,16 @@ final class GoogleAuthManager: NSObject, ASWebAuthenticationPresentationContextP
             throw NSError(domain: "MeekerAuth", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid Google OAuth configuration."])
         }
 
-        let callbackURL: URL = try await Self.runWebAuthSession(
-            url: authURL,
-            callbackScheme: reversedScheme,
-            presenter: self,
-            retain: { [weak self] s in self?.activeSession = s }
-        )
-        activeSession = nil
+        let callbackURL: URL
+        do {
+            defer { activeSession = nil }
+            callbackURL = try await Self.runWebAuthSession(
+                url: authURL,
+                callbackScheme: reversedScheme,
+                presenter: self,
+                retain: { [weak self] s in self?.activeSession = s }
+            )
+        }
 
         let callbackItems = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?.queryItems
         if let oauthError = callbackItems?.first(where: { $0.name == "error" })?.value, !oauthError.isEmpty {
@@ -346,27 +349,27 @@ final class GoogleAuthManager: NSObject, ASWebAuthenticationPresentationContextP
         }
     }
 
-    private nonisolated static func runWebAuthSession(
+    private static func runWebAuthSession(
         url: URL,
         callbackScheme: String,
         presenter: ASWebAuthenticationPresentationContextProviding,
         retain: @escaping @MainActor (ASWebAuthenticationSession?) -> Void
     ) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
-            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: callbackScheme) { callbackURL, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let callbackURL {
-                    continuation.resume(returning: callbackURL)
-                } else {
-                    continuation.resume(throwing: NSError(domain: "MeekerAuth", code: 2, userInfo: [NSLocalizedDescriptionKey: "Sign-in cancelled."]))
-                }
+        try Task.checkCancellation()
+        let coordinator = WebAuthSessionCoordinator()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                coordinator.start(
+                    url: url,
+                    callbackScheme: callbackScheme,
+                    presenter: presenter,
+                    retain: retain,
+                    continuation: continuation
+                )
             }
+        } onCancel: {
             Task { @MainActor in
-                session.presentationContextProvider = presenter
-                session.prefersEphemeralWebBrowserSession = false
-                retain(session)
-                session.start()
+                coordinator.cancel()
             }
         }
     }
@@ -386,5 +389,87 @@ final class GoogleAuthManager: NSObject, ASWebAuthenticationPresentationContextP
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+}
+
+@MainActor
+private final class WebAuthSessionCoordinator {
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var session: ASWebAuthenticationSession?
+    private var retain: (@MainActor (ASWebAuthenticationSession?) -> Void)?
+    private var finished = false
+    private var pendingResult: Result<URL, Error>?
+
+    func start(
+        url: URL,
+        callbackScheme: String,
+        presenter: ASWebAuthenticationPresentationContextProviding,
+        retain: @escaping @MainActor (ASWebAuthenticationSession?) -> Void,
+        continuation: CheckedContinuation<URL, Error>
+    ) {
+        self.retain = retain
+        if finished {
+            let result = pendingResult ?? .failure(CancellationError())
+            pendingResult = nil
+            self.retain = nil
+            retain(nil)
+            continuation.resume(with: result)
+            return
+        }
+        self.continuation = continuation
+
+        let session = ASWebAuthenticationSession(
+            url: url,
+            callbackURLScheme: callbackScheme
+        ) { @Sendable [weak self] callbackURL, error in
+            let result: Result<URL, Error>
+            if let error {
+                result = .failure(error)
+            } else if let callbackURL {
+                result = .success(callbackURL)
+            } else {
+                result = .failure(NSError(
+                    domain: "MeekerAuth",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Sign-in cancelled."]
+                ))
+            }
+            Task { @MainActor in
+                self?.finish(result)
+            }
+        }
+        session.presentationContextProvider = presenter
+        session.prefersEphemeralWebBrowserSession = false
+        self.session = session
+        retain(session)
+
+        let started = session.start()
+        if !started {
+            finish(.failure(NSError(
+                domain: "MeekerAuth",
+                code: 8,
+                userInfo: [NSLocalizedDescriptionKey: "Could not start Google sign-in session."]
+            )))
+        }
+    }
+
+    func cancel() {
+        session?.cancel()
+        finish(.failure(CancellationError()))
+    }
+
+    private func finish(_ result: Result<URL, Error>) {
+        guard !finished else { return }
+        finished = true
+        session = nil
+        let retainCallback = retain
+        retain = nil
+        retainCallback?(nil)
+        if let continuation {
+            self.continuation = nil
+            continuation.resume(with: result)
+        } else {
+            pendingResult = result
+        }
     }
 }

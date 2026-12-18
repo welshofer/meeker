@@ -154,6 +154,7 @@ struct MemoryView: View {
     }
 
     private func dayTitle(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) { return "Today" }
         if Calendar.current.isDateInYesterday(date) { return "Yesterday" }
         if date == Calendar.current.startOfDay(for: Date.distantPast) { return "Earlier" }
         return date.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
@@ -240,7 +241,7 @@ struct MemoryView: View {
                         } label: {
                             Text("#\(topic.label)")
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(active ? Color.white : Color.primary)
+                                .foregroundStyle(active ? MeekerTheme.onAccent : Color.primary)
                                 .padding(.horizontal, 12).padding(.vertical, 7)
                                 .background(active ? MeekerTheme.amber : MeekerTheme.field, in: Capsule())
                         }

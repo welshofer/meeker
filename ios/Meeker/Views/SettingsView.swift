@@ -444,6 +444,9 @@ private struct SettingsDetail: View {
                 }
             }
         }
+        .onDisappear {
+            model.flushPendingCredentialSettingsSave()
+        }
         .sheet(item: $activeThemeSettingTarget) { target in
             let currentTheme = resolvedDefaultTheme(for: target)
             VisualThemePickerSheet(
@@ -959,6 +962,7 @@ private struct SettingsDetail: View {
     @ViewBuilder private var advanced: some View {
         DisclosureGroup("Cloud address") { cloudURLTextField }
         Button {
+            model.flushPendingCredentialSettingsSave()
             testingConnection = true
             Task {
                 await model.checkCloudHealthAndSync()
@@ -1230,14 +1234,14 @@ private struct SettingsDetail: View {
         TextField("Cloud Run URL (https://...run.app)", text: Binding(
             get: { model.cloudSettings.serverURL },
             set: { newVal in
-                model.cloudSettings.serverURL = newVal
-                SharedStore.shared.mutate { $0.cloudSettings.serverURL = newVal }
+                model.updateCloudCredentialSetting { $0.serverURL = newVal }
             }
         ))
         .meekerPaste()
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .keyboardType(.URL)
+        .onSubmit { model.flushPendingCredentialSettingsSave() }
     }
 
     @ViewBuilder
@@ -1245,24 +1249,24 @@ private struct SettingsDetail: View {
         SecureField("Google iOS OAuth Client ID", text: Binding(
             get: { model.cloudSettings.googleIosClientId },
             set: { val in
-                model.cloudSettings.googleIosClientId = val
-                SharedStore.shared.mutate { $0.cloudSettings.googleIosClientId = val }
+                model.updateCloudCredentialSetting { $0.googleIosClientId = val }
             }
         ))
         .meekerPaste()
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
+        .onSubmit { model.flushPendingCredentialSettingsSave() }
 
         SecureField("Firebase Web API Key (optional)", text: Binding(
             get: { model.cloudSettings.firebaseWebApiKey },
             set: { val in
-                model.cloudSettings.firebaseWebApiKey = val
-                SharedStore.shared.mutate { $0.cloudSettings.firebaseWebApiKey = val }
+                model.updateCloudCredentialSetting { $0.firebaseWebApiKey = val }
             }
         ))
         .meekerPaste()
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
+        .onSubmit { model.flushPendingCredentialSettingsSave() }
     }
 
     private func refreshNotificationStatus() async {

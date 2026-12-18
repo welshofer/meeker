@@ -235,6 +235,7 @@ final class EventKitBridge: @unchecked Sendable {
 
                 let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
                 let sorted = store.events(matching: predicate)
+                    .filter { Self.isVisible($0) }
                     .sorted { $0.startDate < $1.startDate }
                     .prefix(120)
 
@@ -927,7 +928,13 @@ final class EventKitBridge: @unchecked Sendable {
                 return ["status": "error", "error": "Missing title_query."]
             }
             let (all, _) = await fetchAllReminders(includeCompleted: false, promptIfNeeded: false)
-            guard let match = Self.findBestReminderMatch(in: all, titleQuery: titleQuery, listName: listName, preferIncomplete: true) else {
+            guard let match = Self.findBestReminderMatch(
+                in: all,
+                titleQuery: titleQuery,
+                listName: listName,
+                preferIncomplete: true,
+                strictness: .destructive
+            ) else {
                 return ["status": "not_found", "message": "No open Apple Reminder matched \"\(titleQuery)\"."]
             }
             do {
@@ -1043,41 +1050,28 @@ final class EventKitBridge: @unchecked Sendable {
         in items: [AppleReminderItem],
         titleQuery: String,
         listName: String?,
-        preferIncomplete: Bool
+        preferIncomplete: Bool,
+        strictness: ReminderMatchStrictness = .standard
     ) -> AppleReminderItem? {
-        let q = titleQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return nil }
-
-        var pool = items
-        if isTodayList(listName) {
-            let today = DateFormatting.ymdString()
-            pool = items.filter { ReminderDay.isToday($0.dueDate, todayYMD: today) }
-        } else if let listName, !listName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let lf = listName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let scoped = items.filter {
-                let t = $0.listName.lowercased()
-                return t == lf || t.contains(lf) || lf.contains(t)
-            }
-            if !scoped.isEmpty { pool = scoped }
+        let candidates = items.map {
+            ReminderCandidate(
+                id: $0.id,
+                title: $0.title,
+                listName: $0.listName,
+                isCompleted: $0.isCompleted,
+                dueDate: $0.dueDate
+            )
         }
-        if preferIncomplete {
-            let openOnly = pool.filter { !$0.isCompleted }
-            if !openOnly.isEmpty { pool = openOnly }
+        guard let matched = ReminderMatcher.bestMatch(
+            in: candidates,
+            titleQuery: titleQuery,
+            listName: listName,
+            preferIncomplete: preferIncomplete,
+            strictness: strictness
+        ) else {
+            return nil
         }
-
-        if let exact = pool.first(where: { $0.title.lowercased() == q }) { return exact }
-        if let substr = pool.first(where: { $0.title.lowercased().contains(q) || q.contains($0.title.lowercased()) }) { return substr }
-
-        let qTokens = Set(q.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 2 })
-        guard !qTokens.isEmpty else { return nil }
-        return pool
-            .map { item -> (item: AppleReminderItem, score: Int) in
-                let tTokens = Set(item.title.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-                return (item, qTokens.intersection(tTokens).count)
-            }
-            .filter { $0.score > 0 }
-            .sorted { $0.score > $1.score }
-            .first?.item
+        return items.first { $0.id == matched.id }
     }
 
     private static func mapReminder(_ r: EKReminder) -> AppleReminderItem {

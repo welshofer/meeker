@@ -19,7 +19,10 @@ struct QuickCaptureWidget: Widget {
 
 private struct QuickCaptureWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var colorScheme
     let entry: MeekerWidgetEntry
+
+    private var accentInk: Color { colorScheme == .dark ? .orange : WidgetPalette.amber }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -61,11 +64,12 @@ private struct QuickCaptureWidgetView: View {
                     HStack(spacing: 4) {
                         Text("\(entry.suggestionCount) suggestion\(entry.suggestionCount == 1 ? "" : "s") waiting")
                             .lineLimit(1).minimumScaleFactor(0.8)
+                            .privacySensitive()
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.right")
                     }
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(WidgetPalette.amber)
+                    .foregroundStyle(accentInk)
                 }
                 .accessibilityHint("Opens the suggestion in its Capture conversation")
             } else {

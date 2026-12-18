@@ -188,7 +188,7 @@ struct ScheduleWeek: View {
                 Text(date, format: .dateTime.weekday(typeSize.isAccessibilitySize ? .narrow : .abbreviated))
                     .font(.caption.weight(.medium)).foregroundStyle(isToday ? MeekerTheme.amber : .secondary)
                 Text(date, format: .dateTime.day()).font(.headline)
-                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .foregroundStyle(selected ? MeekerTheme.onAccent : Color.primary)
                     .frame(width: 34, height: 34)
                     .background(selected ? MeekerTheme.amber : Color.clear, in: Circle())
                     .overlay { if isToday && !selected { Circle().stroke(MeekerTheme.amber, lineWidth: 1.5) } }

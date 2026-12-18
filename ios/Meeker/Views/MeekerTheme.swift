@@ -1,3 +1,4 @@
+import Combine
 import MeekerCore
 import SwiftUI
 import UIKit
@@ -408,17 +409,21 @@ struct AccountAvatar: View {
 struct VoiceOrb: View {
     let diameter: CGFloat
     var level: Double = 0
+    var animated: Bool? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     @Environment(\.scenePhase) private var scenePhase
     @State private var origin = Date()
     @State private var visible = false
+    @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     var body: some View {
         let side = diameter * 1.10
-        let animated = visible && !reduceMotion && diameter > 48 && scenePhase == .active
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !animated)) { tick in
-            let elapsed = tick.date.timeIntervalSince(origin)
+        let wantsAnimation = animated ?? (diameter > 48)
+        let pausedForPower = lowPowerMode && level < 0.05
+        let isAnimating = visible && !reduceMotion && wantsAnimation && !pausedForPower && scenePhase == .active
+        let pad = ceil(side * 0.14)
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !isAnimating)) { tick in
+            let elapsed = max(0, tick.date.timeIntervalSince(origin)).truncatingRemainder(dividingBy: 3600)
             Image("VoiceOrb")
                 .resizable()
                 .scaledToFit()
@@ -426,15 +431,24 @@ struct VoiceOrb: View {
                 .distortionEffect(
                     ShaderLibrary.meekerCurrent(.float(Float(side)), .float(Float(elapsed)),
                         .float(Float(min(1, max(0, level))))),
-                    maxSampleOffset: CGSize(width: side, height: side),
-                    isEnabled: animated
+                    maxSampleOffset: CGSize(width: pad, height: pad),
+                    isEnabled: isAnimating
                 )
                 .animation(.smooth(duration: 0.16), value: level)
         }
         .shadow(color: MeekerTheme.amber.opacity(0.19), radius: diameter * 0.07, y: diameter * 0.08)
         .accessibilityHidden(true)
-        .onAppear { visible = true }
+        .onAppear {
+            visible = true
+            lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
         .onDisappear { visible = false }
+        .onReceive(
+            NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
     }
 }
 

@@ -365,7 +365,7 @@ private struct VisualThemeCategoryBar: View {
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 6)
-            .foregroundStyle(isSelected ? Color.white : Color.primary)
+            .foregroundStyle(isSelected ? MeekerTheme.onAccent : Color.primary)
             .background(
                 Capsule()
                     .fill(isSelected ? MeekerTheme.amber : MeekerTheme.cardBackground)

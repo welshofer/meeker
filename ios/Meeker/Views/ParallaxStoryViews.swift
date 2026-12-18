@@ -1577,10 +1577,19 @@ private final class ParallaxMotionCoordinator: NSObject, WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction
     ) async -> WKNavigationActionPolicy {
         guard let url = navigationAction.request.url else {
-            return .allow
+            return .cancel
         }
         if url.isFileURL {
-            return .allow
+            guard let rootURL = allowedReadRoot else {
+                return .cancel
+            }
+            let rootPath = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let urlPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+            let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            if urlPath == rootPath || urlPath.hasPrefix(rootPrefix) {
+                return .allow
+            }
+            return .cancel
         }
         if navigationAction.navigationType == .linkActivated,
            let scheme = url.scheme?.lowercased(),

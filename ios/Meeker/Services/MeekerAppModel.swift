@@ -5,6 +5,46 @@ import Observation
 import UIKit
 import WidgetKit
 
+/// Thread-safe one-shot box for a `UIBackgroundTaskIdentifier` so the UIKit
+/// expiration handler can call `UIApplication.shared.endBackgroundTask`
+/// synchronously before returning without double-ending or colliding with a
+/// replacement task stored under the same key.
+private final class ManagedBackgroundTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskId: UIBackgroundTaskIdentifier = .invalid
+    private var expiredBeforeSet = false
+
+    func store(_ id: UIBackgroundTaskIdentifier) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if expiredBeforeSet {
+            taskId = .invalid
+            return false
+        }
+        taskId = id
+        return true
+    }
+
+    func takeForExpiration() -> UIBackgroundTaskIdentifier {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = taskId
+        taskId = .invalid
+        if id == .invalid {
+            expiredBeforeSet = true
+        }
+        return id
+    }
+
+    func take() -> UIBackgroundTaskIdentifier {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = taskId
+        taskId = .invalid
+        return id
+    }
+}
+
 enum AppTab: Hashable {
     case capture
     case today
@@ -172,6 +212,7 @@ final class MeekerAppModel {
     private var parallaxStoryPollTasks: [String: Task<Void, Never>] = [:]
     private var whitePaperVariantPollTasks: [String: Task<Void, Never>] = [:]
     private var enrichResearchPollTasks: [String: Task<Void, Never>] = [:]
+    private var pollTokens: [String: UUID] = [:]
     private static let recentOpenedArtifactIdsKey = "meeker.recentOpenedArtifactIds"
     private static let maxRecentOpenedArtifacts = 16
     private var liveSyncStreamTask: Task<Void, Never>?
@@ -188,13 +229,14 @@ final class MeekerAppModel {
     )
     private var didScheduleLaunchMediaPrune = false
     @ObservationIgnored nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
-    private var managedBackgroundTasks: [String: UIBackgroundTaskIdentifier] = [:]
+    private var managedBackgroundTasks: [String: (id: UIBackgroundTaskIdentifier, box: ManagedBackgroundTaskBox)] = [:]
     private var debounceTask: Task<Void, Never>?
     private var activePipelineTask: Task<Void, Never>?
     private var undoExpiryTask: Task<Void, Never>?
     private var briefingDebounceTask: Task<Void, Never>?
     private var remindersRefreshDebounceTask: Task<Void, Never>?
     private var widgetReloadDebounceTask: Task<Void, Never>?
+    private var credentialSettingsSaveTask: Task<Void, Never>?
     private var conflictRefreshTask: Task<Void, Never>?
     private var warmCacheTask: Task<Void, Never>?
     private var lastAppliedStoreVersion: Int = 0
@@ -1003,6 +1045,35 @@ final class MeekerAppModel {
         }
     }
 
+    /// Updates Cloud / OAuth settings in memory and debounces persistence off-MainActor
+    /// so keystroke-by-keystroke typing never triggers synchronous disk/Keychain writes.
+    func updateCloudCredentialSetting(
+        _ update: (inout CloudSettings) -> Void,
+        immediate: Bool = false
+    ) {
+        update(&cloudSettings)
+        credentialSettingsSaveTask?.cancel()
+        credentialSettingsSaveTask = nil
+        if immediate {
+            persistAndReloadWidgets(reloadWidgets: false)
+        } else {
+            credentialSettingsSaveTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self else { return }
+                self.credentialSettingsSaveTask = nil
+                self.persistAndReloadWidgets(reloadWidgets: false)
+            }
+        }
+    }
+
+    /// Flushes any pending debounced Cloud / OAuth settings write immediately.
+    func flushPendingCredentialSettingsSave() {
+        guard let pending = credentialSettingsSaveTask else { return }
+        pending.cancel()
+        credentialSettingsSaveTask = nil
+        persistAndReloadWidgets(reloadWidgets: false)
+    }
+
     /// Coalesces rapid bursts of state saves into a single off-main-thread WidgetKit timeline reload.
     private func scheduleWidgetTimelineReload() {
         widgetReloadDebounceTask?.cancel()
@@ -1277,6 +1348,7 @@ final class MeekerAppModel {
                     if !divergent.isEmpty {
                         var pushedAny = false
                         for push in divergent {
+                            guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
                             do {
                                 let res: ActionMutationResponse
                                 switch push.kind {
@@ -1295,16 +1367,21 @@ final class MeekerAppModel {
                                 default:
                                     continue
                                 }
+                                guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
                                 if let serverItem = res.item {
                                     replaceItem(serverItem)
                                 }
                                 pushedAny = true
                             } catch {
+                                if error is CancellationError || !accountSession.accepts(syncRequest, in: cloudSettings) {
+                                    break
+                                }
                                 if !isClientDropError(error) {
                                     queueOfflineMutation(itemId: push.itemId, kind: push.kind)
                                 }
                             }
                         }
+                        guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
                         if pushedAny {
                             lastActionsETag = nil
                             persistAndReloadWidgets(reloadWidgets: false)
@@ -1320,6 +1397,7 @@ final class MeekerAppModel {
                     }
                 }
             }
+            guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
             if let remoteReports {
                 hydrateReportsFromCloud(remoteReports)
             }
@@ -1360,15 +1438,17 @@ final class MeekerAppModel {
             // Run slower secondary enrichments (AI briefing, EventKit reminders, legacy stub repair)
             // non-blockingly so core synced actions/tasks/research appear immediately.
             Task { [weak self] in
-                guard let self else { return }
+                guard let self, self.accountSession.accepts(syncRequest, in: self.cloudSettings) else { return }
                 await self.refreshBriefing()
             }
             Task { [weak self] in
-                guard let self else { return }
+                guard let self, self.accountSession.accepts(syncRequest, in: self.cloudSettings) else { return }
                 await self.refreshAppleReminders(promptIfNeeded: false)
+                guard self.accountSession.accepts(syncRequest, in: self.cloudSettings) else { return }
                 await self.healLegacyOfflineResearchStubs()
             }
         } catch {
+            guard generation == accountSession.generation, !Task.isCancelled else { return }
             cloudReachable = false
             lastHealthLatencyMs = nil
             memoryStats = ActionSyncMerger.computeLocalMemoryStats(sessions: sessions, actionItems: actionItems)
@@ -1797,7 +1877,8 @@ final class MeekerAppModel {
 
     func cancelCurrentRecording() {
         guard speech.isRecording else { return }
-        if let url = speech.stopRecording() { try? FileManager.default.removeItem(at: url) }
+        if let url = speech.stopRecording(allowFinalDrain: false) { try? FileManager.default.removeItem(at: url) }
+        speech.finishDrainingFinalTranscript()
         LiveActivityManager.shared.end()
         transcript = transcriptAtRecordingStart
         MeekerHaptics.recordingStopped()
@@ -1847,6 +1928,7 @@ final class MeekerAppModel {
         defer { isFinalizingRecording = false }
 
         try? await Task.sleep(for: .milliseconds(250))
+        speech.finishDrainingFinalTranscript()
 
         let afterStop = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         if afterStop == transcriptAtRecordingStart, let wavURL = recordedWavURL {
@@ -1890,19 +1972,27 @@ final class MeekerAppModel {
     }
 
     private func transcribeCapturedAudioInCloud(fileURL: URL) async {
-        guard let data = try? Data(contentsOf: fileURL), data.count > 2000 else {
+        let priorStatus = speech.statusMessage
+        busyTranscribingAudio = true
+        speech.statusMessage = "Transcribing audio with Gemini..."
+        defer { busyTranscribingAudio = false }
+
+        let chunks: [Data]? = await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: fileURL), data.count > 2000 else {
+                return nil
+            }
+            return AudioChunker.splitWAV(data)
+        }.value
+
+        guard let chunks, !chunks.isEmpty else {
+            speech.statusMessage = priorStatus
             try? FileManager.default.removeItem(at: fileURL)
             pendingRetryAudioURL = nil
             return
         }
 
-        busyTranscribingAudio = true
-        speech.statusMessage = "Transcribing audio with Gemini..."
-        defer { busyTranscribingAudio = false }
-
         await ensureFirebaseAuthSession()
         do {
-            let chunks = AudioChunker.splitWAV(data)
             var parts: [String] = []
             for (idx, chunk) in chunks.enumerated() {
                 if chunks.count > 1 {
@@ -5223,25 +5313,30 @@ final class MeekerAppModel {
     }
 
     private func startPollingInfographic(reportId: String, itemId: String, isStandaloneBrief: Bool) {
-        infographicPollTasks[reportId]?.cancel()
         let bgKey = "meeker-infographic-\(reportId)"
+        let token = UUID()
+        infographicPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
         infographicPollTasks[reportId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.infographicPollTasks.removeValue(forKey: reportId)
-                self.endManagedBackgroundTask(key: bgKey)
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.infographicPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
             }
             let deadline = Date().addingTimeInterval(300)
             while Date() < deadline {
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchWhitePaperReport(reportId: reportId)
                     }
-                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     if isStandaloneBrief {
                         self.applyBriefInfographicReport(remote, itemId: itemId)
                     } else {
@@ -5699,15 +5794,28 @@ final class MeekerAppModel {
             return cachedURL
         }
 
+        let targetURL = videoMediaDiskURL(for: reportId, assetId: resolvedAssetForDisk)
+        let stagingURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeker-video-stage-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: stagingURL) }
+
         await ensureFirebaseAuthSession()
-        let downloaded = try await performAuthedCloudCall {
-            try await self.api.downloadWhitePaperVideo(reportId: reportId, assetId: effectiveAsset)
+        _ = try await performAuthedCloudCall {
+            try await self.api.downloadWhitePaperVideoToFile(
+                reportId: reportId,
+                assetId: effectiveAsset,
+                destinationURL: stagingURL
+            )
         }
 
-        let targetURL = videoMediaDiskURL(for: reportId, assetId: resolvedAssetForDisk)
+        let fm = FileManager.default
         let dir = targetURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try downloaded.data.write(to: targetURL, options: [.atomic])
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: targetURL.path) {
+            _ = try fm.replaceItemAt(targetURL, withItemAt: stagingURL)
+        } else {
+            try fm.moveItem(at: stagingURL, to: targetURL)
+        }
         MeekerMediaCache.shared.scheduleDiskPrune(
             directory: videoMediaDirectoryURL(),
             maxBytes: MeekerMediaCache.maxVideoDiskBytes
@@ -6482,26 +6590,31 @@ final class MeekerAppModel {
     }
 
     private func startPollingVideo(reportId: String, itemId: String, isStandaloneBrief: Bool) {
-        videoPollTasks[reportId]?.cancel()
         let bgKey = "meeker-video-\(reportId)"
+        let token = UUID()
+        videoPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
         videoPollTasks[reportId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.videoPollTasks.removeValue(forKey: reportId)
-                self.endManagedBackgroundTask(key: bgKey)
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.videoPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
             }
             // Poll for up to 15 minutes (adaptive: 15s when SSE live, 3s fallback) to accommodate Veo 3.1 Cinematic renders.
             let deadline = Date().addingTimeInterval(900)
             while Date() < deadline {
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(3)))
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchWhitePaperReport(reportId: reportId)
                     }
-                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     if isStandaloneBrief {
                         self.applyBriefVideoReport(remote, itemId: itemId)
                     } else {
@@ -6805,26 +6918,32 @@ final class MeekerAppModel {
     }
 
     private func startPollingParallaxStory(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        parallaxStoryPollTasks[reportId]?.cancel()
         let bgKey = "meeker-pstory-\(reportId)"
+        let token = UUID()
+        parallaxStoryPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
         parallaxStoryPollTasks[reportId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.parallaxStoryPollTasks.removeValue(forKey: reportId)
-                self.endManagedBackgroundTask(key: bgKey)
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.parallaxStoryPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
             }
             let deadline = Date().addingTimeInterval(600)
             while Date() < deadline {
-                if Task.isCancelled { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(3)))
-                if Task.isCancelled { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchWhitePaperReport(reportId: reportId)
                     }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                     self.applyParallaxStoryReport(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
 
@@ -7224,26 +7343,32 @@ final class MeekerAppModel {
     }
 
     private func startPollingWhitePaperVariant(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        whitePaperVariantPollTasks[reportId]?.cancel()
         let bgKey = "meeker-wp-variant-\(reportId)"
+        let token = UUID()
+        whitePaperVariantPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
         whitePaperVariantPollTasks[reportId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.whitePaperVariantPollTasks.removeValue(forKey: reportId)
-                self.endManagedBackgroundTask(key: bgKey)
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.whitePaperVariantPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
             }
             let deadline = Date().addingTimeInterval(600)
             while Date() < deadline {
-                if Task.isCancelled { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(3)))
-                if Task.isCancelled { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchWhitePaperReport(reportId: reportId)
                     }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                     self.applyUnifiedReportUpdate(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
 
@@ -7393,26 +7518,32 @@ final class MeekerAppModel {
     }
 
     private func startPollingEnrichResearch(reportId: String, itemId: String?, isStandaloneBrief: Bool) {
-        enrichResearchPollTasks[reportId]?.cancel()
         let bgKey = "meeker-enrich-\(reportId)"
+        let token = UUID()
+        enrichResearchPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
         enrichResearchPollTasks[reportId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.enrichResearchPollTasks.removeValue(forKey: reportId)
-                self.endManagedBackgroundTask(key: bgKey)
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.enrichResearchPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
             }
             let deadline = Date().addingTimeInterval(300)
             while Date() < deadline {
-                if Task.isCancelled { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(3)))
-                if Task.isCancelled { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchWhitePaperReport(reportId: reportId)
                     }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                     if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
                     self.applyUnifiedReportUpdate(remote, itemId: itemId, isStandaloneBrief: isStandaloneBrief)
 
@@ -8287,25 +8418,30 @@ final class MeekerAppModel {
     }
 
     private func startPollingGoogleSheet(reportId: String, itemId: String, isStandaloneBrief: Bool) {
-        googleSheetPollTasks[reportId]?.cancel()
         let bgKey = "meeker-google-sheet-\(reportId)"
+        let token = UUID()
+        googleSheetPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
         googleSheetPollTasks[reportId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.googleSheetPollTasks.removeValue(forKey: reportId)
-                self.endManagedBackgroundTask(key: bgKey)
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.googleSheetPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
             }
             let deadline = Date().addingTimeInterval(250)
             while Date() < deadline {
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchWhitePaperReport(reportId: reportId)
                     }
-                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     if isStandaloneBrief {
                         self.applyBriefSheetReport(remote, itemId: itemId)
                     } else {
@@ -8511,25 +8647,30 @@ final class MeekerAppModel {
     }
 
     private func startPollingGoogleSlides(reportId: String, itemId: String, isStandaloneBrief: Bool) {
-        googleSlidesPollTasks[reportId]?.cancel()
         let bgKey = "meeker-google-slides-\(reportId)"
+        let token = UUID()
+        googleSlidesPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
         googleSlidesPollTasks[reportId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.googleSlidesPollTasks.removeValue(forKey: reportId)
-                self.endManagedBackgroundTask(key: bgKey)
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.googleSlidesPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
             }
             let deadline = Date().addingTimeInterval(300)
             while Date() < deadline {
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchWhitePaperReport(reportId: reportId)
                     }
-                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     if isStandaloneBrief {
                         self.applyBriefSlidesReport(remote, itemId: itemId)
                     } else {
@@ -8964,50 +9105,103 @@ final class MeekerAppModel {
 
     private func beginManagedBackgroundTask(key: String) {
         endManagedBackgroundTask(key: key)
+        let box = ManagedBackgroundTaskBox()
         let id = UIApplication.shared.beginBackgroundTask(withName: key) { [weak self] in
+            let expiredId = box.takeForExpiration()
+            if expiredId != .invalid {
+                UIApplication.shared.endBackgroundTask(expiredId)
+            }
             Task { @MainActor [weak self] in
-                self?.endManagedBackgroundTask(key: key)
+                guard let self else { return }
+                if let current = self.managedBackgroundTasks[key],
+                   current.box === box || (expiredId != .invalid && current.id == expiredId) {
+                    self.managedBackgroundTasks.removeValue(forKey: key)
+                }
             }
         }
-        if id != .invalid {
-            managedBackgroundTasks[key] = id
-        }
-    }
-
-    private func endManagedBackgroundTask(key: String) {
-        if let id = managedBackgroundTasks.removeValue(forKey: key), id != .invalid {
+        guard id != .invalid else { return }
+        if box.store(id) {
+            managedBackgroundTasks[key] = (id: id, box: box)
+        } else {
+            // Expiration handler already ran synchronously before store(id); end now.
             UIApplication.shared.endBackgroundTask(id)
         }
     }
 
+    private func endManagedBackgroundTask(key: String) {
+        guard let entry = managedBackgroundTasks.removeValue(forKey: key) else { return }
+        let id = entry.box.take()
+        if id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    private func endAllManagedBackgroundTasks() {
+        let entries = managedBackgroundTasks
+        managedBackgroundTasks.removeAll()
+        for entry in entries.values {
+            let id = entry.box.take()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        }
+    }
+
+    private func cancelLiveResearchPollTask(itemId: String) {
+        let bgKey = "meeker-live-research-\(itemId)"
+        liveResearchPollTasks.removeValue(forKey: itemId)?.cancel()
+        pollTokens.removeValue(forKey: bgKey)
+        endManagedBackgroundTask(key: bgKey)
+    }
+
+    private func cancelAllPollTasks(forReportId reportId: String) {
+        let entries: [(bgKey: String, cancel: () -> Void)] = [
+            ("meeker-whitepaper-\(reportId)", { self.whitePaperPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-full-audio-\(reportId)", { self.fullAudioPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-google-slides-\(reportId)", { self.googleSlidesPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-google-sheet-\(reportId)", { self.googleSheetPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-infographic-\(reportId)", { self.infographicPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-video-\(reportId)", { self.videoPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-pstory-\(reportId)", { self.parallaxStoryPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-wp-variant-\(reportId)", { self.whitePaperVariantPollTasks.removeValue(forKey: reportId)?.cancel() }),
+            ("meeker-enrich-\(reportId)", { self.enrichResearchPollTasks.removeValue(forKey: reportId)?.cancel() }),
+        ]
+        for entry in entries {
+            entry.cancel()
+            pollTokens.removeValue(forKey: entry.bgKey)
+            endManagedBackgroundTask(key: entry.bgKey)
+        }
+    }
+
     private func startPollingFullAudio(reportId: String, itemId: String) {
-        fullAudioPollTasks[reportId]?.cancel()
         let bgKey = "meeker-full-audio-\(reportId)"
+        let token = UUID()
+        fullAudioPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
         fullAudioPollTasks[reportId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                // A sync event and the submit response can both start polling. A
-                // cancelled observer must not clear its replacement's task.
-                if !Task.isCancelled || self.fullAudioPollTasks[reportId] == nil {
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
                     self.fullAudioPollTasks.removeValue(forKey: reportId)
                     self.endManagedBackgroundTask(key: bgKey)
                 }
             }
             let deadline = Date().addingTimeInterval(300)
             while Date() < deadline {
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchWhitePaperReport(reportId: reportId)
                     }
-                    if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     self.applyFetchedWhitePaper(remote, itemId: itemId)
                     if remote.hasCompletedFullAudio {
                         _ = try? await self.downloadFullWhitePaperAudioFile(report: remote)
-                        guard !Task.isCancelled else { return }
+                        guard !Task.isCancelled, self.pollTokens[bgKey] == token else { return }
                         MeekerHaptics.actionApproved()
                         MeekerNotificationManager.shared.notifyFullAudioReady(
                             report: remote,
@@ -9038,25 +9232,30 @@ final class MeekerAppModel {
     }
 
     private func startPollingWhitePaper(reportId: String, itemId: String) {
-        whitePaperPollTasks[reportId]?.cancel()
         let bgKey = "meeker-whitepaper-\(reportId)"
+        let token = UUID()
+        whitePaperPollTasks[reportId]?.cancel()
+        pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
         whitePaperPollTasks[reportId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.whitePaperPollTasks.removeValue(forKey: reportId)
-                self.endManagedBackgroundTask(key: bgKey)
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.whitePaperPollTasks.removeValue(forKey: reportId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
             }
             let deadline = Date().addingTimeInterval(300)
             while Date() < deadline {
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchWhitePaperReport(reportId: reportId)
                     }
-                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     self.applyFetchedWhitePaper(remote, itemId: itemId)
                     if remote.status == .completed {
                         await self.preloadWhitePaperAssets(for: remote)
@@ -9794,6 +9993,8 @@ final class MeekerAppModel {
             || (cloudSettings.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         var previousAnonToken: String? = wasAnonymous ? cloudSettings.firebaseIdToken : nil
         let previousUserId = cloudSettings.userId
+        let previousEmail = (cloudSettings.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let previousSettingsForUnregister = cloudSettings
         if wasAnonymous, previousAnonToken == nil || cloudSettings.needsFirebaseTokenRefresh() {
             await ensureFirebaseAuthSession()
             if cloudSettings.firebaseSignInProvider == "anonymous" {
@@ -9810,6 +10011,28 @@ final class MeekerAppModel {
             guard accountSession.generation == attempt, !Task.isCancelled else { return }
             accountSession.invalidate()
             let signedIn = accountSession.generation
+            let incomingUserId = tokens.userId
+            let incomingEmail = (tokens.email ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isDirectAccountSwitch = !wasAnonymous && (
+                (!previousUserId.isEmpty && !incomingUserId.isEmpty && previousUserId != incomingUserId)
+                || (!previousEmail.isEmpty && !incomingEmail.isEmpty && previousEmail != incomingEmail)
+            )
+            if isDirectAccountSwitch {
+                Self.unregisterPushDeviceBestEffort(
+                    settings: previousSettingsForUnregister,
+                    deviceId: Self.stablePushDeviceId
+                )
+                stopLiveSyncStream()
+                activeFocusSession = nil
+                clearCurrentCapture()
+                dismissUndoClearBanner()
+                captureDraft = ""
+                captureAnswers = [:]
+                actionItems = []
+                sessions = []
+                pendingMutations = []
+                clearAccountScopedCachesAndTasks()
+            }
             let existingRefresh = cloudSettings.userId == tokens.userId ? cloudSettings.googleRefreshToken : nil
             cloudSettings.googleAccessToken = tokens.googleAccessToken
             cloudSettings.googleRefreshToken = tokens.googleRefreshToken ?? existingRefresh
@@ -9823,6 +10046,10 @@ final class MeekerAppModel {
                 cloudSettings.userId = tokens.userId
             } else {
                 // Only reached when Firebase Web API Key is intentionally unconfigured (local sandbox mode).
+                if isDirectAccountSwitch {
+                    cloudSettings.firebaseIdToken = nil
+                    cloudSettings.firebaseRefreshToken = nil
+                }
                 cloudSettings.firebaseTokenExpiresAtISO = nil
                 await ensureFirebaseAuthSession(forceRefresh: true)
             }
@@ -9844,9 +10071,12 @@ final class MeekerAppModel {
                 }
             }
             guard accountSession.generation == signedIn, !Task.isCancelled else { return }
-            if previousUserId != cloudSettings.userId {
+            if previousUserId != cloudSettings.userId || isDirectAccountSwitch {
                 stopLiveSyncStream()
                 startLiveSyncStream()
+            }
+            Task { [weak self] in
+                await self?.syncPushDeviceRegistration()
             }
 
             showToast("Signed in as \(tokens.email ?? tokens.displayName ?? "Google user") — syncing across devices!")
@@ -9857,7 +10087,134 @@ final class MeekerAppModel {
         }
     }
 
+    private nonisolated static func unregisterPushDeviceBestEffort(
+        settings: CloudSettings,
+        deviceId: String
+    ) {
+        let hasIdentity = !settings.userId.isEmpty
+            && (settings.userId != "sandbox_user" || !(settings.firebaseIdToken ?? "").isEmpty)
+        guard hasIdentity else { return }
+
+        let baseRaw = settings.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !baseRaw.isEmpty,
+              let baseURL = URL(string: baseRaw),
+              let scheme = baseURL.scheme?.lowercased(),
+              let host = baseURL.host?.lowercased(),
+              !host.isEmpty else {
+            return
+        }
+        let allowedLoopbackHosts: Set<String> = ["localhost", "127.0.0.1", "::1", "[::1]"]
+        guard scheme == "https" || (scheme == "http" && allowedLoopbackHosts.contains(host)) else {
+            return
+        }
+
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))
+        let encodedDeviceId = deviceId.addingPercentEncoding(withAllowedCharacters: allowed) ?? deviceId
+        guard let url = URL(string: "\(baseRaw)/api/devices/\(encodedDeviceId)") else { return }
+
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "DELETE"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token = settings.firebaseIdToken, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        req.setValue(settings.userId, forHTTPHeaderField: "X-Meeker-User-Id")
+        req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-Request-Id")
+
+        Task.detached(priority: .utility) {
+            _ = try? await URLSession.shared.data(for: req)
+        }
+    }
+
+    /// Cancels all account-scoped pollers & background tasks and wipes every in-memory and on-disk
+    /// confidential cache so sign-out and direct Google-to-Google account switches leave zero residual data.
+    private func clearAccountScopedCachesAndTasks() {
+        // 1. Cancel all 10 poll task dictionaries, tokens, and managed UIKit background tasks.
+        whitePaperPollTasks.values.forEach { $0.cancel() }
+        whitePaperPollTasks.removeAll()
+        liveResearchPollTasks.values.forEach { $0.cancel() }
+        liveResearchPollTasks.removeAll()
+        fullAudioPollTasks.values.forEach { $0.cancel() }
+        fullAudioPollTasks.removeAll()
+        googleSlidesPollTasks.values.forEach { $0.cancel() }
+        googleSlidesPollTasks.removeAll()
+        googleSheetPollTasks.values.forEach { $0.cancel() }
+        googleSheetPollTasks.removeAll()
+        infographicPollTasks.values.forEach { $0.cancel() }
+        infographicPollTasks.removeAll()
+        videoPollTasks.values.forEach { $0.cancel() }
+        videoPollTasks.removeAll()
+        parallaxStoryPollTasks.values.forEach { $0.cancel() }
+        parallaxStoryPollTasks.removeAll()
+        whitePaperVariantPollTasks.values.forEach { $0.cancel() }
+        whitePaperVariantPollTasks.removeAll()
+        enrichResearchPollTasks.values.forEach { $0.cancel() }
+        enrichResearchPollTasks.removeAll()
+        pollTokens.removeAll()
+        endAllManagedBackgroundTasks()
+
+        // 2. Cancel background maintenance, debounce, and pending write tasks.
+        warmCacheTask?.cancel()
+        warmCacheTask = nil
+        briefingDebounceTask?.cancel()
+        briefingDebounceTask = nil
+        conflictRefreshTask?.cancel()
+        conflictRefreshTask = nil
+        remindersRefreshDebounceTask?.cancel()
+        remindersRefreshDebounceTask = nil
+        debounceTask?.cancel()
+        debounceTask = nil
+        activePipelineTask?.cancel()
+        activePipelineTask = nil
+        undoExpiryTask?.cancel()
+        undoExpiryTask = nil
+        credentialSettingsSaveTask?.cancel()
+        credentialSettingsSaveTask = nil
+        for write in pendingActionWrites.values { write.task.cancel() }
+        pendingActionWrites.removeAll()
+
+        // 3. Clear in-memory account-scoped caches, telemetry, and navigation state.
+        projectChats.reset()
+        adkEvents = []
+        memoryStats = nil
+        memoryRevision += 1
+        isSearchingMemory = false
+        memoryAnswer = nil
+        memoryMatches = []
+        memoryQuery = ""
+        deepLinkedResearchItem = nil
+        requestedProjectID = nil
+        dailyBriefing = nil
+        inFlightActionIds.removeAll()
+        whitePaperReports = [:]
+        whitePaperAssetPayloads = [:]
+        whitePaperLoadingAssetKeys.removeAll()
+        infographicImageCache = [:]
+        infographicImageCacheOrder.removeAll()
+        videoThumbnailCache = [:]
+        videoThumbnailCacheOrder.removeAll()
+        parallaxStoryThumbnailCache.removeAll()
+        recentOpenedArtifactIds = []
+        UserDefaults.standard.removeObject(forKey: Self.recentOpenedArtifactIdsKey)
+        discardPendingRetryAudio()
+
+        // 4. Wipe all confidential on-disk caches (White Paper, Audio, Parallax, Video, Infographics, Exports).
+        wpCache.clearAll()
+        AudioBriefPlayer.shared.clearAll()
+        ParallaxStoryCache.shared.clearAll()
+        let fm = FileManager.default
+        try? fm.removeItem(at: videoMediaDirectoryURL())
+        try? fm.removeItem(at: videoThumbnailDirectoryURL())
+        try? fm.removeItem(at: fullAudioRootDirectoryURL())
+        try? fm.removeItem(at: infographicImageDirectoryURL())
+        try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent("meeker-exports", isDirectory: true))
+    }
+
     func signOutGoogle(clearICloudSync: Bool = false) -> Bool {
+        let outgoingSettings = cloudSettings
+        credentialSettingsSaveTask?.cancel()
+        credentialSettingsSaveTask = nil
+
         var signedOut = cloudSettings
         signedOut.googleAccessToken = nil
         signedOut.googleRefreshToken = nil
@@ -9885,61 +10242,31 @@ final class MeekerAppModel {
             state.lastLocalMutationAtISO = DateFormatting.isoString()
         }
         guard !result.isReadOnlySnapshot else { return false }
+        Self.unregisterPushDeviceBestEffort(settings: outgoingSettings, deviceId: Self.stablePushDeviceId)
         localWriteRevision += 1
         lastAppliedStoreVersion = max(lastAppliedStoreVersion, result.stateVersion)
         accountSession.invalidate()
-        projectChats.reset()
-        for write in pendingActionWrites.values { write.task.cancel() }
-        pendingActionWrites.removeAll()
         identityMirrorTask?.cancel()
         identityMirrorTask = nil
         if clearICloudSync {
             ICloudKeychainIdentitySync.shared.delete()
         }
-        AudioBriefPlayer.shared.stop()
         cloudSettings = signedOut
         activeFocusSession = nil
         clearCurrentCapture()
         dismissUndoClearBanner()
         captureDraft = ""
         captureAnswers = [:]
-        memoryRevision += 1
-        isSearchingMemory = false
-        memoryAnswer = nil
-        memoryMatches = []
-        memoryQuery = ""
-        deepLinkedResearchItem = nil
-        requestedProjectID = nil
         iCloudIdentityRestored = false
         dismissedGuestSyncBanner = false
         stopLiveSyncStream()
         lastActionsETag = nil
-        // Clear cached account-scoped items so switching users never leaves cross-UID ghosts behind.
+        // Clear cached account-scoped items, pollers, and confidential disk caches so switching users
+        // never leaves cross-UID ghosts behind.
         actionItems = []
         sessions = []
         pendingMutations = []
-        whitePaperReports = [:]
-        whitePaperAssetPayloads = [:]
-        infographicImageCache = [:]
-        infographicImageCacheOrder.removeAll()
-        infographicPollTasks.values.forEach { $0.cancel() }
-        infographicPollTasks.removeAll()
-        videoThumbnailCache = [:]
-        videoThumbnailCacheOrder.removeAll()
-        videoPollTasks.values.forEach { $0.cancel() }
-        videoPollTasks.removeAll()
-        parallaxStoryThumbnailCache.removeAll()
-        parallaxStoryPollTasks.values.forEach { $0.cancel() }
-        parallaxStoryPollTasks.removeAll()
-        whitePaperVariantPollTasks.values.forEach { $0.cancel() }
-        whitePaperVariantPollTasks.removeAll()
-        enrichResearchPollTasks.values.forEach { $0.cancel() }
-        enrichResearchPollTasks.removeAll()
-        recentOpenedArtifactIds = []
-        UserDefaults.standard.removeObject(forKey: Self.recentOpenedArtifactIdsKey)
-        try? FileManager.default.removeItem(at: videoMediaDirectoryURL())
-        try? FileManager.default.removeItem(at: videoThumbnailDirectoryURL())
-        dailyBriefing = nil
+        clearAccountScopedCachesAndTasks()
         scheduleWidgetTimelineReload()
         showToast(clearICloudSync ? "Signed out across all synced devices." : "Signed out on this device.")
         return true
@@ -9969,7 +10296,8 @@ final class MeekerAppModel {
             proofResult: proofResult,
             compaction: compaction
         )
-        if speech.isRecording { speech.stopRecording() }
+        if speech.isRecording { speech.stopRecording(allowFinalDrain: false) }
+        speech.finishDrainingFinalTranscript()
         LiveActivityManager.shared.end()
         debounceTask?.cancel()
         activePipelineTask?.cancel()
@@ -10456,24 +10784,29 @@ final class MeekerAppModel {
     }
 
     private func startPollingLiveResearch(itemId: String) {
-        liveResearchPollTasks[itemId]?.cancel()
         let bgKey = "meeker-live-research-\(itemId)"
+        let token = UUID()
+        liveResearchPollTasks[itemId]?.cancel()
+        pollTokens[bgKey] = token
         beginManagedBackgroundTask(key: bgKey)
         liveResearchPollTasks[itemId] = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.liveResearchPollTasks.removeValue(forKey: itemId)
-                self.endManagedBackgroundTask(key: bgKey)
+                if self.pollTokens[bgKey] == token {
+                    self.pollTokens.removeValue(forKey: bgKey)
+                    self.liveResearchPollTasks.removeValue(forKey: itemId)
+                    self.endManagedBackgroundTask(key: bgKey)
+                }
             }
             for _ in 0..<60 {
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: .seconds(2.5))
-                if Task.isCancelled || self.isDismissedOrUndoneLocally(id: itemId) { return }
+                if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 do {
                     let remote = try await self.performAuthedCloudCall {
                         try await self.api.fetchAction(id: itemId)
                     }
-                    if self.isDismissedOrUndoneLocally(id: itemId) { return }
+                    if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                     self.replaceItem(remote)
                     self.syncLocalBriefingWithCurrentActions()
                     self.persistAndReloadWidgets()
@@ -10516,43 +10849,27 @@ final class MeekerAppModel {
     func applyLiveActionUpsert(_ item: ActionItem) {
         let existing = actionItems.first(where: { $0.id == item.id })
         if item.status == .dismissed || item.status == .undone {
-            liveResearchPollTasks[item.id]?.cancel()
-            liveResearchPollTasks.removeValue(forKey: item.id)
+            cancelLiveResearchPollTask(itemId: item.id)
             var dismissedIds: [String] = []
-            if let wpId = item.whitePaperId {
+            if let wpId = item.whitePaperId ?? existing?.whitePaperId, !wpId.isEmpty {
                 dismissedIds.append(wpId)
-                infographicPollTasks[wpId]?.cancel()
-                infographicPollTasks.removeValue(forKey: wpId)
-                videoPollTasks[wpId]?.cancel()
-                videoPollTasks.removeValue(forKey: wpId)
+                cancelAllPollTasks(forReportId: wpId)
+                invalidateAllCachedInfographicImages(for: wpId)
                 invalidateAllCachedVideos(for: wpId)
-                parallaxStoryPollTasks[wpId]?.cancel()
-                parallaxStoryPollTasks.removeValue(forKey: wpId)
-                whitePaperVariantPollTasks[wpId]?.cancel()
-                whitePaperVariantPollTasks.removeValue(forKey: wpId)
-                enrichResearchPollTasks[wpId]?.cancel()
-                enrichResearchPollTasks.removeValue(forKey: wpId)
             }
+            let briefSlidesId = Self.briefSlidesReportId(for: item.id)
+            dismissedIds.append(briefSlidesId)
+            cancelAllPollTasks(forReportId: briefSlidesId)
+            let briefSheetId = Self.briefSheetReportId(for: item.id)
+            dismissedIds.append(briefSheetId)
+            cancelAllPollTasks(forReportId: briefSheetId)
             let briefInfoId = Self.briefInfographicReportId(for: item.id)
             dismissedIds.append(briefInfoId)
-            infographicPollTasks[briefInfoId]?.cancel()
-            infographicPollTasks.removeValue(forKey: briefInfoId)
-            parallaxStoryPollTasks[briefInfoId]?.cancel()
-            parallaxStoryPollTasks.removeValue(forKey: briefInfoId)
-            whitePaperVariantPollTasks[briefInfoId]?.cancel()
-            whitePaperVariantPollTasks.removeValue(forKey: briefInfoId)
-            enrichResearchPollTasks[briefInfoId]?.cancel()
-            enrichResearchPollTasks.removeValue(forKey: briefInfoId)
+            cancelAllPollTasks(forReportId: briefInfoId)
+            invalidateAllCachedInfographicImages(for: briefInfoId)
             let briefVideoId = Self.briefVideoReportId(for: item.id)
             dismissedIds.append(briefVideoId)
-            videoPollTasks[briefVideoId]?.cancel()
-            videoPollTasks.removeValue(forKey: briefVideoId)
-            parallaxStoryPollTasks[briefVideoId]?.cancel()
-            parallaxStoryPollTasks.removeValue(forKey: briefVideoId)
-            whitePaperVariantPollTasks[briefVideoId]?.cancel()
-            whitePaperVariantPollTasks.removeValue(forKey: briefVideoId)
-            enrichResearchPollTasks[briefVideoId]?.cancel()
-            enrichResearchPollTasks.removeValue(forKey: briefVideoId)
+            cancelAllPollTasks(forReportId: briefVideoId)
             invalidateAllCachedVideos(for: briefVideoId)
             pruneRecentOpenedArtifactIds(forReportIds: dismissedIds)
             if activeFocusSession?.itemId == item.id {
@@ -10587,8 +10904,7 @@ final class MeekerAppModel {
         if merged.isBackgroundResearching {
             startPollingLiveResearch(itemId: merged.id)
         } else {
-            liveResearchPollTasks[merged.id]?.cancel()
-            liveResearchPollTasks.removeValue(forKey: merged.id)
+            cancelLiveResearchPollTask(itemId: merged.id)
         }
         if merged.isWhitePaperGenerating, let wpId = merged.whitePaperId {
             startPollingWhitePaper(reportId: wpId, itemId: merged.id)
@@ -11063,6 +11379,7 @@ final class MeekerAppModel {
         updated.shareUrl = nil
         updated.shareExpiresAt = nil
         whitePaperReports[report.id] = updated
+        wpCache.saveReport(updated)
         persistAndReloadWidgets()
     }
 
@@ -11225,6 +11542,10 @@ final class MeekerAppModel {
             )
         }
         whitePaperReports[updated.id] = updated
+        wpCache.saveReport(updated)
         persistAndReloadWidgets()
+        if updated.isGeneratingGoogleSlides || (!updated.hasCompletedGoogleSlides && updated.googleSlidesStatus != .failed) {
+            startPollingGoogleSlides(reportId: updated.id, itemId: updated.actionItemId, isStandaloneBrief: false)
+        }
     }
 }

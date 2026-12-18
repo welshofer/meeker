@@ -115,6 +115,10 @@ final class SpeechCaptureEngine {
     private var prefixTranscript = ""
     private var lastCapturedAudioURL: URL?
     private var sessionObservers: [NSObjectProtocol] = []
+    private var isStarting = false
+    private var captureToken = UUID()
+    private var isDrainingFinalResult = false
+    private var finalDrainTimeoutTask: Task<Void, Never>?
 
     init() {
         Self.pruneOrphanedTempCaptures()
@@ -134,14 +138,22 @@ final class SpeechCaptureEngine {
     }
 
     func startRecording(appendingTo existing: String) async {
-        guard !isRecording else { return }
+        guard !isRecording && !isStarting else { return }
+        isStarting = true
+        defer { isStarting = false }
 
         lastError = nil
         statusMessage = "Requesting microphone..."
         let perms = await requestPermissions()
         guard perms.mic else { return }
 
-        stopRecordingInternal(deactivateSession: false)
+        stopRecordingInternal(deactivateSession: false, allowFinalDrain: false)
+        let token = UUID()
+        captureToken = token
+        isDrainingFinalResult = false
+        finalDrainTimeoutTask?.cancel()
+        finalDrainTimeoutTask = nil
+
         prefixTranscript = existing.trimmingCharacters(in: .whitespacesAndNewlines)
         liveTranscript = prefixTranscript
         receivedAudioBuffers = 0
@@ -198,8 +210,8 @@ final class SpeechCaptureEngine {
 
                 self.recognitionTask = Self.startRecognitionTask(recognizer: recognizer, request: req) { [weak self] spoken, errMsg in
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if let spoken, !spoken.isEmpty, self.isRecording {
+                        guard let self, self.captureToken == token else { return }
+                        if let spoken, !spoken.isEmpty, self.isRecording || self.isDrainingFinalResult {
                             let combined = self.prefixTranscript.isEmpty
                                 ? spoken
                                 : "\(self.prefixTranscript)\n\n\(spoken)"
@@ -225,7 +237,7 @@ final class SpeechCaptureEngine {
                 writer: writer,
                 onMeter: { [weak self] rms, count in
                     Task { @MainActor [weak self] in
-                        guard let self, self.isRecording else { return }
+                        guard let self, self.captureToken == token, self.isRecording else { return }
                         self.audioLevel = rms
                         self.receivedAudioBuffers = count
                         self.waveformSamples.removeFirst()
@@ -234,7 +246,7 @@ final class SpeechCaptureEngine {
                 },
                 onDurationLimitReached: { [weak self] in
                     Task { @MainActor [weak self] in
-                        guard let self, self.isRecording else { return }
+                        guard let self, self.captureToken == token, self.isRecording else { return }
                         let saved = self.stopRecording()
                         let reason = "Reached 15-minute single-take limit — saved your recording for transcription."
                         self.statusMessage = reason
@@ -255,22 +267,33 @@ final class SpeechCaptureEngine {
         } catch {
             lastError = error.localizedDescription
             statusMessage = "Mic error: \(error.localizedDescription)"
-            stopRecordingInternal(deactivateSession: true)
+            stopRecordingInternal(deactivateSession: true, allowFinalDrain: false)
         }
+    }
+
+    /// Ends the post-stop final recognition drain window so late Apple Speech callbacks
+    /// cannot mutate `liveTranscript` after finalization starts.
+    func finishDrainingFinalTranscript() {
+        isDrainingFinalResult = false
+        finalDrainTimeoutTask?.cancel()
+        finalDrainTimeoutTask = nil
     }
 
     /// Stops recording and returns the captured WAV file URL (if audio buffers were captured).
     @discardableResult
-    func stopRecording() -> URL? {
+    func stopRecording(allowFinalDrain: Bool = true) -> URL? {
         // Text-only conversations also call stop. Leave the shared audio session
         // available for other playback when this recorder is idle.
-        let url = isRecording ? stopRecordingInternal(deactivateSession: true) : nil
+        if !allowFinalDrain {
+            finishDrainingFinalTranscript()
+        }
+        let url = isRecording ? stopRecordingInternal(deactivateSession: true, allowFinalDrain: allowFinalDrain) : nil
         lastCapturedAudioURL = url
         return url
     }
 
     @discardableResult
-    private func stopRecordingInternal(deactivateSession: Bool) -> URL? {
+    private func stopRecordingInternal(deactivateSession: Bool, allowFinalDrain: Bool = true) -> URL? {
         if let engine = audioEngine {
             if engine.isRunning {
                 engine.stop()
@@ -279,9 +302,14 @@ final class SpeechCaptureEngine {
         }
         audioEngine = nil
 
+        let hadRecognitionTask = (recognitionTask != nil)
         recognitionRequest?.endAudio()
         recognitionRequest = nil
-        recognitionTask?.finish()
+        if allowFinalDrain && hadRecognitionTask {
+            recognitionTask?.finish()
+        } else {
+            recognitionTask?.cancel()
+        }
         recognitionTask = nil
 
         let savedURL = tapWriter?.close()
@@ -293,6 +321,21 @@ final class SpeechCaptureEngine {
         sampleRateHz = 0
         audioLevel = 0
         waveformSamples = Array(repeating: 0.08, count: 16)
+
+        finalDrainTimeoutTask?.cancel()
+        finalDrainTimeoutTask = nil
+        if allowFinalDrain && hadRecognitionTask {
+            isDrainingFinalResult = true
+            let drainToken = captureToken
+            finalDrainTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, self.captureToken == drainToken else { return }
+                self.isDrainingFinalResult = false
+                self.finalDrainTimeoutTask = nil
+            }
+        } else {
+            isDrainingFinalResult = false
+        }
 
         if deactivateSession {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)

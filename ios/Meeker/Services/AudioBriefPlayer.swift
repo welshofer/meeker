@@ -91,16 +91,30 @@ final class AudioBriefPlayer: NSObject {
         updateNowPlaying()
     }
 
-    private var memoryCache: [String: Data] = [:]
-    private var inflightFetches: [String: Task<Data, Error>] = [:]
+    @ObservationIgnored private var memoryCache: [String: Data] = [:]
+    @ObservationIgnored private var cachedDiskKeys: Set<String> = []
+    @ObservationIgnored private var inflightFetches: [String: Task<(data: Data, fromDisk: Bool), Error>] = [:]
+    @ObservationIgnored private var cacheEpoch: Int = 0
     private let cacheDirectory: URL
+    private let diskIOQueue = DispatchQueue(label: "com.meeker.audiocache", qos: .utility)
 
     private override init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.cacheDirectory = caches.appendingPathComponent("MeekerAudioCache", isDirectory: true)
         super.init()
-        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        let dir = cacheDirectory
+        let queue = diskIOQueue
+        let epoch = cacheEpoch
+        queue.async { [weak self] in
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let existing = Self.scanDiskCacheKeys(in: dir)
+            guard !existing.isEmpty else { return }
+            Task { @MainActor in
+                guard let self, self.cacheEpoch == epoch else { return }
+                self.cachedDiskKeys.formUnion(existing)
+            }
+        }
     }
 
     func isActive(id: String) -> Bool {
@@ -205,8 +219,7 @@ final class AudioBriefPlayer: NSObject {
         let cleaned = script.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return false }
         let key = cacheKey(script: cleaned, style: style, voiceName: voiceName)
-        if memoryCache[key] != nil { return true }
-        return FileManager.default.fileExists(atPath: cacheFileURL(for: key).path)
+        return memoryCache[key] != nil || cachedDiskKeys.contains(key)
     }
 
     /// Pre-renders spoken audio in the background and persists it to disk so tapping "Listen" starts instantly.
@@ -219,20 +232,38 @@ final class AudioBriefPlayer: NSObject {
         let cleaned = script.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
         let key = cacheKey(script: cleaned, style: style, voiceName: voiceName)
-        if memoryCache[key] != nil || loadDiskCache(for: key) != nil || inflightFetches[key] != nil {
+        if memoryCache[key] != nil || cachedDiskKeys.contains(key) || inflightFetches[key] != nil {
             return
         }
 
-        let task = Task<Data, Error>(priority: .utility) {
-            try await fetchCloudAudio(cleaned, voiceName, style)
+        let epoch = cacheEpoch
+        let url = cacheFileURL(for: key)
+        let queue = diskIOQueue
+        let task = Task<(data: Data, fromDisk: Bool), Error>(priority: .utility) {
+            let diskHit: Data? = await withCheckedContinuation { continuation in
+                queue.async {
+                    continuation.resume(returning: Self.readDiskCacheFile(at: url))
+                }
+            }
+            if let diskHit {
+                return (diskHit, true)
+            }
+            let fetched = try await fetchCloudAudio(cleaned, voiceName, style)
+            return (fetched, false)
         }
         inflightFetches[key] = task
 
         Task { [weak self] in
             guard let self else { return }
-            defer { self.inflightFetches.removeValue(forKey: key) }
-            if let wav = try? await task.value, wav.count > 44 {
-                self.storeCache(wav, for: key)
+            defer {
+                if self.cacheEpoch == epoch {
+                    self.inflightFetches.removeValue(forKey: key)
+                }
+            }
+            if let result = try? await task.value,
+               result.data.count > 44,
+               self.cacheEpoch == epoch {
+                self.storeCache(result.data, for: key, writeToDisk: !result.fromDisk)
                 self.cacheGeneration += 1
             }
         }
@@ -266,9 +297,8 @@ final class AudioBriefPlayer: NSObject {
 
         let key = cacheKey(script: cleaned, style: style, voiceName: voiceName)
 
-        // 1. Instant 0 ms playback from memory or persistent disk cache
-        if let cached = memoryCache[key] ?? loadDiskCache(for: key) {
-            memoryCache[key] = cached
+        // 1. Instant 0 ms playback from in-memory cache
+        if let cached = memoryCache[key] {
             activeItemId = id
             lastError = nil
             do {
@@ -285,26 +315,46 @@ final class AudioBriefPlayer: NSObject {
         isPlaying = false
         usingOfflineVoice = false
         lastError = nil
+        let epoch = cacheEpoch
 
         activeTask = Task { [weak self] in
             guard let self else { return }
             do {
-                // 2. Join existing in-flight background prefetch if one is already running!
-                let wavData: Data
+                // 2. Check persistent disk cache off @MainActor before fetching over network
+                if let diskWav = await self.loadDiskCache(for: key) {
+                    guard !Task.isCancelled, self.activeItemId == id, self.cacheEpoch == epoch else { return }
+                    self.storeCache(diskWav, for: key, writeToDisk: false)
+                    do {
+                        try self.playWavData(diskWav)
+                        return
+                    } catch {
+                        // Corrupt disk entry — evict and fall through to cloud synthesis
+                        self.evictCache(for: key)
+                    }
+                }
+
+                // 3. Join existing in-flight background prefetch if one is already running!
+                let fetched: (data: Data, fromDisk: Bool)
                 if let existing = self.inflightFetches[key] {
-                    wavData = try await existing.value
+                    fetched = try await existing.value
                 } else {
-                    let fetchTask = Task<Data, Error> {
-                        try await fetchCloudAudio(cleaned, voiceName, style)
+                    let fetchTask = Task<(data: Data, fromDisk: Bool), Error>(priority: .userInitiated) {
+                        let data = try await fetchCloudAudio(cleaned, voiceName, style)
+                        return (data, false)
                     }
                     self.inflightFetches[key] = fetchTask
-                    defer { self.inflightFetches.removeValue(forKey: key) }
-                    wavData = try await fetchTask.value
+                    defer {
+                        if self.cacheEpoch == epoch {
+                            self.inflightFetches.removeValue(forKey: key)
+                        }
+                    }
+                    fetched = try await fetchTask.value
                 }
-                self.storeCache(wavData, for: key)
+                guard self.cacheEpoch == epoch else { return }
+                self.storeCache(fetched.data, for: key, writeToDisk: !fetched.fromDisk)
                 self.cacheGeneration += 1
                 guard !Task.isCancelled, self.activeItemId == id else { return }
-                try self.playWavData(wavData)
+                try self.playWavData(fetched.data)
             } catch {
                 guard !Task.isCancelled, self.activeItemId == id else { return }
                 // Seamless offline fallback so Listen works even on an airplane!
@@ -341,6 +391,24 @@ final class AudioBriefPlayer: NSObject {
         usingOfflineVoice = false
     }
 
+    /// Stops playback, cancels in-flight fetches, and clears all cached audio from RAM and disk.
+    func clearAll() {
+        stop()
+        cacheEpoch += 1
+        for task in inflightFetches.values {
+            task.cancel()
+        }
+        inflightFetches.removeAll()
+        memoryCache.removeAll()
+        cachedDiskKeys.removeAll()
+        cacheGeneration += 1
+        let dir = cacheDirectory
+        diskIOQueue.async {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+    }
+
     private func startProgressTicker() {
         progressTask?.cancel()
         progressTask = Task { [weak self] in
@@ -370,44 +438,85 @@ final class AudioBriefPlayer: NSObject {
         cacheDirectory.appendingPathComponent("\(key).wav")
     }
 
-    private func loadDiskCache(for key: String) -> Data? {
+    private func loadDiskCache(for key: String) async -> Data? {
         let url = cacheFileURL(for: key)
+        let queue = diskIOQueue
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: Self.readDiskCacheFile(at: url))
+            }
+        }
+    }
+
+    private nonisolated static func readDiskCacheFile(at url: URL) -> Data? {
         guard let data = try? Data(contentsOf: url), data.count > 44 else { return nil }
         return data
     }
 
-    private func storeCache(_ data: Data, for key: String) {
+    private nonisolated static func scanDiskCacheKeys(in directory: URL) -> Set<String> {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return Set(urls.compactMap { url in
+            url.pathExtension.lowercased() == "wav" ? url.deletingPathExtension().lastPathComponent : nil
+        })
+    }
+
+    private func storeCache(_ data: Data, for key: String, writeToDisk: Bool = true) {
         if memoryCache.count >= 8 {
             if let first = memoryCache.keys.first {
                 memoryCache.removeValue(forKey: first)
             }
         }
         memoryCache[key] = data
+        cachedDiskKeys.insert(key)
+        guard writeToDisk else { return }
         let url = cacheFileURL(for: key)
-        try? data.write(to: url, options: .atomic)
-        pruneDiskCacheIfNeeded(maxFiles: 24)
+        let dir = cacheDirectory
+        let epoch = cacheEpoch
+        diskIOQueue.async { [weak self] in
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+            let removedKeys = Self.pruneDiskCacheIfNeeded(in: dir, maxFiles: 24)
+            guard !removedKeys.isEmpty else { return }
+            Task { @MainActor in
+                guard let self, self.cacheEpoch == epoch else { return }
+                self.cachedDiskKeys.subtract(removedKeys)
+            }
+        }
     }
 
     private func evictCache(for key: String) {
         memoryCache.removeValue(forKey: key)
-        try? FileManager.default.removeItem(at: cacheFileURL(for: key))
+        cachedDiskKeys.remove(key)
+        let url = cacheFileURL(for: key)
+        diskIOQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
-    private func pruneDiskCacheIfNeeded(maxFiles: Int) {
+    @discardableResult
+    private nonisolated static func pruneDiskCacheIfNeeded(in cacheDirectory: URL, maxFiles: Int) -> Set<String> {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: cacheDirectory,
             includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
-        ), urls.count > maxFiles else { return }
+        ), urls.count > maxFiles else { return [] }
 
         let sorted = urls.sorted { a, b in
             let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             return da > db
         }
+        var removed: Set<String> = []
         for stale in sorted.dropFirst(maxFiles) {
-            try? FileManager.default.removeItem(at: stale)
+            if (try? FileManager.default.removeItem(at: stale)) != nil {
+                removed.insert(stale.deletingPathExtension().lastPathComponent)
+            }
         }
+        return removed
     }
 
     private func playWavData(_ wavData: Data, rate: Float? = nil) throws {

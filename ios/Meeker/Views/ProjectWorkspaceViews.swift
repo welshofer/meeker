@@ -1670,7 +1670,7 @@ struct ProjectWorkspaceSheet: View {
                     Image(systemName: "plus").font(.title3.bold()).frame(width: 48, height: 48)
                 }
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(MeekerTheme.onAccent)
             .background(MeekerTheme.amber, in: Capsule())
             .accessibilityLabel("Create")
         }
@@ -1894,7 +1894,9 @@ struct ProjectWorkspaceSheet: View {
         case .slides, .googleDoc, .googleSheet:
             if let raw = artifact.externalURL?.trimmingCharacters(in: .whitespacesAndNewlines),
                !raw.isEmpty,
-               let url = URL(string: raw) {
+               let url = URL(string: raw),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
                 openURL(url)
             } else {
                 MeekerHaptics.warning()
@@ -2467,7 +2469,7 @@ private struct WorkspaceSegmentedTabBar: View {
                             Circle().frame(width: 6, height: 6)
                         }
                     }
-                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .foregroundStyle(selected ? MeekerTheme.onAccent : Color.primary)
                     .frame(maxWidth: .infinity, minHeight: 36)
                     .background(selected ? MeekerTheme.amber : .clear, in: RoundedRectangle(cornerRadius: 10))
                     .contentShape(Rectangle())
@@ -3108,7 +3110,7 @@ private struct WorkspaceBriefHeroCard: View {
                             if isSpeaking && audioPlayer.isLoading {
                                 ProgressView()
                                     .controlSize(.mini)
-                                    .tint(isSpeaking ? .white : MeekerTheme.amber)
+                                    .tint(MeekerTheme.amber)
                             } else {
                                 Image(systemName: isSpeaking ? "stop.fill" : "speaker.wave.2.fill")
                                     .font(.system(size: 10, weight: .bold))
@@ -4066,7 +4068,7 @@ private struct WorkspaceWebCitationsSection: View {
                             if isEnriching {
                                 ProgressView()
                                     .controlSize(.mini)
-                                    .tint(.white)
+                                    .tint(MeekerTheme.onAccent)
                             } else {
                                 Image(systemName: "globe")
                                     .font(.caption.weight(.bold))
@@ -4077,7 +4079,7 @@ private struct WorkspaceWebCitationsSection: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                         .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(MeekerTheme.onAccent)
                     }
                     .buttonStyle(.plain)
                     .disabled(isEnriching)
@@ -4092,7 +4094,9 @@ private struct WorkspaceWebCitationsSection: View {
             } else {
                 VStack(spacing: 8) {
                     ForEach(Array(webSources.enumerated()), id: \.element.id) { idx, source in
-                        if let url = URL(string: source.uri) {
+                        if let url = URL(string: source.uri.trimmingCharacters(in: .whitespacesAndNewlines)),
+                           let scheme = url.scheme?.lowercased(),
+                           scheme == "http" || scheme == "https" {
                             Link(destination: url) {
                                 citationRow(index: idx + 1, title: source.title, host: WorkspaceFormatters.cleanHost(for: source.uri))
                             }
@@ -4437,7 +4441,15 @@ private struct WorkspaceShareSheet: View {
         let meta = resolveShareMeta()
         let shareURLString = meta.urlString?.trimmingCharacters(in: .whitespacesAndNewlines)
         let expired = meta.expiresAt.flatMap(DateFormatting.parseISO).map { $0 <= Date() } ?? false
-        let shareURL: URL? = expired ? nil : shareURLString.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+        let shareURL: URL? = expired ? nil : shareURLString.flatMap { raw -> URL? in
+            guard !raw.isEmpty,
+                  let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                return nil
+            }
+            return url
+        }
 
         NavigationStack {
             ScrollView {
@@ -4485,7 +4497,7 @@ private struct WorkspaceShareSheet: View {
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 10)
                                     .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(MeekerTheme.onAccent)
                             }
                             .buttonStyle(.plain)
 
@@ -4540,7 +4552,7 @@ private struct WorkspaceShareSheet: View {
                     } label: {
                         HStack(spacing: 7) {
                             if isCreating {
-                                ProgressView().controlSize(.small).tint(.white)
+                                ProgressView().controlSize(.small).tint(MeekerTheme.onAccent)
                             } else {
                                 Image(systemName: "link.badge.plus")
                             }
@@ -4550,7 +4562,7 @@ private struct WorkspaceShareSheet: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(MeekerTheme.onAccent)
                     }
                     .buttonStyle(.plain)
                     .disabled(isCreating)

@@ -86,6 +86,58 @@ private struct WhitePaperReaderSnapshot: Sendable {
     }
 }
 
+private struct WhitePaperMarkdownParseKey: Equatable, Sendable {
+    let markdown: String
+    let assetSignature: [String]
+}
+
+private struct ParsedWhitePaperMarkdown: Sendable {
+    let key: WhitePaperMarkdownParseKey
+    let wordCount: Int
+    let readMinutes: Int
+    let sections: [MarkdownSectionSlice]
+    let jumpSections: [MarkdownSectionSlice]
+    let blocksBySectionId: [String: [WhitePaperContentBlock]]
+
+    @inline(never)
+    static func parse(
+        markdown: String,
+        assets: [WhitePaperAsset],
+        fallbackWordCount: Int,
+        fallbackReadMinutes: Int
+    ) -> ParsedWhitePaperMarkdown {
+        let signature = assets.map { "\($0.id)|\($0.fileName)|\($0.caption)" }
+        let key = WhitePaperMarkdownParseKey(markdown: markdown, assetSignature: signature)
+        let computedWords = MarkdownExporter.wordCount(markdown)
+        let wordCount = computedWords > 0 ? computedWords : fallbackWordCount
+        let readMinutes: Int = {
+            if computedWords > 0 {
+                return ResearchMarkdownHTMLConverter.estimatedReadMinutes(for: markdown)
+            }
+            return max(1, fallbackReadMinutes)
+        }()
+        let sections = ResearchMarkdownHTMLConverter.splitSections(markdown)
+        let jumpSections = sections.filter { $0.heading != nil }
+        var blocksBySectionId: [String: [WhitePaperContentBlock]] = [:]
+        blocksBySectionId.reserveCapacity(sections.count)
+        for slice in sections {
+            blocksBySectionId[slice.id] = ResearchMarkdownHTMLConverter.splitSectionContentBlocks(
+                slice.markdown,
+                assets: assets,
+                sectionId: slice.id
+            )
+        }
+        return ParsedWhitePaperMarkdown(
+            key: key,
+            wordCount: wordCount,
+            readMinutes: readMinutes,
+            sections: sections,
+            jumpSections: jumpSections,
+            blocksBySectionId: blocksBySectionId
+        )
+    }
+}
+
 private struct WhitePaperReaderDisplayModel: Sendable {
     let activeVariant: WhitePaperVariant?
     let activeVariantId: String?
@@ -97,11 +149,9 @@ private struct WhitePaperReaderDisplayModel: Sendable {
     let theme: VisualThemePreset
     let lengthPreset: WhitePaperLengthPreset?
     let markdown: String
-    let wordCount: Int
-    let readMinutes: Int
+    let fallbackWordCount: Int
+    let fallbackReadMinutes: Int
     let isLoadingVariant: Bool
-    let sections: [MarkdownSectionSlice]
-    let jumpSections: [MarkdownSectionSlice]
 
     @inline(never)
     static func resolve(
@@ -185,18 +235,6 @@ private struct WhitePaperReaderDisplayModel: Sendable {
             return snapshot.reportAbstract.trimmingCharacters(in: .whitespacesAndNewlines)
         }()
 
-        let computedWords = MarkdownExporter.wordCount(resolvedMarkdown)
-        let wordCount = computedWords > 0 ? computedWords : (variant?.wordCount ?? 0)
-        let readMinutes: Int = {
-            if computedWords > 0 {
-                return ResearchMarkdownHTMLConverter.estimatedReadMinutes(for: resolvedMarkdown)
-            }
-            return max(1, variant?.estimatedReadMinutes ?? 1)
-        }()
-
-        let sections = ResearchMarkdownHTMLConverter.splitSections(resolvedMarkdown)
-        let jumpSections = sections.filter { $0.heading != nil }
-
         return WhitePaperReaderDisplayModel(
             activeVariant: variant,
             activeVariantId: activeId,
@@ -208,11 +246,9 @@ private struct WhitePaperReaderDisplayModel: Sendable {
             theme: resolvedTheme,
             lengthPreset: resolvedLength,
             markdown: resolvedMarkdown,
-            wordCount: wordCount,
-            readMinutes: readMinutes,
-            isLoadingVariant: isLoading,
-            sections: sections,
-            jumpSections: jumpSections
+            fallbackWordCount: variant?.wordCount ?? 0,
+            fallbackReadMinutes: max(1, variant?.estimatedReadMinutes ?? 1),
+            isLoadingVariant: isLoading
         )
     }
 }
@@ -240,6 +276,7 @@ struct WhitePaperReaderSheet: View {
     @State private var shareFileURL: URL?
     @State private var showStyleChooserForPDF = false
     @State private var lightboxAsset: WhitePaperAsset?
+    @State private var parsedMarkdown: ParsedWhitePaperMarkdown?
 
     init(
         report: WhitePaperReport,
@@ -291,6 +328,18 @@ struct WhitePaperReaderSheet: View {
             loadedMarkdownByVariant: loadedMarkdownByVariant,
             loadingVariantId: loadingVariantId
         )
+        let parseKey = WhitePaperMarkdownParseKey(
+            markdown: display.markdown,
+            assetSignature: snapshot.assets.map { "\($0.id)|\($0.fileName)|\($0.caption)" }
+        )
+        let hasCurrentParse = parsedMarkdown?.key == parseKey
+        let activeParsed = hasCurrentParse ? parsedMarkdown : nil
+        let activeWordCount = activeParsed?.wordCount ?? display.fallbackWordCount
+        let activeReadMinutes = activeParsed?.readMinutes ?? display.fallbackReadMinutes
+        let activeSections = activeParsed?.sections ?? []
+        let activeJumpSections = activeParsed?.jumpSections ?? []
+        let activeBlocksBySectionId = activeParsed?.blocksBySectionId ?? [:]
+        let isParsingNewMarkdown = !display.isLoadingVariant && !display.markdown.isEmpty && !hasCurrentParse
 
         NavigationStack {
             VStack(spacing: 0) {
@@ -324,8 +373,8 @@ struct WhitePaperReaderSheet: View {
                                 voice: display.voice,
                                 theme: display.theme,
                                 lengthPreset: display.lengthPreset,
-                                wordCount: display.wordCount,
-                                readMinutes: display.readMinutes,
+                                wordCount: activeWordCount,
+                                readMinutes: activeReadMinutes,
                                 updatedDateLabel: snapshot.updatedDateLabel,
                                 sourcesCount: snapshot.sources.count,
                                 citationCoverage: snapshot.citationCoverage,
@@ -356,9 +405,9 @@ struct WhitePaperReaderSheet: View {
                                 WhitePaperReaderMetricsGrid(metrics: snapshot.keyMetrics)
                             }
 
-                            if !display.jumpSections.isEmpty {
+                            if !activeJumpSections.isEmpty {
                                 WhitePaperReaderTOCSection(
-                                    jumpSections: display.jumpSections,
+                                    jumpSections: activeJumpSections,
                                     sourcesCount: snapshot.sources.count,
                                     onJumpToSection: { sectionId in
                                         MeekerHaptics.lightTap()
@@ -377,9 +426,9 @@ struct WhitePaperReaderSheet: View {
 
                             WhitePaperReaderBodySection(
                                 reportId: snapshot.reportId,
-                                sections: display.sections,
-                                assets: snapshot.assets,
-                                isLoadingVariant: display.isLoadingVariant,
+                                sections: activeSections,
+                                blocksBySectionId: activeBlocksBySectionId,
+                                isLoadingVariant: display.isLoadingVariant || isParsingNewMarkdown,
                                 loadingStyleName: display.style.displayName,
                                 payloadForAsset: { asset in
                                     model?.whitePaperAssetPayload(reportId: snapshot.reportId, asset: asset)
@@ -440,12 +489,24 @@ struct WhitePaperReaderSheet: View {
 
                     Menu {
                         Button {
-                            exportActiveVariantPDF(display: display, openQuickLook: true, styleOverride: nil)
+                            exportActiveVariantPDF(
+                                display: display,
+                                wordCount: activeWordCount,
+                                readMinutes: activeReadMinutes,
+                                openQuickLook: true,
+                                styleOverride: nil
+                            )
                         } label: {
                             Label("Preview PDF (\(display.style.shortName))", systemImage: "doc.text.magnifyingglass")
                         }
                         Button {
-                            exportActiveVariantPDF(display: display, openQuickLook: false, styleOverride: nil)
+                            exportActiveVariantPDF(
+                                display: display,
+                                wordCount: activeWordCount,
+                                readMinutes: activeReadMinutes,
+                                openQuickLook: false,
+                                styleOverride: nil
+                            )
                         } label: {
                             Label("Share / Save PDF", systemImage: "square.and.arrow.up")
                         }
@@ -485,6 +546,23 @@ struct WhitePaperReaderSheet: View {
                     await fetchVariantMarkdownIfNeeded(variant, snapshot: snapshot)
                 }
             }
+            .task(id: parseKey) {
+                guard parsedMarkdown?.key != parseKey else { return }
+                let markdown = display.markdown
+                let assets = snapshot.assets
+                let fallbackWords = display.fallbackWordCount
+                let fallbackMins = display.fallbackReadMinutes
+                let parsed = await Task.detached(priority: .userInitiated) {
+                    ParsedWhitePaperMarkdown.parse(
+                        markdown: markdown,
+                        assets: assets,
+                        fallbackWordCount: fallbackWords,
+                        fallbackReadMinutes: fallbackMins
+                    )
+                }.value
+                guard !Task.isCancelled else { return }
+                parsedMarkdown = parsed
+            }
             .quickLookPreview($previewPDFURL)
             .sheet(item: Binding(
                 get: { shareFileURL.map { IdentifiableURL(url: $0) } },
@@ -495,7 +573,13 @@ struct WhitePaperReaderSheet: View {
             }
             .sheet(isPresented: $showStyleChooserForPDF) {
                 ReportStyleChooserSheet(selectedStyle: display.style) { chosen in
-                    exportActiveVariantPDF(display: display, openQuickLook: true, styleOverride: chosen)
+                    exportActiveVariantPDF(
+                        display: display,
+                        wordCount: activeWordCount,
+                        readMinutes: activeReadMinutes,
+                        openQuickLook: true,
+                        styleOverride: chosen
+                    )
                 }
                 .presentationDetents([.medium, .large])
             }
@@ -581,7 +665,9 @@ struct WhitePaperReaderSheet: View {
     @inline(never)
     private static func applyDisplayOverlay(
         to target: inout WhitePaperReport,
-        display: WhitePaperReaderDisplayModel
+        display: WhitePaperReaderDisplayModel,
+        wordCount: Int,
+        readMinutes: Int
     ) {
         target.title = display.title
         target.subtitle = display.subtitle
@@ -595,9 +681,9 @@ struct WhitePaperReaderSheet: View {
         if let voice = display.voice {
             target.editorialVoice = voice
         }
-        if display.wordCount > 0 {
-            target.wordCount = display.wordCount
-            target.estimatedReadMinutes = display.readMinutes
+        if wordCount > 0 {
+            target.wordCount = wordCount
+            target.estimatedReadMinutes = readMinutes
         }
     }
 
@@ -605,11 +691,13 @@ struct WhitePaperReaderSheet: View {
     private static func runWhitePaperPDFExport(
         baseReport: WhitePaperReport,
         display: WhitePaperReaderDisplayModel,
+        wordCount: Int,
+        readMinutes: Int,
         exportStyle: ReportStyle,
         model: MeekerAppModel?
     ) async throws -> URL {
         var exportReport = baseReport
-        applyDisplayOverlay(to: &exportReport, display: display)
+        applyDisplayOverlay(to: &exportReport, display: display, wordCount: wordCount, readMinutes: readMinutes)
         if let model {
             await model.preloadWhitePaperAssets(for: exportReport)
         }
@@ -624,6 +712,8 @@ struct WhitePaperReaderSheet: View {
     @inline(never)
     private func exportActiveVariantPDF(
         display: WhitePaperReaderDisplayModel,
+        wordCount: Int,
+        readMinutes: Int,
         openQuickLook: Bool,
         styleOverride: ReportStyle?
     ) {
@@ -645,6 +735,8 @@ struct WhitePaperReaderSheet: View {
                     pdfURL = try await Self.runWhitePaperPDFExport(
                         baseReport: live,
                         display: display,
+                        wordCount: wordCount,
+                        readMinutes: readMinutes,
                         exportStyle: exportStyle,
                         model: activeModel
                     )
@@ -652,6 +744,8 @@ struct WhitePaperReaderSheet: View {
                     pdfURL = try await Self.runWhitePaperPDFExport(
                         baseReport: fallbackReport,
                         display: display,
+                        wordCount: wordCount,
+                        readMinutes: readMinutes,
                         exportStyle: exportStyle,
                         model: activeModel
                     )
@@ -777,10 +871,10 @@ private struct WhitePaperVariantPill: View {
                 if isLoading {
                     ProgressView()
                         .controlSize(.mini)
-                        .tint(isSelected ? .white : MeekerTheme.amber)
+                        .tint(isSelected ? MeekerTheme.onAccent : MeekerTheme.amber)
                 } else {
                     Circle()
-                        .fill(isSelected ? Color.white : themeAccent)
+                        .fill(isSelected ? MeekerTheme.onAccent : themeAccent)
                         .frame(width: 7, height: 7)
                 }
 
@@ -801,7 +895,7 @@ private struct WhitePaperVariantPill: View {
                 isSelected ? MeekerTheme.amber : MeekerTheme.cardBackground,
                 in: Capsule()
             )
-            .foregroundStyle(isSelected ? Color.white : Color.primary)
+            .foregroundStyle(isSelected ? MeekerTheme.onAccent : Color.primary)
             .overlay(
                 Capsule()
                     .stroke(
@@ -897,7 +991,7 @@ private struct WhitePaperReaderHeroCard: View {
             if !abstract.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("EXECUTIVE ABSTRACT")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .tracking(0.9)
                         .foregroundStyle(MeekerTheme.warmGold)
 
@@ -944,7 +1038,7 @@ private struct WhitePaperHeroBadgesStrip: View {
                         .frame(width: 8, height: 8)
                         .overlay(Circle().stroke(.white.opacity(0.65), lineWidth: 0.7))
                     Text(theme.shortName)
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -974,9 +1068,9 @@ private struct WhitePaperHeroBadgesStrip: View {
     private func heroPill(_ text: String, systemImage: String, tint: Color) -> some View {
         HStack(spacing: 4) {
             Image(systemName: systemImage)
-                .font(.system(size: 9.5, weight: .bold))
+                .font(.caption2.weight(.bold))
             Text(text)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.caption2.weight(.semibold))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
@@ -990,34 +1084,73 @@ private struct WhitePaperHeroBadgesStrip: View {
 
 // MARK: - Cover Artwork Banner
 
+private struct CoverPayloadFingerprint: Equatable {
+    let count: Int
+    let prefix: Data
+    let suffix: Data
+
+    init?(_ data: Data?) {
+        guard let data, !data.isEmpty else { return nil }
+        self.count = data.count
+        self.prefix = data.prefix(64)
+        self.suffix = data.suffix(64)
+    }
+}
+
 private struct WhitePaperReaderCoverBanner: View {
     let reportId: String
     let coverAsset: WhitePaperAsset
     let payload: WhitePaperAssetPayload?
     let onTap: () -> Void
 
+    @State private var decodedImage: UIImage?
+    @State private var decodeFailed = false
+
     var body: some View {
-        if let payload, let uiImage = UIImage(data: payload.data) {
-            Button(action: onTap) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 196)
-                    .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .overlay(alignment: .bottomTrailing) {
-                        Label("Cover Art · Nano Banana", systemImage: "sparkles")
-                            .font(.system(size: 10, weight: .bold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .foregroundStyle(.white)
-                            .padding(10)
+        if let payload {
+            ZStack {
+                if let uiImage = decodedImage {
+                    Button(action: onTap) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 196)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .overlay(alignment: .bottomTrailing) {
+                                Label("Cover Art · Nano Banana", systemImage: "sparkles")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .foregroundStyle(.white)
+                                    .padding(10)
+                            }
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Inspect White Paper cover art")
+                } else if !decodeFailed {
+                    Color.clear
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 196)
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Inspect White Paper cover art")
+            .task(id: CoverPayloadFingerprint(payload.data)) {
+                let data = payload.data
+                guard !data.isEmpty else {
+                    decodedImage = nil
+                    decodeFailed = true
+                    return
+                }
+                decodeFailed = false
+                let image = await Task.detached(priority: .userInitiated) {
+                    UIImage(data: data)
+                }.value
+                guard !Task.isCancelled else { return }
+                decodedImage = image
+                decodeFailed = (image == nil)
+            }
         }
     }
 }
@@ -1030,7 +1163,7 @@ private struct WhitePaperReaderMetricsGrid: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("KEY METRICS")
-                .font(.system(size: 10, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .tracking(0.9)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 2)
@@ -1123,7 +1256,7 @@ private struct WhitePaperReaderTOCSection: View {
                                         .multilineTextAlignment(.leading)
                                     Spacer(minLength: 4)
                                     Image(systemName: "chevron.right")
-                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .font(.caption2.weight(.semibold))
                                         .foregroundStyle(.tertiary)
                                 }
                                 .padding(.horizontal, 10)
@@ -1148,7 +1281,7 @@ private struct WhitePaperReaderTOCSection: View {
                                     .foregroundStyle(MeekerTheme.amber)
                                 Spacer()
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 9.5, weight: .bold))
+                                    .font(.caption2.weight(.bold))
                                     .foregroundStyle(MeekerTheme.amber.opacity(0.75))
                             }
                             .padding(.horizontal, 10)
@@ -1207,7 +1340,7 @@ private struct WhitePaperReaderTOCSection: View {
 private struct WhitePaperReaderBodySection: View {
     let reportId: String
     let sections: [MarkdownSectionSlice]
-    let assets: [WhitePaperAsset]
+    let blocksBySectionId: [String: [WhitePaperContentBlock]]
     let isLoadingVariant: Bool
     let loadingStyleName: String
     let payloadForAsset: (WhitePaperAsset) -> WhitePaperAssetPayload?
@@ -1240,11 +1373,10 @@ private struct WhitePaperReaderBodySection: View {
             .padding(.vertical, 40)
             .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         } else {
-            VStack(alignment: .leading, spacing: 14) {
+            LazyVStack(alignment: .leading, spacing: 14) {
                 ForEach(sections) { slice in
                     WhitePaperReaderSectionSliceView(
-                        slice: slice,
-                        assets: assets,
+                        blocks: blocksBySectionId[slice.id] ?? [],
                         payloadForAsset: payloadForAsset,
                         isAssetLoading: isAssetLoading,
                         onTapFigure: onTapFigure
@@ -1260,18 +1392,12 @@ private struct WhitePaperReaderBodySection: View {
 }
 
 private struct WhitePaperReaderSectionSliceView: View {
-    let slice: MarkdownSectionSlice
-    let assets: [WhitePaperAsset]
+    let blocks: [WhitePaperContentBlock]
     let payloadForAsset: (WhitePaperAsset) -> WhitePaperAssetPayload?
     let isAssetLoading: (WhitePaperAsset) -> Bool
     let onTapFigure: (WhitePaperAsset) -> Void
 
     var body: some View {
-        let blocks = ResearchMarkdownHTMLConverter.splitSectionContentBlocks(
-            slice.markdown,
-            assets: assets,
-            sectionId: slice.id
-        )
         VStack(alignment: .leading, spacing: 12) {
             ForEach(blocks) { block in
                 switch block {
@@ -1327,7 +1453,9 @@ private struct WhitePaperReaderSourcesCard: View {
             }
 
             ForEach(Array(sources.enumerated()), id: \.element.id) { idx, src in
-                if let url = URL(string: src.uri) {
+                if let url = URL(string: src.uri.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   let scheme = url.scheme?.lowercased(),
+                   scheme == "http" || scheme == "https" {
                     Link(destination: url) {
                         HStack(spacing: 10) {
                             Text("\(idx + 1)")
@@ -1403,7 +1531,7 @@ private struct WhitePaperReaderFooterCTACard: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
                     .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(MeekerTheme.onAccent)
             }
             .buttonStyle(.plain)
         }

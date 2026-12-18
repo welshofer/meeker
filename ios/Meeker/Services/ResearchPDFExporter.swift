@@ -62,6 +62,8 @@ enum ResearchPDFExporter {
                 documentTitle: report.title,
                 headerLabel: headerLabel
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             pdfData = try renderHTMLToPDFData(
                 html: html,
@@ -197,13 +199,19 @@ enum ResearchPDFExporter {
         let printableRect = paperRect.inset(by: UIEdgeInsets(top: 52, left: 46, bottom: 54, right: 46))
 
         let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: printableRect.width, height: printableRect.height), configuration: config)
         let waiter = WebKitNavigationWaiter()
         webView.navigationDelegate = waiter
+        defer {
+            webView.navigationDelegate = nil
+            webView.stopLoading()
+        }
 
         try await waiter.load(html: html, in: webView)
         // Brief settle so embedded base64 images and inline SVGs complete final layout pass.
-        try? await Task.sleep(for: .milliseconds(160))
+        try await Task.sleep(for: .milliseconds(160))
 
         let formatter = webView.viewPrintFormatter()
         let renderer = MeekerResearchPrintPageRenderer(documentTitle: documentTitle, headerLabel: headerLabel)
@@ -269,27 +277,85 @@ enum ResearchPDFExporter {
 @MainActor
 private final class WebKitNavigationWaiter: NSObject, WKNavigationDelegate {
     private var continuation: CheckedContinuation<Void, Error>?
+    private var timeoutTask: Task<Void, Never>?
+    private weak var activeWebView: WKWebView?
+    private var finished = false
+    private var pendingResult: Result<Void, Error>?
 
-    func load(html: String, in webView: WKWebView) async throws {
-        try await withCheckedThrowingContinuation { cont in
-            self.continuation = cont
-            webView.loadHTMLString(html, baseURL: nil)
+    func load(html: String, in webView: WKWebView, timeoutSeconds: Double = 15) async throws {
+        try Task.checkCancellation()
+        activeWebView = webView
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                if finished {
+                    let result = pendingResult ?? .failure(CancellationError())
+                    pendingResult = nil
+                    cont.resume(with: result)
+                    return
+                }
+                self.continuation = cont
+                self.timeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(timeoutSeconds))
+                    guard !Task.isCancelled else { return }
+                    self?.activeWebView?.stopLoading()
+                    self?.finish(.failure(ResearchPDFExporter.ExportError.renderFailed))
+                }
+                webView.loadHTMLString(html, baseURL: nil)
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.cancelLoad()
+            }
         }
     }
 
+    private func cancelLoad() {
+        activeWebView?.stopLoading()
+        finish(.failure(CancellationError()))
+    }
+
+    private func finish(_ result: Result<Void, Error>) {
+        guard !finished else { return }
+        finished = true
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        activeWebView = nil
+        if let continuation {
+            self.continuation = nil
+            continuation.resume(with: result)
+        } else {
+            pendingResult = result
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction
+    ) async -> WKNavigationActionPolicy {
+        guard navigationAction.navigationType == .other,
+              navigationAction.targetFrame?.isMainFrame == true,
+              let url = navigationAction.request.url,
+              url.absoluteString.lowercased() == "about:blank" else {
+            return .cancel
+        }
+        return .allow
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        continuation?.resume()
-        continuation = nil
+        finish(.success(()))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
+        finish(.failure(error))
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
+        finish(.failure(error))
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        finish(.failure(ResearchPDFExporter.ExportError.renderFailed))
     }
 }
 

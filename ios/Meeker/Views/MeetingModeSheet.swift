@@ -415,11 +415,25 @@ struct MeetingModeSheet: View {
     }
 
     @ViewBuilder private func exports(_ report: WhitePaperReport) -> some View {
+        let liveReport = model.whitePaperReports[report.id] ?? report
+        let slidesURL: URL? = {
+            guard let raw = liveReport.googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http" else {
+                return nil
+            }
+            return url
+        }()
+        let slidesFailed = liveReport.googleSlidesStatus == .failed
+        let slidesInProgress = liveReport.isGeneratingGoogleSlides || (slidesStarted && !slidesFailed && slidesURL == nil)
+
         Divider()
         HStack {
             NavigationLink {
                 ScrollView {
-                    MarkdownOutlineView(markdown: report.markdown)
+                    MarkdownOutlineView(markdown: liveReport.markdown)
                         .frame(maxWidth: .infinity, alignment: .leading).padding()
                 }
                 .navigationTitle("Minutes")
@@ -431,23 +445,27 @@ struct MeetingModeSheet: View {
                 if let exportedDocURL {
                     Link(destination: exportedDocURL) { Label("Open Google Doc", systemImage: "arrow.up.right.square") }
                 } else {
-                    Button { exportMeetingDoc(report) } label: {
+                    Button { exportMeetingDoc(liveReport) } label: {
                         Label("Save to Google Docs", systemImage: "doc.text")
                     }
                     .disabled(isExportingDoc)
                 }
-                Button { startMeetingSlides(report) } label: {
-                    Label("Create recap slides", systemImage: "rectangle.on.rectangle")
+                if let slidesURL, !slidesInProgress, !slidesFailed {
+                    Link(destination: slidesURL) { Label("Open Google Slides", systemImage: "arrow.up.right.square") }
+                } else {
+                    Button { startMeetingSlides(liveReport) } label: {
+                        Label("Create recap slides", systemImage: "rectangle.on.rectangle")
+                    }
+                    .disabled(isStartingSlides || slidesInProgress)
                 }
-                .disabled(isStartingSlides || slidesStarted)
-                ShareLink(item: report.markdown) {
+                ShareLink(item: liveReport.markdown) {
                     Label("Share Markdown", systemImage: "chevron.left.forwardslash.chevron.right")
                 }
                 Button {
                     do {
                         pdfURL = try ResearchPDFExporter.exportMarkdownPDF(
-                            kicker: "Meeting minutes", title: report.title,
-                            subtitle: report.subtitle ?? "", markdownBody: report.markdown, style: report.style
+                            kicker: "Meeting minutes", title: liveReport.title,
+                            subtitle: liveReport.subtitle ?? "", markdownBody: liveReport.markdown, style: liveReport.style
                         )
                     } catch {
                         exportError = error.localizedDescription
@@ -466,8 +484,24 @@ struct MeetingModeSheet: View {
         if let exportedDocURL {
             Link("Open Google Doc", destination: exportedDocURL)
         }
-        if slidesStarted {
-            Text("Recap slides are being created in Google Slides.").foregroundStyle(.secondary)
+        if let slidesURL, !slidesInProgress, !slidesFailed {
+            Link("Open Google Slides", destination: slidesURL)
+        } else if slidesInProgress {
+            let stageText: String = {
+                if let stage = liveReport.googleSlidesStage?.trimmingCharacters(in: .whitespacesAndNewlines), !stage.isEmpty {
+                    return stage
+                }
+                if let status = liveReport.googleSlidesStatus {
+                    return "Creating Google Slides (\(status.rawValue))…"
+                }
+                return "Creating recap slides in Google Slides…"
+            }()
+            ProgressView(stageText)
+        } else if slidesFailed {
+            let errText = liveReport.googleSlidesError?.trimmingCharacters(in: .whitespacesAndNewlines)
+            Text((errText?.isEmpty == false ? errText : nil) ?? "Couldn’t create Google Slides recap.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -478,7 +512,9 @@ struct MeetingModeSheet: View {
             defer { isExportingDoc = false }
             do {
                 let res = try await model.exportMeetingReportToGoogleDocs(report)
-                if let url = URL(string: res.googleDocUrl) {
+                if let url = URL(string: res.googleDocUrl),
+                   let scheme = url.scheme?.lowercased(),
+                   scheme == "https" || scheme == "http" {
                     exportedDocURL = url
                 }
                 model.showToast("Meeting Minutes saved to Google Docs!")
@@ -490,6 +526,7 @@ struct MeetingModeSheet: View {
 
     private func startMeetingSlides(_ report: WhitePaperReport) {
         isStartingSlides = true
+        slidesStarted = false
         exportError = nil
         Task {
             defer { isStartingSlides = false }

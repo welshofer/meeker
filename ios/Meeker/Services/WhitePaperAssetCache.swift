@@ -29,6 +29,7 @@ final class WhitePaperAssetCache {
     private var missingReportIds: Set<String> = []
     private let payloadCache = NSCache<NSString, CachedPayloadBox>()
     private var payloadKeysByReportId: [String: Set<String>] = [:]
+    private var cacheGeneration: Int = 0
     private var memoryWarningObserver: NSObjectProtocol?
 
     private let ioQueue = DispatchQueue(label: "com.meeker.wpcache", qos: .utility)
@@ -87,6 +88,37 @@ final class WhitePaperAssetCache {
         return rootURL.appendingPathComponent(safe.isEmpty ? "report" : safe, isDirectory: true)
     }
 
+    private nonisolated static func safeAssetFileName(_ raw: String) -> String? {
+        guard !raw.isEmpty,
+              raw != ".",
+              raw != "..",
+              !raw.contains("/"),
+              !raw.contains("\\"),
+              !raw.contains("\0"),
+              raw.rangeOfCharacter(from: .controlCharacters) == nil,
+              (raw as NSString).lastPathComponent == raw else {
+            return nil
+        }
+        return raw
+    }
+
+    private nonisolated static func safeAssetFileURL(
+        rootURL: URL,
+        reportId: String,
+        fileName: String
+    ) -> (assetsDir: URL, fileURL: URL)? {
+        guard let safeName = safeAssetFileName(fileName) else { return nil }
+        let assetsDir = reportDirectory(rootURL: rootURL, reportId: reportId)
+            .appendingPathComponent("assets", isDirectory: true)
+        let fileURL = assetsDir.appendingPathComponent(safeName, isDirectory: false)
+        let dirPath = assetsDir.standardizedFileURL.path
+        let dirPrefix = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
+        guard fileURL.standardizedFileURL.path.hasPrefix(dirPrefix) else {
+            return nil
+        }
+        return (assetsDir, fileURL)
+    }
+
     private func reportDirectory(reportId: String) -> URL {
         Self.reportDirectory(rootURL: rootURL, reportId: reportId)
     }
@@ -130,6 +162,7 @@ final class WhitePaperAssetCache {
     func warmReportsInBackground(reportIds: [String]) async -> [String: WhitePaperReport] {
         let toLoad = reportIds.filter { memoryReports[$0] == nil && !missingReportIds.contains($0) }
         guard !toLoad.isEmpty else { return [:] }
+        let generation = cacheGeneration
         let root = rootURL
         let result: (loaded: [String: WhitePaperReport], missing: [String]) = await withCheckedContinuation { continuation in
             ioQueue.async {
@@ -148,6 +181,7 @@ final class WhitePaperAssetCache {
                 continuation.resume(returning: (loaded, missing))
             }
         }
+        guard generation == cacheGeneration else { return [:] }
         // Store in reverse input order so newest/top-of-list reports remain retained if count exceeds cap.
         for id in toLoad.reversed() {
             if let report = result.loaded[id] {
@@ -161,16 +195,17 @@ final class WhitePaperAssetCache {
     }
 
     func saveAsset(reportId: String, asset: WhitePaperAsset, data: Data, mimeType: String) {
+        guard let safeName = Self.safeAssetFileName(asset.fileName) else { return }
         let payload = WhitePaperAssetPayload(mimeType: mimeType, data: data)
-        storePayload(payload, reportId: reportId, fileName: asset.fileName)
+        storePayload(payload, reportId: reportId, fileName: safeName)
 
         let root = rootURL
-        let fileName = asset.fileName
         ioQueue.async {
-            let assetsDir = Self.reportDirectory(rootURL: root, reportId: reportId).appendingPathComponent("assets", isDirectory: true)
-            try? FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
-            let fileURL = assetsDir.appendingPathComponent(fileName)
-            try? data.write(to: fileURL, options: [.atomic])
+            guard let resolved = Self.safeAssetFileURL(rootURL: root, reportId: reportId, fileName: safeName) else {
+                return
+            }
+            try? FileManager.default.createDirectory(at: resolved.assetsDir, withIntermediateDirectories: true)
+            try? data.write(to: resolved.fileURL, options: [.atomic])
             Task { @MainActor in
                 MeekerMediaCache.shared.scheduleDiskPrune(
                     directory: root,
@@ -181,14 +216,14 @@ final class WhitePaperAssetCache {
     }
 
     func loadAsset(reportId: String, asset: WhitePaperAsset) -> WhitePaperAssetPayload? {
+        guard let resolved = Self.safeAssetFileURL(rootURL: rootURL, reportId: reportId, fileName: asset.fileName) else {
+            return nil
+        }
         let key = cacheKey(reportId: reportId, fileName: asset.fileName)
         if let cached = payloadCache.object(forKey: key as NSString) {
             return cached.payload
         }
-        let fileURL = reportDirectory(reportId: reportId)
-            .appendingPathComponent("assets", isDirectory: true)
-            .appendingPathComponent(asset.fileName)
-        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
+        guard let data = try? Data(contentsOf: resolved.fileURL), !data.isEmpty else {
             return nil
         }
         let payload = WhitePaperAssetPayload(mimeType: asset.mimeType, data: data)
@@ -219,10 +254,10 @@ final class WhitePaperAssetCache {
         let root = rootURL
         let fileName = asset.fileName
         ioQueue.async {
-            let fileURL = Self.reportDirectory(rootURL: root, reportId: reportId)
-                .appendingPathComponent("assets", isDirectory: true)
-                .appendingPathComponent(fileName)
-            try? FileManager.default.removeItem(at: fileURL)
+            guard let resolved = Self.safeAssetFileURL(rootURL: root, reportId: reportId, fileName: fileName) else {
+                return
+            }
+            try? FileManager.default.removeItem(at: resolved.fileURL)
         }
     }
 
@@ -238,6 +273,20 @@ final class WhitePaperAssetCache {
         let root = rootURL
         ioQueue.async {
             try? FileManager.default.removeItem(at: Self.reportDirectory(rootURL: root, reportId: reportId))
+        }
+    }
+
+    /// Clears all cached White Paper reports and visual assets from memory and disk (e.g. on sign-out).
+    func clearAll() {
+        cacheGeneration += 1
+        memoryReports.removeAll()
+        reportAccessOrder.removeAll()
+        missingReportIds.removeAll()
+        payloadCache.removeAllObjects()
+        payloadKeysByReportId.removeAll()
+        let root = rootURL
+        ioQueue.sync {
+            try? FileManager.default.removeItem(at: root)
         }
     }
 }

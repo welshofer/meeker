@@ -3,6 +3,52 @@ import Foundation
 import MeekerCore
 import WidgetKit
 
+// MARK: - Authenticated Cloud Intent Helper
+
+/// Resolves a `MeekerAPIClient` with a proactively refreshed Firebase ID token for `expectedAccountKey`,
+/// executes `work`, and retries once after a forced token refresh on HTTP 401 (`isUnauthorized`).
+/// Throws `CancellationError` if the active account changes before or during token refresh.
+private func runAuthedIntentCall<T>(
+    expectedAccountKey: String,
+    fallbackSettings: CloudSettings,
+    _ work: (MeekerAPIClient) async throws -> T
+) async throws -> T {
+    let initialClient: MeekerAPIClient
+    if let resolved = await MeekerAPIClient.clientWithFreshFirebaseToken(
+        store: .shared,
+        expectedAccountKey: expectedAccountKey,
+        forceRefresh: false
+    ) {
+        initialClient = resolved.client
+    } else {
+        let current = SharedStore.shared.load()
+        guard current.isReadOnlySnapshot else {
+            throw CancellationError()
+        }
+        initialClient = MeekerAPIClient(settings: fallbackSettings)
+    }
+
+    do {
+        return try await work(initialClient)
+    } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized {
+        guard let refreshed = await MeekerAPIClient.clientWithFreshFirebaseToken(
+            store: .shared,
+            expectedAccountKey: expectedAccountKey,
+            forceRefresh: true
+        ) else {
+            let current = SharedStore.shared.load()
+            if !current.isReadOnlySnapshot {
+                throw CancellationError()
+            }
+            throw apiErr
+        }
+        guard refreshed.refreshed else {
+            throw apiErr
+        }
+        return try await work(refreshed.client)
+    }
+}
+
 // MARK: - Interactive Widget Intents (Home Screen, Lock Screen, Control Center & Shortcuts)
 
 struct ToggleTaskCompletionIntent: AppIntent {
@@ -17,20 +63,28 @@ struct ToggleTaskCompletionIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         guard !itemId.isEmpty else { return .result() }
+        let initialState = SharedStore.shared.load()
+        guard !initialState.isReadOnlySnapshot else { return .result() }
+        let accountKey = AccountSession.key(for: initialState.cloudSettings)
+
         guard let updated = SharedStore.shared.toggleTaskCompletion(itemId: itemId) else { return .result() }
         let completed = updated.status == .completed
         let mut = PendingCloudMutation(itemId: updated.id, kind: completed ? .complete : .uncomplete)
-        SharedStore.shared.mutate { state in
+        let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
             state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             state.lastLocalMutationAtISO = ISO8601DateFormatter().string(from: Date())
         }
         WidgetCenter.shared.reloadAllTimelines()
+        guard enqueued else { return .result() }
 
-        let settings = SharedStore.shared.load().cloudSettings
-        let api = MeekerAPIClient(settings: settings)
         do {
-            let res = try await api.completeAction(id: updated.id, completed: completed)
-            SharedStore.shared.mutate { state in
+            let res = try await runAuthedIntentCall(
+                expectedAccountKey: accountKey,
+                fallbackSettings: initialState.cloudSettings
+            ) { api in
+                try await api.completeAction(id: updated.id, completed: completed)
+            }
+            SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
                 state.pendingMutations.removeAll { $0.id == mut.id }
                 if let serverItem = res.item, let idx = state.actionItems.firstIndex(where: { $0.id == serverItem.id }) {
                     state.actionItems[idx] = serverItem
@@ -39,7 +93,7 @@ struct ToggleTaskCompletionIntent: AppIntent {
             }
         } catch let apiErr as MeekerAPIError {
             if case .httpError(let code, _) = apiErr, (400..<500).contains(code), code != 401, code != 429 {
-                SharedStore.shared.mutate { state in
+                SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
                     state.pendingMutations.removeAll { $0.id == mut.id }
                 }
             }
@@ -62,39 +116,80 @@ struct ApproveActionIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         guard !itemId.isEmpty else { return .result() }
-        let state = SharedStore.shared.load()
-        let settings = state.cloudSettings
-        let api = MeekerAPIClient(settings: settings)
-        let localItem = state.actionItems.first(where: { $0.id == itemId })
+        let initialState = SharedStore.shared.load()
+        guard !initialState.isReadOnlySnapshot else { return .result() }
+        let accountKey = AccountSession.key(for: initialState.cloudSettings)
+        let localItem = initialState.actionItems.first(where: { $0.id == itemId })
 
-        if let res = try? await api.approveAction(id: itemId), let serverItem = res.item {
-            SharedStore.shared.mutate { persisted in
-                if let idx = persisted.actionItems.firstIndex(where: { $0.id == serverItem.id }) {
-                    persisted.actionItems[idx] = serverItem
+        do {
+            let res = try await runAuthedIntentCall(
+                expectedAccountKey: accountKey,
+                fallbackSettings: initialState.cloudSettings
+            ) { api in
+                try await api.approveAction(id: itemId)
+            }
+            if let serverItem = res.item {
+                SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
+                    if let idx = persisted.actionItems.firstIndex(where: { $0.id == serverItem.id }) {
+                        persisted.actionItems[idx] = serverItem
+                    }
                 }
+                WidgetCenter.shared.reloadAllTimelines()
+                return .result()
             }
-        } else if let localItem, localItem.kind == .searchQuery,
-                  let searchRes = try? await api.searchGrounded(query: localItem.title) {
-            SharedStore.shared.mutate { persisted in
-                if let idx = persisted.actionItems.firstIndex(where: { $0.id == itemId }) {
-                    persisted.actionItems[idx].status = .completed
-                    persisted.actionItems[idx].condensedAnswer = searchRes.condensed
-                    persisted.actionItems[idx].detailedAnswer = searchRes.inDepth
-                    persisted.actionItems[idx].sources = searchRes.sources
-                    persisted.actionItems[idx].error = nil
-                    persisted.actionItems[idx].updatedAt = ISO8601DateFormatter().string(from: Date())
+        } catch is CancellationError {
+            return .result()
+        } catch {
+            // Fall through to grounded search fallback or offline queue below.
+        }
+
+        if let localItem, localItem.kind == .searchQuery {
+            do {
+                let searchRes = try await runAuthedIntentCall(
+                    expectedAccountKey: accountKey,
+                    fallbackSettings: initialState.cloudSettings
+                ) { api in
+                    try await api.searchGrounded(query: localItem.title)
                 }
+                SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
+                    if let idx = persisted.actionItems.firstIndex(where: { $0.id == itemId }) {
+                        persisted.actionItems[idx].status = .completed
+                        persisted.actionItems[idx].condensedAnswer = searchRes.condensed
+                        persisted.actionItems[idx].detailedAnswer = searchRes.inDepth
+                        persisted.actionItems[idx].sources = searchRes.sources
+                        persisted.actionItems[idx].error = nil
+                        persisted.actionItems[idx].updatedAt = ISO8601DateFormatter().string(from: Date())
+                    }
+                }
+                WidgetCenter.shared.reloadAllTimelines()
+                return .result()
+            } catch is CancellationError {
+                return .result()
+            } catch {
+                // Fall through to offline queue below.
             }
-        } else {
-            if localItem?.kind != .searchQuery {
-                SharedStore.shared.approveActionLocally(itemId: itemId)
+        }
+
+        SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
+            if localItem?.kind != .searchQuery,
+               let idx = persisted.actionItems.firstIndex(where: { $0.id == itemId }) {
+                var item = persisted.actionItems[idx]
+                switch item.kind {
+                case .calendarEvent: item.status = .scheduled
+                case .task: item.status = .created
+                case .searchQuery: item.status = .completed
+                }
+                let nowISO = DateFormatting.isoString()
+                item.error = nil
+                item.updatedAt = nowISO
+                persisted.actionItems[idx] = item
+                persisted.lastLocalMutationAtISO = nowISO
+                SharedStore.pruneDailyBriefing(in: &persisted)
             }
-            SharedStore.shared.mutate { persisted in
-                persisted.pendingMutations = OfflineMutationQueue.enqueue(
-                    PendingCloudMutation(itemId: itemId, kind: .approve),
-                    into: persisted.pendingMutations
-                )
-            }
+            persisted.pendingMutations = OfflineMutationQueue.enqueue(
+                PendingCloudMutation(itemId: itemId, kind: .approve),
+                into: persisted.pendingMutations
+            )
         }
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
@@ -113,23 +208,33 @@ struct DismissActionIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         guard !itemId.isEmpty else { return .result() }
+        let initialState = SharedStore.shared.load()
+        guard !initialState.isReadOnlySnapshot else { return .result() }
+        let accountKey = AccountSession.key(for: initialState.cloudSettings)
+
         let mut = PendingCloudMutation(itemId: itemId, kind: .dismiss)
         SharedStore.shared.dismissActionLocally(itemId: itemId)
-        SharedStore.shared.mutate { state in
+        let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
             state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             state.lastLocalMutationAtISO = ISO8601DateFormatter().string(from: Date())
         }
         WidgetCenter.shared.reloadAllTimelines()
-        let settings = SharedStore.shared.load().cloudSettings
+        guard enqueued else { return .result() }
+
         do {
-            _ = try await MeekerAPIClient(settings: settings).patchAction(id: itemId, patch: ActionItemPatch(status: .dismissed))
-            SharedStore.shared.mutate { state in
+            _ = try await runAuthedIntentCall(
+                expectedAccountKey: accountKey,
+                fallbackSettings: initialState.cloudSettings
+            ) { api in
+                try await api.patchAction(id: itemId, patch: ActionItemPatch(status: .dismissed))
+            }
+            SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
                 state.pendingMutations.removeAll { $0.id == mut.id }
                 state.lastLocalMutationAtISO = ISO8601DateFormatter().string(from: Date())
             }
         } catch let apiErr as MeekerAPIError {
             if case .httpError(let code, _) = apiErr, (400..<500).contains(code), code != 401, code != 429 {
-                SharedStore.shared.mutate { state in
+                SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
                     state.pendingMutations.removeAll { $0.id == mut.id }
                     state.actionItems.removeAll { $0.id == itemId }
                 }
@@ -153,24 +258,32 @@ struct SnoozeTaskIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         guard !itemId.isEmpty else { return .result() }
+        let initialState = SharedStore.shared.load()
+        guard !initialState.isReadOnlySnapshot else { return .result() }
+        let accountKey = AccountSession.key(for: initialState.cloudSettings)
+
         let updated = SharedStore.shared.snoozeTask(itemId: itemId, byDays: 1)
         let mut = PendingCloudMutation(itemId: itemId, kind: .update)
-        SharedStore.shared.mutate { state in
+        let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
             state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             state.lastLocalMutationAtISO = ISO8601DateFormatter().string(from: Date())
         }
         WidgetCenter.shared.reloadAllTimelines()
-        if let dueDate = updated?.dueDate {
-            let settings = SharedStore.shared.load().cloudSettings
-            do {
-                _ = try await MeekerAPIClient(settings: settings).patchAction(id: itemId, patch: ActionItemPatch(dueDate: dueDate))
-                SharedStore.shared.mutate { state in
-                    state.pendingMutations.removeAll { $0.id == mut.id }
-                    state.lastLocalMutationAtISO = ISO8601DateFormatter().string(from: Date())
-                }
-            } catch {
-                // Leave queued in pendingMutations for next foreground sync.
+        guard enqueued, let dueDate = updated?.dueDate else { return .result() }
+
+        do {
+            _ = try await runAuthedIntentCall(
+                expectedAccountKey: accountKey,
+                fallbackSettings: initialState.cloudSettings
+            ) { api in
+                try await api.patchAction(id: itemId, patch: ActionItemPatch(dueDate: dueDate))
             }
+            SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
+                state.pendingMutations.removeAll { $0.id == mut.id }
+                state.lastLocalMutationAtISO = ISO8601DateFormatter().string(from: Date())
+            }
+        } catch {
+            // Leave queued in pendingMutations for next foreground sync.
         }
         return .result()
     }
@@ -188,14 +301,24 @@ struct TogglePinActionIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         guard !itemId.isEmpty else { return .result() }
+        let initialState = SharedStore.shared.load()
+        guard !initialState.isReadOnlySnapshot else { return .result() }
+        let accountKey = AccountSession.key(for: initialState.cloudSettings)
+
         let updated = SharedStore.shared.togglePin(itemId: itemId)
         WidgetCenter.shared.reloadAllTimelines()
         if let pinned = updated?.pinned {
-            let settings = SharedStore.shared.load().cloudSettings
             do {
-                _ = try await MeekerAPIClient(settings: settings).patchAction(id: itemId, patch: ActionItemPatch(pinned: pinned))
+                _ = try await runAuthedIntentCall(
+                    expectedAccountKey: accountKey,
+                    fallbackSettings: initialState.cloudSettings
+                ) { api in
+                    try await api.patchAction(id: itemId, patch: ActionItemPatch(pinned: pinned))
+                }
+            } catch is CancellationError {
+                return .result()
             } catch {
-                SharedStore.shared.mutate { state in
+                SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
                     state.pendingMutations = OfflineMutationQueue.enqueue(
                         PendingCloudMutation(itemId: itemId, kind: .update),
                         into: state.pendingMutations
@@ -212,11 +335,24 @@ struct CycleAutonomyModeIntent: AppIntent {
     static let description = IntentDescription("Switch Meeker between Manual, Consent, and Auto modes directly from your widget.")
 
     func perform() async throws -> some IntentResult {
-        let next = SharedStore.shared.cycleAutonomyMode()
+        let initialState = SharedStore.shared.load()
+        guard !initialState.isReadOnlySnapshot else { return .result() }
+        let accountKey = AccountSession.key(for: initialState.cloudSettings)
+        var updatedPreferences = initialState.preferences
+        let updated = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
+            state.preferences.autonomyMode = state.preferences.autonomyMode.next
+            state.preferences.updatedAt = DateFormatting.isoString()
+            updatedPreferences = state.preferences
+        }
+        guard updated else { return .result() }
         WidgetCenter.shared.reloadAllTimelines()
-        let state = SharedStore.shared.load()
-        _ = try? await MeekerAPIClient(settings: state.cloudSettings).updatePreferences(state.preferences)
-        _ = next
+        let preferencesToSync = updatedPreferences
+        _ = try? await runAuthedIntentCall(
+            expectedAccountKey: accountKey,
+            fallbackSettings: initialState.cloudSettings
+        ) { api in
+            try await api.updatePreferences(preferencesToSync)
+        }
         return .result()
     }
 }
@@ -263,10 +399,24 @@ struct CaptureThoughtIntent: AppIntent {
         guard !state.isReadOnlySnapshot else {
             return .result(dialog: "I couldn’t open Meeker. Open the app and try again.")
         }
-        let api = MeekerAPIClient(settings: state.cloudSettings)
+        let accountKey = AccountSession.key(for: state.cloudSettings)
 
         let startedAt = ISO8601DateFormatter().string(from: Date())
-        if let cloud = try? await api.quickCapture(text: trimmed, source: "siri") {
+        let cloudCapture: QuickCaptureResponse?
+        do {
+            cloudCapture = try await runAuthedIntentCall(
+                expectedAccountKey: accountKey,
+                fallbackSettings: state.cloudSettings
+            ) { api in
+                try await api.quickCapture(text: trimmed, source: "siri")
+            }
+        } catch is CancellationError {
+            return .result(dialog: "I couldn’t save that thought. Open Meeker and try again.")
+        } catch {
+            cloudCapture = nil
+        }
+
+        if let cloud = cloudCapture {
             let mirrored = SharedStore.shared.applyShortcut(matching: state) { s in
                 let existingIds = Set(cloud.actionItems.map(\.id))
                 s.actionItems.removeAll { existingIds.contains($0.id) }
@@ -327,14 +477,19 @@ struct AskMemoryIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let state = SharedStore.shared.load()
-        let api = MeekerAPIClient(settings: state.cloudSettings)
+        let accountKey = AccountSession.key(for: state.cloudSettings)
 
         let sessions = state.sessions.filter { $0.userId == state.cloudSettings.userId }
         let local = MemorySearch.matches(query: question, sessions: sessions, limit: 1).first
         if let local, sessions.contains(where: { $0.id == local.sessionId && $0.pendingMemorySync == true }) {
             return .result(dialog: IntentDialog(stringLiteral: MemorySearch.excerptAnswer(local)))
         }
-        let response = try? await api.retrieveMemory(query: question)
+        let response = try? await runAuthedIntentCall(
+            expectedAccountKey: accountKey,
+            fallbackSettings: state.cloudSettings
+        ) { api in
+            try await api.retrieveMemory(query: question)
+        }
         if let answer = response?.answer, !answer.isEmpty {
             return .result(dialog: IntentDialog(stringLiteral: answer))
         }
@@ -352,9 +507,14 @@ struct TodayBriefingIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let state = SharedStore.shared.load()
-        let api = MeekerAPIClient(settings: state.cloudSettings)
+        let accountKey = AccountSession.key(for: state.cloudSettings)
 
-        if let briefing = try? await api.fetchDailyBriefing(useAI: false) {
+        if let briefing = try? await runAuthedIntentCall(
+            expectedAccountKey: accountKey,
+            fallbackSettings: state.cloudSettings
+        ) { api in
+            try await api.fetchDailyBriefing(useAI: false)
+        } {
             var lines = ["\(briefing.greeting). \(briefing.headline)."]
             if !briefing.focusBullets.isEmpty {
                 lines.append(contentsOf: briefing.focusBullets.prefix(3))
@@ -418,8 +578,13 @@ struct QuickAddTaskIntent: AppIntent {
         }
         WidgetCenter.shared.reloadAllTimelines()
 
-        let api = MeekerAPIClient(settings: saved.cloudSettings)
-        if let serverItem = try? await api.createAction(item), serverItem.id == item.id {
+        let accountKey = AccountSession.key(for: saved.cloudSettings)
+        if let serverItem = try? await runAuthedIntentCall(
+            expectedAccountKey: accountKey,
+            fallbackSettings: saved.cloudSettings
+        ) { api in
+            try await api.createAction(item)
+        }, serverItem.id == item.id {
             let synced = SharedStore.shared.applyShortcut(matching: saved) { s in
                 guard let pending = s.pendingMutations.firstIndex(where: { $0.id == createMut.id }) else { return }
                 s.pendingMutations.remove(at: pending)

@@ -3,13 +3,51 @@ import SwiftUI
 import UIKit
 import WebKit
 
+private struct WhitePaperFigureDataFingerprint: Equatable {
+    let count: Int
+    let prefix: Data
+    let suffix: Data
+
+    init?(_ data: Data?) {
+        guard let data, !data.isEmpty else { return nil }
+        self.count = data.count
+        self.prefix = data.prefix(64)
+        self.suffix = data.suffix(64)
+    }
+}
+
 /// Renders crisp vector SVG charts natively inside SwiftUI via a non-scrolling transparent WKWebView.
 struct SVGChartWebView: UIViewRepresentable {
     let svgMarkup: String
 
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastLoadedMarkup: String?
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
+            guard navigationAction.navigationType == .other,
+                  navigationAction.targetFrame?.isMainFrame == true,
+                  let url = navigationAction.request.url,
+                  url.absoluteString.lowercased() == "about:blank" else {
+                return .cancel
+            }
+            return .allow
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.isScrollEnabled = false
@@ -19,20 +57,130 @@ struct SVGChartWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        guard context.coordinator.lastLoadedMarkup != svgMarkup else { return }
+        context.coordinator.lastLoadedMarkup = svgMarkup
+        let safeSVG = Self.sanitizeSVGMarkup(svgMarkup)
         let html = """
         <!DOCTYPE html>
         <html>
         <head>
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
           <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
           <style>
             html, body { margin: 0; padding: 0; background: transparent; width: 100%; height: 100%; overflow: hidden; display: flex; align-items: center; justify-content: center; }
             svg { width: 100%; height: auto; max-height: 100%; display: block; }
           </style>
         </head>
-        <body>\(svgMarkup)</body>
+        <body>\(safeSVG)</body>
         </html>
         """
         webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.navigationDelegate = nil
+        uiView.stopLoading()
+    }
+
+    // MARK: - Local Defense-in-Depth SVG Sanitizer
+
+    private static let dangerousElementPatterns: [NSRegularExpression] = [
+        #"<script\b[^>]*>[\s\S]*?</script\s*>"#,
+        #"<script\b[^>]*/?>"#,
+        #"<foreignObject\b[^>]*>[\s\S]*?</foreignObject\s*>"#,
+        #"<foreignObject\b[^>]*/?>"#,
+        #"<iframe\b[^>]*>[\s\S]*?</iframe\s*>"#,
+        #"<iframe\b[^>]*/?>"#,
+        #"<object\b[^>]*>[\s\S]*?</object\s*>"#,
+        #"<object\b[^>]*/?>"#,
+        #"<embed\b[^>]*>[\s\S]*?</embed\s*>"#,
+        #"<embed\b[^>]*/?>"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let eventHandlerRegex = try? NSRegularExpression(
+        pattern: #"\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let hrefAttrRegex = try? NSRegularExpression(
+        pattern: #"\s+(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let srcAttrRegex = try? NSRegularExpression(
+        pattern: #"\s+src\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let cssImportRegex = try? NSRegularExpression(
+        pattern: #"@import\b[^;]*;?"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let externalCSSURLRegex = try? NSRegularExpression(
+        pattern: #"url\(\s*['"]?(?!#)[^)]*\)"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let jsSchemeRegex = try? NSRegularExpression(
+        pattern: #"(?:javascript|vbscript)\s*:"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func sanitizeSVGMarkup(_ raw: String) -> String {
+        var result = raw
+        for regex in dangerousElementPatterns {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        }
+        if let regex = eventHandlerRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        }
+        if let regex = srcAttrRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        }
+        if let regex = hrefAttrRegex {
+            let ns = result as NSString
+            let matches = regex.matches(in: result, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var rebuilt = ""
+                var cursor = 0
+                for match in matches {
+                    rebuilt += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                    var value = ""
+                    for idx in 1...3 {
+                        let r = match.range(at: idx)
+                        if r.location != NSNotFound {
+                            value = ns.substring(with: r)
+                            break
+                        }
+                    }
+                    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Preserve internal SVG fragment references (e.g. gradients/clipPaths) only.
+                    if trimmed.hasPrefix("#") && !trimmed.lowercased().contains("javascript:") {
+                        rebuilt += ns.substring(with: match.range)
+                    }
+                    cursor = match.range.location + match.range.length
+                }
+                rebuilt += ns.substring(from: cursor)
+                result = rebuilt
+            }
+        }
+        if let regex = cssImportRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        }
+        if let regex = externalCSSURLRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "none")
+        }
+        if let regex = jsSchemeRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        }
+        return result
     }
 }
 
@@ -44,6 +192,10 @@ struct WhitePaperFigureView: View {
     var captionOverride: String? = nil
     var isLoading: Bool = false
     var onTap: (() -> Void)? = nil
+
+    @State private var decodedImage: UIImage?
+    @State private var decodedSVG: String?
+    @State private var decodeFailed = false
 
     private var figureTag: String {
         if let num = asset.figureNumber {
@@ -74,7 +226,7 @@ struct WhitePaperFigureView: View {
                     Spacer()
                     if let badge = modelBadge {
                         Text(badge)
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2.5)
                             .background(Color.primary.opacity(0.06), in: Capsule())
@@ -121,23 +273,54 @@ struct WhitePaperFigureView: View {
             )
         }
         .buttonStyle(.plain)
+        .task(id: WhitePaperFigureDataFingerprint(payload?.data)) {
+            guard let data = payload?.data, !data.isEmpty else {
+                decodedImage = nil
+                decodedSVG = nil
+                decodeFailed = false
+                return
+            }
+            decodeFailed = false
+            if asset.isSVG {
+                decodedImage = nil
+                let svg = String(data: data, encoding: .utf8)
+                if let svg, svg.contains("<svg") {
+                    decodedSVG = svg
+                } else {
+                    decodedSVG = nil
+                    decodeFailed = true
+                }
+            } else {
+                decodedSVG = nil
+                let image = await Task.detached(priority: .userInitiated) {
+                    UIImage(data: data)
+                }.value
+                guard !Task.isCancelled else { return }
+                decodedImage = image
+                decodeFailed = (image == nil)
+            }
+        }
     }
 
     @ViewBuilder
     private var visualContent: some View {
-        if let payload {
-            if asset.isSVG, let svg = String(data: payload.data, encoding: .utf8), svg.contains("<svg") {
+        if payload != nil {
+            if asset.isSVG, let svg = decodedSVG {
                 SVGChartWebView(svgMarkup: svg)
                     .aspectRatio(920.0 / 520.0, contentMode: .fit)
                     .frame(maxWidth: .infinity)
                     .background(Color.white)
-            } else if let uiImage = UIImage(data: payload.data) {
+            } else if let uiImage = decodedImage {
                 Image(uiImage: uiImage)
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: .infinity)
-            } else {
+            } else if decodeFailed {
                 placeholderBox(label: "Could not decode visual")
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 160)
+                    .background(Color.primary.opacity(0.04))
             }
         } else if isLoading {
             HStack(spacing: 8) {
@@ -180,6 +363,8 @@ struct WhitePaperFigureLightboxSheet: View {
     @State private var showRegenerateBox = false
     @State private var isRegenerating = false
     @State private var shareFileURL: URL?
+    @State private var decodedImage: UIImage?
+    @State private var decodedSVG: String?
 
     var body: some View {
         NavigationStack {
@@ -189,16 +374,19 @@ struct WhitePaperFigureLightboxSheet: View {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(Color.white)
 
-                        if let payload {
-                            if asset.isSVG, let svg = String(data: payload.data, encoding: .utf8) {
+                        if payload != nil {
+                            if asset.isSVG, let svg = decodedSVG {
                                 SVGChartWebView(svgMarkup: svg)
                                     .aspectRatio(920.0 / 500.0, contentMode: .fit)
                                     .scaleEffect(scale)
-                            } else if let img = UIImage(data: payload.data) {
+                            } else if let img = decodedImage {
                                 Image(uiImage: img)
                                     .resizable()
                                     .scaledToFit()
                                     .scaleEffect(scale)
+                            } else {
+                                ProgressView()
+                                    .frame(height: 220)
                             }
                         } else {
                             ProgressView()
@@ -264,7 +452,7 @@ struct WhitePaperFigureLightboxSheet: View {
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 11)
                                     .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(MeekerTheme.onAccent)
                             }
                             .buttonStyle(.plain)
                             .disabled(isRegenerating)
@@ -291,14 +479,14 @@ struct WhitePaperFigureLightboxSheet: View {
                                 }
                             } label: {
                                 HStack {
-                                    if isRegenerating { ProgressView().tint(.white) }
+                                    if isRegenerating { ProgressView().tint(MeekerTheme.onAccent) }
                                     Text(isRegenerating ? "Generating new artwork..." : "Run Regeneration")
                                         .font(.subheadline.weight(.bold))
                                 }
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 11)
                                 .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(MeekerTheme.onAccent)
                             }
                             .buttonStyle(.plain)
                             .disabled(isRegenerating)
@@ -325,13 +513,52 @@ struct WhitePaperFigureLightboxSheet: View {
                     PDFActivityShareSheet(url: url)
                 }
             }
+            .task(id: WhitePaperFigureDataFingerprint(payload?.data)) {
+                guard let data = payload?.data, !data.isEmpty else {
+                    decodedImage = nil
+                    decodedSVG = nil
+                    return
+                }
+                if asset.isSVG {
+                    decodedImage = nil
+                    decodedSVG = String(data: data, encoding: .utf8)
+                } else {
+                    decodedSVG = nil
+                    let image = await Task.detached(priority: .userInitiated) {
+                        UIImage(data: data)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    decodedImage = image
+                }
+            }
         }
     }
 
     private func writeTempShareAsset(payload: WhitePaperAssetPayload, fileName: String) -> URL? {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-exports", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(fileName)
+
+        let rawBase = (fileName as NSString).lastPathComponent
+        let cleaned = rawBase
+            .replacingOccurrences(of: #"[^A-Za-z0-9._-]"#, with: "_", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let safeName: String
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            let mime = payload.mimeType.lowercased()
+            let ext = mime.contains("svg") ? "svg"
+                : (mime.contains("jpeg") || mime.contains("jpg")) ? "jpg"
+                : "png"
+            safeName = "figure.\(ext)"
+        } else {
+            safeName = cleaned
+        }
+
+        let url = dir.appendingPathComponent(safeName, isDirectory: false)
+        let dirPath = dir.standardizedFileURL.path
+        let dirPrefix = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
+        guard url.standardizedFileURL.path.hasPrefix(dirPrefix) else {
+            return nil
+        }
         do {
             try payload.data.write(to: url, options: [.atomic])
             return url

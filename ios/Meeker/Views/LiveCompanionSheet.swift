@@ -122,7 +122,14 @@ struct LiveCompanionSheet: View {
                     modelRef?.showToast("Couldn’t save the last part of this conversation to Memory.")
                 }
                 engine.onDeviceToolRequest = { [weak modelRef] tool, args in
-                    let defaultListId = modelRef?.preferences.appleRemindersDefaultListId
+                    guard let modelRef, modelRef.preferences.syncAppleReminders else {
+                        return [
+                            "ok": false,
+                            "status": "error",
+                            "error": "Apple Reminders sync is turned off in Meeker Settings.",
+                        ]
+                    }
+                    let defaultListId = modelRef.preferences.appleRemindersDefaultListId
                     let result = await EventKitBridge.shared.executeLiveReminderTool(
                         name: tool,
                         args: args,
@@ -130,7 +137,7 @@ struct LiveCompanionSheet: View {
                     )
                     if tool != "list_apple_reminders" {
                         MeekerHaptics.actionApproved()
-                        await modelRef?.refreshAppleReminders(promptIfNeeded: false, force: true)
+                        await modelRef.refreshAppleReminders(promptIfNeeded: false, force: true)
                     }
                     return result
                 }
@@ -289,6 +296,7 @@ struct LiveCompanionSheet: View {
                     startConnect(preserveTurns: connectedOnce || hasConversation)
                 } label: {
                     Label("Reconnect", systemImage: "arrow.clockwise")
+                        .foregroundStyle(MeekerTheme.onAccent)
                 }
                 .buttonStyle(.borderedProminent)
             }
@@ -403,7 +411,7 @@ struct LiveCompanionSheet: View {
             }
         } label: {
             if compact {
-                VoiceOrb(diameter: 48, level: activePulseLevel)
+                VoiceOrb(diameter: 48, level: activePulseLevel, animated: true)
             } else {
                 VoiceOrb(diameter: 170, level: activePulseLevel)
             }
@@ -515,31 +523,33 @@ struct LiveCompanionSheet: View {
     private func controlDock(compact: Bool) -> some View {
         HStack(spacing: 6) {
             control(engine.isMuted ? "Unmute" : "Mute", icon: engine.isMuted ? "mic" : "mic.slash.fill",
-                    compact: compact, color: engine.isMuted ? MeekerTheme.amber : nil) {
+                    compact: compact, color: engine.isMuted ? MeekerTheme.amber : nil,
+                    foreground: engine.isMuted ? MeekerTheme.onAccent : nil) {
                 MeekerHaptics.lightTap()
                 engine.toggleMute()
             }
             .disabled(preparingConnection || engine.state != .connected)
             control("Camera", icon: camera.isRunning ? "video.fill" : "video", compact: compact,
-                    color: camera.isRunning ? MeekerTheme.amber : nil) {
+                    color: camera.isRunning ? MeekerTheme.amber : nil,
+                    foreground: camera.isRunning ? MeekerTheme.onAccent : nil) {
                 Task { await toggleCameraMode() }
             }
             .disabled(camera.isStarting)
             .accessibilityLabel(camera.isRunning ? "Turn off camera" : "Turn on camera and share video")
             control("Interrupt", icon: "pause", compact: compact) { engine.manualInterrupt() }
                 .disabled(!engine.isAssistantSpeaking)
-            control("End", icon: "phone.down.fill", compact: compact, color: .red, action: endSessionAndDismiss)
+            control("End", icon: "phone.down.fill", compact: compact, color: .red, foreground: .white, action: endSessionAndDismiss)
         }
         .padding(.top, compact ? 0 : 10)
     }
 
-    private func control(_ label: String, icon: String, compact: Bool, color: Color? = nil, action: @escaping () -> Void) -> some View {
+    private func control(_ label: String, icon: String, compact: Bool, color: Color? = nil, foreground: Color? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.title3)
                     .frame(width: compact ? 44 : 50, height: compact ? 44 : 50)
-                    .foregroundStyle(color == nil ? Color.primary : Color.white)
+                    .foregroundStyle(foreground ?? (color == nil ? Color.primary : MeekerTheme.onAccent))
                     .background(color ?? MeekerTheme.field, in: Circle())
                 if !compact { Text(label).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75) }
             }
@@ -575,11 +585,21 @@ struct LiveCompanionSheet: View {
         connectTask?.cancel()
         preparingConnection = true
         connectTask = Task { [model, engine, camera] in
-            let calSnapshot = await EventKitBridge.shared.fetchUpcomingCalendarSnapshot(daysBack: 1, daysAhead: 14)
-            let remSnapshot = await EventKitBridge.shared.fetchRemindersSnapshotForLive(
-                defaultListId: model.preferences.appleRemindersDefaultListId,
-                promptIfNeeded: model.preferences.syncAppleReminders
-            )
+            let calSnapshot: (events: [[String: Any]], calendarNames: [String])
+            if model.preferences.syncAppleCalendar {
+                calSnapshot = await EventKitBridge.shared.fetchUpcomingCalendarSnapshot(daysBack: 1, daysAhead: 14)
+            } else {
+                calSnapshot = (events: [], calendarNames: [])
+            }
+            let remSnapshot: (reminders: [[String: Any]], lists: [[String: Any]], defaultListName: String?)
+            if model.preferences.syncAppleReminders {
+                remSnapshot = await EventKitBridge.shared.fetchRemindersSnapshotForLive(
+                    defaultListId: model.preferences.appleRemindersDefaultListId,
+                    promptIfNeeded: true
+                )
+            } else {
+                remSnapshot = (reminders: [], lists: [], defaultListName: nil)
+            }
             guard !Task.isCancelled else { return }
             preparingConnection = false
             await engine.start(

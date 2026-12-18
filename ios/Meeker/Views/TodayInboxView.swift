@@ -1349,8 +1349,8 @@ private struct BriefPlayback: View {
             } label: {
                 ZStack {
                     Circle().fill(MeekerTheme.amber).frame(width: 34, height: 34)
-                    if active && player.isLoading { ProgressView().tint(.white) }
-                    else { Image(systemName: active ? "stop.fill" : "play.fill").foregroundStyle(.white).font(.subheadline) }
+                    if active && player.isLoading { ProgressView().tint(MeekerTheme.onAccent) }
+                    else { Image(systemName: active ? "stop.fill" : "play.fill").foregroundStyle(MeekerTheme.onAccent).font(.subheadline) }
                 }.frame(width: 44, height: 44)
             }.accessibilityLabel(active ? "Stop brief" : "Listen to morning brief")
             if let open {
