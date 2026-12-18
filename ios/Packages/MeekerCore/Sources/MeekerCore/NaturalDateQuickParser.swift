@@ -73,9 +73,10 @@ public enum NaturalDateQuickParser {
             if tok.hasPrefix("#"), tok.count > 1 {
                 let cleanTag = String(tok.dropFirst())
                     .lowercased()
-                    .replacingOccurrences(of: #"[^a-z0-9_-]"#, with: "", options: .regularExpression)
-                if !cleanTag.isEmpty && seenTags.insert(cleanTag).inserted && tags.count < 6 {
-                    tags.append(cleanTag)
+                    .replacingOccurrences(of: #"[^\p{L}\p{M}\p{N}_-]"#, with: "", options: .regularExpression)
+                // Consume repeats even at the limit, leaving any new overflow tags visible.
+                if !cleanTag.isEmpty && (tags.count < 6 || seenTags.contains(cleanTag)) {
+                    if seenTags.insert(cleanTag).inserted { tags.append(cleanTag) }
                     i += 1
                     continue
                 }
