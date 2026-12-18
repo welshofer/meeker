@@ -12,7 +12,7 @@ public struct DaySchedule: Sendable {
         self.calendar = calendar
         self.interval = interval
         let matches = events.filter { $0.overlaps(interval) }
-        self.events = matches.filter { $0.item.allDay == true } + matches.filter { $0.item.allDay != true }
+        self.events = matches.filter { $0.isAllDay } + matches.filter { !$0.isAllDay }
     }
 
     public func gaps(after now: Date) -> [FreeFocusGap] {
@@ -45,7 +45,7 @@ public struct DaySchedule: Sendable {
     public var segments: [Segment] {
         var ends: [Date] = []
         return events.compactMap { event in
-            guard event.item.allDay != true, let start = event.start, let end = event.end else { return nil }
+            guard !event.isAllDay, let start = event.start, let end = event.end else { return nil }
             let lane = ends.firstIndex { $0 <= start } ?? ends.count
             if lane == ends.count { ends.append(end) } else { ends[lane] = end }
             return Segment(event: event, start: fraction(start), end: fraction(end), lane: lane)

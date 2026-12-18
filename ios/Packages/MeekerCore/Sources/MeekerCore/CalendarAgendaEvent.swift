@@ -10,6 +10,8 @@ public struct CalendarAgendaEvent: Identifiable, Hashable, Sendable {
     public let location: String?
     public let start: Date?
     public let end: Date?
+    /// A linked occurrence can change in Calendar independently of the editable action.
+    public let isAllDay: Bool
     public let isBusy: Bool
 
     private var eventIdentifier: String?
@@ -17,6 +19,7 @@ public struct CalendarAgendaEvent: Identifiable, Hashable, Sendable {
 
     public init(item: ActionItem, calendar: Calendar = .current) {
         self.item = item
+        isAllDay = item.allDay == true
         calendarName = nil
         colorHex = nil
         location = nil
@@ -25,7 +28,7 @@ public struct CalendarAgendaEvent: Identifiable, Hashable, Sendable {
         if let start {
             if let explicitEnd = item.end.flatMap(DateFormatting.parseISO), explicitEnd > start {
                 end = explicitEnd
-            } else if item.allDay == true {
+            } else if isAllDay {
                 end = calendar.dateInterval(of: .day, for: start)?.end
             } else {
                 end = start.addingTimeInterval(1800)
@@ -33,7 +36,7 @@ public struct CalendarAgendaEvent: Identifiable, Hashable, Sendable {
         } else {
             end = nil
         }
-        isBusy = item.allDay != true && start != nil
+        isBusy = !isAllDay && start != nil
     }
 
     /// Keep the original occurrence date for detached instances moved in Apple Calendar.
@@ -49,6 +52,7 @@ public struct CalendarAgendaEvent: Identifiable, Hashable, Sendable {
         self.location = location
         self.start = start
         self.end = max(start, end)
+        isAllDay = allDay
         self.isBusy = isBusy && !allDay && end > start
         let startISO = DateFormatting.isoString(start)
         item = ActionItem(
@@ -110,7 +114,7 @@ public struct CalendarAgendaEvent: Identifiable, Hashable, Sendable {
             (interval.map(row.overlaps) ?? true) && row.matches(query)
         }.sorted { lhs, rhs in
             if lhs.start != rhs.start { return (lhs.start ?? .distantFuture) < (rhs.start ?? .distantFuture) }
-            if (lhs.item.allDay == true) != (rhs.item.allDay == true) { return lhs.item.allDay == true }
+            if lhs.isAllDay != rhs.isAllDay { return lhs.isAllDay }
             if lhs.item.title != rhs.item.title { return lhs.item.title < rhs.item.title }
             return lhs.id < rhs.id
         }

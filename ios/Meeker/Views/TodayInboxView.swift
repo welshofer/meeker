@@ -202,7 +202,7 @@ struct TodayInboxView: View {
                 && !text.localizedCaseInsensitiveContains("research")
         }
         let nextEvents = remaining.prefix(2).map { event in
-            let time = event.item.allDay == true ? "All day" : event.start?.formatted(date: .omitted, time: .shortened)
+            let time = event.isAllDay ? "All day" : event.start?.formatted(date: .omitted, time: .shortened)
             return [event.item.title, time].compactMap { $0 }.joined(separator: ", ")
         }
         let nextTasks = due.prefix(2).map(\.title)
@@ -407,7 +407,7 @@ struct TodayInboxView: View {
                 else {
                     TimelineView(.everyMinute) { context in
                         if let next = plan.events.first(where: { event in
-                            guard event.item.allDay != true, let start = event.start else { return false }
+                            guard !event.isAllDay, let start = event.start else { return false }
                             return start > context.date && start.timeIntervalSince(context.date) <= 3600
                         }), let date = next.start {
                             Button { openEvent(next) } label: {
