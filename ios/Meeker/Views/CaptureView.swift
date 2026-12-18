@@ -577,10 +577,12 @@ struct CaptureView: View {
                     Button {
                         showingOptions = false
                         do {
+                            let saved = model.sessions.first { $0.id == model.activeSessionId }
                             exportedPDFURL = try ResearchPDFExporter.exportSessionPDF(
-                                title: model.sessions.first { $0.id == model.activeSessionId }?.title ?? "Conversation",
+                                title: saved?.title ?? "Conversation",
                                 transcript: model.transcript, liveSummary: model.liveSummary, ideasSummary: model.ideasSummary,
-                                actionItems: model.activeSessionItems, compaction: model.compaction, style: model.preferences.reportStyle)
+                                actionItems: model.activeSessionItems, capturedAt: saved?.captureDate ?? Date(),
+                                compaction: model.compaction, style: model.preferences.reportStyle)
                         } catch { model.showToast(error.localizedDescription) }
                     } label: { Label("Export PDF", systemImage: "doc.richtext") }
                     Button {

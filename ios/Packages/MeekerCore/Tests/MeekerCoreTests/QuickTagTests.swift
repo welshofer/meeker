@@ -21,4 +21,23 @@ struct QuickTagTests {
         #expect(task?.title == "Pack")
         #expect(task?.tags == ["trip", "東京", "café"])
     }
+
+    @Test func appleSuggestionsLeaveLiteralHashtagsInPlace() {
+        let details = NaturalDateQuickParser.parse("Pack #東京 #Trip tomorrow !high", extractTags: false)
+        #expect(details.cleanTitle == "Pack #東京 #Trip")
+        #expect(details.tags.isEmpty)
+        #expect(details.dueDate != nil)
+        #expect(details.priority == .high)
+        #expect(NaturalDateQuickParser.parse("Pack #Trip", extractTags: false).cleanTitle == "Pack #Trip")
+    }
+
+    @Test func switchingListsAndRetryingKeepsSeparateTagsExactlyOnce() {
+        let details = NaturalDateQuickParser.parse("Pack #東京 #Trip tomorrow")
+        #expect(details.cleanTitle == "Pack")
+        let title = NaturalDateQuickParser.appleReminderTitle(details.cleanTitle, tags: details.tags)
+        #expect(title == "Pack #東京 #trip")
+        #expect(NaturalDateQuickParser.appleReminderTitle(title, tags: details.tags) == title)
+        #expect(NaturalDateQuickParser.appleReminderTitle("Pack #TRIP", tags: details.tags) == "Pack #TRIP #東京")
+        #expect(NaturalDateQuickParser.parse(title).tags == details.tags)
+    }
 }

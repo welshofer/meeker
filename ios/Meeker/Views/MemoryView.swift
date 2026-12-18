@@ -714,7 +714,8 @@ private struct ConversationDetail: View {
         do {
             previewURL = try ResearchPDFExporter.exportSessionPDF(
                 title: session.title, transcript: session.memoryTranscript, liveSummary: session.shareableSummary,
-                ideasSummary: session.ideasSummary, actionItems: items, style: model.preferences.reportStyle
+                ideasSummary: session.ideasSummary, actionItems: items,
+                capturedAt: session.captureDate ?? Date(), style: model.preferences.reportStyle
             )
             MeekerHaptics.actionApproved()
         } catch {

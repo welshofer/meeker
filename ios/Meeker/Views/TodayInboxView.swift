@@ -1638,7 +1638,9 @@ private struct PlanComposer: View {
     @State private var conflict: ConflictAssessment?
     private var event: Bool { kind == .calendarEvent }
     private var cleanTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var parsed: ParsedQuickAdd { NaturalDateQuickParser.parse(title) }
+    private var parsed: ParsedQuickAdd {
+        NaturalDateQuickParser.parse(title, extractTags: event || listID == nil)
+    }
     private var invalid: Bool { cleanTitle.isEmpty || saving || event && !allDay && end.timeIntervalSince(start) < 900 }
     private var startSelection: Binding<Date> {
         Binding(get: { start }, set: { date in
@@ -1723,9 +1725,9 @@ private struct PlanComposer: View {
                         }
                     }
                 }
+                TextField(event || listID == nil ? "Tags, separated by commas" : "Hashtags to add to title", text: $tags)
+                    .meekerPaste()
                 if event || listID == nil {
-                    TextField("Tags, separated by commas", text: $tags)
-                        .meekerPaste()
                     Button("Send to Capture for approval") { save(approve: false) }.disabled(invalid)
                 }
                 let pending = unfinished
@@ -1799,13 +1801,16 @@ private struct PlanComposer: View {
         let due = hasDue ? (hasTime ? DateFormatting.localISOString(start) : day) : nil
         let first = allDay ? Calendar.current.startOfDay(for: start) : start
         let last = allDay ? Calendar.current.dateInterval(of: .day, for: max(start, throughDay ?? start))?.end ?? end : end
-        let taskTags = tags.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "#" }).map(String.init)
+        let taskTags = tags.split(whereSeparator: { $0 == "," || $0.isWhitespace || $0 == "#" }).map(String.init)
         Task {
             if let listID, !event {
                 let time = String(format: "%02d:%02d", Calendar.current.component(.hour, from: start), Calendar.current.component(.minute, from: start))
                 let saved = await submission.submit {
-                    try await model.createAppleReminder(title: cleanTitle, notes: notes, dueDate: hasDue ? day : nil,
-                                                        dueTime: hasDue && hasTime ? time : nil, priority: priority, listId: listID)
+                    try await model.createAppleReminder(
+                        title: NaturalDateQuickParser.appleReminderTitle(cleanTitle, tags: taskTags),
+                        notes: notes, dueDate: hasDue ? day : nil,
+                        dueTime: hasDue && hasTime ? time : nil, priority: priority, listId: listID
+                    )
                 }
                 guard saved else {
                     saving = false

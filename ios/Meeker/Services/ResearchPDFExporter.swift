@@ -85,6 +85,7 @@ enum ResearchPDFExporter {
         liveSummary: String,
         ideasSummary: String,
         actionItems: [ActionItem],
+        capturedAt: Date,
         compaction: CompactionMetrics? = nil,
         style: ReportStyle = .editorial
     ) throws -> URL {
@@ -92,23 +93,15 @@ enum ResearchPDFExporter {
         guard !cleanedTranscript.isEmpty || !liveSummary.isEmpty || !ideasSummary.isEmpty else {
             throw ExportError.emptyContent
         }
-        let markdown = MarkdownExporter.formatSession(
-            title: title,
-            transcript: cleanedTranscript,
-            liveSummary: liveSummary,
-            ideasSummary: ideasSummary,
-            actionItems: actionItems,
-            compaction: compaction
+        let content = MarkdownExporter.sessionPDFContent(
+            title: title, transcript: cleanedTranscript, liveSummary: liveSummary, ideasSummary: ideasSummary,
+            actionItems: actionItems, compaction: compaction, capturedAt: capturedAt
         )
-        let bodyWithoutH1 = markdown
-            .components(separatedBy: .newlines)
-            .dropFirst(2)
-            .joined(separator: "\n")
         return try exportMarkdownPDF(
             kicker: "Meeker Voice Session",
             title: title.isEmpty ? "Meeker Voice Session" : title,
-            subtitle: "Captured \(DateFormatting.ymdString()) · \(MarkdownExporter.wordCount(cleanedTranscript)) words",
-            markdownBody: bodyWithoutH1,
+            subtitle: content.subtitle,
+            markdownBody: content.body,
             style: style
         )
     }

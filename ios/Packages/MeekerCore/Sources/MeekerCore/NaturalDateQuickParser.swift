@@ -46,7 +46,8 @@ public enum NaturalDateQuickParser {
     public static func parse(
         _ raw: String,
         referenceDate: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        extractTags: Bool = true
     ) -> ParsedQuickAdd {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -70,7 +71,7 @@ public enum NaturalDateQuickParser {
             let lower = tok.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ",.;"))
 
             // 1. #tag
-            if tok.hasPrefix("#"), tok.count > 1 {
+            if extractTags, tok.hasPrefix("#"), tok.count > 1 {
                 let cleanTag = String(tok.dropFirst())
                     .lowercased()
                     .replacingOccurrences(of: #"[^\p{L}\p{M}\p{N}_-]"#, with: "", options: .regularExpression)
@@ -190,6 +191,20 @@ public enum NaturalDateQuickParser {
             eventStart: eventStart,
             durationMinutes: durationMinutes
         )
+    }
+
+    /// EventKit has no writable tag field. Preserve tags entered before a list switch
+    /// without changing the editable title or notes on a failed save.
+    public static func appleReminderTitle(_ title: String, tags: [String]) -> String {
+        var seen = Set(title.split(whereSeparator: \.isWhitespace).map {
+            $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ",.;"))
+        })
+        var parts = [title]
+        for tag in tags where !tag.isEmpty {
+            let token = "#" + tag
+            if seen.insert(token.lowercased()).inserted { parts.append(token) }
+        }
+        return parts.joined(separator: " ")
     }
 
     private static func nextWeekday(

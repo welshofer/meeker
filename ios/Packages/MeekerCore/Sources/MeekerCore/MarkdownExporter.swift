@@ -1,5 +1,12 @@
 import Foundation
 
+public extension MeekerSession {
+    /// Old imports may have only the last update timestamp.
+    var captureDate: Date? {
+        DateFormatting.parseISO(createdAt) ?? DateFormatting.parseISO(updatedAt)
+    }
+}
+
 /// Pure Markdown formatter for exporting voice sessions via iOS ShareLink, clipboard, or Drive.
 public enum MarkdownExporter {
     /// Archived conversations keep their capture date when shared again later.
@@ -8,14 +15,13 @@ public enum MarkdownExporter {
         actionItems: [ActionItem],
         exportedAt: Date = Date()
     ) -> String {
-        let captured = DateFormatting.parseISO(session.createdAt) ?? DateFormatting.parseISO(session.updatedAt)
         return formatSession(
             title: session.title,
             transcript: session.memoryTranscript,
             liveSummary: session.shareableSummary,
             ideasSummary: session.ideasSummary,
             actionItems: actionItems,
-            exportedAt: captured ?? exportedAt
+            exportedAt: session.captureDate ?? exportedAt
         )
     }
 
@@ -97,6 +103,19 @@ public enum MarkdownExporter {
         }
 
         return sections.joined(separator: "\n\n")
+    }
+
+    /// Keep the PDF subtitle and the Markdown metadata on the same calendar day.
+    public static func sessionPDFContent(
+        title: String, transcript: String, liveSummary: String, ideasSummary: String,
+        actionItems: [ActionItem], compaction: CompactionMetrics?, capturedAt: Date
+    ) -> (subtitle: String, body: String) {
+        let markdown = formatSession(
+            title: title, transcript: transcript, liveSummary: liveSummary, ideasSummary: ideasSummary,
+            actionItems: actionItems, compaction: compaction, exportedAt: capturedAt
+        )
+        let subtitle = "Captured \(DateFormatting.ymdString(capturedAt)) · \(wordCount(transcript)) words"
+        return (subtitle, markdown.components(separatedBy: .newlines).dropFirst(2).joined(separator: "\n"))
     }
 
     public static func wordCount(_ text: String) -> Int {

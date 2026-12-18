@@ -10041,7 +10041,8 @@ final class MeekerAppModel {
     }
 
     var activeSessionMarkdown: String {
-        let title = sessions.first(where: { $0.id == activeSessionId })?.title
+        let saved = sessions.first { $0.id == activeSessionId }
+        let title = saved?.title
             ?? String(transcript.trimmingCharacters(in: .whitespacesAndNewlines).prefix(56))
         return MarkdownExporter.formatSession(
             title: title.isEmpty ? "Meeker Voice Session" : title,
@@ -10049,7 +10050,8 @@ final class MeekerAppModel {
             liveSummary: liveSummary,
             ideasSummary: ideasSummary,
             actionItems: activeSessionItems,
-            compaction: compaction
+            compaction: compaction,
+            exportedAt: saved?.captureDate ?? Date()
         )
     }
 

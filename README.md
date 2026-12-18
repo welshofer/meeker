@@ -65,10 +65,7 @@ A fresh checkout has no shared backend or bundled service credentials. You can t
 - **Meeker Cloud** adds account sync, AI-assisted capture, live voice and camera sessions, web research and generated project outputs. A configured backend can support anonymous guests. Sign in with Google for cross-device account access and authorize Google Workspace to use Calendar, Tasks, Drive, Docs, Slides and Sheets.
 - **Memory** can look up matching text on the device when cloud recall is unavailable. Live conversations save both speakers' transcript text. The conversation archive does not store raw microphone audio or camera frames. A live session sends media to the connected service while you use it.
 
-**Two things to check before sharing or saving**
-
-- When saving directly to an Apple Reminders list, keep important hashtags in the notes. Applying suggested details can remove them from the title, and Meeker tags do not transfer to that list.
-- When you need the original capture date of a saved conversation, use **Share Markdown** in Memory. A conversation PDF currently labels the export date as the capture date.
+When you save directly to an Apple Reminders list, hashtags stay in the title as text. When sharing a saved conversation from Memory, Markdown and PDF use the original capture date when available.
 
 ## Meeker Archive for Mac
 

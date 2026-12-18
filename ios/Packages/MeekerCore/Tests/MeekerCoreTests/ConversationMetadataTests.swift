@@ -35,4 +35,25 @@ struct ConversationMetadataTests {
         #expect(archive.contains("Captured \(DateFormatting.ymdString(updated))"))
         #expect(archive.contains("Exported \(DateFormatting.ymdString(export))"))
     }
+
+    @Test func pdfUsesRecordedDayInBothPlaces() throws {
+        let old = MeekerSession(rawText: "Two words", createdAt: "2020-04-05T23:15:00-07:00",
+                                updatedAt: "2024-02-01T10:00:00Z")
+        let date = try #require(old.captureDate)
+        let content = MarkdownExporter.sessionPDFContent(
+            title: old.title, transcript: old.memoryTranscript, liveSummary: "", ideasSummary: "",
+            actionItems: [], compaction: nil, capturedAt: date
+        )
+        let expected = try #require(DateFormatting.parseISO("2020-04-06T06:15:00Z"))
+        let label = "Captured \(DateFormatting.ymdString(expected))"
+        #expect(content.subtitle == "\(label) · 2 words")
+        #expect(content.body.contains(label))
+        #expect(content.body.contains(old.rawText))
+        #expect(!content.body.contains("# \(old.title)"))
+        var imported = old
+        imported.createdAt = "bad"
+        #expect(imported.captureDate == DateFormatting.parseISO(old.updatedAt))
+        imported.updatedAt = ""
+        #expect(imported.captureDate == nil)
+    }
 }
