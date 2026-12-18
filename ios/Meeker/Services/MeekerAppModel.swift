@@ -1714,7 +1714,7 @@ final class MeekerAppModel {
             guard revision == memoryRevision else { return }
             captureAnswers[text] = result
             lastPlannedText = transcript
-            liveSummary = result
+            // The answer is already visible in the conversation. Keep it out of the next pipeline input.
             checkpointActiveDraft()
         } else if text.count < 4 {
             checkpointActiveDraft()
@@ -9637,7 +9637,7 @@ final class MeekerAppModel {
         lastPlannedText = transcript
         lastSyncedTranscript = transcript
         captureAnswers = [:]
-        liveSummary = record.liveSummary
+        liveSummary = record.shareableSummary
         ideasSummary = record.ideasSummary
         compaction = TokenMetrics.computeCompaction(rawText: transcript, summaryText: liveSummary)
     }
@@ -10239,7 +10239,7 @@ final class MeekerAppModel {
         busyProof = false
         activeSessionId = session.id
         transcript = session.memoryTranscript
-        liveSummary = session.liveSummary
+        liveSummary = session.shareableSummary
         ideasSummary = session.ideasSummary
         proofResult = nil
         compaction = TokenMetrics.computeCompaction(rawText: transcript, summaryText: liveSummary)

@@ -572,7 +572,7 @@ private struct ConversationDetail: View {
 
     private var markdown: String {
         MarkdownExporter.formatSession(
-            title: session.title, transcript: session.memoryTranscript, liveSummary: session.liveSummary,
+            title: session.title, transcript: session.memoryTranscript, liveSummary: session.shareableSummary,
             ideasSummary: session.ideasSummary, actionItems: items
         )
     }
@@ -716,7 +716,7 @@ private struct ConversationDetail: View {
     private func exportPDF() {
         do {
             previewURL = try ResearchPDFExporter.exportSessionPDF(
-                title: session.title, transcript: session.memoryTranscript, liveSummary: session.liveSummary,
+                title: session.title, transcript: session.memoryTranscript, liveSummary: session.shareableSummary,
                 ideasSummary: session.ideasSummary, actionItems: items, style: model.preferences.reportStyle
             )
             MeekerHaptics.actionApproved()
@@ -762,7 +762,7 @@ private struct MemoryEditor: View {
         self.model = model
         self.session = session
         let value = Draft(title: session.title, transcript: session.memoryTranscript,
-                          takeaway: session.ideasSummary, notes: session.liveSummary)
+                          takeaway: session.ideasSummary, notes: session.shareableSummary)
         original = value
         _draft = State(initialValue: value)
     }

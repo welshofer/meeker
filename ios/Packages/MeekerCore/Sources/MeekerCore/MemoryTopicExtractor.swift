@@ -60,7 +60,7 @@ public enum MemoryTopicExtractor {
             let weightedSegments: [(String, Int)] = [
                 (session.title, 2),
                 (session.ideasSummary, 2),
-                (session.liveSummary, 1),
+                (session.shareableSummary, 1),
                 (session.memoryTranscript, 1),
             ]
             for (segment, weight) in weightedSegments {
@@ -195,7 +195,7 @@ public enum MemoryTopicExtractor {
             let block = MarkdownExporter.formatSession(
                 title: session.title,
                 transcript: session.memoryTranscript,
-                liveSummary: session.liveSummary,
+                liveSummary: session.shareableSummary,
                 ideasSummary: session.ideasSummary,
                 actionItems: linked,
                 exportedAt: DateFormatting.parseISO(session.updatedAt) ?? exportedAt

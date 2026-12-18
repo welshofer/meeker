@@ -207,8 +207,8 @@ public enum WeeklyDigestBuilder {
             for session in recentSessions.prefix(10) {
                 let note = !session.ideasSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? session.ideasSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-                    : (!session.liveSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? session.liveSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : (!session.shareableSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? session.shareableSummary.trimmingCharacters(in: .whitespacesAndNewlines)
                         : String(session.memoryTranscript.prefix(180)))
                 lines.append("### \(session.title) *(\(String(session.updatedAt.prefix(10))))*\n\(note)")
             }

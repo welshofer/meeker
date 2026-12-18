@@ -59,10 +59,7 @@ public enum MeekerBackupCodec {
             sessions: sessions.map { session in
                 var copy = session
                 copy.composerDraft = nil
-                // A recall reply can also be the current Capture summary.
-                if copy.captureAnswers?.values.contains(copy.liveSummary) == true {
-                    copy.liveSummary = ""
-                }
+                copy.liveSummary = session.shareableSummary
                 copy.captureAnswers = nil
                 return copy
             },
@@ -113,5 +110,13 @@ public enum MeekerBackupCodec {
         let fileURL = baseDir.appendingPathComponent("Meeker-Backup-\(DateFormatting.ymdString(exportedAt)).json")
         try data.write(to: fileURL, options: [.atomic])
         return fileURL
+    }
+}
+
+public extension MeekerSession {
+    /// Older Capture records also stored the last recall reply as live notes.
+    /// Keep the reply in the local conversation without forwarding it as a summary.
+    var shareableSummary: String {
+        captureAnswers?.values.contains(liveSummary) == true ? "" : liveSummary
     }
 }
