@@ -3511,15 +3511,20 @@ public enum ActionPriority: String, Codable, CaseIterable, Sendable, Comparable,
     /// Deterministically infers task/event urgency from natural-language phrasing.
     public static func infer(from text: String) -> ActionPriority {
         let lower = text.lowercased()
-        let urgentCues = ["urgent", "asap", "immediately", "critical", "emergency", "right away", "right now", "overdue"]
-        if urgentCues.contains(where: { lower.contains($0) }) { return .urgent }
-
-        let highCues = ["important", "high priority", "deadline", "must ", "don't forget", "before noon", "eod", "end of day"]
-        if highCues.contains(where: { lower.contains($0) }) { return .high }
-
-        let lowCues = ["someday", "eventually", "when i have time", "no rush", "low priority", "maybe later"]
-        if lowCues.contains(where: { lower.contains($0) }) { return .low }
-
+        // Ignore only the negated cue. A separate, positive cue can still raise priority.
+        let remaining = lower.replacing(
+            /\b(?:unimportant|nonurgent|(?:not|isn['’]t|never|non)[\s-]+(?:(?:an?|that|very)\s+)?(?:urgent(?:ly)?|important|critical|emergency|high priority|overdue|immediately|right away|right now|asap))(?: right now)?\b/,
+            with: " "
+        )
+        if remaining.contains(/\b(?:urgent(?:ly)?|asap|immediately|critical|emergency|right away|right now|overdue)\b/) {
+            return .urgent
+        }
+        if remaining.contains(/\b(?:important|high priority|deadlines?|must|don['’]t forget|before noon|eod|end of day)\b/) {
+            return .high
+        }
+        if remaining != lower || lower.contains(/\b(?:someday|eventually|when i have time|no rush|low priority|maybe later)\b/) {
+            return .low
+        }
         return .normal
     }
 }
