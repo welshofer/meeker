@@ -23,14 +23,7 @@ public struct WidgetAgenda: Sendable {
         tasks = state.actionItems.filter {
             $0.kind == .task && ($0.status == .created || $0.status == .completed)
         }
-        orderedOpenTasks = tasks.filter { $0.status == .created }
-            .map { (item: $0, due: $0.dueDate.flatMap(DateFormatting.parseISO)) }
-            .sorted { lhs, rhs in
-                let a = lhs.item, b = rhs.item
-                if (a.pinned == true) != (b.pinned == true) { return a.pinned == true }
-                if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
-                return (lhs.due ?? .distantFuture) < (rhs.due ?? .distantFuture)
-            }
+        orderedOpenTasks = ActionSyncMerger.tasksByDeadline(tasks.filter { $0.status == .created }, smart: true)
         events = state.actionItems.compactMap { item -> Event? in
             guard item.kind == .calendarEvent, item.status == .scheduled else { return nil }
             let event = CalendarAgendaEvent(item: item)
@@ -52,7 +45,7 @@ public struct WidgetAgenda: Sendable {
         var items = tasks
         if let first = schedule(at: date).first { items.append(first.item) }
         return SharedStore.makeWidgetSnapshot(from: .init(actionItems: items, preferences: preferences),
-                                              referenceDate: date)
+                                              referenceDate: date, orderedOpenTasks: orderedOpenTasks.map(\.item))
     }
 
     public func visibleTasks(at date: Date) -> [ActionItem] {
