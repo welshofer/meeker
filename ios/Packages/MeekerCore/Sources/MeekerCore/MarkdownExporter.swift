@@ -2,6 +2,23 @@ import Foundation
 
 /// Pure Markdown formatter for exporting voice sessions via iOS ShareLink, clipboard, or Drive.
 public enum MarkdownExporter {
+    /// Archived conversations keep their capture date when shared again later.
+    public static func formatSession(
+        _ session: MeekerSession,
+        actionItems: [ActionItem],
+        exportedAt: Date = Date()
+    ) -> String {
+        let captured = DateFormatting.parseISO(session.createdAt) ?? DateFormatting.parseISO(session.updatedAt)
+        return formatSession(
+            title: session.title,
+            transcript: session.memoryTranscript,
+            liveSummary: session.shareableSummary,
+            ideasSummary: session.ideasSummary,
+            actionItems: actionItems,
+            exportedAt: captured ?? exportedAt
+        )
+    }
+
     public static func formatSession(
         title: String,
         transcript: String,

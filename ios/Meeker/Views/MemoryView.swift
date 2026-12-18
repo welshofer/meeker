@@ -571,10 +571,7 @@ private struct ConversationDetail: View {
     private var items: [ActionItem] { model.itemsLinked(to: session) }
 
     private var markdown: String {
-        MarkdownExporter.formatSession(
-            title: session.title, transcript: session.memoryTranscript, liveSummary: session.shareableSummary,
-            ideasSummary: session.ideasSummary, actionItems: items
-        )
+        MarkdownExporter.formatSession(session, actionItems: items)
     }
 
     var body: some View {
@@ -619,7 +616,7 @@ private struct ConversationDetail: View {
                 NavigationLink {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
-                            Text("\(session.wordCount) words").font(.subheadline).foregroundStyle(.secondary)
+                            Text("\(MarkdownExporter.wordCount(session.memoryTranscript)) words").font(.subheadline).foregroundStyle(.secondary)
                             Text(session.memoryTranscript).textSelection(.enabled).lineSpacing(4)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)

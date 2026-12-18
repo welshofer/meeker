@@ -602,9 +602,9 @@ public enum ActionSyncMerger {
         var compactedTokens = 0
 
         for s in sessions {
-            let raw = s.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summary = s.liveSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-            totalWords += s.wordCount > 0 ? s.wordCount : MarkdownExporter.wordCount(raw)
+            let raw = s.memoryTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = s.shareableSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            totalWords += MarkdownExporter.wordCount(raw)
             let rawTok = TokenMetrics.estimateTokens(raw)
             let compTok = summary.isEmpty ? rawTok : TokenMetrics.estimateTokens(summary)
             rawTokens += rawTok
