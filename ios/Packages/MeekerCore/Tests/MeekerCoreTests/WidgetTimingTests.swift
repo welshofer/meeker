@@ -36,6 +36,22 @@ struct WidgetTimingTests {
         }
     }
 
+    @Test func minutePrecisionMatchesThePlanAndFullTimestamp() throws {
+        let (today, tomorrow, next) = try fixture()
+        let day = DateFormatting.ymdString(tomorrow)
+        let minutes = day + "T09:15"
+        let full = minutes + ":00"
+        let instant = try #require(DateFormatting.parseISO(full))
+        let task = ActionItem(kind: .task, title: "Morning", status: .created, dueDate: minutes)
+        #expect(PlanReminder.open(actions: [task], apple: []).first?.date == instant)
+        for reference in [today, tomorrow, next] {
+            let expected = try #require(WidgetTiming.deadline(full, at: reference))
+            #expect(WidgetTiming.deadline(minutes, at: reference) == expected)
+        }
+        #expect(WidgetTiming.deadline(day + "T09:81", at: today) == nil)
+        #expect(WidgetTiming.deadline(day, at: today)?.text == "Tomorrow")
+    }
+
     @Test func ongoingAndAllDayEventsUseActualBoundaries() throws {
         let (today, tomorrow, _) = try fixture()
         let start = tomorrow.addingTimeInterval(-600)

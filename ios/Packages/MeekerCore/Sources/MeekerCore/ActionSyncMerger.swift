@@ -554,9 +554,7 @@ public enum ActionSyncMerger {
     // Parse each deadline once. Widget timelines also use these instants to filter each entry.
     static func tasksByDeadline(_ tasks: [ActionItem], smart: Bool) -> [(item: ActionItem, due: Date?)] {
         tasks.map { item in
-            let due = item.dueDate.flatMap { raw in
-                DateFormatting.parseISO(raw.count == 16 && raw.contains("T") ? raw + ":00" : raw)
-            }
+            let due = item.dueDate.flatMap(DateFormatting.parseReminderDeadline)
             return (item: item, due: due)
         }.sorted { lhs, rhs in
             let a = lhs.item, b = rhs.item

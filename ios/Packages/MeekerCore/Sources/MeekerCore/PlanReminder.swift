@@ -1,5 +1,13 @@
 import Foundation
 
+extension DateFormatting {
+    /// A reminder can have a local wall clock without seconds. Leave floating
+    /// days and absolute timestamps in their original format.
+    static func parseReminderDeadline(_ raw: String) -> Date? {
+        parseISO(raw.count == 16 && raw.contains("T") ? raw + ":00" : raw)
+    }
+}
+
 /// Display a linked reminder once with its Meeker actions and its current Apple list and deadline.
 /// The two sources stay separate so an Apple-only item cannot enter the Meeker action store.
 public struct PlanReminder: Identifiable, Sendable {
@@ -40,7 +48,7 @@ public struct PlanReminder: Identifiable, Sendable {
             date = DateFormatting.parseISO("\(raw)T\(time):00")
             timed = true
         } else {
-            date = raw.flatMap { DateFormatting.parseISO($0.count == 16 && $0.contains("T") ? $0 + ":00" : $0) }
+            date = raw.flatMap(DateFormatting.parseReminderDeadline)
             timed = raw?.contains("T") == true
         }
     }

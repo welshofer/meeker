@@ -9,7 +9,7 @@ public enum WidgetTiming {
     }
 
     public static func deadline(_ raw: String?, at reference: Date) -> Deadline? {
-        guard let raw, let date = DateFormatting.parseISO(raw) else { return nil }
+        guard let raw, let date = DateFormatting.parseReminderDeadline(raw) else { return nil }
         let day = dayName(date, at: reference)
         let label = raw.count == 10 ? day : "\(day) · \(time(date))"
         return Deadline(text: label, overdue: date < Calendar.current.startOfDay(for: reference))
