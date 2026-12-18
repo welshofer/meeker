@@ -234,7 +234,7 @@ struct ActionItemCard: View {
             ResearchLiveProgressBannerView(banner: jobBanner) {
                 let targetTab: ProjectWorkspaceInitialLaunch = (jobBanner.kind == .webResearch || jobBanner.kind == .enrichResearch)
                     ? .tab(.brief)
-                    : .tab(.studio)
+                    : .tab(.artifacts)
                 openWorkspace(targetTab)
             }
         }
@@ -247,7 +247,7 @@ struct ActionItemCard: View {
                     openWorkspace(.openArtifact(artifact))
                 },
                 onTapMore: {
-                    openWorkspace(.tab(.studio))
+                    openWorkspace(.tab(.artifacts))
                 },
                 onTapCreate: {
                     openWorkspace(.chooseFormat)

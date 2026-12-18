@@ -55,6 +55,7 @@ enum AppTab: Hashable {
 enum ProjectWorkspaceTab: String, CaseIterable, Identifiable, Sendable {
     case brief
     case sources
+    case artifacts
     case studio
     var id: String { rawValue }
 }

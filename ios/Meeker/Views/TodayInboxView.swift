@@ -1898,7 +1898,7 @@ struct ProjectsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     PlanHeading("Projects") { adding = true }
-                    SearchBox(query: $query, hint: "Search projects and files")
+                    SearchBox(query: $query, hint: "Search projects")
                     library
                 }
                 .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 28)
@@ -1951,7 +1951,11 @@ struct ProjectsView: View {
     private var library: some View {
         let candidates = projects.filter(includes)
         let visible = ActionSyncMerger.filterActions(candidates, query: query)
-        let files = matchingFiles(in: candidates)
+        let showFeaturedRecent = query.isEmpty && scope == .all && !visible.isEmpty
+        let featuredProject = showFeaturedRecent ? visible.first : nil
+        let gridProjects = showFeaturedRecent ? Array(visible.dropFirst()) : visible
+        let gridColumns = [GridItem(.adaptive(minimum: 158, maximum: 240), spacing: 12)]
+
         HStack {
             Text(scope == .all ? (query.isEmpty ? "Recent" : "Projects") : scope.rawValue)
                 .font(.title2.bold()).accessibilityAddTraits(.isHeader)
@@ -1971,7 +1975,7 @@ struct ProjectsView: View {
                 Image(systemName: "ellipsis").font(.title3).frame(width: 40, height: 44)
             }.tint(.primary).accessibilityLabel("Import and export")
         }
-        if visible.isEmpty && files.isEmpty {
+        if visible.isEmpty {
             if query.isEmpty && scope == .all {
                 ContentUnavailableView {
                     Label("Your first project", systemImage: "folder")
@@ -1985,70 +1989,258 @@ struct ProjectsView: View {
                 Button("No matches. Clear filters") { query = ""; scope = .all }
             }
         } else {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(visible.prefix(3)) { item in
-                    projectRow(item, featured: item.id == visible.first?.id && query.isEmpty)
-                    Divider()
+            VStack(alignment: .leading, spacing: 18) {
+                if let featuredProject {
+                    featuredProjectCard(featuredProject)
                 }
-                if !files.isEmpty {
-                    Text(query.isEmpty ? "Recent files" : "Files").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    ForEach(files) { file in fileRow(file) }
-                    Divider()
-                }
-                if visible.count > 3 {
-                    Text("More projects").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    ForEach(visible.dropFirst(3)) { item in projectRow(item); Divider() }
+                if !gridProjects.isEmpty {
+                    if showFeaturedRecent {
+                        HStack {
+                            Text("All projects")
+                                .font(.title2.bold())
+                                .accessibilityAddTraits(.isHeader)
+                            Spacer()
+                            Text("\(gridProjects.count)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 2)
+                    }
+                    LazyVGrid(columns: gridColumns, spacing: 12) {
+                        ForEach(gridProjects) { item in
+                            projectThumbnailCard(item)
+                        }
+                    }
                 }
             }
         }
     }
 
-    private func matchingFiles(in items: [ActionItem]) -> [UnifiedArtifactDescriptor] {
-        if query.isEmpty && scope == .all { return model.recentUnifiedArtifacts(limit: 5) }
-        var ids = Set<String>()
-        let matches = items.flatMap { model.unifiedArtifacts(for: $0) }.filter { file in
-            ids.insert(file.id).inserted &&
-                (query.isEmpty || [file.title, file.projectTitle, file.subtitle, file.kind.displayName].contains { $0.localizedCaseInsensitiveContains(query) })
-        }.sorted { $0.createdAt > $1.createdAt }
-        return query.isEmpty ? Array(matches.prefix(5)) : matches
+    private func projectGradientColors(for item: ActionItem, files: [UnifiedArtifactDescriptor]) -> [Color] {
+        if let themeId = files.first?.visualThemeId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !themeId.isEmpty,
+           let preset = VisualThemePreset.find(themeId) {
+            return [
+                Color(meekerHex: preset.darkBgHex),
+                Color(meekerHex: preset.accentHex).opacity(0.86),
+            ]
+        }
+        if let primaryKind = files.first?.kind {
+            switch primaryKind {
+            case .whitePaper:
+                return [Color(red: 0.20, green: 0.14, blue: 0.09), Color(red: 0.58, green: 0.32, blue: 0.10)]
+            case .video:
+                return [Color(red: 0.24, green: 0.08, blue: 0.14), Color(red: 0.60, green: 0.16, blue: 0.27)]
+            case .parallaxStory:
+                return [Color(red: 0.13, green: 0.09, blue: 0.28), Color(red: 0.36, green: 0.23, blue: 0.68)]
+            case .audio:
+                return [Color(red: 0.22, green: 0.13, blue: 0.08), Color(red: 0.62, green: 0.34, blue: 0.10)]
+            case .infographic:
+                return [Color(red: 0.16, green: 0.10, blue: 0.28), Color(red: 0.42, green: 0.26, blue: 0.68)]
+            case .slides:
+                return [Color(red: 0.24, green: 0.17, blue: 0.06), Color(red: 0.58, green: 0.39, blue: 0.06)]
+            case .googleDoc:
+                return [Color(red: 0.08, green: 0.16, blue: 0.29), Color(red: 0.16, green: 0.36, blue: 0.64)]
+            case .googleSheet:
+                return [Color(red: 0.06, green: 0.21, blue: 0.13), Color(red: 0.10, green: 0.44, blue: 0.25)]
+            }
+        }
+        // Deterministic rich theme palette for projects without generated artifacts yet
+        let palettes: [[Color]] = [
+            [Color(red: 0.20, green: 0.14, blue: 0.09), Color(red: 0.56, green: 0.30, blue: 0.10)],
+            [Color(red: 0.12, green: 0.16, blue: 0.28), Color(red: 0.22, green: 0.38, blue: 0.64)],
+            [Color(red: 0.08, green: 0.21, blue: 0.16), Color(red: 0.16, green: 0.44, blue: 0.32)],
+            [Color(red: 0.18, green: 0.11, blue: 0.28), Color(red: 0.42, green: 0.24, blue: 0.64)],
+            [Color(red: 0.24, green: 0.11, blue: 0.15), Color(red: 0.54, green: 0.22, blue: 0.28)],
+        ]
+        let hash = item.id.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+        return palettes[abs(hash) % palettes.count]
     }
 
-    private func projectRow(_ item: ActionItem, featured: Bool = false) -> some View {
+    private func projectSourceCount(for item: ActionItem) -> Int {
+        if let report = model.whitePaperReport(for: item) {
+            return (report.userSources?.count ?? 0) + report.sources.count
+        }
+        return (item.userSourceCount ?? 0) + (item.sources?.count ?? 0)
+    }
+
+    private func projectMetadataSummary(sourceCount: Int, artifactCount: Int) -> String {
+        let src = "\(sourceCount) source\(sourceCount == 1 ? "" : "s")"
+        let art = "\(artifactCount) artifact\(artifactCount == 1 ? "" : "s")"
+        return sourceCount > 0 ? "\(src) · \(art)" : art
+    }
+
+    private func featuredProjectCard(_ item: ActionItem) -> some View {
         let files = model.unifiedArtifacts(for: item)
         let cover = files.first { $0.thumbnailAssetId?.isEmpty == false }
-        let wide = featured && cover != nil
-        let sourceCount = item.sources?.count ?? 0
-        return VStack(alignment: .leading, spacing: 10) {
-            if wide {
-                Button { workspace = ProjectRequest(item: item) } label: {
-                    ProjectCover(model: model, file: cover, wide: true)
-                }.accessibilityLabel(item.title)
+        let gradient = projectGradientColors(for: item, files: files)
+        let sourceCount = projectSourceCount(for: item)
+        let job = model.activeResearchJobBanner(for: item)
+        let uniqueKinds = Array(NSOrderedSet(array: files.map(\.kind.rawValue)).compactMap { raw in
+            files.first(where: { $0.kind.rawValue == raw as? String })?.kind
+        }.prefix(4))
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button { workspace = ProjectRequest(item: item) } label: {
+                ProjectCover(
+                    model: model,
+                    file: cover ?? files.first,
+                    gradientColors: gradient,
+                    height: 172,
+                    artifactCount: files.count,
+                    isRunning: job != nil,
+                    runningProgress: job?.progress,
+                    formatKinds: uniqueKinds
+                )
             }
-            HStack(alignment: .center, spacing: 14) {
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
+
+            HStack(alignment: .center, spacing: 12) {
                 Button { workspace = ProjectRequest(item: item) } label: {
-                    HStack(spacing: 14) {
-                        if !wide { ProjectCover(model: model, file: cover ?? files.first, wide: false) }
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(item.title).font(wide ? .title3.bold() : .headline).lineLimit(3)
-                            if let job = model.activeResearchJobBanner(for: item) {
-                                Text(job.stage).font(.subheadline).foregroundStyle(.secondary)
-                                if let progress = job.progress { ProgressView(value: Double(progress), total: 100) }
-                            } else if item.status == .failed {
-                                Label("Needs attention", systemImage: "exclamationmark.circle").font(.subheadline).foregroundStyle(.orange)
-                            } else {
-                                Text("\(sourceCount) source\(sourceCount == 1 ? "" : "s") · \(files.count) file\(files.count == 1 ? "" : "s")")
-                                    .font(.subheadline).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(item.title)
+                            .font(.title3.bold())
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        if let job {
+                            Text(job.stage)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if let progress = job.progress {
+                                ProgressView(value: Double(progress), total: 100)
+                                    .tint(MeekerTheme.amber)
                             }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.contentShape(Rectangle())
+                        } else if item.status == .failed {
+                            Label("Needs attention", systemImage: "exclamationmark.circle")
+                                .font(.subheadline)
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text(projectMetadataSummary(sourceCount: sourceCount, artifactCount: files.count))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                if exporting == item.id { ProgressView() }
-                else {
-                    Menu { projectMenu(item) } label: { Image(systemName: "ellipsis").frame(width: 36, height: 44) }
-                        .accessibilityLabel("Actions for \(item.title)")
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.title)
+
+                if exporting == item.id {
+                    ProgressView()
+                } else {
+                    Menu { projectMenu(item) } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, height: 40)
+                    }
+                    .accessibilityLabel("Actions for \(item.title)")
                 }
             }
-        }.buttonStyle(.plain).contextMenu { projectMenu(item) }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+        }
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contextMenu { projectMenu(item) }
+    }
+
+    private func projectThumbnailCard(_ item: ActionItem) -> some View {
+        let files = model.unifiedArtifacts(for: item)
+        let cover = files.first { $0.thumbnailAssetId?.isEmpty == false }
+        let gradient = projectGradientColors(for: item, files: files)
+        let sourceCount = projectSourceCount(for: item)
+        let job = model.activeResearchJobBanner(for: item)
+        let uniqueKinds = Array(NSOrderedSet(array: files.map(\.kind.rawValue)).compactMap { raw in
+            files.first(where: { $0.kind.rawValue == raw as? String })?.kind
+        }.prefix(3))
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button { workspace = ProjectRequest(item: item) } label: {
+                VStack(alignment: .leading, spacing: 0) {
+                    ProjectCover(
+                        model: model,
+                        file: cover ?? files.first,
+                        gradientColors: gradient,
+                        height: 112,
+                        artifactCount: files.count,
+                        isRunning: job != nil,
+                        runningProgress: job?.progress,
+                        formatKinds: uniqueKinds
+                    )
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Spacer(minLength: 0)
+
+                        if let job {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(job.progress.map { "\($0)%" } ?? "Working…")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(MeekerTheme.amber)
+                                    .lineLimit(1)
+                            }
+                        } else if item.status == .failed {
+                            Label("Needs attention", systemImage: "exclamationmark.circle")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        } else {
+                            Text(projectMetadataSummary(sourceCount: sourceCount, artifactCount: files.count))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 72, alignment: .topLeading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(item.title)
+        }
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .overlay(alignment: .topTrailing) {
+            if exporting == item.id {
+                ProgressView()
+                    .tint(.white)
+                    .padding(8)
+            } else {
+                Menu { projectMenu(item) } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 28)
+                        .background(.black.opacity(0.36), in: Circle())
+                        .padding(8)
+                }
+                .accessibilityLabel("Actions for \(item.title)")
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contextMenu { projectMenu(item) }
     }
 
     @ViewBuilder
@@ -2057,7 +2249,7 @@ struct ProjectsView: View {
             Button("Retry", systemImage: "arrow.clockwise") { Task { await model.approveAction(item) } }
         }
         Button("Open project", systemImage: "folder") { workspace = ProjectRequest(item: item) }
-        Button("Create", systemImage: "plus") { workspace = ProjectRequest(item: item, launch: .chooseFormat) }
+        Button("Create in Studio", systemImage: "sparkles") { workspace = ProjectRequest(item: item, launch: .tab(.studio)) }
         Button("Edit", systemImage: "pencil") { editing = item }
         Button("Duplicate in Capture", systemImage: "plus.square.on.square") {
             let oldIDs = Set(model.actionItems.map(\.id))
@@ -2075,27 +2267,6 @@ struct ProjectsView: View {
         Button("Delete project", systemImage: "trash", role: .destructive) { deleting = item }
     }
 
-    private func fileRow(_ file: UnifiedArtifactDescriptor) -> some View {
-        Button {
-            guard let item = model.actionItem(forReportId: file.reportId, fallbackActionItemId: file.actionItemId) else {
-                model.showToast("This project is no longer available.")
-                return
-            }
-            model.recordArtifactOpened(file)
-            workspace = ProjectRequest(item: item, launch: .openArtifact(file))
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: file.kind.iconName).font(.title3).frame(width: 36, height: 44)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(file.title).lineLimit(2).font(.body.weight(.medium))
-                    Text("\(file.kind.displayName) · \(file.projectTitle)").lineLimit(1).font(.footnote).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
-            }.contentShape(Rectangle())
-        }.buttonStyle(.plain)
-    }
-
     private func exportLibrary(_ items: [ActionItem]) {
         let content = ResearchMarkdownHTMLConverter.formatResearchCompendium(items: items)
         do {
@@ -2108,25 +2279,92 @@ struct ProjectsView: View {
 private struct ProjectCover: View {
     let model: MeekerAppModel
     let file: UnifiedArtifactDescriptor?
-    let wide: Bool
+    let gradientColors: [Color]
+    let height: CGFloat
+    let artifactCount: Int
+    let isRunning: Bool
+    let runningProgress: Int?
+    let formatKinds: [PeerArtifactKind]
     @State private var image: UIImage?
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 12)
-            .fill(MeekerTheme.amber.opacity(0.12))
-            .frame(width: wide ? nil : 78, height: wide ? 165 : 68)
-            .overlay {
-                if let image { Image(uiImage: image).resizable().scaledToFill() }
-                else { Image(systemName: file?.kind.iconName ?? "folder").font(.title).foregroundStyle(MeekerTheme.amber) }
+        ZStack {
+            LinearGradient(
+                colors: gradientColors,
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: height)
+                    .clipped()
+                LinearGradient(
+                    colors: [.black.opacity(0.28), .clear, .black.opacity(0.42)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                Image(systemName: file?.kind.iconName ?? "folder.fill")
+                    .font(.system(size: height >= 150 ? 40 : 28, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
             }
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .accessibilityHidden(true)
-            .task(id: file?.thumbnailAssetId) {
-                image = nil
-                guard let file, let asset = file.thumbnailAssetId, !asset.isEmpty else { return }
-                let thumbnail = await model.loadUnifiedArtifactThumbnail(reportId: file.reportId, assetId: asset, kind: file.kind)
-                if !Task.isCancelled { image = thumbnail }
+
+            VStack {
+                HStack(spacing: 6) {
+                    if artifactCount > 0 {
+                        Label("\(artifactCount)", systemImage: "square.stack.3d.up.fill")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.42), in: Capsule())
+                    }
+                    if isRunning {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6, height: 6)
+                            Text(runningProgress.map { "\($0)%" } ?? "Working")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.48), in: Capsule())
+                    }
+                    Spacer()
+                }
+
+                Spacer()
+
+                if !formatKinds.isEmpty {
+                    HStack(spacing: 5) {
+                        ForEach(formatKinds) { kind in
+                            Image(systemName: kind.iconName)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 22, height: 22)
+                                .background(.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        Spacer()
+                    }
+                }
             }
+            .padding(10)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .clipped()
+        .accessibilityHidden(true)
+        .task(id: file?.thumbnailAssetId) {
+            image = nil
+            guard let file, let asset = file.thumbnailAssetId, !asset.isEmpty else { return }
+            let thumbnail = await model.loadUnifiedArtifactThumbnail(reportId: file.reportId, assetId: asset, kind: file.kind)
+            if !Task.isCancelled { image = thumbnail }
+        }
     }
 }
 

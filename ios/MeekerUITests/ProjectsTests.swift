@@ -31,8 +31,6 @@ final class ProjectsTests: XCTestCase {
         openKelpProject()
         XCTAssertTrue(app.buttons["Studio"].waitForExistence(timeout: 5))
         app.buttons["Studio"].tap()
-        app.buttons["Create"].tap()
-        XCTAssertTrue(app.navigationBars["Create"].waitForExistence(timeout: 5))
         let audio = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Audio")).firstMatch
         XCTAssertTrue(audio.waitForExistence(timeout: 5))
         audio.tap()
@@ -168,12 +166,17 @@ final class ProjectsTests: XCTestCase {
         snapshot("Project conversation")
 
         app.buttons["View sources"].tap()
+        let artifacts = app.buttons["Artifacts"]
+        XCTAssertTrue(artifacts.waitForExistence(timeout: 5))
+        artifacts.tap()
+        XCTAssertTrue(artifacts.wait(for: \.isSelected, toEqual: true, timeout: 5))
+
         let studio = app.buttons["Studio"]
         XCTAssertTrue(studio.waitForExistence(timeout: 5))
         studio.tap()
         XCTAssertTrue(studio.wait(for: \.isSelected, toEqual: true, timeout: 5))
-        app.buttons["Create"].tap()
-        XCTAssertTrue(app.navigationBars["Create"].waitForExistence(timeout: 5))
+        let audio = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Audio")).firstMatch
+        XCTAssertTrue(audio.waitForExistence(timeout: 5))
         snapshot("Studio formats")
     }
 }

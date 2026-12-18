@@ -201,7 +201,7 @@ struct ProjectConversationView: View {
                         } else {
                             Text("Google Slides").font(.headline)
                         }
-                        Button("View in Studio") { onNavigate(.studio) }
+                        Button("View in Artifacts") { onNavigate(.artifacts) }
                     case let .error(draft, message):
                         Text(message).foregroundStyle(.secondary)
                         Button("Review and retry") { update(turn.id, .proposal(draft)) }
