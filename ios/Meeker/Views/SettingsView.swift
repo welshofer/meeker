@@ -952,7 +952,7 @@ private struct SettingsDetail: View {
         NavigationLink(value: SettingsPage.advanced) {
             Label(SettingsPage.advanced.rawValue, systemImage: SettingsPage.advanced.icon)
         }
-        Text("Backups include conversations, actions and preferences. Access tokens and API keys are excluded.")
+        Text("Backups include conversations, actions and preferences. Unsent drafts, cached answers, access tokens and API keys are excluded.")
             .font(.footnote).foregroundStyle(.secondary)
     }
 

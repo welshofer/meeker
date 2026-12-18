@@ -328,10 +328,10 @@ private struct ConversationRow: View {
         let terms = search.split(whereSeparator: \.isWhitespace).map(String.init)
         for text in [session.memoryTranscript, session.ideasSummary, session.liveSummary, session.title] {
             for term in terms {
-                guard let hit = text.range(of: term, options: .caseInsensitive) else { continue }
+                guard let hit = text.range(of: term, options: ActionSyncMerger.archiveSearchOptions) else { continue }
                 let start = text.index(hit.lowerBound, offsetBy: -24, limitedBy: text.startIndex) ?? text.startIndex
                 var excerpt = AttributedString((start == text.startIndex ? "" : "… ") + String(text[start...].prefix(125)))
-                if let highlight = excerpt.range(of: term, options: .caseInsensitive) {
+                if let highlight = excerpt.range(of: term, options: ActionSyncMerger.archiveSearchOptions) {
                     excerpt[highlight].backgroundColor = MeekerTheme.amber.opacity(0.24)
                     excerpt[highlight].foregroundColor = .primary
                 }

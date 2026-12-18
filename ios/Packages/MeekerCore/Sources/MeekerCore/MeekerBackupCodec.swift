@@ -55,7 +55,17 @@ public enum MeekerBackupCodec {
             schemaVersion: MeekerBackupDocument.currentSchemaVersion,
             exportedAt: ISO8601DateFormatter().string(from: exportedAt),
             app: "Meeker",
-            sessions: sessions,
+            // Drafts and cached answers belong to local session storage only.
+            sessions: sessions.map { session in
+                var copy = session
+                copy.composerDraft = nil
+                // A recall reply can also be the current Capture summary.
+                if copy.captureAnswers?.values.contains(copy.liveSummary) == true {
+                    copy.liveSummary = ""
+                }
+                copy.captureAnswers = nil
+                return copy
+            },
             actionItems: actionItems,
             preferences: preferences
         )

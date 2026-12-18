@@ -260,7 +260,7 @@ struct AgendaLabel: View {
 
     private var time: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if event.item.allDay == true { Text("All day") }
+            if event.isAllDay { Text("All day") }
             else if let start = event.start, let end = event.end {
                 if let day, start < day { Text("Continues") }
                 else { Text(start, style: .time) }
@@ -313,7 +313,7 @@ struct CalendarEventDetails: View {
                     }.font(.subheadline)
                     Text(event.item.title).font(.title.bold())
                     if let start = event.start, let end = event.end {
-                        if event.item.allDay == true {
+                        if event.isAllDay {
                             Text("All day · \(start.formatted(date: .long, time: .omitted))")
                             let last = end.addingTimeInterval(-1)
                             if last > start && !Calendar.current.isDate(start, inSameDayAs: last) {

@@ -137,7 +137,7 @@ public struct CaptureDayQuestion: Sendable {
     }
 
     private func eventTime(_ row: CalendarAgendaEvent) -> String {
-        guard row.item.allDay != true, let start = row.start, let end = row.end else { return "All day" }
+        guard !row.isAllDay, let start = row.start, let end = row.end else { return "All day" }
         let from = start < interval.start ? "Continues" : start.formatted(date: .omitted, time: .shortened)
         guard end > start else { return from }
         let until = end.formatted(date: end > interval.end ? .abbreviated : .omitted, time: .shortened)

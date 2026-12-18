@@ -23,6 +23,9 @@ public enum MemorySearch {
             .split { !$0.isLetter && !$0.isNumber }
             .compactMap { word in
                 guard word.count > 1 || word.first?.isNumber == true else { return nil }
+                // Check both questions and transcripts before reducing plurals.
+                // Otherwise “does” becomes “doe” and matches an unrelated noun.
+                guard !filler.contains(String(word)) else { return nil }
                 if word.hasSuffix("ves") { return word.dropLast(3) + "f" }
                 if word.hasSuffix("fe") { return String(word.dropLast()) }
                 if word.count > 4 && word.hasSuffix("ies") { return word.dropLast(3) + "y" }

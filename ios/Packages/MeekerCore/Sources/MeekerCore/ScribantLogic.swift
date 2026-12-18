@@ -329,7 +329,7 @@ public enum LocalFallbackParser {
         return ParseResult(liveSummary: liveSummary, ideasSummary: ideas, items: items)
     }
 
-    /// Splits text into clauses on newlines, sentence-ending punctuation (without breaking `!urgent`/`!high` shorthand), and `, and `.
+    /// Splits text into clauses on newlines, sentence-ending punctuation (without breaking `!urgent`/`!high` shorthand), and commas introducing another command.
     private static func splitClauses(_ text: String) -> [String] {
         let normalized = text.replacingOccurrences(of: "\n", with: ". ")
         var chunks: [String] = []
@@ -359,11 +359,15 @@ public enum LocalFallbackParser {
         }
         if !current.isEmpty { chunks.append(current) }
 
+        // A serial comma can introduce the last noun in a list. Only split
+        // before a new command. Original newlines were consumed above.
+        let command = #"book|schedule|remind me|research|look up|search for"#
+        let task = #"buy|email|call|send|renew|finish|pay|clean|water|order|pick up|follow up|review|prepare|fix|submit|make sure|todo|to-do|(?:i )?(?:need to|have to)|(?:i|we) should|don'?t forget|add to my|put on my"#
+        let boundary = #"(?i),\s+(?:(?:and\s+)?(?=(?:\#(command))\s)|and\s+(?=(?:\#(task))\s))"#
         return chunks
             .flatMap {
-                $0.replacingOccurrences(of: #"(?i),\s+(?:and\s+)?(?=book |schedule |remind me |research |look up |search for )"#,
-                                        with: ", and ", options: .regularExpression)
-                    .components(separatedBy: ", and ")
+                $0.replacingOccurrences(of: boundary, with: "\n", options: .regularExpression)
+                    .components(separatedBy: "\n")
             }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { $0.count >= 4 }

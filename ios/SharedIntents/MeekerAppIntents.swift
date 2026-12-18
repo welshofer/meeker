@@ -260,12 +260,14 @@ struct CaptureThoughtIntent: AppIntent {
         }
 
         let state = SharedStore.shared.load()
+        guard !state.isReadOnlySnapshot else {
+            return .result(dialog: "I couldn’t open Meeker. Open the app and try again.")
+        }
         let api = MeekerAPIClient(settings: state.cloudSettings)
 
         let startedAt = ISO8601DateFormatter().string(from: Date())
         if let cloud = try? await api.quickCapture(text: trimmed, source: "siri") {
-            SharedStore.shared.mutate { s in
-                guard s.cloudSettings.userId == state.cloudSettings.userId else { return }
+            let mirrored = SharedStore.shared.applyShortcut(matching: state) { s in
                 let existingIds = Set(cloud.actionItems.map(\.id))
                 s.actionItems.removeAll { existingIds.contains($0.id) }
                 s.actionItems.insert(contentsOf: cloud.actionItems, at: 0)
@@ -280,6 +282,9 @@ struct CaptureThoughtIntent: AppIntent {
                     ), at: 0)
                 }
             }
+            guard mirrored != nil else {
+                return .result(dialog: "Saved in the cloud. Open Meeker to sync this device.")
+            }
             WidgetCenter.shared.reloadAllTimelines()
             return .result(dialog: IntentDialog(stringLiteral: cloud.spokenSummary))
         }
@@ -287,8 +292,7 @@ struct CaptureThoughtIntent: AppIntent {
         // Offline local fallback so Siri Shortcuts still work without connectivity.
         let sessionId = "siri_\(UUID().uuidString.lowercased())"
         let parsed = LocalFallbackParser.analyze(text: trimmed, sessionId: sessionId, userId: state.cloudSettings.userId)
-        SharedStore.shared.mutate { s in
-            guard s.cloudSettings.userId == state.cloudSettings.userId else { return }
+        let saved = SharedStore.shared.applyShortcut(matching: state) { s in
             s.actionItems.insert(contentsOf: parsed.items, at: 0)
             var session = MeekerSession(
                 id: sessionId,
@@ -301,6 +305,9 @@ struct CaptureThoughtIntent: AppIntent {
             )
             session.pendingMemorySync = true
             s.sessions.insert(session, at: 0)
+        }
+        guard saved != nil else {
+            return .result(dialog: "I couldn’t save that thought. Open Meeker and try again.")
         }
         WidgetCenter.shared.reloadAllTimelines()
         let count = parsed.items.count
@@ -401,22 +408,27 @@ struct QuickAddTaskIntent: AppIntent {
             updatedAt: nowISO
         )
         let createMut = PendingCloudMutation(itemId: item.id, kind: .create)
-        SharedStore.shared.mutate { s in
+        let saved = SharedStore.shared.applyShortcut(matching: state) { s in
             s.actionItems.insert(item, at: 0)
             s.pendingMutations = OfflineMutationQueue.enqueue(createMut, into: s.pendingMutations)
             s.lastLocalMutationAtISO = nowISO
         }
+        guard let saved else {
+            return .result(dialog: "I couldn’t save that task. Open Meeker and try again.")
+        }
         WidgetCenter.shared.reloadAllTimelines()
 
-        let api = MeekerAPIClient(settings: state.cloudSettings)
-        if let serverItem = try? await api.createAction(item) {
-            SharedStore.shared.mutate { s in
-                s.pendingMutations.removeAll { $0.id == createMut.id }
-                if let idx = s.actionItems.firstIndex(where: { $0.id == serverItem.id }) {
-                    s.actionItems[idx] = serverItem
+        let api = MeekerAPIClient(settings: saved.cloudSettings)
+        if let serverItem = try? await api.createAction(item), serverItem.id == item.id {
+            let synced = SharedStore.shared.applyShortcut(matching: saved) { s in
+                guard let pending = s.pendingMutations.firstIndex(where: { $0.id == createMut.id }) else { return }
+                s.pendingMutations.remove(at: pending)
+                // A foreground edit may have landed while the create was in flight.
+                if let index = s.actionItems.firstIndex(of: item) {
+                    s.actionItems[index] = serverItem
                 }
             }
-            WidgetCenter.shared.reloadAllTimelines()
+            if synced != nil { WidgetCenter.shared.reloadAllTimelines() }
         }
 
         let prioNote = priority >= .high ? " as \(priority.displayName.lowercased()) priority" : ""
