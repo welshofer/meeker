@@ -324,41 +324,22 @@ struct ProjectConversationView: View {
 
     @inline(never)
     private func request(_ prompt: String) -> ProjectTurn.Result {
-        let words = prompt.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
-        let tokens = Set(words)
-        let change = !tokens.isDisjoint(with: ["update", "revise", "edit", "change", "replace", "shorten", "refine", "rewrite"])
-        let create = !tokens.isDisjoint(with: ["make", "create", "generate", "build", "write", "produce", "draft", "turn", "design", "prepare", "add"])
-        if create || change {
-            // An explicit audio target can follow the source, as in "turn this report into an immersive podcast".
-            if prompt.localizedCaseInsensitiveContains("immersive podcast")
-                || prompt.localizedCaseInsensitiveContains("immersive audio") {
-                return .format(.audio)
-            }
-            let slide = !tokens.isDisjoint(with: ["slides", "slide", "deck", "presentation"])
-            if slide {
-                let report = model.googleSlidesReport(for: item)
-                let editingDeck = change || (tokens.contains("slide") && ProjectDeckDraft.requestedCount(words) == nil)
-                let url = editingDeck ? report?.googleSlidesUrl ?? item.googleSlidesUrl : nil
-                let theme = VisualThemePreset.resolve(
-                    url != nil ? report?.googleSlidesThemeId : model.preferences.defaultSlidesThemeId,
-                    fallbackStyle: report?.googleSlidesStyle ?? model.preferences.reportStyle
-                )
-                return .proposal(ProjectDeckDraft(
-                    revisionURL: url, directions: prompt,
-                    count: ProjectDeckDraft.requestedCount(words) ?? (url != nil ? report?.googleSlidesCount : item.requestedSlideCount),
-                    mode: report?.googleSlidesMode ?? model.preferences.brandKit?.defaultDeckMode ?? .strategy, theme: theme
-                ))
-            }
-            let formats: [(PeerArtifactKind, Set<String>)] = [
-                (.whitePaper, ["paper", "report"]), (.googleDoc, ["document", "doc"]),
-                (.googleSheet, ["workbook", "spreadsheet", "sheet"]), (.infographic, ["infographic", "poster"]),
-                (.video, ["video", "film"]), (.audio, ["audio", "podcast", "audiobook"]), (.parallaxStory, ["story"])
-            ]
-            if let format = formats.first(where: { !tokens.isDisjoint(with: $0.1) }) {
-                return .format(format.0)
-            }
-        }
-        return .matches(localPassages(tokens))
+        let request = ProjectFormat(prompt)
+        let words = request.words
+        guard let target = request.target else { return .matches(localPassages(Set(words))) }
+        guard target == .slides else { return .format(target) }
+        let report = model.googleSlidesReport(for: item)
+        let editingDeck = request.isRevision || (words.contains("slide") && ProjectDeckDraft.requestedCount(words) == nil)
+        let url = editingDeck ? report?.googleSlidesUrl ?? item.googleSlidesUrl : nil
+        let theme = VisualThemePreset.resolve(
+            url != nil ? report?.googleSlidesThemeId : model.preferences.defaultSlidesThemeId,
+            fallbackStyle: report?.googleSlidesStyle ?? model.preferences.reportStyle
+        )
+        return .proposal(ProjectDeckDraft(
+            revisionURL: url, directions: prompt,
+            count: ProjectDeckDraft.requestedCount(words) ?? (url != nil ? report?.googleSlidesCount : item.requestedSlideCount),
+            mode: report?.googleSlidesMode ?? model.preferences.brandKit?.defaultDeckMode ?? .strategy, theme: theme
+        ))
     }
 
     @inline(never)
