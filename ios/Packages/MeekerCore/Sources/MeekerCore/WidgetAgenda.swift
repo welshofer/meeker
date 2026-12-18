@@ -32,13 +32,10 @@ public struct WidgetAgenda: Sendable {
                 return (lhs.due ?? .distantFuture) < (rhs.due ?? .distantFuture)
             }
         events = state.actionItems.compactMap { item -> Event? in
-            guard item.kind == .calendarEvent, item.status == .scheduled,
-                  let start = item.start.flatMap(DateFormatting.parseISO) else { return nil }
-            let fallback = item.allDay == true
-                ? Calendar.current.dateInterval(of: .day, for: start)?.end ?? start
-                : start.addingTimeInterval(1)
-            let end = item.end.flatMap(DateFormatting.parseISO).flatMap { $0 > start ? $0 : nil }
-            return Event(item: item, start: start, end: end ?? fallback)
+            guard item.kind == .calendarEvent, item.status == .scheduled else { return nil }
+            let event = CalendarAgendaEvent(item: item)
+            guard let start = event.start, let end = event.end else { return nil }
+            return Event(item: item, start: start, end: end)
         }.sorted { $0.start < $1.start }
     }
 
