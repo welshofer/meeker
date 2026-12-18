@@ -28,7 +28,7 @@ public struct PlanReminder: Identifiable, Sendable {
     public let priority: ActionPriority
     public let pinned: Bool
     public let tags: [String]
-    private let updatedAt: String
+    private let updatedAt: Date
 
     private init(source: Source, task: ActionItem?, apple: AppleReminderItem?) {
         self.source = source
@@ -41,7 +41,7 @@ public struct PlanReminder: Identifiable, Sendable {
         pinned = task?.pinned == true
         tags = task?.tags ?? []
         priority = task?.effectivePriority ?? apple?.priority ?? .normal
-        updatedAt = task?.updatedAt ?? apple?.updatedAt ?? ""
+        updatedAt = DateFormatting.parseISO(task?.updatedAt ?? apple?.updatedAt ?? "") ?? .distantPast
         let raw = apple == nil ? task?.dueDate : apple?.dueDate
         dueDay = ReminderDay.dayKey(raw)
         if let raw, let time = apple?.dueTime, !time.isEmpty {
