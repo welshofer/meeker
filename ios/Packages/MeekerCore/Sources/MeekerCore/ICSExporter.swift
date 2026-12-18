@@ -41,9 +41,14 @@ public enum ICSExporter {
                 lines.append("DTEND;VALUE=DATE:\(formatAllDayDate(exclusiveEnd))")
             } else {
                 let rawEnd = item.end.flatMap(DateFormatting.parseISO) ?? startDate.addingTimeInterval(1800)
-                let safeEnd = max(rawEnd, startDate.addingTimeInterval(900))
-                lines.append("DTSTART:\(formatUTCDateTime(startDate))")
-                lines.append("DTEND:\(formatUTCDateTime(safeEnd))")
+                let startStamp = formatUTCDateTime(startDate)
+                let endStamp = formatUTCDateTime(rawEnd)
+                // A valid short booking needs no padding. Two instants within the
+                // same exported second would otherwise describe a zero-length event.
+                let safeEnd = rawEnd > startDate && endStamp != startStamp
+                    ? endStamp : formatUTCDateTime(startDate.addingTimeInterval(900))
+                lines.append("DTSTART:\(startStamp)")
+                lines.append("DTEND:\(safeEnd)")
             }
 
             lines.append("SUMMARY:\(escapeText(item.title))")
@@ -90,25 +95,20 @@ public enum ICSExporter {
     /// Folds an iCalendar content line at 75 UTF-8 octets per RFC 5545 Section 3.1.
     public static func foldLine(_ line: String) -> String {
         guard line.utf8.count > 75 else { return line }
-        var chunks: [String] = []
-        var current = ""
-        var currentBytes = 0
-        var limit = 75
-
-        for ch in line {
-            let charBytes = String(ch).utf8.count
-            if currentBytes + charBytes > limit && !current.isEmpty {
-                chunks.append(current)
-                current = String(ch)
-                currentBytes = charBytes
-                limit = 74 // subsequent lines have leading space continuation octet
-            } else {
-                current.append(ch)
-                currentBytes += charBytes
+        var folded = ""
+        folded.reserveCapacity(line.utf8.count)
+        var bytes = 0
+        // A single grapheme can exceed the limit. Unfolding restores its scalars exactly.
+        for scalar in line.unicodeScalars {
+            let count = scalar.utf8.count
+            if bytes + count > 75 {
+                folded += "\r\n "
+                bytes = 1
             }
+            folded.unicodeScalars.append(scalar)
+            bytes += count
         }
-        if !current.isEmpty { chunks.append(current) }
-        return chunks.enumerated().map { idx, seg in idx == 0 ? seg : " \(seg)" }.joined(separator: "\r\n")
+        return folded
     }
 
     private static func eventDate(_ value: String, allDay: Bool) -> Date? {
