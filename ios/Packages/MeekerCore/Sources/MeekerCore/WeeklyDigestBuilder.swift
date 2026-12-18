@@ -65,13 +65,12 @@ public enum WeeklyDigestBuilder {
         }
 
         let recentSessions = sessions
-            .compactMap { session -> (MeekerSession, Date)? in
+            .compactMap { session -> (session: MeekerSession, activity: Date)? in
                 guard let date = activityDate(session.updatedAt) ?? activityDate(session.createdAt),
                       window.contains(date) else { return nil }
                 return (session, date)
             }
-            .sorted { $0.1 > $1.1 }
-            .map(\.0)
+            .sorted { $0.activity > $1.activity }
 
         let visibleItems = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
 
@@ -106,12 +105,13 @@ public enum WeeklyDigestBuilder {
             ? Int((Double(recentCompletedTasks.count) / Double(totalTrackedTasks) * 100.0).rounded())
             : 0
 
-        let totalWords = recentSessions.reduce(0) { total, session in
+        let totalWords = recentSessions.reduce(0) { total, entry in
+            let session = entry.session
             let words = MarkdownExporter.wordCount(session.memoryTranscript)
             // Stored counts can describe the original, uncorrected dictation.
             return total + (session.correctedText?.isEmpty == false ? words : max(session.wordCount, words))
         }
-        let topTopics = MemoryTopicExtractor.extractTopTopics(from: recentSessions, limit: 6)
+        let topTopics = MemoryTopicExtractor.extractTopTopics(from: recentSessions.map(\.session), limit: 6)
 
         var seenURIs = Set<String>()
         var allSources: [GroundingSource] = []
@@ -204,13 +204,13 @@ public enum WeeklyDigestBuilder {
         // 6. Key Session Takeaways
         if !recentSessions.isEmpty {
             var lines = ["## Key Session Takeaways"]
-            for session in recentSessions.prefix(10) {
+            for (session, activity) in recentSessions.prefix(10) {
                 let note = !session.ideasSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? session.ideasSummary.trimmingCharacters(in: .whitespacesAndNewlines)
                     : (!session.shareableSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? session.shareableSummary.trimmingCharacters(in: .whitespacesAndNewlines)
                         : String(session.memoryTranscript.prefix(180)))
-                lines.append("### \(session.title) *(\(String(session.updatedAt.prefix(10))))*\n\(note)")
+                lines.append("### \(session.title) *(\(ymdString(activity, calendar: calendar)))*\n\(note)")
             }
             sections.append(lines.joined(separator: "\n\n"))
         }
