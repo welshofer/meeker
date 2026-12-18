@@ -347,27 +347,16 @@ struct ProjectConversationView: View {
         let ignored: Set<String> = ["what", "where", "which", "from", "about", "this", "these", "that", "have", "does", "project", "with", "show", "your", "tell", "give", "findings", "summary", "summarize", "sources"]
         let keywords = words.subtracting(ignored).filter { $0.count > 3 }
         let report = model.whitePaperReport(for: item)
-        var passages: [(String, Int)] = []
-        func include(_ text: String, source: String) {
-            for line in text.split(whereSeparator: \.isNewline) {
-                let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard clean.count >= 20, !clean.hasPrefix("!["), !clean.hasPrefix("|") else { continue }
-                let score = keywords.filter { clean.localizedCaseInsensitiveContains($0) }.count
-                guard score > 0 || keywords.isEmpty else { continue }
-                let excerpt = String(clean.prefix(450)) + (clean.count > 450 ? "…" : "")
-                let entry = "\(source)\n\(excerpt)"
-                if !passages.contains(where: { $0.0 == entry }) { passages.append((entry, score)) }
-            }
-        }
-        include(report?.abstract ?? item.condensedAnswer ?? "", source: "Brief")
-        include(report?.markdown ?? item.detailedAnswer ?? "", source: "Project")
+        var search = ProjectPassageSearch(keywords: keywords)
+        search.include(report?.abstract ?? item.condensedAnswer ?? "", source: "Brief")
+        search.include(report?.markdown ?? item.detailedAnswer ?? "", source: "Project")
         for source in userSources {
-            include(source.summary, source: source.title)
-            include(source.extractedExcerpt, source: source.title)
-            for point in source.keyPoints ?? [] { include(point, source: source.title) }
+            search.include(source.summary, source: source.title)
+            search.include(source.extractedExcerpt, source: source.title)
+            for point in source.keyPoints ?? [] { search.include(point, source: source.title) }
         }
-        for source in webSources where !keywords.isEmpty { include(source.title, source: source.uri) }
-        let best = passages.sorted { $0.1 > $1.1 }.prefix(3).map(\.0)
+        for source in webSources where !keywords.isEmpty { search.include(source.title, source: source.uri) }
+        let best = search.results
         return best.isEmpty ? "No matching passages in the saved brief or sources. Try another keyword or add a source." : best.joined(separator: "\n\n")
     }
 
