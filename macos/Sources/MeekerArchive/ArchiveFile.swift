@@ -6,14 +6,15 @@ import Foundation
 enum ArchiveFile {
     static let maximumBytes = 32 * 1024 * 1024
 
-    enum Issue: LocalizedError {
-        case tooLarge, tooManyLinks, changed
+    enum Issue: LocalizedError, Equatable {
+        case tooLarge, tooManyLinks, changed, symlinkNotAllowed
 
         var errorDescription: String? {
             switch self {
             case .tooLarge: "Choose a Meeker backup no larger than 32 MiB."
             case .tooManyLinks: "This backup has too many action links. Try a fresh export."
             case .changed: "The file changed while opening. Please try again."
+            case .symlinkNotAllowed: "Symbolic links aren’t supported. Open the original backup file instead."
             }
         }
     }
@@ -26,11 +27,20 @@ enum ArchiveFile {
         }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else { return -1 }
-            return Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        let (fd, openErrno): (Int32, Int32) = try url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return (-1, EINVAL) }
+            while true {
+                try Task.checkCancellation()
+                let descriptor = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+                if descriptor >= 0 {
+                    return (descriptor, 0)
+                }
+                let code = errno
+                if code == EINTR { continue }
+                return (-1, code)
+            }
         }
-        guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        guard fd >= 0 else { throw openError(for: openErrno) }
         defer { Darwin.close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
@@ -49,5 +59,24 @@ enum ArchiveFile {
               end.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec,
               end.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec else { throw Issue.changed }
         return data
+    }
+
+    static func openError(for code: Int32) -> Error {
+        switch code {
+        case ENOENT, ENOTDIR:
+            CocoaError(.fileReadNoSuchFile)
+        case ELOOP:
+            Issue.symlinkNotAllowed
+        case EACCES, EPERM:
+            CocoaError(.fileReadNoPermission)
+        case ENAMETOOLONG:
+            CocoaError(.fileReadInvalidFileName)
+        default:
+            if let posix = POSIXErrorCode(rawValue: code) {
+                POSIXError(posix)
+            } else {
+                CocoaError(.fileReadUnknown)
+            }
+        }
     }
 }

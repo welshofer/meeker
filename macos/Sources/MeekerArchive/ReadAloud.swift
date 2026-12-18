@@ -43,22 +43,110 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
         super.init()
     }
 
+    struct VoiceDescriptor: Equatable, Sendable {
+        let identifier: String
+        let language: String
+        let quality: AVSpeechSynthesisVoiceQuality
+        let traits: AVSpeechSynthesisVoice.Traits
+
+        init(
+            identifier: String,
+            language: String,
+            quality: AVSpeechSynthesisVoiceQuality = .default,
+            traits: AVSpeechSynthesisVoice.Traits = []
+        ) {
+            self.identifier = identifier
+            self.language = language
+            self.quality = quality
+            self.traits = traits
+        }
+
+        init(_ voice: AVSpeechSynthesisVoice) {
+            identifier = voice.identifier
+            language = voice.language
+            quality = voice.quality
+            traits = voice.voiceTraits
+        }
+    }
+
+    static func isEligibleVoice(_ voice: VoiceDescriptor) -> Bool {
+        let id = voice.identifier.lowercased()
+        return id.hasPrefix("com.apple.")
+            && !id.hasPrefix("com.apple.eloquence.")
+            && !voice.traits.contains(.isPersonalVoice)
+            && !voice.traits.contains(.isNoveltyVoice)
+    }
+
+    static func qualityRank(_ quality: AVSpeechSynthesisVoiceQuality) -> Int {
+        switch quality {
+        case .premium: 3
+        case .enhanced: 2
+        case .default: 1
+        @unknown default: 0
+        }
+    }
+
+    private static func normalizedLanguagePrefix(_ code: String?) -> String? {
+        guard let code, !code.isEmpty else { return nil }
+        return code.split(whereSeparator: { $0 == "-" || $0 == "_" }).first?.lowercased()
+    }
+
+    static func bestFallbackVoiceIndex(
+        in voices: [VoiceDescriptor],
+        targetLanguage: String?
+    ) -> Int? {
+        guard let targetPrefix = normalizedLanguagePrefix(targetLanguage) else { return nil }
+        let normalizedTarget = targetLanguage?.replacingOccurrences(of: "_", with: "-").lowercased()
+        var bestIndex: Int?
+        var bestScore = (-1, -1)
+        for (index, voice) in voices.enumerated() {
+            guard isEligibleVoice(voice),
+                  normalizedLanguagePrefix(voice.language) == targetPrefix else { continue }
+            let qualityScore = qualityRank(voice.quality)
+            let voiceLocale = voice.language.replacingOccurrences(of: "_", with: "-").lowercased()
+            let exactLocaleMatch = (normalizedTarget != nil && voiceLocale == normalizedTarget) ? 1 : 0
+            let score = (qualityScore, exactLocaleMatch)
+            if bestIndex == nil || score > bestScore {
+                bestIndex = index
+                bestScore = score
+            }
+        }
+        return bestIndex
+    }
+
+    static func bestFallbackVoice(
+        from voices: [AVSpeechSynthesisVoice],
+        targetLanguage: String?
+    ) -> AVSpeechSynthesisVoice? {
+        let descriptors = voices.map(VoiceDescriptor.init)
+        guard let index = bestFallbackVoiceIndex(in: descriptors, targetLanguage: targetLanguage) else {
+            return nil
+        }
+        return voices[index]
+    }
+
     static func utterance(_ text: String, pace: ReadingPace) -> AVSpeechUtterance? {
         let sample = String(text.prefix(1_024))
         let language = NLLanguageRecognizer.dominantLanguage(for: sample)?.rawValue
-        let preferred = AVSpeechSynthesisVoice(language: language)
-        func eligible(_ voice: AVSpeechSynthesisVoice) -> Bool {
-            voice.identifier.hasPrefix("com.apple.") &&
-                !voice.voiceTraits.contains(.isPersonalVoice) && !voice.voiceTraits.contains(.isNoveltyVoice)
-        }
-        let voice: AVSpeechSynthesisVoice?
-        if let preferred, eligible(preferred) {
-            voice = preferred
+        let currentLocale = AVSpeechSynthesisVoice.currentLanguageCode()
+        let targetLanguage: String
+        if let language, language.contains("-") || language.contains("_") {
+            targetLanguage = language
+        } else if let language,
+                  normalizedLanguagePrefix(currentLocale) == normalizedLanguagePrefix(language) {
+            targetLanguage = currentLocale
         } else {
-            let target = (language ?? AVSpeechSynthesisVoice.currentLanguageCode()).split(separator: "-").first
-            voice = AVSpeechSynthesisVoice.speechVoices().first {
-                eligible($0) && $0.language.split(separator: "-").first == target
-            }
+            targetLanguage = language ?? currentLocale
+        }
+        let preferred = AVSpeechSynthesisVoice(language: language).flatMap {
+            isEligibleVoice(VoiceDescriptor($0)) ? $0 : nil
+        }
+        let fallback = bestFallbackVoice(from: AVSpeechSynthesisVoice.speechVoices(), targetLanguage: targetLanguage)
+        let voice: AVSpeechSynthesisVoice?
+        if let preferred, let fallback {
+            voice = qualityRank(fallback.quality) > qualityRank(preferred.quality) ? fallback : preferred
+        } else {
+            voice = preferred ?? fallback
         }
         guard let voice else { return nil }
         let phrase = AVSpeechUtterance(string: text)
@@ -104,7 +192,12 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
 final class ReadAloud {
     enum Phase { case idle, reading, paused }
 
-    var pace: ReadingPace = .standard
+    private static let paceKey = "reading.pace"
+    private let defaults: UserDefaults
+
+    var pace: ReadingPace {
+        didSet { defaults.set(pace.rawValue, forKey: Self.paceKey) }
+    }
     private(set) var phase: Phase = .idle
     private(set) var progress = 0.0
     private(set) var issue: String?
@@ -112,7 +205,12 @@ final class ReadAloud {
     private var engine: (any ReadingEngine)?
     private var generation = UUID()
 
-    init(makeEngine: @escaping @MainActor () -> any ReadingEngine = { MacReadingEngine() }) {
+    init(
+        defaults: UserDefaults = .standard,
+        makeEngine: @escaping @MainActor () -> any ReadingEngine = { MacReadingEngine() }
+    ) {
+        self.defaults = defaults
+        self.pace = ReadingPace(rawValue: defaults.string(forKey: Self.paceKey) ?? "") ?? .standard
         self.makeEngine = makeEngine
     }
 

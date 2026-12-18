@@ -67,8 +67,11 @@ struct ArchiveWindow: View {
     @ViewBuilder
     private func matchHint(_ match: ArchiveMatch) -> some View {
         let part = match.excerpt
-        let symbol = match.source == .action ? "checklist" : "text.alignleft"
-        let source = match.source == .action ? "Action" : "Transcript"
+        let (symbol, source): (String, String) = switch match.source {
+        case .title, .note: ("text.alignleft", "Transcript")
+        case .summary: ("text.quote", "Summary")
+        case .action: ("checklist", "Action")
+        }
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: symbol).imageScale(.small).accessibilityHidden(true)
             Text("\(part.prefix)\(Text(part.match).bold())\(part.suffix)")
@@ -167,7 +170,12 @@ struct ArchiveWindow: View {
             }
         } detail: {
             if let archiveID = reader.archive?.id, let entry = rows.first(where: { $0.id == selected }) {
-                TranscriptView(entry: entry, reading: reading, narration: reader.narration) {
+                TranscriptView(
+                    entry: entry,
+                    reading: reading,
+                    narration: reader.narration,
+                    searchQuery: reader.search
+                ) {
                     reader.toggleNarration(archiveID: archiveID, entryID: entry.id)
                 }
                 .id(entry.id)
@@ -236,12 +244,96 @@ struct ArchiveWindow: View {
     }
 }
 
+enum TranscriptHighlighting {
+    static func attributed(_ content: String, query: String, highlightColor: Color) -> AttributedString {
+        var attributed = AttributedString(content)
+        let ranges = Archive.highlightRanges(in: content, query: query)
+        for range in ranges {
+            guard let lower = AttributedString.Index(range.lowerBound, within: attributed),
+                  let upper = AttributedString.Index(range.upperBound, within: attributed) else { continue }
+            attributed[lower..<upper].backgroundColor = highlightColor
+        }
+        return attributed
+    }
+}
+
+private struct MetadataFlow: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var measuredWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            measuredWidth = max(measuredWidth, x + size.width)
+            x += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        return CGSize(width: measuredWidth, height: y + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
+
 private struct TranscriptView: View {
     let entry: Archive.Entry
     let reading: ReadingPreferences
     let narration: ReadAloud
+    let searchQuery: String
     let toggleReading: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var previewingPDF = false
+    @State private var copied = false
+    @State private var copyResetTask: Task<Void, Never>?
+
+    private var hasDistinctSummary: Bool {
+        !entry.summary.isEmpty
+            && entry.summary != entry.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var highlightBackground: Color {
+        switch reading.paper {
+        case .system:
+            colorScheme == .dark ? Color.yellow.opacity(0.28) : Color.yellow.opacity(0.38)
+        case .paper:
+            Color.orange.opacity(0.24)
+        case .midnight:
+            Color.yellow.opacity(0.28)
+        }
+    }
+
+    private func renderedText(_ content: String) -> Text {
+        guard !Archive.searchTerms(in: searchQuery).isEmpty else {
+            return Text(content)
+        }
+        return Text(TranscriptHighlighting.attributed(content, query: searchQuery, highlightColor: highlightBackground))
+    }
 
     var body: some View {
         ScrollView {
@@ -250,13 +342,32 @@ private struct TranscriptView: View {
                     Text(date, format: .dateTime.weekday(.wide).month().day().year().hour().minute())
                         .font(.subheadline.weight(.medium)).foregroundStyle(reading.paper.ink.opacity(0.78))
                 }
-                Text(entry.title)
+                renderedText(entry.title)
                     .font(reading.titleFont)
                     .foregroundStyle(reading.paper.ink)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+                if hasDistinctSummary {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Summary")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(reading.paper.ink.opacity(0.72))
+                        renderedText(entry.summary)
+                            .font(reading.bodyFont).lineSpacing(reading.leading)
+                            .foregroundStyle(reading.paper.ink)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(reading.paper.ink.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(reading.paper.ink.opacity(0.12), lineWidth: 1)
+                    }
+                }
                 if !entry.transcript.isEmpty {
-                    Text(entry.transcript)
+                    renderedText(entry.transcript)
                         .font(reading.bodyFont).lineSpacing(reading.leading)
                         .foregroundStyle(reading.paper.ink)
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -268,21 +379,65 @@ private struct TranscriptView: View {
                 }
                 if !entry.actions.isEmpty {
                     Divider()
-                    Text("Actions").font(.title2.bold())
+                    Text("Actions")
+                        .font(.title2.bold())
+                        .foregroundStyle(reading.paper.ink)
                     ForEach(entry.actions) { action in
-                        HStack(alignment: .firstTextBaseline) {
-                            Label {
-                                Text(action.title)
-                                    .font(reading.bodyFont)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Label {
+                                    renderedText(action.title)
+                                        .font(reading.bodyFont)
+                                        .foregroundStyle(reading.paper.ink)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
+                                } icon: {
+                                    Image(systemName: action.symbol).foregroundStyle(reading.paper.ink.opacity(0.78))
+                                }
+                                Spacer(minLength: 20)
+                                Text(action.status).font(.callout.weight(.medium)).foregroundStyle(reading.paper.ink.opacity(0.78))
+                                    .fixedSize()
+                            }
+                            if action.scheduleLabel != nil || !action.tags.isEmpty {
+                                MetadataFlow {
+                                    if let schedule = action.scheduleLabel {
+                                        Label {
+                                            renderedText(schedule)
+                                        } icon: {
+                                            Image(systemName: "calendar")
+                                        }
+                                        .font(.callout.weight(.medium))
+                                        .foregroundStyle(reading.paper.ink.opacity(0.78))
+                                    }
+                                    ForEach(action.tags, id: \.self) { tag in
+                                        renderedText("#\(tag)")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(reading.paper.ink.opacity(0.84))
+                                            .padding(.horizontal, 8).padding(.vertical, 2)
+                                            .background(reading.paper.ink.opacity(0.08), in: Capsule())
+                                    }
+                                }
+                                .padding(.leading, 26)
+                            }
+                            if !action.notes.isEmpty {
+                                renderedText(action.notes)
+                                    .font(reading.bodyFont).lineSpacing(reading.leading)
+                                    .foregroundStyle(reading.paper.ink.opacity(0.82))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                    .padding(.leading, 26)
+                            }
+                            if let answer = action.answer {
+                                renderedText(answer)
+                                    .font(reading.bodyFont).lineSpacing(reading.leading)
                                     .foregroundStyle(reading.paper.ink)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
-                            } icon: {
-                                Image(systemName: action.symbol).foregroundStyle(reading.paper.ink.opacity(0.78))
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(reading.paper.ink.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                                    .padding(.leading, 26)
                             }
-                            Spacer(minLength: 20)
-                            Text(action.status).font(.callout.weight(.medium)).foregroundStyle(reading.paper.ink.opacity(0.78))
-                                .fixedSize()
                         }
                         .draggable(action.title)
                     }
@@ -299,6 +454,7 @@ private struct TranscriptView: View {
             }
         }
         .sheet(isPresented: $previewingPDF) { ReadingCopySheet(entry: entry) }
+        .onDisappear { copyResetTask?.cancel() }
         .toolbar {
             Button("Preview PDF", systemImage: "doc.richtext") {
                 narration.stop()
@@ -307,9 +463,16 @@ private struct TranscriptView: View {
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .help("Preview a PDF of this note and its actions (⇧⌘E)")
             if !entry.transcript.isEmpty {
-                Button("Copy Transcript", systemImage: "doc.on.doc") {
+                Button(copied ? "Copied" : "Copy Transcript", systemImage: copied ? "checkmark" : "doc.on.doc") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(entry.transcript, forType: .string)
+                    copyResetTask?.cancel()
+                    withAnimation(.easeInOut(duration: 0.15)) { copied = true }
+                    copyResetTask = Task {
+                        try? await Task.sleep(for: .milliseconds(1_800))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeInOut(duration: 0.2)) { copied = false }
+                    }
                 }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
                 .help("Copy transcript (⇧⌘C)")

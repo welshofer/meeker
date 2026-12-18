@@ -11,23 +11,182 @@ struct Archive: Sendable {
             let title: String
             let symbol: String
             let status: String
+            let notes: String
+            let scheduleLabel: String?
+            let tags: [String]
+            let answer: String?
+
+            init(
+                id: Int,
+                title: String,
+                symbol: String,
+                status: String,
+                notes: String = "",
+                scheduleLabel: String? = nil,
+                tags: [String] = [],
+                answer: String? = nil
+            ) {
+                self.id = id
+                self.title = title
+                self.symbol = symbol
+                self.status = status
+                self.notes = notes
+                self.scheduleLabel = scheduleLabel
+                self.tags = tags
+                self.answer = answer
+            }
+
+            var searchableFields: [String] {
+                var fields: [String] = [title]
+                if !notes.isEmpty { fields.append(notes) }
+                if let scheduleLabel, !scheduleLabel.isEmpty { fields.append(scheduleLabel) }
+                if !tags.isEmpty { fields.append(tags.map { "#\($0)" }.joined(separator: " ")) }
+                if let answer, !answer.isEmpty { fields.append(answer) }
+                return fields
+            }
         }
 
         let id: Int
         let title: String
         let date: Date?
+        let summary: String
         let transcript: String
         let actions: [Action]
 
+        init(
+            id: Int,
+            title: String,
+            date: Date?,
+            summary: String = "",
+            transcript: String,
+            actions: [Action]
+        ) {
+            self.id = id
+            self.title = title
+            self.date = date
+            self.summary = summary
+            self.transcript = transcript
+            self.actions = actions
+        }
+
         func matches(_ query: String) -> Bool {
-            title.localizedStandardContains(query) || transcript.localizedStandardContains(query)
-                || actions.contains { $0.title.localizedStandardContains(query) }
+            let terms = Archive.searchTerms(in: query)
+            guard !terms.isEmpty else { return true }
+            return terms.allSatisfy(containsTerm)
+        }
+
+        private func containsTerm(_ term: String) -> Bool {
+            if title.localizedStandardContains(term)
+                || summary.localizedStandardContains(term)
+                || transcript.localizedStandardContains(term) {
+                return true
+            }
+            return actions.contains { action in
+                action.searchableFields.contains { $0.localizedStandardContains(term) }
+            }
         }
     }
 
     let id = UUID()
     let name: String
     let entries: [Entry]
+
+    static func searchTerms(in query: String) -> [String] {
+        var seen = Set<String>()
+        var terms: [String] = []
+        for part in query.split(whereSeparator: \.isWhitespace) {
+            let term = String(part)
+            let key = term.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            if seen.insert(key).inserted {
+                terms.append(term)
+            }
+        }
+        return terms
+    }
+
+    static func highlightRanges(in text: String, query: String, limit: Int = 500) -> [Range<String.Index>] {
+        let terms = searchTerms(in: query).sorted { $0.count > $1.count }
+        guard !text.isEmpty, !terms.isEmpty, limit > 0 else { return [] }
+        var rawRanges: [Range<String.Index>] = []
+        for term in terms {
+            var cursor = text.startIndex
+            while cursor < text.endIndex, rawRanges.count < limit {
+                guard let range = text[cursor...].localizedStandardRange(of: term), !range.isEmpty else {
+                    break
+                }
+                rawRanges.append(range)
+                cursor = range.upperBound
+            }
+            if rawRanges.count >= limit { break }
+        }
+        guard !rawRanges.isEmpty else { return [] }
+        rawRanges.sort { lhs, rhs in
+            if lhs.lowerBound != rhs.lowerBound { return lhs.lowerBound < rhs.lowerBound }
+            return lhs.upperBound > rhs.upperBound
+        }
+        var merged: [Range<String.Index>] = []
+        for range in rawRanges {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                if range.upperBound > last.upperBound {
+                    merged[merged.count - 1] = last.lowerBound..<range.upperBound
+                }
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+
+    private static func safeSummary(for session: MeekerSession, transcript: String) -> String {
+        let primary = session.shareableSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ideas = session.ideasSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeIdeas = session.captureAnswers?.values.contains(ideas) == true ? "" : ideas
+        let candidate = primary.isEmpty ? safeIdeas : primary
+        let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        return candidate == trimmedTranscript ? "" : candidate
+    }
+
+    private static func scheduleLabel(for item: ActionItem) -> String? {
+        if item.kind == .calendarEvent {
+            guard let start = item.start?.trimmingCharacters(in: .whitespacesAndNewlines), !start.isEmpty else {
+                return nil
+            }
+            if let label = item.formattedScheduleLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                return label
+            }
+            return start
+        }
+        if let label = item.formattedScheduleLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        if let due = item.dueDate?.trimmingCharacters(in: .whitespacesAndNewlines), !due.isEmpty {
+            return "Due \(due)"
+        }
+        return nil
+    }
+
+    private static func normalizedTags(for item: ActionItem) -> [String] {
+        var seen = Set<String>()
+        var tags: [String] = []
+        for raw in item.tags ?? [] {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, seen.insert(clean.lowercased()).inserted else { continue }
+            tags.append(clean)
+        }
+        return tags
+    }
+
+    private static func researchAnswer(for item: ActionItem) -> String? {
+        if let detailed = item.detailedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !detailed.isEmpty {
+            return detailed
+        }
+        if let condensed = item.condensedAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !condensed.isEmpty {
+            return condensed
+        }
+        return nil
+    }
 
     init(url: URL) throws {
         let snapshot = try ArchiveFile.read(url)
@@ -46,16 +205,33 @@ struct Archive: Sendable {
             byOwner[item.sessionId, default: []].append(index)
             byID[item.id, default: []].append(index)
         }
-        // A repeated action with a long title should not turn each search
+        // A repeated action with large fields should not turn each search
         // into a scan of many times the total input size.
-        var titleBytes = ArchiveFile.maximumBytes
+        var actionBytes = ArchiveFile.maximumBytes
         func actions(_ indices: Set<Int>) throws -> [Entry.Action] {
             try indices.sorted().map { index in
                 let item = backup.actionItems[index]
-                titleBytes -= item.title.utf8.count
-                guard titleBytes >= 0 else { throw ArchiveFile.Issue.tooManyLinks }
-                return Entry.Action(id: index, title: item.title, symbol: item.kind.iconName,
-                                    status: item.status.rawValue.capitalized)
+                let notes = item.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                let schedule = Self.scheduleLabel(for: item)
+                let tags = Self.normalizedTags(for: item)
+                let answer = Self.researchAnswer(for: item)
+                let cost = item.title.utf8.count
+                    + notes.utf8.count
+                    + (schedule?.utf8.count ?? 0)
+                    + tags.reduce(0) { $0 + $1.utf8.count }
+                    + (answer?.utf8.count ?? 0)
+                actionBytes -= cost
+                guard actionBytes >= 0 else { throw ArchiveFile.Issue.tooManyLinks }
+                return Entry.Action(
+                    id: index,
+                    title: item.title,
+                    symbol: item.kind.iconName,
+                    status: item.status.rawValue.capitalized,
+                    notes: notes,
+                    scheduleLabel: schedule,
+                    tags: tags,
+                    answer: answer
+                )
             }
         }
         // Repeated legacy IDs can multiply a small input into millions of
@@ -75,10 +251,17 @@ struct Archive: Sendable {
                 links.formUnion(try charged(byID[id] ?? []))
             }
             let text = session.memoryTranscript
-            guard !text.isEmpty || !links.isEmpty else { continue }
+            let summary = Self.safeSummary(for: session, transcript: text)
+            guard !text.isEmpty || !summary.isEmpty || !links.isEmpty else { continue }
             unlinked.subtract(links)
-            rows.append(Entry(id: index, title: session.title.isEmpty ? "Untitled conversation" : session.title,
-                              date: DateFormatting.parseISO(session.updatedAt), transcript: text, actions: try actions(links)))
+            rows.append(Entry(
+                id: index,
+                title: session.title.isEmpty ? "Untitled conversation" : session.title,
+                date: DateFormatting.parseISO(session.updatedAt) ?? session.captureDate,
+                summary: summary,
+                transcript: text,
+                actions: try actions(links)
+            ))
         }
         rows.sort { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
         if !unlinked.isEmpty {
@@ -97,7 +280,7 @@ struct Archive: Sendable {
 /// Only visible sidebar rows need to allocate strings for an excerpt.
 struct ArchiveMatch: Sendable {
     enum Source: Sendable {
-        case title, note, action
+        case title, summary, note, action
     }
 
     let source: Source
@@ -106,6 +289,12 @@ struct ArchiveMatch: Sendable {
 
     init?(_ query: String, in text: String, source: Source) {
         guard let range = text.localizedStandardRange(of: query) else { return nil }
+        self.text = text
+        self.range = range
+        self.source = source
+    }
+
+    init(text: String, range: Range<String.Index>, source: Source) {
         self.text = text
         self.range = range
         self.source = source
@@ -142,26 +331,75 @@ private actor ArchiveSearch {
     }
 
     func find(_ query: String, in archive: Archive) -> Page? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let terms = Archive.searchTerms(in: trimmed)
+        guard !terms.isEmpty else { return Page(entries: archive.entries) }
         var page = Page()
         for entry in archive.entries {
             if Task.isCancelled { return nil }
-            var match = ArchiveMatch(query, in: entry.title, source: .title)
-                ?? ArchiveMatch(query, in: entry.transcript, source: .note)
-            if match == nil {
-                for action in entry.actions {
-                    if Task.isCancelled { return nil }
-                    if let hit = ArchiveMatch(query, in: action.title, source: .action) {
-                        match = hit
-                        break
+            guard let match = matchEntry(entry, query: trimmed, terms: terms) else {
+                if Task.isCancelled { return nil }
+                continue
+            }
+            page.entries.append(entry)
+            page.matches[entry.id] = match
+        }
+        return page
+    }
+
+    private func matchEntry(_ entry: Archive.Entry, query: String, terms: [String]) -> ArchiveMatch? {
+        var matchedTerms = Array(repeating: false, count: terms.count)
+        var unmatched = terms.count
+        var best: (score: Int, priority: Int, match: ArchiveMatch)?
+        let targetExactScore = terms.count == 1 ? 1 : terms.count + 1
+
+        func consider(_ text: String, source: ArchiveMatch.Source, priority: Int) -> Bool {
+            guard !text.isEmpty else { return false }
+            if terms.count > 1, let exactRange = text.localizedStandardRange(of: query) {
+                unmatched = 0
+                for idx in matchedTerms.indices { matchedTerms[idx] = true }
+                let candidate = ArchiveMatch(text: text, range: exactRange, source: source)
+                if best == nil || targetExactScore > best!.score
+                    || (targetExactScore == best!.score && priority < best!.priority) {
+                    best = (targetExactScore, priority, candidate)
+                }
+                return best!.score == targetExactScore
+            }
+
+            var fieldHits = 0
+            var earliest: Range<String.Index>?
+            for (index, term) in terms.enumerated() {
+                if let range = text.localizedStandardRange(of: term) {
+                    fieldHits += 1
+                    if !matchedTerms[index] {
+                        matchedTerms[index] = true
+                        unmatched -= 1
+                    }
+                    if earliest == nil || range.lowerBound < earliest!.lowerBound {
+                        earliest = range
                     }
                 }
             }
-            if let match {
-                page.entries.append(entry)
-                page.matches[entry.id] = match
+            if fieldHits > 0, let earliest {
+                let candidate = ArchiveMatch(text: text, range: earliest, source: source)
+                if best == nil || fieldHits > best!.score
+                    || (fieldHits == best!.score && priority < best!.priority) {
+                    best = (fieldHits, priority, candidate)
+                }
+            }
+            return unmatched == 0 && (best?.score ?? 0) >= targetExactScore
+        }
+
+        if consider(entry.title, source: .title, priority: 0) { return best?.match }
+        if consider(entry.summary, source: .summary, priority: 1) { return best?.match }
+        if consider(entry.transcript, source: .note, priority: 2) { return best?.match }
+        for action in entry.actions {
+            if Task.isCancelled { return nil }
+            for field in action.searchableFields {
+                if consider(field, source: .action, priority: 3) { return best?.match }
             }
         }
-        return page
+        return unmatched == 0 ? best?.match : nil
     }
 }
 

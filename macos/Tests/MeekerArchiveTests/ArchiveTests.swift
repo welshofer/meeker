@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MeekerCore
+import SwiftUI
 import Testing
 @testable import MeekerArchive
 
@@ -84,8 +85,37 @@ struct ArchiveTests {
         let pipe = root.appendingPathComponent("pipe.json")
         try #require(mkfifo(pipe.path, 0o600) == 0)
         let remote = try #require(URL(string: "file://other.invalid/test.json"))
-        for item in [alias, directory, pipe, remote] {
+        let missing = root.appendingPathComponent("missing.json")
+        #expect(throws: ArchiveFile.Issue.symlinkNotAllowed) { try ArchiveFile.read(alias) }
+        do {
+            _ = try ArchiveFile.read(missing)
+            Issue.record("Expected missing file to throw fileReadNoSuchFile")
+        } catch let error as CocoaError {
+            #expect(error.code == .fileReadNoSuchFile)
+        }
+        for item in [directory, pipe, remote] {
             #expect(throws: CocoaError.self) { try ArchiveFile.read(item) }
+        }
+        if let permissionError = ArchiveFile.openError(for: EACCES) as? CocoaError {
+            #expect(permissionError.code == .fileReadNoPermission)
+        } else {
+            Issue.record("Expected EACCES to map to CocoaError(.fileReadNoPermission)")
+        }
+        if let permError = ArchiveFile.openError(for: EPERM) as? CocoaError {
+            #expect(permError.code == .fileReadNoPermission)
+        } else {
+            Issue.record("Expected EPERM to map to CocoaError(.fileReadNoPermission)")
+        }
+        if let missingError = ArchiveFile.openError(for: ENOENT) as? CocoaError {
+            #expect(missingError.code == .fileReadNoSuchFile)
+        } else {
+            Issue.record("Expected ENOENT to map to CocoaError(.fileReadNoSuchFile)")
+        }
+        #expect((ArchiveFile.openError(for: ELOOP) as? ArchiveFile.Issue) == .symlinkNotAllowed)
+        if let posix = ArchiveFile.openError(for: EIO) as? POSIXError {
+            #expect(posix.code == .EIO)
+        } else {
+            Issue.record("Expected other errno to map to POSIXError")
         }
         #expect(try ArchiveFile.read(valid) == bytes)
         let file = try FileHandle(forWritingTo: valid)
@@ -238,5 +268,181 @@ struct ArchiveTests {
         #expect(part.prefix.first == "…" && part.prefix.count == 25)
         #expect(part.match == String(repeating: "🌱", count: 44))
         #expect(part.suffix == "…")
+    }
+
+    @MainActor @Test func multiWordSearchSurfacesSummaryActionMetadataAndCaptureDateFallback() async throws {
+        let passportSession = MeekerSession(
+            id: "trip",
+            title: "Travel prep",
+            rawText: "Superseded raw text",
+            correctedText: "Remind me to renew my passport by tomorrow morning.",
+            liveSummary: "Passport renewal checklist before departure.",
+            actionItemIds: ["rem_1", "evt_1", "res_1", "res_2", "hidden_1"],
+            createdAt: "2026-08-14T15:30:00Z",
+            updatedAt: "not-a-valid-date"
+        )
+        let ideasOnly = MeekerSession(
+            id: "ideas",
+            title: "Coffee notes",
+            rawText: "Try light roast beans from Tokyo.",
+            liveSummary: "",
+            ideasSummary: "Explore Tokyo pour-over roasters",
+            createdAt: "2026-08-10T10:00:00Z",
+            updatedAt: "2026-08-10T10:00:00Z"
+        )
+        let duplicateSummary = MeekerSession(
+            id: "dup",
+            title: "Quick thought",
+            rawText: "Pick up oat milk",
+            liveSummary: "Pick up oat milk",
+            updatedAt: "2026-08-09T10:00:00Z"
+        )
+        let items = [
+            ActionItem(
+                id: "rem_1",
+                sessionId: "trip",
+                kind: .task,
+                title: "Renew passport",
+                notes: "Bring two biometric photos",
+                status: .pending,
+                dueDate: "2026-08-15",
+                tags: ["#Travel", "urgent", "travel"]
+            ),
+            ActionItem(
+                id: "evt_1",
+                sessionId: "trip",
+                kind: .calendarEvent,
+                title: "Embassy appointment",
+                status: .scheduled,
+                start: "2026-08-15",
+                allDay: true
+            ),
+            ActionItem(
+                id: "res_1",
+                sessionId: "trip",
+                kind: .searchQuery,
+                title: "Embassy processing times",
+                status: .completed,
+                condensedAnswer: "Short answer",
+                detailedAnswer: "Expedited processing takes 2-3 business days with proof of travel."
+            ),
+            ActionItem(
+                id: "res_2",
+                sessionId: "trip",
+                kind: .searchQuery,
+                title: "Passport photo specs",
+                status: .completed,
+                condensedAnswer: "2x2 inches on plain white background."
+            ),
+            ActionItem(
+                id: "hidden_1",
+                sessionId: "trip",
+                kind: .searchQuery,
+                title: "Dismissed research",
+                notes: "Secret dismissed note",
+                status: .dismissed,
+                detailedAnswer: "Secret dismissed answer"
+            )
+        ]
+
+        let bytes = try MeekerBackupCodec.encode(
+            sessions: [passportSession, ideasOnly, duplicateSummary],
+            actionItems: items,
+            preferences: .init()
+        )
+        let url = try fixture(bytes)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let archive = try Archive(url: url)
+        let trip = try #require(archive.entries.first { $0.title == "Travel prep" })
+        #expect(trip.date == DateFormatting.parseISO("2026-08-14T15:30:00Z"))
+        #expect(trip.summary == "Passport renewal checklist before departure.")
+        #expect(trip.actions.count == 4)
+
+        let reminder = try #require(trip.actions.first { $0.title == "Renew passport" })
+        #expect(reminder.notes == "Bring two biometric photos")
+        #expect(reminder.scheduleLabel == "Due 2026-08-15")
+        #expect(reminder.tags == ["Travel", "urgent"])
+
+        let event = try #require(trip.actions.first { $0.title == "Embassy appointment" })
+        #expect(event.scheduleLabel == "2026-08-15 · All day")
+
+        let detailedResearch = try #require(trip.actions.first { $0.title == "Embassy processing times" })
+        #expect(detailedResearch.answer == "Expedited processing takes 2-3 business days with proof of travel.")
+
+        let condensedResearch = try #require(trip.actions.first { $0.title == "Passport photo specs" })
+        #expect(condensedResearch.answer == "2x2 inches on plain white background.")
+
+        let ideasEntry = try #require(archive.entries.first { $0.title == "Coffee notes" })
+        #expect(ideasEntry.summary == "Explore Tokyo pour-over roasters")
+
+        let dupEntry = try #require(archive.entries.first { $0.title == "Quick thought" })
+        #expect(dupEntry.summary.isEmpty)
+
+        // Multi-word AND search across non-adjacent words and fields.
+        #expect(archive.matching("passport tomorrow").map(\.title) == ["Travel prep"])
+        #expect(archive.matching("passport biometric").map(\.title) == ["Travel prep"])
+        #expect(archive.matching("checklist #travel").map(\.title) == ["Travel prep"])
+        #expect(archive.matching("expedited 2026-08-15").map(\.title) == ["Travel prep"])
+        #expect(archive.matching("roasters tokyo").map(\.title) == ["Coffee notes"])
+        #expect(archive.matching("passport roasters").isEmpty)
+        #expect(archive.matching("Superseded").isEmpty)
+        #expect(archive.matching("Secret").isEmpty)
+
+        let reader = ArchiveReader()
+        await reader.open(url).value
+        defer { reader.close() }
+
+        reader.search = "passport tomorrow"
+        await reader.searchTask?.value
+        #expect(reader.results.map(\.title) == ["Travel prep"])
+        let noteHit = try #require(reader.match(for: trip))
+        #expect(noteHit.source == .note)
+        #expect(noteHit.excerpt.match.lowercased() == "passport")
+
+        reader.search = "checklist departure"
+        await reader.searchTask?.value
+        #expect(reader.results.map(\.title) == ["Travel prep"])
+        #expect(reader.match(for: trip)?.source == .summary)
+
+        reader.search = "biometric expedited"
+        await reader.searchTask?.value
+        #expect(reader.results.map(\.title) == ["Travel prep"])
+        #expect(reader.match(for: trip)?.source == .action)
+    }
+
+    @Test func rawBackupStillExcludesCachedCaptureAnswersFromSummary() throws {
+        var legacy = MeekerSession(
+            id: "legacy",
+            title: "Recall session",
+            rawText: "Where did I put my keys?",
+            liveSummary: "Cached recall reply",
+            ideasSummary: "Cached recall reply"
+        )
+        legacy.composerDraft = "Unsent draft"
+        legacy.captureAnswers = ["q": "Cached recall reply"]
+        let doc = MeekerBackupDocument(sessions: [legacy], actionItems: [], preferences: .init())
+        let url = try fixture(JSONEncoder().encode(doc))
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let archive = try Archive(url: url)
+        let entry = try #require(archive.entries.first)
+        #expect(entry.summary.isEmpty)
+        #expect(archive.matching("Cached").isEmpty)
+        #expect(archive.matching("Unsent").isEmpty)
+    }
+
+    @Test func transcriptHighlightingMatchesMultipleTermsAndMergesOverlaps() {
+        let text = "Remind me to renew my Café passport by tomorrow for passport control."
+        let ranges = Archive.highlightRanges(in: text, query: "cafe pass passport tomorrow")
+        let fragments = ranges.map { String(text[$0]) }
+        #expect(fragments == ["Café", "passport", "tomorrow", "passport"])
+        #expect(Archive.highlightRanges(in: text, query: "   \n ").isEmpty)
+
+        let attributed = TranscriptHighlighting.attributed(text, query: "cafe pass passport tomorrow", highlightColor: .yellow)
+        let highlightedRuns = attributed.runs.compactMap { run -> String? in
+            run.backgroundColor == .yellow ? String(attributed[run.range].characters) : nil
+        }
+        #expect(highlightedRuns == ["Café", "passport", "tomorrow", "passport"])
     }
 }

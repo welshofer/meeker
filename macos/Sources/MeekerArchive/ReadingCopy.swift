@@ -59,7 +59,7 @@ private actor NoteTypesetter {
         ])
     }
 
-    private func drawPageHeaderAndFooter(_ pdf: CGContext, page: Int) {
+    private func drawPageHeaderAndFooter(_ pdf: CGContext, page: Int, totalPages: Int) {
         func label(_ value: String, x: CGFloat, y: CGFloat, color: CGColor) {
             let line = CTLineCreateWithAttributedString(text(value, "HelveticaNeue-Bold", 10, color))
             pdf.textPosition = CGPoint(x: x, y: y)
@@ -78,7 +78,12 @@ private actor NoteTypesetter {
             pdf.fill(CGRect(x: 54, y: y, width: 504, height: 0.7))
         }
         label("Meeker Archive", x: 54, y: 39, color: muted)
-        label("Page \(page)", x: 504, y: 39, color: muted)
+        let footerLine = CTLineCreateWithAttributedString(
+            text("Page \(page) of \(totalPages)", "HelveticaNeue-Bold", 10, muted)
+        )
+        let footerWidth = CGFloat(CTLineGetTypographicBounds(footerLine, nil, nil, nil))
+        pdf.textPosition = CGPoint(x: 558 - footerWidth, y: 39)
+        CTLineDraw(footerLine, pdf)
     }
 
     func render(_ entry: Archive.Entry) throws -> ReadingCopy {
@@ -116,15 +121,11 @@ private actor NoteTypesetter {
         try Task.checkCancellation()
         let layout = CTFramesetterCreateWithAttributedString(body)
         let column = CGPath(rect: CGRect(x: 54, y: 80, width: 504, height: 618), transform: nil)
-        var page = CGRect(x: 0, y: 0, width: 612, height: 792)
-        let data = NSMutableData()
-        guard let sink = CGDataConsumer(data: data),
-              let pdf = CGContext(consumer: sink, mediaBox: &page, nil) else { throw ReadingCopy.Issue.layout }
         var start = 0
-        var pages = 0
+        var frames: [CTFrame] = []
         while start < body.length {
             try Task.checkCancellation()
-            guard pages < 120, data.length <= 16 * 1024 * 1024 else { throw ReadingCopy.Issue.tooLarge }
+            guard frames.count < 120 else { throw ReadingCopy.Issue.tooLarge }
             func frame(length: Int) -> CTFrame {
                 CTFramesetterCreateFrame(layout, CFRange(location: start, length: length), column, nil)
             }
@@ -137,23 +138,33 @@ private actor NoteTypesetter {
                 visible = CTFrameGetVisibleStringRange(content)
             }
             guard visible.location == start, visible.length > 0 else { throw ReadingCopy.Issue.layout }
-            pages += 1
+            frames.append(content)
+            start += visible.length
+        }
+        let totalPages = frames.count
+        guard totalPages > 0 else { throw ReadingCopy.Issue.layout }
+        var page = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let data = NSMutableData()
+        guard let sink = CGDataConsumer(data: data),
+              let pdf = CGContext(consumer: sink, mediaBox: &page, nil) else { throw ReadingCopy.Issue.layout }
+        for (index, content) in frames.enumerated() {
+            try Task.checkCancellation()
+            guard data.length <= 16 * 1024 * 1024 else { throw ReadingCopy.Issue.tooLarge }
             pdf.beginPDFPage(nil)
             pdf.textMatrix = .identity
-            drawPageHeaderAndFooter(pdf, page: pages)
+            drawPageHeaderAndFooter(pdf, page: index + 1, totalPages: totalPages)
             CTFrameDraw(content, pdf)
             pdf.endPDFPage()
-            start += visible.length
         }
         pdf.closePDF()
         try Task.checkCancellation()
         guard data.length <= 16 * 1024 * 1024 else { throw ReadingCopy.Issue.tooLarge }
         let result = data as Data
-        guard pages > 0, let source = CGDataProvider(data: result as CFData),
-              CGPDFDocument(source)?.numberOfPages == pages else {
+        guard let source = CGDataProvider(data: result as CFData),
+              CGPDFDocument(source)?.numberOfPages == totalPages else {
             throw ReadingCopy.Issue.layout
         }
-        return ReadingCopy(data: result, pageCount: pages)
+        return ReadingCopy(data: result, pageCount: totalPages)
     }
 }
 

@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-swift build --jobs 4 --product MeekerArchive
-bin="$(swift build --show-bin-path)"
+swift build -c release --jobs 4 --product MeekerArchive
+bin="$(swift build -c release --show-bin-path)"
 contents=".build/Meeker Archive.app/Contents"
 icons=".build/Meeker.iconset"
 mkdir -p "$contents/MacOS" "$contents/Resources" "$icons"

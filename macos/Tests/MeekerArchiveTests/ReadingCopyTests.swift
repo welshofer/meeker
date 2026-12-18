@@ -30,9 +30,12 @@ struct ReadingCopyTests {
         #expect(document.pageCount == 1)
         #expect(page.bounds(for: .mediaBox) == CGRect(x: 0, y: 0, width: 612, height: 792))
         let text = try #require(page.string)
-        for included in ["Our walk", "Café on the hill", "Completed", "Pack a bag", "Page 1"] {
+        for included in ["Our walk", "Café on the hill", "Completed", "Pack a bag", "Page 1", "Page 1 of 1"] {
             #expect(text.contains(included))
         }
+        let footerMatches = document.findString("Page 1 of 1", withOptions: [])
+        let footerBounds = try #require(footerMatches.first?.bounds(for: page))
+        #expect(abs(footerBounds.maxX - 558) < 2.5)
         for excluded in ["Replaced", "Unsent", "Cached", "Hidden", "Other note", "Private", file.lastPathComponent] {
             #expect(!text.contains(excluded))
         }
@@ -66,8 +69,13 @@ struct ReadingCopyTests {
         #expect(doc.pageCount == copy.pageCount)
         var transcript: [String] = []
         for index in 0..<doc.pageCount {
-            let text = try #require(doc.page(at: index)?.string)
-            #expect(text.contains("Page \(index + 1)"))
+            let page = try #require(doc.page(at: index))
+            let text = try #require(page.string)
+            let expectedFooter = "Page \(index + 1) of \(copy.pageCount)"
+            #expect(text.contains(expectedFooter))
+            let footerMatches = doc.findString(expectedFooter, withOptions: [])
+            let bounds = try #require(footerMatches.first { $0.pages.contains(page) }?.bounds(for: page))
+            #expect(abs(bounds.maxX - 558) < 2.5)
             transcript += text.components(separatedBy: .newlines).filter { $0.hasPrefix("Row ") }
         }
         #expect(transcript == rows)
