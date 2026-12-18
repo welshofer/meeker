@@ -73,7 +73,7 @@ public enum WeeklyDigestBuilder {
         }
 
         let openTasks = visibleItems
-            .filter { $0.kind == .task && $0.status != .completed }
+            .filter { $0.kind == .task && $0.status == .created }
             .sorted { lhs, rhs in
                 if (lhs.pinned ?? false) != (rhs.pinned ?? false) { return lhs.pinned == true }
                 if lhs.effectivePriority != rhs.effectivePriority { return lhs.effectivePriority > rhs.effectivePriority }
@@ -82,12 +82,9 @@ public enum WeeklyDigestBuilder {
 
         let upcomingEvents = visibleItems
             .filter { item in
-                guard item.kind == .calendarEvent else { return false }
-                guard let startStr = item.start else { return true }
-                if let parsed = DateFormatting.parseISO(startStr) {
-                    return parsed >= windowStart
-                }
-                return String(startStr.prefix(10)) >= startYMD
+                guard item.kind == .calendarEvent, item.status == .scheduled,
+                      let start = item.start.flatMap(DateFormatting.parseISO) else { return false }
+                return start >= windowStart
             }
             .sorted { ($0.start ?? "9999") < ($1.start ?? "9999") }
 
