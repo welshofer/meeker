@@ -83,6 +83,54 @@ const DEFAULT_LIVE_LANGUAGE = "en-US";
 const MAX_AUDIO_CHUNK_BYTES = 192_000; // ~6 seconds of 16kHz mono PCM16
 const MAX_VIDEO_FRAME_BYTES = 512_000; // 512 KB JPEG cap per camera frame
 const MAX_SESSION_MS = 28 * 60_000;    // Stay safely below 30-min Live connection window
+const LIVE_WS_HEARTBEAT_MS = 30_000;   // Ping/pong interval to reap half-open mobile sockets
+const LIVE_WS_SOFT_BACKPRESSURE_BYTES = 1 * 1024 * 1024; // Drop non-critical PCM audio above 1 MiB
+const LIVE_WS_HARD_BACKPRESSURE_BYTES = 4 * 1024 * 1024; // Close stalled clients above 4 MiB
+const LIVE_WS_MAX_CONCURRENT_PER_USER = 4;
+
+const activeLiveConnectionsByUser = new Map<string, number>();
+
+function acquireUserLiveSlot(userId: string, maxPerUser = LIVE_WS_MAX_CONCURRENT_PER_USER): boolean {
+  const current = activeLiveConnectionsByUser.get(userId) ?? 0;
+  if (current >= maxPerUser) return false;
+  activeLiveConnectionsByUser.set(userId, current + 1);
+  return true;
+}
+
+function releaseUserLiveSlot(userId: string): void {
+  const current = activeLiveConnectionsByUser.get(userId) ?? 0;
+  if (current <= 1) {
+    activeLiveConnectionsByUser.delete(userId);
+  } else {
+    activeLiveConnectionsByUser.set(userId, current - 1);
+  }
+}
+
+export function getActiveLiveConnectionCount(userId: string): number {
+  return activeLiveConnectionsByUser.get(userId) ?? 0;
+}
+
+export type LiveBackpressureDecision = "send" | "drop_audio" | "close_stalled";
+
+export function evaluateLiveBackpressure(
+  bufferedAmount: number,
+  payloadType: unknown,
+  thresholds: { softBytes?: number; hardBytes?: number } = {},
+): LiveBackpressureDecision {
+  const softBytes = thresholds.softBytes ?? LIVE_WS_SOFT_BACKPRESSURE_BYTES;
+  const hardBytes = thresholds.hardBytes ?? LIVE_WS_HARD_BACKPRESSURE_BYTES;
+  if (bufferedAmount >= hardBytes) return "close_stalled";
+  if (payloadType === "audio" && bufferedAmount >= softBytes) return "drop_audio";
+  return "send";
+}
+
+export interface LiveCompanionWebSocketOptions {
+  heartbeatMs?: number;
+  softBackpressureBytes?: number;
+  hardBackpressureBytes?: number;
+  maxConcurrentPerUser?: number;
+  verifyAuth?: typeof verifyAuthHeaders;
+}
 
 export function normalizeVoiceName(raw?: string | null): string {
   const trimmed = String(raw || "").trim();
@@ -3102,7 +3150,17 @@ export function attachLiveCompanionWebSocket(
   server: HttpServer,
   store: DataStore,
   createClient = createLiveGenAIClient,
+  options: LiveCompanionWebSocketOptions = {},
 ): WebSocketServer {
+  const heartbeatMs = Math.max(20, options.heartbeatMs ?? LIVE_WS_HEARTBEAT_MS);
+  const softBackpressureBytes = Math.max(1024, options.softBackpressureBytes ?? LIVE_WS_SOFT_BACKPRESSURE_BYTES);
+  const hardBackpressureBytes = Math.max(
+    softBackpressureBytes,
+    options.hardBackpressureBytes ?? LIVE_WS_HARD_BACKPRESSURE_BYTES,
+  );
+  const maxConcurrentPerUser = Math.max(1, options.maxConcurrentPerUser ?? LIVE_WS_MAX_CONCURRENT_PER_USER);
+  const verifyAuth = options.verifyAuth ?? verifyAuthHeaders;
+
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
 
   server.on("upgrade", (req: IncomingMessage, socket, head) => {
@@ -3112,626 +3170,810 @@ export function attachLiveCompanionWebSocket(
       return;
     }
 
-    void verifyAuthHeaders(req.headers).then(auth => {
+    void verifyAuth(req.headers).then(auth => {
+      if (socket.destroyed) return;
       if (!auth.ok) {
         console.warn(`[live-companion] WS upgrade ${auth.status} rejected: ${auth.error}`);
         socket.write(`HTTP/1.1 ${auth.status} Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${auth.error}`);
         socket.destroy();
         return;
       }
-      wss.handleUpgrade(req, socket, head, ws => {
-        wss.emit("connection", ws, req, auth);
-      });
+      if (!acquireUserLiveSlot(auth.userId, maxConcurrentPerUser)) {
+        console.warn(
+          `[live-companion] WS upgrade 429 rejected for ${auth.userId}: concurrent session limit (${maxConcurrentPerUser}) reached`,
+        );
+        socket.write(
+          "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nToo many concurrent Live Companion sessions.",
+        );
+        socket.destroy();
+        return;
+      }
+
+      let slotReleased = false;
+      const releaseSlot = () => {
+        if (slotReleased) return;
+        slotReleased = true;
+        releaseUserLiveSlot(auth.userId);
+      };
+      socket.once("close", releaseSlot);
+
+      try {
+        wss.handleUpgrade(req, socket, head, ws => {
+          wss.emit("connection", ws, req, auth, releaseSlot);
+        });
+      } catch {
+        releaseSlot();
+        try { socket.destroy(); } catch {}
+      }
     }).catch(() => {
-      socket.write("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\nAuth check failed");
-      socket.destroy();
+      if (!socket.destroyed) {
+        socket.write("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\nAuth check failed");
+        socket.destroy();
+      }
     });
   });
 
-  wss.on("connection", (ws: WebSocket, req: IncomingMessage, auth: { userId: string; googleAccessToken?: string }) => {
-    const publicBaseUrl = resolvePublicBaseUrl(req.headers);
-    const sessionId = `sess_live_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
-    let liveSession: Session | null = null;
-    let sentReady = false;
-    let isClosing = false;
-    let stopping = false;
-    let currentCameraEnabled = false;
-    const touchedActionIds = new Set<string>();
-    const pendingDeviceTools = new Map<
-      string,
-      {
-        resolve: (value: Record<string, unknown>) => void;
-        reject: (err: Error) => void;
-        timer: NodeJS.Timeout;
+  wss.on(
+    "connection",
+    (
+      ws: WebSocket,
+      req: IncomingMessage,
+      auth: { userId: string; googleAccessToken?: string },
+      passedReleaseSlot?: () => void,
+    ) => {
+      let releaseSlot: () => void;
+      if (typeof passedReleaseSlot === "function") {
+        releaseSlot = passedReleaseSlot;
+      } else {
+        const acquired = acquireUserLiveSlot(auth.userId, maxConcurrentPerUser);
+        let released = !acquired;
+        releaseSlot = () => {
+          if (released) return;
+          released = true;
+          releaseUserLiveSlot(auth.userId);
+        };
+        if (!acquired) {
+          try { ws.close(1008, "Too many concurrent Live Companion sessions"); } catch {}
+          return;
+        }
       }
-    >();
 
-    const emitToClient = (payload: Record<string, unknown>) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(payload));
-      }
-    };
+      const publicBaseUrl = resolvePublicBaseUrl(req.headers);
+      const sessionId = `sess_live_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+      let liveSession: Session | null = null;
+      let startingUpstream = false;
+      let sentReady = false;
+      let isClosing = false;
+      let cleanedUp = false;
+      let stopping = false;
+      let stopCloseTimer: NodeJS.Timeout | null = null;
+      let isAlive = true;
+      let droppedAudioFrames = 0;
+      let currentCameraEnabled = false;
+      const touchedActionIds = new Set<string>();
+      const pendingDeviceTools = new Map<
+        string,
+        {
+          resolve: (value: Record<string, unknown>) => void;
+          reject: (err: Error) => void;
+          timer: NodeJS.Timeout;
+        }
+      >();
 
-    const invokeDeviceTool = (tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
-      if (isClosing || ws.readyState !== WebSocket.OPEN) {
-        return Promise.reject(new Error("iPhone session is closed."));
-      }
-      const requestId = `dev_${crypto.randomUUID().slice(0, 10)}`;
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingDeviceTools.delete(requestId);
-          reject(new Error(`Timed out waiting for iPhone to execute ${tool}.`));
-        }, 8_000);
-        pendingDeviceTools.set(requestId, { resolve, reject, timer });
-        emitToClient({
-          type: "device_tool_request",
-          requestId,
-          tool,
-          args,
+      const emitToClient = (payload: Record<string, unknown>) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const buffered = ws.bufferedAmount;
+        const decision = evaluateLiveBackpressure(buffered, payload.type, {
+          softBytes: softBackpressureBytes,
+          hardBytes: hardBackpressureBytes,
         });
-      });
-    };
-
-    const transcript = new LiveTranscript(store, auth.userId, sessionId, touchedActionIds, emitToClient);
-
-    // A socket error often precedes its close event. Whichever fires first must save.
-    const cleanup = async () => {
-      if (isClosing) return;
-      isClosing = true;
-      clearTimeout(maxDurationTimer);
-      for (const [, pending] of pendingDeviceTools) {
-        clearTimeout(pending.timer);
-        pending.reject(new Error("Live session closed."));
-      }
-      pendingDeviceTools.clear();
-      try { liveSession?.close(); } catch {}
-      liveSession = null;
-      try {
-        const saved = await transcript.finish();
-        if (!saved) return;
-        emitUserSyncEvent(auth.userId, { type: "session_upsert", session: saved });
-        emitToClient({ type: "session_saved", session: saved });
-        if (saved.rawText) {
-          // The session and searchable mirror are already committed. Semantic indexing can follow.
-          void ingestTranscriptToMemoryBank({
-            userId: auth.userId, sessionId, text: saved.rawText, timestamp: saved.updatedAt, mirror: false,
-          }).catch(() => console.warn("[live-companion] Memory Bank indexing failed."));
-        }
-      } catch {
-        console.warn("[live-companion] Final transcript could not be saved.");
-        emitToClient({ type: "session_save_failed" });
-      }
-    };
-
-    const maxDurationTimer = setTimeout(() => {
-      emitToClient({ type: "error", message: "Live session reached maximum 28-minute limit. Reconnect anytime." });
-      void cleanup().then(() => ws.close(1000, "Session time limit"));
-    }, MAX_SESSION_MS);
-
-    const failSetup = (err: unknown) => {
-      if (isClosing || stopping) return;
-      console.warn("[live-companion] Setup failed:", err instanceof Error ? err.message : String(err));
-      emitToClient({ type: "error", message: "Talk live couldn’t connect. Please try again in a moment." });
-      void cleanup().then(() => {
-        // After ready, iOS treats an error as a status update and waits for closed.
-        if (sentReady) emitToClient({ type: "closed", code: 1011, reason: "Live session closed" });
-      });
-    };
-
-    const startUpstreamSession = async (startOpts: {
-      voiceName?: string;
-      thinkingLevel?: string;
-      timeZone?: string;
-      cameraEnabled?: boolean;
-      deviceCalendarEvents?: unknown;
-      deviceCalendarNames?: unknown;
-      deviceReminders?: unknown;
-      deviceReminderLists?: unknown;
-      defaultReminderListName?: string;
-    }) => {
-      if (liveSession) return;
-      const nowMs = Date.now();
-      const calMinISO = new Date(nowMs - 24 * 3_600_000).toISOString();
-      const calMaxISO = new Date(nowMs + 14 * 24 * 3_600_000).toISOString();
-
-      const [prefs, allItems, googleCalEvents, whitePapers] = await Promise.all([
-        store.getPreferences(auth.userId),
-        store.listActionItems(auth.userId),
-        auth.googleAccessToken && auth.googleAccessToken !== "sandbox"
-          ? gcalListEvents(auth.googleAccessToken, calMinISO, calMaxISO).catch(() => [])
-          : Promise.resolve([]),
-        store.listWhitePaperReports(auth.userId, 10).catch(() => []),
-      ]);
-
-      const active = allItems.filter(i => i.status !== "dismissed" && i.status !== "undone");
-      const seenResearchTitles = new Set<string>();
-      const recentResearchTitles: string[] = [];
-      for (const wp of whitePapers.filter(r => r.status === "completed")) {
-        const t = wp.title.trim();
-        if (t && !seenResearchTitles.has(t.toLowerCase())) {
-          seenResearchTitles.add(t.toLowerCase());
-          recentResearchTitles.push(
-            `${t} [White Paper${wp.googleSlidesUrl ? ", has Slides" : ""}${wp.parallaxStoryStatus === "completed" ? ", has 2.5D Story" : ""}]`,
+        if (decision === "close_stalled") {
+          console.warn(
+            `[live-companion] Closing stalled WS client for ${auth.userId} (bufferedAmount=${buffered} B >= ${hardBackpressureBytes} B)`,
           );
+          void cleanup();
+          try { ws.close(1013, "Client backpressure exceeded"); } catch {}
+          const forceKill = setTimeout(() => {
+            if (ws.readyState !== WebSocket.CLOSED) {
+              try { ws.terminate(); } catch {}
+            }
+          }, 250);
+          forceKill.unref?.();
+          return;
         }
-      }
-      for (const item of active.filter(i => i.kind === "searchQuery" && Boolean(i.detailedAnswer || i.condensedAnswer))) {
-        const t = item.title.trim();
-        if (t && !seenResearchTitles.has(t.toLowerCase())) {
-          seenResearchTitles.add(t.toLowerCase());
-          recentResearchTitles.push(`${t} [Research Brief]`);
+        if (decision === "drop_audio") {
+          droppedAudioFrames++;
+          if (droppedAudioFrames === 1 || droppedAudioFrames % 25 === 0) {
+            console.warn(
+              `[live-companion] Dropping PCM audio frame #${droppedAudioFrames} for ${auth.userId} due to backpressure (bufferedAmount=${buffered} B)`,
+            );
+          }
+          return;
         }
-      }
-      const upcomingEvents = active
-        .filter(i => i.kind === "calendarEvent")
-        .sort((a, b) => (a.start || "").localeCompare(b.start || ""));
-      const priorityTasks = rankPriorityTasks(
-        active.filter(i => i.kind === "task" && i.status !== "completed"),
-      );
+        try {
+          ws.send(JSON.stringify(payload));
+        } catch (err) {
+          console.warn("[live-companion] ws.send failed:", err instanceof Error ? err.message : String(err));
+          void cleanup();
+        }
+      };
 
-      const voiceName = normalizeVoiceName(startOpts.voiceName || prefs.voiceName);
-      const thinkingLevel = normalizeThinkingLevel(startOpts.thinkingLevel || prefs.liveThinkingLevel);
-      const timeZone = startOpts.timeZone || prefs.timeZone || "UTC";
-      currentCameraEnabled = Boolean(startOpts.cameraEnabled);
+      const sendToUpstream = (label: string, fn: (session: Session) => unknown): boolean => {
+        if (isClosing || !liveSession) return false;
+        const handleErr = (err: unknown) => {
+          if (isClosing) return;
+          console.warn(`[live-companion] Upstream ${label} failed:`, err instanceof Error ? err.message : String(err));
+          emitToClient({ type: "error", message: "Talk live lost its connection." });
+          void cleanup().then(() => {
+            emitToClient({ type: "closed", code: 1011, reason: "Live session closed" });
+          });
+        };
+        try {
+          const maybePromise = fn(liveSession);
+          if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === "function") {
+            Promise.resolve(maybePromise).catch(handleErr);
+          }
+          return true;
+        } catch (err) {
+          handleErr(err);
+          return false;
+        }
+      };
 
-      const deviceEvents = sanitizeDeviceCalendarEvents(startOpts.deviceCalendarEvents, timeZone);
-      const deviceCalNames = Array.isArray(startOpts.deviceCalendarNames)
-        ? startOpts.deviceCalendarNames.map((n: any) => String(n || "").trim()).filter(Boolean).slice(0, 12)
-        : [];
-      const deviceReminders = sanitizeDeviceReminders(startOpts.deviceReminders);
-      const deviceReminderLists = sanitizeDeviceReminderLists(startOpts.deviceReminderLists);
-      const defaultReminderListName = typeof startOpts.defaultReminderListName === "string" && startOpts.defaultReminderListName.trim()
-        ? startOpts.defaultReminderListName.trim().slice(0, 80)
-        : undefined;
-      const googleUnified: UnifiedCalendarEvent[] = googleCalEvents
-        .filter(r => Boolean(r.start))
-        .map(r => ({
-          title: r.title,
-          start: r.start,
-          end: r.end,
-          allDay: Boolean(r.allDay),
-          calendarName: "Google Calendar",
-          source: "Google Calendar",
-        }));
-      const meekerUnified: UnifiedCalendarEvent[] = upcomingEvents
-        .filter(e => Boolean(e.start))
-        .map(e => ({
-          title: e.title,
-          start: e.start!,
-          end: e.end,
-          allDay: Boolean(e.allDay),
-          calendarName: "Meeker Agenda",
-          source: "Meeker Agenda",
-          conflictWarning: e.conflictWarning,
-        }));
+      const invokeDeviceTool = (tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+        if (isClosing || ws.readyState !== WebSocket.OPEN) {
+          return Promise.reject(new Error("iPhone session is closed."));
+        }
+        const requestId = `dev_${crypto.randomUUID().slice(0, 10)}`;
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pendingDeviceTools.delete(requestId);
+            reject(new Error(`Timed out waiting for iPhone to execute ${tool}.`));
+          }, 8_000);
+          pendingDeviceTools.set(requestId, { resolve, reject, timer });
+          emitToClient({
+            type: "device_tool_request",
+            requestId,
+            tool,
+            args,
+          });
+        });
+      };
 
-      const unifiedCalendarEvents = mergeUnifiedCalendarEvents([
-        deviceEvents,
-        googleUnified,
-        meekerUnified,
-      ], timeZone);
+      const transcript = new LiveTranscript(store, auth.userId, sessionId, touchedActionIds, emitToClient);
 
-      const connectedCalendarSources: string[] = [];
-      if (deviceCalNames.length > 0 || deviceEvents.length > 0) {
-        connectedCalendarSources.push(
-          deviceCalNames.length > 0
-            ? `Apple Calendar on iPhone (${deviceCalNames.join(", ")})`
-            : "Apple Calendar on iPhone",
-        );
-      }
-      if (auth.googleAccessToken && auth.googleAccessToken !== "sandbox") {
-        connectedCalendarSources.push("Google Calendar (Primary)");
-      }
-      connectedCalendarSources.push("Meeker Agenda");
-
-      const systemInstruction = buildLiveSystemInstruction({
-        nowISO: new Date().toISOString(),
-        timeZone,
-        autonomyMode: prefs.autonomyMode,
-        upcomingEvents,
-        unifiedCalendarEvents,
-        connectedCalendarSources,
-        priorityTasks,
-        deviceReminders,
-        deviceReminderLists,
-        defaultReminderListName,
-        recentResearchTitles,
-        cameraEnabled: currentCameraEnabled,
+      ws.on("pong", () => {
+        isAlive = true;
       });
 
-      const connectLiveUpstream = async (useVertexFallback: boolean): Promise<void> => {
+      const heartbeatTimer = setInterval(() => {
+        if (isClosing || ws.readyState !== WebSocket.OPEN) {
+          clearInterval(heartbeatTimer);
+          return;
+        }
+        if (!isAlive) {
+          console.warn(`[live-companion] Terminating unresponsive WS client for ${auth.userId} (missed heartbeat pong)`);
+          void cleanup();
+          try { ws.terminate(); } catch {}
+          return;
+        }
+        isAlive = false;
+        try {
+          ws.ping();
+        } catch {
+          void cleanup();
+          try { ws.terminate(); } catch {}
+        }
+      }, heartbeatMs);
+      heartbeatTimer.unref?.();
+
+      // A socket error often precedes its close event. Whichever fires first must save.
+      const cleanup = async () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        isClosing = true;
+        releaseSlot();
+        clearTimeout(maxDurationTimer);
+        clearInterval(heartbeatTimer);
+        if (stopCloseTimer) {
+          clearTimeout(stopCloseTimer);
+          stopCloseTimer = null;
+        }
+        for (const [, pending] of pendingDeviceTools) {
+          clearTimeout(pending.timer);
+          pending.reject(new Error("Live session closed."));
+        }
+        pendingDeviceTools.clear();
+        try { liveSession?.close(); } catch {}
+        liveSession = null;
+        try {
+          const saved = await transcript.finish();
+          if (!saved) return;
+          emitUserSyncEvent(auth.userId, { type: "session_upsert", session: saved });
+          emitToClient({ type: "session_saved", session: saved });
+          if (saved.rawText) {
+            // The session and searchable mirror are already committed. Semantic indexing can follow.
+            void ingestTranscriptToMemoryBank({
+              userId: auth.userId, sessionId, text: saved.rawText, timestamp: saved.updatedAt, mirror: false,
+            }).catch(() => console.warn("[live-companion] Memory Bank indexing failed."));
+          }
+        } catch {
+          console.warn("[live-companion] Final transcript could not be saved.");
+          emitToClient({ type: "session_save_failed" });
+        }
+      };
+
+      const maxDurationTimer = setTimeout(() => {
+        emitToClient({ type: "error", message: "Live session reached maximum 28-minute limit. Reconnect anytime." });
+        void cleanup().then(() => ws.close(1000, "Session time limit"));
+      }, MAX_SESSION_MS);
+      maxDurationTimer.unref?.();
+
+      const failSetup = (err: unknown) => {
         if (isClosing || stopping) return;
-        const {
-          ai,
-          model: activeLiveModel,
-          supportsThinkingLevel,
-          supportsProactiveVideo,
-          vertexai: usingVertex,
-        } = createClient(useVertexFallback);
-        const attachScheduling = shouldAttachToolScheduling(activeLiveModel, supportsThinkingLevel, thinkingLevel);
-        const enableProactiveVideo = Boolean(currentCameraEnabled && supportsProactiveVideo);
-        let setupDone = false;
-        let setupCloseCode = 0;
-        let receivedAnyModelAudio = false;
-        let lastCachedTokens = 0;
+        console.warn("[live-companion] Setup failed:", err instanceof Error ? err.message : String(err));
+        emitToClient({ type: "error", message: "Talk live couldn’t connect. Please try again in a moment." });
+        void cleanup().then(() => {
+          // After ready, iOS treats an error as a status update and waits for closed.
+          if (sentReady) emitToClient({ type: "closed", code: 1011, reason: "Live session closed" });
+        });
+      };
 
-        const tryVertexFallback = (code: number, reason: string) => {
-          if (isClosing || stopping || usingVertex || receivedAnyModelAudio) return false;
-          if (![1006, 1008, 1011].includes(code) && !/quota|exceeded|not found/i.test(reason)) return false;
-          console.log(`[live-companion] Developer API ${activeLiveModel} unavailable. Trying Vertex AI.`);
-          liveSession = null;
-          void connectLiveUpstream(true).catch(failSetup);
-          return true;
-        };
+      const startUpstreamSession = async (startOpts: {
+        voiceName?: string;
+        thinkingLevel?: string;
+        timeZone?: string;
+        cameraEnabled?: boolean;
+        deviceCalendarEvents?: unknown;
+        deviceCalendarNames?: unknown;
+        deviceReminders?: unknown;
+        deviceReminderLists?: unknown;
+        defaultReminderListName?: string;
+      }) => {
+        if (liveSession || startingUpstream || isClosing || stopping) return;
+        startingUpstream = true;
+        try {
+          const nowMs = Date.now();
+          const calMinISO = new Date(nowMs - 24 * 3_600_000).toISOString();
+          const calMaxISO = new Date(nowMs + 14 * 24 * 3_600_000).toISOString();
 
-        emitAdkEvent(createEvent({
-          author: "live_companion",
-          invocationId: `live-${Date.now()}`,
-          content: {
-            role: "model",
-            parts: [{
-              text: `Starting ${activeLiveModel} (${voiceName}, ${usingVertex ? "Vertex AI" : "Developer API v1beta"}${enableProactiveVideo ? ", Proactive Video" : ""}, ${unifiedCalendarEvents.length} calendar events from ${connectedCalendarSources.join(" + ")})`,
-            }],
-          },
-          actions: createEventActions({
-            stateDelta: {
-              model: activeLiveModel,
-              voiceName,
-              thinkingLevel,
-              supportsThinkingLevel,
-              proactiveVideo: enableProactiveVideo,
-              provider: usingVertex ? "vertex" : "gemini_api_v1beta",
-              cameraEnabled: currentCameraEnabled,
-              calendarEventCount: unifiedCalendarEvents.length,
-              calendarSources: connectedCalendarSources,
-            },
-          }),
-        }), auth.userId);
+          const [prefs, allItems, googleCalEvents, whitePapers] = await Promise.all([
+            store.getPreferences(auth.userId),
+            store.listActionItems(auth.userId),
+            auth.googleAccessToken && auth.googleAccessToken !== "sandbox"
+              ? gcalListEvents(auth.googleAccessToken, calMinISO, calMaxISO).catch(() => [])
+              : Promise.resolve([]),
+            store.listWhitePaperReportArtifactSummaries(auth.userId, 10).catch(() => []),
+          ]);
+          if (isClosing || stopping) return;
 
-        const toolCtx: LiveToolContext = {
-          userId: auth.userId,
-          sessionId,
-          googleAccessToken: auth.googleAccessToken,
-          publicBaseUrl,
-          prefs: { ...prefs, timeZone },
-          store,
-          emitToClient: payload => {
-            emitToClient(payload);
-            if (payload.type === "action_upsert" && payload.item) {
-              emitUserSyncEvent(auth.userId, { type: "action_upsert", item: payload.item as ActionItemRecord });
+          const active = allItems.filter(i => i.status !== "dismissed" && i.status !== "undone");
+          const seenResearchTitles = new Set<string>();
+          const recentResearchTitles: string[] = [];
+          for (const wp of whitePapers.filter(r => r.status === "completed")) {
+            const t = wp.title.trim();
+            if (t && !seenResearchTitles.has(t.toLowerCase())) {
+              seenResearchTitles.add(t.toLowerCase());
+              recentResearchTitles.push(
+                `${t} [White Paper${wp.googleSlidesUrl ? ", has Slides" : ""}${wp.parallaxStoryStatus === "completed" ? ", has 2.5D Story" : ""}]`,
+              );
             }
-          },
-          touchedActionIds,
-          deviceCalendarEvents: deviceEvents,
-          connectedCalendarSources,
-          deviceReminders,
-          deviceReminderLists,
-          defaultReminderListName,
-          invokeDeviceTool,
-        };
+          }
+          for (const item of active.filter(i => i.kind === "searchQuery" && Boolean(i.detailedAnswer || i.condensedAnswer))) {
+            const t = item.title.trim();
+            if (t && !seenResearchTitles.has(t.toLowerCase())) {
+              seenResearchTitles.add(t.toLowerCase());
+              recentResearchTitles.push(`${t} [Research Brief]`);
+            }
+          }
+          const upcomingEvents = active
+            .filter(i => i.kind === "calendarEvent")
+            .sort((a, b) => (a.start || "").localeCompare(b.start || ""));
+          const priorityTasks = rankPriorityTasks(
+            active.filter(i => i.kind === "task" && i.status !== "completed"),
+          );
 
-        const session = await ai.live.connect({
-          model: activeLiveModel,
-          config: {
-            responseModalities: [Modality.AUDIO],
-            speechConfig: {
-              languageCode: DEFAULT_LIVE_LANGUAGE,
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
+          const voiceName = normalizeVoiceName(startOpts.voiceName || prefs.voiceName);
+          const thinkingLevel = normalizeThinkingLevel(startOpts.thinkingLevel || prefs.liveThinkingLevel);
+          const timeZone = startOpts.timeZone || prefs.timeZone || "UTC";
+          currentCameraEnabled = Boolean(startOpts.cameraEnabled);
+
+          const deviceEvents = sanitizeDeviceCalendarEvents(startOpts.deviceCalendarEvents, timeZone);
+          const deviceCalNames = Array.isArray(startOpts.deviceCalendarNames)
+            ? startOpts.deviceCalendarNames.map((n: any) => String(n || "").trim()).filter(Boolean).slice(0, 12)
+            : [];
+          const deviceReminders = sanitizeDeviceReminders(startOpts.deviceReminders);
+          const deviceReminderLists = sanitizeDeviceReminderLists(startOpts.deviceReminderLists);
+          const defaultReminderListName = typeof startOpts.defaultReminderListName === "string" && startOpts.defaultReminderListName.trim()
+            ? startOpts.defaultReminderListName.trim().slice(0, 80)
+            : undefined;
+          const googleUnified: UnifiedCalendarEvent[] = googleCalEvents
+            .filter(r => Boolean(r.start))
+            .map(r => ({
+              title: r.title,
+              start: r.start,
+              end: r.end,
+              allDay: Boolean(r.allDay),
+              calendarName: "Google Calendar",
+              source: "Google Calendar",
+            }));
+          const meekerUnified: UnifiedCalendarEvent[] = upcomingEvents
+            .filter(e => Boolean(e.start))
+            .map(e => ({
+              title: e.title,
+              start: e.start!,
+              end: e.end,
+              allDay: Boolean(e.allDay),
+              calendarName: "Meeker Agenda",
+              source: "Meeker Agenda",
+              conflictWarning: e.conflictWarning,
+            }));
+
+          const unifiedCalendarEvents = mergeUnifiedCalendarEvents([
+            deviceEvents,
+            googleUnified,
+            meekerUnified,
+          ], timeZone);
+
+          const connectedCalendarSources: string[] = [];
+          if (deviceCalNames.length > 0 || deviceEvents.length > 0) {
+            connectedCalendarSources.push(
+              deviceCalNames.length > 0
+                ? `Apple Calendar on iPhone (${deviceCalNames.join(", ")})`
+                : "Apple Calendar on iPhone",
+            );
+          }
+          if (auth.googleAccessToken && auth.googleAccessToken !== "sandbox") {
+            connectedCalendarSources.push("Google Calendar (Primary)");
+          }
+          connectedCalendarSources.push("Meeker Agenda");
+
+          const systemInstruction = buildLiveSystemInstruction({
+            nowISO: new Date().toISOString(),
+            timeZone,
+            autonomyMode: prefs.autonomyMode,
+            upcomingEvents,
+            unifiedCalendarEvents,
+            connectedCalendarSources,
+            priorityTasks,
+            deviceReminders,
+            deviceReminderLists,
+            defaultReminderListName,
+            recentResearchTitles,
+            cameraEnabled: currentCameraEnabled,
+          });
+
+          const connectLiveUpstream = async (useVertexFallback: boolean): Promise<void> => {
+            if (isClosing || stopping) return;
+            const {
+              ai,
+              model: activeLiveModel,
+              supportsThinkingLevel,
+              supportsProactiveVideo,
+              vertexai: usingVertex,
+            } = createClient(useVertexFallback);
+            const attachScheduling = shouldAttachToolScheduling(activeLiveModel, supportsThinkingLevel, thinkingLevel);
+            const enableProactiveVideo = Boolean(currentCameraEnabled && supportsProactiveVideo);
+            let setupDone = false;
+            let setupCloseCode = 0;
+            let receivedAnyModelAudio = false;
+            let lastCachedTokens = 0;
+
+            const canTryVertexFallback = (code: number, reason: string) => {
+              if (isClosing || stopping || usingVertex || receivedAnyModelAudio) return false;
+              return [1006, 1008, 1011].includes(code) || /quota|exceeded|not found/i.test(reason);
+            };
+
+            emitAdkEvent(createEvent({
+              author: "live_companion",
+              invocationId: `live-${Date.now()}`,
+              content: {
+                role: "model",
+                parts: [{
+                  text: `Starting ${activeLiveModel} (${voiceName}, ${usingVertex ? "Vertex AI" : "Developer API v1beta"}${enableProactiveVideo ? ", Proactive Video" : ""}, ${unifiedCalendarEvents.length} calendar events from ${connectedCalendarSources.join(" + ")})`,
+                }],
               },
-            },
-            ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: mapThinkingLevelEnum(thinkingLevel) } } : {}),
-            ...(enableProactiveVideo ? { proactivity: { proactiveVideo: true } } : {}),
-            inputAudioTranscription: { languageCodes: [DEFAULT_LIVE_LANGUAGE] },
-            outputAudioTranscription: { languageCodes: [DEFAULT_LIVE_LANGUAGE] },
-            contextWindowCompression: {
-              slidingWindow: {},
-            },
-            systemInstruction: {
-              parts: [{ text: systemInstruction }],
-            },
-            tools: [
-              { functionDeclarations: LIVE_TOOL_DECLARATIONS },
-              { googleSearch: {} },
-            ],
-          },
-          callbacks: {
-            onmessage: (msg: LiveServerMessage) => {
-              if (isClosing) return;
-              if (stopping) {
-                // Accept late transcriptions, never more audio or tool requests after End.
-                if (msg.serverContent) transcript.receive(msg.serverContent);
-                return;
-              }
-
-              if (msg.setupComplete && !setupDone) {
-                setupDone = true;
-                sentReady = true;
-                emitToClient({
-                  type: "ready",
-                  sessionId,
+              actions: createEventActions({
+                stateDelta: {
                   model: activeLiveModel,
                   voiceName,
                   thinkingLevel,
+                  supportsThinkingLevel,
                   proactiveVideo: enableProactiveVideo,
-                });
-              }
+                  provider: usingVertex ? "vertex" : "gemini_api_v1beta",
+                  cameraEnabled: currentCameraEnabled,
+                  calendarEventCount: unifiedCalendarEvents.length,
+                  calendarSources: connectedCalendarSources,
+                },
+              }),
+            }), auth.userId);
 
-              if (msg.goAway) {
-                emitToClient({
-                  type: "go_away",
-                  timeLeft: msg.goAway.timeLeft || "",
-                });
-              }
-
-              const cachedTokens = Number((msg as any).usageMetadata?.cachedContentTokenCount ?? 0);
-              if (cachedTokens > lastCachedTokens) {
-                lastCachedTokens = cachedTokens;
-                emitAdkEvent(createEvent({
-                  author: "live_companion",
-                  invocationId: `live-cache-${Date.now()}`,
-                  actions: createEventActions({
-                    stateDelta: { eventType: "prefix_cache_hit", cachedContentTokenCount: cachedTokens, model: activeLiveModel },
-                  }),
-                }), auth.userId);
-              }
-
-              const sc = msg.serverContent;
-              if (sc) {
-                if (sc.interrupted) {
-                  emitToClient({ type: "interrupted" });
+            const toolCtx: LiveToolContext = {
+              userId: auth.userId,
+              sessionId,
+              googleAccessToken: auth.googleAccessToken,
+              publicBaseUrl,
+              prefs: { ...prefs, timeZone },
+              store,
+              emitToClient: payload => {
+                emitToClient(payload);
+                if (payload.type === "action_upsert" && payload.item) {
+                  emitUserSyncEvent(auth.userId, { type: "action_upsert", item: payload.item as ActionItemRecord });
                 }
+              },
+              touchedActionIds,
+              deviceCalendarEvents: deviceEvents,
+              connectedCalendarSources,
+              deviceReminders,
+              deviceReminderLists,
+              defaultReminderListName,
+              invokeDeviceTool,
+            };
 
-                transcript.receive(sc);
-                if (sc.turnComplete || sc.interrupted || sc.interactionStatus === "IDLE") {
-                  transcript.checkpointIfDue();
-                }
+            let session: Session | undefined;
+            try {
+              session = await ai.live.connect({
+                model: activeLiveModel,
+                config: {
+                  responseModalities: [Modality.AUDIO],
+                  speechConfig: {
+                    languageCode: DEFAULT_LIVE_LANGUAGE,
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName },
+                    },
+                  },
+                  ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: mapThinkingLevelEnum(thinkingLevel) } } : {}),
+                  ...(enableProactiveVideo ? { proactivity: { proactiveVideo: true } } : {}),
+                  inputAudioTranscription: { languageCodes: [DEFAULT_LIVE_LANGUAGE] },
+                  outputAudioTranscription: { languageCodes: [DEFAULT_LIVE_LANGUAGE] },
+                  contextWindowCompression: {
+                    slidingWindow: {},
+                  },
+                  systemInstruction: {
+                    parts: [{ text: systemInstruction }],
+                  },
+                  tools: [
+                    { functionDeclarations: LIVE_TOOL_DECLARATIONS },
+                    { googleSearch: {} },
+                  ],
+                },
+                callbacks: {
+                  onmessage: (msg: LiveServerMessage) => {
+                    if (isClosing) return;
+                    if (stopping) {
+                      // Accept late transcriptions, never more audio or tool requests after End.
+                      if (msg.serverContent) transcript.receive(msg.serverContent);
+                      return;
+                    }
 
-                const parts = sc.modelTurn?.parts || [];
-                for (const part of parts) {
-                  if (part.inlineData?.data && (part.inlineData.mimeType || "").startsWith("audio/")) {
-                    receivedAnyModelAudio = true;
-                    emitToClient({
-                      type: "audio",
-                      data: part.inlineData.data,
-                      mimeType: part.inlineData.mimeType || "audio/pcm;rate=24000",
-                      sampleRate: 24000,
-                    });
-                  }
-                }
+                    if (msg.setupComplete && !setupDone) {
+                      setupDone = true;
+                      sentReady = true;
+                      emitToClient({
+                        type: "ready",
+                        sessionId,
+                        model: activeLiveModel,
+                        voiceName,
+                        thinkingLevel,
+                        proactiveVideo: enableProactiveVideo,
+                      });
+                    }
 
-                // Gemini 4 Live background reasoning lifecycle (`IN_PROGRESS` vs `IDLE`)
-                if (sc.interactionStatus) {
-                  emitToClient({
-                    type: "interaction_status",
-                    interactionStatus: sc.interactionStatus,
-                  });
-                }
+                    if (msg.goAway) {
+                      emitToClient({
+                        type: "go_away",
+                        timeLeft: msg.goAway.timeLeft || "",
+                      });
+                    }
 
-                if (sc.turnComplete) {
-                  emitToClient({
-                    type: "turn_complete",
-                    interactionStatus: sc.interactionStatus,
-                  });
-                }
-              }
-
-              if (msg.toolCall?.functionCalls?.length) {
-                for (const call of msg.toolCall.functionCalls) {
-                  const callName = call.name || "unknown";
-                  const callId = call.id || crypto.randomUUID();
-                  emitToClient({ type: "tool_status", name: callName, status: "running" });
-
-                  void executeLiveToolCall(callName, (call.args as Record<string, any>) || {}, toolCtx)
-                    .then(output => {
-                      emitToClient({ type: "tool_status", name: callName, status: "done", detail: String(output.title || output.status || "") });
+                    const cachedTokens = Number((msg as any).usageMetadata?.cachedContentTokenCount ?? 0);
+                    if (cachedTokens > lastCachedTokens) {
+                      lastCachedTokens = cachedTokens;
                       emitAdkEvent(createEvent({
-                        author: `live_companion:${callName}`,
-                        invocationId: callId,
-                        content: { role: "model", parts: [{ text: JSON.stringify(output).slice(0, 240) }] },
-                        actions: createEventActions({ stateDelta: output }),
+                        author: "live_companion",
+                        invocationId: `live-cache-${Date.now()}`,
+                        actions: createEventActions({
+                          stateDelta: { eventType: "prefix_cache_hit", cachedContentTokenCount: cachedTokens, model: activeLiveModel },
+                        }),
                       }), auth.userId);
-                      if (!isClosing && liveSession) {
-                        liveSession.sendToolResponse({
-                          functionResponses: [{
-                            id: callId,
-                            name: callName,
-                            response: { output },
-                            ...(attachScheduling ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
-                          }],
-                        });
-                      }
-                    })
-                    .catch((err: any) => {
-                      const errMsg = err?.message || "Tool execution failed";
-                      emitToClient({ type: "tool_status", name: callName, status: "error", detail: errMsg });
-                      if (!isClosing && liveSession) {
-                        liveSession.sendToolResponse({
-                          functionResponses: [{
-                            id: callId,
-                            name: callName,
-                            response: { error: errMsg },
-                            ...(attachScheduling ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
-                          }],
-                        });
-                      }
-                    });
-                }
-              }
-            },
-            onerror: (err: any) => {
-              console.warn(`[live-companion] Upstream ${activeLiveModel} error:`, err?.message || err);
-              if (!setupDone) {
-                setupCloseCode = 1006;
-                return;
-              }
-              emitToClient({ type: "error", message: "Talk live lost its connection." });
-            },
-            onclose: (evt: any) => {
-              const code = Number(evt?.code ?? 0);
-              const reason = String(evt?.reason || "");
-              if (isClosing) return;
-              console.warn(`[live-companion] Upstream ${activeLiveModel} closed (code=${code}, reason=${reason.slice(0, 140)})`);
-              // The SDK also rejects connect() before setup completes. Only its rejection
-              // should trigger a retry or notify iOS, which disconnects on the first error.
-              if (!setupDone) {
-                setupCloseCode = code;
-                return;
-              }
-              if (tryVertexFallback(code, reason)) return;
-              void cleanup().then(() => {
-                emitToClient({ type: "closed", code, reason: "Live session closed" });
-              });
-            },
-          },
-        }).catch((err: unknown) => {
-          if (!tryVertexFallback(setupCloseCode, String(err))) throw err;
-        });
+                    }
 
-        if (!session) return;
-        if (isClosing || stopping) session.close();
-        else liveSession = session;
+                    const sc = msg.serverContent;
+                    if (sc) {
+                      if (sc.interrupted) {
+                        emitToClient({ type: "interrupted" });
+                      }
+
+                      transcript.receive(sc);
+                      if (sc.turnComplete || sc.interrupted || sc.interactionStatus === "IDLE") {
+                        transcript.checkpointIfDue();
+                      }
+
+                      const parts = sc.modelTurn?.parts || [];
+                      for (const part of parts) {
+                        if (part.inlineData?.data && (part.inlineData.mimeType || "").startsWith("audio/")) {
+                          receivedAnyModelAudio = true;
+                          emitToClient({
+                            type: "audio",
+                            data: part.inlineData.data,
+                            mimeType: part.inlineData.mimeType || "audio/pcm;rate=24000",
+                            sampleRate: 24000,
+                          });
+                        }
+                      }
+
+                      // Gemini 4 Live background reasoning lifecycle (`IN_PROGRESS` vs `IDLE`)
+                      if (sc.interactionStatus) {
+                        emitToClient({
+                          type: "interaction_status",
+                          interactionStatus: sc.interactionStatus,
+                        });
+                      }
+
+                      if (sc.turnComplete) {
+                        emitToClient({
+                          type: "turn_complete",
+                          interactionStatus: sc.interactionStatus,
+                        });
+                      }
+                    }
+
+                    if (msg.toolCall?.functionCalls?.length) {
+                      for (const call of msg.toolCall.functionCalls) {
+                        const callName = call.name || "unknown";
+                        const callId = call.id || crypto.randomUUID();
+                        emitToClient({ type: "tool_status", name: callName, status: "running" });
+
+                        void executeLiveToolCall(callName, (call.args as Record<string, any>) || {}, toolCtx)
+                          .then(output => {
+                            emitToClient({ type: "tool_status", name: callName, status: "done", detail: String(output.title || output.status || "") });
+                            emitAdkEvent(createEvent({
+                              author: `live_companion:${callName}`,
+                              invocationId: callId,
+                              content: { role: "model", parts: [{ text: JSON.stringify(output).slice(0, 240) }] },
+                              actions: createEventActions({ stateDelta: output }),
+                            }), auth.userId);
+                            sendToUpstream("sendToolResponse", s => {
+                              s.sendToolResponse({
+                                functionResponses: [{
+                                  id: callId,
+                                  name: callName,
+                                  response: { output },
+                                  ...(attachScheduling ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
+                                }],
+                              });
+                            });
+                          })
+                          .catch((err: any) => {
+                            const errMsg = err?.message || "Tool execution failed";
+                            emitToClient({ type: "tool_status", name: callName, status: "error", detail: errMsg });
+                            sendToUpstream("sendToolResponse", s => {
+                              s.sendToolResponse({
+                                functionResponses: [{
+                                  id: callId,
+                                  name: callName,
+                                  response: { error: errMsg },
+                                  ...(attachScheduling ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
+                                }],
+                              });
+                            });
+                          });
+                      }
+                    }
+                  },
+                  onerror: (err: any) => {
+                    console.warn(`[live-companion] Upstream ${activeLiveModel} error:`, err?.message || err);
+                    if (!setupDone) {
+                      setupCloseCode = 1006;
+                      return;
+                    }
+                    emitToClient({ type: "error", message: "Talk live lost its connection." });
+                  },
+                  onclose: (evt: any) => {
+                    const code = Number(evt?.code ?? 0);
+                    const reason = String(evt?.reason || "");
+                    if (isClosing) return;
+                    console.warn(`[live-companion] Upstream ${activeLiveModel} closed (code=${code}, reason=${reason.slice(0, 140)})`);
+                    // The SDK also rejects connect() before setup completes. Only its rejection
+                    // should trigger a retry or notify iOS, which disconnects on the first error.
+                    if (!setupDone) {
+                      setupCloseCode = code;
+                      return;
+                    }
+                    if (canTryVertexFallback(code, reason)) {
+                      if (startingUpstream) return;
+                      console.log(`[live-companion] Developer API ${activeLiveModel} unavailable. Trying Vertex AI.`);
+                      liveSession = null;
+                      startingUpstream = true;
+                      void connectLiveUpstream(true)
+                        .catch(failSetup)
+                        .finally(() => {
+                          startingUpstream = false;
+                        });
+                      return;
+                    }
+                    void cleanup().then(() => {
+                      emitToClient({ type: "closed", code, reason: "Live session closed" });
+                    });
+                  },
+                },
+              });
+            } catch (err: unknown) {
+              if (canTryVertexFallback(setupCloseCode, String(err))) {
+                console.log(`[live-companion] Developer API ${activeLiveModel} unavailable. Trying Vertex AI.`);
+                liveSession = null;
+                await connectLiveUpstream(true);
+                return;
+              }
+              throw err;
+            }
+
+            if (!session) return;
+            if (isClosing || stopping || liveSession) {
+              try { session.close(); } catch {}
+              return;
+            }
+            liveSession = session;
+          };
+
+          await connectLiveUpstream(false);
+        } finally {
+          startingUpstream = false;
+        }
       };
 
-      await connectLiveUpstream(false);
-    };
+      ws.on("message", (raw: RawData, isBinary: boolean) => {
+        if (isClosing || stopping) return;
 
-    ws.on("message", (raw: RawData, isBinary: boolean) => {
-      if (isClosing || stopping) return;
-
-      // Fast-path binary PCM16 audio frame from iOS (avoids base64 overhead on mic stream)
-      if (isBinary) {
-        if (!liveSession) return;
-        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
-        if (buf.byteLength === 0 || buf.byteLength > MAX_AUDIO_CHUNK_BYTES) return;
-        liveSession.sendRealtimeInput({
-          audio: {
-            data: buf.toString("base64"),
-            mimeType: "audio/pcm;rate=16000",
-          },
-        });
-        return;
-      }
-
-      let msg: any;
-      try {
-        msg = JSON.parse(raw.toString("utf8"));
-      } catch {
-        emitToClient({ type: "error", message: "Malformed JSON message" });
-        return;
-      }
-
-      if (msg.type === "start") {
-        void startUpstreamSession({
-          voiceName: msg.voiceName,
-          thinkingLevel: msg.thinkingLevel,
-          timeZone: msg.timeZone,
-          cameraEnabled: msg.cameraEnabled,
-          deviceCalendarEvents: msg.deviceCalendarEvents,
-          deviceCalendarNames: msg.deviceCalendarNames,
-          deviceReminders: msg.deviceReminders,
-          deviceReminderLists: msg.deviceReminderLists,
-          defaultReminderListName: msg.defaultReminderListName,
-        }).catch(failSetup);
-        return;
-      }
-
-      if (msg.type === "device_tool_response" && typeof msg.requestId === "string") {
-        const pending = pendingDeviceTools.get(msg.requestId);
-        if (pending) {
-          clearTimeout(pending.timer);
-          pendingDeviceTools.delete(msg.requestId);
-          if (typeof msg.error === "string" && msg.error.trim()) {
-            pending.reject(new Error(msg.error));
-          } else {
-            const result = msg.result && typeof msg.result === "object"
-              ? (msg.result as Record<string, unknown>)
-              : { status: "ok" };
-            pending.resolve(result);
-          }
-        }
-        return;
-      }
-
-      if (msg.type === "audio" && typeof msg.data === "string" && liveSession) {
-        if (msg.data.length > MAX_AUDIO_CHUNK_BYTES * 2) return;
-        liveSession.sendRealtimeInput({
-          audio: {
-            data: msg.data,
-            mimeType: typeof msg.mimeType === "string" ? msg.mimeType : "audio/pcm;rate=16000",
-          },
-        });
-        return;
-      }
-
-      if (msg.type === "video" && typeof msg.data === "string" && liveSession) {
-        if (!msg.data.length || msg.data.length > MAX_VIDEO_FRAME_BYTES * 2) return;
-        transcript.receivedFrame();
-        liveSession.sendRealtimeInput({
-          video: {
-            data: msg.data,
-            mimeType: typeof msg.mimeType === "string" ? msg.mimeType : "image/jpeg",
-          },
-        });
-        return;
-      }
-
-      if (msg.type === "camera_state" && liveSession) {
-        currentCameraEnabled = Boolean(msg.enabled);
-        liveSession.sendClientContent({
-          turns: [{
-            role: "user",
-            parts: [{
-              text: currentCameraEnabled
-                ? "[System note: The user just enabled their live iPhone camera. You can now see video frames of what they point at.]"
-                : "[System note: The user turned their camera off.]",
-            }],
-          }],
-          turnComplete: false,
-        });
-        return;
-      }
-
-      if (msg.type === "text" && typeof msg.text === "string" && msg.text.trim() && liveSession) {
-        const clean = msg.text.trim();
-        if (clean.length > MAX_TRANSCRIPT_CHARS) {
-          emitToClient({ type: "error", message: "This message is too long. Please split it into smaller messages." });
+        // Fast-path binary PCM16 audio frame from iOS (avoids base64 overhead on mic stream)
+        if (isBinary) {
+          if (!liveSession) return;
+          const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+          if (buf.byteLength === 0 || buf.byteLength > MAX_AUDIO_CHUNK_BYTES) return;
+          sendToUpstream("sendRealtimeInput(binary audio)", s => {
+            s.sendRealtimeInput({
+              audio: {
+                data: buf.toString("base64"),
+                mimeType: "audio/pcm;rate=16000",
+              },
+            });
+          });
           return;
         }
-        transcript.typed(clean);
-        liveSession.sendClientContent({
-          turns: [{ role: "user", parts: [{ text: clean }] }],
-          turnComplete: true,
-        });
-        return;
-      }
 
-      if (msg.type === "audio_end" && liveSession) {
-        liveSession.sendRealtimeInput({ audioStreamEnd: true });
-        return;
-      }
+        let msg: any;
+        try {
+          msg = JSON.parse(raw.toString("utf8"));
+        } catch {
+          emitToClient({ type: "error", message: "Malformed JSON message" });
+          return;
+        }
 
-      if (msg.type === "stop") {
-        stopping = true;
-        try { liveSession?.sendRealtimeInput({ audioStreamEnd: true }); } catch {}
-        // Final speech transcription arrives independently of turn completion.
-        setTimeout(() => {
-          if (isClosing) return;
-          void cleanup().then(() => {
-            if (ws.readyState === WebSocket.OPEN) ws.close(1000, "Client stopped session");
+        if (msg.type === "start") {
+          void startUpstreamSession({
+            voiceName: msg.voiceName,
+            thinkingLevel: msg.thinkingLevel,
+            timeZone: msg.timeZone,
+            cameraEnabled: msg.cameraEnabled,
+            deviceCalendarEvents: msg.deviceCalendarEvents,
+            deviceCalendarNames: msg.deviceCalendarNames,
+            deviceReminders: msg.deviceReminders,
+            deviceReminderLists: msg.deviceReminderLists,
+            defaultReminderListName: msg.defaultReminderListName,
+          }).catch(failSetup);
+          return;
+        }
+
+        if (msg.type === "device_tool_response" && typeof msg.requestId === "string") {
+          const pending = pendingDeviceTools.get(msg.requestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            pendingDeviceTools.delete(msg.requestId);
+            if (typeof msg.error === "string" && msg.error.trim()) {
+              pending.reject(new Error(msg.error));
+            } else {
+              const result = msg.result && typeof msg.result === "object"
+                ? (msg.result as Record<string, unknown>)
+                : { status: "ok" };
+              pending.resolve(result);
+            }
+          }
+          return;
+        }
+
+        if (msg.type === "audio" && typeof msg.data === "string" && liveSession) {
+          if (msg.data.length > MAX_AUDIO_CHUNK_BYTES * 2) return;
+          sendToUpstream("sendRealtimeInput(audio)", s => {
+            s.sendRealtimeInput({
+              audio: {
+                data: msg.data,
+                mimeType: typeof msg.mimeType === "string" ? msg.mimeType : "audio/pcm;rate=16000",
+              },
+            });
           });
-        }, 450);
-      }
-    });
+          return;
+        }
 
-    ws.on("close", () => {
-      void cleanup();
-    });
+        if (msg.type === "video" && typeof msg.data === "string" && liveSession) {
+          if (!msg.data.length || msg.data.length > MAX_VIDEO_FRAME_BYTES * 2) return;
+          transcript.receivedFrame();
+          sendToUpstream("sendRealtimeInput(video)", s => {
+            s.sendRealtimeInput({
+              video: {
+                data: msg.data,
+                mimeType: typeof msg.mimeType === "string" ? msg.mimeType : "image/jpeg",
+              },
+            });
+          });
+          return;
+        }
 
-    ws.on("error", () => {
-      void cleanup();
-    });
-  });
+        if (msg.type === "camera_state" && liveSession) {
+          currentCameraEnabled = Boolean(msg.enabled);
+          sendToUpstream("sendClientContent(camera_state)", s => {
+            s.sendClientContent({
+              turns: [{
+                role: "user",
+                parts: [{
+                  text: currentCameraEnabled
+                    ? "[System note: The user just enabled their live iPhone camera. You can now see video frames of what they point at.]"
+                    : "[System note: The user turned their camera off.]",
+                }],
+              }],
+              turnComplete: false,
+            });
+          });
+          return;
+        }
+
+        if (msg.type === "text" && typeof msg.text === "string" && msg.text.trim() && liveSession) {
+          const clean = msg.text.trim();
+          if (clean.length > MAX_TRANSCRIPT_CHARS) {
+            emitToClient({ type: "error", message: "This message is too long. Please split it into smaller messages." });
+            return;
+          }
+          transcript.typed(clean);
+          sendToUpstream("sendClientContent(text)", s => {
+            s.sendClientContent({
+              turns: [{ role: "user", parts: [{ text: clean }] }],
+              turnComplete: true,
+            });
+          });
+          return;
+        }
+
+        if (msg.type === "audio_end" && liveSession) {
+          sendToUpstream("sendRealtimeInput(audio_end)", s => {
+            s.sendRealtimeInput({ audioStreamEnd: true });
+          });
+          return;
+        }
+
+        if (msg.type === "stop") {
+          stopping = true;
+          try { liveSession?.sendRealtimeInput({ audioStreamEnd: true }); } catch {}
+          // Final speech transcription arrives independently of turn completion.
+          if (!stopCloseTimer) {
+            stopCloseTimer = setTimeout(() => {
+              stopCloseTimer = null;
+              if (isClosing) return;
+              void cleanup().then(() => {
+                if (ws.readyState === WebSocket.OPEN) ws.close(1000, "Client stopped session");
+              });
+            }, 450);
+          }
+        }
+      });
+
+      ws.on("close", () => {
+        void cleanup();
+      });
+
+      ws.on("error", () => {
+        void cleanup();
+      });
+    },
+  );
 
   return wss;
 }
@@ -4570,6 +4812,212 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(storyCalls.length, 2);
     assert.equal(storyCalls[1].reportId, standaloneStoryRes.reportId);
     assert.equal(storyCalls[1].visualThemeId, "vintage_blueprint");
+
+    // REL-2 & PERF-4: Backpressure helper, duplicate start lock, mid-connect leak prevention,
+    // uncaught send protection, per-user WS concurrency cap, ping/pong heartbeat & summary reads.
+    assert.equal(evaluateLiveBackpressure(512 * 1024, "audio"), "send");
+    assert.equal(evaluateLiveBackpressure(1 * 1024 * 1024, "audio"), "drop_audio");
+    assert.equal(evaluateLiveBackpressure(1 * 1024 * 1024, "turn_complete"), "send");
+    assert.equal(evaluateLiveBackpressure(4 * 1024 * 1024, "turn_complete"), "close_stalled");
+    assert.equal(evaluateLiveBackpressure(4 * 1024 * 1024, "audio"), "close_stalled");
+
+    {
+      const { createServer } = await import("node:http");
+      const wsStore = new InMemoryStore();
+      const wsUserId = "u_live_rel2";
+      await wsStore.upsertWhitePaperReport({
+        id: "wp_rel2_summary",
+        userId: wsUserId,
+        actionItemId: "act_rel2",
+        query: "Grid batteries",
+        title: "Grid Batteries 2026",
+        abstract: "Heavy abstract",
+        markdown: "## Big Body\n" + "x".repeat(5_000),
+        sources: [],
+        assets: [],
+        style: "editorial",
+        engine: "test",
+        status: "completed",
+        stageLabel: "Complete",
+        progressPercent: 100,
+        wordCount: 800,
+        estimatedReadMinutes: 4,
+        googleSlidesUrl: "https://docs.google.com/presentation/d/abc/edit",
+        parallaxStoryStatus: "completed",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      let fullListCalls = 0;
+      let summaryListCalls = 0;
+      const spiedStore: DataStore = Object.assign(Object.create(Object.getPrototypeOf(wsStore)), wsStore, {
+        listWhitePaperReports: async (uid: string, limit?: number) => {
+          fullListCalls++;
+          return wsStore.listWhitePaperReports(uid, limit);
+        },
+        listWhitePaperReportArtifactSummaries: async (uid: string, limit?: number) => {
+          summaryListCalls++;
+          return wsStore.listWhitePaperReportArtifactSummaries(uid, limit);
+        },
+      });
+
+      let connectCalls = 0;
+      let closedSessions = 0;
+      let connectDelayMs = 45;
+      let throwOnSend = false;
+
+      const mockCreateClient: typeof createLiveGenAIClient = () => ({
+        ai: {
+          live: {
+            connect: async (params: any) => {
+              connectCalls++;
+              await new Promise(resolve => setTimeout(resolve, connectDelayMs));
+              const mockSession = {
+                sendRealtimeInput: () => {
+                  if (throwOnSend) throw new Error("upstream socket closed");
+                },
+                sendClientContent: () => {
+                  if (throwOnSend) throw new Error("upstream socket closed");
+                },
+                sendToolResponse: () => {
+                  if (throwOnSend) throw new Error("upstream socket closed");
+                },
+                close: () => {
+                  closedSessions++;
+                },
+              };
+              setTimeout(() => {
+                params?.callbacks?.onmessage?.({ setupComplete: {} });
+              }, 5);
+              return mockSession as unknown as Session;
+            },
+          },
+        } as unknown as GoogleGenAI,
+        model: "gemini-4-live-test",
+        supportsThinkingLevel: true,
+        supportsProactiveVideo: false,
+        vertexai: false,
+      });
+
+      const httpServer = createServer();
+      const wss = attachLiveCompanionWebSocket(httpServer, spiedStore, mockCreateClient, {
+        heartbeatMs: 45,
+        maxConcurrentPerUser: 2,
+        verifyAuth: async headers => ({
+          ok: true,
+          userId: String(headers["x-test-user"] || wsUserId),
+        }),
+      });
+
+      await new Promise<void>(resolve => httpServer.listen(0, "127.0.0.1", resolve));
+      const addr = httpServer.address();
+      assert.ok(addr && typeof addr === "object");
+      const baseWsUrl = `ws://127.0.0.1:${addr.port}/ws/live`;
+
+      const openClient = (user: string, opts?: { autoPong?: boolean }) =>
+        new Promise<WebSocket>((resolve, reject) => {
+          const client = new WebSocket(baseWsUrl, {
+            headers: { "x-test-user": user },
+            autoPong: opts?.autoPong ?? true,
+          });
+          client.once("open", () => resolve(client));
+          client.once("error", reject);
+        });
+
+      try {
+        // 1. Duplicate `start` lock + PERF-4 summary read + uncaught send protection
+        const c1 = await openClient(wsUserId);
+        const received: Array<Record<string, unknown>> = [];
+        c1.on("message", data => {
+          try { received.push(JSON.parse(data.toString("utf8"))); } catch {}
+        });
+        c1.send(JSON.stringify({ type: "start" }));
+        c1.send(JSON.stringify({ type: "start" }));
+        c1.send(JSON.stringify({ type: "start" }));
+
+        await new Promise(resolve => setTimeout(resolve, 110));
+        assert.equal(connectCalls, 1, "Concurrent duplicate start frames must only create one upstream session");
+        assert.equal(summaryListCalls, 1, "startUpstreamSession must use listWhitePaperReportArtifactSummaries");
+        assert.equal(fullListCalls, 0, "startUpstreamSession must not fetch full WhitePaperReports");
+        assert.ok(received.some(m => m.type === "ready"), "Client should receive ready frame");
+
+        // Trigger throwing upstream send -> must be caught cleanly without crashing process
+        throwOnSend = true;
+        c1.send(Buffer.alloc(320, 1));
+        await new Promise(resolve => setTimeout(resolve, 40));
+        assert.ok(received.some(m => m.type === "error"), "Upstream send failure should emit error frame");
+        assert.ok(received.some(m => m.type === "closed"), "Upstream send failure should emit closed frame");
+        c1.close();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        throwOnSend = false;
+
+        // 2. Client disconnects mid-connect -> newly resolved upstream session must be closed immediately
+        const prevClosed = closedSessions;
+        const prevConnects = connectCalls;
+        connectDelayMs = 60;
+        const cLeak = await openClient(wsUserId);
+        cLeak.send(JSON.stringify({ type: "start" }));
+        await new Promise(resolve => setTimeout(resolve, 15));
+        cLeak.close();
+        await new Promise(resolve => setTimeout(resolve, 90));
+        assert.equal(connectCalls, prevConnects + 1);
+        assert.ok(closedSessions > prevClosed, "Upstream session resolving after client close must be closed immediately");
+
+        // 3. Per-user active WS concurrency cap (maxConcurrentPerUser = 2)
+        const capUser = "u_cap_check";
+        const s1 = await openClient(capUser);
+        const s2 = await openClient(capUser);
+        assert.equal(getActiveLiveConnectionCount(capUser), 2);
+
+        const rejectedStatus = await new Promise<number>((resolve, reject) => {
+          const s3 = new WebSocket(baseWsUrl, { headers: { "x-test-user": capUser } });
+          s3.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+          s3.once("open", () => {
+            s3.close();
+            reject(new Error("3rd concurrent WS for same user should have been rejected"));
+          });
+          s3.once("error", () => {});
+        });
+        assert.equal(rejectedStatus, 429, "Exceeding per-user WS cap must reject upgrade with HTTP 429");
+
+        // Closing one frees a slot for a replacement connection
+        await new Promise<void>(resolve => {
+          s1.once("close", () => resolve());
+          s1.close();
+        });
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(getActiveLiveConnectionCount(capUser), 1);
+
+        const s3Ok = await openClient(capUser);
+        assert.equal(getActiveLiveConnectionCount(capUser), 2);
+        await Promise.all([
+          new Promise<void>(resolve => { s2.once("close", () => resolve()); s2.close(); }),
+          new Promise<void>(resolve => { s3Ok.once("close", () => resolve()); s3Ok.close(); }),
+        ]);
+        await new Promise(resolve => setTimeout(resolve, 30));
+        assert.equal(getActiveLiveConnectionCount(capUser), 0, "Closing all connections must return user count to 0");
+
+        // 4. Heartbeat ping/pong terminates unresponsive client with autoPong: false
+        const hbUser = "u_hb_check";
+        const silentClient = await openClient(hbUser, { autoPong: false });
+        const closedByHeartbeat = await new Promise<boolean>(resolve => {
+          const t = setTimeout(() => resolve(false), 500);
+          silentClient.once("close", () => {
+            clearTimeout(t);
+            resolve(true);
+          });
+        });
+        assert.equal(closedByHeartbeat, true, "Unresponsive client missing pong must be terminated by heartbeat");
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(getActiveLiveConnectionCount(hbUser), 0);
+      } finally {
+        for (const client of wss.clients) {
+          try { client.terminate(); } catch {}
+        }
+        await new Promise<void>(resolve => wss.close(() => resolve()));
+        await new Promise<void>(resolve => httpServer.close(() => resolve()));
+      }
+    }
 
     console.log("live-companion.ts: all checks passed!");
   })();

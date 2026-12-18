@@ -21,19 +21,23 @@ import {
   SlidingWindowRateLimiter,
   applySecurityHeaders,
   applyShareReaderSecurityHeaders,
+  asyncHandler,
   buildOpenApiSpec,
   cleanJsonString,
   computeCompaction,
   computeMemoryArchiveStats,
+  computeShareReaderETag,
   deriveSessionTitle,
   formatQuickCaptureSpokenSummary,
   formatStructuredRequestLog,
   isAutoExecutable,
   isOriginAllowed,
   localGreetingForTimeZone,
+  matchesIfNoneMatch,
   normalizeAudioMimeType,
   normalizeRequestId,
   parseAllowedOrigins,
+  parseByteRange,
   rankPriorityTasks,
   resolvePublicBaseUrl,
   safeSeg,
@@ -51,6 +55,7 @@ import {
   initFirebaseAndStore,
   isActionBackgroundJobActive,
   isOpenProposal,
+  isSandboxAuthAllowed,
   verifyAnonymousFirebaseToken,
   verifyFirebaseAuth,
   type WhitePaperAssetStreamDescriptor,
@@ -192,6 +197,9 @@ setLogLevel(LogLevel.WARN);
 
 const app = express();
 app.disable("x-powered-by");
+// Trust exactly 1 reverse-proxy hop (Cloud Run Google Front End) so req.ip reflects the true client IP
+// instead of attacker-spoofable leftmost X-Forwarded-For values.
+app.set("trust proxy", 1);
 app.use((req, res, next) => {
   applySecurityHeaders((k, v) => res.setHeader(k, v), false);
   const requestId = normalizeRequestId(req.header("x-request-id"), crypto.randomUUID());
@@ -223,7 +231,7 @@ app.use(cors({
 }));
 app.use(express.json({ limit: "26mb" }));
 
-// Zero-dependency native gzip response compression for JSON/HTML/text/SVG >= 1 KB (70–85% cellular bandwidth savings).
+// Zero-dependency async native gzip response compression for JSON/HTML/text/SVG >= 1 KB (70–85% cellular bandwidth savings).
 app.use((req, res, next) => {
   const acceptEncoding = String(req.headers["accept-encoding"] || "");
   if (!/\bgzip\b/i.test(acceptEncoding)) {
@@ -231,7 +239,11 @@ app.use((req, res, next) => {
     return;
   }
   const origSend = res.send.bind(res);
+  let sendInFlight = false;
   res.send = ((body?: any) => {
+    if (sendInFlight || res.headersSent || res.writableEnded) {
+      return res;
+    }
     try {
       const ct = String(res.getHeader("Content-Type") || "");
       const alreadyEncoded = Boolean(res.getHeader("Content-Encoding"));
@@ -243,13 +255,27 @@ app.use((req, res, next) => {
             ? Buffer.from(body, "utf8")
             : null;
         if (buf && buf.length >= 1024) {
-          const gz = zlib.gzipSync(buf, { level: 6 });
-          if (gz.length < buf.length) {
-            res.setHeader("Content-Encoding", "gzip");
-            res.setHeader("Vary", "Accept-Encoding");
-            res.setHeader("Content-Length", String(gz.length));
-            return origSend(gz);
-          }
+          sendInFlight = true;
+          zlib.gzip(buf, { level: 6 }, (err, gz) => {
+            if (res.headersSent || res.writableEnded || res.destroyed) return;
+            try {
+              if (!err && gz && gz.length < buf.length) {
+                res.setHeader("Content-Encoding", "gzip");
+                res.vary("Accept-Encoding");
+                res.setHeader("Content-Length", String(gz.length));
+                origSend(gz);
+                return;
+              }
+            } catch {
+              // Fall back cleanly to uncompressed response
+            }
+            try {
+              if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+                origSend(body);
+              }
+            } catch {}
+          });
+          return res;
         }
       }
     } catch {
@@ -286,23 +312,17 @@ async function streamAssetDescriptor(
   },
 ): Promise<void> {
   const totalLen = descriptor.byteSize;
-  const safeName = descriptor.fileName.replace(/"/g, "");
+  const safeName = descriptor.fileName.replace(/[\r\n"\\]/g, "").trim() || "download";
   const dispositionHeader = opts.disposition ? `${opts.disposition}; filename="${safeName}"` : undefined;
 
-  let start = 0;
-  let end = totalLen - 1;
-  let isRange = false;
-  const rangeHeader = String(req.headers.range || "");
-  const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
-  if (match && totalLen > 0) {
-    isRange = true;
-    start = match[1] ? Math.min(totalLen - 1, Number(match[1])) : 0;
-    end = match[2] ? Math.min(totalLen - 1, Number(match[2])) : totalLen - 1;
-    if (start > end || start >= totalLen) {
-      res.status(416).setHeader("Content-Range", `bytes */${totalLen}`).end();
-      return;
-    }
+  const parsedRange = parseByteRange(String(req.headers.range || ""), totalLen);
+  if (parsedRange.kind === "unsatisfiable") {
+    res.status(416).setHeader("Content-Range", `bytes */${totalLen}`).end();
+    return;
   }
+  const isRange = parsedRange.kind === "range";
+  const start = isRange ? parsedRange.start : 0;
+  const end = isRange ? parsedRange.end : Math.max(0, totalLen - 1);
 
   const contentLength = totalLen > 0 ? end - start + 1 : 0;
 
@@ -446,11 +466,11 @@ app.get("/api/config", (_req, res) => {
     location: process.env.GOOGLE_CLOUD_LOCATION || "global",
     agentEngineId: process.env.VERTEX_AI_AGENT_ENGINE_ID || null,
     googleIosClientId: process.env.GOOGLE_IOS_CLIENT_ID || null,
-    sandboxAuthEnabled: process.env.ALLOW_SANDBOX_AUTH === "true" || process.env.NODE_ENV !== "production",
+    sandboxAuthEnabled: isSandboxAuthAllowed(),
   });
 });
 
-app.get("/api/slides/media/:token", async (req, res) => {
+app.get("/api/slides/media/:token", asyncHandler(async (req, res) => {
   const token = String(req.params.token || "").trim();
   if (!/^[a-f0-9]{48}$/.test(token)) {
     res.status(404).end();
@@ -474,20 +494,22 @@ app.get("/api/slides/media/:token", async (req, res) => {
     console.warn("[slides-media] Fetch failed:", err?.message || err);
     res.status(500).end();
   }
-});
+}));
 
 // ---- Public Shareable Web Reader (/r/:token & /r/:token/audio) -------------
 const shareReaderLimiter = new SlidingWindowRateLimiter(90, 60_000);
-
-app.get("/r/:token", async (req, res) => {
-  const ipKey = `share:${String(req.headers["x-forwarded-for"] || req.ip || "anon").split(",")[0].trim()}`;
-  const rl = shareReaderLimiter.consume(ipKey);
+const shareReaderRateLimit: express.RequestHandler = (req, res, next) => {
+  const clientIp = (req.ip || req.socket?.remoteAddress || "anon").trim();
+  const rl = shareReaderLimiter.consume(`share:${clientIp}`);
   if (!rl.allowed) {
     res.setHeader("Retry-After", String(rl.retryAfterSeconds));
     res.status(429).send("Too many requests — please try again shortly.");
     return;
   }
+  next();
+};
 
+app.get("/r/:token", shareReaderRateLimit, asyncHandler(async (req, res) => {
   const token = String(req.params.token || "").trim();
   if (!/^[a-f0-9]{64}$/.test(token)) {
     res.status(404).send("Shared report not found or link expired.");
@@ -509,6 +531,29 @@ app.get("/r/:token", async (req, res) => {
       return;
     }
 
+    // Compute metadata-based ETag BEFORE downloading blobs or incrementing view counts so 304s do zero blob I/O.
+    const etag = computeShareReaderETag({
+      reportId: report.id,
+      reportUpdatedAt: report.updatedAt,
+      token: shareLink.token,
+      expiresAt: shareLink.expiresAt,
+      includeSlidesLink: shareLink.includeSlidesLink,
+      includeAudio: shareLink.includeAudio,
+      includeVideo: shareLink.includeVideo,
+      includeParallaxStory: shareLink.includeParallaxStory,
+      brandKit: prefs?.brandKit,
+      assetVersions: report.assets.map(a => `${a.id}:${a.createdAt || ""}`),
+    });
+
+    applyShareReaderSecurityHeaders((k, v) => res.setHeader(k, v));
+    res.setHeader("ETag", etag);
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+
+    if (matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
+      res.status(304).end();
+      return;
+    }
+
     const blobs = (
       await Promise.all(
         report.assets.map(a => store.getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, a.id).catch(() => null)),
@@ -522,25 +567,15 @@ app.get("/r/:token", async (req, res) => {
       brandKit: prefs?.brandKit,
     });
 
-    const etag = `"${crypto.createHash("sha256").update(html).digest("hex").slice(0, 20)}"`;
-    applyShareReaderSecurityHeaders((k, v) => res.setHeader(k, v));
-    res.setHeader("ETag", etag);
-    res.setHeader("Content-Type", "text/html; charset=utf-8");
-
     store.incrementShareLinkViewCount(token).catch(() => {});
-
-    if (req.headers["if-none-match"] === etag) {
-      res.status(304).end();
-      return;
-    }
     res.status(200).send(html);
   } catch (err: any) {
     console.warn("[share-reader] Render failed:", err?.message || err);
     res.status(500).send("Could not render shared report.");
   }
-});
+}));
 
-app.get("/r/:token/audio", async (req, res) => {
+app.get("/r/:token/audio", shareReaderRateLimit, asyncHandler(async (req, res) => {
   const token = String(req.params.token || "").trim();
   if (!/^[a-f0-9]{64}$/.test(token)) {
     res.status(404).end();
@@ -576,9 +611,9 @@ app.get("/r/:token/audio", async (req, res) => {
     console.warn("[share-reader] Audio stream failed:", err?.message || err);
     res.status(500).end();
   }
-});
+}));
 
-app.get("/r/:token/video", async (req, res) => {
+app.get("/r/:token/video", shareReaderRateLimit, asyncHandler(async (req, res) => {
   const token = String(req.params.token || "").trim();
   if (!/^[a-f0-9]{64}$/.test(token)) {
     res.status(404).end();
@@ -611,9 +646,9 @@ app.get("/r/:token/video", async (req, res) => {
     console.warn("[share-reader] Video stream failed:", err?.message || err);
     res.status(500).end();
   }
-});
+}));
 
-app.get("/r/:token/video/thumb", async (req, res) => {
+app.get("/r/:token/video/thumb", shareReaderRateLimit, asyncHandler(async (req, res) => {
   const token = String(req.params.token || "").trim();
   if (!/^[a-f0-9]{64}$/.test(token)) {
     res.status(404).end();
@@ -648,9 +683,9 @@ app.get("/r/:token/video/thumb", async (req, res) => {
     console.warn("[share-reader] Video thumb failed:", err?.message || err);
     res.status(500).end();
   }
-});
+}));
 
-app.get("/r/:token/video/captions.vtt", async (req, res) => {
+app.get("/r/:token/video/captions.vtt", shareReaderRateLimit, asyncHandler(async (req, res) => {
   const token = String(req.params.token || "").trim();
   if (!/^[a-f0-9]{64}$/.test(token)) {
     res.status(404).end();
@@ -681,17 +716,9 @@ app.get("/r/:token/video/captions.vtt", async (req, res) => {
     console.warn("[share-reader] Video captions failed:", err?.message || err);
     res.status(500).end();
   }
-});
+}));
 
-app.get("/r/:token/story", async (req, res) => {
-  const ipKey = `share:${String(req.headers["x-forwarded-for"] || req.ip || "anon").split(",")[0].trim()}`;
-  const rl = shareReaderLimiter.consume(ipKey);
-  if (!rl.allowed) {
-    res.setHeader("Retry-After", String(rl.retryAfterSeconds));
-    res.status(429).send("Too many requests — please try again shortly.");
-    return;
-  }
-
+app.get("/r/:token/story", shareReaderRateLimit, asyncHandler(async (req, res) => {
   const token = String(req.params.token || "").trim();
   if (!/^[a-f0-9]{64}$/.test(token)) {
     res.status(404).send("Shared 2.5D story not found or link expired.");
@@ -739,9 +766,9 @@ app.get("/r/:token/story", async (req, res) => {
     console.warn("[share-reader] 2.5D story render failed:", err?.message || err);
     res.status(500).send("Could not render shared 2.5D story.");
   }
-});
+}));
 
-app.get("/r/:token/story/layer/:assetId", async (req, res) => {
+app.get("/r/:token/story/layer/:assetId", shareReaderRateLimit, asyncHandler(async (req, res) => {
   const token = String(req.params.token || "").trim();
   if (!/^[a-f0-9]{64}$/.test(token)) {
     res.status(404).end();
@@ -793,10 +820,10 @@ app.get("/r/:token/story/layer/:assetId", async (req, res) => {
     console.warn("[share-reader] 2.5D story layer stream failed:", err?.message || err);
     res.status(500).end();
   }
-});
+}));
 
 // ---- Cloud Scheduler Proactive Morning Briefing Trigger (Timing-Safe Auth) -
-app.post("/api/cron/proactive-briefings", async (req, res) => {
+app.post("/api/cron/proactive-briefings", asyncHandler(async (req, res) => {
   const configuredSecret = (process.env.MEEKER_CRON_SECRET || "").trim();
   const headerSecret =
     String(req.header("x-meeker-cron-secret") || "").trim()
@@ -815,7 +842,7 @@ app.post("/api/cron/proactive-briefings", async (req, res) => {
     console.error("[cron] Proactive morning briefings failed:", err?.message || err);
     res.status(500).json({ error: err?.message || "Briefing dispatch failed" });
   }
-});
+}));
 
 // ---- Protected user routes -------------------------------------------------
 
@@ -824,7 +851,7 @@ api.use((_req, res, next) => {
   applySecurityHeaders((k, v) => res.setHeader(k, v), true);
   next();
 });
-api.use(verifyFirebaseAuth);
+api.use(asyncHandler(verifyFirebaseAuth));
 
 const aiLimiter = new SlidingWindowRateLimiter(Number(process.env.AI_RATE_LIMIT_PER_MIN) || 60, 60_000);
 const aiRateLimit: express.RequestHandler = (req, res, next) => {
@@ -968,7 +995,7 @@ async function updateExternalWorkspaceItem(
 }
 
 // Streaming NDJSON pipeline (Scribant's core live voice-to-action loop) + Firestore & Memory sync
-api.post("/live", aiRateLimit, async (req, res) => {
+api.post("/live", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(LiveSchema, req.body, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -1075,7 +1102,7 @@ api.post("/live", aiRateLimit, async (req, res) => {
   } finally {
     if (!res.writableEnded) res.end();
   }
-});
+}));
 
 const AnalyzeSchema = z.object({
   text: z.string().min(1).max(MAX_TRANSCRIPT_CHARS),
@@ -1088,7 +1115,7 @@ const AnalyzeSchema = z.object({
   reminderLists: z.array(ReminderListDescriptorSchema).max(50).optional(),
 });
 
-api.post("/analyze", aiRateLimit, async (req, res) => {
+api.post("/analyze", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(AnalyzeSchema, req.body, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -1180,11 +1207,11 @@ api.post("/analyze", aiRateLimit, async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Analysis failed" });
   }
-});
+}));
 
 const ProofSchema = z.object({ text: z.string().min(1).max(MAX_TRANSCRIPT_CHARS) });
 
-api.post("/transcribe-correct", aiRateLimit, async (req, res) => {
+api.post("/transcribe-correct", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(ProofSchema, req.body, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -1207,7 +1234,7 @@ api.post("/transcribe-correct", aiRateLimit, async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Proofread failed" });
   }
-});
+}));
 
 const AudioSchema = z.object({
   audio: z.string().min(1).max(MAX_AUDIO_BASE64_CHARS),
@@ -1216,7 +1243,7 @@ const AudioSchema = z.object({
   maxSpeakers: z.number().min(1).max(8).optional(),
 });
 
-api.post("/transcribe-audio", aiRateLimit, async (req, res) => {
+api.post("/transcribe-audio", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(AudioSchema, req.body, res);
   if (!data) return;
   const cleanMime = normalizeAudioMimeType(data.mimeType);
@@ -1261,14 +1288,14 @@ api.post("/transcribe-audio", aiRateLimit, async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Audio transcription failed" });
   }
-});
+}));
 
 const SearchSchema = z.object({
   query: z.string().min(1).max(MAX_QUERY_CHARS),
   depth: z.enum(["brief", "deep", "compare"]).optional(),
 });
 
-api.post("/search", aiRateLimit, async (req, res) => {
+api.post("/search", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(SearchSchema, req.body, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -1283,7 +1310,7 @@ api.post("/search", aiRateLimit, async (req, res) => {
     console.warn("[search] Grounded search failed:", { userId, query: data.query.slice(0, 120), error: error?.message || String(error) });
     res.status(500).json({ error: error?.message || "Grounded search failed" });
   }
-});
+}));
 
 // ---- Publication White Paper Studio (Deep Research + Nano Banana Visuals + Exact SVG Charts) ----
 
@@ -1293,7 +1320,7 @@ const StartWhitePaperSchema = z.object({
   query: z.string().min(1).max(MAX_QUERY_CHARS).optional(),
 });
 
-api.post("/research/:itemId/whitepaper", aiRateLimit, async (req, res) => {
+api.post("/research/:itemId/whitepaper", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(StartWhitePaperSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -1341,7 +1368,7 @@ api.post("/research/:itemId/whitepaper", aiRateLimit, async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Could not start white paper generation" });
   }
-});
+}));
 
 function withSynthesizedWhitePaperVariants(report: WhitePaperReport): WhitePaperReport {
   if (report.whitePaperVariants && report.whitePaperVariants.length > 0) return report;
@@ -1354,14 +1381,14 @@ function withSynthesizedWhitePaperVariants(report: WhitePaperReport): WhitePaper
   };
 }
 
-api.get("/research/reports", async (req, res) => {
+api.get("/research/reports", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
   const reports = (await store.listWhitePaperReports(userId, limit)).map(withSynthesizedWhitePaperVariants);
   res.json({ reports });
-});
+}));
 
-api.get("/research/reports/:reportId", async (req, res) => {
+api.get("/research/reports/:reportId", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const rawId = safeSeg(req.params.reportId, "wp");
   let report = await store.getWhitePaperReport(userId, rawId);
@@ -1374,9 +1401,9 @@ api.get("/research/reports/:reportId", async (req, res) => {
   }
   const healed = await reapStaleStudioReport({ store, userId, report });
   res.json({ report: withSynthesizedWhitePaperVariants(healed) });
-});
+}));
 
-api.get("/research/reports/:reportId/assets/:assetId", async (req, res) => {
+api.get("/research/reports/:reportId/assets/:assetId", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const assetId = safeSeg(req.params.assetId, "asset");
@@ -1389,13 +1416,13 @@ api.get("/research/reports/:reportId/assets/:assetId", async (req, res) => {
     defaultMimeType: "application/octet-stream",
     disposition: "inline",
   });
-});
+}));
 
 const RegenerateAssetSchema = z.object({
   direction: z.string().max(500).optional(),
 });
 
-api.post("/research/reports/:reportId/assets/:assetId/regenerate", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/assets/:assetId/regenerate", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(RegenerateAssetSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -1414,9 +1441,9 @@ api.post("/research/reports/:reportId/assets/:assetId/regenerate", aiRateLimit, 
     const status = /not found/i.test(String(error?.message)) ? 404 : 500;
     res.status(status).json({ error: error?.message || "Asset regeneration failed" });
   }
-});
+}));
 
-api.get("/research/reports/:reportId/html", async (req, res) => {
+api.get("/research/reports/:reportId/html", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const report = await store.getWhitePaperReport(userId, reportId);
@@ -1436,7 +1463,7 @@ api.get("/research/reports/:reportId/html", async (req, res) => {
   const html = renderWhitePaperStandaloneHTML(report, blobs, style, prefs?.brandKit, visualTheme);
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.status(200).send(html);
-});
+}));
 
 // ---- Opt-In Shareable Web Reader Links (Create / Revoke) -------------------
 
@@ -1449,7 +1476,7 @@ const CreateShareLinkSchema = z.object({
   regenerate: z.boolean().optional(),
 });
 
-api.post("/research/reports/:reportId/share", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/share", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(CreateShareLinkSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -1474,9 +1501,9 @@ api.post("/research/reports/:reportId/share", aiRateLimit, async (req, res) => {
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.delete("/research/reports/:reportId/share", async (req, res) => {
+api.delete("/research/reports/:reportId/share", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   try {
@@ -1485,7 +1512,7 @@ api.delete("/research/reports/:reportId/share", async (req, res) => {
   } catch (err: any) {
     res.status(500).json({ error: err?.message || "Could not revoke share link" });
   }
-});
+}));
 
 // ---- Device Push Registration & Proactive Morning Briefing Test ------------
 
@@ -1500,7 +1527,7 @@ const RegisterDeviceSchema = z.object({
   morningBriefingMinute: z.number().int().min(0).max(59).optional(),
 });
 
-api.post("/devices/register", async (req, res) => {
+api.post("/devices/register", asyncHandler(async (req, res) => {
   const data = parseOr400(RegisterDeviceSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -1519,16 +1546,16 @@ api.post("/devices/register", async (req, res) => {
     updatedAt: new Date().toISOString(),
   });
   res.json({ ok: true, device: saved });
-});
+}));
 
-api.delete("/devices/:deviceId", async (req, res) => {
+api.delete("/devices/:deviceId", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const deviceId = safeSeg(req.params.deviceId, "ios");
   await store.deleteDevicePushRegistration(userId, deviceId);
   res.json({ ok: true });
-});
+}));
 
-api.post("/briefing/test-push", aiRateLimit, async (req, res) => {
+api.post("/briefing/test-push", aiRateLimit, asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const [prefs, items, devices] = await Promise.all([
     store.getPreferences(userId),
@@ -1545,7 +1572,7 @@ api.post("/briefing/test-push", aiRateLimit, async (req, res) => {
     deliveredCount,
     results,
   });
-});
+}));
 
 // ---- Real-Time Live Meeting Mode (Diarized Chunked Meeting Studio) ---------
 
@@ -1571,22 +1598,22 @@ const FinalizeMeetingSchema = z.object({
   title: z.string().max(120).optional(),
 });
 
-api.post("/meetings", aiRateLimit, async (req, res) => {
+api.post("/meetings", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(StartMeetingSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
   const meeting = await startMeetingSession({ store, userId, title: data.title });
   res.status(201).json({ ok: true, meeting });
-});
+}));
 
-api.get("/meetings", async (req, res) => {
+api.get("/meetings", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
   const meetings = await store.listMeetingSessions(userId, limit);
   res.json({ ok: true, meetings });
-});
+}));
 
-api.get("/meetings/:meetingId", async (req, res) => {
+api.get("/meetings/:meetingId", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const meetingId = safeSeg(req.params.meetingId, "mtg");
   const meeting = await store.getMeetingSession(userId, meetingId);
@@ -1596,9 +1623,9 @@ api.get("/meetings/:meetingId", async (req, res) => {
   }
   const actionItems = await store.listActionItems(userId, { sessionId: meeting.id });
   res.json({ ok: true, meeting, actionItems });
-});
+}));
 
-api.post("/meetings/:meetingId/chunk", aiRateLimit, async (req, res) => {
+api.post("/meetings/:meetingId/chunk", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(MeetingChunkSchema, req.body || {}, res);
   if (!data) return;
   if (!data.audioBase64 && !data.transcriptText) {
@@ -1634,9 +1661,9 @@ api.post("/meetings/:meetingId/chunk", aiRateLimit, async (req, res) => {
     const msg = String(err?.message || "Meeting chunk failed");
     res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
   }
-});
+}));
 
-api.patch("/meetings/:meetingId/speakers", async (req, res) => {
+api.patch("/meetings/:meetingId/speakers", asyncHandler(async (req, res) => {
   const data = parseOr400(RenameSpeakersSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -1653,9 +1680,9 @@ api.patch("/meetings/:meetingId/speakers", async (req, res) => {
     const msg = String(err?.message || "Could not rename speakers");
     res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
   }
-});
+}));
 
-api.post("/meetings/:meetingId/finalize", aiRateLimit, async (req, res) => {
+api.post("/meetings/:meetingId/finalize", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(FinalizeMeetingSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -1672,9 +1699,9 @@ api.post("/meetings/:meetingId/finalize", aiRateLimit, async (req, res) => {
     const msg = String(err?.message || "Could not finalize meeting");
     res.status(/not found/i.test(msg) ? 404 : 500).json({ error: msg });
   }
-});
+}));
 
-api.get("/research/reports/:reportId/bundle.zip", async (req, res) => {
+api.get("/research/reports/:reportId/bundle.zip", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const style = typeof req.query.style === "string" ? normalizeReportStyle(req.query.style) : undefined;
@@ -1687,7 +1714,7 @@ api.get("/research/reports/:reportId/bundle.zip", async (req, res) => {
     const status = /not found/i.test(String(error?.message)) ? 404 : 500;
     res.status(status).json({ error: error?.message || "Could not build white paper archive" });
   }
-});
+}));
 
 const ExportGoogleDocSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
@@ -1695,7 +1722,7 @@ const ExportGoogleDocSchema = z.object({
   accessToken: z.string().min(10).optional(),
 });
 
-api.post("/research/reports/:reportId/google-doc", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/google-doc", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(ExportGoogleDocSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -1735,7 +1762,7 @@ api.post("/research/reports/:reportId/google-doc", aiRateLimit, async (req, res)
     }
     res.status(500).json({ error: msg });
   }
-});
+}));
 
 const FallbackWhitePaperSchema = z.object({
   actionItemId: z.string().max(120).optional(),
@@ -1789,7 +1816,7 @@ const GoogleSlidesSchema = z.object({
   fallbackReport: FallbackWhitePaperSchema.optional(),
 });
 
-api.post("/research/reports/:reportId/google-slides", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/google-slides", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(GoogleSlidesSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -1829,7 +1856,7 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, async (req, r
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
 const RefineSlidesSchema = z.object({
   instructions: z.string().min(3).max(1500),
@@ -1841,7 +1868,7 @@ const RefineSlidesSchema = z.object({
   accessToken: z.string().min(10).optional(),
 });
 
-api.post("/research/reports/:reportId/google-slides/refine", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/google-slides/refine", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(RefineSlidesSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -1875,14 +1902,14 @@ api.post("/research/reports/:reportId/google-slides/refine", aiRateLimit, async 
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
 const SlideCritiqueSchema = z.object({
   preset: z.enum(["counter_narrative", "throughline", "belief_shift", "cold_open", "timing"]),
   fallbackReport: FallbackWhitePaperSchema.optional(),
 });
 
-api.post("/research/reports/:reportId/google-slides/critique", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/google-slides/critique", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(SlideCritiqueSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -1901,7 +1928,7 @@ api.post("/research/reports/:reportId/google-slides/critique", aiRateLimit, asyn
     const status = /not found/i.test(msg) ? 404 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
 // ---- Infographic Studio (Portrait 3:4 & Landscape 16:9) --------------------
 
@@ -1936,7 +1963,7 @@ const RefineInfographicSchema = z.object({
   accessToken: z.string().min(10).optional(),
 });
 
-api.post("/research/reports/:reportId/infographic", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/infographic", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(InfographicJobSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -1966,9 +1993,9 @@ api.post("/research/reports/:reportId/infographic", aiRateLimit, async (req, res
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.post("/research/infographic", aiRateLimit, async (req, res) => {
+api.post("/research/infographic", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(StandaloneInfographicSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -2029,9 +2056,9 @@ api.post("/research/infographic", aiRateLimit, async (req, res) => {
     console.warn(`[infographic] Standalone start failed (user=${userId}):`, msg);
     res.status(500).json({ error: msg });
   }
-});
+}));
 
-api.post("/research/reports/:reportId/infographic/refine", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/infographic/refine", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(RefineInfographicSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -2059,9 +2086,9 @@ api.post("/research/reports/:reportId/infographic/refine", aiRateLimit, async (r
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.delete("/research/reports/:reportId/infographic/variants/:variantId", async (req, res) => {
+api.delete("/research/reports/:reportId/infographic/variants/:variantId", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const variantId = safeSeg(req.params.variantId, "");
@@ -2077,9 +2104,9 @@ api.delete("/research/reports/:reportId/infographic/variants/:variantId", async 
     const status = /not found/i.test(msg) ? 404 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.get("/research/reports/:reportId/infographic/image", async (req, res) => {
+api.get("/research/reports/:reportId/infographic/image", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const report = await store.getWhitePaperReport(userId, reportId);
@@ -2112,7 +2139,7 @@ api.get("/research/reports/:reportId/infographic/image", async (req, res) => {
     defaultMimeType: "image/png",
     disposition: "inline",
   });
-});
+}));
 
 // ---- Video Studio (Explainer & Cinematic Veo 3.1 Hybrid MP4) ---------------
 
@@ -2143,7 +2170,7 @@ const StandaloneVideoSchema = z.object({
   accessToken: z.string().min(10).optional(),
 });
 
-api.post("/research/reports/:reportId/video", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/video", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(VideoJobSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -2177,9 +2204,9 @@ api.post("/research/reports/:reportId/video", aiRateLimit, async (req, res) => {
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.post("/research/video", aiRateLimit, async (req, res) => {
+api.post("/research/video", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(StandaloneVideoSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -2252,9 +2279,9 @@ api.post("/research/video", aiRateLimit, async (req, res) => {
     console.warn(`[video-studio] Standalone start failed (user=${userId}):`, msg);
     res.status(500).json({ error: msg });
   }
-});
+}));
 
-api.delete("/research/reports/:reportId/video/variants/:variantId", async (req, res) => {
+api.delete("/research/reports/:reportId/video/variants/:variantId", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const variantId = safeSeg(req.params.variantId, "");
@@ -2270,9 +2297,9 @@ api.delete("/research/reports/:reportId/video/variants/:variantId", async (req, 
     const status = /not found/i.test(msg) ? 404 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.get("/research/reports/:reportId/video/media", async (req, res) => {
+api.get("/research/reports/:reportId/video/media", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const report = await store.getWhitePaperReport(userId, reportId);
@@ -2305,9 +2332,9 @@ api.get("/research/reports/:reportId/video/media", async (req, res) => {
     defaultMimeType: "video/mp4",
     disposition: "inline",
   });
-});
+}));
 
-api.get("/research/reports/:reportId/video/thumbnail", async (req, res) => {
+api.get("/research/reports/:reportId/video/thumbnail", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const report = await store.getWhitePaperReport(userId, reportId);
@@ -2340,7 +2367,7 @@ api.get("/research/reports/:reportId/video/thumbnail", async (req, res) => {
     defaultMimeType: "image/jpeg",
     disposition: "inline",
   });
-});
+}));
 
 const RefineVideoSchema = z.object({
   instructions: z.string().min(3).max(1500),
@@ -2355,7 +2382,7 @@ const RefineVideoSchema = z.object({
   accessToken: z.string().min(10).optional(),
 });
 
-api.post("/research/reports/:reportId/video/refine", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/video/refine", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(RefineVideoSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -2387,7 +2414,7 @@ api.post("/research/reports/:reportId/video/refine", aiRateLimit, async (req, re
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
 // ---- 2.5D Parallax & Native Alpha Studio -----------------------------------
 
@@ -2401,7 +2428,7 @@ const ParallaxStoryJobSchema = z.object({
   fallbackReport: FallbackWhitePaperSchema.optional(),
 });
 
-api.post("/research/reports/:reportId/story", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/story", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(ParallaxStoryJobSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -2459,9 +2486,9 @@ api.post("/research/reports/:reportId/story", aiRateLimit, async (req, res) => {
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.get("/research/reports/:reportId/story/html", async (req, res) => {
+api.get("/research/reports/:reportId/story/html", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const variantId = typeof req.query.variantId === "string" && req.query.variantId.trim()
@@ -2505,9 +2532,9 @@ api.get("/research/reports/:reportId/story/html", async (req, res) => {
     `default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
   );
   res.status(200).send(html);
-});
+}));
 
-api.get("/research/reports/:reportId/story/layer/:assetId", async (req, res) => {
+api.get("/research/reports/:reportId/story/layer/:assetId", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const rawAssetId = String(req.params.assetId || "").trim();
@@ -2547,7 +2574,7 @@ api.get("/research/reports/:reportId/story/layer/:assetId", async (req, res) => 
     disposition: "inline",
     extraHeaders: { "X-Content-Type-Options": "nosniff" },
   });
-});
+}));
 
 // ---- Bring Your Own Sources (BYOS: URL, YouTube, PDF, Image, Text) ---------
 
@@ -2564,7 +2591,7 @@ const IngestSourceSchema = z.object({
   visualThemeId: z.string().max(64).optional(),
 });
 
-api.post("/sources/ingest", aiRateLimit, async (req, res) => {
+api.post("/sources/ingest", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(IngestSourceSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -2586,9 +2613,9 @@ api.post("/sources/ingest", aiRateLimit, async (req, res) => {
     console.warn(`[sources] Ingest failed (user=${userId}, status=${status}):`, msg);
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.post("/research/reports/:reportId/sources", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/sources", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(IngestSourceSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -2611,9 +2638,9 @@ api.post("/research/reports/:reportId/sources", aiRateLimit, async (req, res) =>
     console.warn(`[sources] Attach failed for ${reportId} (user=${userId}, status=${status}):`, msg);
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.delete("/research/reports/:reportId/sources/:sourceId", async (req, res) => {
+api.delete("/research/reports/:reportId/sources/:sourceId", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const sourceId = safeSeg(req.params.sourceId, "");
@@ -2632,7 +2659,7 @@ api.delete("/research/reports/:reportId/sources/:sourceId", async (req, res) => 
         : 500;
     res.status(status).json({ error: String(error?.message || "Could not delete source") });
   }
-});
+}));
 
 const RefineSheetSchema = z.object({
   instructions: z.string().min(3).max(1500),
@@ -2640,7 +2667,7 @@ const RefineSheetSchema = z.object({
   accessToken: z.string().min(10).optional(),
 });
 
-api.post("/research/reports/:reportId/google-sheet/refine", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/google-sheet/refine", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(RefineSheetSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -2668,14 +2695,14 @@ api.post("/research/reports/:reportId/google-sheet/refine", aiRateLimit, async (
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
 const RefineWhitePaperSchema = z.object({
   instructions: z.string().min(3).max(1500),
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
 });
 
-api.post("/research/reports/:reportId/refine", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/refine", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(RefineWhitePaperSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -2694,7 +2721,7 @@ api.post("/research/reports/:reportId/refine", aiRateLimit, async (req, res) => 
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
 // ---- Multi-Variant White Paper Studio & Web Research Enrichment (v2.8.0) ---
 
@@ -2709,7 +2736,7 @@ const WhitePaperVariantSchema = z.object({
   force: z.boolean().optional(),
 });
 
-api.post("/research/reports/:reportId/whitepaper-variant", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/whitepaper-variant", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(WhitePaperVariantSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -2740,9 +2767,9 @@ api.post("/research/reports/:reportId/whitepaper-variant", aiRateLimit, async (r
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.get("/research/reports/:reportId/whitepaper-variant/:variantId", async (req, res) => {
+api.get("/research/reports/:reportId/whitepaper-variant/:variantId", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const variantId = safeSeg(req.params.variantId, "");
@@ -2771,13 +2798,13 @@ api.get("/research/reports/:reportId/whitepaper-variant/:variantId", async (req,
     const msg = String(error?.message || "Could not load White Paper variant");
     res.status(500).json({ error: msg });
   }
-});
+}));
 
 const EnrichResearchSchema = z.object({
   instructions: z.string().max(1500).optional(),
 });
 
-api.post("/research/reports/:reportId/enrich-research", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/enrich-research", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(EnrichResearchSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -2800,7 +2827,7 @@ api.post("/research/reports/:reportId/enrich-research", aiRateLimit, async (req,
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
 const OptionalMarkdownFallbackSchema = FallbackWhitePaperSchema.extend({
   markdown: z.string().max(200_000).optional(),
@@ -2822,7 +2849,7 @@ const StandaloneGoogleSheetSchema = z.object({
   accessToken: z.string().min(10).optional(),
 });
 
-api.post("/research/reports/:reportId/google-sheet", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/google-sheet", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(GoogleSheetSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -2863,9 +2890,9 @@ api.post("/research/reports/:reportId/google-sheet", aiRateLimit, async (req, re
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
-api.post("/research/google-sheet", aiRateLimit, async (req, res) => {
+api.post("/research/google-sheet", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(StandaloneGoogleSheetSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -2934,9 +2961,9 @@ api.post("/research/google-sheet", aiRateLimit, async (req, res) => {
     console.warn(`[google-sheet] Standalone start failed (user=${userId}):`, msg);
     res.status(500).json({ error: msg });
   }
-});
+}));
 
-api.post("/research/reports/:reportId/audio/preview", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/audio/preview", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(FullAudioSchema, req.body || {}, res);
   if (!data) return;
   if (!data.immersive) {
@@ -2968,9 +2995,9 @@ api.post("/research/reports/:reportId/audio/preview", aiRateLimit, async (req, r
     const status = msg === "Project not found." ? 404 : msg.startsWith("Wait until") ? 409 : 502;
     res.status(status).json({ error: status === 502 ? "Could not produce the audio preview. Please try again." : msg });
   }
-});
+}));
 
-api.post("/research/reports/:reportId/audio", aiRateLimit, async (req, res) => {
+api.post("/research/reports/:reportId/audio", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(FullAudioSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -2998,7 +3025,7 @@ api.post("/research/reports/:reportId/audio", aiRateLimit, async (req, res) => {
     const status = /not found/i.test(msg) ? 404 : /wait until/i.test(msg) ? 409 : 500;
     res.status(status).json({ error: msg });
   }
-});
+}));
 
 // ---- Account Migration (Anonymous -> Google Sign-In) -----------------------
 
@@ -3006,7 +3033,7 @@ const MergeAnonymousSchema = z.object({
   previousFirebaseIdToken: z.string().min(10).max(8_000),
 });
 
-api.post("/account/merge-anonymous", async (req, res) => {
+api.post("/account/merge-anonymous", asyncHandler(async (req, res) => {
   const data = parseOr400(MergeAnonymousSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -3030,9 +3057,9 @@ api.post("/account/merge-anonymous", async (req, res) => {
     console.error(`[account] Merge failed ${prev.userId} -> ${userId}:`, error?.message || error);
     res.status(500).json({ error: error?.message || "Account merge failed" });
   }
-});
+}));
 
-api.get("/research/reports/:reportId/audio/download", async (req, res) => {
+api.get("/research/reports/:reportId/audio/download", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const reportId = safeSeg(req.params.reportId, "wp");
   const report = await store.getWhitePaperReport(userId, reportId);
@@ -3054,7 +3081,7 @@ api.get("/research/reports/:reportId/audio/download", async (req, res) => {
       ? { "X-Meeker-Audio-Duration": String(report.fullAudioDurationSeconds) }
       : undefined,
   });
-});
+}));
 
 // ---- Memory Bank Endpoints -------------------------------------------------
 
@@ -3069,7 +3096,7 @@ const MemoryIngestSchema = z.object({
   liveSummary: z.string().max(50_000).optional(),
 });
 
-api.post("/memory/ingest", aiRateLimit, async (req, res) => {
+api.post("/memory/ingest", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(MemoryIngestSchema, req.body, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -3115,9 +3142,9 @@ api.post("/memory/ingest", aiRateLimit, async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Memory ingest failed" });
   }
-});
+}));
 
-const handleMemoryRetrieve = async (req: express.Request, res: express.Response) => {
+const handleMemoryRetrieve = asyncHandler(async (req: express.Request, res: express.Response) => {
   const rawQuery = String((req.method === "POST" ? req.body?.query : req.query?.query) || "").trim();
   if (!rawQuery) {
     res.status(400).json({ error: "query is required" });
@@ -3153,11 +3180,11 @@ const handleMemoryRetrieve = async (req: express.Request, res: express.Response)
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Memory retrieval failed" });
   }
-};
+});
 api.get("/memory/retrieve", aiRateLimit, handleMemoryRetrieve);
 api.post("/memory/retrieve", aiRateLimit, handleMemoryRetrieve);
 
-api.get("/memory/stats", async (req, res) => {
+api.get("/memory/stats", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   try {
     const [sessions, actionItems] = await Promise.all([
@@ -3173,12 +3200,12 @@ api.get("/memory/stats", async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Failed to compute memory stats" });
   }
-});
+}));
 
 // ---- Widget, Siri & Interactive Action Endpoints ---------------------------
 
 // Ultra-fast payload tailored for iOS WidgetKit timelines & Lock Screen widgets.
-api.get("/widget/snapshot", async (req, res) => {
+api.get("/widget/snapshot", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   try {
     const snapshot = await store.buildWidgetSnapshot(userId);
@@ -3186,7 +3213,7 @@ api.get("/widget/snapshot", async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Failed to build widget snapshot" });
   }
-});
+}));
 
 const QuickCaptureSchema = z.object({
   text: z.string().min(1).max(MAX_TRANSCRIPT_CHARS),
@@ -3195,7 +3222,7 @@ const QuickCaptureSchema = z.object({
 });
 
 // One-shot capture from Siri / Widget / Shortcuts: extracts plan, runs consent gate, returns spoken summary.
-api.post("/widget/quick-capture", aiRateLimit, async (req, res) => {
+api.post("/widget/quick-capture", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(QuickCaptureSchema, req.body, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -3300,7 +3327,7 @@ api.post("/widget/quick-capture", aiRateLimit, async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Quick capture failed" });
   }
-});
+}));
 
 async function executeActionItemRecord(
   item: ActionItemRecord,
@@ -3626,19 +3653,19 @@ async function executeActionItemRecord(
 }
 
 // Sessions & Action Items CRUD (drives iOS Inbox, Today, Memory History, and Widgets)
-api.get("/sessions", async (req, res) => {
+api.get("/sessions", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const limit = Math.min(100, Number(req.query.limit) || 30);
   res.json({ sessions: await store.listSessions(userId, limit) });
-});
+}));
 
-api.get("/sessions/:id", async (req, res) => {
+api.get("/sessions/:id", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const session = await store.getSession(userId, req.params.id);
   if (!session) { res.status(404).json({ error: "Session not found" }); return; }
   const actionItems = await store.listActionItems(userId, { sessionId: session.id });
   res.json({ session, actionItems });
-});
+}));
 
 const PatchSessionSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
@@ -3649,7 +3676,7 @@ const PatchSessionSchema = z.object({
   expectedTranscript: z.string().max(120_000).optional(),
 }).strict();
 
-api.patch("/sessions/:id", async (req, res) => {
+api.patch("/sessions/:id", asyncHandler(async (req, res) => {
   const data = parseOr400(PatchSessionSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -3673,9 +3700,9 @@ api.patch("/sessions/:id", async (req, res) => {
   }
   emitUserSyncEvent(userId, { type: "session_upsert", session: updated });
   res.json({ session: updated });
-});
+}));
 
-api.delete("/sessions/:id", async (req, res) => {
+api.delete("/sessions/:id", asyncHandler(async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
   const sessionId = req.params.id;
   await store.deleteSession(userId, sessionId);
@@ -3704,9 +3731,9 @@ api.delete("/sessions/:id", async (req, res) => {
     removedActionsCount: toRemove.length,
     snapshot: await store.buildWidgetSnapshot(userId),
   });
-});
+}));
 
-api.get("/actions", async (req, res) => {
+api.get("/actions", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const items = await store.listActionItems(userId, {
     status: typeof req.query.status === "string" ? req.query.status : undefined,
@@ -3739,9 +3766,9 @@ api.get("/actions", async (req, res) => {
     return;
   }
   res.type("application/json").status(200).send(payload);
-});
+}));
 
-api.get("/actions/:id", async (req, res) => {
+api.get("/actions/:id", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   const item = await store.getActionItem(userId, req.params.id);
   if (!item) {
@@ -3761,7 +3788,7 @@ api.get("/actions/:id", async (req, res) => {
     return;
   }
   res.json({ item });
-});
+}));
 
 const RequestedArtifactSchema = z.enum([
   "research", "whitepaper", "slides", "sheet", "infographic", "video", "parallax_story",
@@ -3810,7 +3837,7 @@ const CreateActionSchema = z.object({
   status: z.enum(["pending", "scheduled", "created", "completed"]).optional(),
 });
 
-api.post("/actions", async (req, res) => {
+api.post("/actions", asyncHandler(async (req, res) => {
   const data = parseOr400(CreateActionSchema, req.body, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -3841,7 +3868,7 @@ api.post("/actions", async (req, res) => {
   await syncManualMemory(created, "create");
   emitUserSyncEvent(userId, { type: "action_upsert", item: created });
   res.status(201).json({ item: created });
-});
+}));
 
 const PatchActionSchema = z.object({
   title: z.string().min(1).max(300).optional(),
@@ -3859,7 +3886,7 @@ const PatchActionSchema = z.object({
   conflictWarning: z.string().max(500).optional(),
 }).strict();
 
-api.patch("/actions/:id", async (req, res) => {
+api.patch("/actions/:id", asyncHandler(async (req, res) => {
   const data = parseOr400(PatchActionSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -3991,14 +4018,14 @@ api.patch("/actions/:id", async (req, res) => {
     ...(workspaceWarning ? { workspaceWarning } : {}),
     snapshot: await store.buildWidgetSnapshot(userId),
   });
-});
+}));
 
 const ApproveActionSchema = z.object({
   accessToken: z.string().max(4096).optional(),
   depth: z.enum(["brief", "deep", "compare"]).optional(),
 });
 
-api.post("/actions/:id/approve", async (req, res) => {
+api.post("/actions/:id/approve", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(ApproveActionSchema, req.body || {}, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
@@ -4009,9 +4036,9 @@ api.post("/actions/:id/approve", async (req, res) => {
   const updated = await executeActionItemRecord(item, token, data.depth ?? "brief", publicBaseUrl);
   if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
   res.json({ ok: true, item: updated, snapshot: await store.buildWidgetSnapshot(userId) });
-});
+}));
 
-api.post("/actions/:id/complete", async (req, res) => {
+api.post("/actions/:id/complete", asyncHandler(async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
   const item = await store.getActionItem(userId, req.params.id);
   if (!item) { res.status(404).json({ error: "Action item not found" }); return; }
@@ -4025,9 +4052,9 @@ api.post("/actions/:id/complete", async (req, res) => {
   if (updated) emitUserSyncEvent(userId, { type: "action_upsert", item: updated });
   console.log(`[actions] COMPLETE ${item.id} user=${userId} status=${nextStatus} title=${JSON.stringify(item.title)}`);
   res.json({ ok: true, item: updated, snapshot: await store.buildWidgetSnapshot(userId) });
-});
+}));
 
-api.post("/actions/:id/undo", async (req, res) => {
+api.post("/actions/:id/undo", asyncHandler(async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
   const item = await store.getActionItem(userId, req.params.id);
   if (!item) { res.status(404).json({ error: "Action item not found" }); return; }
@@ -4052,9 +4079,9 @@ api.post("/actions/:id/undo", async (req, res) => {
     ...(workspaceWarning ? { workspaceWarning } : {}),
     snapshot: await store.buildWidgetSnapshot(userId),
   });
-});
+}));
 
-api.delete("/actions/:id", async (req, res) => {
+api.delete("/actions/:id", asyncHandler(async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
   const existing = await store.getActionItem(userId, req.params.id);
   let workspaceWarning: string | undefined;
@@ -4088,7 +4115,7 @@ api.delete("/actions/:id", async (req, res) => {
     ...(workspaceWarning ? { workspaceWarning } : {}),
     snapshot: await store.buildWidgetSnapshot(userId),
   });
-});
+}));
 
 // Direct Workspace action executor (compatible with Scribant's /api/execute contract, including Drive/Docs/Sheets)
 const ExecuteSchema = z.object({
@@ -4099,7 +4126,7 @@ const ExecuteSchema = z.object({
   id: z.string().optional(),
 });
 
-api.post("/execute", async (req, res) => {
+api.post("/execute", asyncHandler(async (req, res) => {
   const data = parseOr400(ExecuteSchema, req.body, res);
   if (!data) return;
   const { googleAccessToken } = getAuthContext(req);
@@ -4131,10 +4158,10 @@ api.post("/execute", async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Workspace execution failed" });
   }
-});
+}));
 
 // Daily Briefing (synthesizes schedule, tasks, conflicts, and pending approvals)
-api.get("/daily-briefing", aiRateLimit, async (req, res) => {
+api.get("/daily-briefing", aiRateLimit, asyncHandler(async (req, res) => {
   const { userId, googleAccessToken } = getAuthContext(req);
   try {
     const [items, prefs] = await Promise.all([
@@ -4215,7 +4242,7 @@ api.get("/daily-briefing", aiRateLimit, async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Failed to generate daily briefing" });
   }
-});
+}));
 
 // Gemini 3.8 Flash TTS — studio-grade spoken Daily Briefing & Research Report playback
 const TtsSpeakSchema = z.object({
@@ -4224,7 +4251,7 @@ const TtsSpeakSchema = z.object({
   style: z.enum(["briefing", "research", "neutral"]).optional(),
 });
 
-api.post("/tts/speak", aiRateLimit, async (req, res) => {
+api.post("/tts/speak", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(TtsSpeakSchema, req.body, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -4244,13 +4271,13 @@ api.post("/tts/speak", aiRateLimit, async (req, res) => {
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Speech synthesis failed" });
   }
-});
+}));
 
 // User Preferences (Autonomy Mode, Diarization, Apple Sync)
-api.get("/preferences", async (req, res) => {
+api.get("/preferences", asyncHandler(async (req, res) => {
   const { userId } = getAuthContext(req);
   res.json(await store.getPreferences(userId));
-});
+}));
 
 const BrandKitSchema = z.object({
   enabled: z.boolean(),
@@ -4293,7 +4320,7 @@ const PreferencesPatchSchema = z.object({
   timeZone: z.string().optional(),
 });
 
-api.put("/preferences", async (req, res) => {
+api.put("/preferences", asyncHandler(async (req, res) => {
   const data = parseOr400(PreferencesPatchSchema, req.body, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -4336,7 +4363,7 @@ api.put("/preferences", async (req, res) => {
   }
   emitUserSyncEvent(userId, { type: "preferences_update", preferences: updated });
   res.json({ preferences: updated, snapshot: await store.buildWidgetSnapshot(userId) });
-});
+}));
 
 // Real-Time Multi-Device Sync Stream (per-user authenticated SSE)
 api.get("/events/stream", (req, res) => {
@@ -4397,7 +4424,10 @@ app.use("/api", api);
 
 // Structured JSON error handler for malformed JSON bodies, payload limits, and unexpected errors.
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  if (res.headersSent) return;
+  if (res.headersSent) {
+    if (!res.writableEnded) res.end();
+    return;
+  }
   if (err?.type === "entity.too.large" || err?.status === 413) {
     res.status(413).json({ error: "Request payload exceeds maximum allowed size." });
     return;
@@ -4407,7 +4437,29 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
     return;
   }
   const status = typeof err?.status === "number" && err.status >= 400 && err.status < 600 ? err.status : 500;
+  if (status >= 500) {
+    console.error(
+      JSON.stringify({
+        severity: "ERROR",
+        service: "meeker-cloud",
+        message: `Express unhandled route error: ${err instanceof Error ? err.message : String(err)}`,
+        ...(err instanceof Error && err.stack ? { stack: err.stack } : {}),
+      }),
+    );
+  }
   res.status(status).json({ error: status >= 500 ? "Internal server error." : String(err?.message || "Request error") });
+});
+
+process.on("unhandledRejection", (reason: unknown) => {
+  const err = reason instanceof Error ? reason : null;
+  console.error(
+    JSON.stringify({
+      severity: "ERROR",
+      service: "meeker-cloud",
+      message: `Unhandled promise rejection: ${err ? err.message : String(reason)}`,
+      ...(err?.stack ? { stack: err.stack } : {}),
+    }),
+  );
 });
 
 const server = app.listen(PORT, "0.0.0.0", () => {

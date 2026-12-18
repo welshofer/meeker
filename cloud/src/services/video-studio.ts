@@ -5615,8 +5615,8 @@ export async function startWhitePaperVideo(opts: {
       visualThemeId,
     });
     if (matched) {
-      const existingBlob = await store.getWhitePaperAssetBlob(userId, reportId, matched.assetId).catch(() => null);
-      if (existingBlob) {
+      const existingAsset = await store.openWhitePaperAssetStream(userId, reportId, matched.assetId).catch(() => null);
+      if (existingAsset && existingAsset.byteSize > 0) {
         const currentThemeId = normalizeVisualThemeId(report.videoThemeId) || report.videoThemeId;
         if (
           report.videoStatus === "completed"
@@ -6674,7 +6674,71 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(actAfter0?.videoVariantCount, 0);
     assert.equal(actAfter0?.videoStatus, undefined);
 
-    // 6. refineWhitePaperVideo validation guards (404 not found, 409 incomplete report, short instructions)
+    // 6. PERF-1: Cache-hit probe must use openWhitePaperAssetStream without downloading full MP4 blob
+    {
+      const probeReportId = "wp_vid_cache_probe";
+      await store.upsertWhitePaperReport({
+        ...report,
+        id: probeReportId,
+        status: "completed",
+        videoStatus: "completed",
+        videoMode: "explainer",
+        videoAspectRatio: "landscape",
+        videoNarrationFormat: "two_host",
+        videoBurnCaptions: true,
+        videoThemeId: "editorial_magazine",
+        videoAssetId: "video-probe-v1",
+        videoVariants: [
+          {
+            id: "probe_v1",
+            assetId: "video-probe-v1",
+            mode: "explainer",
+            aspectRatio: "landscape",
+            narrationFormat: "two_host",
+            burnCaptions: true,
+            style: "editorial",
+            visualThemeId: "editorial_magazine",
+            visualThemeName: "Editorial Magazine",
+            title: "Cached Explainer",
+            durationSeconds: 45,
+            createdAt: now,
+          },
+        ],
+      });
+      await store.saveWhitePaperAssetBlob(userId, probeReportId, {
+        assetId: "video-probe-v1",
+        fileName: "cached.mp4",
+        mimeType: "video/mp4",
+        data: Buffer.from("fake-mp4-bytes"),
+      });
+      let blobReads = 0;
+      let streamProbes = 0;
+      const spiedStore: DataStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+        getWhitePaperAssetBlob: async (uid: string, rid: string, aid: string) => {
+          blobReads++;
+          return store.getWhitePaperAssetBlob(uid, rid, aid);
+        },
+        openWhitePaperAssetStream: async (uid: string, rid: string, aid: string) => {
+          streamProbes++;
+          return store.openWhitePaperAssetStream(uid, rid, aid);
+        },
+      });
+      const cachedRes = await startWhitePaperVideo({
+        store: spiedStore,
+        userId,
+        reportId: probeReportId,
+        mode: "explainer",
+        aspectRatio: "landscape",
+        narrationFormat: "two_host",
+        burnCaptions: true,
+        visualTheme: "editorial_magazine",
+      });
+      assert.equal(cachedRes.videoAssetId, "video-probe-v1");
+      assert.equal(streamProbes, 1, "Video cache-hit probe must use openWhitePaperAssetStream");
+      assert.equal(blobReads, 0, "Video cache-hit probe must NOT download full blob via getWhitePaperAssetBlob");
+    }
+
+    // 7. refineWhitePaperVideo validation guards (404 not found, 409 incomplete report, short instructions)
     await assert.rejects(
       () => refineWhitePaperVideo({ store, userId, reportId: "wp_missing", instructions: "Make it punchier" }),
       /not found/i,

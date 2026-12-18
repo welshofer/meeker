@@ -1171,8 +1171,8 @@ export async function startFullWhitePaperAudioJob(opts: {
     && report.fullAudioVoiceName === voiceName
     && samePodcastConfig
   ) {
-    const existingBlob = await store.getWhitePaperAssetBlob(userId, reportId, report.fullAudioAssetId);
-    if (existingBlob) return report;
+    const existingAsset = await store.openWhitePaperAssetStream(userId, reportId, report.fullAudioAssetId).catch(() => null);
+    if (existingAsset && existingAsset.byteSize > 0) return report;
   }
 
   const jobKey = `${userId}::${reportId}::audio`;
@@ -1716,8 +1716,67 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.ok(stitched.data.length > 500);
     assert.ok(stitched.fileName.includes("-podcast."));
     assert.ok(stitched.durationSeconds >= 2 && stitched.durationSeconds <= 3);
+
+    // 7. PERF-1: Audio cache-hit probe must use openWhitePaperAssetStream without reading blob bytes
+    const { InMemoryStore } = await import("./firebase");
+    const audioStore = new InMemoryStore();
+    const audioUid = "u_audio_probe";
+    const audioRid = "wp_audio_probe";
+    await audioStore.upsertWhitePaperReport({
+      id: audioRid,
+      userId: audioUid,
+      actionItemId: "act_audio_probe",
+      query: "Audio cache test",
+      title: "Audio Cache Test",
+      abstract: "Abstract",
+      markdown: "## Section\nBody text.",
+      sources: [],
+      assets: [],
+      style: "editorial",
+      engine: "test",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: 20,
+      estimatedReadMinutes: 1,
+      fullAudioStatus: "completed",
+      fullAudioAssetId: "audio-full",
+      fullAudioFormat: "audiobook",
+      fullAudioVoiceName: "Aoede",
+      createdAt: "2026-12-15T00:00:00Z",
+      updatedAt: "2026-12-15T00:00:00Z",
+    });
+    await audioStore.saveWhitePaperAssetBlob(audioUid, audioRid, {
+      assetId: "audio-full",
+      fileName: "audio.m4a",
+      mimeType: "audio/mp4",
+      data: Buffer.from("fake-m4a-bytes"),
+    });
+    let audioBlobReads = 0;
+    let audioStreamProbes = 0;
+    const spiedAudioStore: DataStore = Object.assign(Object.create(Object.getPrototypeOf(audioStore)), audioStore, {
+      getWhitePaperAssetBlob: async (uid: string, rid: string, aid: string) => {
+        audioBlobReads++;
+        return audioStore.getWhitePaperAssetBlob(uid, rid, aid);
+      },
+      openWhitePaperAssetStream: async (uid: string, rid: string, aid: string) => {
+        audioStreamProbes++;
+        return audioStore.openWhitePaperAssetStream(uid, rid, aid);
+      },
+    });
+    const cachedAudio = await startFullWhitePaperAudio({
+      store: spiedAudioStore,
+      userId: audioUid,
+      reportId: audioRid,
+      format: "audiobook",
+      voiceName: "Aoede",
+    });
+    assert.equal(cachedAudio.fullAudioAssetId, "audio-full");
+    assert.equal(audioStreamProbes, 1, "Audio cache-hit probe must use openWhitePaperAssetStream");
+    assert.equal(audioBlobReads, 0, "Audio cache-hit probe must NOT call getWhitePaperAssetBlob");
+
     console.log(
-      `whitepaper-extras self-check ✓ (${stitched.mimeType}, ${stitched.data.length} bytes, podcast + strict TTS scrubbing verified)`,
+      `whitepaper-extras self-check ✓ (${stitched.mimeType}, ${stitched.data.length} bytes, podcast + strict TTS scrubbing + zero-copy audio cache probe verified)`,
     );
   })().catch(err => {
     console.error(err);

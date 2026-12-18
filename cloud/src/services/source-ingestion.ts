@@ -7,8 +7,11 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import dns from "node:dns";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import type {
   ActionItemRecord,
@@ -351,10 +354,55 @@ const BLOCKED_HOST_SUFFIXES = [
   ".metadata.google.internal",
 ];
 
-async function lookupHostAddressesWithTimeout(hostname: string, timeoutMs = DNS_LOOKUP_TIMEOUT_MS): Promise<dns.LookupAddress[]> {
+export interface ValidatedExternalAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export type ExternalDnsLookupFn = (hostname: string) => Promise<dns.LookupAddress[]>;
+
+export interface ValidatedExternalUrlResult {
+  url: URL;
+  addresses: ValidatedExternalAddress[];
+}
+
+export type PinnedLookupCallback = (
+  hostname: string,
+  options:
+    | dns.LookupOneOptions
+    | dns.LookupAllOptions
+    | number
+    | ((err: NodeJS.ErrnoException | null, address?: string | dns.LookupAddress[], family?: number) => void),
+  callback?: (err: NodeJS.ErrnoException | null, address?: string | dns.LookupAddress[], family?: number) => void,
+) => void;
+
+export interface PinnedHttpResponse {
+  statusCode: number;
+  headers: http.IncomingHttpHeaders;
+  body: AsyncIterable<Buffer | Uint8Array | string> | Buffer;
+  destroy?: () => void;
+}
+
+export type PinnedRequestFn = (
+  url: URL,
+  addresses: ValidatedExternalAddress[],
+  init: {
+    headers: Record<string, string>;
+    signal: AbortSignal;
+    lookup: PinnedLookupCallback;
+  },
+) => Promise<PinnedHttpResponse>;
+
+async function lookupHostAddressesWithTimeout(
+  hostname: string,
+  timeoutMs = DNS_LOOKUP_TIMEOUT_MS,
+  dnsLookup?: ExternalDnsLookupFn,
+): Promise<dns.LookupAddress[]> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const lookupPromise = dns.promises.lookup(hostname, { all: true, verbatim: true });
+    const lookupPromise = dnsLookup
+      ? Promise.resolve().then(() => dnsLookup(hostname))
+      : dns.promises.lookup(hostname, { all: true, verbatim: true });
     lookupPromise.catch(() => {});
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => reject(new SourceIngestionError("DNS lookup timed out", 502)), timeoutMs);
@@ -365,10 +413,10 @@ async function lookupHostAddressesWithTimeout(hostname: string, timeoutMs = DNS_
   }
 }
 
-export async function validateSafeExternalUrl(
+export async function validateSafeExternalUrlWithAddresses(
   rawUrl: string,
-  opts?: { skipDnsLookup?: boolean },
-): Promise<URL> {
+  opts?: { skipDnsLookup?: boolean; dnsLookup?: ExternalDnsLookupFn },
+): Promise<ValidatedExternalUrlResult> {
   if (typeof rawUrl !== "string") {
     throw new SourceIngestionError("URL must be a string", 400);
   }
@@ -418,11 +466,15 @@ export async function validateSafeExternalUrl(
     throw new SourceIngestionError(`Blocked internal or restricted hostname: ${host}`, 400);
   }
 
-  if (net.isIP(unbracketed) !== 0) {
+  const literalFamily = net.isIP(unbracketed);
+  if (literalFamily !== 0) {
     if (isPrivateOrReservedIp(unbracketed)) {
       throw new SourceIngestionError(`Blocked private or reserved IP address: ${unbracketed}`, 400);
     }
-    return parsed;
+    return {
+      url: parsed,
+      addresses: [{ address: unbracketed, family: literalFamily === 6 ? 6 : 4 }],
+    };
   }
 
   // Reject single-label non-FQDN hostnames (e.g. http://redis/, http://intranet/)
@@ -430,76 +482,329 @@ export async function validateSafeExternalUrl(
     throw new SourceIngestionError(`Blocked non-public hostname: ${host}`, 400);
   }
 
-  if (!opts?.skipDnsLookup) {
-    let records: dns.LookupAddress[];
-    try {
-      records = await lookupHostAddressesWithTimeout(unbracketed);
-    } catch (err) {
-      if (err instanceof SourceIngestionError) throw err;
-      throw new SourceIngestionError(`Could not resolve hostname: ${host}`, 400);
+  if (opts?.skipDnsLookup) {
+    return { url: parsed, addresses: [] };
+  }
+
+  let records: dns.LookupAddress[];
+  try {
+    records = await lookupHostAddressesWithTimeout(unbracketed, DNS_LOOKUP_TIMEOUT_MS, opts?.dnsLookup);
+  } catch (err) {
+    if (err instanceof SourceIngestionError) throw err;
+    throw new SourceIngestionError(`Could not resolve hostname: ${host}`, 400);
+  }
+  if (!records || records.length === 0) {
+    throw new SourceIngestionError(`Hostname resolved to no IP addresses: ${host}`, 400);
+  }
+
+  const addresses: ValidatedExternalAddress[] = [];
+  const seen = new Set<string>();
+  for (const rec of records) {
+    const addr = String(rec?.address || "").trim();
+    const detectedFamily = net.isIP(addr);
+    if ((detectedFamily !== 4 && detectedFamily !== 6) || isPrivateOrReservedIp(addr)) {
+      throw new SourceIngestionError(`Blocked private or reserved destination for ${host}`, 400);
     }
-    if (!records || records.length === 0) {
-      throw new SourceIngestionError(`Hostname resolved to no IP addresses: ${host}`, 400);
+    const key = `${detectedFamily}:${addr}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      addresses.push({ address: addr, family: detectedFamily });
     }
-    for (const rec of records) {
-      if (isPrivateOrReservedIp(rec.address)) {
-        throw new SourceIngestionError(`Blocked private or reserved destination for ${host}`, 400);
-      }
+  }
+  if (addresses.length === 0) {
+    throw new SourceIngestionError(`Hostname resolved to no valid public IP addresses: ${host}`, 400);
+  }
+
+  return { url: parsed, addresses };
+}
+
+export async function validateSafeExternalUrl(
+  rawUrl: string,
+  opts?: { skipDnsLookup?: boolean; dnsLookup?: ExternalDnsLookupFn },
+): Promise<URL> {
+  const { url } = await validateSafeExternalUrlWithAddresses(rawUrl, opts);
+  return url;
+}
+
+export function createPinnedDnsLookup(
+  expectedHost: string,
+  pinnedAddresses: ReadonlyArray<ValidatedExternalAddress>,
+): PinnedLookupCallback {
+  const normalizedExpected = expectedHost.toLowerCase().replace(/\.+$/, "").replace(/^\[|\]$/g, "");
+  // Fail closed: re-verify every pinned IP so this lookup can never emit a private/reserved address.
+  const safeList: ValidatedExternalAddress[] = [];
+  for (const entry of pinnedAddresses) {
+    const addr = String(entry?.address || "").trim();
+    const family = net.isIP(addr);
+    if ((family === 4 || family === 6) && !isPrivateOrReservedIp(addr)) {
+      safeList.push({ address: addr, family });
     }
   }
 
-  return parsed;
+  return (hostname, optionsOrCb, maybeCb) => {
+    const cb = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb;
+    const opts = typeof optionsOrCb === "function"
+      ? {}
+      : typeof optionsOrCb === "number"
+        ? { family: optionsOrCb }
+        : (optionsOrCb || {});
+    if (typeof cb !== "function") return;
+
+    const normalizedReq = String(hostname || "").toLowerCase().replace(/\.+$/, "").replace(/^\[|\]$/g, "");
+    if (normalizedReq !== normalizedExpected) {
+      const err = new SourceIngestionError(
+        `Pinned DNS hostname mismatch: expected ${normalizedExpected}, got ${normalizedReq}`,
+        400,
+      ) as NodeJS.ErrnoException;
+      process.nextTick(() => cb(err));
+      return;
+    }
+
+    const requestedFamily = opts.family === 4 || opts.family === 6 ? opts.family : undefined;
+    const matching = requestedFamily
+      ? safeList.filter(a => a.family === requestedFamily)
+      : safeList;
+
+    if (matching.length === 0) {
+      const err = new SourceIngestionError(
+        `No validated public IP addresses available for ${normalizedExpected}`,
+        400,
+      ) as NodeJS.ErrnoException;
+      process.nextTick(() => cb(err));
+      return;
+    }
+
+    if ((opts as dns.LookupAllOptions).all) {
+      process.nextTick(() => cb(null, matching.map(a => ({ address: a.address, family: a.family }))));
+      return;
+    }
+
+    const primary = matching[0];
+    process.nextTick(() => cb(null, primary.address, primary.family));
+  };
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
-async function readResponseBodyWithLimit(res: Response, maxBytes: number): Promise<Buffer> {
-  const declaredLen = res.headers.get("content-length");
+function readSingleHeader(headers: http.IncomingHttpHeaders, name: string): string | undefined {
+  const raw = headers[name.toLowerCase()];
+  if (Array.isArray(raw)) return raw[0];
+  return typeof raw === "string" ? raw : undefined;
+}
+
+async function readPinnedResponseBodyWithLimit(
+  res: PinnedHttpResponse,
+  maxBytes: number,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<Buffer> {
+  const limitMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+  const limitErr = () => new SourceIngestionError(`Remote response exceeds ${limitMb} MB limit`, 413);
+
+  const declaredLen = readSingleHeader(res.headers, "content-length");
   if (declaredLen) {
     const parsedLen = Number(declaredLen);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
-      await res.body?.cancel().catch(() => {});
-      throw new SourceIngestionError(`Remote response exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`, 413);
+      res.destroy?.();
+      throw limitErr();
     }
   }
 
-  if (!res.body) {
-    const ab = await res.arrayBuffer();
-    if (ab.byteLength > maxBytes) {
-      throw new SourceIngestionError(`Remote response exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`, 413);
-    }
-    return Buffer.from(ab);
+  const encoding = (readSingleHeader(res.headers, "content-encoding") || "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+
+  if (Buffer.isBuffer(res.body)) {
+    if (res.body.byteLength > maxBytes) throw limitErr();
+    if (!encoding || encoding === "identity") return res.body;
+    const rawStream = (async function* () {
+      yield res.body as Buffer;
+    })();
+    return readPinnedResponseBodyWithLimit(
+      { ...res, body: rawStream },
+      maxBytes,
+      signal,
+      timeoutMs,
+    );
   }
 
-  const reader = res.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
+  let decompressor: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    decompressor = zlib.createGunzip();
+  } else if (encoding === "deflate") {
+    decompressor = zlib.createInflate();
+  } else if (encoding === "br") {
+    decompressor = zlib.createBrotliDecompress();
+  }
+
+  const onAbort = () => {
+    res.destroy?.();
+    decompressor?.destroy();
+  };
+  if (signal.aborted) {
+    onAbort();
+    const reason = signal.reason;
+    if (reason instanceof SourceIngestionError) throw reason;
+    throw new SourceIngestionError(`Timed out fetching URL after ${Math.round(timeoutMs / 1000)}s`, 502);
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
+
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        total += value.byteLength;
+    if (!decompressor) {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of res.body) {
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : typeof chunk === "string"
+            ? Buffer.from(chunk, "utf8")
+            : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        if (buf.byteLength === 0) continue;
+        total += buf.byteLength;
         if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          throw new SourceIngestionError(`Remote response exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`, 413);
+          res.destroy?.();
+          throw limitErr();
         }
-        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        chunks.push(buf);
       }
+      return Buffer.concat(chunks, total);
     }
+
+    // Stream through decompressor while enforcing maxBytes on BOTH compressed and decoded bytes
+    // so compressed zip-bombs cannot exceed memory bounds.
+    const decoder = decompressor;
+    const decodedChunks: Buffer[] = [];
+    let decodedTotal = 0;
+    let rawTotal = 0;
+
+    const decodePromise = new Promise<Buffer>((resolve, reject) => {
+      decoder.on("data", (outChunk: Buffer) => {
+        decodedTotal += outChunk.byteLength;
+        if (decodedTotal > maxBytes) {
+          res.destroy?.();
+          decoder.destroy(limitErr());
+          return;
+        }
+        decodedChunks.push(outChunk);
+      });
+      decoder.once("error", err => {
+        res.destroy?.();
+        reject(err instanceof SourceIngestionError ? err : new SourceIngestionError(`Failed to decode response: ${err.message}`, 502));
+      });
+      decoder.once("end", () => {
+        resolve(Buffer.concat(decodedChunks, decodedTotal));
+      });
+    });
+
+    try {
+      for await (const chunk of res.body) {
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : typeof chunk === "string"
+            ? Buffer.from(chunk, "utf8")
+            : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        if (buf.byteLength === 0) continue;
+        rawTotal += buf.byteLength;
+        if (rawTotal > maxBytes) {
+          res.destroy?.();
+          decoder.destroy(limitErr());
+          break;
+        }
+        if (decoder.destroyed) break;
+        if (!decoder.write(buf)) {
+          await new Promise<void>(resolve => decoder.once("drain", resolve));
+        }
+      }
+      if (!decoder.destroyed) decoder.end();
+    } catch (err) {
+      res.destroy?.();
+      if (!decoder.destroyed) decoder.destroy(err instanceof Error ? err : new Error(String(err)));
+    }
+
+    return await decodePromise;
+  } catch (err: any) {
+    if (err instanceof SourceIngestionError) throw err;
+    if (signal.aborted) {
+      const reason = signal.reason;
+      if (reason instanceof SourceIngestionError) throw reason;
+      throw new SourceIngestionError(`Timed out fetching URL after ${Math.round(timeoutMs / 1000)}s`, 502);
+    }
+    throw new SourceIngestionError(`Failed reading response body: ${err?.message || String(err)}`, 502);
   } finally {
-    reader.releaseLock();
+    signal.removeEventListener("abort", onAbort);
   }
-  return Buffer.concat(chunks, total);
+}
+
+function performPinnedHttpRequest(
+  url: URL,
+  _addresses: ValidatedExternalAddress[],
+  init: {
+    headers: Record<string, string>;
+    signal: AbortSignal;
+    lookup: PinnedLookupCallback;
+  },
+): Promise<PinnedHttpResponse> {
+  return new Promise<PinnedHttpResponse>((resolve, reject) => {
+    const isHttps = url.protocol === "https:";
+    const transport = isHttps ? https : http;
+    const unbracketedHost = url.hostname.startsWith("[") && url.hostname.endsWith("]")
+      ? url.hostname.slice(1, -1)
+      : url.hostname;
+    const port = url.port ? Number(url.port) : (isHttps ? 443 : 80);
+    const pathAndQuery = `${url.pathname || "/"}${url.search || ""}`;
+
+    const reqOptions: https.RequestOptions = {
+      protocol: url.protocol,
+      hostname: unbracketedHost,
+      port,
+      path: pathAndQuery,
+      method: "GET",
+      headers: {
+        Host: url.host,
+        ...init.headers,
+      },
+      // Disable global connection pooling so every hop strictly uses this request's pinned lookup.
+      agent: false,
+      signal: init.signal,
+      lookup: init.lookup as unknown as net.LookupFunction,
+      // Preserve TLS SNI + certificate hostname verification for domain names (omit for IP literals per RFC 6066).
+      ...(isHttps && net.isIP(unbracketedHost) === 0 ? { servername: unbracketedHost } : {}),
+    };
+
+    const req = transport.request(reqOptions, res => {
+      resolve({
+        statusCode: res.statusCode ?? 0,
+        headers: res.headers,
+        body: res,
+        destroy: () => {
+          try { res.destroy(); } catch {}
+          try { req.destroy(); } catch {}
+        },
+      });
+    });
+
+    req.once("error", err => {
+      reject(err);
+    });
+    req.end();
+  });
 }
 
 export async function fetchSafeExternalUrl(
   rawUrl: string,
-  opts?: { timeoutMs?: number; maxBytes?: number; maxRedirects?: number },
+  opts?: {
+    timeoutMs?: number;
+    maxBytes?: number;
+    maxRedirects?: number;
+    dnsLookup?: ExternalDnsLookupFn;
+    requestFn?: PinnedRequestFn;
+  },
 ): Promise<{ finalUrl: string; contentType: string; body: Buffer }> {
   const timeoutMs = Math.max(1_000, opts?.timeoutMs ?? WEB_FETCH_TIMEOUT_MS);
   const maxBytes = Math.max(1_024, opts?.maxBytes ?? MAX_WEB_RESPONSE_BYTES);
   const maxRedirects = Math.max(0, opts?.maxRedirects ?? MAX_WEB_REDIRECT_HOPS);
+  const requestImpl = opts?.requestFn ?? performPinnedHttpRequest;
 
   const controller = new AbortController();
   const timer = setTimeout(() => {
@@ -509,17 +814,20 @@ export async function fetchSafeExternalUrl(
   let currentUrl = rawUrl;
   try {
     for (let hop = 0; hop <= maxRedirects; hop++) {
-      const safeUrl = await validateSafeExternalUrl(currentUrl);
-      let res: Response;
+      const { url: safeUrl, addresses } = await validateSafeExternalUrlWithAddresses(currentUrl, {
+        dnsLookup: opts?.dnsLookup,
+      });
+      const pinnedLookup = createPinnedDnsLookup(safeUrl.hostname, addresses);
+      let res: PinnedHttpResponse;
       try {
-        res = await fetch(safeUrl.toString(), {
-          method: "GET",
-          redirect: "manual",
+        res = await requestImpl(safeUrl, addresses, {
           signal: controller.signal,
+          lookup: pinnedLookup,
           headers: {
             "User-Agent": "MeekerResearchBot/2.6 (+https://meeker.app)",
             Accept: "text/html,application/xhtml+xml,text/plain,text/markdown,application/pdf;q=0.9,*/*;q=0.5",
             "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate",
           },
         });
       } catch (err: any) {
@@ -532,11 +840,11 @@ export async function fetchSafeExternalUrl(
         throw new SourceIngestionError(`Failed to fetch URL: ${err?.message || String(err)}`, 502);
       }
 
-      if (REDIRECT_STATUSES.has(res.status)) {
-        await res.body?.cancel().catch(() => {});
-        const location = res.headers.get("location");
+      if (REDIRECT_STATUSES.has(res.statusCode)) {
+        res.destroy?.();
+        const location = readSingleHeader(res.headers, "location");
         if (!location) {
-          throw new SourceIngestionError(`Upstream redirect (${res.status}) missing Location header`, 502);
+          throw new SourceIngestionError(`Upstream redirect (${res.statusCode}) missing Location header`, 502);
         }
         if (hop >= maxRedirects) {
           throw new SourceIngestionError(`Too many redirects (max ${maxRedirects})`, 400);
@@ -549,13 +857,16 @@ export async function fetchSafeExternalUrl(
         continue;
       }
 
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
-        throw new SourceIngestionError(`Remote server returned HTTP ${res.status}`, 502);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        res.destroy?.();
+        throw new SourceIngestionError(`Remote server returned HTTP ${res.statusCode}`, 502);
       }
 
-      const contentType = (res.headers.get("content-type") || "text/html").split(";")[0].trim().toLowerCase();
-      const body = await readResponseBodyWithLimit(res, maxBytes);
+      const contentType = (readSingleHeader(res.headers, "content-type") || "text/html")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+      const body = await readPinnedResponseBodyWithLimit(res, maxBytes, controller.signal, timeoutMs);
       return { finalUrl: safeUrl.toString(), contentType, body };
     }
 
@@ -2060,8 +2371,140 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
     const safeDomainUrl = await validateSafeExternalUrl("https://example.com/research/2026", { skipDnsLookup: true });
     assert.equal(safeDomainUrl.hostname, "example.com");
+    const safeIpResult = await validateSafeExternalUrlWithAddresses("https://93.184.216.34/doc");
+    assert.equal(safeIpResult.url.hostname, "93.184.216.34");
+    assert.deepEqual(safeIpResult.addresses, [{ address: "93.184.216.34", family: 4 }]);
     const safeIpUrl = await validateSafeExternalUrl("https://93.184.216.34/doc");
     assert.equal(safeIpUrl.hostname, "93.184.216.34");
+
+    // 2b. SEC-4: DNS-rebinding TOCTOU SSRF pinning verification
+    {
+      let dnsCalls = 0;
+      const rebindingResolver: ExternalDnsLookupFn = async () => {
+        dnsCalls++;
+        if (dnsCalls === 1) {
+          return [{ address: "93.184.216.34", family: 4 }];
+        }
+        // Simulate attacker low-TTL DNS flip to loopback on any second resolution!
+        return [{ address: "127.0.0.1", family: 4 }];
+      };
+
+      const dialedOne: Array<{ address: string; family: number }> = [];
+      const dialedAll: dns.LookupAddress[][] = [];
+
+      const fetched = await fetchSafeExternalUrl("https://rebind.example/brief", {
+        dnsLookup: rebindingResolver,
+        requestFn: async (_url, addresses, init) => {
+          assert.deepEqual(addresses, [{ address: "93.184.216.34", family: 4 }]);
+          // Exercise both single-address and all-address lookup callbacks (Node 22 autoSelectFamily uses all:true)
+          const single = await new Promise<{ address: string; family: number }>((resolve, reject) => {
+            init.lookup("rebind.example", {}, (err, address, family) => {
+              if (err) reject(err);
+              else resolve({ address: String(address), family: Number(family) });
+            });
+          });
+          dialedOne.push(single);
+
+          const all = await new Promise<dns.LookupAddress[]>((resolve, reject) => {
+            init.lookup("rebind.example", { all: true }, (err, list) => {
+              if (err) reject(err);
+              else resolve(list as dns.LookupAddress[]);
+            });
+          });
+          dialedAll.push(all);
+
+          // Simulate a gzipped response to verify decompression + maxBytes safety
+          const gzBody = zlib.gzipSync(Buffer.from("<html><body>Pinned OK</body></html>", "utf8"));
+          return {
+            statusCode: 200,
+            headers: { "content-type": "text/html; charset=utf-8", "content-encoding": "gzip" },
+            body: gzBody,
+          };
+        },
+      });
+
+      assert.equal(dnsCalls, 1, "fetchSafeExternalUrl must resolve DNS once per hop and never re-resolve on connect");
+      assert.deepEqual(dialedOne, [{ address: "93.184.216.34", family: 4 }]);
+      assert.deepEqual(dialedAll, [[{ address: "93.184.216.34", family: 4 }]]);
+      assert.equal(fetched.finalUrl, "https://rebind.example/brief");
+      assert.equal(fetched.contentType, "text/html");
+      assert.equal(fetched.body.toString("utf8"), "<html><body>Pinned OK</body></html>");
+
+      // Private IP (or mixed public + private) must fail BEFORE connecting
+      let blockedConnects = 0;
+      await assert.rejects(
+        () =>
+          fetchSafeExternalUrl("https://mixed-private.example/secret", {
+            dnsLookup: async () => [
+              { address: "93.184.216.34", family: 4 },
+              { address: "127.0.0.1", family: 4 },
+            ],
+            requestFn: async () => {
+              blockedConnects++;
+              return { statusCode: 200, headers: {}, body: Buffer.from("should never run") };
+            },
+          }),
+        /Blocked private or reserved destination/,
+      );
+      assert.equal(blockedConnects, 0, "Socket connect must never run when DNS includes a private IP");
+
+      // Redirect hop to a private-resolving host must also fail before connecting to hop 2
+      let hopConnects = 0;
+      await assert.rejects(
+        () =>
+          fetchSafeExternalUrl("https://hop1.example/go", {
+            dnsLookup: async host => {
+              if (host === "hop1.example") return [{ address: "93.184.216.34", family: 4 }];
+              return [{ address: "169.254.169.254", family: 4 }];
+            },
+            requestFn: async url => {
+              hopConnects++;
+              if (url.hostname === "hop1.example") {
+                return {
+                  statusCode: 302,
+                  headers: { location: "https://evil-hop2.example/meta" },
+                  body: Buffer.alloc(0),
+                };
+              }
+              return { statusCode: 200, headers: {}, body: Buffer.from("should never connect") };
+            },
+          }),
+        /Blocked private or reserved destination/,
+      );
+      assert.equal(hopConnects, 1, "Redirect hop resolving to metadata IP must be blocked before dialing hop 2");
+
+      // Pinned lookup fails closed on hostname mismatch or private IP injection
+      const defensiveLookup = createPinnedDnsLookup("allowed.example", [
+        { address: "127.0.0.1", family: 4 },
+        { address: "93.184.216.35", family: 4 },
+      ]);
+      await assert.rejects(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            defensiveLookup("other.example", {}, err => (err ? reject(err) : resolve()));
+          }),
+        /Pinned DNS hostname mismatch/,
+      );
+      const filteredAddr = await new Promise<string>((resolve, reject) => {
+        defensiveLookup("allowed.example", {}, (err, addr) => (err ? reject(err) : resolve(String(addr))));
+      });
+      assert.equal(filteredAddr, "93.184.216.35", "Pinned lookup must defensively filter out any private IP");
+
+      // Enforce maxBytes even against high-ratio gzipped bodies (zip-bomb protection)
+      await assert.rejects(
+        () =>
+          fetchSafeExternalUrl("https://zipbomb.example/big", {
+            maxBytes: 2_048,
+            dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+            requestFn: async () => ({
+              statusCode: 200,
+              headers: { "content-type": "text/plain", "content-encoding": "gzip" },
+              body: zlib.gzipSync(Buffer.alloc(32_768, 0x41)),
+            }),
+          }),
+        /exceeds .* limit/,
+      );
+    }
 
     // 3. YouTube ID detection across all URL forms
     assert.equal(detectYouTubeVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s"), "dQw4w9WgXcQ");

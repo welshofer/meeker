@@ -282,16 +282,22 @@ export function renderShareableReaderHTML(opts: {
       ? `\n          <track kind="captions" srclang="en" label="English" src="${escapeHtml(resolvedVideoVttUrl)}" />`
       : "";
 
+    const chapterVideoBase = resolvedVideoUrl ? resolvedVideoUrl.split("#")[0] : "";
     const chaptersHtml = videoChapters.length > 0
       ? `
-        <div class="share-video-chapters" aria-label="Video chapters">
+        <nav class="share-video-chapters" aria-label="Video chapters">
           ${videoChapters
-            .map(
-              ch =>
-                `<span class="share-chapter-pill"><span class="share-chapter-time">${escapeHtml(formatTimestampMinSec(ch.startSeconds))}</span> <span class="share-chapter-title">${escapeHtml(ch.title)}</span></span>`,
-            )
+            .map(ch => {
+              const startSec = Math.max(0, Math.floor(Number(ch.startSeconds) || 0));
+              const timeLabel = formatTimestampMinSec(startSec);
+              const chapterAria = `Jump to ${timeLabel}: ${ch.title}`;
+              if (chapterVideoBase) {
+                return `<a class="share-chapter-pill" href="${escapeHtml(`${chapterVideoBase}#t=${startSec}`)}" aria-label="${escapeHtml(chapterAria)}" title="${escapeHtml(chapterAria)}"><span class="share-chapter-time">${escapeHtml(timeLabel)}</span> <span class="share-chapter-title">${escapeHtml(ch.title)}</span></a>`;
+              }
+              return `<span class="share-chapter-pill"><span class="share-chapter-time">${escapeHtml(timeLabel)}</span> <span class="share-chapter-title">${escapeHtml(ch.title)}</span></span>`;
+            })
             .join("")}
-        </div>`
+        </nav>`
       : "";
 
     mediaBarParts.push(`
@@ -491,6 +497,20 @@ export function renderShareableReaderHTML(opts: {
       background: #FFFFFF;
       border: 1px solid #E2E8F0;
       color: #334155;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+    .share-chapter-pill:hover {
+      background: #EEF2FF;
+      border-color: #C7D2FE;
+      color: #1E1B4B;
+      text-decoration: none;
+    }
+    .share-chapter-pill:focus-visible {
+      outline: 2px solid #4338CA;
+      outline-offset: 2px;
+      border-color: #4338CA;
     }
     .share-chapter-time {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -584,6 +604,15 @@ export function renderShareableReaderHTML(opts: {
         background: #1F2430 !important;
         border-color: #2A303C !important;
         color: #E2E8F0 !important;
+      }
+      .share-chapter-pill:hover {
+        background: #283044 !important;
+        border-color: #4F46E5 !important;
+        color: #FFFFFF !important;
+      }
+      .share-chapter-pill:focus-visible {
+        outline-color: #A5B4FC;
+        border-color: #A5B4FC !important;
       }
       .share-chapter-time { color: #A5B4FC !important; }
       td { border-color: #2A303C !important; }
@@ -708,6 +737,22 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(html.includes("1:14"), "Formatted duration badge should render");
   assert.ok(html.includes("16:9"), "Aspect ratio badge should render");
   assert.ok(html.includes("share-chapter-pill"), "Chapter pill strip should render");
+  assert.ok(
+    html.includes(`<a class="share-chapter-pill" href="/r/${link.token}/video#t=0"`),
+    "First chapter pill must be an accessible media-fragment link (#t=0)",
+  );
+  assert.ok(
+    html.includes(`<a class="share-chapter-pill" href="/r/${link.token}/video#t=16"`),
+    "Second chapter pill must link cleanly to media fragment #t=16",
+  );
+  assert.ok(
+    html.includes(`<a class="share-chapter-pill" href="/r/${link.token}/video#t=42"`),
+    "Third chapter pill must link cleanly to media fragment #t=42",
+  );
+  assert.ok(
+    html.includes('aria-label="Jump to 0:16: Pilot Yield Breakthrough"'),
+    "Chapter links must include descriptive aria-label",
+  );
   assert.ok(html.includes("0:00") && html.includes("Executive Context"), "First chapter pill should render");
   assert.ok(html.includes("0:16") && html.includes("Pilot Yield Breakthrough"), "Second chapter pill should render");
   assert.ok(html.includes(`/r/${link.token}/audio`), "Audio player URL should be wired");

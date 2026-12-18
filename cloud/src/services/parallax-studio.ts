@@ -1255,10 +1255,10 @@ export async function generateParallaxStoryForReport(opts: {
     const matched = findMatchingParallaxStoryVariant(report, theme.id);
     if (matched) {
       const probeAssetId = matched.thumbnailAssetId || matched.scenes[0]?.sceneAssetId;
-      const existingBlob = probeAssetId
-        ? await store.getWhitePaperAssetBlob(userId, reportId, probeAssetId).catch(() => null)
+      const existingAsset = probeAssetId
+        ? await store.openWhitePaperAssetStream(userId, reportId, probeAssetId).catch(() => null)
         : null;
-      if (existingBlob) {
+      if (existingAsset && existingAsset.byteSize > 0) {
         if (
           report.parallaxStoryStatus === "completed"
           && report.parallaxStoryActiveVariantId === matched.id
@@ -1811,7 +1811,10 @@ html,body{
   var reducedMotionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
   var reducedMotion = Boolean(reducedMotionQuery && reducedMotionQuery.matches);
   if (reducedMotionQuery && reducedMotionQuery.addEventListener) {
-    reducedMotionQuery.addEventListener("change", function(e){ reducedMotion = Boolean(e.matches); });
+    reducedMotionQuery.addEventListener("change", function(e){
+      reducedMotion = Boolean(e.matches);
+      scheduleRender();
+    });
   }
 
   var currentP = 0;
@@ -1827,6 +1830,13 @@ html,body{
   var pointerTopHover = false;
   var lastFrameTs = performance.now();
   var tourDwellMs = 0;
+  var rafId = 0;
+  var wasIdle = true;
+
+  function scheduleRender() {
+    if (rafId !== 0) return;
+    rafId = window.requestAnimationFrame(renderFrame);
+  }
 
   var sceneCache = sceneEls.map(function(el, idx){
     return {
@@ -1851,6 +1861,7 @@ html,body{
       tourBtn.setAttribute("aria-pressed", tourActive ? "true" : "false");
       tourBtn.textContent = tourActive ? "Pause Tour" : "Auto-Play Tour";
     }
+    scheduleRender();
   }
 
   function setFlatMode(on) {
@@ -1860,11 +1871,13 @@ html,body{
       depthBtn.setAttribute("aria-pressed", flatMode ? "true" : "false");
       depthBtn.textContent = flatMode ? "Depth: Flat 2D" : "Depth: 3-Plane";
     }
+    scheduleRender();
   }
 
   function goToScene(idx) {
     setTour(false);
     targetP = clamp(idx, 0, maxP);
+    scheduleRender();
   }
 
   // Native iOS WKWebView CoreMotion Gyroscope Hook (60 Hz clamped -1..1)
@@ -1876,6 +1889,7 @@ html,body{
     tiltTargetX = clamp(nx, -1, 1);
     tiltTargetY = clamp(ny, -1, 1);
     hasExternalTilt = true;
+    scheduleRender();
   };
 
   // Desktop pointer parallax (yields automatically if native iOS gyro is feeding tilt)
@@ -1887,6 +1901,7 @@ html,body{
     tiltTargetX = clamp((e.clientX / w - 0.5) * 2, -1, 1);
     tiltTargetY = clamp((e.clientY / h - 0.5) * 2, -1, 1);
     pointerTopHover = e.clientY < 72 && currentP > 0.01;
+    scheduleRender();
   }, { passive: true });
 
   // Mobile browser DeviceOrientation fallback (passive, no unprompted permission modal)
@@ -1896,6 +1911,7 @@ html,body{
       if (typeof e.gamma === "number" && typeof e.beta === "number") {
         tiltTargetX = clamp(e.gamma / 32, -1, 1);
         tiltTargetY = clamp((e.beta - 45) / 30, -1, 1);
+        scheduleRender();
       }
     }, { passive: true });
   }
@@ -1907,7 +1923,11 @@ html,body{
     var delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
     var step = clamp(delta / 560, -0.45, 0.45);
     targetP = clamp(targetP + step, 0, maxP);
+    scheduleRender();
   }, { passive: false });
+
+  window.addEventListener("scroll", scheduleRender, { passive: true });
+  window.addEventListener("resize", scheduleRender, { passive: true });
 
   // Touch drag & tap-to-reveal chrome on mobile / embedded iOS
   var touchStartY = 0;
@@ -1934,6 +1954,7 @@ html,body{
     touchLastY = y;
     var vh = Math.max(360, window.innerHeight || 720);
     targetP = clamp(targetP + (dy / (vh * 0.72)), 0, maxP);
+    scheduleRender();
   }, { passive: true });
 
   window.addEventListener("touchend", function(e) {
@@ -1941,6 +1962,7 @@ html,body{
       var target = e.target;
       if (!target || !target.closest || !target.closest(".top-chrome, .chapter-rail")) {
         chromeTapped = !chromeTapped;
+        scheduleRender();
       }
     }
   }, { passive: true });
@@ -1989,7 +2011,9 @@ html,body{
 
   var lastActiveIdx = -1;
   function renderFrame(ts) {
-    var dt = Math.min(64, Math.max(4, ts - lastFrameTs));
+    rafId = 0;
+    var dt = wasIdle ? 16 : Math.min(64, Math.max(4, ts - lastFrameTs));
+    wasIdle = false;
     lastFrameTs = ts;
 
     if (tourActive && maxP > 0) {
@@ -2010,9 +2034,17 @@ html,body{
     currentP += (targetP - currentP) * ease;
     if (Math.abs(targetP - currentP) < 0.0004) currentP = targetP;
 
-    var tiltEase = reducedMotion ? 0 : 0.11;
-    tiltX += (tiltTargetX - tiltX) * tiltEase;
-    tiltY += (tiltTargetY - tiltY) * tiltEase;
+    if (reducedMotion) {
+      tiltX = 0;
+      tiltY = 0;
+      tiltTargetX = 0;
+      tiltTargetY = 0;
+    } else {
+      tiltX += (tiltTargetX - tiltX) * 0.11;
+      tiltY += (tiltTargetY - tiltY) * 0.11;
+      if (Math.abs(tiltTargetX - tiltX) < 0.0005) tiltX = tiltTargetX;
+      if (Math.abs(tiltTargetY - tiltY) < 0.0005) tiltY = tiltTargetY;
+    }
 
     var depthScale = (flatMode || reducedMotion) ? 0 : 1;
     var activeIdx = Math.round(currentP);
@@ -2095,10 +2127,17 @@ html,body{
       }
     }
 
-    window.requestAnimationFrame(renderFrame);
+    var stillMoving = tourActive
+      || Math.abs(targetP - currentP) >= 0.0004
+      || (!reducedMotion && (Math.abs(tiltTargetX - tiltX) >= 0.0005 || Math.abs(tiltTargetY - tiltY) >= 0.0005));
+    if (stillMoving) {
+      scheduleRender();
+    } else {
+      wasIdle = true;
+    }
   }
 
-  window.requestAnimationFrame(renderFrame);
+  scheduleRender();
 })();
 </script>
 </body>
@@ -2299,6 +2338,57 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.ok(html.includes('href="/r/tok123"'), "Safe backUrl pill must be rendered");
     assert.ok(!html.includes("innerHTML"), "Rendered HTML must never reference innerHTML");
     assert.ok(!html.includes("eval"), "Rendered HTML must never reference eval");
+
+    // ATTR-2: Verify demand-driven scheduleRender() instead of unconditional 60fps rAF burn
+    assert.ok(html.includes("function scheduleRender()"), "scheduleRender helper must be present");
+    assert.ok(html.includes("var stillMoving = tourActive"), "renderFrame must check settled state before re-scheduling");
+    assert.equal(
+      (html.match(/requestAnimationFrame\s*\(/g) || []).length,
+      1,
+      "requestAnimationFrame must only be called inside guarded scheduleRender()",
+    );
+    assert.ok(html.includes('addEventListener("resize", scheduleRender'), "resize listener must wake scheduleRender");
+    assert.ok(html.includes('addEventListener("scroll", scheduleRender'), "scroll listener must wake scheduleRender");
+
+    // PERF-1: Verify cached parallax story probe uses openWhitePaperAssetStream without full blob read
+    {
+      const { InMemoryStore } = await import("./firebase");
+      const psStore = new InMemoryStore();
+      await psStore.upsertWhitePaperReport({
+        ...dummyReport,
+        parallaxStoryStatus: "completed",
+        parallaxStoryThemeId: "editorial_magazine",
+        parallaxStoryActiveVariantId: sampleVariant.id,
+      });
+      await psStore.saveWhitePaperAssetBlob(dummyReport.userId, dummyReport.id, {
+        assetId: sampleVariant.thumbnailAssetId!,
+        fileName: "scene0.jpg",
+        mimeType: "image/jpeg",
+        data: Buffer.from("fake-jpg-bytes"),
+      });
+      let psBlobReads = 0;
+      let psStreamProbes = 0;
+      const spiedPsStore: DataStore = Object.assign(Object.create(Object.getPrototypeOf(psStore)), psStore, {
+        getWhitePaperAssetBlob: async (uid: string, rid: string, aid: string) => {
+          psBlobReads++;
+          return psStore.getWhitePaperAssetBlob(uid, rid, aid);
+        },
+        openWhitePaperAssetStream: async (uid: string, rid: string, aid: string) => {
+          psStreamProbes++;
+          return psStore.openWhitePaperAssetStream(uid, rid, aid);
+        },
+      });
+      const cachedStory = await generateParallaxStoryForReport({
+        store: spiedPsStore,
+        userId: dummyReport.userId,
+        reportId: dummyReport.id,
+        visualThemeId: "editorial_magazine",
+      });
+      assert.equal(cachedStory.cached, true);
+      assert.equal(cachedStory.status, "completed");
+      assert.equal(psStreamProbes, 1, "Parallax cache-hit probe must use openWhitePaperAssetStream");
+      assert.equal(psBlobReads, 0, "Parallax cache-hit probe must NOT call getWhitePaperAssetBlob");
+    }
 
     // Verify javascript: backUrl is stripped cleanly
     const badBackHtml = renderParallaxStoryHTML({

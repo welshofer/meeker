@@ -4,7 +4,8 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as chrono from "chrono-node";
-import type { AutonomyMode, Correction, WhitePaperReport, Word } from "../types";
+import type { RequestHandler } from "express";
+import type { AutonomyMode, BrandKit, Correction, WhitePaperReport, Word } from "../types";
 
 export const CONFIDENCE_THRESHOLD = 0.7;
 
@@ -325,7 +326,134 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze(
 export const PRIVATE_CACHE_CONTROL = "no-store, no-cache, must-revalidate, private";
 
 export const SHARE_READER_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https:; media-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https:; media-src 'self' https://storage.googleapis.com; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+export const SHARE_READER_TEMPLATE_VERSION = "v1";
+
+/**
+ * Wraps an async Express 4 RequestHandler so any synchronous throw or rejected promise
+ * is forwarded to `next(err)` instead of becoming an unhandledRejection.
+ */
+export function asyncHandler(
+  fn: (...args: Parameters<RequestHandler>) => unknown,
+): RequestHandler {
+  return (req, res, next) => {
+    try {
+      Promise.resolve(fn(req, res, next)).catch(next);
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+export type ByteRangeResult =
+  | { kind: "none"; unsatisfiable?: false }
+  | { kind: "range"; start: number; end: number; unsatisfiable?: false }
+  | { kind: "unsatisfiable"; unsatisfiable: true };
+
+/**
+ * Parses a single HTTP RFC 9110 `Range: bytes=...` header against a known `totalLen`.
+ * Supports `bytes=start-end`, `bytes=start-`, and suffix ranges `bytes=-suffix`.
+ * Returns `{ kind: "unsatisfiable", unsatisfiable: true }` for out-of-bounds, inverted,
+ * or zero-suffix ranges (HTTP 416), and `{ kind: "none" }` when no valid single range applies.
+ */
+export function parseByteRange(rangeHeader: string | undefined, totalLen: number): ByteRangeResult {
+  const trimmed = String(rangeHeader || "").trim();
+  if (!trimmed) return { kind: "none" };
+  const match = trimmed.match(/^bytes=(\d*)-(\d*)$/i);
+  if (!match) return { kind: "none" };
+  const [, rawStart, rawEnd] = match;
+  // `bytes=-` has neither start nor suffix — syntactically invalid per RFC 9110 §14.1.2.
+  if (!rawStart && !rawEnd) return { kind: "none" };
+
+  if (!Number.isFinite(totalLen) || totalLen <= 0) {
+    return { kind: "unsatisfiable", unsatisfiable: true };
+  }
+
+  // Suffix byte-range-spec: `bytes=-suffix`
+  if (!rawStart && rawEnd) {
+    const suffix = Number(rawEnd);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+      return { kind: "unsatisfiable", unsatisfiable: true };
+    }
+    const start = Math.max(0, totalLen - suffix);
+    return { kind: "range", start, end: totalLen - 1 };
+  }
+
+  // Standard `bytes=start-end` or open-ended `bytes=start-`
+  const start = Number(rawStart);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalLen) {
+    return { kind: "unsatisfiable", unsatisfiable: true };
+  }
+  if (!rawEnd) {
+    return { kind: "range", start, end: totalLen - 1 };
+  }
+  const parsedEnd = Number(rawEnd);
+  if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) {
+    return { kind: "unsatisfiable", unsatisfiable: true };
+  }
+  return { kind: "range", start, end: Math.min(totalLen - 1, parsedEnd) };
+}
+
+/**
+ * Computes a deterministic quoted ETag for `/r/:token` purely from lightweight metadata
+ * so conditional 304 requests can short-circuit before fetching GCS/Firestore asset blobs
+ * or incrementing view counts.
+ */
+export function computeShareReaderETag(input: {
+  reportId: string;
+  reportUpdatedAt: string;
+  token: string;
+  expiresAt?: string;
+  includeSlidesLink?: boolean;
+  includeAudio?: boolean;
+  includeVideo?: boolean;
+  includeParallaxStory?: boolean;
+  brandKit?: BrandKit | null;
+  assetVersions?: string[];
+  templateVersion?: string;
+}): string {
+  const bk = input.brandKit?.enabled
+    ? {
+        enabled: true,
+        brandName: input.brandKit.brandName || "",
+        primaryHex: input.brandKit.primaryHex || "",
+        secondaryHex: input.brandKit.secondaryHex || "",
+        canvasHex: input.brandKit.canvasHex || "",
+        logoDataUrl: input.brandKit.logoDataUrl || "",
+        defaultDeckMode: input.brandKit.defaultDeckMode || "",
+        fontPreset: input.brandKit.fontPreset || "",
+      }
+    : null;
+  const fingerprint = JSON.stringify({
+    v: input.templateVersion || SHARE_READER_TEMPLATE_VERSION,
+    reportId: input.reportId,
+    reportUpdatedAt: input.reportUpdatedAt,
+    token: input.token,
+    expiresAt: input.expiresAt || "",
+    includeSlidesLink: input.includeSlidesLink !== false,
+    includeAudio: Boolean(input.includeAudio),
+    includeVideo: input.includeVideo !== false,
+    includeParallaxStory: input.includeParallaxStory !== false,
+    brandKit: bk,
+    assets: input.assetVersions || [],
+  });
+  return `"${crypto.createHash("sha256").update(fingerprint).digest("hex").slice(0, 20)}"`;
+}
+
+export function matchesIfNoneMatch(
+  headerValue: string | string[] | undefined,
+  etag: string,
+): boolean {
+  const raw = Array.isArray(headerValue) ? headerValue.join(",") : String(headerValue || "");
+  if (!raw.trim()) return false;
+  const stripWeak = (tag: string) => tag.trim().replace(/^W\//i, "");
+  const target = stripWeak(etag);
+  return raw
+    .split(",")
+    .map(part => part.trim())
+    .some(part => part === "*" || stripWeak(part) === target);
+}
 
 export function applySecurityHeaders(
   setHeader: (name: string, value: string) => void,
@@ -454,6 +582,24 @@ export function isOriginAllowed(origin: string | undefined, allowedOrigins: stri
   return allowedOrigins.includes(origin);
 }
 
+const VALID_HOST_HEADER_RE = /^[A-Za-z0-9.-]+(?::\d{1,5})?$/;
+
+function isValidHostHeader(rawHost: string): boolean {
+  if (!rawHost || rawHost.length > 255) return false;
+  // Reject whitespace, path/userinfo/backslash separators, and control characters explicitly
+  if (/[\s/@\\\x00-\x1f\x7f]/.test(rawHost)) return false;
+  if (!VALID_HOST_HEADER_RE.test(rawHost)) return false;
+  const [hostname, portStr] = rawHost.split(":");
+  if (!hostname || hostname.startsWith(".") || hostname.endsWith(".") || hostname.includes("..")) {
+    return false;
+  }
+  if (portStr !== undefined) {
+    const port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
 export function resolvePublicBaseUrl(
   headers: Record<string, string | string[] | undefined>,
   opts?: { protocol?: string; envOverride?: string },
@@ -462,15 +608,27 @@ export function resolvePublicBaseUrl(
   if (envUrl) return envUrl.replace(/\/+$/, "");
 
   const firstHeader = (key: string): string => {
-    const raw = headers[key] ?? headers[key.toLowerCase()];
+    const lower = key.toLowerCase();
+    let raw = headers[key] ?? headers[lower];
+    if (raw === undefined) {
+      for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === lower) {
+          raw = v;
+          break;
+        }
+      }
+    }
     const str = Array.isArray(raw) ? raw[0] : raw;
     return String(str || "").split(",")[0].trim();
   };
 
-  const host = firstHeader("x-forwarded-host") || firstHeader("host");
-  if (!host) return "http://127.0.0.1:8080";
-  const rawProto = firstHeader("x-forwarded-proto") || opts?.protocol || "https";
-  const effectiveProto = host.endsWith(".run.app") ? "https" : (rawProto || "http");
+  // Never trust client-spoofable X-Forwarded-Host; only accept PUBLIC_BASE_URL or a strictly validated Host header.
+  const host = firstHeader("host");
+  if (!isValidHostHeader(host)) return "http://127.0.0.1:8080";
+  const rawProto = (firstHeader("x-forwarded-proto") || opts?.protocol || "https").toLowerCase();
+  const safeProto = rawProto === "http" || rawProto === "https" ? rawProto : "https";
+  const hostNoPort = host.split(":")[0].toLowerCase();
+  const effectiveProto = hostNoPort.endsWith(".run.app") ? "https" : safeProto;
   return `${effectiveProto}://${host}`;
 }
 
@@ -630,6 +788,8 @@ export class SlidingWindowRateLimiter {
     const prev = (this.buckets.get(key) ?? []).filter(t => t > cutoff);
 
     if (prev.length >= this.maxRequests) {
+      // Refresh LRU recency so actively rate-limited keys cannot be evicted by spoofed keys.
+      this.buckets.delete(key);
       this.buckets.set(key, prev);
       const oldest = prev[0] ?? nowMs;
       const retryMs = Math.max(1000, oldest + this.windowMs - nowMs);
@@ -643,6 +803,8 @@ export class SlidingWindowRateLimiter {
     }
 
     prev.push(nowMs);
+    // Refresh LRU recency before enforcing the bounded-key cap.
+    this.buckets.delete(key);
     this.buckets.set(key, prev);
     if (this.buckets.size > this.maxTrackedKeys) {
       const firstKey = this.buckets.keys().next().value;
@@ -741,6 +903,7 @@ export function rankPriorityTasks<T extends { pinned?: boolean; priority?: strin
 
 // Self-check
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
+  (async () => {
   assert.equal(cleanJsonString('```json\n{"a":1,}\n```'), '{"a":1}');
   assert.equal(splitTiers("CONDENSED: Short.\nDETAILED: Long explanation.").condensed, "Short.");
   const richSplit = splitTiers(
@@ -817,16 +980,40 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   // Request ID sanitization, public base URL resolution, structured logging & OpenAPI spec
   assert.equal(normalizeRequestId("req_123-abc\r\nX-Evil: 1", "fb"), "req_123-abcX-Evil1");
   assert.equal(normalizeRequestId("   ", "fallback-id"), "fallback-id");
+  // Spoofed X-Forwarded-Host MUST be ignored in favor of validated Host or fallback
   assert.equal(
-    resolvePublicBaseUrl({ "x-forwarded-host": "meeker.example.run.app", "x-forwarded-proto": "http" }, { envOverride: "" }),
+    resolvePublicBaseUrl(
+      { "x-forwarded-host": "evil.example", host: "meeker.example.run.app", "x-forwarded-proto": "http" },
+      { envOverride: "" },
+    ),
     "https://meeker.example.run.app",
+  );
+  assert.equal(
+    resolvePublicBaseUrl({ "x-forwarded-host": "evil.example", "x-forwarded-proto": "https" }, { envOverride: "" }),
+    "http://127.0.0.1:8080",
+  );
+  assert.equal(
+    resolvePublicBaseUrl({ host: "evil.example/injected" }, { envOverride: "" }),
+    "http://127.0.0.1:8080",
+  );
+  assert.equal(
+    resolvePublicBaseUrl({ host: "user@evil.example" }, { envOverride: "" }),
+    "http://127.0.0.1:8080",
+  );
+  assert.equal(
+    resolvePublicBaseUrl({ host: "evil.example\\path" }, { envOverride: "" }),
+    "http://127.0.0.1:8080",
+  );
+  assert.equal(
+    resolvePublicBaseUrl({ host: "evil.example\r\nX-Test: 1" }, { envOverride: "" }),
+    "http://127.0.0.1:8080",
   );
   assert.equal(
     resolvePublicBaseUrl({ host: "localhost:8080" }, { protocol: "http", envOverride: "" }),
     "http://localhost:8080",
   );
   assert.equal(
-    resolvePublicBaseUrl({}, { envOverride: "https://custom.meeker.dev/" }),
+    resolvePublicBaseUrl({ "x-forwarded-host": "evil.example", host: "localhost:8080" }, { envOverride: "https://custom.meeker.dev/" }),
     "https://custom.meeker.dev",
   );
   assert.equal(
@@ -872,7 +1059,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       && spec.paths["/api/account/merge-anonymous"],
   );
 
-  // Sliding-window rate limiter & bounded key eviction
+  // Sliding-window rate limiter & LRU bounded key eviction
   const rl = new SlidingWindowRateLimiter(2, 60_000, 2);
   const t0 = 1_700_000_000_000;
   assert.equal(rl.consume("u1", t0).allowed, true);
@@ -881,10 +1068,21 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(blocked.allowed, false);
   assert.ok(blocked.retryAfterSeconds >= 58);
   assert.equal(rl.consume("u2", t0 + 2000).allowed, true);
-  // Adding a 3rd key evicts the oldest tracked key (u1) so map size never grows unboundedly
+  // Adding a 3rd key evicts the least-recently-used key (u1) so map size never grows unboundedly
   assert.equal(rl.consume("u3", t0 + 3000).allowed, true);
   assert.equal(rl.consume("u1", t0 + 4000).allowed, true);
   assert.equal(rl.consume("u1", t0 + 65_000).allowed, true);
+
+  // Active rate-limited entry refreshes LRU recency so a spoofed key evicts idle u2 instead of blocked u1
+  const rlLru = new SlidingWindowRateLimiter(2, 60_000, 2);
+  assert.equal(rlLru.consume("hot", t0).allowed, true);
+  assert.equal(rlLru.consume("hot", t0 + 500).allowed, true);
+  assert.equal(rlLru.consume("idle", t0 + 1000).allowed, true);
+  // Blocked hit refreshes "hot" recency ahead of "idle"
+  assert.equal(rlLru.consume("hot", t0 + 1500).allowed, false);
+  // Spoofed key evicts "idle", keeping "hot" rate-limited
+  assert.equal(rlLru.consume("spoof", t0 + 2000).allowed, true);
+  assert.equal(rlLru.consume("hot", t0 + 2500).allowed, false);
 
   // splitTiers & deriveSessionTitle edge cases
   const plainFallback = splitTiers("Just a single direct answer without explicit markers.");
@@ -949,11 +1147,114 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   const readerHeaders: Record<string, string> = {};
   applyShareReaderSecurityHeaders((k, v) => { readerHeaders[k] = v; });
   assert.ok(readerHeaders["Content-Security-Policy"]?.includes("default-src 'none'"));
+  assert.ok(readerHeaders["Content-Security-Policy"]?.includes("media-src 'self' https://storage.googleapis.com"));
+  assert.ok(!readerHeaders["Content-Security-Policy"]?.includes("script-src"));
+  assert.ok(readerHeaders["Content-Security-Policy"]?.includes("frame-ancestors 'none'"));
   assert.ok(readerHeaders["X-Robots-Tag"]?.includes("noindex"));
   assert.equal(readerHeaders["Strict-Transport-Security"], "max-age=31536000; includeSubDomains");
   assert.equal(verifyTimingSafeSecret("super-secret-token", "super-secret-token"), true);
   assert.equal(verifyTimingSafeSecret("super-secret-toke", "super-secret-token"), false);
   assert.equal(verifyTimingSafeSecret("", "super-secret-token"), false);
 
+  // RFC 9110 parseByteRange (standard, open-ended, suffix, out-of-bounds 416, malformed bytes=-)
+  assert.deepEqual(parseByteRange(undefined, 1000), { kind: "none" });
+  assert.deepEqual(parseByteRange("bytes=0-499", 1000), { kind: "range", start: 0, end: 499 });
+  assert.deepEqual(parseByteRange("bytes=500-2000", 1000), { kind: "range", start: 500, end: 999 });
+  assert.deepEqual(parseByteRange("bytes=500-", 1000), { kind: "range", start: 500, end: 999 });
+  assert.deepEqual(parseByteRange("bytes=-200", 1000), { kind: "range", start: 800, end: 999 });
+  assert.deepEqual(parseByteRange("bytes=-5000", 1000), { kind: "range", start: 0, end: 999 });
+  assert.deepEqual(parseByteRange("bytes=-", 1000), { kind: "none" });
+  assert.deepEqual(parseByteRange("bytes=2000-", 1000), { kind: "unsatisfiable", unsatisfiable: true });
+  assert.deepEqual(parseByteRange("bytes=1000-1000", 1000), { kind: "unsatisfiable", unsatisfiable: true });
+  assert.deepEqual(parseByteRange("bytes=600-500", 1000), { kind: "unsatisfiable", unsatisfiable: true });
+  assert.deepEqual(parseByteRange("bytes=-0", 1000), { kind: "unsatisfiable", unsatisfiable: true });
+  assert.deepEqual(parseByteRange("bytes=0-0", 0), { kind: "unsatisfiable", unsatisfiable: true });
+
+  // Metadata-based share reader ETag stability & invalidation
+  const etagBase = computeShareReaderETag({
+    reportId: "wp_1",
+    reportUpdatedAt: "2026-12-18T10:00:00.000Z",
+    token: "a".repeat(64),
+    includeSlidesLink: true,
+    includeAudio: true,
+    includeVideo: true,
+    includeParallaxStory: true,
+    brandKit: { enabled: true, brandName: "Acme", primaryHex: "#112233", secondaryHex: "#445566" },
+  });
+  const etagSame = computeShareReaderETag({
+    reportId: "wp_1",
+    reportUpdatedAt: "2026-12-18T10:00:00.000Z",
+    token: "a".repeat(64),
+    includeSlidesLink: true,
+    includeAudio: true,
+    includeVideo: true,
+    includeParallaxStory: true,
+    brandKit: { enabled: true, brandName: "Acme", primaryHex: "#112233", secondaryHex: "#445566" },
+  });
+  assert.equal(etagBase, etagSame);
+  assert.equal(matchesIfNoneMatch(etagBase, etagBase), true);
+  assert.equal(matchesIfNoneMatch(`W/${etagBase}`, etagBase), true);
+  assert.equal(matchesIfNoneMatch('"other"', etagBase), false);
+  assert.notEqual(
+    etagBase,
+    computeShareReaderETag({
+      reportId: "wp_1",
+      reportUpdatedAt: "2026-12-18T10:05:00.000Z",
+      token: "a".repeat(64),
+      includeSlidesLink: true,
+      includeAudio: true,
+      includeVideo: true,
+      includeParallaxStory: true,
+      brandKit: { enabled: true, brandName: "Acme", primaryHex: "#112233", secondaryHex: "#445566" },
+    }),
+  );
+  assert.notEqual(
+    etagBase,
+    computeShareReaderETag({
+      reportId: "wp_1",
+      reportUpdatedAt: "2026-12-18T10:00:00.000Z",
+      token: "a".repeat(64),
+      includeSlidesLink: false,
+      includeAudio: true,
+      includeVideo: true,
+      includeParallaxStory: true,
+      brandKit: { enabled: true, brandName: "Acme", primaryHex: "#112233", secondaryHex: "#445566" },
+    }),
+  );
+  assert.notEqual(
+    etagBase,
+    computeShareReaderETag({
+      reportId: "wp_1",
+      reportUpdatedAt: "2026-12-18T10:00:00.000Z",
+      token: "a".repeat(64),
+      includeSlidesLink: true,
+      includeAudio: true,
+      includeVideo: true,
+      includeParallaxStory: true,
+      brandKit: { enabled: true, brandName: "Acme", primaryHex: "#990000", secondaryHex: "#445566" },
+    }),
+  );
+
+  // asyncHandler forwards rejected promises and sync throws to next(err)
+  const forwardedErrors: unknown[] = [];
+  const wrappedAsync = asyncHandler(async () => {
+    throw new Error("async-boom");
+  });
+  wrappedAsync({} as any, {} as any, (err?: unknown) => forwardedErrors.push(err));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(forwardedErrors.length, 1);
+  assert.equal((forwardedErrors[0] as Error).message, "async-boom");
+
+  const wrappedSync = asyncHandler(() => {
+    throw new Error("sync-boom");
+  });
+  wrappedSync({} as any, {} as any, (err?: unknown) => forwardedErrors.push(err));
+  assert.equal(forwardedErrors.length, 2);
+  assert.equal((forwardedErrors[1] as Error).message, "sync-boom");
+
   console.log("server-utils self-check ✓");
+  })().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
 }

@@ -949,6 +949,8 @@ export async function interruptActiveStudioJobsOnShutdown(
   return interruptedCount;
 }
 
+const PROJECTED_REPORT_SUMMARY_MARKER = Symbol.for("meeker.projectedReportSummary");
+
 export async function reapStaleStudioReport(opts: {
   store: DataStore;
   userId: string;
@@ -983,8 +985,29 @@ export async function reapStaleStudioReport(opts: {
 
   if (healedKinds.length === 0) return report;
 
-  // Persist healed state asynchronously without blocking the caller
-  void store.upsertWhitePaperReport(healed).catch(() => {});
+  // Persist healed state asynchronously without blocking the caller.
+  // If a projected summary stub was somehow supplied, re-fetch the full report first so we never clobber report content.
+  if ((report as unknown as Record<symbol, unknown>)[PROJECTED_REPORT_SUMMARY_MARKER] === true) {
+    if (typeof store.getWhitePaperReport === "function") {
+      void store
+        .getWhitePaperReport(userId, report.id)
+        .then(found => {
+          if (!found) return undefined;
+          let fullNext = found;
+          let changed = false;
+          for (const kind of healedKinds) {
+            if (isReportKindActive(fullNext, kind) && !isStudioJobActiveLocally(kind, userId, fullNext.id)) {
+              fullNext = applyFailureToReport(fullNext, kind, STALE_JOB_REAP_MESSAGE, nowIso);
+              changed = true;
+            }
+          }
+          return changed ? store.upsertWhitePaperReport(fullNext) : undefined;
+        })
+        .catch(() => {});
+    }
+  } else {
+    void store.upsertWhitePaperReport(healed).catch(() => {});
+  }
   if (healed.actionItemId && typeof store.updateActionItem === "function") {
     const itemPatch: Partial<ActionItemRecord> = {};
     for (const kind of healedKinds) {
@@ -1025,8 +1048,17 @@ export async function reapStaleStudioJobsForItems(opts: {
     }
   }
 
-  const healedReportsById = new Map<string, WhitePaperReport>();
+  const reapedKindsByReportId = new Map<string, Set<StudioJobKind>>();
   const reapedReportKinds = new Set<string>();
+  const markReportKindReaped = (reportId: string, kind: StudioJobKind) => {
+    reapedReportKinds.add(`${reportId}:${kind}`);
+    let kinds = reapedKindsByReportId.get(reportId);
+    if (!kinds) {
+      kinds = new Set<StudioJobKind>();
+      reapedKindsByReportId.set(reportId, kinds);
+    }
+    kinds.add(kind);
+  };
   let reapedCount = 0;
 
   const healedItems = items.map(item => {
@@ -1080,9 +1112,7 @@ export async function reapStaleStudioJobsForItems(opts: {
       }
 
       for (const r of activeReportsForKind) {
-        const currentReport = healedReportsById.get(r.id) ?? r;
-        healedReportsById.set(r.id, applyFailureToReport(currentReport, kind, STALE_JOB_REAP_MESSAGE, nowIso));
-        reapedReportKinds.add(`${r.id}:${kind}`);
+        markReportKindReaped(r.id, kind);
       }
     }
 
@@ -1136,22 +1166,40 @@ export async function reapStaleStudioJobsForItems(opts: {
     const ageMs = nowMs - updatedAtMs;
     for (const kind of ALL_STUDIO_JOB_KINDS) {
       if (reapedReportKinds.has(`${report.id}:${kind}`)) continue;
-      const currentReport = healedReportsById.get(report.id) ?? report;
-      if (!isReportKindActive(currentReport, kind)) continue;
+      if (!isReportKindActive(report, kind)) continue;
       const thresholdMs =
-        kind === "video" && currentReport.videoMode === "cinematic" ? cinematicStaleAfterMs : staleAfterMs;
+        kind === "video" && report.videoMode === "cinematic" ? cinematicStaleAfterMs : staleAfterMs;
       if (ageMs <= thresholdMs) continue;
       if (isStudioJobActiveLocally(kind, userId, report.id)) continue;
 
-      healedReportsById.set(report.id, applyFailureToReport(currentReport, kind, STALE_JOB_REAP_MESSAGE, nowIso));
-      reapedReportKinds.add(`${report.id}:${kind}`);
+      markReportKindReaped(report.id, kind);
       reapedCount++;
     }
   }
 
-  // Persist all healed reports asynchronously without blocking the caller
-  for (const healedReport of healedReportsById.values()) {
-    void store.upsertWhitePaperReport(healedReport).catch(() => {});
+  // Persist all healed reports asynchronously by re-fetching each full report from the store first.
+  // NEVER call full-document upsertWhitePaperReport directly on field-projected summary stubs from opts.reports!
+  if (typeof store.getWhitePaperReport === "function") {
+    for (const [rid, kinds] of reapedKindsByReportId.entries()) {
+      void store
+        .getWhitePaperReport(userId, rid)
+        .then(found => {
+          if (!found) return undefined;
+          let next = found;
+          let changed = false;
+          for (const kind of kinds) {
+            if (isReportKindActive(next, kind) && !isStudioJobActiveLocally(kind, userId, next.id)) {
+              next = applyFailureToReport(next, kind, STALE_JOB_REAP_MESSAGE, nowIso);
+              changed = true;
+            }
+          }
+          if (changed) {
+            return store.upsertWhitePaperReport(next);
+          }
+          return undefined;
+        })
+        .catch(() => {});
+    }
   }
 
   return { items: healedItems, reapedCount };
@@ -1569,6 +1617,89 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(itemMap.get("act_single_audio")?.fullAudioStatus, "failed");
     assert.equal(reportMap.get("wp_single_pstory")?.parallaxStoryStatus, "failed");
     assert.equal(itemMap.get("act_single_pstory")?.parallaxStoryStatus, "failed");
+
+    // F. STAB-1 Regression: reapStaleStudioJobsForItems with field-projected summary stubs MUST NOT overwrite completed report content
+    const fullBackedReport = makeReport("wp_projected_loss_guard", {
+      actionItemId: "act_proj_guard",
+      status: "completed",
+      abstract: "Detailed executive abstract that must never be wiped.",
+      markdown: "## 1. Executive Synthesis\n\nFull 4,000-word white paper markdown body.",
+      keyMetrics: [{ label: "Throughput", value: "12.4x" }],
+      sources: [{ uri: "https://example.org/primary-study", title: "Primary Study" }],
+      assets: [{
+        id: "fig-1",
+        kind: "chart",
+        figureNumber: 1,
+        title: "Growth Curve",
+        caption: "Observed trajectory.",
+        fileName: "fig-1.svg",
+        mimeType: "image/svg+xml",
+        createdAt: stale15mIso,
+      }],
+      shareToken: "f".repeat(64),
+      shareUrl: "https://meeker.example.run.app/r/" + "f".repeat(64),
+      shareExpiresAt: new Date(nowMs + 86_400_000).toISOString(),
+      videoStatus: "rendering",
+      videoMode: "explainer",
+      whitePaperVariantStatus: "writing",
+      updatedAt: stale15mIso,
+    });
+    const projectedStub: WhitePaperReport = {
+      ...fullBackedReport,
+      abstract: "",
+      markdown: "",
+      sources: [],
+      assets: [],
+      keyMetrics: undefined,
+      shareToken: undefined,
+      shareUrl: undefined,
+      shareExpiresAt: undefined,
+    };
+    const projectedGuardItem = makeItem("act_proj_guard", {
+      whitePaperId: fullBackedReport.id,
+      whitePaperStatus: "completed",
+      videoStatus: "rendering",
+      videoMode: "explainer",
+      updatedAt: stale15mIso,
+    });
+    const spyPersistedReports: WhitePaperReport[] = [];
+    const spyStore = {
+      getWhitePaperReport: async (_uid: string, rid: string) =>
+        rid === fullBackedReport.id ? fullBackedReport : null,
+      upsertWhitePaperReport: async (r: WhitePaperReport) => {
+        spyPersistedReports.push(r);
+        return r;
+      },
+      updateActionItem: async (_uid: string, _id: string, patch: Partial<ActionItemRecord>) => ({
+        ...projectedGuardItem,
+        ...patch,
+      }),
+    } as unknown as DataStore;
+
+    const projReap = await reapStaleStudioJobsForItems({
+      store: spyStore,
+      userId: "u_res",
+      items: [projectedGuardItem],
+      reports: [projectedStub],
+      nowMs,
+    });
+    assert.equal(projReap.reapedCount, 2); // stale video (item+report) + stale whitepaper_variant (report-only loop)
+    assert.equal(projReap.items[0].videoStatus, "failed");
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(spyPersistedReports.length, 1);
+    const savedFull = spyPersistedReports[0];
+    assert.equal(savedFull.status, "completed");
+    assert.equal(savedFull.videoStatus, "failed");
+    assert.equal(savedFull.videoError, STALE_JOB_REAP_MESSAGE);
+    assert.equal(savedFull.whitePaperVariantStatus, "failed");
+    assert.equal(savedFull.whitePaperVariantError, STALE_JOB_REAP_MESSAGE);
+    assert.equal(savedFull.markdown, fullBackedReport.markdown);
+    assert.equal(savedFull.abstract, fullBackedReport.abstract);
+    assert.deepEqual(savedFull.sources, fullBackedReport.sources);
+    assert.deepEqual(savedFull.assets, fullBackedReport.assets);
+    assert.deepEqual(savedFull.keyMetrics, fullBackedReport.keyMetrics);
+    assert.equal(savedFull.shareUrl, fullBackedReport.shareUrl);
+    assert.equal(savedFull.shareToken, fullBackedReport.shareToken);
 
     activeLocalReg.finish();
     assert.equal(activeStudioJobSummary().total, 0);

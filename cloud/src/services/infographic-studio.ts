@@ -1376,8 +1376,8 @@ export async function startWhitePaperInfographic(opts: {
   if (!force && !cleanInstructions && !opts.createNewVariant) {
     const matched = findMatchingInfographicVariant(report, orientation, visualThemeId);
     if (matched) {
-      const existingBlob = await store.getWhitePaperAssetBlob(userId, reportId, matched.assetId).catch(() => null);
-      if (existingBlob) {
+      const existingAsset = await store.openWhitePaperAssetStream(userId, reportId, matched.assetId).catch(() => null);
+      if (existingAsset && existingAsset.byteSize > 0) {
         const currentThemeId = normalizeVisualThemeId(report.infographicThemeId) || report.infographicThemeId;
         if (
           report.infographicStatus === "completed"
@@ -2238,13 +2238,28 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(cappedReport.infographicVariants?.[11].id, "var_extra_14");
 
     // Switching to an existing matching variant via startWhitePaperInfographic returns immediately without re-rendering
+    // and probes existence via openWhitePaperAssetStream without downloading full blob bytes (PERF-1).
+    let infoBlobReads = 0;
+    let infoStreamProbes = 0;
+    const spiedInfoStore: DataStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      getWhitePaperAssetBlob: async (uid: string, rid: string, aid: string) => {
+        infoBlobReads++;
+        return store.getWhitePaperAssetBlob(uid, rid, aid);
+      },
+      openWhitePaperAssetStream: async (uid: string, rid: string, aid: string) => {
+        infoStreamProbes++;
+        return store.openWhitePaperAssetStream(uid, rid, aid);
+      },
+    });
     const switchedToBlueprint = await startWhitePaperInfographic({
-      store,
+      store: spiedInfoStore,
       userId,
       reportId,
       orientation: "landscape",
       visualTheme: "vintage_blueprint",
     });
+    assert.equal(infoStreamProbes, 1, "Infographic cache-hit probe must use openWhitePaperAssetStream");
+    assert.equal(infoBlobReads, 0, "Infographic cache-hit probe must NOT call getWhitePaperAssetBlob");
     assert.equal(switchedToBlueprint.infographicStatus, "completed");
     assert.equal(switchedToBlueprint.infographicAssetId, v2.assetId);
     assert.equal(switchedToBlueprint.infographicThemeId, "vintage_blueprint");

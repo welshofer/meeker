@@ -9,7 +9,7 @@ steps:
       - "run"
       - "deploy"
       - "meeker-cloud"
-      - "--image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/meeker-cloud:latest"
+      - "--image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/meeker-cloud:${SHORT_SHA}"
       - "--region=${_REGION}"
       - "--platform=managed"
       - "--allow-unauthenticated"
@@ -22,4 +22,5 @@ substitutions:
   _GEMINI_MODEL: "gemini-4-hydrogen"
 
 images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/meeker-cloud:${SHORT_SHA}"
   - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/meeker-cloud:latest"

@@ -597,6 +597,32 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "fullAudioAssetId",
 ] as const;
 
+export const PROJECTED_REPORT_SUMMARY_MARKER = Symbol.for("meeker.projectedReportSummary");
+
+export function mergePreferencesPatch(
+  cur: UserPreferences,
+  patch: Partial<UserPreferences>,
+): UserPreferences {
+  const next: Record<string, any> = { ...cur };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined || v === null) {
+      delete next[k];
+    } else {
+      next[k] = v;
+    }
+  }
+  next.updatedAt = new Date().toISOString();
+  return next as UserPreferences;
+}
+
+export function buildMergedAssetGcsPath(
+  toUserId: string,
+  reportId: string,
+  assetId: string,
+): string {
+  return `users/${safeSeg(toUserId, "u")}/reports/${safeSeg(reportId, "wp")}/${safeSeg(assetId, "asset")}`;
+}
+
 function projectReportArtifactSummary(
   raw: Record<string, any>,
   fallbackId = "",
@@ -608,7 +634,7 @@ function projectReportArtifactSummary(
       projected[field] = raw[field];
     }
   }
-  return {
+  const summary = {
     ...projected,
     id: String(projected.id || fallbackId),
     userId: String(projected.userId || fallbackUserId),
@@ -629,6 +655,13 @@ function projectReportArtifactSummary(
     createdAt: String(projected.createdAt || ""),
     updatedAt: String(projected.updatedAt || ""),
   } as WhitePaperReport;
+  Object.defineProperty(summary, PROJECTED_REPORT_SUMMARY_MARKER, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return summary;
 }
 
 async function deleteSourceMemories(store: DataStore, userId: string, reportId: string) {
@@ -762,7 +795,7 @@ export class InMemoryStore implements DataStore {
 
   async updatePreferences(userId: string, patch: Partial<UserPreferences>): Promise<UserPreferences> {
     const cur = await this.getPreferences(userId);
-    const next: UserPreferences = { ...cur, ...patch, updatedAt: new Date().toISOString() };
+    const next = mergePreferencesPatch(cur, patch);
     this.prefs.set(userId, next);
     return next;
   }
@@ -789,6 +822,9 @@ export class InMemoryStore implements DataStore {
   }
 
   async upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport> {
+    if ((report as unknown as Record<symbol, unknown>)[PROJECTED_REPORT_SUMMARY_MARKER] === true) {
+      throw new Error(`Refusing to persist field-projected summary stub as full WhitePaperReport (${report.id}).`);
+    }
     const clean: WhitePaperReport = { ...report, updatedAt: new Date().toISOString() };
     this.reports.set(this.sk(report.userId, report.id), clean);
     return clean;
@@ -814,6 +850,7 @@ export class InMemoryStore implements DataStore {
   }
 
   async deleteWhitePaperReport(userId: string, reportId: string): Promise<void> {
+    await this.revokeReportShareLinks(userId, reportId).catch(() => {});
     await deleteSourceMemories(this, userId, reportId);
     this.reports.delete(this.sk(userId, reportId));
     const prefix = `${userId}::${reportId}::`;
@@ -1307,8 +1344,19 @@ export function planChunkBatchRanges(
 export class FirestoreStore implements DataStore {
   readonly backend = "firestore" as const;
   readonly firestoreDb: FirebaseFirestore.Firestore;
-  constructor(private readonly db: FirebaseFirestore.Firestore) {
+  private readonly copyGcsObject: (bucketName: string, srcPath: string, dstPath: string) => Promise<void>;
+
+  constructor(
+    private readonly db: FirebaseFirestore.Firestore,
+    opts?: {
+      copyGcsObject?: (bucketName: string, srcPath: string, dstPath: string) => Promise<void>;
+    },
+  ) {
     this.firestoreDb = db;
+    this.copyGcsObject = opts?.copyGcsObject ?? (async (bucketName, srcPath, dstPath) => {
+      const bucket = admin.storage().bucket(bucketName);
+      await bucket.file(srcPath).copy(bucket.file(dstPath));
+    });
   }
 
   private userRef(userId: string) {
@@ -1424,16 +1472,26 @@ export class FirestoreStore implements DataStore {
     filter?: { status?: string; kind?: string; sessionId?: string },
   ): Promise<ActionItemRecord[]> {
     let q: FirebaseFirestore.Query = this.userRef(userId).collection("actionItems");
-    const hasFilter = Boolean(filter?.sessionId || filter?.kind || filter?.status);
+    const activeFilters = [filter?.sessionId, filter?.kind, filter?.status].filter(Boolean).length;
     if (filter?.sessionId) q = q.where("sessionId", "==", filter.sessionId);
     if (filter?.kind) q = q.where("kind", "==", filter.kind);
     if (filter?.status) q = q.where("status", "==", filter.status);
-    if (!hasFilter) {
+    if (activeFilters === 0) {
       // Single-field orderBy uses Firestore's automatic index.
       const snap = await q.orderBy("updatedAt", "desc").limit(200).get();
       return snap.docs.map(d => d.data() as ActionItemRecord);
     }
-    // Avoid requiring multi-field composite indexes for arbitrary filter combinations.
+    if (activeFilters === 1) {
+      // Single equality filter + updatedAt desc matches composite indexes in firebase/firestore.indexes.json.
+      try {
+        const snap = await q.orderBy("updatedAt", "desc").limit(250).get();
+        return snap.docs.map(d => d.data() as ActionItemRecord);
+      } catch (err: any) {
+        const msg = String(err?.message || "");
+        if (err?.code !== 9 && !/index|FAILED_PRECONDITION/i.test(msg)) throw err;
+      }
+    }
+    // Multi-filter combination (or fresh project lacking composite indexes): fallback without orderBy.
     const snap = await q.limit(250).get();
     return snap.docs
       .map(d => d.data() as ActionItemRecord)
@@ -1471,8 +1529,10 @@ export class FirestoreStore implements DataStore {
 
   async updatePreferences(userId: string, patch: Partial<UserPreferences>): Promise<UserPreferences> {
     const cur = await this.getPreferences(userId);
-    const next: UserPreferences = { ...cur, ...patch, updatedAt: new Date().toISOString() };
-    await this.userRef(userId).collection("settings").doc("preferences").set(next, { merge: true });
+    const next = mergePreferencesPatch(cur, patch);
+    // Full document write (without merge: true) guarantees cleared optional fields (e.g. brandKit,
+    // default*ThemeId) are removed in Firestore rather than silently kept by ignoreUndefinedProperties.
+    await this.userRef(userId).collection("settings").doc("preferences").set(next);
     return next;
   }
 
@@ -1507,6 +1567,9 @@ export class FirestoreStore implements DataStore {
   }
 
   async upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport> {
+    if ((report as unknown as Record<symbol, unknown>)[PROJECTED_REPORT_SUMMARY_MARKER] === true) {
+      throw new Error(`Refusing to persist field-projected summary stub as full WhitePaperReport (${report.id}).`);
+    }
     const clean: WhitePaperReport = { ...report, updatedAt: new Date().toISOString() };
     await this.reportRef(report.userId, report.id).set(clean);
     return clean;
@@ -1537,6 +1600,7 @@ export class FirestoreStore implements DataStore {
   }
 
   async deleteWhitePaperReport(userId: string, reportId: string): Promise<void> {
+    await this.revokeReportShareLinks(userId, reportId).catch(() => {});
     await deleteSourceMemories(this, userId, reportId);
     const ref = this.reportRef(userId, reportId);
     const assetsSnap = await ref.collection("assets").get().catch(() => null);
@@ -1884,7 +1948,8 @@ export class FirestoreStore implements DataStore {
       .collection("shareLinks")
       .where("userId", "==", userId)
       .where("reportId", "==", reportId)
-      .limit(10)
+      .where("revoked", "==", false)
+      .limit(50)
       .get();
     const nowMs = Date.now();
     const active = snap.docs
@@ -1895,22 +1960,32 @@ export class FirestoreStore implements DataStore {
   }
 
   async revokeReportShareLinks(userId: string, reportId: string): Promise<number> {
-    const snap = await this.db
-      .collection("shareLinks")
-      .where("userId", "==", userId)
-      .where("reportId", "==", reportId)
-      .limit(50)
-      .get();
     let revokedCount = 0;
-    await Promise.all(
-      snap.docs.map(async d => {
+    const BATCH_LIMIT = 50;
+    // Paginate unrevoked links until none remain so >50 regenerations never leave orphaned active links.
+    while (true) {
+      const snap = await this.db
+        .collection("shareLinks")
+        .where("userId", "==", userId)
+        .where("reportId", "==", reportId)
+        .where("revoked", "==", false)
+        .limit(BATCH_LIMIT)
+        .get();
+      if (snap.empty) break;
+      const batch = this.db.batch();
+      let batchUpdates = 0;
+      for (const d of snap.docs) {
         const cur = d.data() as ReportShareLink;
         if (!cur.revoked) {
-          await d.ref.set({ revoked: true }, { merge: true });
-          revokedCount++;
+          batch.set(d.ref, { revoked: true }, { merge: true });
+          batchUpdates++;
         }
-      }),
-    );
+      }
+      if (batchUpdates === 0) break;
+      await batch.commit();
+      revokedCount += batchUpdates;
+      if (snap.docs.length < BATCH_LIMIT) break;
+    }
     return revokedCount;
   }
 
@@ -2049,7 +2124,25 @@ export class FirestoreStore implements DataStore {
         const targetAssetRef = targetReportRef.collection("assets").doc(aDoc.id);
         const existingAsset = await targetAssetRef.get();
         if (!existingAsset.exists) {
-          await targetAssetRef.set(aDoc.data());
+          const assetData = { ...aDoc.data() } as Record<string, any>;
+          if (assetData.storageBackend === "gcs" && assetData.gcsBucket && assetData.gcsPath) {
+            const srcBucket = String(assetData.gcsBucket);
+            const srcPath = String(assetData.gcsPath);
+            const dstPath = buildMergedAssetGcsPath(toSafe, rDoc.id, aDoc.id);
+            if (srcPath !== dstPath) {
+              try {
+                await this.copyGcsObject(srcBucket, srcPath, dstPath);
+                assetData.gcsPath = dstPath;
+              } catch (err: any) {
+                console.warn(
+                  `[firebase] GCS copy failed during merge (${srcPath} -> ${dstPath}); skipping asset to prevent cross-user deletion:`,
+                  err?.message || err,
+                );
+                continue;
+              }
+            }
+          }
+          await targetAssetRef.set(assetData);
           const chunksSnap = await aDoc.ref.collection("chunks").get();
           for (const cDoc of chunksSnap.docs) {
             await targetAssetRef.collection("chunks").doc(cDoc.id).set(cDoc.data());
@@ -2149,9 +2242,21 @@ function readHeader(
 }
 
 /**
+ * Resolves whether sandbox header authentication is permitted.
+ * Explicitly setting `ALLOW_SANDBOX_AUTH=false` ALWAYS disables sandbox auth, even when
+ * `NODE_ENV` is unset or non-production (e.g., staging).
+ */
+export function isSandboxAuthAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = (env.ALLOW_SANDBOX_AUTH || "").trim().toLowerCase();
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return (env.NODE_ENV || "").trim().toLowerCase() !== "production";
+}
+
+/**
  * Shared Firebase / Sandbox authentication verifier used by both Express routes
  * and WebSocket upgrades (/ws/live). Never trusts arbitrary user IDs in production
- * unless ALLOW_SANDBOX_AUTH === "true".
+ * or when ALLOW_SANDBOX_AUTH === "false".
  */
 export async function verifyAuthHeaders(
   headers: Record<string, string | string[] | undefined>,
@@ -2184,7 +2289,7 @@ export async function verifyAuthHeaders(
     }
   }
 
-  const allowSandbox = process.env.ALLOW_SANDBOX_AUTH === "true" || process.env.NODE_ENV !== "production";
+  const allowSandbox = isSandboxAuthAllowed();
   if (allowSandbox) {
     const fallbackUser = readHeader(headers, "x-meeker-user-id") || readHeader(headers, "x-meeker-sandbox-user");
     return {
@@ -2232,7 +2337,7 @@ export async function verifyAnonymousFirebaseToken(
       };
     }
   }
-  const allowSandbox = process.env.ALLOW_SANDBOX_AUTH === "true" || process.env.NODE_ENV !== "production";
+  const allowSandbox = isSandboxAuthAllowed();
   if (allowSandbox && token.startsWith("sandbox:")) {
     return { ok: true, userId: safeSeg(token.slice(8), "sandbox_user") };
   }
@@ -2242,13 +2347,19 @@ export async function verifyAnonymousFirebaseToken(
 // Verifies Firebase ID token from Authorization header. When ALLOW_SANDBOX_AUTH !== "false" in
 // non-production (or explicitly enabled), permits X-Meeker-Sandbox-User for instant local/sandbox use.
 export async function verifyFirebaseAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const authed = req as AuthedRequest;
-  const resolved = await verifyAuthHeaders(req.headers);
+  let resolved: AuthResolution | AuthFailure;
+  try {
+    resolved = await verifyAuthHeaders(req.headers);
+  } catch (err) {
+    next(err);
+    return;
+  }
   if (!resolved.ok) {
     console.warn(`[auth] ${resolved.status} ${req.method} ${(req.originalUrl || req.url).split("?")[0]}: ${resolved.error}`);
     res.status(resolved.status).json({ error: resolved.error });
     return;
   }
+  const authed = req as AuthedRequest;
   authed.userId = resolved.userId;
   if (resolved.googleAccessToken) authed.googleAccessToken = resolved.googleAccessToken;
   next();
@@ -2960,6 +3071,289 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal((await store.getMeetingSession("u1", "mtg_1"))?.title, "Architecture Sync");
     assert.equal(await store.getMeetingSession("u2", "mtg_1"), null);
 
+    // SEC-3: ALLOW_SANDBOX_AUTH="false" MUST fail closed even in non-production environments (e.g. staging)
+    const prevAllowSandbox = process.env.ALLOW_SANDBOX_AUTH;
+    const prevNodeEnv = process.env.NODE_ENV;
+    try {
+      process.env.ALLOW_SANDBOX_AUTH = "false";
+      process.env.NODE_ENV = "staging";
+      assert.equal(isSandboxAuthAllowed(), false);
+      const denied = await verifyAuthHeaders({ "x-meeker-user-id": "attacker_uid" });
+      assert.equal(denied.ok, false);
+      if (!denied.ok) assert.equal(denied.status, 401);
+      const anonDenied = await verifyAnonymousFirebaseToken("sandbox:attacker_uid");
+      assert.equal(anonDenied.ok, false);
+      if (!anonDenied.ok) assert.equal(anonDenied.status, 401);
+
+      delete process.env.ALLOW_SANDBOX_AUTH;
+      process.env.NODE_ENV = "production";
+      assert.equal(isSandboxAuthAllowed(), false);
+
+      process.env.NODE_ENV = "development";
+      assert.equal(isSandboxAuthAllowed(), true);
+      const devAllowed = await verifyAuthHeaders({ "x-meeker-user-id": "dev_user" });
+      assert.equal(devAllowed.ok, true);
+      if (devAllowed.ok) assert.equal(devAllowed.userId, "dev_user");
+
+      process.env.ALLOW_SANDBOX_AUTH = "true";
+      process.env.NODE_ENV = "production";
+      assert.equal(isSandboxAuthAllowed(), true);
+    } finally {
+      if (prevAllowSandbox === undefined) delete process.env.ALLOW_SANDBOX_AUTH;
+      else process.env.ALLOW_SANDBOX_AUTH = prevAllowSandbox;
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+    }
+
+    // STAB-1 defense-in-depth: projected summary stubs must never be accepted by upsertWhitePaperReport
+    await assert.rejects(store.upsertWhitePaperReport(proj), /Refusing to persist field-projected summary stub/);
+
+    // FUNC-5a: Clearing optional preferences (brandKit, default*ThemeId) in InMemoryStore
+    await store.updatePreferences("u_prefs_clear", {
+      brandKit: { enabled: true, brandName: "Acme", primaryHex: "#112233", secondaryHex: "#445566" },
+      defaultSlidesThemeId: "editorial_ink",
+      defaultDocThemeId: "minimalist",
+      appleRemindersDefaultListId: "list_1",
+    });
+    const afterClearMem = await store.updatePreferences("u_prefs_clear", {
+      brandKit: undefined,
+      defaultSlidesThemeId: undefined,
+      appleRemindersDefaultListId: null,
+    });
+    assert.equal(afterClearMem.brandKit, undefined);
+    assert.equal(afterClearMem.defaultSlidesThemeId, undefined);
+    assert.equal(afterClearMem.appleRemindersDefaultListId, undefined);
+    assert.equal(afterClearMem.defaultDocThemeId, "minimalist");
+
+    // FUNC-5c: deleteWhitePaperReport revokes active share links (InMemoryStore)
+    await store.upsertWhitePaperReport({ ...wpReport, id: "wp_del_share", userId: "u1" });
+    const delLink = await store.saveReportShareLink({
+      token: "b".repeat(64),
+      userId: "u1",
+      reportId: "wp_del_share",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      revoked: false,
+      viewCount: 0,
+      includeSlidesLink: true,
+      includeAudio: true,
+    });
+    assert.ok(await store.getReportShareLink(delLink.token));
+    await store.deleteWhitePaperReport("u1", "wp_del_share");
+    assert.equal(await store.getReportShareLink(delLink.token), null);
+
+    // FUNC-5 (FirestoreStore): full-doc preference clearing, single-filter orderBy, paginated share revocation,
+    // delete-revokes-shareLinks, and GCS copy + path rewriting in mergeAccountData
+    {
+      const docs = new Map<string, Record<string, any>>();
+      const setCalls: Array<{ path: string; merge?: boolean; data: Record<string, any> }> = [];
+      const orderByCalls: Array<{ path: string; field: string; dir: string; filters: string[]; limit?: number }> = [];
+      const clone = <T>(v: T): T => (v && typeof v === "object" ? JSON.parse(JSON.stringify(v)) : v);
+
+      const makeDocRef = (docPath: string): any => ({
+        id: docPath.split("/").pop()!,
+        path: docPath,
+        collection: (sub: string) => makeColRef(`${docPath}/${sub}`),
+        get: async () => {
+          const val = docs.get(docPath);
+          return {
+            id: docPath.split("/").pop()!,
+            exists: val !== undefined,
+            ref: makeDocRef(docPath),
+            data: () => (val !== undefined ? clone(val) : undefined),
+          };
+        },
+        set: async (data: Record<string, any>, opts?: { merge?: boolean }) => {
+          // Simulate Firestore ignoreUndefinedProperties: true
+          const cleaned: Record<string, any> = {};
+          for (const [k, v] of Object.entries(data)) {
+            if (v !== undefined) cleaned[k] = clone(v);
+          }
+          setCalls.push({ path: docPath, merge: opts?.merge, data: cleaned });
+          if (opts?.merge) {
+            docs.set(docPath, { ...(docs.get(docPath) || {}), ...cleaned });
+          } else {
+            docs.set(docPath, cleaned);
+          }
+        },
+        delete: async () => {
+          docs.delete(docPath);
+        },
+      });
+
+      const makeQuery = (
+        colPath: string,
+        filters: Array<{ field: string; val: any }> = [],
+        order?: { field: string; dir: string },
+        lim?: number,
+      ): any => ({
+        where: (field: string, _op: string, val: any) =>
+          makeQuery(colPath, [...filters, { field, val }], order, lim),
+        orderBy: (field: string, dir = "asc") =>
+          makeQuery(colPath, filters, { field, dir }, lim),
+        limit: (n: number) => makeQuery(colPath, filters, order, n),
+        get: async () => {
+          if (order) {
+            orderByCalls.push({
+              path: colPath,
+              field: order.field,
+              dir: order.dir,
+              filters: filters.map(f => f.field),
+              limit: lim,
+            });
+          }
+          const prefix = `${colPath}/`;
+          let rows = [...docs.entries()]
+            .filter(([p]) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/"))
+            .map(([p, d]) => ({ path: p, data: d }));
+          for (const f of filters) {
+            rows = rows.filter(r => r.data[f.field] === f.val);
+          }
+          if (order) {
+            rows.sort((a, b) => {
+              const av = String(a.data[order.field] || "");
+              const bv = String(b.data[order.field] || "");
+              return order.dir === "desc" ? bv.localeCompare(av) : av.localeCompare(bv);
+            });
+          }
+          if (lim !== undefined) rows = rows.slice(0, lim);
+          return {
+            empty: rows.length === 0,
+            docs: rows.map(r => ({
+              id: r.path.split("/").pop()!,
+              ref: makeDocRef(r.path),
+              data: () => clone(r.data),
+            })),
+          };
+        },
+      });
+
+      const makeColRef = (colPath: string): any => ({
+        doc: (id: string) => makeDocRef(`${colPath}/${id}`),
+        ...makeQuery(colPath),
+      });
+
+      const mockDb: any = {
+        collection: (name: string) => makeColRef(name),
+        batch: () => {
+          const ops: Array<() => Promise<void>> = [];
+          return {
+            set: (ref: any, data: any, opts?: any) => { ops.push(() => ref.set(data, opts)); },
+            delete: (ref: any) => { ops.push(() => ref.delete()); },
+            commit: async () => { for (const op of ops) await op(); },
+          };
+        },
+      };
+
+      const copiedGcs: Array<{ bucket: string; srcPath: string; dstPath: string }> = [];
+      const fsStore = new FirestoreStore(mockDb as unknown as FirebaseFirestore.Firestore, {
+        copyGcsObject: async (bucket, srcPath, dstPath) => {
+          copiedGcs.push({ bucket, srcPath, dstPath });
+        },
+      });
+
+      // 1. FirestoreStore.updatePreferences removes cleared optional fields cleanly
+      await fsStore.updatePreferences("u_fs", {
+        brandKit: { enabled: true, brandName: "Studio", primaryHex: "#001122", secondaryHex: "#334455" },
+        defaultSlidesThemeId: "editorial_ink",
+        defaultVideoThemeId: "cinema",
+      });
+      await fsStore.updatePreferences("u_fs", {
+        brandKit: undefined,
+        defaultSlidesThemeId: undefined,
+      });
+      const reloadedFsPrefs = await fsStore.getPreferences("u_fs");
+      assert.equal(reloadedFsPrefs.brandKit, undefined);
+      assert.equal(reloadedFsPrefs.defaultSlidesThemeId, undefined);
+      assert.equal(reloadedFsPrefs.defaultVideoThemeId, "cinema");
+      const lastPrefWrite = setCalls.filter(c => c.path === "users/u_fs/settings/preferences").pop();
+      assert.equal(lastPrefWrite?.merge, undefined);
+
+      // 2. FirestoreStore.listActionItems uses orderBy("updatedAt", "desc").limit(250) on single filter
+      await fsStore.upsertActionItem({
+        id: "act_old",
+        userId: "u_fs",
+        sessionId: "s_1",
+        kind: "task",
+        title: "Old task",
+        notes: "",
+        status: "created",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      });
+      await fsStore.upsertActionItem({
+        id: "act_new",
+        userId: "u_fs",
+        sessionId: "s_1",
+        kind: "task",
+        title: "New task",
+        notes: "",
+        status: "created",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      });
+      const singleFiltered = await fsStore.listActionItems("u_fs", { kind: "task" });
+      assert.deepEqual(singleFiltered.map(i => i.id), ["act_new", "act_old"]);
+      assert.ok(
+        orderByCalls.some(
+          c => c.path === "users/u_fs/actionItems" && c.field === "updatedAt" && c.dir === "desc" && c.limit === 250 && c.filters.includes("kind"),
+        ),
+      );
+
+      // 3. Paginated share link revocation (>50 links) & deleteWhitePaperReport revoking active links
+      const futureExp = new Date(Date.now() + 86_400_000).toISOString();
+      for (let i = 0; i < 65; i++) {
+        await fsStore.saveReportShareLink({
+          token: `${String(i).padStart(4, "0")}${"c".repeat(60)}`,
+          userId: "u_fs",
+          reportId: "wp_many_links",
+          createdAt: new Date(Date.now() + i * 1000).toISOString(),
+          expiresAt: futureExp,
+          revoked: false,
+          viewCount: 0,
+          includeSlidesLink: true,
+          includeAudio: true,
+        });
+      }
+      assert.ok(await fsStore.getActiveShareLinkForReport("u_fs", "wp_many_links"));
+      await fsStore.upsertWhitePaperReport({ ...wpReport, id: "wp_many_links", userId: "u_fs" });
+      await fsStore.deleteWhitePaperReport("u_fs", "wp_many_links");
+      assert.equal(await fsStore.getActiveShareLinkForReport("u_fs", "wp_many_links"), null);
+      const stillUnrevoked = [...docs.entries()].filter(([p, d]) => p.startsWith("shareLinks/") && d.revoked === false);
+      assert.equal(stillUnrevoked.length, 0);
+
+      // 4. mergeAccountData copies GCS-backed asset to target user's prefix and rewrites gcsPath
+      await fsStore.upsertWhitePaperReport({ ...wpReport, id: "wp_gcs_1", userId: "anon_src" });
+      docs.set("users/anon_src/researchReports/wp_gcs_1/assets/video-main", {
+        assetId: "video-main",
+        fileName: "overview.mp4",
+        mimeType: "video/mp4",
+        storageBackend: "gcs",
+        gcsBucket: "meeker-assets-bucket",
+        gcsPath: "users/anon_src/reports/wp_gcs_1/video-main-overview.mp4",
+        byteSize: 12_345_678,
+      });
+      const mergeRes = await fsStore.mergeAccountData("anon_src", "google_dst");
+      assert.equal(mergeRes.reportsMerged, 1);
+      assert.equal(mergeRes.assetsMerged, 1);
+      assert.equal(copiedGcs.length, 1);
+      assert.deepEqual(copiedGcs[0], {
+        bucket: "meeker-assets-bucket",
+        srcPath: "users/anon_src/reports/wp_gcs_1/video-main-overview.mp4",
+        dstPath: "users/google_dst/reports/wp_gcs_1/video-main",
+      });
+      const dstAssetDoc = docs.get("users/google_dst/researchReports/wp_gcs_1/assets/video-main");
+      assert.equal(dstAssetDoc?.gcsPath, "users/google_dst/reports/wp_gcs_1/video-main");
+      assert.equal(buildMergedAssetGcsPath("google_dst", "wp_gcs_1", "video-main"), "users/google_dst/reports/wp_gcs_1/video-main");
+    }
+
     console.log("firebase store self-check ✓");
-  })();
+  })().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
 }
