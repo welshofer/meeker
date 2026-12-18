@@ -66,9 +66,6 @@ public enum ICSExporter {
         filenameStem: String = "Meeker-Schedule"
     ) throws -> URL {
         let content = exportCalendar(events: events)
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("meeker-exports", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let cleanStem = filenameStem
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: #"[^A-Za-z0-9\s-]"#, with: "", options: .regularExpression)
@@ -76,9 +73,8 @@ public enum ICSExporter {
             .prefix(6)
             .joined(separator: "-")
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        let url = dir.appendingPathComponent("\(cleanStem.isEmpty ? "Meeker-Event" : cleanStem).ics")
-        try Data(content.utf8).write(to: url, options: [.atomic])
-        return url
+        let filename = "\(cleanStem.isEmpty ? "Meeker-Event" : cleanStem).ics"
+        return try TemporaryExport.write(Data(content.utf8), filename: filename)
     }
 
     public static func escapeText(_ raw: String) -> String {

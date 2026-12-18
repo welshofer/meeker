@@ -2077,9 +2077,8 @@ struct ProjectsView: View {
 
     private func exportLibrary(_ items: [ActionItem]) {
         let content = ResearchMarkdownHTMLConverter.formatResearchCompendium(items: items)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Meeker-Research-Library.md")
         do {
-            try content.write(to: url, atomically: true, encoding: .utf8)
+            let url = try TemporaryExport.write(Data(content.utf8), filename: "Meeker-Research-Library.md")
             share = IdentifiableURL(url: url)
         } catch { model.showToast(error.localizedDescription) }
     }
