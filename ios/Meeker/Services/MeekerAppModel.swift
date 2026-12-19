@@ -331,6 +331,54 @@ final class MeekerAppModel {
                         googleAccessToken: "test")
                     state.cloudSettings.userEmail = "fixture@example.invalid"
                 }
+                if ProcessInfo.processInfo.arguments.contains("--memory-math-fixture") {
+                    let math = LiveMathExpression(
+                        id: "math_fixture_quad",
+                        title: "Solving a Quadratic Equation",
+                        problemLatex: #"y = x^2 - 8x + 15"#,
+                        resultLatex: #"x = 3 \quad \text{or} \quad x = 5"#,
+                        steps: [
+                            LiveMathStep(explanation: "Set y equal to zero to find the roots.", latex: #"x^2 - 8x + 15 = 0"#),
+                            LiveMathStep(explanation: "Factor using −3 and −5.", latex: #"(x - 3)(x - 5) = 0"#),
+                            LiveMathStep(explanation: "Set each factor to zero.", latex: #"x - 3 = 0 \quad \text{or} \quad x - 5 = 0"#),
+                        ],
+                        note: "Verified by substitution."
+                    )
+                    let fullTranscript = """
+                    You: Can you solve this quadratic equation?
+                    Meeker: **Solving a Quadratic Equation**
+                    Problem: $y = x^2 - 8x + 15$
+                    1. Set y equal to zero to find the roots: $x^2 - 8x + 15 = 0$
+                    2. Factor using −3 and −5: $(x - 3)(x - 5) = 0$
+                    3. Set each factor to zero: $x - 3 = 0 \\quad \\text{or} \\quad x - 5 = 0$
+                    Result: $$x = 3 \\quad \\text{or} \\quad x = 5$$
+                    Meeker: [Camera active] I've laid out the steps to solve that quadratic equation, giving roots $x = 3$ and $x = 5$.
+                    """
+                    let notes = """
+                    ### Solving a Quadratic Equation
+                    - **Problem:** $y = x^2 - 8x + 15$
+                    1. Set y equal to zero to find the roots: $x^2 - 8x + 15 = 0$
+                    2. Factor using −3 and −5: $(x - 3)(x - 5) = 0$
+                    3. Set each factor to zero: $x - 3 = 0 \\quad \\text{or} \\quad x - 5 = 0$
+                    - **Result:** $x = 3 \\quad \\text{or} \\quad x = 5$
+                    """
+                    let takeaway = """
+                    - **Solving a Quadratic Equation:** $y = x^2 - 8x + 15$ → $x = 3 \\quad \\text{or} \\quad x = 5$
+                    """
+                    state.sessions = [
+                        MeekerSession(
+                            id: "sess_live_math_fixture",
+                            userId: state.cloudSettings.userId,
+                            title: "Solving a Quadratic Equation",
+                            rawText: fullTranscript,
+                            correctedText: fullTranscript,
+                            liveSummary: notes,
+                            ideasSummary: takeaway,
+                            actionItemIds: [],
+                            mathExpressions: [math]
+                        ),
+                    ]
+                }
                 state.preferences.syncAppleCalendar = false
                 state.preferences.syncAppleReminders = false
                 state.cloudSettings.serverURL = ""
@@ -11176,6 +11224,28 @@ final class MeekerAppModel {
         mergeRemoteSession(session)
         persistAndReloadWidgets()
         showToast("Saved Live Companion session to Memory.")
+    }
+
+    /// Fetches and caches a persisted Live Companion visual (graph, camera remix, or generated image)
+    /// attached to a saved Memory session.
+    func loadSessionVisualImage(sessionId: String, assetId: String) async -> UIImage? {
+        let trimmedAsset = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAsset.isEmpty else { return nil }
+        let cacheKey = "sess_vis::\(sessionId)::\(trimmedAsset)"
+        if let cached = whitePaperAssetPayloads[cacheKey], let image = UIImage(data: cached.data) {
+            return image
+        }
+        await ensureFirebaseAuthSession()
+        do {
+            let fetched = try await performAuthedCloudCall {
+                try await self.api.fetchSessionAssetData(sessionId: sessionId, assetId: trimmedAsset)
+            }
+            guard !fetched.data.isEmpty, let image = UIImage(data: fetched.data) else { return nil }
+            whitePaperAssetPayloads[cacheKey] = WhitePaperAssetPayload(mimeType: fetched.contentType, data: fetched.data)
+            return image
+        } catch {
+            return nil
+        }
     }
 
     // MARK: - Helpers

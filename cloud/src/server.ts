@@ -3667,6 +3667,18 @@ api.get("/sessions/:id", asyncHandler(async (req, res) => {
   res.json({ session, actionItems });
 }));
 
+api.get("/sessions/:id/assets/:assetId", asyncHandler(async (req, res) => {
+  const { userId } = getAuthContext(req);
+  const session = await store.getSession(userId, req.params.id);
+  if (!session) { res.status(404).json({ error: "Session not found" }); return; }
+  const blob = await store.getWhitePaperAssetBlob(userId, session.id, req.params.assetId);
+  if (!blob) { res.status(404).json({ error: "Session visual not found" }); return; }
+  res.setHeader("Content-Type", blob.mimeType || "image/jpeg");
+  res.setHeader("Cache-Control", "private, max-age=86400");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.send(blob.data);
+}));
+
 const PatchSessionSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
   ideasSummary: z.string().max(50_000).optional(),

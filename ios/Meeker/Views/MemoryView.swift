@@ -297,24 +297,27 @@ private struct ConversationRow: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 32)
             VStack(alignment: .leading, spacing: 3) {
-                Text(session.title).font(.headline).foregroundStyle(Color.primary).lineLimit(2)
+                Text(MathMLRenderer.prettyPlainText(for: session.title))
+                    .font(.headline)
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(2)
                 if let draft = session.composerDraft {
-                    Text("Draft · \(draft)").lineLimit(1)
+                    Text("Draft · \(MathMLRenderer.prettyPlainText(for: draft))").lineLimit(1)
                 }
                 if let source {
                     if let origin = session.memorySource { Text(origin.name) }
-                    Text(source).lineLimit(2)
+                    Text(MathMLRenderer.prettyPlainText(for: source)).lineLimit(2)
                 } else {
                     if waiting > 0 {
                         Text("\(waiting) suggestion\(waiting == 1 ? "" : "s") waiting")
                             .foregroundStyle(MeekerTheme.amber)
                     } else if session.memorySource != nil || !search.isEmpty {
-                        Text(session.memorySource?.name ?? "Capture")
+                        Text(originSubtitle)
                     }
                     if !search.isEmpty {
                         Text(snippet).lineLimit(2)
                     } else if waiting == 0 && session.memorySource == nil && session.composerDraft == nil {
-                        Text(session.memoryTranscript).lineLimit(1)
+                        Text(MathMLRenderer.prettyPlainText(for: session.memoryTranscript)).lineLimit(1)
                     }
                 }
             }
@@ -325,9 +328,23 @@ private struct ConversationRow: View {
         .padding(.vertical, 7)
     }
 
+    private var originSubtitle: String {
+        var parts = [session.memorySource?.name ?? "Capture"]
+        let eqCount = session.mathExpressions?.count ?? 0
+        let visCount = session.visuals?.count ?? 0
+        if eqCount > 0 {
+            parts.append("\(eqCount) equation\(eqCount == 1 ? "" : "s")")
+        }
+        if visCount > 0 {
+            parts.append("\(visCount) visual\(visCount == 1 ? "" : "s")")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private var snippet: AttributedString {
         let terms = search.split(whereSeparator: \.isWhitespace).map(String.init)
-        for text in [session.memoryTranscript, session.ideasSummary, session.shareableSummary, session.title] {
+        for rawText in [session.memoryTranscript, session.ideasSummary, session.shareableSummary, session.title] {
+            let text = MathMLRenderer.prettyPlainText(for: rawText)
             for term in terms {
                 guard let hit = text.range(of: term, options: ActionSyncMerger.archiveSearchOptions) else { continue }
                 let start = text.index(hit.lowerBound, offsetBy: -24, limitedBy: text.startIndex) ?? text.startIndex
@@ -339,7 +356,7 @@ private struct ConversationRow: View {
                 return excerpt
             }
         }
-        return AttributedString(session.memoryTranscript.prefix(125))
+        return AttributedString(MathMLRenderer.prettyPlainText(for: session.memoryTranscript).prefix(125))
     }
 }
 
@@ -460,7 +477,7 @@ private struct MemoryAnswerView: View {
                         .accessibilityIdentifier("memory.session")
                     } else if let id = match.sessionId {
                         NavigationLink(value: MemoryRoute.conversation(id)) {
-                            Label(match.text, systemImage: "bubble.left.and.bubble.right")
+                            Label(MathMLRenderer.prettyPlainText(for: match.text), systemImage: "bubble.left.and.bubble.right")
                                 .lineLimit(3)
                         }
                         .accessibilityIdentifier("memory.session")
@@ -580,7 +597,9 @@ private struct ConversationDetail: View {
     var body: some View {
         List {
             VStack(alignment: .leading, spacing: 6) {
-                Text(session.title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                Text(MathMLRenderer.prettyPlainText(for: session.title))
+                    .font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader)
                 Text("\(session.archiveDate.formatted(.dateTime.weekday(.wide).month().day())) · \(session.memorySource?.name ?? "Capture")")
                     .font(.subheadline).foregroundStyle(.secondary)
                 if session.memoryEditedAt != nil {
@@ -603,28 +622,42 @@ private struct ConversationDetail: View {
                 }
                 .padding(.vertical, 12)
             }
+            if let mathList = session.mathExpressions, !mathList.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(mathList.count == 1 ? "Equation" : "Equations").font(.headline)
+                    ForEach(mathList) { expr in
+                        MathExpressionCardView(expression: expr)
+                    }
+                }
+                .padding(.vertical, 10)
+                .listRowSeparator(.hidden)
+            }
+            if let visuals = session.visuals, !visuals.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(visuals.count == 1 ? "Visual" : "Visuals").font(.headline)
+                    ForEach(visuals) { visual in
+                        SavedSessionVisualCardView(model: model, sessionId: session.id, visual: visual)
+                    }
+                }
+                .padding(.vertical, 10)
+                .listRowSeparator(.hidden)
+            }
             if !session.shareableSummary.isEmpty {
                 NavigationLink {
-                    ScrollView {
-                        MarkdownOutlineView(markdown: session.shareableSummary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                    }
-                    .navigationTitle("Notes")
+                    MemoryNotesContentView(markdown: session.shareableSummary)
+                        .background(MeekerTheme.canvas)
+                        .navigationTitle("Notes")
                 } label: {
                     Label("Notes", systemImage: "doc.plaintext")
                 }
             }
             if !session.memoryTranscript.isEmpty {
                 NavigationLink {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            Text("\(MarkdownExporter.wordCount(session.memoryTranscript)) words").font(.subheadline).foregroundStyle(.secondary)
-                            MathAwareText(text: session.memoryTranscript, font: .body, fontSizePt: 17, lineSpacing: 4)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
-                    }
+                    MemoryTranscriptContentView(
+                        transcript: session.memoryTranscript,
+                        wordCount: MarkdownExporter.wordCount(session.memoryTranscript)
+                    )
+                    .background(MeekerTheme.canvas)
                     .navigationTitle("Transcript")
                 } label: {
                     Label("Transcript", systemImage: "waveform")

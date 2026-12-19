@@ -209,6 +209,58 @@ final class LiveCameraRotationTests: XCTestCase {
         copyButton.tap()
         XCTAssertTrue(app.buttons["LaTeX copied"].waitForExistence(timeout: 3))
     }
+
+    func testMemoryRendersMathInDetailNotesAndTranscript() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--memory-math-fixture"]
+        app.launch()
+
+        let memoryTab = app.buttons["Memory"].firstMatch
+        XCTAssertTrue(memoryTab.waitForExistence(timeout: 10))
+        memoryTab.tap()
+
+        let row = app.staticTexts["Solving a Quadratic Equation"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Live Companion · 1 equation"].waitForExistence(timeout: 5))
+        row.tap()
+
+        let card = app.otherElements["live.math.card"].firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 6))
+        Thread.sleep(forTimeInterval: 1.2)
+        let detailShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        detailShot.name = "memory-math-detail"
+        detailShot.lifetime = .keepAlways
+        add(detailShot)
+
+        let notesRow = app.buttons["Notes"].firstMatch
+        if !notesRow.waitForExistence(timeout: 3) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(notesRow.waitForExistence(timeout: 5))
+        notesRow.tap()
+        XCTAssertTrue(app.otherElements["memory.notes.mathdoc"].waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 0.8)
+        let notesShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        notesShot.name = "memory-math-notes"
+        notesShot.lifetime = .keepAlways
+        add(notesShot)
+
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        let transcriptRow = app.buttons["Transcript"].firstMatch
+        if !transcriptRow.waitForExistence(timeout: 3) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(transcriptRow.waitForExistence(timeout: 5))
+        transcriptRow.tap()
+        XCTAssertTrue(app.otherElements["memory.transcript.mathdoc"].waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 0.8)
+        let transcriptShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        transcriptShot.name = "memory-math-transcript"
+        transcriptShot.lifetime = .keepAlways
+        add(transcriptShot)
+    }
 }
 
 @MainActor

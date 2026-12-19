@@ -250,6 +250,9 @@ final class LiveCompanionEngine {
     private var receiveLoopTask: Task<Void, Never>?
     private var pingLoopTask: Task<Void, Never>?
     private var waitingForSave = false
+    /// Retains self while waiting for the server's final `session_saved` archive response
+    /// after `LiveCompanionSheet` dismisses, then clears in `tearDownInternal`.
+    private var pendingSaveRetainer: LiveCompanionEngine?
     private var connectionGeneration = 0
     private var consecutiveReconnectAttempts = 0
     private var consecutivePingFailures = 0
@@ -454,6 +457,7 @@ final class LiveCompanionEngine {
             return
         }
         waitingForSave = true
+        pendingSaveRetainer = self
         state = .idle
         pingLoopTask?.cancel()
         stopAudioPipeline()
@@ -1270,6 +1274,7 @@ final class LiveCompanionEngine {
 
     private func tearDownInternal(finalState: ConnectionState) {
         waitingForSave = false
+        pendingSaveRetainer = nil
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         pingLoopTask?.cancel()

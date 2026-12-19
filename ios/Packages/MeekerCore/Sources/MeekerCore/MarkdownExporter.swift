@@ -115,7 +115,8 @@ public enum MarkdownExporter {
             actionItems: actionItems, compaction: compaction, exportedAt: capturedAt
         )
         let subtitle = "Captured \(DateFormatting.ymdString(capturedAt)) · \(wordCount(transcript)) words"
-        return (subtitle, markdown.components(separatedBy: .newlines).dropFirst(2).joined(separator: "\n"))
+        let rawBody = markdown.components(separatedBy: .newlines).dropFirst(2).joined(separator: "\n")
+        return (subtitle, MathMLRenderer.prettyPlainText(for: rawBody))
     }
 
     public static func wordCount(_ text: String) -> Int {

@@ -129,4 +129,67 @@ struct MathMLRendererTests {
         #expect(decoded.mode == "camera_remix")
         #expect(decoded.decodedImageData == Data([0xFF, 0xD8, 0xFF, 0xD9]))
     }
+
+    @Test func mixedProseRendersBoldWithMathAndPrettyPlainTextFormatsUnicode() {
+        let line = "**Problem:** $y = x^2 - 8x + 15$ and *roots* $x = 3$"
+        let html = MathMLRenderer.buildMixedProseHTML(line, isDark: true)
+        #expect(html.contains("<strong>Problem:</strong>"))
+        #expect(html.contains("<em>roots</em>"))
+        #expect(html.contains("<msup><mi>x</mi><mrow><mn>2</mn></mrow></msup>"))
+        #expect(!html.contains("**Problem:**"))
+
+        let pretty = MathMLRenderer.prettyPlainText(for: #"Solve $$\int_{0}^{\infty} 4 \cdot \sin(x) \, dx$$ and $y = x^2 - 8x + 15$"#)
+        #expect(pretty.contains("∫₀^∞"))
+        #expect(pretty.contains("sin(x)"))
+        #expect(pretty.contains("y = x² − 8x + 15"))
+        #expect(!pretty.contains("$"))
+
+        let plain = "Coffee costs $5 today."
+        #expect(MathMLRenderer.prettyPlainText(for: plain) == plain)
+    }
+
+    @Test func markdownAndTranscriptParsersPreserveMultiLineDisplayMathAndTurns() {
+        let notes = """
+        ### Solving a Quadratic Equation
+        - **Problem:** $y = x^2 - 8x + 15$
+        1. Factor: $(x - 3)(x - 5) = 0$
+        $$
+        x = 3 \\quad \\text{or} \\quad x = 5
+        $$
+        """
+        let blocks = MathMLRenderer.parseMarkdownBlocks(notes)
+        #expect(blocks.count == 4)
+        #expect(blocks[0] == .heading(level: 3, text: "Solving a Quadratic Equation"))
+        #expect(blocks[1] == .listItem(indent: false, marker: "•", text: "**Problem:** $y = x^2 - 8x + 15$"))
+        #expect(blocks[2] == .listItem(indent: false, marker: "1.", text: "Factor: $(x - 3)(x - 5) = 0$"))
+        #expect(blocks[3] == .displayMath(latex: #"x = 3 \quad \text{or} \quad x = 5"#))
+
+        let transcript = """
+        You: Can you solve this equation?
+        Meeker: **Solving a Quadratic Equation**
+        Problem: $y = x^2 - 8x + 15$
+        Result: $$x = 3 \\quad \\text{or} \\quad x = 5$$
+        You: Can you graph it?
+        Meeker: [Camera active] Here is the graph.
+        """
+        let entries = MathMLRenderer.parseTranscriptEntries(transcript)
+        #expect(entries.count == 4)
+        #expect(entries[0].role == .user && entries[0].text == "Can you solve this equation?")
+        #expect(entries[1].role == .assistant && entries[1].text.contains("$y = x^2 - 8x + 15$"))
+        #expect(entries[2].role == .user && entries[2].text == "Can you graph it?")
+        #expect(entries[3].role == .assistant && entries[3].text == "Here is the graph.")
+
+        let notesHTML = MathMLRenderer.buildMarkdownOutlineHTML(notes, isDark: true)
+        #expect(notesHTML.contains("default-src 'none'"))
+        #expect(notesHTML.contains("md-h3"))
+        #expect(notesHTML.contains("<strong>Problem:</strong>"))
+        #expect(notesHTML.contains("<math"))
+
+        let transcriptHTML = MathMLRenderer.buildTranscriptHTML(transcript, wordCount: 42, isDark: true)
+        #expect(transcriptHTML.contains("42 words"))
+        #expect(transcriptHTML.contains("speaker user"))
+        #expect(transcriptHTML.contains("speaker assistant"))
+        #expect(transcriptHTML.contains("math-card"))
+        #expect(transcriptHTML.contains("<math"))
+    }
 }

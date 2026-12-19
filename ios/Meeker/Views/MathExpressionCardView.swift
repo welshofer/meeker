@@ -3,6 +3,29 @@ import SwiftUI
 import UIKit
 import WebKit
 
+/// Shared ephemeral WebKit data store so all offline MathML views reuse one warm WebContent process
+/// instead of spawning a separate XPC process per equation row (which causes blank/throttled renders on push).
+@MainActor
+private enum MathWebKitPool {
+    static let nonPersistentStore: WKWebsiteDataStore = .nonPersistent()
+}
+
+/// WKWebView subclass that notifies its coordinator when layout width changes so DOM height
+/// re-measures cleanly without ever canceling or reloading the HTML document.
+private final class MathSizingWKWebView: WKWebView {
+    var onLayoutWidthChanged: ((CGFloat) -> Void)?
+    private var lastReportedWidth: CGFloat = 0
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let w = bounds.width
+        if w > 1, abs(w - lastReportedWidth) >= 2 {
+            lastReportedWidth = w
+            onLayoutWidthChanged?(w)
+        }
+    }
+}
+
 /// Renders a single mathematical expression natively via WebKit MathML Core with zero JavaScript,
 /// strict offline CSP (`default-src 'none'`), and tight intrinsic height sizing without layout feedback loops.
 struct MathMLWebView: UIViewRepresentable {
@@ -20,10 +43,10 @@ struct MathMLWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = false
-        config.websiteDataStore = .nonPersistent()
+        config.websiteDataStore = MathWebKitPool.nonPersistentStore
 
         let initialHeight = max(28, measuredHeight)
-        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: initialHeight), configuration: config)
+        let webView = MathSizingWKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: initialHeight), configuration: config)
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
@@ -34,6 +57,11 @@ struct MathMLWebView: UIViewRepresentable {
         webView.scrollView.bouncesZoom = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.navigationDelegate = context.coordinator
+        let coordinator = context.coordinator
+        webView.onLayoutWidthChanged = { [weak webView, weak coordinator] _ in
+            guard let webView, let coordinator, coordinator.hasFinishedLoading else { return }
+            coordinator.measureExactStageHeight(in: webView)
+        }
 
         loadIfNeeded(into: webView, coordinator: context.coordinator)
         return webView
@@ -45,6 +73,7 @@ struct MathMLWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        (uiView as? MathSizingWKWebView)?.onLayoutWidthChanged = nil
         uiView.navigationDelegate = nil
     }
 
@@ -52,6 +81,7 @@ struct MathMLWebView: UIViewRepresentable {
         let key = "\(latex)\u{1F}\(rawMathML ?? "")\u{1F}\(isDark)\u{1F}\(Int((fontSizePt * 10).rounded()))\u{1F}\(centered)"
         guard coordinator.lastRenderedKey != key else { return }
         coordinator.lastRenderedKey = key
+        coordinator.hasFinishedLoading = false
         let html = MathMLRenderer.buildDisplayHTML(
             latex: latex,
             rawMathML: rawMathML,
@@ -67,12 +97,14 @@ struct MathMLWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         var measuredHeight: Binding<CGFloat>
         var lastRenderedKey: String?
+        var hasFinishedLoading = false
 
         init(measuredHeight: Binding<CGFloat>) {
             self.measuredHeight = measuredHeight
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            hasFinishedLoading = true
             measureExactStageHeight(in: webView)
         }
 
@@ -87,7 +119,7 @@ struct MathMLWebView: UIViewRepresentable {
             decisionHandler(isInitialAboutBlank ? .allow : .cancel)
         }
 
-        private func measureExactStageHeight(in webView: WKWebView) {
+        func measureExactStageHeight(in webView: WKWebView) {
             // Host-side isolated `.defaultClient` layout probe works even with `allowsContentJavaScript = false`
             // and measures exact DOM height immune to WebKit's ~95pt `scrollView.contentSize` viewport floor.
             let script = "Math.ceil(((document.querySelector('.math-stage') || document.body).getBoundingClientRect().height) || 0)"
@@ -169,9 +201,9 @@ private struct MathProseWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = false
-        config.websiteDataStore = .nonPersistent()
+        config.websiteDataStore = MathWebKitPool.nonPersistentStore
 
-        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: max(28, measuredHeight)), configuration: config)
+        let webView = MathSizingWKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: max(28, measuredHeight)), configuration: config)
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
@@ -182,6 +214,11 @@ private struct MathProseWebView: UIViewRepresentable {
         webView.scrollView.bouncesZoom = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.navigationDelegate = context.coordinator
+        let coordinator = context.coordinator
+        webView.onLayoutWidthChanged = { [weak webView, weak coordinator] _ in
+            guard let webView, let coordinator, coordinator.hasFinishedLoading else { return }
+            coordinator.measureExactProseHeight(in: webView)
+        }
 
         loadIfNeeded(into: webView, coordinator: context.coordinator)
         return webView
@@ -193,14 +230,15 @@ private struct MathProseWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        (uiView as? MathSizingWKWebView)?.onLayoutWidthChanged = nil
         uiView.navigationDelegate = nil
     }
 
     private func loadIfNeeded(into webView: WKWebView, coordinator: Coordinator) {
-        let widthBucket = Int((webView.bounds.width / 8).rounded())
-        let key = "\(text)\u{1F}\(isDark)\u{1F}\(Int((fontSizePt * 10).rounded()))\u{1F}\(widthBucket)"
+        let key = "\(text)\u{1F}\(isDark)\u{1F}\(Int((fontSizePt * 10).rounded()))"
         guard coordinator.lastRenderedKey != key else { return }
         coordinator.lastRenderedKey = key
+        coordinator.hasFinishedLoading = false
         let html = MathMLRenderer.buildMixedProseHTML(text, isDark: isDark, fontSizePt: Double(fontSizePt))
         webView.loadHTMLString(html, baseURL: nil)
     }
@@ -209,12 +247,14 @@ private struct MathProseWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         var measuredHeight: Binding<CGFloat>
         var lastRenderedKey: String?
+        var hasFinishedLoading = false
 
         init(measuredHeight: Binding<CGFloat>) {
             self.measuredHeight = measuredHeight
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            hasFinishedLoading = true
             measureExactProseHeight(in: webView)
         }
 
@@ -229,13 +269,13 @@ private struct MathProseWebView: UIViewRepresentable {
             decisionHandler(isInitialAboutBlank ? .allow : .cancel)
         }
 
-        private func measureExactProseHeight(in webView: WKWebView) {
+        func measureExactProseHeight(in webView: WKWebView) {
             let script = "Math.ceil(((document.querySelector('.math-prose') || document.body).getBoundingClientRect().height) || 0)"
             webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self] result in
                 guard let self, case let .success(value) = result, let raw = value as? NSNumber else { return }
                 let h = CGFloat(raw.doubleValue)
                 guard h.isFinite, h >= 14 else { return }
-                let target = min(800, max(24, ceil(h) + 4))
+                let target = min(4000, max(24, ceil(h) + 4))
                 if abs(target - self.measuredHeight.wrappedValue) >= 1 {
                     self.measuredHeight.wrappedValue = target
                 }
@@ -605,6 +645,402 @@ struct LiveImageCardView: View {
         Task {
             try? await Task.sleep(for: .seconds(2.2))
             savedToPhotos = false
+        }
+    }
+}
+
+/// Standalone centered native MathML block used in Memory Notes, Key Takeaways, and Transcripts
+/// for `$$...$$` / `\[...\]` display equations.
+struct MathDisplayBlockView: View {
+    let latex: String
+    var fontSizePt: CGFloat = 19
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var measuredHeight: CGFloat
+
+    init(latex: String, fontSizePt: CGFloat = 19) {
+        self.latex = latex
+        self.fontSizePt = fontSizePt
+        _measuredHeight = State(initialValue: CGFloat(MathMLRenderer.estimatedHeight(for: latex, fontSizePt: Double(fontSizePt))))
+    }
+
+    var body: some View {
+        MathMLWebView(
+            latex: latex,
+            isDark: colorScheme == .dark,
+            fontSizePt: fontSizePt,
+            centered: true,
+            measuredHeight: $measuredHeight
+        )
+        .frame(height: measuredHeight)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityIdentifier("memory.math.block")
+        .accessibilityLabel(MathMLRenderer.accessibleSummary(for: latex))
+    }
+}
+
+/// Loads and displays a saved Live Companion visual (graph, camera remix, or generated image)
+/// inside Memory, preserving Save, Share, and full-screen zoom actions.
+struct SavedSessionVisualCardView: View {
+    let model: MeekerAppModel
+    let sessionId: String
+    let visual: SessionSavedVisual
+
+    @State private var loadedImage: UIImage?
+    @State private var isLoading = true
+    @State private var showingFullScreen = false
+    @State private var savedToPhotos = false
+
+    private var iconName: String {
+        switch visual.mode {
+        case "graph": return "chart.xyaxis.line"
+        case "camera_remix": return "wand.and.stars"
+        default: return "photo.badge.sparkles"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: iconName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(MeekerTheme.amber)
+                    .accessibilityHidden(true)
+
+                Text(MathMLRenderer.prettyPlainText(for: visual.title))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                Spacer(minLength: 4)
+
+                if let uiImage = loadedImage {
+                    Button {
+                        UIImageWriteToSavedPhotosAlbum(uiImage, nil, nil, nil)
+                        MeekerHaptics.actionApproved()
+                        savedToPhotos = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(2.2))
+                            savedToPhotos = false
+                        }
+                    } label: {
+                        Label(savedToPhotos ? "Saved" : "Save", systemImage: savedToPhotos ? "checkmark" : "square.and.arrow.down")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(savedToPhotos ? MeekerTheme.sage : Color.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(MeekerTheme.field, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    ShareLink(
+                        item: Image(uiImage: uiImage),
+                        preview: SharePreview(visual.title, image: Image(uiImage: uiImage))
+                    ) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(6)
+                            .background(MeekerTheme.field, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if let uiImage = loadedImage {
+                Button {
+                    showingFullScreen = true
+                } label: {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: 320)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            } else if isLoading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading saved visual…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 72)
+                .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "photo")
+                        .foregroundStyle(.secondary)
+                    Text("Visual unavailable offline.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 10)
+            }
+
+            if let caption = visual.caption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
+                MathAwareText(text: caption, font: .caption, fontSizePt: 13)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(11)
+        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("memory.visual.card")
+        .task(id: visual.assetId) {
+            isLoading = true
+            loadedImage = await model.loadSessionVisualImage(sessionId: sessionId, assetId: visual.assetId)
+            isLoading = false
+        }
+        .sheet(isPresented: $showingFullScreen) {
+            if let uiImage = loadedImage {
+                NavigationStack {
+                    ZStack {
+                        Color.black.ignoresSafeArea()
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFit()
+                            .padding()
+                    }
+                    .navigationTitle(MathMLRenderer.prettyPlainText(for: visual.title))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Done") { showingFullScreen = false }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            ShareLink(
+                                item: Image(uiImage: uiImage),
+                                preview: SharePreview(visual.title, image: Image(uiImage: uiImage))
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Single-WebView offline MathML document host used for Notes, Key Takeaways, and full Transcripts
+/// so multi-equation documents render in ~25ms inside one warm WebKit surface with zero blank flashes.
+struct MathDocumentWebView: UIViewRepresentable {
+    let html: String
+    let scrollable: Bool
+    var measuredHeight: Binding<CGFloat>? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(measuredHeight: measuredHeight)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        config.websiteDataStore = MathWebKitPool.nonPersistentStore
+
+        let initialHeight = max(32, measuredHeight?.wrappedValue ?? 320)
+        let webView = MathSizingWKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: initialHeight), configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.isScrollEnabled = scrollable
+        webView.scrollView.showsVerticalScrollIndicator = scrollable
+        webView.scrollView.showsHorizontalScrollIndicator = false
+        webView.scrollView.alwaysBounceVertical = scrollable
+        webView.scrollView.bouncesZoom = false
+        webView.scrollView.contentInsetAdjustmentBehavior = scrollable ? .automatic : .never
+        webView.navigationDelegate = context.coordinator
+        if !scrollable {
+            let coordinator = context.coordinator
+            webView.onLayoutWidthChanged = { [weak webView, weak coordinator] _ in
+                guard let webView, let coordinator, coordinator.hasFinishedLoading else { return }
+                coordinator.measureExactDocHeight(in: webView)
+            }
+        }
+
+        loadIfNeeded(into: webView, coordinator: context.coordinator)
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.measuredHeight = measuredHeight
+        webView.scrollView.isScrollEnabled = scrollable
+        loadIfNeeded(into: webView, coordinator: context.coordinator)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        (uiView as? MathSizingWKWebView)?.onLayoutWidthChanged = nil
+        uiView.navigationDelegate = nil
+    }
+
+    private func loadIfNeeded(into webView: WKWebView, coordinator: Coordinator) {
+        guard coordinator.lastHTML != html else { return }
+        coordinator.lastHTML = html
+        coordinator.hasFinishedLoading = false
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var measuredHeight: Binding<CGFloat>?
+        var lastHTML: String?
+        var hasFinishedLoading = false
+
+        init(measuredHeight: Binding<CGFloat>?) {
+            self.measuredHeight = measuredHeight
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            hasFinishedLoading = true
+            if measuredHeight != nil {
+                measureExactDocHeight(in: webView)
+            }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if let html = lastHTML {
+                hasFinishedLoading = false
+                webView.loadHTMLString(html, baseURL: nil)
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            let isInitialAboutBlank = navigationAction.navigationType == .other
+                && (navigationAction.targetFrame?.isMainFrame ?? true)
+                && (navigationAction.request.url == nil || navigationAction.request.url?.absoluteString == "about:blank")
+            decisionHandler(isInitialAboutBlank ? .allow : .cancel)
+        }
+
+        func measureExactDocHeight(in webView: WKWebView) {
+            guard measuredHeight != nil else { return }
+            let script = "Math.ceil(((document.querySelector('.math-doc') || document.body).getBoundingClientRect().height) || 0)"
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self] result in
+                guard let self, let binding = self.measuredHeight,
+                      case let .success(value) = result, let raw = value as? NSNumber else { return }
+                let h = CGFloat(raw.doubleValue)
+                guard h.isFinite, h >= 14 else { return }
+                let target = min(6000, max(24, ceil(h) + 4))
+                if abs(target - binding.wrappedValue) >= 1 {
+                    binding.wrappedValue = target
+                }
+            }
+        }
+    }
+}
+
+/// Renders a complete Memory conversation transcript chronologically — speaker turns,
+/// inline `$...$` equations, standalone `$$...$$` display math blocks, and imported source scans.
+/// Uses a single native scrollable MathML WebView when math is present so even huge transcripts render instantly.
+struct MemoryTranscriptContentView: View {
+    let transcript: String
+    var wordCount: Int? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var entries: [MemoryTranscriptEntry] {
+        MathMLRenderer.parseTranscriptEntries(transcript)
+    }
+
+    var body: some View {
+        if MathMLRenderer.containsRenderableMath(transcript) {
+            MathDocumentWebView(
+                html: MathMLRenderer.buildTranscriptHTML(
+                    transcript,
+                    wordCount: wordCount,
+                    isDark: colorScheme == .dark,
+                    fontSizePt: 16,
+                    pagePaddingPx: 16
+                ),
+                scrollable: true
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("memory.transcript.mathdoc")
+            .accessibilityLabel(MathMLRenderer.prettyPlainText(for: transcript))
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let wordCount {
+                        Text("\(wordCount) words")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(entries) { entry in
+                        switch entry.role {
+                        case .user:
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(entry.speakerLabel ?? "You")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .textCase(.uppercase)
+                                Text(entry.text)
+                                    .font(.headline)
+                                    .textSelection(.enabled)
+                            }
+                        case .assistant:
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(entry.speakerLabel ?? "Meeker")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(MeekerTheme.amber)
+                                    .textCase(.uppercase)
+                                Text(entry.text)
+                                    .font(.body)
+                                    .lineSpacing(4)
+                                    .textSelection(.enabled)
+                            }
+                        case .displayMath:
+                            MathDisplayBlockView(latex: entry.text, fontSizePt: 19)
+                        case .note:
+                            Text(entry.text)
+                                .font(.body)
+                                .lineSpacing(4)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+        }
+    }
+}
+
+/// Full-screen Notes reader in Memory: uses a single native scrollable MathML WebView when math is present
+/// (instant render, zero clipping) and native SwiftUI `MarkdownOutlineView` for plain text notes.
+struct MemoryNotesContentView: View {
+    let markdown: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if MathMLRenderer.containsRenderableMath(markdown) {
+            MathDocumentWebView(
+                html: MathMLRenderer.buildMarkdownOutlineHTML(
+                    markdown,
+                    isDark: colorScheme == .dark,
+                    fontSizePt: 16,
+                    pagePaddingPx: 16
+                ),
+                scrollable: true
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("memory.notes.mathdoc")
+            .accessibilityLabel(MathMLRenderer.prettyPlainText(for: markdown))
+        } else {
+            ScrollView {
+                MarkdownOutlineView(markdown: markdown)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
         }
     }
 }

@@ -254,54 +254,78 @@ enum MeekerTheme {
     )
 }
 
-/// Renders Scribant's indented Markdown outline (- bullets, 2-space sub-bullets, 1. sequences, **bold**, *italic*).
+/// Renders Scribant's indented Markdown outline (headings, - bullets, 2-space sub-bullets,
+/// 1. sequences, **bold**, *italic*, inline `$...$` MathML, and multi-line `$$...$$` display MathML).
+/// Uses a single offline MathML WebView whenever renderable math is present so complex math notes
+/// render instantaneously without spawning per-line WebViews.
 struct MarkdownOutlineView: View {
     let markdown: String
 
-    private struct Line: Identifiable {
-        let id: Int
-        let indent: Bool
-        let marker: String
-        let text: String
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var measuredHeight: CGFloat
+
+    init(markdown: String) {
+        self.markdown = markdown
+        _measuredHeight = State(initialValue: CGFloat(MathMLRenderer.estimatedProseHeight(for: markdown, widthPt: 320, fontSizePt: 15)))
     }
 
-    private var lines: [Line] {
-        markdown
-            .components(separatedBy: .newlines)
-            .enumerated()
-            .compactMap { idx, raw in
-                guard !raw.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
-                let indent = raw.hasPrefix("  ") || raw.hasPrefix("\t")
-                let trimmed = raw.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                    return Line(id: idx, indent: indent, marker: indent ? "◦" : "•", text: String(trimmed.dropFirst(2)))
-                }
-                if let range = trimmed.range(of: #"^\d+\.\s+"#, options: .regularExpression) {
-                    let num = String(trimmed[range]).trimmingCharacters(in: .whitespaces)
-                    return Line(id: idx, indent: indent, marker: num, text: String(trimmed[range.upperBound...]))
-                }
-                return Line(id: idx, indent: indent, marker: "•", text: trimmed)
-            }
+    private var blocks: [(id: Int, block: MathMarkdownBlock)] {
+        MathMLRenderer.parseMarkdownBlocks(markdown).enumerated().map { (id: $0.offset, block: $0.element) }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(lines) { line in
-                HStack(alignment: .top, spacing: 8) {
-                    Text(line.marker)
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(line.indent ? Color.secondary : MeekerTheme.amber)
-                        .frame(minWidth: 14, alignment: .leading)
-                    if MathMLRenderer.containsRenderableMath(line.text) {
-                        LiveMathProseTurnView(text: line.text, fontSizePt: 15)
-                    } else {
-                        Text((try? AttributedString(markdown: line.text)) ?? AttributedString(line.text))
+        if MathMLRenderer.containsRenderableMath(markdown) {
+            MathDocumentWebView(
+                html: MathMLRenderer.buildMarkdownOutlineHTML(
+                    markdown,
+                    isDark: colorScheme == .dark,
+                    fontSizePt: 15,
+                    pagePaddingPx: 0
+                ),
+                scrollable: false,
+                measuredHeight: $measuredHeight
+            )
+            .frame(height: measuredHeight)
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("live.math.prose")
+            .accessibilityLabel(MathMLRenderer.prettyPlainText(for: markdown))
+        } else {
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(blocks, id: \.id) { item in
+                    switch item.block {
+                    case .heading(let level, let text):
+                        let headingFont: Font = level <= 2 ? .headline : .subheadline.weight(.semibold)
+                        Text((try? AttributedString(markdown: text)) ?? AttributedString(text))
+                            .font(headingFont)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, item.id == 0 ? 0 : 6)
+
+                    case .displayMath(let latex):
+                        MathDisplayBlockView(latex: latex, fontSizePt: 18)
+                            .padding(.vertical, 2)
+
+                    case .listItem(let indent, let marker, let text):
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(marker)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(indent ? Color.secondary : MeekerTheme.amber)
+                                .frame(minWidth: 16, alignment: .leading)
+                                .padding(.top, 1)
+                            Text((try? AttributedString(markdown: text)) ?? AttributedString(text))
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.leading, indent ? 18 : 0)
+
+                    case .paragraph(let text):
+                        Text((try? AttributedString(markdown: text)) ?? AttributedString(text))
                             .font(.subheadline)
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .padding(.leading, line.indent ? 18 : 0)
             }
         }
     }

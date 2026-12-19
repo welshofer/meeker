@@ -498,6 +498,16 @@ public struct MeekerAPIClient: Sendable {
         return (data, mime)
     }
 
+    public func fetchSessionAssetData(sessionId: String, assetId: String) async throws -> (data: Data, contentType: String) {
+        let req = try makeRequest(
+            path: "/api/sessions/\(encodePathSegment(sessionId))/assets/\(encodePathSegment(assetId))",
+            timeout: 45
+        )
+        let (data, http) = try await performDataGetWithResponse(req, defaultErrorMessage: "Could not load session visual")
+        let mime = Self.headerValue("Content-Type", in: http) ?? "image/jpeg"
+        return (data, mime)
+    }
+
     public func regenerateWhitePaperAsset(
         reportId: String,
         assetId: String,

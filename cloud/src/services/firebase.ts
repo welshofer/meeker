@@ -70,7 +70,7 @@ export interface WhitePaperAssetStreamDescriptor {
 }
 
 type SessionPatch = Partial<Pick<SessionRecord,
-  "title" | "ideasSummary" | "liveSummary" | "rawText" | "correctedText" | "wordCount" | "actionItemIds" | "memoryEditedAt"
+  "title" | "ideasSummary" | "liveSummary" | "rawText" | "correctedText" | "wordCount" | "actionItemIds" | "mathExpressions" | "visuals" | "memoryEditedAt"
 >>;
 
 function revisedSession(cur: SessionRecord, patch: SessionPatch): SessionRecord {
@@ -729,8 +729,12 @@ export class InMemoryStore implements DataStore {
   }
 
   async deleteSession(userId: string, sessionId: string): Promise<void> {
+    const existing = this.sessions.get(this.sk(userId, sessionId));
     this.sessions.delete(this.sk(userId, sessionId));
     await this.deleteMemoryMirror(userId, sessionId);
+    for (const v of existing?.visuals ?? []) {
+      await this.deleteWhitePaperAssetBlob(userId, sessionId, v.assetId).catch(() => {});
+    }
   }
 
   async syncPlanActionItems(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<ActionItemRecord[]> {
@@ -1412,10 +1416,15 @@ export class FirestoreStore implements DataStore {
   async deleteSession(userId: string, sessionId: string): Promise<void> {
     const user = this.userRef(userId);
     const id = safeSeg(sessionId, "session");
+    const existingSnap = await user.collection("sessions").doc(id).get().catch(() => null);
+    const existing = existingSnap?.exists ? (existingSnap.data() as SessionRecord) : null;
     const batch = this.db.batch();
     batch.delete(user.collection("sessions").doc(id));
     batch.delete(user.collection("memories").doc(id));
     await batch.commit();
+    for (const v of existing?.visuals ?? []) {
+      await this.deleteWhitePaperAssetBlob(userId, id, v.assetId).catch(() => {});
+    }
   }
 
   async syncPlanActionItems(userId: string, sessionId: string, plan: PlanPayload, options?: SyncPlanOptions): Promise<ActionItemRecord[]> {

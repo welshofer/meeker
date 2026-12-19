@@ -645,6 +645,38 @@ export interface ActionItemRecord {
   updatedAt: string;
 }
 
+export interface SessionMathStep {
+  id?: string;
+  explanation: string;
+  latex: string;
+  mathML?: string;
+}
+
+export interface SessionMathExpression {
+  id: string;
+  title: string;
+  problemLatex?: string;
+  problemMathML?: string;
+  resultLatex: string;
+  resultMathML?: string;
+  steps: SessionMathStep[];
+  note?: string;
+  createdAt?: string;
+}
+
+export interface SessionVisualRecord {
+  id: string;
+  assetId: string;
+  title: string;
+  caption?: string;
+  prompt?: string;
+  mode: "graph" | "camera_remix" | "illustration";
+  mimeType: string;
+  aspectRatio?: "1:1" | "4:3" | "3:4" | "16:9";
+  model?: string;
+  createdAt?: string;
+}
+
 export interface SessionRecord {
   memoryEditedAt?: string;
   id: string;
@@ -655,6 +687,8 @@ export interface SessionRecord {
   liveSummary: string;
   ideasSummary: string;
   actionItemIds: string[];
+  mathExpressions?: SessionMathExpression[];
+  visuals?: SessionVisualRecord[];
   compactionRatio?: number;
   wordCount: number;
   createdAt: string;

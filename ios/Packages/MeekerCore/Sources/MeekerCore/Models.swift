@@ -4801,6 +4801,8 @@ public struct MeekerSession: Codable, Hashable, Sendable, Identifiable {
     public var liveSummary: String
     public var ideasSummary: String
     public var actionItemIds: [String]
+    public var mathExpressions: [LiveMathExpression]?
+    public var visuals: [SessionSavedVisual]?
     public var compactionRatio: Double?
     public var wordCount: Int
     public var createdAt: String
@@ -4815,6 +4817,8 @@ public struct MeekerSession: Codable, Hashable, Sendable, Identifiable {
         liveSummary: String = "",
         ideasSummary: String = "",
         actionItemIds: [String] = [],
+        mathExpressions: [LiveMathExpression]? = nil,
+        visuals: [SessionSavedVisual]? = nil,
         compactionRatio: Double? = nil,
         wordCount: Int = 0,
         createdAt: String = ISO8601DateFormatter().string(from: Date()),
@@ -4828,6 +4832,8 @@ public struct MeekerSession: Codable, Hashable, Sendable, Identifiable {
         self.liveSummary = liveSummary
         self.ideasSummary = ideasSummary
         self.actionItemIds = actionItemIds
+        self.mathExpressions = mathExpressions
+        self.visuals = visuals
         self.compactionRatio = compactionRatio
         self.wordCount = wordCount > 0 ? wordCount : rawText.split(whereSeparator: \.isWhitespace).count
         self.createdAt = createdAt

@@ -1449,6 +1449,8 @@ interface LiveToolContext {
   notifyResearchPush?: typeof notifyUserJobCompletePush;
   getLatestVideoFrame?: () => { data: string; mimeType: string; receivedAt: number } | null;
   generateLiveImage?: typeof generateLiveImageAsset;
+  onMathDisplayed?: (expression: NormalizedLiveMathExpression) => void;
+  onImageGenerated?: (image: NormalizedLiveGeneratedImage) => void;
 }
 
 export async function executeLiveToolCall(
@@ -3253,6 +3255,7 @@ export async function executeLiveToolCall(
     }
 
     console.log(`[live-companion] display_math user=${ctx.userId} title="${normalized.title}" steps=${normalized.steps.length}`);
+    ctx.onMathDisplayed?.(normalized);
     ctx.emitToClient({
       type: "math_expression",
       expression: normalized,
@@ -3304,6 +3307,7 @@ export async function executeLiveToolCall(
     console.log(
       `[live-companion] generate_image user=${ctx.userId} mode=${generated.mode} title="${generated.title}" usedCamera=${Boolean(wantsCameraFrame && recentFrame)} bytes=${generated.imageBase64.length}`,
     );
+    ctx.onImageGenerated?.(generated);
     ctx.emitToClient({
       type: "live_image",
       image: generated,
@@ -4197,6 +4201,14 @@ export function attachLiveCompanionWebSocket(
               invokeDeviceTool,
               getLatestVideoFrame: () => latestVideoFrame,
               generateLiveImage,
+              onMathDisplayed: expr => {
+                transcript.recordMath(expr);
+                transcript.checkpointIfDue();
+              },
+              onImageGenerated: img => {
+                transcript.recordVisual(img);
+                transcript.checkpointIfDue();
+              },
             };
 
             let session: Session | undefined;
@@ -4369,6 +4381,8 @@ export function attachLiveCompanionWebSocket(
                                 return;
                               }
                               console.log(`[live-companion] auto_image_backstop user=${auth.userId} mode=${img.mode} title="${img.title}" hasFrame=${Boolean(recentFrame)}`);
+                              transcript.recordVisual(img);
+                              transcript.checkpointIfDue();
                               emitToClient({ type: "live_image", image: img });
                             })
                             .catch(err => {
@@ -4417,6 +4431,8 @@ export function attachLiveCompanionWebSocket(
                               lastEmittedMathSteps = expr.steps.length;
                               lastEmittedMathAt = Date.now();
                               console.log(`[live-companion] auto_math_backstop user=${auth.userId} title="${expr.title}" steps=${expr.steps.length} hasFrame=${Boolean(recentFrame)}`);
+                              transcript.recordMath(expr);
+                              transcript.checkpointIfDue();
                               emitToClient({ type: "math_expression", expression: expr });
                             })
                             .catch(err => {
@@ -6034,6 +6050,27 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           mathCountBeforeDirect + 1,
           "Direct display_math + post-tool speech must emit exactly ONE math_expression card",
         );
+
+        // 8. Ending the session persists the FULL conversation: transcript with LaTeX math,
+        // structured Notes & Key Takeaways, mathExpressions cards, and saved visual blob!
+        mathClient.send(JSON.stringify({ type: "stop" }));
+        await new Promise(resolve => setTimeout(resolve, 600));
+        const savedSessions = await wsStore.listSessions("u_math_backstop", 5);
+        assert.equal(savedSessions.length, 1, "Live session must be saved into Memory on stop");
+        const archivedMath = savedSessions[0];
+        assert.ok(archivedMath.rawText.includes("Solving a Quadratic Equation"), "Transcript must record math solution title");
+        assert.ok(archivedMath.rawText.includes("$y = x^2 - 8x + 15$"), "Transcript must record problem LaTeX");
+        assert.ok(archivedMath.rawText.includes("$$x = 3 \\quad \\text{or} \\quad x = 5$$"), "Transcript must record result LaTeX");
+        assert.ok(archivedMath.rawText.includes("[Camera Remix: Manga Camera Remix]"), "Transcript must record generated visuals");
+        assert.ok(archivedMath.liveSummary.includes("### Solving a Quadratic Equation"), "Notes must include structured math heading");
+        assert.ok(archivedMath.liveSummary.includes("- **Problem:** $y = x^2 - 8x + 15$"), "Notes must include problem LaTeX");
+        assert.ok(archivedMath.liveSummary.includes("- **Result:** $x = 3 \\quad \\text{or} \\quad x = 5$"), "Notes must include result LaTeX");
+        assert.ok(archivedMath.liveSummary.includes("### Visuals & Graphs"), "Notes must include generated visuals");
+        assert.ok(archivedMath.ideasSummary.includes("**Solving a Quadratic Equation:**"), "Key takeaway must include math summary");
+        assert.ok(Array.isArray(archivedMath.mathExpressions) && archivedMath.mathExpressions.length >= 1, "Saved session must retain structured mathExpressions");
+        assert.ok(Array.isArray(archivedMath.visuals) && archivedMath.visuals.length === 1, "Saved session must retain structured visual metadata");
+        const savedVisualBlob = await wsStore.getWhitePaperAssetBlob("u_math_backstop", archivedMath.id, archivedMath.visuals![0].assetId);
+        assert.ok(savedVisualBlob && savedVisualBlob.data.length > 0, "Saved session visual bytes must be retrievable from blob storage");
 
         mathClient.close();
         await new Promise(resolve => setTimeout(resolve, 25));
