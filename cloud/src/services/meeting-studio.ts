@@ -194,8 +194,11 @@ export async function ingestMeetingChunk(opts: {
       if (stt?.text?.trim()) {
         rawTranscript = stt.text.trim();
       }
-    } catch {
-      // Fall through to Gemini audio transcription
+    } catch (err) {
+      console.warn(
+        `[meeting-studio] Cloud STT chunk #${chunkIndex} failed (falling back to Gemini):`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
 
     if (!rawTranscript) {
@@ -327,17 +330,62 @@ export async function ingestMeetingChunk(opts: {
     }
   }
 
-  const nextDuration = Math.max(meeting.durationSeconds, Math.round(startSeconds + durationSeconds));
-  const updated = await store.upsertMeetingSession({
-    ...meeting,
-    segments: [...meeting.segments, ...newSegments].slice(-600),
-    decisions: [...meeting.decisions, ...extractedDecisions].slice(0, 40),
-    openQuestions: [...meeting.openQuestions, ...extractedQuestions].slice(0, 30),
-    actionItemIds: [...new Set([...meeting.actionItemIds, ...newActionItems.map(a => a.id)])],
-    durationSeconds: nextDuration,
+  // Re-read the latest meeting record right before committing (serialized per-meeting to prevent
+  // concurrent chunk uploads or speaker renames from clobbering each other's segments/names).
+  const updated = await withMeetingWriteLock(`${userId}:${meetingId}`, async () => {
+    const latest = (await store.getMeetingSession(userId, meetingId)) ?? meeting;
+    // Relabel newly extracted segments using any concurrent speaker renames committed while STT/LLM ran.
+    const syncedNewSegments = newSegments.map(seg => ({
+      ...seg,
+      speakerLabel: latest.speakerNames[seg.speakerId] || seg.speakerLabel,
+    }));
+    // Idempotent per chunkIndex: replace prior segments from this exact chunkIndex (handles retries cleanly)
+    // and sort chronologically by (chunkIndex, startSeconds) so out-of-order arrivals never scramble transcripts.
+    const existingOtherChunks = latest.segments.filter(s => s.chunkIndex !== chunkIndex);
+    const mergedSegments = [...existingOtherChunks, ...syncedNewSegments]
+      .sort((a, b) => (a.chunkIndex !== b.chunkIndex ? a.chunkIndex - b.chunkIndex : a.startSeconds - b.startSeconds))
+      .slice(-600);
+    const existingDecisionSet = new Set(latest.decisions.map(d => d.toLowerCase()));
+    const mergedDecisions = [
+      ...latest.decisions,
+      ...extractedDecisions.filter(d => !existingDecisionSet.has(d.toLowerCase())),
+    ].slice(0, 40);
+    const existingQuestionSet = new Set(latest.openQuestions.map(q => q.toLowerCase()));
+    const mergedQuestions = [
+      ...latest.openQuestions,
+      ...extractedQuestions.filter(q => !existingQuestionSet.has(q.toLowerCase())),
+    ].slice(0, 30);
+    const nextDuration = Math.max(latest.durationSeconds, Math.round(startSeconds + durationSeconds));
+    return store.upsertMeetingSession({
+      ...latest,
+      segments: mergedSegments,
+      decisions: mergedDecisions,
+      openQuestions: mergedQuestions,
+      actionItemIds: [...new Set([...latest.actionItemIds, ...newActionItems.map(a => a.id)])],
+      durationSeconds: nextDuration,
+    });
   });
 
   return { meeting: updated, newSegments, newActionItems };
+}
+
+const meetingWriteLocks = new Map<string, Promise<unknown>>();
+
+async function withMeetingWriteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prior = meetingWriteLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>(resolve => { release = resolve; });
+  const chained = prior.then(() => next);
+  meetingWriteLocks.set(key, chained);
+  await prior;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (meetingWriteLocks.get(key) === chained) {
+      meetingWriteLocks.delete(key);
+    }
+  }
 }
 
 export async function renameMeetingSpeakers(opts: {
@@ -347,40 +395,42 @@ export async function renameMeetingSpeakers(opts: {
   speakerNames: Record<string, string>;
 }): Promise<MeetingSessionRecord> {
   const { store, userId, meetingId, speakerNames } = opts;
-  const meeting = await store.getMeetingSession(userId, meetingId);
-  if (!meeting) throw new Error("Meeting session not found");
+  return withMeetingWriteLock(`${userId}:${meetingId}`, async () => {
+    const meeting = await store.getMeetingSession(userId, meetingId);
+    if (!meeting) throw new Error("Meeting session not found");
 
-  const mergedNames: Record<string, string> = { ...meeting.speakerNames };
-  for (const [k, v] of Object.entries(speakerNames)) {
-    const cleanKey = k.trim().slice(0, 40);
-    const cleanVal = v.trim().slice(0, 60);
-    if (cleanKey && cleanVal) mergedNames[cleanKey] = cleanVal;
-  }
+    const mergedNames: Record<string, string> = { ...meeting.speakerNames };
+    for (const [k, v] of Object.entries(speakerNames)) {
+      const cleanKey = k.trim().slice(0, 40);
+      const cleanVal = v.trim().slice(0, 60);
+      if (cleanKey && cleanVal) mergedNames[cleanKey] = cleanVal;
+    }
 
-  const relabeledSegments = meeting.segments.map(s => ({
-    ...s,
-    speakerLabel: mergedNames[s.speakerId] || s.speakerLabel,
-  }));
+    const relabeledSegments = meeting.segments.map(s => ({
+      ...s,
+      speakerLabel: mergedNames[s.speakerId] || s.speakerLabel,
+    }));
 
-  // Also update assignees on extracted meeting action items so owner names match immediately
-  const meetingActions = await store.listActionItems(userId, { sessionId: meeting.id });
-  await Promise.all(
-    meetingActions.map(async item => {
-      const nextAssignee = item.assignee && mergedNames[item.assignee] ? mergedNames[item.assignee] : item.assignee;
-      const nextSpeaker = item.speaker && mergedNames[item.speaker] ? mergedNames[item.speaker] : item.speaker;
-      if (nextAssignee !== item.assignee || nextSpeaker !== item.speaker) {
-        await store.updateActionItem(userId, item.id, {
-          assignee: nextAssignee,
-          speaker: nextSpeaker,
-        }).catch(() => {});
-      }
-    }),
-  );
+    // Also update assignees on extracted meeting action items so owner names match immediately
+    const meetingActions = await store.listActionItems(userId, { sessionId: meeting.id });
+    await Promise.all(
+      meetingActions.map(async item => {
+        const nextAssignee = item.assignee && mergedNames[item.assignee] ? mergedNames[item.assignee] : item.assignee;
+        const nextSpeaker = item.speaker && mergedNames[item.speaker] ? mergedNames[item.speaker] : item.speaker;
+        if (nextAssignee !== item.assignee || nextSpeaker !== item.speaker) {
+          await store.updateActionItem(userId, item.id, {
+            assignee: nextAssignee,
+            speaker: nextSpeaker,
+          }).catch(() => {});
+        }
+      }),
+    );
 
-  return await store.upsertMeetingSession({
-    ...meeting,
-    speakerNames: mergedNames,
-    segments: relabeledSegments,
+    return store.upsertMeetingSession({
+      ...meeting,
+      speakerNames: mergedNames,
+      segments: relabeledSegments,
+    });
   });
 }
 

@@ -463,6 +463,7 @@ export const STUDIO_RENDER_SEMAPHORE = new AsyncSemaphore(
 export type StudioJobKind =
   | "whitepaper"
   | "whitepaper_variant"
+  | "enrich"
   | "slides"
   | "sheet"
   | "infographic"
@@ -488,6 +489,7 @@ export const DEFAULT_CINEMATIC_STALE_JOB_MS = 20 * 60_000;
 const ALL_STUDIO_JOB_KINDS: readonly StudioJobKind[] = [
   "whitepaper",
   "whitepaper_variant",
+  "enrich",
   "slides",
   "sheet",
   "infographic",
@@ -553,6 +555,7 @@ export function activeStudioJobSummary(): {
   const byKind: Record<StudioJobKind, number> = {
     whitepaper: 0,
     whitepaper_variant: 0,
+    enrich: 0,
     slides: 0,
     sheet: 0,
     infographic: 0,
@@ -583,6 +586,10 @@ function isActiveWhitePaperStatus(s?: WhitePaperJobStatus): boolean {
 
 function isActiveWhitePaperVariantStatus(s?: WhitePaperVariantStatus): boolean {
   return s === "queued" || s === "writing";
+}
+
+function isActiveEnrichStatus(s?: WhitePaperReport["enrichStatus"]): boolean {
+  return s === "queued" || s === "running";
 }
 
 function isActiveSlidesStatus(s?: WhitePaperSlidesStatus): boolean {
@@ -622,6 +629,8 @@ function isReportKindActive(report: WhitePaperReport, kind: StudioJobKind): bool
       return isActiveWhitePaperStatus(report.status);
     case "whitepaper_variant":
       return isActiveWhitePaperVariantStatus(report.whitePaperVariantStatus);
+    case "enrich":
+      return isActiveEnrichStatus(report.enrichStatus);
     case "slides":
       return isActiveSlidesStatus(report.googleSlidesStatus);
     case "sheet":
@@ -643,6 +652,8 @@ function isReportKindCompleted(report: WhitePaperReport, kind: StudioJobKind): b
       return report.status === "completed";
     case "whitepaper_variant":
       return report.whitePaperVariantStatus === "completed";
+    case "enrich":
+      return report.enrichStatus === "completed";
     case "slides":
       return report.googleSlidesStatus === "completed";
     case "sheet":
@@ -663,6 +674,7 @@ function isItemKindActive(item: ActionItemRecord, kind: StudioJobKind): boolean 
     case "whitepaper":
       return isActiveWhitePaperStatus(item.whitePaperStatus);
     case "whitepaper_variant":
+    case "enrich":
       return false;
     case "slides":
       return isActiveSlidesStatus(item.googleSlidesStatus);
@@ -701,6 +713,14 @@ function applyFailureToReport(
         whitePaperVariantStatus: "failed",
         whitePaperVariantStage: stageLabel,
         whitePaperVariantError: errorMessage,
+        updatedAt: nowIso,
+      };
+    case "enrich":
+      return {
+        ...report,
+        enrichStatus: "failed",
+        enrichStage: stageLabel,
+        enrichError: errorMessage,
         updatedAt: nowIso,
       };
     case "slides":
@@ -763,6 +783,7 @@ function buildActionItemFailurePatch(kind: StudioJobKind, errorMessage: string):
         error: errorMessage,
       };
     case "whitepaper_variant":
+    case "enrich":
       return {};
     case "slides":
       return { googleSlidesStatus: "failed" };
@@ -792,6 +813,7 @@ function candidateReportIdsForItemKind(item: ActionItemRecord, kind: StudioJobKi
       ids.push(`wp_${seg}`.slice(0, 64));
       break;
     case "whitepaper_variant":
+    case "enrich":
       ids.push(`wp_${seg}`.slice(0, 64));
       ids.push(`wp_src_${seg}`.slice(0, 64));
       break;

@@ -103,6 +103,7 @@ export class LiveTranscript {
   private readonly turns: Turn[] = [];
   private readonly mathExpressions: SessionMathExpression[] = [];
   private readonly visuals: SessionVisualRecord[] = [];
+  private readonly failedVisualAssetIds = new Set<string>();
   private readonly pendingVisualSaves: Array<Promise<void>> = [];
   private input = "";
   private output = "";
@@ -111,6 +112,8 @@ export class LiveTranscript {
   private checkpointTime = 0;
   private checkpoint?: Promise<void>;
   private saved?: SessionRecord | null;
+  private dirty = false;
+  private finished = false;
 
   constructor(
     private readonly store: DataStore,
@@ -127,6 +130,7 @@ export class LiveTranscript {
   typed(text: string) {
     if (this.input || this.output || this.fallback) this.flush();
     this.turns.push({ role: "user", text: clean(text), kind: "speech" });
+    this.dirty = true;
     this.emit({ type: "transcript", role: "user", text, interim: false, newTurn: true });
   }
 
@@ -146,6 +150,7 @@ export class LiveTranscript {
       this.mathExpressions.push(expr);
     }
     this.turns.push({ role: "assistant", text: formatMathTurnText(expr), kind: "math" });
+    this.dirty = true;
   }
 
   /** Record a generated graph, camera remix, or visual and persist its binary image blob for Memory playback. */
@@ -187,17 +192,17 @@ export class LiveTranscript {
     if (img.aspectRatio) record.aspectRatio = img.aspectRatio;
     if (img.model) record.model = img.model;
 
-    this.visuals.push(record);
-
     const modeLabel = visualModeLabel(img.mode);
     const turnLine = record.caption
       ? `[${modeLabel}: ${record.title}] ${record.caption}`
       : `[${modeLabel}: ${record.title}]`;
     this.turns.push({ role: "assistant", text: turnLine, kind: "visual" });
+    this.dirty = true;
 
     if (img.imageBase64?.trim()) {
       const buf = Buffer.from(img.imageBase64, "base64");
       if (buf.length > 0 && buf.length <= 12 * 1024 * 1024) {
+        this.visuals.push(record);
         const writeTask = this.store
           .saveWhitePaperAssetBlob(this.userId, this.sessionId, {
             assetId,
@@ -206,6 +211,11 @@ export class LiveTranscript {
             data: buf,
           })
           .catch(err => {
+            // Drop failed blob metadata so Memory never persists a dangling assetId that 404s.
+            this.failedVisualAssetIds.add(assetId);
+            const idx = this.visuals.findIndex(v => v.assetId === assetId);
+            if (idx >= 0) this.visuals.splice(idx, 1);
+            this.dirty = true;
             console.warn(
               `[live-companion] Failed to persist live visual blob ${assetId}:`,
               err instanceof Error ? err.message : String(err),
@@ -245,13 +255,17 @@ export class LiveTranscript {
     if (input) {
       this.turns.push({ role: "user", text: input, kind: "speech" });
       this.input = "";
+      this.dirty = true;
     }
   }
 
   private flush() {
     const input = clean(this.input);
     const output = clean(this.output) || clean(this.fallback);
-    if (input) this.turns.push({ role: "user", text: input, kind: "speech" });
+    if (input) {
+      this.turns.push({ role: "user", text: input, kind: "speech" });
+      this.dirty = true;
+    }
     if (output) {
       if (!this.output.trim()) {
         this.emit({ type: "transcript", role: "assistant", text: output, interim: false, newTurn: true });
@@ -261,6 +275,7 @@ export class LiveTranscript {
         text: (this.sawFrame ? "[Camera active] " : "") + output,
         kind: "speech",
       });
+      this.dirty = true;
     }
     this.input = this.output = this.fallback = "";
     this.sawFrame = false;
@@ -268,7 +283,16 @@ export class LiveTranscript {
 
   /** Keep completed turns recoverable if a long-running connection or its host disappears. */
   checkpointIfDue() {
-    if (!this.turns.length || this.saved === null || this.checkpoint || Date.now() - this.checkpointTime < 15_000) return;
+    if (
+      this.finished
+      || !this.dirty
+      || !this.turns.length
+      || this.saved === null
+      || this.checkpoint
+      || Date.now() - this.checkpointTime < 15_000
+    ) {
+      return;
+    }
     this.checkpointTime = Date.now();
     this.checkpoint = this.save()
       .then(() => {})
@@ -278,6 +302,7 @@ export class LiveTranscript {
   }
 
   async finish() {
+    this.finished = true;
     this.flush();
     if (this.pendingVisualSaves.length) {
       await Promise.allSettled(this.pendingVisualSaves);
@@ -374,6 +399,7 @@ export class LiveTranscript {
 
     const ideasSummary = this.buildKeyTakeaways(speechSummaryLines);
     const liveSummary = this.buildDetailedNotes(speechSummaryLines);
+    const persistedVisuals = this.visuals.filter(v => !this.failedVisualAssetIds.has(v.assetId));
     const fields = {
       title: this.deriveTitle(rawText, ideasSummary),
       rawText,
@@ -382,9 +408,10 @@ export class LiveTranscript {
       ideasSummary,
       actionItemIds: Array.from(this.actionIds),
       ...(this.mathExpressions.length > 0 ? { mathExpressions: [...this.mathExpressions] } : {}),
-      ...(this.visuals.length > 0 ? { visuals: [...this.visuals] } : {}),
+      ...(persistedVisuals.length > 0 ? { visuals: persistedVisuals } : {}),
       wordCount: rawText.split(/\s+/).filter(Boolean).length,
     };
+    this.dirty = false;
     if (this.saved === undefined) {
       this.saved = await this.store.upsertSession({
         id: this.sessionId, userId: this.userId, createdAt: this.createdAt, updatedAt: this.createdAt, ...fields,

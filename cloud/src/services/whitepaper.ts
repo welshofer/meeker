@@ -49,14 +49,14 @@ export const DEEP_RESEARCH_AGENT = process.env.GEMINI_DEEP_RESEARCH_AGENT || "de
 
 const activeJobs = new Map<string, Promise<void>>();
 
-export function createGenAIClient(): GoogleGenAI {
+export function createGenAIClient(timeoutMs = 300_000): GoogleGenAI {
   const useVertex = process.env.GOOGLE_GENAI_USE_VERTEXAI !== "false";
   if (useVertex) {
     const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
     const location = process.env.GOOGLE_CLOUD_LOCATION || "global";
-    return new GoogleGenAI({ vertexai: true, project, location, httpOptions: { timeout: 300_000 } });
+    return new GoogleGenAI({ vertexai: true, project, location, httpOptions: { timeout: timeoutMs } });
   }
-  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { timeout: 300_000 } });
+  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { timeout: timeoutMs } });
 }
 
 function createDeepResearchClient(): GoogleGenAI | null {
@@ -2041,8 +2041,20 @@ async function runWhitePaperPipeline(opts: {
   ) => {
     if (await isAborted()) return false;
     reg.touch();
+    // Re-read the latest stored report so concurrent userSources or sibling Studio job updates
+    // are never clobbered by a stale in-memory snapshot.
+    const latest = await store.getWhitePaperReport(userId, current.id).catch(() => null);
     current = {
-      ...current,
+      ...(latest ?? current),
+      title: current.title,
+      ...(current.subtitle !== undefined ? { subtitle: current.subtitle } : {}),
+      abstract: current.abstract,
+      ...(current.keyMetrics !== undefined ? { keyMetrics: current.keyMetrics } : {}),
+      markdown: current.markdown,
+      sources: current.sources,
+      assets: current.assets,
+      editorialVoice: current.editorialVoice,
+      engine: current.engine,
       ...extra,
       status,
       stageLabel,
@@ -2248,11 +2260,15 @@ async function runWhitePaperPipeline(opts: {
       markdownAssetId: primaryAssetId,
       createdAt: completedAt,
     };
-    const existingOtherVariants = (current.whitePaperVariants || []).filter(v => v.id !== "wpv_primary");
-    const nextOriginKind: ProjectOriginKind = (current.userSources?.length ?? 0) > 0 ? "hybrid" : "web_research";
+    // Re-read latest report right before committing so any concurrent userSources, variants,
+    // or sibling Studio artifacts written during the pipeline run are preserved.
+    const latestBeforeCommit = await store.getWhitePaperReport(userId, current.id).catch(() => null);
+    const baseReport = latestBeforeCommit ?? current;
+    const existingOtherVariants = (baseReport.whitePaperVariants || []).filter(v => v.id !== "wpv_primary");
+    const nextOriginKind: ProjectOriginKind = (baseReport.userSources?.length ?? 0) > 0 ? "hybrid" : "web_research";
 
     current = {
-      ...current,
+      ...baseReport,
       title: draft.title,
       subtitle: draft.subtitle,
       abstract: draft.abstract,
@@ -3584,8 +3600,17 @@ export async function enrichProjectWithWebResearch(opts: {
   });
   emitUserSyncEvent(userId, { type: "report_update", report: running });
 
+  const reg = registerStudioJob({
+    kind: "enrich",
+    userId,
+    reportId,
+    actionItemId: report.actionItemId || undefined,
+    label: `Web enrich: ${(report.title || reportId).slice(0, 60)}`,
+  });
+
   const run = (async () => {
     const updateEnrichStage = async (stage: string): Promise<void> => {
+      reg.touch();
       const latest = await store.getWhitePaperReport(userId, reportId).catch(() => null);
       if (!latest) return;
       const next = await store.upsertWhitePaperReport({
@@ -3855,6 +3880,7 @@ export async function enrichProjectWithWebResearch(opts: {
       }
     }
   })().finally(() => {
+    reg.finish();
     activeEnrichJobs.delete(jobKey);
   });
 

@@ -65,7 +65,12 @@ export function getDecisionsClient(apiKeyOverride?: string): DecisionsClientLike
   if (cachedClient && cachedClientKey === key) return cachedClient;
   // Explicitly disable Vertex AI routing even when GOOGLE_GENAI_USE_VERTEXAI=true is set in env,
   // since `gemini-decision-2` (`POST /v1beta/decisions`) is served on the Gemini Developer API.
-  const ai = new GoogleGenAI({ apiKey: key, vertexai: false, apiVersion: "v1beta" });
+  const ai = new GoogleGenAI({
+    apiKey: key,
+    vertexai: false,
+    apiVersion: "v1beta",
+    httpOptions: { timeout: 25_000 },
+  });
   cachedClientKey = key;
   cachedClient = ai as unknown as DecisionsClientLike;
   return cachedClient;
@@ -297,8 +302,18 @@ export async function evaluateSlideThumbnailsWithDecisions(
 
   for (let i = 0; i < thumbs.length; i += concurrency) {
     const batch = thumbs.slice(i, i + concurrency);
-    const settled = await Promise.all(batch.map(evaluateOne));
-    results.push(...settled);
+    const settled = await Promise.allSettled(batch.map(evaluateOne));
+    for (let j = 0; j < settled.length; j++) {
+      const outcome = settled[j];
+      if (outcome.status === "fulfilled") {
+        results.push(outcome.value);
+      } else {
+        console.warn(
+          `[decisions] Slide QA skipped for ${batch[j]?.slideId || "unknown"}:`,
+          outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+        );
+      }
+    }
   }
 
   return results;

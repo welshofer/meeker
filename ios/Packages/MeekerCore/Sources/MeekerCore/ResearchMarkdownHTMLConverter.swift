@@ -1417,21 +1417,25 @@ public enum ResearchMarkdownHTMLConverter {
         allowOptionalSourcePrefix: Bool
     ) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasSuffix(")") else { return trimmed }
-        let withoutClose = String(trimmed.dropLast())
-        let lowerWithoutClose = withoutClose.lowercased()
-        let lowerTarget = target.lowercased()
-        guard lowerWithoutClose.hasSuffix(lowerTarget) else { return trimmed }
-        let prefixEnd = withoutClose.index(withoutClose.endIndex, offsetBy: -target.count)
-        let beforeTarget = String(withoutClose[..<prefixEnd])
+        guard trimmed.hasSuffix(")"), !target.isEmpty else { return trimmed }
+        let withoutClose = trimmed.dropLast()
+        guard let targetRange = withoutClose.range(
+            of: target,
+            options: [.caseInsensitive, .anchored, .backwards]
+        ) else {
+            return trimmed
+        }
+        let beforeTarget = withoutClose[..<targetRange.lowerBound]
         if beforeTarget.hasSuffix("(") {
             return String(beforeTarget.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if allowOptionalSourcePrefix {
-            let trimmedBefore = beforeTarget.trimmingCharacters(in: .whitespaces)
-            if trimmedBefore.lowercased().hasSuffix("source:") {
-                let beforeSourceEnd = trimmedBefore.index(trimmedBefore.endIndex, offsetBy: -"source:".count)
-                let beforeSource = String(trimmedBefore[..<beforeSourceEnd])
+            let trimmedBefore = String(beforeTarget).trimmingCharacters(in: .whitespaces)
+            if let sourceRange = trimmedBefore.range(
+                of: "source:",
+                options: [.caseInsensitive, .anchored, .backwards]
+            ) {
+                let beforeSource = trimmedBefore[..<sourceRange.lowerBound]
                 if beforeSource.hasSuffix("(") {
                     return String(beforeSource.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
                 }

@@ -86,6 +86,7 @@ struct MathMLWebView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         (uiView as? MathSizingWKWebView)?.onLayoutWidthChanged = nil
         uiView.navigationDelegate = nil
+        uiView.stopLoading()
     }
 
     private func loadIfNeeded(into webView: WKWebView, coordinator: Coordinator) {
@@ -101,6 +102,7 @@ struct MathMLWebView: UIViewRepresentable {
             displayMode: true,
             centered: centered
         )
+        coordinator.lastHTML = html
         webView.loadHTMLString(html, baseURL: MathWebKitPool.localBaseURL)
     }
 
@@ -108,6 +110,7 @@ struct MathMLWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         var measuredHeight: Binding<CGFloat>
         var lastRenderedKey: String?
+        var lastHTML: String?
         var hasFinishedLoading = false
 
         init(measuredHeight: Binding<CGFloat>) {
@@ -117,6 +120,13 @@ struct MathMLWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             hasFinishedLoading = true
             measureExactStageHeight(in: webView)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if let html = lastHTML {
+                hasFinishedLoading = false
+                webView.loadHTMLString(html, baseURL: MathWebKitPool.localBaseURL)
+            }
         }
 
         func webView(
@@ -240,6 +250,7 @@ private struct MathProseWebView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         (uiView as? MathSizingWKWebView)?.onLayoutWidthChanged = nil
         uiView.navigationDelegate = nil
+        uiView.stopLoading()
     }
 
     private func loadIfNeeded(into webView: WKWebView, coordinator: Coordinator) {
@@ -248,6 +259,7 @@ private struct MathProseWebView: UIViewRepresentable {
         coordinator.lastRenderedKey = key
         coordinator.hasFinishedLoading = false
         let html = MathMLRenderer.buildMixedProseHTML(text, isDark: isDark, fontSizePt: Double(fontSizePt))
+        coordinator.lastHTML = html
         webView.loadHTMLString(html, baseURL: MathWebKitPool.localBaseURL)
     }
 
@@ -255,6 +267,7 @@ private struct MathProseWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         var measuredHeight: Binding<CGFloat>
         var lastRenderedKey: String?
+        var lastHTML: String?
         var hasFinishedLoading = false
 
         init(measuredHeight: Binding<CGFloat>) {
@@ -264,6 +277,13 @@ private struct MathProseWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             hasFinishedLoading = true
             measureExactProseHeight(in: webView)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if let html = lastHTML {
+                hasFinishedLoading = false
+                webView.loadHTMLString(html, baseURL: MathWebKitPool.localBaseURL)
+            }
         }
 
         func webView(
@@ -298,6 +318,7 @@ struct MathExpressionCardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var resultHeight: CGFloat
     @State private var problemHeight: CGFloat
+    @State private var stepsHeight: CGFloat
     @State private var showSteps = true
     @State private var copiedLatex = false
 
@@ -305,8 +326,12 @@ struct MathExpressionCardView: View {
         self.expression = expression
         let initialResult = MathMLRenderer.estimatedHeight(for: expression.resultLatex, fontSizePt: 20)
         let initialProblem = MathMLRenderer.estimatedHeight(for: expression.problemLatex ?? "", fontSizePt: 16)
+        let initialSteps = expression.steps.reduce(0.0) { total, step in
+            total + 20.0 + MathMLRenderer.estimatedHeight(for: step.latex, fontSizePt: 16)
+        }
         _resultHeight = State(initialValue: CGFloat(initialResult))
         _problemHeight = State(initialValue: CGFloat(initialProblem))
+        _stepsHeight = State(initialValue: CGFloat(max(36, initialSteps)))
     }
 
     private var shouldShowSeparateProblem: Bool {
@@ -402,15 +427,17 @@ struct MathExpressionCardView: View {
                 .accessibilityIdentifier("live.math.stepsToggle")
 
                 if showSteps {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(expression.steps.enumerated()), id: \.element.id) { index, step in
-                            MathStepRowView(
-                                stepNumber: index + 1,
-                                step: step,
-                                isDark: colorScheme == .dark
-                            )
-                        }
-                    }
+                    // Render all derivation steps in ONE shared MathDocumentWebView instead of N separate WKWebViews.
+                    MathDocumentWebView(
+                        html: MathMLRenderer.buildStepsHTML(
+                            expression.steps,
+                            isDark: colorScheme == .dark,
+                            fontSizePt: 16
+                        ),
+                        scrollable: false,
+                        measuredHeight: $stepsHeight
+                    )
+                    .frame(height: stepsHeight)
                 }
             }
 
@@ -469,61 +496,27 @@ struct MathExpressionCardView: View {
     }
 }
 
-private struct MathStepRowView: View {
-    let stepNumber: Int
-    let step: LiveMathStep
-    let isDark: Bool
-
-    @State private var stepHeight: CGFloat
-
-    init(stepNumber: Int, step: LiveMathStep, isDark: Bool) {
-        self.stepNumber = stepNumber
-        self.step = step
-        self.isDark = isDark
-        _stepHeight = State(initialValue: CGFloat(MathMLRenderer.estimatedHeight(for: step.latex, fontSizePt: 16)))
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            if !step.explanation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text("\(stepNumber).")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(MeekerTheme.amber)
-                    Text(step.explanation)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            if !step.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(step.mathML?.isEmpty ?? true) {
-                MathMLWebView(
-                    latex: step.latex,
-                    rawMathML: step.mathML,
-                    isDark: isDark,
-                    fontSizePt: 16,
-                    centered: false,
-                    measuredHeight: $stepHeight
-                )
-                .frame(height: stepHeight)
-                .padding(.leading, 14)
-            }
-        }
-    }
-}
-
 /// Interactive image card rendered inline in Live Companion when Meeker plots a mathematical graph,
 /// transforms a live camera scene (e.g. manga, cartoon, black & white), or generates a voice-prompted visual.
 struct LiveImageCardView: View {
     let generatedImage: LiveGeneratedImage
 
-    private let decodedImage: UIImage?
+    @State private var decodedImage: UIImage?
+    @State private var decodeAttempted = false
     @State private var showingFullScreen = false
     @State private var savedToPhotos = false
 
+    private var imageCacheKey: String {
+        "liveimg::\(generatedImage.id)::\(generatedImage.imageBase64.count)"
+    }
+
     init(generatedImage: LiveGeneratedImage) {
         self.generatedImage = generatedImage
-        self.decodedImage = generatedImage.decodedImageData.flatMap(UIImage.init(data:))
+        let key = "liveimg::\(generatedImage.id)::\(generatedImage.imageBase64.count)"
+        // O(1) memory-cache lookup only — never Base64-decode or allocate UIImage(data:) inside init/body.
+        let cached = DecodedImageCache.shared.cachedImage(forKey: key)
+        _decodedImage = State(initialValue: cached)
+        _decodeAttempted = State(initialValue: cached != nil)
     }
 
     private var iconName: String {
@@ -588,6 +581,9 @@ struct LiveImageCardView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("View \(generatedImage.title) full screen")
+            } else if !decodeAttempted {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 160)
             } else {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle")
@@ -615,6 +611,21 @@ struct LiveImageCardView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("live.image.card")
+        .task(id: imageCacheKey) {
+            if let cached = DecodedImageCache.shared.cachedImage(forKey: imageCacheKey) {
+                decodedImage = cached
+                decodeAttempted = true
+                return
+            }
+            let img = await DecodedImageCache.shared.image(
+                forKey: imageCacheKey,
+                base64: generatedImage.imageBase64,
+                maxPixelDimension: 1600
+            )
+            guard !Task.isCancelled else { return }
+            decodedImage = img
+            decodeAttempted = true
+        }
         .sheet(isPresented: $showingFullScreen) {
             if let uiImage = decodedImage {
                 NavigationStack {
@@ -883,6 +894,7 @@ struct MathDocumentWebView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         (uiView as? MathSizingWKWebView)?.onLayoutWidthChanged = nil
         uiView.navigationDelegate = nil
+        uiView.stopLoading()
     }
 
     private func loadIfNeeded(into webView: WKWebView, coordinator: Coordinator) {

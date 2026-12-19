@@ -226,6 +226,11 @@ final class WhitePaperAssetCache {
         guard let data = try? Data(contentsOf: resolved.fileURL), !data.isEmpty else {
             return nil
         }
+        // Touch modification date asynchronously so APFS LRU disk pruning retains actively viewed assets.
+        let hitURL = resolved.fileURL
+        ioQueue.async {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: hitURL.path)
+        }
         let payload = WhitePaperAssetPayload(mimeType: asset.mimeType, data: data)
         storePayload(payload, reportId: reportId, fileName: asset.fileName)
         return payload
@@ -277,6 +282,8 @@ final class WhitePaperAssetCache {
     }
 
     /// Clears all cached White Paper reports and visual assets from memory and disk (e.g. on sign-out).
+    /// Runs disk removal asynchronously on `ioQueue` (after bumping `cacheGeneration`) so `@MainActor`
+    /// never blocks with QoS priority inversion.
     func clearAll() {
         cacheGeneration += 1
         memoryReports.removeAll()
@@ -285,7 +292,7 @@ final class WhitePaperAssetCache {
         payloadCache.removeAllObjects()
         payloadKeysByReportId.removeAll()
         let root = rootURL
-        ioQueue.sync {
+        ioQueue.async {
             try? FileManager.default.removeItem(at: root)
         }
     }

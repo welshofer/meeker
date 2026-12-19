@@ -214,6 +214,9 @@ public enum ActionSyncMerger {
                 merged.priority = existing.priority
                 merged.tags = existing.tags
                 merged.pinned = existing.pinned
+                merged.recurrence = existing.recurrence
+                merged.suggestedReminderListId = existing.suggestedReminderListId
+                merged.requestedArtifact = existing.requestedArtifact
                 merged.conflictWarning = existing.conflictWarning
                 if merged.appleEventId == nil { merged.appleEventId = existing.appleEventId }
                 if merged.externalId == nil { merged.externalId = remoteItem.externalId }
@@ -260,7 +263,9 @@ public enum ActionSyncMerger {
         }
 
         return byId.values.sorted { a, b in
-            if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+            if a.updatedAt != b.updatedAt {
+                return isNewer(a.updatedAt, than: b.updatedAt)
+            }
             return a.id < b.id
         }
     }
@@ -272,7 +277,9 @@ public enum ActionSyncMerger {
         merged: [ActionItem],
         remote: [ActionItem]
     ) -> [DivergentActionPush] {
-        let mergedById = Dictionary(uniqueKeysWithValues: merged.map { ($0.id, $0) })
+        let mergedById = Dictionary(merged.map { ($0.id, $0) }, uniquingKeysWith: { first, second in
+            isNewer(second.updatedAt, than: first.updatedAt) ? second : first
+        })
         var pushes: [DivergentActionPush] = []
         for remoteItem in remote {
             guard let localItem = mergedById[remoteItem.id], localItem.status != remoteItem.status else { continue }
@@ -455,8 +462,15 @@ public enum ActionSyncMerger {
                 continue
             }
             if existing.pendingMemorySync == true { continue }
-            if let oldEdit = existing.memoryEditedAt, let edit = remoteSess.memoryEditedAt, edit < oldEdit { continue }
-            let corrected = (remoteSess.memoryEditedAt ?? "") > (existing.memoryEditedAt ?? "")
+            if let oldEdit = existing.memoryEditedAt, let edit = remoteSess.memoryEditedAt,
+               isNewer(oldEdit, than: edit) { continue }
+            let corrected: Bool = {
+                switch (remoteSess.memoryEditedAt, existing.memoryEditedAt) {
+                case (let r?, let e?): return isNewer(r, than: e)
+                case (_?, nil): return true
+                default: return false
+                }
+            }()
             if corrected || isNewer(remoteSess.updatedAt, than: existing.updatedAt) {
                 var updated = remoteSess
                 updated.composerDraft = existing.composerDraft
@@ -466,7 +480,9 @@ public enum ActionSyncMerger {
         }
 
         return byId.values.sorted { a, b in
-            if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+            if a.updatedAt != b.updatedAt {
+                return isNewer(a.updatedAt, than: b.updatedAt)
+            }
             return a.id < b.id
         }
     }

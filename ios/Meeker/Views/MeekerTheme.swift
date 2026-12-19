@@ -450,21 +450,34 @@ struct VoiceOrb: View {
         let pausedForPower = lowPowerMode && level < 0.05
         let isAnimating = visible && !reduceMotion && wantsAnimation && !pausedForPower && scenePhase == .active
         let pad = ceil(side * 0.14)
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !isAnimating)) { tick in
-            let elapsed = max(0, tick.date.timeIntervalSince(origin)).truncatingRemainder(dividingBy: 3600)
-            Image("VoiceOrb")
-                .resizable()
-                .scaledToFit()
-                .frame(width: side, height: side)
-                .distortionEffect(
-                    ShaderLibrary.meekerCurrent(.float(Float(side)), .float(Float(elapsed)),
-                        .float(Float(min(1, max(0, level))))),
-                    maxSampleOffset: CGSize(width: pad, height: pad),
-                    isEnabled: isAnimating
+        ZStack {
+            // Static radial halo avoids a 30 FPS offscreen alpha-channel Gaussian shadow pass on the distorted PNG.
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [MeekerTheme.amber.opacity(0.24), MeekerTheme.amber.opacity(0.0)],
+                        center: .center,
+                        startRadius: diameter * 0.28,
+                        endRadius: diameter * 0.62
+                    )
                 )
-                .animation(.smooth(duration: 0.16), value: level)
+                .frame(width: diameter * 1.24, height: diameter * 1.24)
+                .offset(y: diameter * 0.08)
+
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: !isAnimating)) { tick in
+                let elapsed = max(0, tick.date.timeIntervalSince(origin)).truncatingRemainder(dividingBy: 3600)
+                Image("VoiceOrb")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: side, height: side)
+                    .distortionEffect(
+                        ShaderLibrary.meekerCurrent(.float(Float(side)), .float(Float(elapsed)),
+                            .float(Float(min(1, max(0, level))))),
+                        maxSampleOffset: CGSize(width: pad, height: pad),
+                        isEnabled: isAnimating
+                    )
+            }
         }
-        .shadow(color: MeekerTheme.amber.opacity(0.19), radius: diameter * 0.07, y: diameter * 0.08)
         .accessibilityHidden(true)
         .onAppear {
             visible = true

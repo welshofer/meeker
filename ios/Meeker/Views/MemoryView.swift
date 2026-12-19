@@ -317,7 +317,8 @@ private struct ConversationRow: View {
                     if !search.isEmpty {
                         Text(snippet).lineLimit(2)
                     } else if waiting == 0 && session.memorySource == nil && session.composerDraft == nil {
-                        Text(MathMLRenderer.prettyPlainText(for: session.memoryTranscript)).lineLimit(1)
+                        let previewPrefix = String(session.memoryTranscript.prefix(240))
+                        Text(MathMLRenderer.prettyPlainText(for: previewPrefix)).lineLimit(1)
                     }
                 }
             }
@@ -344,11 +345,15 @@ private struct ConversationRow: View {
     private var snippet: AttributedString {
         let terms = search.split(whereSeparator: \.isWhitespace).map(String.init)
         for rawText in [session.memoryTranscript, session.ideasSummary, session.shareableSummary, session.title] {
-            let text = MathMLRenderer.prettyPlainText(for: rawText)
             for term in terms {
-                guard let hit = text.range(of: term, options: ActionSyncMerger.archiveSearchOptions) else { continue }
-                let start = text.index(hit.lowerBound, offsetBy: -24, limitedBy: text.startIndex) ?? text.startIndex
-                var excerpt = AttributedString((start == text.startIndex ? "" : "… ") + String(text[start...].prefix(125)))
+                guard let rawHit = rawText.range(of: term, options: ActionSyncMerger.archiveSearchOptions) else { continue }
+                let windowStart = rawText.index(rawHit.lowerBound, offsetBy: -80, limitedBy: rawText.startIndex) ?? rawText.startIndex
+                let windowEnd = rawText.index(rawHit.upperBound, offsetBy: 200, limitedBy: rawText.endIndex) ?? rawText.endIndex
+                let text = MathMLRenderer.prettyPlainText(for: String(rawText[windowStart..<windowEnd]))
+                let matchRange = text.range(of: term, options: ActionSyncMerger.archiveSearchOptions)
+                let start = matchRange.flatMap { text.index($0.lowerBound, offsetBy: -24, limitedBy: text.startIndex) } ?? text.startIndex
+                let hasPrefix = windowStart > rawText.startIndex || start > text.startIndex
+                var excerpt = AttributedString((hasPrefix ? "… " : "") + String(text[start...].prefix(125)))
                 if let highlight = excerpt.range(of: term, options: ActionSyncMerger.archiveSearchOptions) {
                     excerpt[highlight].backgroundColor = MeekerTheme.amber.opacity(0.24)
                     excerpt[highlight].foregroundColor = .primary
@@ -356,7 +361,8 @@ private struct ConversationRow: View {
                 return excerpt
             }
         }
-        return AttributedString(MathMLRenderer.prettyPlainText(for: session.memoryTranscript).prefix(125))
+        let fallbackPrefix = String(session.memoryTranscript.prefix(240))
+        return AttributedString(MathMLRenderer.prettyPlainText(for: fallbackPrefix).prefix(125))
     }
 }
 

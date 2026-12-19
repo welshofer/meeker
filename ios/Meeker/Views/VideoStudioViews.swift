@@ -881,6 +881,7 @@ private struct VideoPosterPreviewCard: View {
 
     @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
     @State private var localThumbData: Data?
+    @State private var decodedPosterImage: UIImage?
     @State private var isLoadingThumb = false
 
     private var theme: VisualThemePreset { variant.visualTheme }
@@ -888,6 +889,10 @@ private struct VideoPosterPreviewCard: View {
     private var activeThumbData: Data? {
         appModel?.cachedVideoThumbnailData(reportId: reportId, assetId: variant.thumbnailAssetId)
             ?? localThumbData
+    }
+
+    private var posterCacheKey: String {
+        "vidposter::\(reportId)::\(variant.id)::\(activeThumbData?.count ?? 0)"
     }
 
     private var taskKey: String {
@@ -948,12 +953,20 @@ private struct VideoPosterPreviewCard: View {
             if activeThumbData == nil {
                 await fetchThumbnail()
             }
+            if let data = activeThumbData {
+                let key = "vidposter::\(reportId)::\(variant.id)::\(data.count)"
+                let img = await DecodedImageCache.shared.image(forKey: key, data: data, maxPixelDimension: 1200)
+                if !Task.isCancelled {
+                    decodedPosterImage = img
+                }
+            }
         }
     }
 
     @ViewBuilder
     private var posterMediaSurface: some View {
-        if let data = activeThumbData, let uiImage = UIImage(data: data) {
+        let resolvedImage = decodedPosterImage ?? DecodedImageCache.shared.cachedImage(forKey: posterCacheKey)
+        if let uiImage = resolvedImage {
             Image(uiImage: uiImage)
                 .resizable()
                 .scaledToFill()
@@ -1424,6 +1437,7 @@ private struct VideoVariantThumb: View {
 
     @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
     @State private var localThumbData: Data?
+    @State private var decodedThumbImage: UIImage?
     @State private var isLoading = false
 
     private var theme: VisualThemePreset { variant.visualTheme }
@@ -1439,11 +1453,16 @@ private struct VideoVariantThumb: View {
             ?? localThumbData
     }
 
+    private var thumbCacheKey: String {
+        "vidthumb::\(reportId)::\(variant.id)::\(thumbData?.count ?? 0)"
+    }
+
     var body: some View {
+        let resolvedThumb = decodedThumbImage ?? DecodedImageCache.shared.cachedImage(forKey: thumbCacheKey)
         VStack(spacing: 5) {
             ZStack {
                 Group {
-                    if let data = thumbData, let uiImage = UIImage(data: data) {
+                    if let uiImage = resolvedThumb {
                         Image(uiImage: uiImage)
                             .resizable()
                             .scaledToFill()
@@ -1537,6 +1556,13 @@ private struct VideoVariantThumb: View {
                     forceRefresh: false
                 ) {
                     localThumbData = fetched
+                }
+            }
+            if let data = thumbData {
+                let key = "vidthumb::\(reportId)::\(variant.id)::\(data.count)"
+                let img = await DecodedImageCache.shared.image(forKey: key, data: data, maxPixelDimension: 320)
+                if !Task.isCancelled {
+                    decodedThumbImage = img
                 }
             }
         }
@@ -1870,8 +1896,14 @@ private struct VideoNarrationPills: View {
 @Observable
 private final class VideoPlaybackObserver {
     var currentTime: Double = 0
-    private var timeObserverToken: Any?
-    private weak var observedPlayer: AVPlayer?
+    @ObservationIgnored nonisolated(unsafe) private var timeObserverToken: Any?
+    @ObservationIgnored nonisolated(unsafe) private weak var observedPlayer: AVPlayer?
+
+    deinit {
+        if let token = timeObserverToken, let player = observedPlayer {
+            player.removeTimeObserver(token)
+        }
+    }
 
     func attach(to player: AVPlayer) {
         detach()
@@ -1969,7 +2001,9 @@ struct MeekerVideoPlayerSheet: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
-            configureAndStartPlayback()
+            if player == nil {
+                configureAndStartPlayback()
+            }
         }
         .onDisappear {
             teardownPlayer()
@@ -2007,6 +2041,7 @@ struct MeekerVideoPlayerSheet: View {
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func seekToChapter(_ chapter: VideoChapter) {

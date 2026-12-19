@@ -3,13 +3,16 @@ import Foundation
 import MeekerCore
 import Observation
 
-/// Thread-safe rolling 16 kHz / native-rate PCM16 WAV segment writer used on CoreAudio's real-time thread.
-/// Automatically rotates bounded 25-second WAV files so even a 90-minute meeting stays under ~1 MB RAM.
+/// Thread-safe rolling 16 kHz / native-rate PCM16 WAV segment writer.
+/// CoreAudio's real-time tap callback only copies PCM frames in-memory and dispatches
+/// all `AVAudioFile.write` and file-rotation disk I/O onto a dedicated serial `.userInitiated` queue.
 private final class MeetingRollingTapWriter: @unchecked Sendable {
     private let lock = NSLock()
-    private let sampleRate: Double
-    private let channels: UInt32
-    private let chunkMaxFrames: Int64
+    private let writeQueue = DispatchQueue(label: "com.meeker.meeting.wavwriter", qos: .userInitiated)
+    private var sampleRate: Double
+    private var channels: UInt32
+    private var chunkMaxFrames: Int64
+    private let chunkDurationSeconds: Double
     private var currentFile: AVAudioFile?
     private var currentURL: URL?
     private var currentFrames: Int64 = 0
@@ -30,10 +33,10 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
     ) {
         self.sampleRate = max(8_000, sampleRate)
         self.channels = max(1, channels)
-        self.chunkMaxFrames = Int64(max(8, chunkDurationSeconds) * self.sampleRate)
+        self.chunkDurationSeconds = max(8, chunkDurationSeconds)
+        self.chunkMaxFrames = Int64(self.chunkDurationSeconds * self.sampleRate)
         self.chunkCounter = max(0, startingChunkIndex)
         self.totalSeconds = max(0, startingOffsetSeconds)
-        self.openNextChunkLocked()
     }
 
     func snapshotProgress() -> (nextChunkIndex: Int, totalSeconds: Double) {
@@ -48,23 +51,27 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func openNextChunkLocked() {
-        let idx = chunkCounter
+    private func openNextChunkOnWriteQueue(rate: Double, ch: UInt32) {
+        let idx = lock.withLock { chunkCounter }
+        let startSec = lock.withLock { Int(totalSeconds.rounded(.down)) }
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("meeker_mtg_chunk_\(Int(Date().timeIntervalSince1970))_\(idx)_\(UUID().uuidString.prefix(6)).wav")
+            .appendingPathComponent("meeker_mtg_chunk_\(Int(Date().timeIntervalSince1970))_\(idx)_\(UUID().uuidString.prefix(8)).wav")
         try? FileManager.default.removeItem(at: url)
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: channels,
+            AVSampleRateKey: rate,
+            AVNumberOfChannelsKey: ch,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsFloatKey: false,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false,
         ]
+        sampleRate = rate
+        channels = ch
+        chunkMaxFrames = Int64(chunkDurationSeconds * rate)
         currentURL = url
         currentFrames = 0
-        chunkStartSeconds = Int(totalSeconds.rounded(.down))
+        chunkStartSeconds = startSec
         currentFile = try? AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
     }
 
@@ -75,59 +82,113 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
         let fileURL: URL
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) -> (shouldEmitMeter: Bool, completed: CompletedChunk?) {
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard !isPaused else { return (false, nil) }
-        if currentFile == nil { openNextChunkLocked() }
-        try? currentFile?.write(from: buffer)
-        let frames = Int64(buffer.frameLength)
-        currentFrames += frames
-        totalSeconds += Double(frames) / sampleRate
-
-        var completed: CompletedChunk?
-        if currentFrames >= chunkMaxFrames, let url = currentURL {
-            let dur = max(1, Int((Double(currentFrames) / sampleRate).rounded()))
-            completed = CompletedChunk(
-                chunkIndex: chunkCounter,
-                startSeconds: chunkStartSeconds,
-                durationSeconds: dur,
-                fileURL: url
-            )
-            currentFile = nil
-            currentURL = nil
-            chunkCounter += 1
-            openNextChunkLocked()
-        }
-
+    /// Real-time audio tap entry point: never performs disk I/O on CoreAudio's thread.
+    func enqueue(
+        _ buffer: AVAudioPCMBuffer,
+        onChunkReady: @escaping @Sendable (CompletedChunk) -> Void
+    ) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
-        let shouldEmit = (now - lastMeterUptime) >= Self.meterIntervalSeconds
-        if shouldEmit { lastMeterUptime = now }
-        return (shouldEmit, completed)
+        let (paused, shouldEmit): (Bool, Bool) = lock.withLock {
+            if isPaused { return (true, false) }
+            let emit = (now - lastMeterUptime) >= Self.meterIntervalSeconds
+            if emit { lastMeterUptime = now }
+            return (false, emit)
+        }
+        guard !paused, buffer.frameLength > 0 else { return false }
+
+        // Deep-copy PCM frames out of CoreAudio's reusable tap buffer before returning.
+        guard let copy = Self.copyPCMBuffer(buffer) else { return shouldEmit }
+        nonisolated(unsafe) let transferredCopy = copy
+
+        writeQueue.async { [self] in
+            if lock.withLock({ isPaused }) { return }
+            let bufRate = max(8_000, transferredCopy.format.sampleRate)
+            let bufChannels = max(1, transferredCopy.format.channelCount)
+
+            // If hardware format changed mid-flight (e.g. Bluetooth HFP switch), cleanly seal current chunk first.
+            if currentFile != nil && (bufRate != sampleRate || bufChannels != channels) {
+                if let sealed = sealCurrentChunkOnWriteQueue() {
+                    onChunkReady(sealed)
+                }
+            }
+            if currentFile == nil {
+                openNextChunkOnWriteQueue(rate: bufRate, ch: bufChannels)
+            }
+            try? currentFile?.write(from: transferredCopy)
+            let frames = Int64(transferredCopy.frameLength)
+            currentFrames += frames
+            lock.withLock {
+                totalSeconds += Double(frames) / sampleRate
+            }
+
+            if currentFrames >= chunkMaxFrames, let completed = sealCurrentChunkOnWriteQueue() {
+                openNextChunkOnWriteQueue(rate: bufRate, ch: bufChannels)
+                onChunkReady(completed)
+            }
+        }
+        return shouldEmit
     }
 
-    func flushFinal() -> CompletedChunk? {
-        lock.lock()
-        defer { lock.unlock() }
+    private func sealCurrentChunkOnWriteQueue() -> CompletedChunk? {
         currentFile = nil
         guard let url = currentURL, currentFrames > Int64(sampleRate * 0.6),
               FileManager.default.fileExists(atPath: url.path) else {
             if let url = currentURL { try? FileManager.default.removeItem(at: url) }
             currentURL = nil
+            currentFrames = 0
             return nil
         }
         let dur = max(1, Int((Double(currentFrames) / sampleRate).rounded()))
+        let idx = lock.withLock { () -> Int in
+            let current = chunkCounter
+            chunkCounter += 1
+            return current
+        }
         let done = CompletedChunk(
-            chunkIndex: chunkCounter,
+            chunkIndex: idx,
             startSeconds: chunkStartSeconds,
             durationSeconds: dur,
             fileURL: url
         )
         currentURL = nil
         currentFrames = 0
-        chunkCounter += 1
         return done
+    }
+
+    func flushFinal() -> CompletedChunk? {
+        writeQueue.sync {
+            sealCurrentChunkOnWriteQueue()
+        }
+    }
+
+    private static func copyPCMBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
+            return nil
+        }
+        copy.frameLength = source.frameLength
+        let frames = Int(source.frameLength)
+        let channelCount = Int(source.format.channelCount)
+        if let srcFloat = source.floatChannelData, let dstFloat = copy.floatChannelData {
+            if source.format.isInterleaved {
+                dstFloat[0].update(from: srcFloat[0], count: frames * channelCount)
+            } else {
+                for ch in 0..<channelCount {
+                    dstFloat[ch].update(from: srcFloat[ch], count: frames)
+                }
+            }
+            return copy
+        }
+        if let srcInt16 = source.int16ChannelData, let dstInt16 = copy.int16ChannelData {
+            if source.format.isInterleaved {
+                dstInt16[0].update(from: srcInt16[0], count: frames * channelCount)
+            } else {
+                for ch in 0..<channelCount {
+                    dstInt16[ch].update(from: srcInt16[ch], count: frames)
+                }
+            }
+            return copy
+        }
+        return nil
     }
 }
 
@@ -154,17 +215,20 @@ final class MeetingCaptureEngine {
     var lastError: String?
     private(set) var microphoneError: String?
 
-    private var audioEngine: AVAudioEngine?
-    private var tapWriter: MeetingRollingTapWriter?
-    private var elapsedTimer: Timer?
-    private var inFlightUploads: [Task<Void, Never>] = []
-    private var failedChunks: [MeetingRollingTapWriter.CompletedChunk] = []
-    private var activeModel: MeekerAppModel?
-    private var activeMeetingId: String?
-    private var nextChunkIndexSeed = 0
-    private var totalCapturedSecondsSeed: Double = 0
-    private var interruptionObserver: NSObjectProtocol?
-    private var routeChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private var audioEngine: AVAudioEngine?
+    @ObservationIgnored private var tapWriter: MeetingRollingTapWriter?
+    @ObservationIgnored private var elapsedTimer: Timer?
+    @ObservationIgnored private var pendingUploadQueue: [(chunk: MeetingRollingTapWriter.CompletedChunk, meetingId: String, model: MeekerAppModel)] = []
+    @ObservationIgnored private var uploadWorkerTask: Task<Void, Never>?
+    @ObservationIgnored private var failedChunks: [MeetingRollingTapWriter.CompletedChunk] = []
+    @ObservationIgnored private var activeModel: MeekerAppModel?
+    @ObservationIgnored private var activeMeetingId: String?
+    @ObservationIgnored private var nextChunkIndexSeed = 0
+    @ObservationIgnored private var totalCapturedSecondsSeed: Double = 0
+    @ObservationIgnored private var interruptionObserver: NSObjectProtocol?
+    @ObservationIgnored private var routeChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private var configChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private var routeRebuildTask: Task<Void, Never>?
 
     private static let maxRetainedFailedChunks = 12
 
@@ -290,12 +354,11 @@ final class MeetingCaptureEngine {
             enqueueChunkUpload(finalChunk, meetingId: mtgId, model: model)
         }
 
-        // Wait for any in-flight rolling uploads to finish before synthesizing minutes
-        let pending = inFlightUploads
-        for task in pending {
-            await task.value
+        // Wait for the serialized upload worker to drain all pending rolling chunks before finalizing
+        if let worker = uploadWorkerTask {
+            await worker.value
         }
-        inFlightUploads.removeAll()
+        uploadWorkerTask = nil
 
         // Retry any network-queued segments before final synthesis so nothing spoken during a Wi-Fi blip is lost
         if !failedChunks.isEmpty {
@@ -353,8 +416,13 @@ final class MeetingCaptureEngine {
         isAudioInterrupted = false
         activeModel = nil
         activeMeetingId = nil
-        for t in inFlightUploads { t.cancel() }
-        inFlightUploads.removeAll()
+        uploadWorkerTask?.cancel()
+        uploadWorkerTask = nil
+        for queued in pendingUploadQueue {
+            try? FileManager.default.removeItem(at: queued.chunk.fileURL)
+        }
+        pendingUploadQueue.removeAll()
+        uploadingChunksCount = 0
     }
 
     private func startTimer() {
@@ -374,7 +442,8 @@ final class MeetingCaptureEngine {
     }
 
     private func startAudioCapture(meetingId: String, model: MeekerAppModel) throws {
-        stopAudioInternal()
+        // Keep AVAudioSession active across internal route/config restarts to avoid spurious deactivation notifications.
+        stopAudioInternal(deactivateSession: false)
         AudioBriefPlayer.shared.stop()
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
@@ -406,7 +475,6 @@ final class MeetingCaptureEngine {
 
         Self.installRollingTap(
             on: inputNode,
-            format: inputFormat,
             writer: writer,
             onMeter: { [weak self] rms in
                 Task { @MainActor [weak self] in
@@ -429,6 +497,19 @@ final class MeetingCaptureEngine {
 
         engine.prepare()
         try engine.start()
+
+        if let prevObs = configChangeObserver {
+            NotificationCenter.default.removeObserver(prevObs)
+        }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleDebouncedRouteRebuild()
+            }
+        }
     }
 
     private func enqueueChunkUpload(
@@ -436,25 +517,34 @@ final class MeetingCaptureEngine {
         meetingId: String,
         model: MeekerAppModel
     ) {
-        let task = Task { @MainActor [weak self] in
-            guard let self else {
-                try? FileManager.default.removeItem(at: chunk.fileURL)
-                return
-            }
-            self.uploadingChunksCount += 1
+        pendingUploadQueue.append((chunk, meetingId, model))
+        uploadingChunksCount = pendingUploadQueue.count + (uploadWorkerTask != nil ? 1 : 0)
+        guard uploadWorkerTask == nil else { return }
+        // Serialize chunk uploads strictly FIFO so overlapping 25s chunks never race and overwrite Firestore.
+        uploadWorkerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             defer {
-                self.uploadingChunksCount = max(0, self.uploadingChunksCount - 1)
+                self.uploadWorkerTask = nil
+                self.uploadingChunksCount = self.pendingUploadQueue.count
             }
-            let succeeded = await self.uploadChunkWithRetries(chunk, meetingId: meetingId, model: model, maxAttempts: 3)
-            if succeeded {
-                try? FileManager.default.removeItem(at: chunk.fileURL)
-                self.updateMeetingLiveActivity(audioLevel: self.waveformSamples.last ?? 0.2)
-            } else {
-                // Keep WAV safely on disk (bounded queue) so temporary Wi-Fi drops never lose spoken content
-                self.retainFailedChunk(chunk)
+            while !Task.isCancelled && !self.pendingUploadQueue.isEmpty {
+                let next = self.pendingUploadQueue.removeFirst()
+                self.uploadingChunksCount = self.pendingUploadQueue.count + 1
+                let succeeded = await self.uploadChunkWithRetries(
+                    next.chunk,
+                    meetingId: next.meetingId,
+                    model: next.model,
+                    maxAttempts: 3
+                )
+                if succeeded {
+                    try? FileManager.default.removeItem(at: next.chunk.fileURL)
+                    self.updateMeetingLiveActivity(audioLevel: self.waveformSamples.last ?? 0.2)
+                } else {
+                    // Keep WAV safely on disk (bounded queue) so temporary Wi-Fi drops never lose spoken content
+                    self.retainFailedChunk(next.chunk)
+                }
             }
         }
-        inFlightUploads.append(task)
     }
 
     private func uploadChunkWithRetries(
@@ -463,7 +553,11 @@ final class MeetingCaptureEngine {
         model: MeekerAppModel,
         maxAttempts: Int
     ) async -> Bool {
-        guard let rawData = try? Data(contentsOf: chunk.fileURL), rawData.count > 1200 else {
+        let fileURL = chunk.fileURL
+        let rawData: Data? = await Task.detached(priority: .utility) {
+            try? Data(contentsOf: fileURL)
+        }.value
+        guard let rawData, rawData.count > 1200 else {
             return true
         }
         let maxSpeakers = max(2, model.preferences.maxSpeakers)
@@ -588,61 +682,88 @@ final class MeetingCaptureEngine {
             Task { @MainActor [weak self] in
                 guard let self, self.isRecording, !self.isAudioInterrupted else { return }
                 guard let rawReason, let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
-                guard reason == .newDeviceAvailable || reason == .oldDeviceUnavailable else { return }
-                // Stop appending before sealing the previous route's final segment.
-                self.tapWriter?.setPaused(true)
-                if let flushed = self.tapWriter?.flushFinal(), let mtgId = self.activeMeetingId, let model = self.activeModel {
-                    self.enqueueChunkUpload(flushed, meetingId: mtgId, model: model)
-                }
-                if let progress = self.tapWriter?.snapshotProgress() {
-                    self.nextChunkIndexSeed = progress.nextChunkIndex
-                    self.totalCapturedSecondsSeed = progress.totalSeconds
-                }
-                if self.isPaused {
-                    self.stopAudioInternal()
-                } else {
-                    _ = self.restartMeetingAudio()
-                }
-                self.updateMeetingLiveActivity(audioLevel: 0)
+                guard reason == .newDeviceAvailable
+                    || reason == .oldDeviceUnavailable
+                    || reason == .categoryChange
+                    || reason == .routeConfigurationChange
+                    || reason == .override else { return }
+                self.scheduleDebouncedRouteRebuild()
             }
         }
     }
 
+    private func scheduleDebouncedRouteRebuild() {
+        guard isRecording, !isAudioInterrupted else { return }
+        routeRebuildTask?.cancel()
+        routeRebuildTask = Task { @MainActor [weak self] in
+            // Wait 150ms for Bluetooth HFP codec negotiation to settle before rebuilding AVAudioEngine.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled, self.isRecording, !self.isAudioInterrupted else { return }
+            self.routeRebuildTask = nil
+            // Stop appending before sealing the previous route's final segment.
+            self.tapWriter?.setPaused(true)
+            if let flushed = self.tapWriter?.flushFinal(), let mtgId = self.activeMeetingId, let model = self.activeModel {
+                self.enqueueChunkUpload(flushed, meetingId: mtgId, model: model)
+            }
+            if let progress = self.tapWriter?.snapshotProgress() {
+                self.nextChunkIndexSeed = progress.nextChunkIndex
+                self.totalCapturedSecondsSeed = progress.totalSeconds
+            }
+            if self.isPaused {
+                self.stopAudioInternal(deactivateSession: false)
+            } else if !self.restartMeetingAudio() {
+                // Bluetooth HFP profile negotiation can occasionally take >150ms; retry once after 250ms.
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, self.isRecording, !self.isAudioInterrupted else { return }
+                self.isPaused = false
+                _ = self.restartMeetingAudio()
+            }
+            self.updateMeetingLiveActivity(audioLevel: 0)
+        }
+    }
+
     private func removeAudioSessionObservers() {
+        routeRebuildTask?.cancel()
+        routeRebuildTask = nil
         let nc = NotificationCenter.default
         if let obs = interruptionObserver { nc.removeObserver(obs) }
         if let obs = routeChangeObserver { nc.removeObserver(obs) }
+        if let obs = configChangeObserver { nc.removeObserver(obs) }
         interruptionObserver = nil
         routeChangeObserver = nil
+        configChangeObserver = nil
     }
 
-    private func stopAudioInternal() {
+    private func stopAudioInternal(deactivateSession: Bool = true) {
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
         audioEngine = nil
         tapWriter = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private nonisolated static func installRollingTap(
         on inputNode: AVAudioInputNode,
-        format: AVAudioFormat,
         writer: MeetingRollingTapWriter,
         onMeter: @escaping @Sendable (Double) -> Void,
         onChunkReady: @escaping @Sendable (MeetingRollingTapWriter.CompletedChunk) -> Void
     ) {
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
-            let (emitMeter, completed) = writer.append(buffer)
+        // Pass format: nil so CoreAudio delivers the negotiated hardware bus format without NSException mismatches.
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { buffer, _ in
+            let emitMeter = writer.enqueue(buffer, onChunkReady: onChunkReady)
             if emitMeter, let data = buffer.floatChannelData?[0] {
                 let n = Int(buffer.frameLength)
                 var sum: Float = 0
                 for i in 0..<n { sum += data[i] * data[i] }
                 let rms = min(1.0, max(0.06, Double(sqrt(sum / Float(max(1, n))) * 9.0)))
                 onMeter(rms)
-            }
-            if let completed {
-                onChunkReady(completed)
             }
         }
     }

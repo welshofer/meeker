@@ -63,6 +63,38 @@ export function buildApnsJwt(keyId: string, teamId: string, privateKeyPem: strin
   return `${signingInput}.${base64UrlEncode(sig)}`;
 }
 
+// Pool persistent HTTP/2 sessions per APNs environment (Apple flags per-push connect/close as DoS).
+const apnsSessions = new Map<"sandbox" | "production", http2.ClientHttp2Session>();
+
+function getOrCreateApnsSession(environment: "sandbox" | "production"): http2.ClientHttp2Session {
+  const existing = apnsSessions.get(environment);
+  if (existing && !existing.closed && !existing.destroyed) {
+    return existing;
+  }
+  const host = environment === "sandbox"
+    ? "https://api.sandbox.push.apple.com"
+    : "https://api.push.apple.com";
+  const client = http2.connect(host);
+  const drop = () => {
+    if (apnsSessions.get(environment) === client) {
+      apnsSessions.delete(environment);
+    }
+  };
+  client.on("close", drop);
+  client.on("goaway", () => {
+    drop();
+    try { client.close(); } catch {}
+  });
+  client.on("error", () => {
+    drop();
+    try { client.destroy(); } catch {}
+  });
+  // Never prevent Node from exiting cleanly during shutdown or self-checks.
+  client.unref();
+  apnsSessions.set(environment, client);
+  return client;
+}
+
 async function sendApnsPush(
   apnsToken: string,
   environment: "sandbox" | "production",
@@ -85,10 +117,6 @@ async function sendApnsPush(
     };
   }
 
-  const host = environment === "sandbox"
-    ? "https://api.sandbox.push.apple.com"
-    : "https://api.push.apple.com";
-
   const bodyJson = JSON.stringify({
     aps: {
       alert: {
@@ -106,33 +134,43 @@ async function sendApnsPush(
   });
 
   return await new Promise<PushDeliveryResult>(resolve => {
-    const client = http2.connect(host);
+    const client = getOrCreateApnsSession(environment);
     let settled = false;
+    let req: http2.ClientHttp2Stream | null = null;
     const finish = (res: PushDeliveryResult) => {
       if (settled) return;
       settled = true;
-      try { client.close(); } catch {}
+      clearTimeout(timer);
+      client.off("error", onSessionError);
       resolve(res);
     };
 
+    const onSessionError = (err: Error) => {
+      finish({ delivered: false, provider: "apns", error: err.message });
+    };
+
     const timer = setTimeout(() => {
+      try { req?.close(http2.constants.NGHTTP2_CANCEL); } catch {}
       finish({ delivered: false, provider: "apns", error: "APNs request timed out" });
     }, 10_000);
 
-    client.on("error", err => {
-      clearTimeout(timer);
-      finish({ delivered: false, provider: "apns", error: err.message });
-    });
+    client.once("error", onSessionError);
 
-    const req = client.request({
-      ":method": "POST",
-      ":path": `/3/device/${cleanToken}`,
-      authorization: `bearer ${cachedApnsJwt!.token}`,
-      "apns-topic": cfg.bundleId,
-      "apns-push-type": "alert",
-      "apns-priority": "10",
-      "content-type": "application/json",
-    });
+    try {
+      req = client.request({
+        ":method": "POST",
+        ":path": `/3/device/${cleanToken}`,
+        authorization: `bearer ${cachedApnsJwt!.token}`,
+        "apns-topic": cfg.bundleId,
+        "apns-push-type": "alert",
+        "apns-priority": "10",
+        "content-type": "application/json",
+      });
+    } catch (err: any) {
+      if (apnsSessions.get(environment) === client) apnsSessions.delete(environment);
+      finish({ delivered: false, provider: "apns", error: String(err?.message || err) });
+      return;
+    }
 
     let statusCode = 0;
     const chunks: Buffer[] = [];
@@ -141,7 +179,6 @@ async function sendApnsPush(
     });
     req.on("data", c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
     req.on("end", () => {
-      clearTimeout(timer);
       if (statusCode >= 200 && statusCode < 300) {
         finish({ delivered: true, provider: "apns", statusCode });
       } else {
@@ -150,7 +187,6 @@ async function sendApnsPush(
       }
     });
     req.on("error", err => {
-      clearTimeout(timer);
       finish({ delivered: false, provider: "apns", error: err.message });
     });
     req.end(bodyJson);

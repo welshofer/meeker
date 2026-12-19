@@ -74,6 +74,22 @@ private struct WorkspaceTakeaway: Identifiable, Sendable, Hashable {
 }
 
 private enum WorkspaceFormatters {
+    private static let headingPrefixRegex = try! NSRegularExpression(pattern: #"^#{2,3}\s+"#)
+    private static let numberedBulletRegex = try! NSRegularExpression(pattern: #"^\d+\.\s+"#)
+    private static let bulletPrefixRegex = try! NSRegularExpression(pattern: #"^([-*•]|\d+\.)\s+"#)
+    private static let markdownLinkRegex = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
+    private static let whitespaceCollapseRegex = try! NSRegularExpression(pattern: #"\s+"#)
+
+    private static func replacingRegex(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        let ns = text as NSString
+        return regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: template)
+    }
+
+    private static func matchesRegex(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let ns = text as NSString
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
     static func distillKeyTakeaways(
         markdown: String,
         fallbackAnswer: String?,
@@ -104,7 +120,7 @@ private enum WorkspaceFormatters {
 
             if line.hasPrefix("## ") || line.hasPrefix("### ") {
                 let heading = stripMarkdownNoise(
-                    line.replacingOccurrences(of: #"^#{2,3}\s+"#, with: "", options: .regularExpression)
+                    replacingRegex(headingPrefixRegex, in: line, with: "")
                 )
                 let lower = heading.lowercased()
                 if lower.contains("reference") || lower.contains("source") || lower.contains("bibliography") {
@@ -118,11 +134,11 @@ private enum WorkspaceFormatters {
             }
 
             let isBullet = line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("• ")
-                || line.range(of: #"^\d+\.\s+"#, options: .regularExpression) != nil
+                || matchesRegex(numberedBulletRegex, in: line)
             guard isBullet else { continue }
 
             let cleanedBullet = stripMarkdownNoise(
-                line.replacingOccurrences(of: #"^([-*•]|\d+\.)\s+"#, with: "", options: .regularExpression)
+                replacingRegex(bulletPrefixRegex, in: line, with: "")
             )
             guard cleanedBullet.count >= 18 else { continue }
             let dedupeKey = cleanedBullet.lowercased()
@@ -199,11 +215,11 @@ private enum WorkspaceFormatters {
 
     private static func stripMarkdownNoise(_ raw: String) -> String {
         var text = raw
-        text = text.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+        text = replacingRegex(markdownLinkRegex, in: text, with: "$1")
         text = text.replacingOccurrences(of: "**", with: "")
         text = text.replacingOccurrences(of: "__", with: "")
         text = text.replacingOccurrences(of: "`", with: "")
-        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        text = replacingRegex(whitespaceCollapseRegex, in: text, with: " ")
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -227,9 +243,7 @@ private enum WorkspaceFormatters {
     }
 
     static func byteCountLabel(_ bytes: Int) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: Int64(max(0, bytes)))
+        Int64(max(0, bytes)).formatted(.byteCount(style: .file))
     }
 
     static func storyShareURL(from baseShareUrl: String) -> URL? {
@@ -4371,6 +4385,7 @@ private struct WorkspaceAudioPlayerSheet: View {
 
     @State private var isDownloading = false
     @State private var errorMessage: String?
+    @State private var scrubPosition: Double?
 
     private var audioId: String { "full-audio-\(reportId)" }
 
@@ -4411,20 +4426,32 @@ private struct WorkspaceAudioPlayerSheet: View {
                 }
 
                 VStack(spacing: 4) {
+                    let displayedTime = scrubPosition ?? (isThisActive ? player.currentTime : 0)
                     Slider(
                         value: Binding(
-                            get: { isThisActive ? player.currentTime : 0 },
-                            set: { if isThisActive { player.seek(to: $0) } }
+                            get: { displayedTime },
+                            set: { newValue in
+                                guard isThisActive else { return }
+                                scrubPosition = newValue
+                            }
                         ),
-                        in: 0...max(1, isThisActive ? player.duration : 1)
+                        in: 0...max(1, isThisActive ? player.duration : 1),
+                        onEditingChanged: { editing in
+                            if !editing {
+                                if isThisActive, let target = scrubPosition {
+                                    player.seek(to: target)
+                                }
+                                scrubPosition = nil
+                            }
+                        }
                     )
                     .tint(PeerArtifactPalette.audioAccent)
                     .disabled(!isThisActive || player.duration <= 0)
                     .accessibilityLabel("Playback position")
-                    .accessibilityValue(WorkspaceFormatters.formatAudioTime(isThisActive ? player.currentTime : 0))
+                    .accessibilityValue(WorkspaceFormatters.formatAudioTime(displayedTime))
 
                     HStack {
-                        Text(WorkspaceFormatters.formatAudioTime(isThisActive ? player.currentTime : 0))
+                        Text(WorkspaceFormatters.formatAudioTime(displayedTime))
                         Spacer()
                         Text(WorkspaceFormatters.formatAudioTime(isThisActive ? player.duration : 0))
                     }

@@ -23,12 +23,6 @@ struct LiveCompanionSheet: View {
     @State private var preparingConnection = true
     @State private var connectTask: Task<Void, Never>?
 
-    private var activePulseLevel: Double {
-        if engine.isAssistantSpeaking { return max(0.25, engine.assistantAudioLevel) }
-        if !engine.isMuted { return max(0.08, engine.userAudioLevel) }
-        return 0.04
-    }
-
     private var needsReconnectCTA: Bool {
         switch engine.state {
         case .error, .idle: return true
@@ -359,24 +353,7 @@ struct LiveCompanionSheet: View {
     }
 
     private var duoLiveAudioSignalStrip: some View {
-        let speaking = engine.isAssistantSpeaking
-        let level = activePulseLevel
-        return HStack(alignment: .center, spacing: 4) {
-            ForEach(0..<18, id: \.self) { idx in
-                let centerDist = abs(Double(idx) - 8.5) / 8.5
-                let envelope = max(0.22, 1.0 - centerDist * 0.72)
-                let barHeight = max(6, CGFloat(level * envelope * 38))
-                Capsule()
-                    .fill(speaking ? MeekerTheme.warmGold : MeekerTheme.amber)
-                    .frame(width: 4, height: barHeight)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: level)
-            }
-        }
-        .frame(height: 40)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
-        .background(MeekerTheme.field, in: Capsule())
-        .accessibilityHidden(true)
+        LiveCompanionAudioSignalStrip(engine: engine, reduceMotion: reduceMotion)
     }
 
     private func liveCameraPreviewSection(height: CGFloat) -> some View {
@@ -435,24 +412,13 @@ struct LiveCompanionSheet: View {
     }
 
     private func liveOrb(compact: Bool) -> some View {
-        Button {
-            if engine.isAssistantSpeaking {
-                engine.manualInterrupt()
-            } else if needsReconnectCTA {
-                startConnect(preserveTurns: connectedOnce || hasConversation)
-            } else {
-                engine.toggleMute()
-            }
-        } label: {
-            if compact {
-                VoiceOrb(diameter: 48, level: activePulseLevel, animated: true)
-            } else {
-                VoiceOrb(diameter: 170, level: activePulseLevel)
-            }
-        }
-        .buttonStyle(.plain)
-        .disabled(preparingConnection || engine.state == .connecting)
-        .accessibilityLabel(engine.isAssistantSpeaking ? "Interrupt Meeker" : (needsReconnectCTA ? "Reconnect" : (engine.isMuted ? "Unmute" : "Mute")))
+        LiveCompanionOrbButton(
+            engine: engine,
+            compact: compact,
+            preparingConnection: preparingConnection,
+            needsReconnectCTA: needsReconnectCTA,
+            onReconnect: { startConnect(preserveTurns: connectedOnce || hasConversation) }
+        )
     }
 
     private var transcriptAndActionsFeed: some View {
@@ -631,22 +597,32 @@ struct LiveCompanionSheet: View {
     private func startConnect(preserveTurns: Bool) {
         connectTask?.cancel()
         preparingConnection = true
+        let syncCalendar = model.preferences.syncAppleCalendar
+        let syncReminders = model.preferences.syncAppleReminders
+        let defaultReminderListId = model.preferences.appleRemindersDefaultListId
         connectTask = Task { [model, engine, camera] in
-            let calSnapshot: (events: [[String: Any]], calendarNames: [String])
-            if model.preferences.syncAppleCalendar {
-                calSnapshot = await EventKitBridge.shared.fetchUpcomingCalendarSnapshot(daysBack: 1, daysAhead: 14)
-            } else {
-                calSnapshot = (events: [], calendarNames: [])
+            struct SnapshotBox<Value>: @unchecked Sendable { let value: Value }
+            let calTask = Task { @MainActor () -> SnapshotBox<(events: [[String: Any]], calendarNames: [String])> in
+                if syncCalendar {
+                    return SnapshotBox(value: await EventKitBridge.shared.fetchUpcomingCalendarSnapshot(daysBack: 1, daysAhead: 14))
+                }
+                return SnapshotBox(value: (events: [], calendarNames: []))
             }
-            let remSnapshot: (reminders: [[String: Any]], lists: [[String: Any]], defaultListName: String?)
-            if model.preferences.syncAppleReminders {
-                remSnapshot = await EventKitBridge.shared.fetchRemindersSnapshotForLive(
-                    defaultListId: model.preferences.appleRemindersDefaultListId,
-                    promptIfNeeded: true
-                )
-            } else {
-                remSnapshot = (reminders: [], lists: [], defaultListName: nil)
+            let remTask = Task { @MainActor () -> SnapshotBox<(reminders: [[String: Any]], lists: [[String: Any]], defaultListName: String?)> in
+                if syncReminders {
+                    return SnapshotBox(value: await EventKitBridge.shared.fetchRemindersSnapshotForLive(
+                        defaultListId: defaultReminderListId,
+                        promptIfNeeded: true
+                    ))
+                }
+                return SnapshotBox(value: (reminders: [], lists: [], defaultListName: nil))
             }
+            defer {
+                calTask.cancel()
+                remTask.cancel()
+            }
+            let calSnapshot = await calTask.value.value
+            let remSnapshot = await remTask.value.value
             guard !Task.isCancelled else { return }
             preparingConnection = false
             await engine.start(
@@ -675,5 +651,75 @@ struct LiveCompanionSheet: View {
             let started = await camera.start()
             engine.setCameraEnabled(started)
         }
+    }
+}
+
+/// Isolated leaf view that observes 15Hz `assistantAudioLevel` / `userAudioLevel` updates
+/// without invalidating `LiveCompanionSheet.body` or re-rendering `transcriptAndActionsFeed`.
+private struct LiveCompanionOrbButton: View {
+    let engine: LiveCompanionEngine
+    let compact: Bool
+    let preparingConnection: Bool
+    let needsReconnectCTA: Bool
+    let onReconnect: () -> Void
+
+    private var activePulseLevel: Double {
+        if engine.isAssistantSpeaking { return max(0.25, engine.assistantAudioLevel) }
+        if !engine.isMuted { return max(0.08, engine.userAudioLevel) }
+        return 0.04
+    }
+
+    var body: some View {
+        Button {
+            if engine.isAssistantSpeaking {
+                engine.manualInterrupt()
+            } else if needsReconnectCTA {
+                onReconnect()
+            } else {
+                engine.toggleMute()
+            }
+        } label: {
+            if compact {
+                VoiceOrb(diameter: 48, level: activePulseLevel, animated: true)
+            } else {
+                VoiceOrb(diameter: 170, level: activePulseLevel)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(preparingConnection || engine.state == .connecting)
+        .accessibilityLabel(engine.isAssistantSpeaking ? "Interrupt Meeker" : (needsReconnectCTA ? "Reconnect" : (engine.isMuted ? "Unmute" : "Mute")))
+    }
+}
+
+/// Isolated leaf view for the live audio level equalizer bars so meter ticks never trigger feed re-renders.
+private struct LiveCompanionAudioSignalStrip: View {
+    let engine: LiveCompanionEngine
+    let reduceMotion: Bool
+
+    private var activePulseLevel: Double {
+        if engine.isAssistantSpeaking { return max(0.25, engine.assistantAudioLevel) }
+        if !engine.isMuted { return max(0.08, engine.userAudioLevel) }
+        return 0.04
+    }
+
+    var body: some View {
+        let speaking = engine.isAssistantSpeaking
+        let level = activePulseLevel
+        HStack(alignment: .center, spacing: 4) {
+            ForEach(0..<18, id: \.self) { idx in
+                let centerDist = abs(Double(idx) - 8.5) / 8.5
+                let envelope = max(0.22, 1.0 - centerDist * 0.72)
+                let barHeight = max(6, CGFloat(level * envelope * 38))
+                Capsule()
+                    .fill(speaking ? MeekerTheme.warmGold : MeekerTheme.amber)
+                    .frame(width: 4, height: barHeight)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: level)
+            }
+        }
+        .frame(height: 40)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(MeekerTheme.field, in: Capsule())
+        .accessibilityHidden(true)
     }
 }

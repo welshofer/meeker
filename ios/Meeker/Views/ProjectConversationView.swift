@@ -4,18 +4,52 @@ import SwiftUI
 /// Per-account, in-memory threads. A project can be closed while its job finishes.
 @MainActor
 final class ProjectChatStore {
+    private static let maxCachedThreads = 12
     private var owner: String?
     private var threads: [String: ProjectChatSession] = [:]
+    private var recentOrder: [String] = []
 
     func session(for itemID: String, userID: String) -> ProjectChatSession {
         if owner != userID {
             reset()
             owner = userID
         }
+        recentOrder.removeAll { $0 == itemID }
+        recentOrder.append(itemID)
         if let saved = threads[itemID] { return saved }
         let thread = ProjectChatSession()
         threads[itemID] = thread
+        enforceCap(keeping: itemID)
         return thread
+    }
+
+    /// Evicts idle project chat threads under memory pressure while preserving any active
+    /// submission or the most recently opened thread.
+    func trimInactiveThreads() {
+        let keepRecent = Set(recentOrder.suffix(2))
+        let victims = threads.keys.filter { key in
+            !keepRecent.contains(key) && threads[key]?.submitting == nil
+        }
+        for key in victims {
+            if let thread = threads.removeValue(forKey: key) {
+                thread.draft = ""
+                thread.turns.removeAll()
+            }
+            recentOrder.removeAll { $0 == key }
+        }
+    }
+
+    private func enforceCap(keeping protectedID: String) {
+        while threads.count > Self.maxCachedThreads {
+            guard let victim = recentOrder.first(where: { $0 != protectedID && threads[$0]?.submitting == nil }) else {
+                break
+            }
+            if let thread = threads.removeValue(forKey: victim) {
+                thread.draft = ""
+                thread.turns.removeAll()
+            }
+            recentOrder.removeAll { $0 == victim }
+        }
     }
 
     func reset() {
@@ -24,6 +58,7 @@ final class ProjectChatStore {
             thread.turns.removeAll()
         }
         threads.removeAll()
+        recentOrder.removeAll()
         owner = nil
     }
 }

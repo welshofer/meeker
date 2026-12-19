@@ -5,10 +5,13 @@ import Foundation
 public enum AudioChunker {
     /// Default 6 MB raw WAV limit (~8 MB base64 JSON payload, comfortably under Express's 15 MB limit).
     public static let defaultMaxChunkBytes = 6 * 1024 * 1024
+    /// Safe duration cap (50s) so 16 kHz HFP and 48 kHz recordings always stay under Cloud STT v1's 60s sync limit.
+    public static let defaultMaxChunkDurationSeconds: Double = 50.0
 
     public struct WAVMetadata: Equatable, Sendable {
         public let formatChunkData: Data
         public let blockAlign: Int
+        public let byteRate: Int
         public let dataOffset: Int
         public let dataSize: Int
     }
@@ -24,6 +27,7 @@ public enum AudioChunker {
         var offset = 12
         var fmtData: Data?
         var blockAlign = 2
+        var byteRate = 0
         var dataOffset: Int?
         var dataSize: Int?
 
@@ -35,6 +39,7 @@ public enum AudioChunker {
 
             if chunkID == "fmt ", payloadEnd >= payloadStart + 16 {
                 fmtData = wav.subdata(in: payloadStart..<payloadEnd)
+                byteRate = Int(readUInt32LE(wav, at: payloadStart + 8))
                 let align = Int(readUInt16LE(wav, at: payloadStart + 12))
                 blockAlign = max(1, align)
             } else if chunkID == "data" {
@@ -53,22 +58,34 @@ public enum AudioChunker {
         guard let fmt = fmtData, let dOff = dataOffset, let dSize = dataSize, dSize > 0 else {
             return nil
         }
-        return WAVMetadata(formatChunkData: fmt, blockAlign: blockAlign, dataOffset: dOff, dataSize: dSize)
+        return WAVMetadata(formatChunkData: fmt, blockAlign: blockAlign, byteRate: byteRate, dataOffset: dOff, dataSize: dSize)
     }
 
-    /// Splits an oversized PCM WAV buffer into valid standalone RIFF/WAVE chunks each <= `maxChunkBytes`.
-    /// Returns `[wav]` untouched when already within `maxChunkBytes` or when format is non-WAV.
-    public static func splitWAV(_ wav: Data, maxChunkBytes: Int = defaultMaxChunkBytes) -> [Data] {
-        guard maxChunkBytes > 128, wav.count > maxChunkBytes else { return [wav] }
+    /// Splits an oversized PCM WAV buffer into valid standalone RIFF/WAVE chunks each <= `maxChunkBytes`
+    /// and (when `byteRate > 0`) <= `maxDurationSeconds`.
+    /// Returns `[wav]` untouched when already within limits or when format is non-WAV.
+    public static func splitWAV(
+        _ wav: Data,
+        maxChunkBytes: Int = defaultMaxChunkBytes,
+        maxDurationSeconds: Double? = defaultMaxChunkDurationSeconds
+    ) -> [Data] {
+        guard maxChunkBytes > 128 else { return [wav] }
         guard let meta = parseWAVMetadata(wav) else { return [wav] }
 
         // Header size for each synthesized WAV chunk: "RIFF" (4) + size (4) + "WAVE" (4)
         // + "fmt " (4) + fmtSize (4) + fmtData (+pad) + "data" (4) + dataSize (4)
         let fmtPad = meta.formatChunkData.count % 2
         let headerSize = 12 + 8 + meta.formatChunkData.count + fmtPad + 8
-        let rawMaxPayload = maxChunkBytes - headerSize
+        var rawMaxPayload = maxChunkBytes - headerSize
+        if let maxDurationSeconds, maxDurationSeconds > 0, meta.byteRate > 0 {
+            let durationByteLimit = Int(Double(meta.byteRate) * maxDurationSeconds)
+            if durationByteLimit >= meta.blockAlign {
+                rawMaxPayload = min(rawMaxPayload, durationByteLimit)
+            }
+        }
         let alignedMaxPayload = (rawMaxPayload / meta.blockAlign) * meta.blockAlign
         guard alignedMaxPayload >= meta.blockAlign else { return [wav] }
+        guard wav.count > maxChunkBytes || meta.dataSize > alignedMaxPayload else { return [wav] }
 
         var chunks: [Data] = []
         var cursor = 0

@@ -981,12 +981,13 @@ struct ParallaxStoryPlayerSheet: View {
     let onShare: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var bundleState: ParallaxStoryBundleState = .loading
     @State private var reloadNonce: Int = 0
-    @State private var gyroEnabled: Bool = CMMotionManager().isDeviceMotionAvailable
+    @State private var gyroEnabled: Bool = true
     @State private var recenterNonce: Int = 0
-    @State private var isMotionAvailable: Bool = CMMotionManager().isDeviceMotionAvailable
+    @State private var isMotionAvailable: Bool = false
     @State private var statusFeedback: String?
 
     init(
@@ -1035,7 +1036,7 @@ struct ParallaxStoryPlayerSheet: View {
                 ParallaxStoryWebView(
                     indexURL: indexURL,
                     bundleDir: bundleDir,
-                    gyroEnabled: gyroEnabled,
+                    gyroEnabled: gyroEnabled && scenePhase == .active,
                     recenterNonce: recenterNonce,
                     onMotionAvailabilityResolved: { available in
                         isMotionAvailable = available
@@ -1598,6 +1599,12 @@ private final class ParallaxMotionCoordinator: NSObject, WKNavigationDelegate {
             return .cancel
         }
         return .cancel
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard let indexURL = loadedIndexURL, let bundleDir = allowedReadRoot else { return }
+        isPageLoaded = false
+        webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
     }
 }
 

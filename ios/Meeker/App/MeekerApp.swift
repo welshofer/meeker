@@ -144,18 +144,36 @@ struct MeekerApp: App {
             ContentUnavailableView {
                 Label("Can’t open Meeker", systemImage: "externaldrive.badge.exclamationmark")
             } description: {
-                Text("Your conversations are unavailable. Unlock your device or check available storage, then try again.")
+                Text(
+                    model.storageCorrupt
+                        ? "Local data on this device could not be read. A backup copy was preserved; you can reset local storage and re-sync from your account."
+                        : "Your conversations are unavailable. Unlock your device or check available storage, then try again."
+                )
                     .foregroundStyle(Color.primary.opacity(0.78))
                     .frame(maxWidth: 420)
             } actions: {
-                Button { model.openWorkspace() } label: {
-                    Label("Try again", systemImage: "arrow.clockwise")
-                        .font(.headline)
-                        .foregroundStyle(MeekerTheme.onAccent)
+                VStack(spacing: 12) {
+                    Button { model.openWorkspace() } label: {
+                        Label("Try again", systemImage: "arrow.clockwise")
+                            .font(.headline)
+                            .foregroundStyle(MeekerTheme.onAccent)
+                    }
+                    .controlSize(.large)
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("storage.retry")
+
+                    if model.storageCorrupt {
+                        Button(role: .destructive) {
+                            model.recoverFromCorruptStorage()
+                        } label: {
+                            Label("Reset local cache & recover", systemImage: "arrow.counterclockwise")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .controlSize(.large)
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("storage.recover")
+                    }
                 }
-                .controlSize(.large)
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("storage.retry")
             }
             .modifier(WorkspaceStyle())
         } else {
@@ -247,7 +265,9 @@ struct MeekerApp: App {
                 switch phase {
                 case .active:
                     model.handleAppBecameActive()
-                case .inactive, .background:
+                case .inactive:
+                    break
+                case .background:
                     model.stopLiveSyncStream()
                     model.checkpointActiveDraft()
                 @unknown default:

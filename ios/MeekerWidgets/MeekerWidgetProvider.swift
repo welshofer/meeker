@@ -220,14 +220,18 @@ struct MeekerTimelineProvider: TimelineProvider {
         guard initial.matchesWidgetRefresh(initial, now: claimNow) else { return }
 
         // Stamp fetch claim atomically under cross-process flock before hitting the network.
-        let nowISO = ISO8601DateFormatter().string(from: claimNow)
+        let nowISO = DateFormatting.isoString(claimNow)
         let claim = SharedStore.shared.applyWidgetRefresh(matching: initial) { persisted in
             persisted.lastWidgetCloudFetchISO = nowISO
         }
 
         guard let claimed = claim else { return }
 
-        // Drain up to 5 queued offline mutations within the 3-second extension budget.
+        // Enforce a single overall wall-clock budget (~2.5s) across the entire widget refresh
+        // so sequential mutation retries cannot stall WidgetKit past its extension deadline.
+        let refreshDeadline = ProcessInfo.processInfo.systemUptime + 2.5
+
+        // Drain up to 5 queued offline mutations within the extension budget.
         let queued = Array(claimed.pendingMutations.prefix(5))
         var expected = claimed
         var didForceRefresh = false
@@ -239,17 +243,25 @@ struct MeekerTimelineProvider: TimelineProvider {
             var updatedItems: [ActionItem] = []
 
             for mutation in queued {
+                if ProcessInfo.processInfo.systemUptime >= refreshDeadline { break }
                 // Never send another account's local fields, even when a queued
                 // mutation happens to reference the same action identifier.
                 var matches = expected.actionItems.lazy.filter { $0.id == mutation.itemId }.makeIterator()
                 guard let localItem = matches.next() else {
-                    if mutation.kind == .create || mutation.kind == .update {
-                        completedIds.insert(mutation.id)
-                        continue
-                    }
-                    break
+                    // Item no longer exists locally — drop orphaned mutation so it cannot deadlock widget sync forever.
+                    completedIds.insert(mutation.id)
+                    continue
                 }
-                guard matches.next() == nil, localItem.userId == expected.cloudSettings.userId else { break }
+                guard matches.next() == nil else {
+                    // Duplicate local ID — skip without deadlocking the entire queue.
+                    completedIds.insert(mutation.id)
+                    continue
+                }
+                guard localItem.userId == expected.cloudSettings.userId else {
+                    // Stale cross-UID mutation (e.g., anonymous-to-Google migration) — drop so widget sync unblocks.
+                    completedIds.insert(mutation.id)
+                    continue
+                }
                 do {
                     let reply: ActionItem?
                     do {
@@ -317,7 +329,8 @@ struct MeekerTimelineProvider: TimelineProvider {
 
         // Carry our own successful writes forward. A new arbitrary snapshot
         // must never become the baseline for requests made by an older client.
-        guard expected.pendingMutations.isEmpty else { return }
+        guard expected.pendingMutations.isEmpty,
+              ProcessInfo.processInfo.systemUptime < refreshDeadline else { return }
         var client = MeekerAPIClient(widgetStore: SharedStore.shared, matching: expected, session: session)
         let remoteActions: [ActionItem]
         do {

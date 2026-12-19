@@ -134,14 +134,50 @@ export function buildV1Config(options: CloudSttOptions) {
   };
 }
 
+let cachedCloudSttAuth: {
+  getClient: () => Promise<{ getAccessToken: () => Promise<string | { token?: string | null }> }>;
+  getProjectId: () => Promise<string>;
+} | null = null;
+
 async function getGoogleAuthClient(): Promise<{ token: string; projectId: string }> {
-  const { GoogleAuth } = await import("google-auth-library");
-  const auth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
-  const res = await (await auth.getClient()).getAccessToken();
+  if (!cachedCloudSttAuth) {
+    const { GoogleAuth } = await import("google-auth-library");
+    cachedCloudSttAuth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
+  }
+  const res = await (await cachedCloudSttAuth.getClient()).getAccessToken();
   const token = typeof res === "string" ? res : res.token;
-  const projectId = process.env.GOOGLE_CLOUD_PROJECT || process.env.GCP_PROJECT || (await auth.getProjectId().catch(() => null));
+  const projectId =
+    process.env.GOOGLE_CLOUD_PROJECT
+    || process.env.GCP_PROJECT
+    || (await cachedCloudSttAuth.getProjectId().catch(() => null));
   if (!token || !projectId) throw new Error("GCP ADC credentials / GOOGLE_CLOUD_PROJECT required for Cloud STT.");
   return { token, projectId };
+}
+
+/** Inspects a RIFF/WAVE header (first ~128 bytes) to extract channel count without decoding the whole audio payload. */
+function detectWavChannelCountFromBase64(cleanAudioBase64: string): number | undefined {
+  const prefix = cleanAudioBase64.slice(0, 176); // >= 128 decoded bytes
+  if (prefix.length < 60) return undefined;
+  const header = Buffer.from(prefix, "base64");
+  if (
+    header.length < 24
+    || header.subarray(0, 4).toString("ascii") !== "RIFF"
+    || header.subarray(8, 12).toString("ascii") !== "WAVE"
+  ) {
+    return undefined;
+  }
+  let offset = 12;
+  while (offset + 8 <= header.length) {
+    const id = header.subarray(offset, offset + 4).toString("ascii");
+    const size = header.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    if (id === "fmt " && size >= 4 && dataStart + 4 <= header.length) {
+      const ch = header.readUInt16LE(dataStart + 2);
+      return ch >= 1 && ch <= 8 ? ch : undefined;
+    }
+    offset = dataStart + size + (size % 2);
+  }
+  return undefined;
 }
 
 const CLOUD_STT_TIMEOUT_MS = Number(process.env.CLOUD_STT_TIMEOUT_MS) || 30_000;
@@ -149,7 +185,14 @@ const CLOUD_STT_TIMEOUT_MS = Number(process.env.CLOUD_STT_TIMEOUT_MS) || 30_000;
 export async function transcribeWithCloudStt(audioBase64: string, options: CloudSttOptions = {}): Promise<CloudSttResult> {
   const { token, projectId } = await getGoogleAuthClient();
   const cleanAudio = audioBase64.replace(/^data:audio\/[^;]+;base64,/, "");
-  const config = buildV1Config(options);
+  let effectiveOptions = options;
+  if (options.audioChannelCount === undefined && /wav|linear16|pcm/i.test(options.mimeType || "audio/wav")) {
+    const detectedChannels = detectWavChannelCountFromBase64(cleanAudio);
+    if (detectedChannels && detectedChannels > 1) {
+      effectiveOptions = { ...options, audioChannelCount: detectedChannels };
+    }
+  }
+  const config = buildV1Config(effectiveOptions);
   const response = await fetch("https://speech.googleapis.com/v1/speech:recognize", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, "x-goog-user-project": projectId },

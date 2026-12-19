@@ -604,11 +604,8 @@ struct WhitePaperReaderSheet: View {
         MeekerHaptics.lightTap()
         variantFetchError = nil
         selectedVariantId = variant.id
-        if loadedMarkdownByVariant[variant.id] == nil && !snapshot.canUsePrimaryMarkdownDirectly(for: variant) {
-            Task {
-                await fetchVariantMarkdownIfNeeded(variant, snapshot: snapshot)
-            }
-        }
+        // `.task(id: display.activeVariantId ?? "")` owns the cancellable markdown fetch so tapping a
+        // variant never fires duplicate concurrent HTTP requests.
     }
 
     @inline(never)
@@ -624,6 +621,7 @@ struct WhitePaperReaderSheet: View {
             loadedMarkdownByVariant[variant.id] = snapshot.primaryMarkdown
             return
         }
+        guard loadingVariantId != variant.id else { return }
         guard let activeModel = model else { return }
 
         loadingVariantId = variant.id
@@ -1084,7 +1082,7 @@ private struct WhitePaperHeroBadgesStrip: View {
 
 // MARK: - Cover Artwork Banner
 
-private struct CoverPayloadFingerprint: Equatable {
+private struct CoverPayloadFingerprint: Equatable, Hashable {
     let count: Int
     let prefix: Data
     let suffix: Data
@@ -1144,9 +1142,12 @@ private struct WhitePaperReaderCoverBanner: View {
                     return
                 }
                 decodeFailed = false
-                let image = await Task.detached(priority: .userInitiated) {
-                    UIImage(data: data)
-                }.value
+                let cacheKey = "wp_cover::\(reportId)::\(coverAsset.id)::\(data.count)"
+                let image = await DecodedImageCache.shared.image(
+                    forKey: cacheKey,
+                    data: data,
+                    maxPixelDimension: 1200
+                )
                 guard !Task.isCancelled else { return }
                 decodedImage = image
                 decodeFailed = (image == nil)

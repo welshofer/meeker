@@ -336,6 +336,7 @@ export interface WhitePaperReport {
   markdown: string;
   sources: GroundingSource[];
   userSources?: UserSourceAttachment[];
+  userSourceCount?: number;
   assets: WhitePaperAsset[];
   style: ReportStyle;
   editorialVoice?: EditorialVoice;

@@ -632,9 +632,16 @@ private struct InfographicActivePreviewCanvas: View {
         appModel?.cachedInfographicImageData(reportId: reportId, assetId: variant.assetId) ?? localImageData
     }
 
+    private var previewCacheKey: String {
+        "infoprev::\(reportId)::\(variant.assetId)::\(activeData?.count ?? 0)"
+    }
+
+    @State private var decodedPreviewImage: UIImage?
+
     var body: some View {
+        let resolvedImage = decodedPreviewImage ?? DecodedImageCache.shared.cachedImage(forKey: previewCacheKey)
         Group {
-            if let data = activeData, let uiImage = UIImage(data: data) {
+            if let data = activeData, let uiImage = resolvedImage {
                 Button {
                     onTapPreview(data)
                 } label: {
@@ -742,6 +749,13 @@ private struct InfographicActivePreviewCanvas: View {
             if activeData == nil {
                 await fetchImage(forceRefresh: false)
             }
+            if let data = activeData {
+                let key = "infoprev::\(reportId)::\(variant.assetId)::\(data.count)"
+                let img = await DecodedImageCache.shared.image(forKey: key, data: data, maxPixelDimension: 1400)
+                if !Task.isCancelled {
+                    decodedPreviewImage = img
+                }
+            }
         }
     }
 
@@ -758,6 +772,11 @@ private struct InfographicActivePreviewCanvas: View {
                 forceRefresh: forceRefresh
             )
             localImageData = data
+            let key = "infoprev::\(reportId)::\(variant.assetId)::\(data.count)"
+            let img = await DecodedImageCache.shared.image(forKey: key, data: data, maxPixelDimension: 1400)
+            if !Task.isCancelled {
+                decodedPreviewImage = img
+            }
         } catch {
             loadError = error.localizedDescription
         }
@@ -774,6 +793,7 @@ private struct InfographicVariantThumb: View {
 
     @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
     @State private var localImageData: Data?
+    @State private var decodedThumbImage: UIImage?
     @State private var isLoading = false
 
     private var theme: VisualThemePreset { variant.visualTheme }
@@ -788,11 +808,16 @@ private struct InfographicVariantThumb: View {
         appModel?.cachedInfographicImageData(reportId: reportId, assetId: variant.assetId) ?? localImageData
     }
 
+    private var thumbCacheKey: String {
+        "infothumb::\(reportId)::\(variant.assetId)::\(imageData?.count ?? 0)"
+    }
+
     var body: some View {
+        let resolvedThumb = decodedThumbImage ?? DecodedImageCache.shared.cachedImage(forKey: thumbCacheKey)
         VStack(spacing: 5) {
             ZStack(alignment: .topTrailing) {
                 Group {
-                    if let data = imageData, let uiImage = UIImage(data: data) {
+                    if let uiImage = resolvedThumb {
                         Image(uiImage: uiImage)
                             .resizable()
                             .scaledToFill()
@@ -863,6 +888,13 @@ private struct InfographicVariantThumb: View {
                     forceRefresh: false
                 ) {
                     localImageData = fetched
+                }
+            }
+            if let data = imageData {
+                let key = "infothumb::\(reportId)::\(variant.assetId)::\(data.count)"
+                let img = await DecodedImageCache.shared.image(forKey: key, data: data, maxPixelDimension: 320)
+                if !Task.isCancelled {
+                    decodedThumbImage = img
                 }
             }
         }
@@ -1289,6 +1321,7 @@ private struct LightboxVariantZoomPage: View {
     @State private var localImageData: Data?
     @State private var isLoading = false
     @State private var loadError: String?
+    @State private var decodedFullImage: UIImage?
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
@@ -1298,9 +1331,14 @@ private struct LightboxVariantZoomPage: View {
         appModel?.cachedInfographicImageData(reportId: reportId, assetId: variant.assetId) ?? localImageData
     }
 
+    private var fullCacheKey: String {
+        "infofull::\(reportId)::\(variant.assetId)::\(activeData?.count ?? 0)"
+    }
+
     var body: some View {
+        let resolvedImage = decodedFullImage ?? DecodedImageCache.shared.cachedImage(forKey: fullCacheKey)
         ZStack {
-            if let data = activeData, let uiImage = UIImage(data: data) {
+            if let uiImage = resolvedImage {
                 let baseImage = Image(uiImage: uiImage)
                     .resizable()
                     .scaledToFit()
@@ -1382,6 +1420,13 @@ private struct LightboxVariantZoomPage: View {
             if activeData == nil {
                 await loadImage(forceRefresh: false)
             }
+            if let data = activeData {
+                let key = "infofull::\(reportId)::\(variant.assetId)::\(data.count)"
+                let img = await DecodedImageCache.shared.image(forKey: key, data: data, maxPixelDimension: 2800)
+                if !Task.isCancelled {
+                    decodedFullImage = img
+                }
+            }
         }
         .onChange(of: resetToken) { _, _ in
             if scale > 1.01 {
@@ -1417,11 +1462,17 @@ private struct LightboxVariantZoomPage: View {
         loadError = nil
         defer { isLoading = false }
         do {
-            localImageData = try await appModel.loadInfographicImageData(
+            let data = try await appModel.loadInfographicImageData(
                 reportId: reportId,
                 assetId: variant.assetId,
                 forceRefresh: forceRefresh
             )
+            localImageData = data
+            let key = "infofull::\(reportId)::\(variant.assetId)::\(data.count)"
+            let img = await DecodedImageCache.shared.image(forKey: key, data: data, maxPixelDimension: 2800)
+            if !Task.isCancelled {
+                decodedFullImage = img
+            }
         } catch {
             loadError = error.localizedDescription
         }

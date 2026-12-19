@@ -2914,13 +2914,15 @@ async function materializeSlideImages(opts: {
   theme?: SlideTheme;
   publicBaseUrl: string;
   onVisualProgress?: (done: number, total: number, label: string) => Promise<void>;
-}): Promise<{ imagesBySlideId: Map<string, MaterializedSlideImage>; createdTokens: string[] }> {
+}): Promise<{ imagesBySlideId: Map<string, MaterializedSlideImage>; createdTokens: string[]; createdAssetIds: string[] }> {
   const { ai, store, userId, report, storyboard, style, brandKit, visualTheme, publicBaseUrl, onVisualProgress } = opts;
   const visualSlides = storyboard.slides.filter(s => Boolean(s.visual));
   const imagesBySlideId = new Map<string, MaterializedSlideImage>();
   const createdTokens: string[] = [];
-  if (!visualSlides.length) return { imagesBySlideId, createdTokens };
+  const createdAssetIds: string[] = [];
+  if (!visualSlides.length) return { imagesBySlideId, createdTokens, createdAssetIds };
 
+  const runNonce = crypto.randomBytes(4).toString("hex");
   const theme = opts.theme || getSlideTheme(style, brandKit, visualTheme?.id);
   const activeVisualTheme = theme.visualThemeId ? (visualTheme || getVisualThemeById(theme.visualThemeId)) : undefined;
   const artDir = activeVisualTheme ? activeVisualTheme.slidesArtDirection : styleArtDirection(style);
@@ -2936,8 +2938,13 @@ async function materializeSlideImages(opts: {
   let completed = 0;
   const expiresAt = Date.now() + 15 * 60 * 1000;
 
-  await Promise.all(
-    visualSlides.map(async (slide, idx) => {
+  // Bound concurrent Nano Banana + rsvg-convert/ffmpeg rasterization workers to prevent Cloud Run OOM / 429 storms.
+  const MAX_VISUAL_CONCURRENCY = 3;
+  let nextIdx = 0;
+  const worker = async () => {
+    while (nextIdx < visualSlides.length) {
+      const idx = nextIdx++;
+      const slide = visualSlides[idx];
       const directive = slide.visual!;
       try {
         let finalData: Buffer | null = null;
@@ -3143,13 +3150,14 @@ async function materializeSlideImages(opts: {
 
         if (finalData && finalData.length > 500) {
           const dims = parseImageDimensions(finalData, finalMime);
-          const assetId = `slide-vis-${slide.id}`;
+          const assetId = `slide-vis-${runNonce}-${slide.id}`;
           await store.saveWhitePaperAssetBlob(userId, report.id, {
             assetId,
             fileName: finalFileName,
             mimeType: finalMime,
             data: finalData,
           });
+          createdAssetIds.push(assetId);
           const token = crypto.randomBytes(24).toString("hex");
           await store.saveEphemeralSlideMediaToken({
             token,
@@ -3184,10 +3192,14 @@ async function materializeSlideImages(opts: {
           await onVisualProgress(completed, visualSlides.length, slide.title).catch(() => {});
         }
       }
-    }),
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(MAX_VISUAL_CONCURRENCY, visualSlides.length) }, () => worker()),
   );
 
-  return { imagesBySlideId, createdTokens };
+  return { imagesBySlideId, createdTokens, createdAssetIds };
 }
 
 // ---- 6. Stage 3: Pixel-Exact Native Google Slides API v1 Layout Renderer ---
@@ -4949,6 +4961,7 @@ async function runGoogleSlidesPipeline(opts: {
   } = opts;
   let current = { ...opts.report };
   const tokensToClean: string[] = [];
+  const ephemeralAssetIdsToClean: string[] = [];
   const priorSlidesId = opts.priorDeckMeta?.slidesId ?? current.googleSlidesId;
   const priorThemeId = opts.priorDeckMeta?.themeId ?? current.googleSlidesThemeId;
   const resolvedVisualTheme =
@@ -5322,7 +5335,7 @@ async function runGoogleSlidesPipeline(opts: {
     ) {
       return;
     }
-    const { imagesBySlideId, createdTokens } = await materializeSlideImages({
+    const { imagesBySlideId, createdTokens, createdAssetIds } = await materializeSlideImages({
       ai,
       store,
       userId,
@@ -5339,6 +5352,7 @@ async function runGoogleSlidesPipeline(opts: {
       },
     });
     tokensToClean.push(...createdTokens);
+    ephemeralAssetIdsToClean.push(...createdAssetIds);
 
     // Stage 3: Native Google Slides API v1 15-Layout Renderer (In-Place Swap on Refine OR Fresh Themed Variant!)
     const shouldCreateFreshDeck =
@@ -5406,13 +5420,14 @@ async function runGoogleSlidesPipeline(opts: {
         const { decodeBrandLogoDataUrl } = await import("./brand-kit");
         const decoded = decodeBrandLogoDataUrl(brandKit.logoDataUrl);
         if (decoded) {
-          const logoAssetId = "brand-logo-cover";
+          const logoAssetId = `brand-logo-cover-${crypto.randomBytes(4).toString("hex")}`;
           await store.saveWhitePaperAssetBlob(userId, current.id, {
             assetId: logoAssetId,
             fileName: decoded.mimeType === "image/png" ? "brand-logo.png" : "brand-logo.jpg",
             mimeType: decoded.mimeType,
             data: decoded.data,
           });
+          ephemeralAssetIdsToClean.push(logoAssetId);
           const logoTok = crypto.randomBytes(24).toString("hex");
           await store.saveEphemeralSlideMediaToken({
             token: logoTok,
@@ -5598,6 +5613,11 @@ async function runGoogleSlidesPipeline(opts: {
     reg.finish();
     if (tokensToClean.length > 0) {
       await Promise.all(tokensToClean.map(t => store.deleteEphemeralSlideMediaToken(t).catch(() => {})));
+    }
+    if (ephemeralAssetIdsToClean.length > 0) {
+      await Promise.all(
+        ephemeralAssetIdsToClean.map(aid => store.deleteWhitePaperAssetBlob(userId, current.id, aid).catch(() => {})),
+      );
     }
   }
 }

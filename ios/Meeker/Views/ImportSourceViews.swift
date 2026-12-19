@@ -528,6 +528,15 @@ struct ImportSourceSheet: View {
                 }
             }
             do {
+                // Check file size metadata BEFORE reading the entire file into RAM on @MainActor.
+                if let resourceValues = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                   let reportedSize = resourceValues.fileSize,
+                   reportedSize > ImportSourceFormatting.maxFileBytes {
+                    let sizeStr = ImportSourceFormatting.byteCountLabel(reportedSize)
+                    errorMessage = "File is too large (\(sizeStr)). Maximum supported size is 18 MB."
+                    MeekerHaptics.warning()
+                    return
+                }
                 let data = try Data(contentsOf: url)
                 guard !data.isEmpty else {
                     errorMessage = "Selected file is empty."
@@ -1739,6 +1748,13 @@ private struct ImportPhotoPanelView: View {
     let onSketch: () -> Void
     let onClearPhoto: () -> Void
 
+    @State private var previewImage: UIImage?
+
+    private var photoCacheKey: String {
+        guard let photo = selectedPhoto else { return "" }
+        return "importphoto::\(photo.fileName)::\(photo.byteSize)::\(photo.pixelWidth)x\(photo.pixelHeight)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 6) {
@@ -1768,8 +1784,9 @@ private struct ImportPhotoPanelView: View {
                 .padding(.horizontal, 12)
                 .background(MeekerTheme.groupedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if let photo = selectedPhoto {
+                let resolvedPhoto = previewImage ?? DecodedImageCache.shared.cachedImage(forKey: photoCacheKey)
                 VStack(alignment: .leading, spacing: 9) {
-                    if let uiImage = UIImage(data: photo.data) {
+                    if let uiImage = resolvedPhoto {
                         Image(uiImage: uiImage)
                             .resizable()
                             .scaledToFit()
@@ -1780,6 +1797,18 @@ private struct ImportPhotoPanelView: View {
                                     .stroke(Color.primary.opacity(0.1), lineWidth: 1)
                             )
                     }
+                    Color.clear
+                        .frame(height: 0)
+                        .task(id: photoCacheKey) {
+                            let img = await DecodedImageCache.shared.image(
+                                forKey: photoCacheKey,
+                                data: photo.data,
+                                maxPixelDimension: 1200
+                            )
+                            if !Task.isCancelled {
+                                previewImage = img
+                            }
+                        }
 
                     HStack(spacing: 8) {
                         Text("\(photo.pixelWidth)×\(photo.pixelHeight) · \(ImportSourceFormatting.byteCountLabel(photo.byteSize))")

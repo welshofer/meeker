@@ -2403,6 +2403,35 @@ public struct MeekerAPIClient: Sendable {
         )
     }
 
+    /// Single-flight coordinator that coalesces concurrent widget/background Firebase token refreshes
+    /// for the same account + refresh token so simultaneous widget timelines never trigger duplicate
+    /// refresh-token exchanges.
+    private actor FirebaseTokenRefreshCoordinator {
+        static let shared = FirebaseTokenRefreshCoordinator()
+        private var inFlight: [String: Task<RefreshedFirebaseToken, Error>] = [:]
+
+        func refresh(
+            key: String,
+            refreshToken: String,
+            webApiKey: String,
+            session: URLSession
+        ) async throws -> RefreshedFirebaseToken {
+            if let existing = inFlight[key] {
+                return try await existing.value
+            }
+            let task = Task<RefreshedFirebaseToken, Error> {
+                try await MeekerAPIClient.refreshFirebaseIdToken(
+                    refreshToken: refreshToken,
+                    webApiKey: webApiKey,
+                    session: session
+                )
+            }
+            inFlight[key] = task
+            defer { inFlight[key] = nil }
+            return try await task.value
+        }
+    }
+
     /// Loads `CloudSettings` for `expectedAccountKey`, proactively refreshes the Firebase ID token if missing,
     /// within 5 minutes of expiry, or `forceRefresh == true` (when `firebaseRefreshToken` + `firebaseWebApiKey`
     /// exist), persists the refreshed token under the matching account fence, and returns an updated client.
@@ -2429,8 +2458,10 @@ public struct MeekerAPIClient: Sendable {
             return (client: MeekerAPIClient(settings: settings, session: session), refreshed: false)
         }
 
+        let coalesceKey = "\(expectedAccountKey)|\(refreshTok)"
         do {
-            let refreshed = try await refreshFirebaseIdToken(
+            let refreshed = try await FirebaseTokenRefreshCoordinator.shared.refresh(
+                key: coalesceKey,
                 refreshToken: refreshTok,
                 webApiKey: apiKey,
                 session: session

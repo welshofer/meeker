@@ -36,9 +36,14 @@ export function createMemoryBankService(config?: {
   });
 }
 
+let cachedReasoningAuth: any = null;
+
 async function reasoningEngines(options: { projectId?: string; location?: string } | undefined, verb: string) {
-  const { GoogleAuth } = await import("google-auth-library");
-  const auth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
+  if (!cachedReasoningAuth) {
+    const { GoogleAuth } = await import("google-auth-library");
+    cachedReasoningAuth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
+  }
+  const auth = cachedReasoningAuth;
   const token = (await (await auth.getClient()).getAccessToken()).token;
   const projectId = options?.projectId ?? envProject() ?? (await auth.getProjectId().catch(() => null)) ?? undefined;
   if (!projectId) throw new Error(`GOOGLE_CLOUD_PROJECT is required to ${verb} a Vertex AI Memory Bank.`);
@@ -156,15 +161,20 @@ export async function ingestTranscriptToMemoryBank(params: {
   }
 
   let vertexError: string | undefined;
-  try {
-    if (typeof (service as any).addEventsToMemory === "function") {
-      await (service as any).addEventsToMemory({ appName, userId, sessionId, events, customMetadata: { sessionId, timestamp } });
-    } else {
-      await service.addSessionToMemory({ id: sessionId, appName, userId, events, state: {}, lastUpdateTime: Date.now() } as any);
+  // Never write unbounded transcripts into the process-global InMemoryMemoryService when Vertex AI
+  // Memory Bank is unconfigured: retrieveFromMemoryBank intentionally skips `in_memory` and reads
+  // from the Firestore mirror instead, so writing here would be a pure unbounded heap leak.
+  if (svc !== "in_memory") {
+    try {
+      if (typeof (service as any).addEventsToMemory === "function") {
+        await (service as any).addEventsToMemory({ appName, userId, sessionId, events, customMetadata: { sessionId, timestamp } });
+      } else {
+        await service.addSessionToMemory({ id: sessionId, appName, userId, events, state: {}, lastUpdateTime: Date.now() } as any);
+      }
+    } catch (err: any) {
+      vertexError = err?.message || String(err);
+      console.warn(`[memory] ${svc} ingest warning (Firestore mirror updated):`, vertexError);
     }
-  } catch (err: any) {
-    vertexError = err?.message || String(err);
-    console.warn(`[memory] ${svc} ingest warning (Firestore mirror updated):`, vertexError);
   }
 
   emitMemoryEvent(sessionId, `[Memory Ingest]: ${text.slice(0, 120)}`, {

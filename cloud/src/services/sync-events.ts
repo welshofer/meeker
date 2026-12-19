@@ -63,6 +63,8 @@ function extractSignalTargetId(payload: UserSyncEventInput): string {
 class UserSyncEventHub {
   private readonly channels = new Map<string, Set<Listener>>();
   private readonly remoteUnsubs = new Map<string, () => void>();
+  private readonly remoteRetryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly remoteRetryAttempts = new Map<string, number>();
   private readonly remoteQueues = new Map<string, Promise<void>>();
   private bridgeDeps: SyncEventBridgeDeps | null = null;
   private seq = 0;
@@ -78,6 +80,11 @@ class UserSyncEventHub {
   }
 
   detachBridge(): void {
+    for (const timer of this.remoteRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.remoteRetryTimers.clear();
+    this.remoteRetryAttempts.clear();
     for (const unsub of this.remoteUnsubs.values()) {
       try {
         unsub();
@@ -136,12 +143,20 @@ class UserSyncEventHub {
   private ensureRemoteListener(cleanUid: string): void {
     const deps = this.bridgeDeps;
     if (!deps || !cleanUid || this.remoteUnsubs.has(cleanUid)) return;
+    if (!this.channels.get(cleanUid)?.size) return;
+
+    const pendingTimer = this.remoteRetryTimers.get(cleanUid);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.remoteRetryTimers.delete(cleanUid);
+    }
 
     let initialized = false;
     let lastSignalKey = "";
     try {
       const unsub = this.signalDocRef(deps, cleanUid).onSnapshot(
         snap => {
+          this.remoteRetryAttempts.delete(cleanUid);
           if (!initialized) {
             initialized = true;
             return;
@@ -170,7 +185,26 @@ class UserSyncEventHub {
           this.remoteQueues.set(cleanUid, next);
         },
         err => {
-          console.warn("[sync-events] Firestore bridge listener error:", err?.message || err);
+          console.warn("[sync-events] Firestore bridge listener error (will resubscribe):", err?.message || err);
+          // In @google-cloud/firestore, onSnapshot error permanently ends the stream.
+          // Tear down the dead entry and schedule an exponential-backoff resubscribe if subscribers remain.
+          if (this.remoteUnsubs.get(cleanUid) === unsub) {
+            this.remoteUnsubs.delete(cleanUid);
+          }
+          try { unsub(); } catch {}
+          if (this.bridgeDeps === deps && this.channels.get(cleanUid)?.size) {
+            const attempt = this.remoteRetryAttempts.get(cleanUid) ?? 0;
+            this.remoteRetryAttempts.set(cleanUid, attempt + 1);
+            const delayMs = Math.min(30_000, Math.round(1_000 * Math.pow(2, Math.min(attempt, 5)) * (0.8 + Math.random() * 0.4)));
+            const timer = setTimeout(() => {
+              this.remoteRetryTimers.delete(cleanUid);
+              if (this.bridgeDeps === deps && this.channels.get(cleanUid)?.size) {
+                this.ensureRemoteListener(cleanUid);
+              }
+            }, delayMs);
+            timer.unref?.();
+            this.remoteRetryTimers.set(cleanUid, timer);
+          }
         },
       );
       this.remoteUnsubs.set(cleanUid, unsub);
@@ -180,6 +214,12 @@ class UserSyncEventHub {
   }
 
   private releaseRemoteListener(cleanUid: string): void {
+    const timer = this.remoteRetryTimers.get(cleanUid);
+    if (timer) {
+      clearTimeout(timer);
+      this.remoteRetryTimers.delete(cleanUid);
+    }
+    this.remoteRetryAttempts.delete(cleanUid);
     const unsub = this.remoteUnsubs.get(cleanUid);
     this.remoteQueues.delete(cleanUid);
     if (!unsub) return;

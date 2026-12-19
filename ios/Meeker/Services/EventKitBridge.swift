@@ -117,7 +117,8 @@ final class EventKitBridge: @unchecked Sendable {
                     event.endDate = max(end, event.isAllDay ? nextDay : start.addingTimeInterval(900))
 
                     try store.save(event, span: .thisEvent)
-                    continuation.resume(returning: event.eventIdentifier)
+                    let identifier = event.eventIdentifier ?? event.calendarItemIdentifier
+                    continuation.resume(returning: identifier)
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -235,21 +236,22 @@ final class EventKitBridge: @unchecked Sendable {
 
                 let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
                 let sorted = store.events(matching: predicate)
-                    .filter { Self.isVisible($0) }
-                    .sorted { $0.startDate < $1.startDate }
+                    .filter { Self.isVisible($0) && $0.startDate != nil && $0.endDate != nil }
+                    .sorted { ($0.startDate ?? .distantFuture) < ($1.startDate ?? .distantFuture) }
                     .prefix(120)
 
                 let rfc3339Formatter = ISO8601DateFormatter()
                 rfc3339Formatter.timeZone = TimeZone.current
                 rfc3339Formatter.formatOptions = [.withInternetDateTime]
 
-                let serialized: [[String: Any]] = sorted.map { ev in
+                let serialized: [[String: Any]] = sorted.compactMap { ev in
+                    guard let evStart = ev.startDate, let evEnd = ev.endDate else { return nil }
                     let startStr = ev.isAllDay
-                        ? DateFormatting.ymdString(ev.startDate)
-                        : rfc3339Formatter.string(from: ev.startDate)
+                        ? DateFormatting.ymdString(evStart)
+                        : rfc3339Formatter.string(from: evStart)
                     let endStr = ev.isAllDay
-                        ? DateFormatting.ymdString(ev.endDate)
-                        : rfc3339Formatter.string(from: ev.endDate)
+                        ? DateFormatting.ymdString(evEnd)
+                        : rfc3339Formatter.string(from: evEnd)
                     var dict: [String: Any] = [
                         "title": (ev.title ?? "Untitled Event").trimmingCharacters(in: .whitespacesAndNewlines),
                         "start": startStr,
@@ -356,37 +358,42 @@ final class EventKitBridge: @unchecked Sendable {
                     : store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: calendars.isEmpty ? nil : calendars)
 
                 store.fetchReminders(matching: predicate) { ekReminders in
-                    let rawItems = (ekReminders ?? []).map(Self.mapReminder)
-                    var openCounts: [String: Int] = [:]
-                    for item in rawItems where !item.isCompleted {
-                        openCounts[item.listId, default: 0] += 1
-                    }
-
-                    let lists: [AppleReminderList] = calendarMeta
-                        .map { meta in
-                            AppleReminderList(
-                                id: meta.id,
-                                title: meta.title,
-                                colorHex: meta.colorHex,
-                                isDefault: meta.isDefault,
-                                openCount: openCounts[meta.id] ?? 0
-                            )
-                        }
-                        .sorted { lhs, rhs in
-                            if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
-                            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+                    // Hop back onto `self.queue` before touching EKReminder/EKCalendar properties so reads
+                    // never race concurrent writes on the shared EKEventStore instance.
+                    nonisolated(unsafe) let transferred = ekReminders
+                    self.queue.async {
+                        let rawItems = (transferred ?? []).map(Self.mapReminder)
+                        var openCounts: [String: Int] = [:]
+                        for item in rawItems where !item.isCompleted {
+                            openCounts[item.listId, default: 0] += 1
                         }
 
-                    let sortedReminders = rawItems.sorted { lhs, rhs in
-                        if lhs.isCompleted != rhs.isCompleted { return !lhs.isCompleted }
-                        if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
-                        let da = lhs.dueDate ?? "9999-99-99"
-                        let db = rhs.dueDate ?? "9999-99-99"
-                        if da != db { return da < db }
-                        return lhs.updatedAt > rhs.updatedAt
-                    }
+                        let lists: [AppleReminderList] = calendarMeta
+                            .map { meta in
+                                AppleReminderList(
+                                    id: meta.id,
+                                    title: meta.title,
+                                    colorHex: meta.colorHex,
+                                    isDefault: meta.isDefault,
+                                    openCount: openCounts[meta.id] ?? 0
+                                )
+                            }
+                            .sorted { lhs, rhs in
+                                if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
+                                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+                            }
 
-                    continuation.resume(returning: (sortedReminders, lists))
+                        let sortedReminders = rawItems.sorted { lhs, rhs in
+                            if lhs.isCompleted != rhs.isCompleted { return !lhs.isCompleted }
+                            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                            let da = lhs.dueDate ?? "9999-99-99"
+                            let db = rhs.dueDate ?? "9999-99-99"
+                            if da != db { return da < db }
+                            return lhs.updatedAt > rhs.updatedAt
+                        }
+
+                        continuation.resume(returning: (sortedReminders, lists))
+                    }
                 }
             }
         }

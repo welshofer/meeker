@@ -1,5 +1,100 @@
 import Foundation
+import ImageIO
 import UIKit
+
+/// Thread-safe, byte-bounded `UIImage` cache with ImageIO downsampling and off-main-thread
+/// pixel decompression (`preparingForDisplay()`). Eliminates synchronous Base64/`UIImage(data:)`
+/// decoding inside SwiftUI `init`/`body` and bounds uncompressed bitmap memory against Jetsam kills.
+final class DecodedImageCache: @unchecked Sendable {
+    static let shared = DecodedImageCache()
+
+    private let cache = NSCache<NSString, UIImage>()
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
+        cache.name = "com.meeker.decoded.images"
+        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.countLimit = 64
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.removeAll()
+        }
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func cachedImage(forKey key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+    }
+
+    /// Synchronously decodes (and optionally downsamples) image bytes into a display-ready `UIImage`.
+    /// Call from background tasks (`Task.detached`) — never from SwiftUI `View.body`.
+    static func decodeAndPrepare(data: Data, maxPixelDimension: CGFloat? = nil) -> UIImage? {
+        guard !data.isEmpty else { return nil }
+        if let maxPx = maxPixelDimension, maxPx > 0 {
+            let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            if let src = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) {
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: Int(maxPx.rounded(.up)),
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+                    let img = UIImage(cgImage: cg)
+                    return img.preparingForDisplay() ?? img
+                }
+            }
+        }
+        guard let img = UIImage(data: data) else { return nil }
+        return img.preparingForDisplay() ?? img
+    }
+
+    func image(forKey key: String, data: Data, maxPixelDimension: CGFloat? = nil) async -> UIImage? {
+        if let existing = cachedImage(forKey: key) {
+            return existing
+        }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            Self.decodeAndPrepare(data: data, maxPixelDimension: maxPixelDimension)
+        }.value
+        if let decoded {
+            store(decoded, forKey: key)
+        }
+        return decoded
+    }
+
+    func image(forKey key: String, base64: String, maxPixelDimension: CGFloat? = nil) async -> UIImage? {
+        if let existing = cachedImage(forKey: key) {
+            return existing
+        }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else { return nil as UIImage? }
+            return Self.decodeAndPrepare(data: data, maxPixelDimension: maxPixelDimension)
+        }.value
+        if let decoded {
+            store(decoded, forKey: key)
+        }
+        return decoded
+    }
+
+    private func store(_ image: UIImage, forKey key: String) {
+        let pixelWidth = image.cgImage?.width ?? Int(image.size.width * image.scale)
+        let pixelHeight = image.cgImage?.height ?? Int(image.size.height * image.scale)
+        let cost = max(1, pixelWidth * pixelHeight * 4)
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+}
 
 /// Reusable thread-safe, memory-bounded `Data` cache backed by `NSCache`.
 /// Automatically evicts entries under cost/count limits and flushes immediately on
@@ -110,8 +205,10 @@ final class MeekerMediaCache {
             ("MeekerVideos", Self.maxVideoDiskBytes),
             ("MeekerInfographics", Self.maxInfographicDiskBytes),
             ("MeekerVideoThumbs", Self.maxVideoThumbDiskBytes),
-            ("MeekerAudio", Self.maxAudioDiskBytes),
+            ("MeekerFullAudio", Self.maxAudioDiskBytes),
+            ("MeekerAudioCache", 40 * 1024 * 1024),
             ("meeker-whitepapers", Self.maxWhitePaperDiskBytes),
+            ("meeker-exports", 60 * 1024 * 1024),
         ]
         for entry in knownCaches {
             let dir = cachesDir.appendingPathComponent(entry.folder, isDirectory: true)

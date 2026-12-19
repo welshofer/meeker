@@ -16,6 +16,14 @@ private struct WhitePaperFigureDataFingerprint: Equatable {
     }
 }
 
+/// Shared ephemeral WebKit store & fixed origin so all offline SVG charts reuse ONE warm
+/// WebContent XPC process instead of spawning a dedicated ~25-40 MB process per chart.
+@MainActor
+private enum SVGWebKitPool {
+    static let nonPersistentStore: WKWebsiteDataStore = .nonPersistent()
+    static let localBaseURL = URL(string: "https://svg.meeker.invalid/")!
+}
+
 /// Renders crisp vector SVG charts natively inside SwiftUI via a non-scrolling transparent WKWebView.
 struct SVGChartWebView: UIViewRepresentable {
     let svgMarkup: String
@@ -23,6 +31,7 @@ struct SVGChartWebView: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         var lastLoadedMarkup: String?
+        var lastHTML: String?
 
         func webView(
             _ webView: WKWebView,
@@ -30,11 +39,17 @@ struct SVGChartWebView: UIViewRepresentable {
         ) async -> WKNavigationActionPolicy {
             guard navigationAction.navigationType == .other,
                   navigationAction.targetFrame?.isMainFrame == true,
-                  let url = navigationAction.request.url,
-                  url.absoluteString.lowercased() == "about:blank" else {
+                  let url = navigationAction.request.url else {
                 return .cancel
             }
-            return .allow
+            let allowed = url.absoluteString.lowercased() == "about:blank" || url == SVGWebKitPool.localBaseURL
+            return allowed ? .allow : .cancel
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if let html = lastHTML {
+                webView.loadHTMLString(html, baseURL: SVGWebKitPool.localBaseURL)
+            }
         }
     }
 
@@ -45,7 +60,7 @@ struct SVGChartWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = false
-        config.websiteDataStore = .nonPersistent()
+        config.websiteDataStore = SVGWebKitPool.nonPersistentStore
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
@@ -74,7 +89,8 @@ struct SVGChartWebView: UIViewRepresentable {
         <body>\(safeSVG)</body>
         </html>
         """
-        webView.loadHTMLString(html, baseURL: nil)
+        context.coordinator.lastHTML = html
+        webView.loadHTMLString(html, baseURL: SVGWebKitPool.localBaseURL)
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
@@ -292,9 +308,11 @@ struct WhitePaperFigureView: View {
                 }
             } else {
                 decodedSVG = nil
-                let image = await Task.detached(priority: .userInitiated) {
-                    UIImage(data: data)
-                }.value
+                let image = await DecodedImageCache.shared.image(
+                    forKey: "wpfig::\(asset.id)::\(data.count)",
+                    data: data,
+                    maxPixelDimension: 1800
+                )
                 guard !Task.isCancelled else { return }
                 decodedImage = image
                 decodeFailed = (image == nil)
@@ -524,9 +542,11 @@ struct WhitePaperFigureLightboxSheet: View {
                     decodedSVG = String(data: data, encoding: .utf8)
                 } else {
                     decodedSVG = nil
-                    let image = await Task.detached(priority: .userInitiated) {
-                        UIImage(data: data)
-                    }.value
+                    let image = await DecodedImageCache.shared.image(
+                        forKey: "wpfigfull::\(asset.id)::\(data.count)",
+                        data: data,
+                        maxPixelDimension: 2600
+                    )
                     guard !Task.isCancelled else { return }
                     decodedImage = image
                 }

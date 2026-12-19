@@ -45,28 +45,30 @@ private final class LiveCameraFrameDelegate: NSObject, AVCaptureVideoDataOutputS
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastFrameUptime = now
 
-        // Rotate only the sampled frame on the serial output queue.
-        let ciImage = LiveCameraFrame.oriented(
-            CIImage(cvPixelBuffer: pixelBuffer),
-            rotationAngle: orientation.angle,
-            mirrored: orientation.mirrored
-        )
-        let extent = ciImage.extent
-        guard extent.width > 0, extent.height > 0 else { return }
+        autoreleasepool {
+            // Rotate only the sampled frame on the serial output queue.
+            let ciImage = LiveCameraFrame.oriented(
+                CIImage(cvPixelBuffer: pixelBuffer),
+                rotationAngle: orientation.angle,
+                mirrored: orientation.mirrored
+            )
+            let extent = ciImage.extent
+            guard extent.width > 0, extent.height > 0 else { return }
 
-        let longest = max(extent.width, extent.height)
-        let scaled: CIImage
-        if longest > maxDimension {
-            let scale = maxDimension / longest
-            scaled = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        } else {
-            scaled = ciImage
+            let longest = max(extent.width, extent.height)
+            let scaled: CIImage
+            if longest > maxDimension {
+                let scale = maxDimension / longest
+                scaled = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            } else {
+                scaled = ciImage
+            }
+
+            guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return }
+            let uiImage = UIImage(cgImage: cgImage)
+            guard let jpeg = uiImage.jpegData(compressionQuality: jpegQuality), !jpeg.isEmpty else { return }
+            onJPEGFrame(jpeg)
         }
-
-        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return }
-        let uiImage = UIImage(cgImage: cgImage)
-        guard let jpeg = uiImage.jpegData(compressionQuality: jpegQuality), !jpeg.isEmpty else { return }
-        onJPEGFrame(jpeg)
     }
 }
 
@@ -92,8 +94,17 @@ final class LiveCameraCaptureBridge {
     private static let sharedSessionQueue = DispatchQueue(label: "com.meeker.live.camera.session.shared")
     private let outputQueue = DispatchQueue(label: "com.meeker.live.camera.output", qos: .utility)
     private var frameDelegate: LiveCameraFrameDelegate?
-    private var notificationTokens: [NSObjectProtocol] = []
+    @ObservationIgnored nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
     private var startAttemptId = 0
+    private var runtimeErrorRetryCount = 0
+    private var lastRuntimeErrorAt: TimeInterval = 0
+    private static let maxConsecutiveRuntimeErrorRetries = 3
+
+    deinit {
+        for token in notificationTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
 
     private func sessionForCapture() -> AVCaptureSession {
         if let captureSession { return captureSession }
@@ -279,10 +290,21 @@ final class LiveCameraCaptureBridge {
             nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning else { return }
-                    // Recover cleanly from Duo fold/unfold camera hardware handoff glitches.
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - self.lastRuntimeErrorAt > 15 {
+                        self.runtimeErrorRetryCount = 0
+                    }
+                    self.lastRuntimeErrorAt = now
+                    self.runtimeErrorRetryCount += 1
                     self.stop()
+                    guard self.runtimeErrorRetryCount <= Self.maxConsecutiveRuntimeErrorRetries else {
+                        self.statusError = "Camera paused after repeated hardware errors — tap Camera to retry."
+                        return
+                    }
+                    // Recover cleanly from Duo fold/unfold camera hardware handoff glitches with exponential backoff.
+                    let delayMs = 250 * (1 << (self.runtimeErrorRetryCount - 1))
                     let attempt = self.startAttemptId
-                    try? await Task.sleep(for: .milliseconds(250))
+                    try? await Task.sleep(for: .milliseconds(delayMs))
                     guard self.startAttemptId == attempt else { return }
                     _ = await self.start()
                 }

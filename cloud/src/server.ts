@@ -230,7 +230,16 @@ app.use(cors({
     }
   },
 }));
-app.use(express.json({ limit: "26mb" }));
+const largeJsonParser = express.json({ limit: "26mb" });
+const standardJsonParser = express.json({ limit: "2mb" });
+const LARGE_JSON_PATH_RE = /^\/api\/(?:sources\/ingest|research\/reports\/[^/]+\/sources|transcribe-audio|meetings\/[^/]+\/chunk)$/;
+app.use((req, res, next) => {
+  if (LARGE_JSON_PATH_RE.test(req.path)) {
+    largeJsonParser(req, res, next);
+  } else {
+    standardJsonParser(req, res, next);
+  }
+});
 
 // Zero-dependency async native gzip response compression for JSON/HTML/text/SVG >= 1 KB (70–85% cellular bandwidth savings).
 app.use((req, res, next) => {
@@ -1006,9 +1015,13 @@ api.post("/live", aiRateLimit, asyncHandler(async (req, res) => {
   res.setHeader("Cache-Control", "no-cache");
   res.flushHeaders();
   let clientClosed = false;
-  req.on("close", () => { clientClosed = true; });
+  // On Node 22 after express.json() consumes the request body, `req` is already closed;
+  // listen on `res.once("close")` to reliably detect premature client disconnects.
+  res.once("close", () => {
+    if (!res.writableEnded) clientClosed = true;
+  });
   const send = (obj: unknown) => {
-    if (!clientClosed && !res.writableEnded) {
+    if (!clientClosed && !res.writableEnded && !res.destroyed) {
       res.write(JSON.stringify(obj) + "\n");
     }
   };
@@ -3685,7 +3698,7 @@ const CaptureRespondSchema = z.object({
   timeZone: z.string().max(64).optional(),
 }).strict();
 
-api.post("/capture/respond", asyncHandler(async (req, res) => {
+api.post("/capture/respond", aiRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(CaptureRespondSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -4541,28 +4554,92 @@ api.put("/preferences", asyncHandler(async (req, res) => {
   res.json({ preferences: updated, snapshot: await store.buildWidgetSnapshot(userId) });
 }));
 
+// Track active SSE streams with per-user concurrency caps, backpressure guards, and clean shutdown closing.
+const MAX_SSE_PER_USER = 6;
+const MAX_SSE_BUFFER_BYTES = 512 * 1024;
+const activeSseResponses = new Set<express.Response>();
+const activeSseByUser = new Map<string, Set<express.Response>>();
+
+function registerSseStream(
+  userId: string,
+  req: express.Request,
+  res: express.Response,
+  pingMs: number,
+  onCleanup: () => void,
+): { send: (payload: unknown) => void; close: () => void } | null {
+  let userSet = activeSseByUser.get(userId);
+  if (userSet && userSet.size >= MAX_SSE_PER_USER) {
+    res.status(429).json({ error: "Too many concurrent event streams for this account." });
+    return null;
+  }
+  if (!userSet) {
+    userSet = new Set();
+    activeSseByUser.set(userId, userSet);
+  }
+  userSet.add(res);
+  activeSseResponses.add(res);
+  req.setTimeout(0);
+
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(ping);
+    activeSseResponses.delete(res);
+    const set = activeSseByUser.get(userId);
+    if (set) {
+      set.delete(res);
+      if (set.size === 0) activeSseByUser.delete(userId);
+    }
+    try { onCleanup(); } catch {}
+    if (!res.writableEnded && !res.destroyed) {
+      try { res.end(); } catch {}
+    }
+  };
+
+  const safeWrite = (chunk: string) => {
+    if (closed || res.writableEnded || res.destroyed) {
+      close();
+      return;
+    }
+    if (res.writableLength > MAX_SSE_BUFFER_BYTES) {
+      console.warn(`[sse] Closing stalled SSE client for ${userId} (writableLength=${res.writableLength} B)`);
+      close();
+      try { res.destroy(); } catch {}
+      return;
+    }
+    try {
+      res.write(chunk);
+    } catch {
+      close();
+    }
+  };
+
+  const ping = setInterval(() => safeWrite(": ping\n\n"), pingMs);
+  ping.unref?.();
+  res.once("close", close);
+  res.once("error", close);
+  req.once("aborted", close);
+
+  return {
+    send: (payload: unknown) => safeWrite(`data: ${JSON.stringify(payload)}\n\n`),
+    close,
+  };
+}
+
 // Real-Time Multi-Device Sync Stream (per-user authenticated SSE)
 api.get("/events/stream", (req, res) => {
   const { userId } = getAuthContext(req);
+  let unsub: (() => void) | null = null;
+  const stream = registerSseStream(userId, req, res, 20_000, () => { unsub?.(); });
+  if (!stream) return;
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
   res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders();
-  const send = (payload: unknown) => {
-    if (!res.writableEnded) {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
-    }
-  };
-  send({ type: "connected", userId, timestamp: new Date().toISOString() });
-  const unsub = subscribeToUserSyncEvents(userId, event => send(event));
-  const ping = setInterval(() => {
-    if (!res.writableEnded) res.write(": ping\n\n");
-  }, 20_000);
-  req.on("close", () => {
-    clearInterval(ping);
-    unsub();
-  });
+  stream.send({ type: "connected", userId, timestamp: new Date().toISOString() });
+  unsub = subscribeToUserSyncEvents(userId, event => stream.send(event));
 });
 
 // ADK Observability Events (strictly scoped to the authenticated userId)
@@ -4585,15 +4662,16 @@ api.post("/adk/events/clear", (req, res) => {
 
 api.get("/adk/events/stream", (req, res) => {
   const { userId } = getAuthContext(req);
+  let unsub: (() => void) | null = null;
+  const stream = registerSseStream(userId, req, res, 15_000, () => { unsub?.(); });
+  if (!stream) return;
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders();
-  const send = (d: unknown) => { if (!res.writableEnded) res.write(`data: ${JSON.stringify(d)}\n\n`); };
-  send({ type: "init", events: getAdkEvents({ userId, limit: 50 }) });
-  const unsub = subscribeToAdkEvents(event => send({ type: "event", event }), { userId });
-  const ping = setInterval(() => { if (!res.writableEnded) res.write(": ping\n\n"); }, 15_000);
-  req.on("close", () => { clearInterval(ping); unsub(); });
+  stream.send({ type: "init", events: getAdkEvents({ userId, limit: 50 }) });
+  unsub = subscribeToAdkEvents(event => stream.send({ type: "event", event }), { userId });
 });
 
 app.use("/api", api);
@@ -4638,6 +4716,18 @@ process.on("unhandledRejection", (reason: unknown) => {
   );
 });
 
+process.on("uncaughtException", (err: Error) => {
+  console.error(
+    JSON.stringify({
+      severity: "CRITICAL",
+      service: "meeker-cloud",
+      message: `Uncaught exception: ${err.message}`,
+      ...(err.stack ? { stack: err.stack } : {}),
+    }),
+  );
+  gracefulShutdown("uncaughtException", 1);
+});
+
 const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(
     JSON.stringify({
@@ -4652,15 +4742,20 @@ const server = app.listen(PORT, "0.0.0.0", () => {
     }),
   );
 });
+// Match Google Frontend keep-alive (>60s) to prevent 502 races and disable Node's 300s requestTimeout
+// so long-lived SSE/WS connections stay alive cleanly up to Cloud Run's configured timeout.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+server.requestTimeout = 0;
 
 const liveWss = attachLiveCompanionWebSocket(server, store);
 
 let shuttingDown = false;
-const gracefulShutdown = (signal: string) => {
+const gracefulShutdown = (signal: string, exitCode = 0) => {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(JSON.stringify({ severity: "INFO", service: "meeker-cloud", message: `Received ${signal}, draining connections & interrupting active studio jobs...` }));
-  const forceExit = setTimeout(() => process.exit(0), 8_500);
+  const forceExit = setTimeout(() => process.exit(exitCode), 8_500);
   forceExit.unref();
   void (async () => {
     try {
@@ -4673,6 +4768,13 @@ const gracefulShutdown = (signal: string) => {
       detachFirestoreSyncBridge();
     } catch {}
     try {
+      for (const sseRes of Array.from(activeSseResponses)) {
+        try { sseRes.end(); } catch {}
+      }
+      activeSseResponses.clear();
+      activeSseByUser.clear();
+    } catch {}
+    try {
       for (const client of liveWss.clients) {
         client.close(1001, "Server shutting down");
       }
@@ -4680,9 +4782,9 @@ const gracefulShutdown = (signal: string) => {
     } catch {}
     server.close(() => {
       console.log(JSON.stringify({ severity: "INFO", service: "meeker-cloud", message: "HTTP server closed cleanly." }));
-      process.exit(0);
+      process.exit(exitCode);
     });
   })();
 };
-process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
-process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM", 0));
+process.on("SIGINT", () => gracefulShutdown("SIGINT", 0));

@@ -588,7 +588,7 @@ const ARTIFACT_SUMMARY_FIELDS = [
   "parallaxStoryError",
   "parallaxStoryVariants",
   "exportedParallaxStoryAt",
-  "userSources",
+  "userSourceCount",
   "fullAudioStatus",
   "fullAudioProgress",
   "fullAudioStage",
@@ -634,8 +634,15 @@ function projectReportArtifactSummary(
       projected[field] = raw[field];
     }
   }
+  const projectedUserSourceCount =
+    typeof projected.userSourceCount === "number"
+      ? projected.userSourceCount
+      : Array.isArray(raw.userSources)
+        ? raw.userSources.length
+        : undefined;
   const summary = {
     ...projected,
+    ...(projectedUserSourceCount !== undefined ? { userSourceCount: projectedUserSourceCount } : {}),
     id: String(projected.id || fallbackId),
     userId: String(projected.userId || fallbackUserId),
     actionItemId: String(projected.actionItemId || ""),
@@ -829,7 +836,12 @@ export class InMemoryStore implements DataStore {
     if ((report as unknown as Record<symbol, unknown>)[PROJECTED_REPORT_SUMMARY_MARKER] === true) {
       throw new Error(`Refusing to persist field-projected summary stub as full WhitePaperReport (${report.id}).`);
     }
-    const clean: WhitePaperReport = { ...report, updatedAt: new Date().toISOString() };
+    const userSourceCount = Array.isArray(report.userSources)
+      ? report.userSources.length
+      : typeof report.userSourceCount === "number"
+        ? report.userSourceCount
+        : 0;
+    const clean: WhitePaperReport = { ...report, userSourceCount, updatedAt: new Date().toISOString() };
     this.reports.set(this.sk(report.userId, report.id), clean);
     return clean;
   }
@@ -1321,8 +1333,9 @@ export function hydrateResearchArtifacts(
       if (primary.fullAudioFormat) patch.fullAudioFormat = primary.fullAudioFormat;
     }
 
-    if (primary?.userSources && primary.userSources.length > 0) {
-      patch.userSourceCount = primary.userSources.length;
+    const primaryUserSourceCount = primary?.userSources?.length ?? primary?.userSourceCount ?? 0;
+    if (primaryUserSourceCount > 0) {
+      patch.userSourceCount = primaryUserSourceCount;
     }
 
     if (Object.keys(patch).length === 0) return item;
@@ -1519,6 +1532,16 @@ export class FirestoreStore implements DataStore {
 
   async updateActionItem(userId: string, itemId: string, patch: Partial<ActionItemRecord>): Promise<ActionItemRecord | null> {
     const ref = this.userRef(userId).collection("actionItems").doc(safeSeg(itemId, "item"));
+    if (typeof this.db.runTransaction === "function") {
+      return this.db.runTransaction(async tx => {
+        const doc = await tx.get(ref);
+        if (!doc.exists) return null;
+        const cur = doc.data() as ActionItemRecord;
+        const next: ActionItemRecord = { ...cur, ...patch, id: cur.id, userId: cur.userId, updatedAt: new Date().toISOString() };
+        tx.set(ref, next);
+        return next;
+      });
+    }
     const doc = await ref.get();
     if (!doc.exists) return null;
     const cur = doc.data() as ActionItemRecord;
@@ -1575,11 +1598,31 @@ export class FirestoreStore implements DataStore {
     return this.userRef(userId).collection("researchReports").doc(safeSeg(reportId, "wp"));
   }
 
+  private async deleteDocRefsInBatches(
+    refs: FirebaseFirestore.DocumentReference[],
+    batchSize = 400,
+  ): Promise<void> {
+    for (let i = 0; i < refs.length; i += batchSize) {
+      const slice = refs.slice(i, i + batchSize);
+      const batch = this.db.batch();
+      for (const r of slice) batch.delete(r);
+      await batch.commit().catch(async () => {
+        // Fallback to individual deletes if a batch fails partially.
+        await Promise.all(slice.map(r => r.delete().catch(() => {})));
+      });
+    }
+  }
+
   async upsertWhitePaperReport(report: WhitePaperReport): Promise<WhitePaperReport> {
     if ((report as unknown as Record<symbol, unknown>)[PROJECTED_REPORT_SUMMARY_MARKER] === true) {
       throw new Error(`Refusing to persist field-projected summary stub as full WhitePaperReport (${report.id}).`);
     }
-    const clean: WhitePaperReport = { ...report, updatedAt: new Date().toISOString() };
+    const userSourceCount = Array.isArray(report.userSources)
+      ? report.userSources.length
+      : typeof report.userSourceCount === "number"
+        ? report.userSourceCount
+        : 0;
+    const clean: WhitePaperReport = { ...report, userSourceCount, updatedAt: new Date().toISOString() };
     await this.reportRef(report.userId, report.id).set(clean);
     return clean;
   }
@@ -1613,20 +1656,33 @@ export class FirestoreStore implements DataStore {
     await deleteSourceMemories(this, userId, reportId);
     const ref = this.reportRef(userId, reportId);
     const assetsSnap = await ref.collection("assets").get().catch(() => null);
+    const refsToDelete: FirebaseFirestore.DocumentReference[] = [];
+    const gcsDeletes: Array<Promise<unknown>> = [];
     if (assetsSnap) {
-      for (const assetDoc of assetsSnap.docs) {
-        const meta = assetDoc.data() as Record<string, any> | undefined;
-        if (meta?.storageBackend === "gcs" && meta.gcsBucket && meta.gcsPath) {
-          await admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath)).delete({ ignoreNotFound: true }).catch(() => {});
-        }
-        const chunksSnap = await assetDoc.ref.collection("chunks").get().catch(() => null);
+      const chunkSnaps = await Promise.all(
+        assetsSnap.docs.map(async assetDoc => {
+          const meta = assetDoc.data() as Record<string, any> | undefined;
+          if (meta?.storageBackend === "gcs" && meta.gcsBucket && meta.gcsPath) {
+            gcsDeletes.push(
+              admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath)).delete({ ignoreNotFound: true }).catch(() => {}),
+            );
+          }
+          const chunksSnap = await assetDoc.ref.collection("chunks").get().catch(() => null);
+          return { assetRef: assetDoc.ref, chunksSnap };
+        }),
+      );
+      for (const { assetRef, chunksSnap } of chunkSnaps) {
         if (chunksSnap) {
-          for (const c of chunksSnap.docs) await c.ref.delete().catch(() => {});
+          for (const c of chunksSnap.docs) refsToDelete.push(c.ref);
         }
-        await assetDoc.ref.delete().catch(() => {});
+        refsToDelete.push(assetRef);
       }
     }
-    await ref.delete().catch(() => {});
+    refsToDelete.push(ref);
+    await Promise.all([
+      gcsDeletes.length ? Promise.all(gcsDeletes) : Promise.resolve(),
+      this.deleteDocRefsInBatches(refsToDelete),
+    ]);
   }
 
   async saveWhitePaperAssetBlob(userId: string, reportId: string, blob: WhitePaperAssetBlob): Promise<void> {
@@ -1883,14 +1939,17 @@ export class FirestoreStore implements DataStore {
     const doc = await assetDocRef.get().catch(() => null);
     if (doc?.exists) {
       const meta = doc.data() as Record<string, any>;
-      if (meta.storageBackend === "gcs" && meta.gcsBucket && meta.gcsPath) {
-        await admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath)).delete({ ignoreNotFound: true }).catch(() => {});
-      }
+      const gcsDelete =
+        meta.storageBackend === "gcs" && meta.gcsBucket && meta.gcsPath
+          ? admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath)).delete({ ignoreNotFound: true }).catch(() => {})
+          : Promise.resolve();
       const chunksSnap = await assetDocRef.collection("chunks").get().catch(() => null);
+      const refsToDelete: FirebaseFirestore.DocumentReference[] = [];
       if (chunksSnap) {
-        for (const c of chunksSnap.docs) await c.ref.delete().catch(() => {});
+        for (const c of chunksSnap.docs) refsToDelete.push(c.ref);
       }
-      await assetDocRef.delete().catch(() => {});
+      refsToDelete.push(assetDocRef);
+      await Promise.all([gcsDelete, this.deleteDocRefsInBatches(refsToDelete)]);
     }
   }
 
@@ -2096,23 +2155,38 @@ export class FirestoreStore implements DataStore {
 
     const copyFlat = async (colName: "sessions" | "actionItems" | "memories"): Promise<number> => {
       const snap = await fromRef.collection(colName).get();
-      let copied = 0;
-      for (const doc of snap.docs) {
-        const targetRef = toRef.collection(colName).doc(doc.id);
-        const existing = await targetRef.get();
-        const srcData = { ...doc.data(), userId: toSafe } as Record<string, any>;
-        if (existing.exists) {
-          const exData = existing.data() as Record<string, any>;
-          // Monotonic dismissal: never let an anonymous non-dismissed copy resurrect a dismissed action.
-          if (colName === "actionItems" && exData?.status === "dismissed") continue;
-          const exTs = String(exData?.updatedAt || exData?.timestamp || "");
-          const srcTs = String(srcData?.updatedAt || srcData?.timestamp || "");
-          if (!(colName === "actionItems" && srcData?.status === "dismissed") && exTs >= srcTs) continue;
+      if (snap.empty) return 0;
+      const toWrite: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, any> }> = [];
+      // Prefetch existing target docs in parallel windows of 20 instead of serial N+1 round trips.
+      const readWindow = 20;
+      for (let i = 0; i < snap.docs.length; i += readWindow) {
+        const slice = snap.docs.slice(i, i + readWindow);
+        const existingSnaps = await Promise.all(slice.map(doc => toRef.collection(colName).doc(doc.id).get()));
+        for (let j = 0; j < slice.length; j++) {
+          const doc = slice[j];
+          const existing = existingSnaps[j];
+          const targetRef = toRef.collection(colName).doc(doc.id);
+          const srcData = { ...doc.data(), userId: toSafe } as Record<string, any>;
+          if (existing.exists) {
+            const exData = existing.data() as Record<string, any>;
+            // Monotonic dismissal: never let an anonymous non-dismissed copy resurrect a dismissed action.
+            if (colName === "actionItems" && exData?.status === "dismissed") continue;
+            const exTs = String(exData?.updatedAt || exData?.timestamp || "");
+            const srcTs = String(srcData?.updatedAt || srcData?.timestamp || "");
+            if (!(colName === "actionItems" && srcData?.status === "dismissed") && exTs >= srcTs) continue;
+          }
+          toWrite.push({ ref: targetRef, data: srcData });
         }
-        await targetRef.set(srcData);
-        copied++;
       }
-      return copied;
+      // Commit writes in WriteBatches of 150 (well below Firestore's 500-op and 10 MiB batch limits).
+      const writeBatchSize = 150;
+      for (let i = 0; i < toWrite.length; i += writeBatchSize) {
+        const slice = toWrite.slice(i, i + writeBatchSize);
+        const batch = this.db.batch();
+        for (const item of slice) batch.set(item.ref, item.data);
+        await batch.commit();
+      }
+      return toWrite.length;
     };
 
     out.sessionsMerged = await copyFlat("sessions");
@@ -2153,8 +2227,13 @@ export class FirestoreStore implements DataStore {
           }
           await targetAssetRef.set(assetData);
           const chunksSnap = await aDoc.ref.collection("chunks").get();
-          for (const cDoc of chunksSnap.docs) {
-            await targetAssetRef.collection("chunks").doc(cDoc.id).set(cDoc.data());
+          const chunkRanges = planChunkBatchRanges(chunksSnap.docs.length, 4);
+          for (const { start, end } of chunkRanges) {
+            await Promise.all(
+              chunksSnap.docs.slice(start, end).map(cDoc =>
+                targetAssetRef.collection("chunks").doc(cDoc.id).set(cDoc.data()),
+              ),
+            );
           }
           out.assetsMerged++;
         }

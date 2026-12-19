@@ -522,17 +522,121 @@ public enum MathMLRenderer {
         }
     }
 
+    private static let inlineCurrencyProseRegex = try? NSRegularExpression(pattern: #"^\d[\d,.]*\s+[a-z]{2,}"#)
+    private static let inlineBareNumberRegex = try? NSRegularExpression(pattern: #"^\d[\d,.]*$"#)
+    private static let inlineShortSymbolRegex = try? NSRegularExpression(pattern: #"^[A-Za-z]{1,2}$"#)
+    private static let mdHeadingRegex = try? NSRegularExpression(pattern: #"^(#{1,3})\s+"#)
+    private static let mdNumberedListRegex = try? NSRegularExpression(pattern: #"^\d+\.\s+"#)
+    private static let unicodeTextWrapperRegex = try? NSRegularExpression(pattern: #"\\(?:text|mathrm|mathbf|operatorname|mathit)\{([^{}]*)\}"#)
+    private static let unicodeFracRegex = try? NSRegularExpression(pattern: #"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}"#)
+    private static let unicodeSqrtSingleRegex = try? NSRegularExpression(pattern: #"\\sqrt\{([A-Za-z0-9])\}"#)
+    private static let unicodeSqrtGroupRegex = try? NSRegularExpression(pattern: #"\\sqrt\{([^{}]+)\}"#)
+    private static let unicodeMultiSpaceRegex = try? NSRegularExpression(pattern: #"\s{2,}"#)
+
+    private static let unicodeSymbolRules: [(NSRegularExpression, String)] = [
+        (#"\\iint(?![A-Za-z])"#, "∬"),
+        (#"\\iiint(?![A-Za-z])"#, "∭"),
+        (#"\\oint(?![A-Za-z])"#, "∮"),
+        (#"\\int(?![A-Za-z])"#, "∫"),
+        (#"\\sum(?![A-Za-z])"#, "∑"),
+        (#"\\prod(?![A-Za-z])"#, "∏"),
+        (#"\\infty(?![A-Za-z])"#, "∞"),
+        (#"\\pm(?![A-Za-z])"#, "±"),
+        (#"\\mp(?![A-Za-z])"#, "∓"),
+        (#"\\times(?![A-Za-z])"#, "×"),
+        (#"\\cdot(?![A-Za-z])"#, "·"),
+        (#"\\div(?![A-Za-z])"#, "÷"),
+        (#"\\neq(?![A-Za-z])|\\ne(?![A-Za-z])"#, "≠"),
+        (#"\\leq(?![A-Za-z])|\\le(?![A-Za-z])"#, "≤"),
+        (#"\\geq(?![A-Za-z])|\\ge(?![A-Za-z])"#, "≥"),
+        (#"\\approx(?![A-Za-z])"#, "≈"),
+        (#"\\equiv(?![A-Za-z])"#, "≡"),
+        (#"\\to(?![A-Za-z])|\\rightarrow(?![A-Za-z])"#, "→"),
+        (#"\\Rightarrow(?![A-Za-z])"#, "⇒"),
+        (#"\\leftarrow(?![A-Za-z])"#, "←"),
+        (#"\\leftrightarrow(?![A-Za-z])"#, "↔"),
+        (#"\\partial(?![A-Za-z])"#, "∂"),
+        (#"\\nabla(?![A-Za-z])"#, "∇"),
+        (#"\\pi(?![A-Za-z])"#, "π"),
+        (#"\\theta(?![A-Za-z])"#, "θ"),
+        (#"\\alpha(?![A-Za-z])"#, "α"),
+        (#"\\beta(?![A-Za-z])"#, "β"),
+        (#"\\gamma(?![A-Za-z])"#, "γ"),
+        (#"\\delta(?![A-Za-z])"#, "δ"),
+        (#"\\Delta(?![A-Za-z])"#, "Δ"),
+        (#"\\lambda(?![A-Za-z])"#, "λ"),
+        (#"\\mu(?![A-Za-z])"#, "μ"),
+        (#"\\sigma(?![A-Za-z])"#, "σ"),
+        (#"\\omega(?![A-Za-z])"#, "ω"),
+        (#"\\Omega(?![A-Za-z])"#, "Ω"),
+        (#"\\phi(?![A-Za-z])|\\varphi(?![A-Za-z])"#, "φ"),
+        (#"\\left(?![A-Za-z])|\\right(?![A-Za-z])"#, ""),
+        (#"\\qquad(?![A-Za-z])"#, "  "),
+        (#"\\quad(?![A-Za-z])"#, " "),
+        (#"\\,|\\;|\\:|\\!"#, " "),
+        (#"\\(sin|cos|tan|cot|sec|csc|log|ln|exp|lim|max|min|det|arcsin|arccos|arctan)(?![A-Za-z])"#, "$1"),
+    ].compactMap { pattern, repl in
+        (try? NSRegularExpression(pattern: pattern)).map { ($0, repl) }
+    }
+
+    private static let accessibleBackslashRules: [(NSRegularExpression, String)] = [
+        (#"\\iint\b"#, " double integral of "),
+        (#"\\iiint\b"#, " triple integral of "),
+        (#"\\oint\b"#, " contour integral of "),
+        (#"\\int\b"#, " integral of "),
+        (#"\\sum\b"#, " sum of "),
+        (#"\\prod\b"#, " product of "),
+        (#"\\lim\b"#, " limit "),
+        (#"\\infty\b"#, " infinity "),
+        (#"\\pm\b"#, " plus or minus "),
+        (#"\\mp\b"#, " minus or plus "),
+        (#"\\times\b"#, " times "),
+        (#"\\cdot\b"#, " times "),
+        (#"\\div\b"#, " divided by "),
+        (#"\\neq\b"#, " not equal to "),
+        (#"\\leq?\b"#, " less than or equal to "),
+        (#"\\geq?\b"#, " greater than or equal to "),
+        (#"\\approx\b"#, " approximately "),
+        (#"\\to\b|\\rightarrow\b"#, " approaches "),
+        (#"\\Rightarrow\b"#, " implies "),
+        (#"\\pi\b"#, " pi "),
+        (#"\\theta\b"#, " theta "),
+        (#"\\alpha\b"#, " alpha "),
+        (#"\\beta\b"#, " beta "),
+        (#"\\gamma\b"#, " gamma "),
+        (#"\\delta\b"#, " delta "),
+        (#"\\Delta\b"#, " Delta "),
+        (#"\\lambda\b"#, " lambda "),
+        (#"\\sigma\b"#, " sigma "),
+        (#"\\omega\b"#, " omega "),
+        (#"\\sqrt\b"#, " square root of "),
+        (#"\\frac\b|\\dfrac\b|\\tfrac\b"#, " fraction "),
+        (#"\\left|\\right"#, ""),
+        (#"\\,|\\;|\\:|\\!|\\quad|\\qquad"#, " "),
+        (#"\\([a-zA-Z]+)"#, " $1 "),
+    ].compactMap { pattern, repl in
+        (try? NSRegularExpression(pattern: pattern)).map { ($0, repl) }
+    }
+
+    private static let accessibleBracesRegex = try? NSRegularExpression(pattern: #"[{}]"#)
+    private static let accessibleWhitespaceRegex = try? NSRegularExpression(pattern: #"\s+"#)
+
+    private static func matchesRegex(_ rx: NSRegularExpression?, in text: String) -> Bool {
+        guard let rx else { return false }
+        return rx.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
     private static func looksLikeInlineMath(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, trimmed.count <= 240 else { return false }
         // Standard LaTeX rule: $ followed by space or ending with space is usually currency/prose.
         if raw.first == " " || raw.last == " " { return false }
         // Reject obvious multi-word currency prose such as "15 to buy lunch and "
-        if trimmed.range(of: #"^\d[\d,.]*\s+[a-z]{2,}"#, options: .regularExpression) != nil {
+        if matchesRegex(inlineCurrencyProseRegex, in: trimmed) {
             return false
         }
         // Reject bare numbers like "$15" or "$20.50" (unless negative/signed like "$-5$")
-        if trimmed.range(of: #"^\d[\d,.]*$"#, options: .regularExpression) != nil {
+        if matchesRegex(inlineBareNumberRegex, in: trimmed) {
             return false
         }
         if trimmed.contains("\\") || trimmed.contains("^") || trimmed.contains("_")
@@ -547,7 +651,7 @@ public enum MathMLRenderer {
             return true
         }
         // Single variable or short symbol like $x$, $y$, $C$, $dx$
-        if trimmed.range(of: #"^[A-Za-z]{1,2}$"#, options: .regularExpression) != nil {
+        if matchesRegex(inlineShortSymbolRegex, in: trimmed) {
             return true
         }
         return false
@@ -664,9 +768,17 @@ public enum MathMLRenderer {
     /// suitable for single-line previews, titles, search snippets, and plain-text / PDF summaries.
     /// Returns the original string unchanged when no renderable math is present.
     public static func prettyPlainText(for text: String) -> String {
-        guard containsRenderableMath(text) else { return text }
+        guard text.contains("$") || text.contains("\\(") || text.contains("\\[") else { return text }
+        let segments = splitInlineMath(text)
+        var hasMath = false
+        for seg in segments {
+            if case .inlineMath = seg { hasMath = true; break }
+            if case .blockMath = seg { hasMath = true; break }
+        }
+        guard hasMath else { return text }
         var out = ""
-        for seg in splitInlineMath(text) {
+        out.reserveCapacity(text.count)
+        for seg in segments {
             switch seg {
             case .text(let prose):
                 out += prose
@@ -682,76 +794,43 @@ public enum MathMLRenderer {
     /// Formats a standalone LaTeX math expression into compact, human-readable Unicode mathematical notation.
     public static func unicodeMath(for rawLatex: String) -> String {
         var s = stripOuterDelimiters(rawLatex)
-        // Unwrap \text{...}, \mathrm{...}, \mathbf{...}
-        s = replaceRegex(s, pattern: #"\\(?:text|mathrm|mathbf|operatorname|mathit)\{([^{}]*)\}"#, template: "$1")
-        // Simple fractions \frac{a}{b} -> (a)/(b) or a/b
-        for _ in 0..<3 {
-            let next = replaceSimpleFractions(s)
-            if next == s { break }
-            s = next
-        }
-        // Square roots \sqrt{x} -> √(x) or √x
-        s = replaceRegex(s, pattern: #"\\sqrt\{([A-Za-z0-9])\}"#, template: "√$1")
-        s = replaceRegex(s, pattern: #"\\sqrt\{([^{}]+)\}"#, template: "√($1)")
-        // Common symbols & functions (use `(?![A-Za-z])` instead of `\b` so `\int_{0}` and `\sum_{n=1}` match!)
-        let symbolMap: [(String, String)] = [
-            (#"\\iint(?![A-Za-z])"#, "∬"),
-            (#"\\iiint(?![A-Za-z])"#, "∭"),
-            (#"\\oint(?![A-Za-z])"#, "∮"),
-            (#"\\int(?![A-Za-z])"#, "∫"),
-            (#"\\sum(?![A-Za-z])"#, "∑"),
-            (#"\\prod(?![A-Za-z])"#, "∏"),
-            (#"\\infty(?![A-Za-z])"#, "∞"),
-            (#"\\pm(?![A-Za-z])"#, "±"),
-            (#"\\mp(?![A-Za-z])"#, "∓"),
-            (#"\\times(?![A-Za-z])"#, "×"),
-            (#"\\cdot(?![A-Za-z])"#, "·"),
-            (#"\\div(?![A-Za-z])"#, "÷"),
-            (#"\\neq(?![A-Za-z])|\\ne(?![A-Za-z])"#, "≠"),
-            (#"\\leq(?![A-Za-z])|\\le(?![A-Za-z])"#, "≤"),
-            (#"\\geq(?![A-Za-z])|\\ge(?![A-Za-z])"#, "≥"),
-            (#"\\approx(?![A-Za-z])"#, "≈"),
-            (#"\\equiv(?![A-Za-z])"#, "≡"),
-            (#"\\to(?![A-Za-z])|\\rightarrow(?![A-Za-z])"#, "→"),
-            (#"\\Rightarrow(?![A-Za-z])"#, "⇒"),
-            (#"\\leftarrow(?![A-Za-z])"#, "←"),
-            (#"\\leftrightarrow(?![A-Za-z])"#, "↔"),
-            (#"\\partial(?![A-Za-z])"#, "∂"),
-            (#"\\nabla(?![A-Za-z])"#, "∇"),
-            (#"\\pi(?![A-Za-z])"#, "π"),
-            (#"\\theta(?![A-Za-z])"#, "θ"),
-            (#"\\alpha(?![A-Za-z])"#, "α"),
-            (#"\\beta(?![A-Za-z])"#, "β"),
-            (#"\\gamma(?![A-Za-z])"#, "γ"),
-            (#"\\delta(?![A-Za-z])"#, "δ"),
-            (#"\\Delta(?![A-Za-z])"#, "Δ"),
-            (#"\\lambda(?![A-Za-z])"#, "λ"),
-            (#"\\mu(?![A-Za-z])"#, "μ"),
-            (#"\\sigma(?![A-Za-z])"#, "σ"),
-            (#"\\omega(?![A-Za-z])"#, "ω"),
-            (#"\\Omega(?![A-Za-z])"#, "Ω"),
-            (#"\\phi(?![A-Za-z])|\\varphi(?![A-Za-z])"#, "φ"),
-            (#"\\left(?![A-Za-z])|\\right(?![A-Za-z])"#, ""),
-            (#"\\qquad(?![A-Za-z])"#, "  "),
-            (#"\\quad(?![A-Za-z])"#, " "),
-            (#"\\,|\\;|\\:|\\!"#, " "),
-            (#"\\(sin|cos|tan|cot|sec|csc|log|ln|exp|lim|max|min|det|arcsin|arccos|arctan)(?![A-Za-z])"#, "$1"),
-        ]
-        for (pattern, repl) in symbolMap {
-            s = replaceRegex(s, pattern: pattern, template: repl)
+        if s.contains("\\") {
+            // Unwrap \text{...}, \mathrm{...}, \mathbf{...}
+            s = replaceCompiledRegex(s, regex: unicodeTextWrapperRegex, template: "$1")
+            // Simple fractions \frac{a}{b} -> (a)/(b) or a/b
+            if s.contains("frac") {
+                for _ in 0..<3 {
+                    let next = replaceSimpleFractions(s)
+                    if next == s { break }
+                    s = next
+                }
+            }
+            // Square roots \sqrt{x} -> √(x) or √x
+            if s.contains("\\sqrt") {
+                s = replaceCompiledRegex(s, regex: unicodeSqrtSingleRegex, template: "√$1")
+                s = replaceCompiledRegex(s, regex: unicodeSqrtGroupRegex, template: "√($1)")
+            }
+            if s.contains("\\") {
+                for (rx, repl) in unicodeSymbolRules {
+                    s = replaceCompiledRegex(s, regex: rx, template: repl)
+                    if !s.contains("\\") { break }
+                }
+            }
         }
         // Convert simple superscripts & subscripts (^{2}, ^2, _{0}, _0, ^{\infty}, ^{n}, etc.)
-        s = replaceUnicodeScripts(s)
+        if s.contains("^") || s.contains("_") {
+            s = replaceUnicodeScripts(s)
+        }
         // Clean remaining LaTeX grouping braces and spaces
         s = s.replacingOccurrences(of: "{", with: "")
             .replacingOccurrences(of: "}", with: "")
             .replacingOccurrences(of: " - ", with: " − ")
-        s = replaceRegex(s, pattern: #"\s{2,}"#, template: " ")
+        s = replaceCompiledRegex(s, regex: unicodeMultiSpaceRegex, template: " ")
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func replaceRegex(_ input: String, pattern: String, template: String) -> String {
-        guard let rx = try? NSRegularExpression(pattern: pattern) else { return input }
+    private static func replaceCompiledRegex(_ input: String, regex: NSRegularExpression?, template: String) -> String {
+        guard let rx = regex else { return input }
         return rx.stringByReplacingMatches(
             in: input,
             range: NSRange(location: 0, length: (input as NSString).length),
@@ -760,7 +839,7 @@ public enum MathMLRenderer {
     }
 
     private static func replaceSimpleFractions(_ input: String) -> String {
-        guard let rx = try? NSRegularExpression(pattern: #"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}"#) else { return input }
+        guard let rx = unicodeFracRegex else { return input }
         let ns = input as NSString
         let matches = rx.matches(in: input, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return input }
@@ -904,7 +983,10 @@ public enum MathMLRenderer {
             }
 
             // Headings (#, ##, ###)
-            if let headingRange = trimmed.range(of: #"^(#{1,3})\s+"#, options: .regularExpression) {
+            if trimmed.hasPrefix("#"),
+               let rx = mdHeadingRegex,
+               let match = rx.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)),
+               let headingRange = Range(match.range, in: trimmed) {
                 let hashes = trimmed[headingRange].trimmingCharacters(in: .whitespaces)
                 let title = String(trimmed[headingRange.upperBound...]).trimmingCharacters(in: .whitespaces)
                 if !title.isEmpty {
@@ -921,7 +1003,10 @@ public enum MathMLRenderer {
                 i += 1
                 continue
             }
-            if let numRange = trimmed.range(of: #"^\d+\.\s+"#, options: .regularExpression) {
+            if trimmed.first?.isNumber == true,
+               let rx = mdNumberedListRegex,
+               let match = rx.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)),
+               let numRange = Range(match.range, in: trimmed) {
                 let num = String(trimmed[numRange]).trimmingCharacters(in: .whitespaces)
                 blocks.append(.listItem(indent: indent, marker: num, text: String(trimmed[numRange.upperBound...])))
                 i += 1
@@ -1307,56 +1392,115 @@ public enum MathMLRenderer {
         return max(30, fontSizePt * 1.65)
     }
 
+    /// Builds a single self-contained, zero-JS HTML document rendering all derivation steps of a
+    /// `LiveMathExpression` inside one `WKWebView` instead of spawning `N` WebViews per card.
+    public static func buildStepsHTML(
+        _ steps: [LiveMathStep],
+        isDark: Bool,
+        fontSizePt: Double = 16
+    ) -> String {
+        let ink = isDark ? "#F5F2EE" : "#181512"
+        let secondary = isDark ? "rgba(245,242,238,0.68)" : "rgba(24,21,18,0.62)"
+        let accent = "#D97706"
+        let clampedFont = max(13, min(22, fontSizePt))
+
+        var rowsHTML = ""
+        for (idx, step) in steps.enumerated() {
+            let explanation = step.explanation.trimmingCharacters(in: .whitespacesAndNewlines)
+            let latex = step.latex.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawMathML = step.mathML?.trimmingCharacters(in: .whitespacesAndNewlines)
+            rowsHTML += #"<div class="math-step">"#
+            if !explanation.isEmpty {
+                rowsHTML += #"<div class="step-expl"><span class="step-num">\#(idx + 1).</span><span>\#(formatSafeInlineMarkdown(explanation))</span></div>"#
+            }
+            if !latex.isEmpty || !(rawMathML?.isEmpty ?? true) {
+                let mathBlock: String
+                if let rawMathML, !rawMathML.isEmpty,
+                   let sanitized = sanitizeMathML(rawMathML, displayMode: true) {
+                    mathBlock = sanitized
+                } else {
+                    mathBlock = latexToMathML(latex, displayMode: true)
+                }
+                rowsHTML += #"<div class="step-math">\#(mathBlock)</div>"#
+            }
+            rowsHTML += "</div>"
+        }
+
+        return """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
+          <style>
+            :root { color-scheme: \(isDark ? "dark" : "light"); }
+            * { box-sizing: border-box; }
+            html, body {
+              margin: 0;
+              padding: 0;
+              background: transparent;
+              color: \(ink);
+              font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+              -webkit-text-size-adjust: 100%;
+            }
+            .math-doc {
+              display: flex;
+              flex-direction: column;
+              gap: 6px;
+              padding: 1px 0;
+            }
+            .math-step {
+              display: flex;
+              flex-direction: column;
+              gap: 2px;
+            }
+            .step-expl {
+              display: flex;
+              align-items: baseline;
+              gap: 5px;
+              font-size: 12px;
+              line-height: 1.35;
+              color: \(secondary);
+            }
+            .step-num {
+              font-weight: 700;
+              color: \(accent);
+              flex-shrink: 0;
+            }
+            .step-math {
+              padding-left: 14px;
+              overflow-x: auto;
+              padding-top: 1px;
+              padding-bottom: 1px;
+            }
+            math {
+              font-family: math, "STIX Two Math", "Cambria Math", "Apple Symbols", "Times New Roman", serif;
+              font-size: \(String(format: "%.1f", clampedFont))px;
+              color: \(ink);
+            }
+          </style>
+        </head>
+        <body>
+          <div class="math-doc">\(rowsHTML)</div>
+        </body>
+        </html>
+        """
+    }
+
     /// Produces a readable VoiceOver / plain-text summary for a LaTeX expression.
     public static func accessibleSummary(for latex: String) -> String {
         var text = stripOuterDelimiters(latex)
-        let replacements: [(String, String)] = [
-            (#"\\iint\b"#, " double integral of "),
-            (#"\\iiint\b"#, " triple integral of "),
-            (#"\\oint\b"#, " contour integral of "),
-            (#"\\int\b"#, " integral of "),
-            (#"\\sum\b"#, " sum of "),
-            (#"\\prod\b"#, " product of "),
-            (#"\\lim\b"#, " limit "),
-            (#"\\infty\b"#, " infinity "),
-            (#"\\pm\b"#, " plus or minus "),
-            (#"\\mp\b"#, " minus or plus "),
-            (#"\\times\b"#, " times "),
-            (#"\\cdot\b"#, " times "),
-            (#"\\div\b"#, " divided by "),
-            (#"\\neq\b"#, " not equal to "),
-            (#"\\leq?\b"#, " less than or equal to "),
-            (#"\\geq?\b"#, " greater than or equal to "),
-            (#"\\approx\b"#, " approximately "),
-            (#"\\to\b|\\rightarrow\b"#, " approaches "),
-            (#"\\Rightarrow\b"#, " implies "),
-            (#"\\pi\b"#, " pi "),
-            (#"\\theta\b"#, " theta "),
-            (#"\\alpha\b"#, " alpha "),
-            (#"\\beta\b"#, " beta "),
-            (#"\\gamma\b"#, " gamma "),
-            (#"\\delta\b"#, " delta "),
-            (#"\\Delta\b"#, " Delta "),
-            (#"\\lambda\b"#, " lambda "),
-            (#"\\sigma\b"#, " sigma "),
-            (#"\\omega\b"#, " omega "),
-            (#"\\sqrt\b"#, " square root of "),
-            (#"\\frac\b|\\dfrac\b|\\tfrac\b"#, " fraction "),
-            (#"\\left|\\right"#, ""),
-            (#"\\,|\\;|\\:|\\!|\\quad|\\qquad"#, " "),
-            (#"\\([a-zA-Z]+)"#, " $1 "),
-            (#"[{}]"#, " "),
-            (#"\s+"#, " "),
-        ]
-        for (pattern, repl) in replacements {
-            if let rx = try? NSRegularExpression(pattern: pattern) {
-                text = rx.stringByReplacingMatches(
-                    in: text,
-                    range: NSRange(location: 0, length: (text as NSString).length),
-                    withTemplate: repl
-                )
+        if text.contains("\\") {
+            for (rx, repl) in accessibleBackslashRules {
+                text = replaceCompiledRegex(text, regex: rx, template: repl)
+                if !text.contains("\\") { break }
             }
         }
+        if text.contains("{") || text.contains("}") {
+            text = replaceCompiledRegex(text, regex: accessibleBracesRegex, template: " ")
+        }
+        text = replaceCompiledRegex(text, regex: accessibleWhitespaceRegex, template: " ")
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

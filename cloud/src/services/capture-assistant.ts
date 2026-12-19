@@ -150,7 +150,7 @@ async function defaultPlanVisualPrompt(opts: {
   lastMath?: SessionMathExpression | null;
   projectContext?: string;
 }): Promise<{ title: string; prompt: string; mode: LiveImageMode; aspectRatio: "1:1" | "4:3" | "3:4" | "16:9"; caption?: string }> {
-  const ai = createGenAIClient();
+  const ai = createGenAIClient(45_000);
   const context = buildContextSummary(opts.history, opts.lastMath, opts.projectContext);
   const promptText = [
     "You are Meeker's visual & mathematical graphing planner.",
@@ -210,7 +210,7 @@ async function defaultGenerateChatReply(opts: {
   lastMath?: SessionMathExpression | null;
   projectContext?: string;
 }): Promise<string> {
-  const ai = createGenAIClient();
+  const ai = createGenAIClient(45_000);
   const context = buildContextSummary(opts.history, opts.lastMath, opts.projectContext);
   const instruction = [
     "You are Meeker, a fast, sharp, genuinely helpful personal assistant inside an iOS chat.",
@@ -254,15 +254,18 @@ export async function runCaptureAssistant(
     const ext = image.mimeType.includes("png") ? "png" : image.mimeType.includes("webp") ? "webp" : "jpg";
     if (!deps.store || !input.sessionId?.trim() || !image.imageBase64) return undefined;
     const buf = Buffer.from(image.imageBase64, "base64");
-    if (buf.length > 0 && buf.length <= 12 * 1024 * 1024) {
+    if (buf.length === 0 || buf.length > 12 * 1024 * 1024) return undefined;
+    try {
       await deps.store.saveWhitePaperAssetBlob(input.userId, input.sessionId.trim(), {
         assetId,
         fileName: `${assetId}.${ext}`,
         mimeType: image.mimeType || "image/jpeg",
         data: buf,
-      }).catch(err => {
-        console.warn("[capture-assistant] Failed to persist visual blob:", err instanceof Error ? err.message : String(err));
       });
+    } catch (err) {
+      console.warn("[capture-assistant] Failed to persist visual blob:", err instanceof Error ? err.message : String(err));
+      // Do not return dangling assetId metadata when the blob failed to persist.
+      return undefined;
     }
     return {
       id: image.id,

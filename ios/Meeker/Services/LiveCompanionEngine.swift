@@ -44,6 +44,7 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
     private var converterInputSampleRate: Double = 0
     private var converterInputChannels: AVAudioChannelCount = 0
     private var pendingPCM = Data()
+    private var pendingSilenceBytes: Int = 0
     private var muted = false
     private var assistantSpeaking = false
     private var echoHoldUntilUptime: TimeInterval = 0
@@ -85,6 +86,7 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
         muted = isMuted
         if isMuted {
             pendingPCM.removeAll(keepingCapacity: true)
+            pendingSilenceBytes = 0
         }
         lock.unlock()
     }
@@ -94,6 +96,7 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
         isSpeakerphoneRoute = isSpeakerphone
         if !isSpeakerphone {
             echoHoldUntilUptime = 0
+            pendingSilenceBytes = 0
         }
         lock.unlock()
     }
@@ -107,10 +110,12 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
             // Hard-lock speakerphone mic while Meeker is speaking & drop any pre-echo buffered frames.
             if !wasSpeaking && isSpeakerphoneRoute {
                 pendingPCM.removeAll(keepingCapacity: true)
+                pendingSilenceBytes = 0
             }
         } else if immediateRelease {
             echoHoldUntilUptime = 0
             pendingPCM.removeAll(keepingCapacity: true)
+            pendingSilenceBytes = 0
         } else if wasSpeaking {
             // Hold pure silence through the acoustic reverberation tail after the final syllable plays.
             echoHoldUntilUptime = now + Self.speakerEchoTailSeconds
@@ -122,10 +127,40 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
     func process(buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0 else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        let inputRate = max(1.0, buffer.format.sampleRate)
+        let ratio = targetFormat.sampleRate / inputRate
+        let targetBytesForBuffer = max(2, Int((Double(buffer.frameLength) * ratio).rounded()) * 2)
 
         lock.lock()
         let isMuted = muted
         let inEchoGuard = isSpeakerphoneRoute && (assistantSpeaking || now < echoHoldUntilUptime)
+        if isMuted {
+            let shouldEmit = (now - lastMeterUptime) >= Self.meterInterval
+            if shouldEmit { lastMeterUptime = now }
+            lock.unlock()
+            if shouldEmit { onMicLevel(0) }
+            return
+        }
+        if inEchoGuard {
+            pendingPCM.removeAll(keepingCapacity: true)
+            // Pace digital silence at exact 1x real-time (100ms per 3,200 bytes) instead of emitting
+            // a full 100ms chunk on every ~21ms CoreAudio callback, and skip resampling/RMS entirely.
+            pendingSilenceBytes += targetBytesForBuffer
+            var silentCount = 0
+            while pendingSilenceBytes >= Self.chunkByteSize {
+                pendingSilenceBytes -= Self.chunkByteSize
+                silentCount += 1
+            }
+            let shouldEmit = (now - lastMeterUptime) >= Self.meterInterval
+            if shouldEmit { lastMeterUptime = now }
+            lock.unlock()
+            if shouldEmit { onMicLevel(0) }
+            for _ in 0..<silentCount {
+                onPCMChunk(Self.silentChunk)
+            }
+            return
+        }
+        pendingSilenceBytes = 0
         if converter == nil
             || converterInputSampleRate != buffer.format.sampleRate
             || converterInputChannels != buffer.format.channelCount {
@@ -136,13 +171,8 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
         let conv = converter
         lock.unlock()
 
-        if isMuted {
-            emitMeterIfDue(0)
-            return
-        }
         guard let conv else { return }
 
-        let ratio = targetFormat.sampleRate / max(1, buffer.format.sampleRate)
         let estimatedFrames = AVAudioFrameCount(max(64, ceil(Double(buffer.frameLength) * ratio) + 32))
         guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: estimatedFrames) else { return }
 
@@ -160,21 +190,27 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
         guard status != .error, convError == nil, outBuffer.frameLength > 0,
               let int16Ptr = outBuffer.int16ChannelData else { return }
 
-        let byteCount = Int(outBuffer.frameLength) * 2
-        let chunk = Data(bytes: int16Ptr[0], count: byteCount)
-        let level = PCM16AudioCodec.rmsLevel(pcm16: chunk)
+        let sampleCount = Int(outBuffer.frameLength)
+        let byteCount = sampleCount * 2
+        let samples = int16Ptr[0]
+        let chunk = Data(bytes: samples, count: byteCount)
 
         var framesToEmit: [Data] = []
+        var shouldEmitMeter = false
+        var hardLockedNow = false
 
         lock.lock()
         // Re-check echo guard inside lock right before emitting so any concurrent setAssistantSpeaking(true)
         // takes effect immediately without leaking a single speaker frame.
-        let hardLocked = isSpeakerphoneRoute && (assistantSpeaking || ProcessInfo.processInfo.systemUptime < echoHoldUntilUptime)
-        if hardLocked {
+        let postNow = ProcessInfo.processInfo.systemUptime
+        hardLockedNow = isSpeakerphoneRoute && (assistantSpeaking || postNow < echoHoldUntilUptime)
+        if hardLockedNow {
             pendingPCM.removeAll(keepingCapacity: true)
-            // Feed clean digital silence upstream on speakerphone while Meeker talks — ZERO chance of self-echo!
-            // (User can interrupt immediately by tapping the orb; on AirPods/headphones full-duplex stays wide open.)
-            framesToEmit.append(Self.silentChunk)
+            pendingSilenceBytes += byteCount
+            while pendingSilenceBytes >= Self.chunkByteSize {
+                pendingSilenceBytes -= Self.chunkByteSize
+                framesToEmit.append(Self.silentChunk)
+            }
         } else {
             pendingPCM.append(chunk)
             while pendingPCM.count >= Self.chunkByteSize {
@@ -183,23 +219,30 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
                 framesToEmit.append(frame)
             }
         }
+        if (postNow - lastMeterUptime) >= Self.meterInterval {
+            lastMeterUptime = postNow
+            shouldEmitMeter = true
+        }
         lock.unlock()
 
-        emitMeterIfDue(inEchoGuard || hardLocked ? 0 : level)
+        if shouldEmitMeter {
+            if hardLockedNow {
+                onMicLevel(0)
+            } else {
+                // Compute RMS directly from Int16 buffer without allocating a temporary [Float].
+                var sumSquares: Double = 0
+                let invMax = 1.0 / 32_768.0
+                for i in 0..<sampleCount {
+                    let s = Double(samples[i]) * invMax
+                    sumSquares += s * s
+                }
+                let rms = sqrt(sumSquares / Double(max(1, sampleCount)))
+                onMicLevel(min(1.0, max(0.0, rms * 3.6)))
+            }
+        }
 
         for frame in framesToEmit {
             onPCMChunk(frame)
-        }
-    }
-
-    private func emitMeterIfDue(_ level: Double) {
-        let now = ProcessInfo.processInfo.systemUptime
-        lock.lock()
-        let shouldEmit = (now - lastMeterUptime) >= Self.meterInterval
-        if shouldEmit { lastMeterUptime = now }
-        lock.unlock()
-        if shouldEmit {
-            onMicLevel(level)
         }
     }
 }
@@ -244,36 +287,44 @@ final class LiveCompanionEngine {
     var onDeviceToolRequest: (@MainActor (String, [String: Any]) async -> [String: Any])?
 
     private static let reconnectBackoffMs: [Int] = [600, 1_400, 3_000, 5_500]
+    private static let maxInFlightAudioSends = 8
+    private static let maxInFlightVideoSends = 2
+    private static let maxScheduledPlaybackBuffers = 64
+    private static let assistantMeterInterval: TimeInterval = 0.065
 
-    private var wsSession: URLSession?
-    private var wsTask: URLSessionWebSocketTask?
-    private var receiveLoopTask: Task<Void, Never>?
-    private var pingLoopTask: Task<Void, Never>?
-    private var waitingForSave = false
+    @ObservationIgnored private var wsSession: URLSession?
+    @ObservationIgnored private var wsTask: URLSessionWebSocketTask?
+    @ObservationIgnored private var receiveLoopTask: Task<Void, Never>?
+    @ObservationIgnored private var pingLoopTask: Task<Void, Never>?
+    @ObservationIgnored private var waitingForSave = false
     /// Retains self while waiting for the server's final `session_saved` archive response
     /// after `LiveCompanionSheet` dismisses, then clears in `tearDownInternal`.
-    private var pendingSaveRetainer: LiveCompanionEngine?
-    private var connectionGeneration = 0
-    private var consecutiveReconnectAttempts = 0
-    private var consecutivePingFailures = 0
-    private var unansweredPingCount = 0
-    private var audioEngine: AVAudioEngine?
-    private var playerNode: AVAudioPlayerNode?
-    private var playbackFormat: AVAudioFormat?
-    private var tapBridge: LiveMicAudioTapBridge?
-    private var routeObserver: NSObjectProtocol?
-    private var interruptionObserver: NSObjectProtocol?
-    private var configChangeObserver: NSObjectProtocol?
-    private var configChangeDebounceTask: Task<Void, Never>?
-    private var isAudioInterrupted = false
-    private var ownsActiveAudioSession = false
+    @ObservationIgnored private var pendingSaveRetainer: LiveCompanionEngine?
+    @ObservationIgnored private var connectionGeneration = 0
+    @ObservationIgnored private var consecutiveReconnectAttempts = 0
+    @ObservationIgnored private var consecutivePingFailures = 0
+    @ObservationIgnored private var unansweredPingCount = 0
+    @ObservationIgnored private var inFlightAudioSends = 0
+    @ObservationIgnored private var inFlightVideoSends = 0
+    @ObservationIgnored private var expectingGoAwayReconnect = false
+    @ObservationIgnored private var lastAssistantMeterUptime: TimeInterval = 0
+    @ObservationIgnored private var audioEngine: AVAudioEngine?
+    @ObservationIgnored private var playerNode: AVAudioPlayerNode?
+    @ObservationIgnored private var playbackFormat: AVAudioFormat?
+    @ObservationIgnored private var tapBridge: LiveMicAudioTapBridge?
+    @ObservationIgnored private var routeObserver: NSObjectProtocol?
+    @ObservationIgnored private var interruptionObserver: NSObjectProtocol?
+    @ObservationIgnored private var configChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private var configChangeDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var isAudioInterrupted = false
+    @ObservationIgnored private var ownsActiveAudioSession = false
     private static var activeAudioEngineCount = 0
-    private var scheduledPlaybackBuffers = 0
-    private var playbackGeneration = 0
-    private var serverTurnInFlight = false
-    private var turnDrainWatchdogTask: Task<Void, Never>?
-    private var suppressAudioUntilUptime: TimeInterval = 0
-    private var activeAssistantTextTurnId: UUID?
+    @ObservationIgnored private var scheduledPlaybackBuffers = 0
+    @ObservationIgnored private var playbackGeneration = 0
+    @ObservationIgnored private var serverTurnInFlight = false
+    @ObservationIgnored private var turnDrainWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var suppressAudioUntilUptime: TimeInterval = 0
+    @ObservationIgnored private var activeAssistantTextTurnId: UUID?
 
     func start(
         requestProvider: @escaping @MainActor (Bool) async throws -> URLRequest,
@@ -385,6 +436,9 @@ final class LiveCompanionEngine {
         wsSession = nil
         consecutivePingFailures = 0
         unansweredPingCount = 0
+        inFlightAudioSends = 0
+        inFlightVideoSends = 0
+        expectingGoAwayReconnect = false
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldUsePipelining = false
@@ -412,11 +466,11 @@ final class LiveCompanionEngine {
         pingLoopTask?.cancel()
         pingLoopTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(20))
+                try? await Task.sleep(for: .seconds(12))
                 guard !Task.isCancelled, let self, self.connectionGeneration == gen, self.wsTask === task else { return }
                 guard self.state == .connected else { continue }
 
-                // If two consecutive keepalive pings went completely unanswered (half-open cellular blackhole),
+                // If two consecutive keepalive pings went completely unanswered (~24s half-open cellular blackhole),
                 // cancel the stale socket so runReceiveLoop triggers an immediate clean reconnect.
                 if self.unansweredPingCount >= 2 {
                     self.unansweredPingCount = 0
@@ -495,12 +549,32 @@ final class LiveCompanionEngine {
     }
 
     func sendVideoFrame(_ jpegData: Data) {
-        guard state == .connected, cameraEnabled, !jpegData.isEmpty else { return }
-        sendJSON([
-            "type": "video",
-            "mimeType": "image/jpeg",
-            "data": jpegData.base64EncodedString(),
-        ])
+        guard state == .connected, cameraEnabled, !jpegData.isEmpty, let task = wsTask else { return }
+        guard inFlightVideoSends < Self.maxInFlightVideoSends else { return }
+        inFlightVideoSends += 1
+        let gen = connectionGeneration
+        Task.detached(priority: .utility) { [weak self] in
+            let payload: [String: Any] = [
+                "type": "video",
+                "mimeType": "image/jpeg",
+                "data": jpegData.base64EncodedString(),
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let text = String(data: data, encoding: .utf8) else {
+                await MainActor.run {
+                    if let self, self.connectionGeneration == gen {
+                        self.inFlightVideoSends = max(0, self.inFlightVideoSends - 1)
+                    }
+                }
+                return
+            }
+            task.send(.string(text)) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGeneration == gen else { return }
+                    self.inFlightVideoSends = max(0, self.inFlightVideoSends - 1)
+                }
+            }
+        }
     }
 
     func setCameraEnabled(_ enabled: Bool) {
@@ -555,6 +629,10 @@ final class LiveCompanionEngine {
         try? session.setPreferredSampleRate(48_000)
         try? session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true, options: .notifyOthersOnDeactivation)
+        if !ownsActiveAudioSession {
+            ownsActiveAudioSession = true
+            Self.activeAudioEngineCount += 1
+        }
 
         let speakerRoute = Self.detectSpeakerphoneRoute(session)
         self.isSpeakerphoneRoute = speakerRoute
@@ -594,6 +672,7 @@ final class LiveCompanionEngine {
 
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            stopAudioPipeline()
             throw NSError(
                 domain: "MeekerLiveAudio",
                 code: 1,
@@ -620,17 +699,21 @@ final class LiveCompanionEngine {
 
         Self.installTapOffMain(on: inputNode, bridge: bridge)
 
-        engine.prepare()
-        try engine.start()
-        player.play()
+        do {
+            engine.prepare()
+            try engine.start()
+            player.play()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            engine.stop()
+            self.tapBridge = nil
+            stopAudioPipeline()
+            throw error
+        }
 
         self.audioEngine = engine
         self.playerNode = player
         self.playbackFormat = outFormat
-        if !ownsActiveAudioSession {
-            ownsActiveAudioSession = true
-            Self.activeAudioEngineCount += 1
-        }
 
         // Track AirPods / headphone / speakerphone route changes dynamically during the live call.
         routeObserver = NotificationCenter.default.addObserver(
@@ -675,14 +758,23 @@ final class LiveCompanionEngine {
                     self.audioEngine?.pause()
                     self.activeToolLabel = "Paused for audio interruption"
                 case .ended:
-                    self.isAudioInterrupted = false
                     let shouldResume = rawOpts.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? true
-                    guard shouldResume, self.state.isActive else { return }
+                    guard shouldResume, self.state.isActive else {
+                        // Keep `isAudioInterrupted = true` while engine remains paused so incoming WS audio
+                        // never calls `player.play()` on a stopped AVAudioEngine (`SIGABRT`).
+                        if self.state.isActive {
+                            self.activeToolLabel = "Audio paused — tap Mute/Unmute to resume"
+                        }
+                        return
+                    }
+                    self.isAudioInterrupted = false
                     do {
                         try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
                         if let engine = self.audioEngine {
                             try engine.start()
-                            self.playerNode?.play()
+                            if engine.isRunning {
+                                self.playerNode?.play()
+                            }
                         } else {
                             try self.startAudioPipeline()
                         }
@@ -696,6 +788,7 @@ final class LiveCompanionEngine {
                                 self.activeToolLabel = nil
                             }
                         } catch {
+                            self.isAudioInterrupted = true
                             self.activeToolLabel = "Audio paused — tap Mute/Unmute to resume"
                         }
                     }
@@ -800,10 +893,15 @@ final class LiveCompanionEngine {
 
     private func enqueueAssistantAudio(base64PCM24k: String) {
         guard ProcessInfo.processInfo.systemUptime >= suppressAudioUntilUptime else { return }
-        guard let pcmData = Data(base64Encoded: base64PCM24k),
-              !pcmData.isEmpty,
+        // Guard against AVAudioPlayerNode.play() NSException (SIGABRT) whenever AVAudioEngine is paused/stopped
+        // during phone calls, Siri interruptions, or Bluetooth route-change rebuilds.
+        guard !isAudioInterrupted,
+              let engine = audioEngine, engine.isRunning,
               let player = playerNode,
               let format = playbackFormat else { return }
+        guard scheduledPlaybackBuffers < Self.maxScheduledPlaybackBuffers else { return }
+        guard let pcmData = Data(base64Encoded: base64PCM24k),
+              !pcmData.isEmpty else { return }
 
         let floats = PCM16AudioCodec.decodePCM16ToFloat32(pcmData)
         guard !floats.isEmpty,
@@ -811,14 +909,24 @@ final class LiveCompanionEngine {
             return
         }
         buffer.frameLength = AVAudioFrameCount(floats.count)
+        var sumSquares: Double = 0
         if let channel = buffer.floatChannelData?[0] {
             floats.withUnsafeBufferPointer { src in
                 guard let base = src.baseAddress else { return }
                 channel.update(from: base, count: floats.count)
+                for i in 0..<floats.count {
+                    let s = Double(base[i])
+                    sumSquares += s * s
+                }
             }
         }
 
-        assistantAudioLevel = PCM16AudioCodec.rmsLevel(pcm16: pcmData)
+        let now = ProcessInfo.processInfo.systemUptime
+        if (now - lastAssistantMeterUptime) >= Self.assistantMeterInterval {
+            lastAssistantMeterUptime = now
+            let rms = sqrt(sumSquares / Double(max(1, floats.count)))
+            assistantAudioLevel = min(1.0, max(0.0, rms * 3.6))
+        }
         scheduledPlaybackBuffers += 1
         serverTurnInFlight = true
         turnDrainWatchdogTask?.cancel()
@@ -826,7 +934,7 @@ final class LiveCompanionEngine {
         isAssistantSpeaking = true
         tapBridge?.setAssistantSpeaking(true)
 
-        if !player.isPlaying {
+        if !player.isPlaying, engine.isRunning {
             player.play()
         }
 
@@ -873,7 +981,9 @@ final class LiveCompanionEngine {
         turnDrainWatchdogTask?.cancel()
         turnDrainWatchdogTask = nil
         player.stop()
-        player.play()
+        if !isAudioInterrupted, audioEngine?.isRunning == true {
+            player.play()
+        }
         scheduledPlaybackBuffers = 0
         isAssistantSpeaking = false
         assistantAudioLevel = 0
@@ -884,7 +994,15 @@ final class LiveCompanionEngine {
 
     private func sendBinaryAudio(_ pcm16: Data) {
         guard state == .connected, !isMuted, let task = wsTask else { return }
-        task.send(.data(pcm16)) { _ in }
+        guard inFlightAudioSends < Self.maxInFlightAudioSends else { return }
+        inFlightAudioSends += 1
+        let gen = connectionGeneration
+        task.send(.data(pcm16)) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionGeneration == gen else { return }
+                self.inFlightAudioSends = max(0, self.inFlightAudioSends - 1)
+            }
+        }
     }
 
     private func sendJSON(_ obj: [String: Any]) {
@@ -1245,6 +1363,7 @@ final class LiveCompanionEngine {
             }
 
         case "go_away":
+            expectingGoAwayReconnect = true
             activeToolLabel = "Refreshing live session..."
 
         case "tool_status":
@@ -1307,7 +1426,14 @@ final class LiveCompanionEngine {
             if waitingForSave { tearDownInternal(finalState: .idle) }
 
         case "closed":
-            tearDownInternal(finalState: .idle)
+            if expectingGoAwayReconnect && !waitingForSave && state.isActive {
+                // Server closed after Gemini goAway without resuming upstream — trigger clean reconnect
+                // by cancelling the socket so runReceiveLoop enters scheduleReconnectOrTearDown.
+                expectingGoAwayReconnect = false
+                wsTask?.cancel(with: .goingAway, reason: nil)
+            } else {
+                tearDownInternal(finalState: .idle)
+            }
 
         case "error":
             let msg = (obj["message"] as? String) ?? "Live Companion error"

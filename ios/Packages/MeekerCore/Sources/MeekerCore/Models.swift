@@ -3578,12 +3578,12 @@ public struct GroundingSource: Codable, Hashable, Sendable, Identifiable {
 
 /// Snooze and recurrence advance calendar days from today or a later deadline.
 /// Keep the clock separate so overdue and date-only reminders retain their intent.
-struct ReminderDeadline {
-    let baseDay: Date
+public struct ReminderDeadline: Sendable {
+    public let baseDay: Date
     private let calendar: Calendar
     private let time: DateComponents?
 
-    init(_ raw: String?, referenceDate: Date, calendar: Calendar) {
+    public init(_ raw: String?, referenceDate: Date, calendar: Calendar) {
         self.calendar = calendar
         let today = calendar.startOfDay(for: referenceDate)
         guard let raw else {
@@ -3613,7 +3613,7 @@ struct ReminderDeadline {
         }
     }
 
-    func moved(to day: Date) -> String {
+    public func moved(to day: Date) -> String {
         var date = calendar.dateComponents([.year, .month, .day], from: day)
         let ymd = String(format: "%04d-%02d-%02d", date.year ?? 0, date.month ?? 0, date.day ?? 0)
         guard let time else { return ymd }

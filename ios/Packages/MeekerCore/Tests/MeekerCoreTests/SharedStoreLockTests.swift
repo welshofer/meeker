@@ -264,4 +264,56 @@ struct SharedStoreLockTests {
         #expect(!rejectedOnCorrupt)
         #expect(try Data(contentsOf: stateURL) == Data("{corrupt".utf8))
     }
+
+    @Test func recoverFromCorruptSnapshotQuarantinesAndRestoresWritableStore() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: directory) }
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let store = SharedStore(directoryURL: directory, tokenStore: InMemoryTokenBackend())
+        let stateURL = directory.appendingPathComponent("meeker-state-v1.json")
+        let corruptBytes = Data("{truncated-corrupt".utf8)
+        try corruptBytes.write(to: stateURL)
+
+        let blocked = store.load()
+        #expect(blocked.isReadOnlySnapshot)
+        #expect(blocked.isCorruptSnapshot)
+
+        let recovered = store.recoverFromCorruptSnapshot()
+        #expect(!recovered.isReadOnlySnapshot)
+        #expect(!recovered.isCorruptSnapshot)
+
+        // Quarantine copy is preserved beside the newly writable store.
+        let entries = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let quarantined = entries.filter {
+            $0.lastPathComponent.hasPrefix("meeker-state-v1.corrupt-") && $0.pathExtension == "json"
+        }
+        #expect(quarantined.count == 1)
+        #expect(try Data(contentsOf: try #require(quarantined.first)) == corruptBytes)
+
+        let written = store.mutate { $0.actionItems.append(ActionItem(id: "ok", kind: .task, title: "Recovered")) }
+        #expect(!written.isReadOnlySnapshot)
+        #expect(store.load().actionItems.map(\.id) == ["ok"])
+    }
+
+    @Test func unicodeCaseFoldingCaptionDoesNotCrashAndAudioChunkerRespectsDurationCap() {
+        // Turkish capital dotted I (\u{0130}) expands on lowercased() in Swift; must not trap.
+        let caption = "Istanbul (\u{0130}stanbul Report)"
+        let cleaned = ResearchMarkdownHTMLConverter.sanitizeFigureCaption(caption, sourceNote: "i\u{0307}stanbul report")
+        #expect(!cleaned.isEmpty)
+
+        // 75 seconds of 16 kHz mono 16-bit PCM = 2.4 MB (< 6 MB byte cap), must split by 50s duration cap.
+        let pcm75s = Data(repeating: 0x01, count: 75 * 16_000 * 2)
+        let wav = AudioChunker.makeSyntheticPCM16WAV(sampleRate: 16_000, pcmPayload: pcm75s)
+        let chunks = AudioChunker.splitWAV(wav)
+        #expect(chunks.count == 2)
+
+        // Duplicate ActionItem IDs must not crash computeDivergentMutationsToPush.
+        let dupA = ActionItem(id: "dup1", kind: .task, title: "A", status: .completed, updatedAt: "2026-12-19T00:00:01Z")
+        let dupB = ActionItem(id: "dup1", kind: .task, title: "B", status: .completed, updatedAt: "2026-12-19T00:00:02Z")
+        let remote = ActionItem(id: "dup1", kind: .task, title: "A", status: .pending, updatedAt: "2026-12-19T00:00:00Z")
+        let pushes = ActionSyncMerger.computeDivergentMutationsToPush(merged: [dupA, dupB], remote: [remote])
+        #expect(pushes.count == 1)
+    }
 }

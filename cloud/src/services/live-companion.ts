@@ -2224,7 +2224,6 @@ export async function executeLiveToolCall(
       });
       ctx.touchedActionIds.add(createdItem.id);
       ctx.emitToClient({ type: "action_upsert", item: createdItem });
-      emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: createdItem });
 
       const queuedFresh = await startSlides({
         store: ctx.store,
@@ -2438,7 +2437,6 @@ export async function executeLiveToolCall(
     await ctx.store.upsertActionItem(initialAction);
     ctx.touchedActionIds.add(initialAction.id);
     ctx.emitToClient({ type: "action_upsert", item: initialAction });
-    emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: initialAction });
 
     const queued = await startSheet({
       store: ctx.store,
@@ -2690,7 +2688,6 @@ export async function executeLiveToolCall(
     await ctx.store.upsertActionItem(initialAction);
     ctx.touchedActionIds.add(initialAction.id);
     ctx.emitToClient({ type: "action_upsert", item: initialAction });
-    emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: initialAction });
 
     const standaloneRunner = ctx.startStandaloneInfographicJob || startStandaloneInfographic;
     const queued = await standaloneRunner({
@@ -2918,7 +2915,6 @@ export async function executeLiveToolCall(
     await ctx.store.upsertActionItem(initialAction);
     ctx.touchedActionIds.add(initialAction.id);
     ctx.emitToClient({ type: "action_upsert", item: initialAction });
-    emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: initialAction });
 
     const standaloneRunner = ctx.startStandaloneVideoJob || startStandaloneVideo;
     const queued = await standaloneRunner({
@@ -3151,7 +3147,6 @@ export async function executeLiveToolCall(
     await ctx.store.upsertActionItem(initialAction);
     ctx.touchedActionIds.add(initialAction.id);
     ctx.emitToClient({ type: "action_upsert", item: initialAction });
-    emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: initialAction });
 
     const executeSearch =
       ctx.runGroundedResearch ||
@@ -3212,7 +3207,6 @@ export async function executeLiveToolCall(
         });
         if (updatedAction) {
           ctx.emitToClient({ type: "action_upsert", item: updatedAction });
-          emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: updatedAction });
         }
         await runner({
           store: ctx.store,
@@ -3231,7 +3225,6 @@ export async function executeLiveToolCall(
         }).catch(() => null);
         if (failedItem) {
           ctx.emitToClient({ type: "action_upsert", item: failedItem });
-          emitUserSyncEvent(ctx.userId, { type: "action_upsert", item: failedItem });
         }
       }
     })();
@@ -3843,6 +3836,11 @@ export function attachLiveCompanionWebSocket(
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
 
   server.on("upgrade", (req: IncomingMessage, socket, head) => {
+    // Attach socket error handler immediately so ECONNRESET/EPIPE during async auth or rejected writes
+    // never emits an unhandled 'error' event and crashes the Cloud Run Node process.
+    socket.on("error", () => {
+      try { socket.destroy(); } catch {}
+    });
     const urlPath = (req.url || "").split("?")[0];
     if (urlPath !== "/ws/live") {
       socket.destroy();
@@ -3944,6 +3942,8 @@ export function attachLiveCompanionWebSocket(
       const recentEmittedImages = new Map<string, { at: number; title: string; mode: LiveImageMode }>();
       let lastEmittedImageAt = 0;
       let imageBackstopInFlight = false;
+      let resumptionHandle: string | undefined;
+      const cancelledToolCallIds = new Set<string>();
       const touchedActionIds = new Set<string>();
       const pendingDeviceTools = new Map<
         string,
@@ -4000,6 +4000,7 @@ export function attachLiveCompanionWebSocket(
           emitToClient({ type: "error", message: "Talk live lost its connection." });
           void cleanup().then(() => {
             emitToClient({ type: "closed", code: 1011, reason: "Live session closed" });
+            try { ws.close(1011, "Live session closed"); } catch {}
           });
         };
         try {
@@ -4111,6 +4112,7 @@ export function attachLiveCompanionWebSocket(
         void cleanup().then(() => {
           // After ready, iOS treats an error as a status update and waits for closed.
           if (sentReady) emitToClient({ type: "closed", code: 1011, reason: "Live session closed" });
+          try { ws.close(1011, "Setup failed"); } catch {}
         });
       };
 
@@ -4316,8 +4318,9 @@ export function attachLiveCompanionWebSocket(
             };
 
             let session: Session | undefined;
+            let setupTimer: NodeJS.Timeout | undefined;
             try {
-              session = await ai.live.connect({
+              const connectPromise = ai.live.connect({
                 model: activeLiveModel,
                 config: {
                   responseModalities: [Modality.AUDIO],
@@ -4334,6 +4337,7 @@ export function attachLiveCompanionWebSocket(
                   contextWindowCompression: {
                     slidingWindow: {},
                   },
+                  sessionResumption: resumptionHandle ? { handle: resumptionHandle } : {},
                   systemInstruction: {
                     parts: [{ text: systemInstruction }],
                   },
@@ -4351,7 +4355,23 @@ export function attachLiveCompanionWebSocket(
                       return;
                     }
 
+                    const nextHandle = (msg as any).sessionResumptionUpdate?.newHandle;
+                    if (typeof nextHandle === "string" && nextHandle.trim()) {
+                      resumptionHandle = nextHandle.trim();
+                    }
+
+                    const cancelledIds = (msg as any).toolCallCancellation?.ids;
+                    if (Array.isArray(cancelledIds)) {
+                      for (const cid of cancelledIds) {
+                        if (typeof cid === "string" && cid) cancelledToolCallIds.add(cid);
+                      }
+                    }
+
                     if (msg.setupComplete && !setupDone) {
+                      if (setupTimer) {
+                        clearTimeout(setupTimer);
+                        setupTimer = undefined;
+                      }
                       setupDone = true;
                       sentReady = true;
                       console.log(`[live-companion] session_ready user=${auth.userId} model=${activeLiveModel} vertex=${usingVertex} camera=${currentCameraEnabled}`);
@@ -4476,13 +4496,21 @@ export function attachLiveCompanionWebSocket(
                           imageBackstopInFlight = true;
                           imageEmittedForPrompts.add(completedPromptSeq);
                           emitToClient({ type: "tool_status", name: "generate_image", status: "running" });
-                          void synthesizeImage({
+                          const backstopPromise = synthesizeImage({
                             userText: effectiveUser,
                             previousUserText: prevUser,
                             assistantText: capturedAssistant,
                             videoFrame: recentFrame,
                             generateImage: generateLiveImage,
-                          })
+                          });
+                          const boundedBackstop = Promise.race([
+                            backstopPromise,
+                            new Promise<null>(resolve => {
+                              const t = setTimeout(() => resolve(null), 45_000);
+                              t.unref?.();
+                            }),
+                          ]);
+                          void boundedBackstop
                             .then(img => {
                               if (isClosing || stopping || !img) {
                                 imageEmittedForPrompts.delete(completedPromptSeq);
@@ -4515,8 +4543,7 @@ export function attachLiveCompanionWebSocket(
                         }
 
                         if (
-                          !wantsImageBackstop
-                          && !mathBackstopInFlight
+                          !mathBackstopInFlight
                           && capturedAssistant
                           && shouldTriggerLiveMathBackstop({
                             userText: effectiveUser,
@@ -4528,12 +4555,19 @@ export function attachLiveCompanionWebSocket(
                           mathBackstopInFlight = true;
                           mathEmittedForPrompts.add(completedPromptSeq);
                           emitToClient({ type: "tool_status", name: "display_math", status: "running" });
-                          void synthesizeMath({
-                            userText: effectiveUser,
-                            previousUserText: prevUser,
-                            assistantText: capturedAssistant,
-                            videoFrame: recentFrame,
-                          })
+                          const boundedMathBackstop = Promise.race([
+                            synthesizeMath({
+                              userText: effectiveUser,
+                              previousUserText: prevUser,
+                              assistantText: capturedAssistant,
+                              videoFrame: recentFrame,
+                            }),
+                            new Promise<null>(resolve => {
+                              const t = setTimeout(() => resolve(null), 45_000);
+                              t.unref?.();
+                            }),
+                          ]);
+                          void boundedMathBackstop
                             .then(expr => {
                               if (isClosing || stopping || !expr) {
                                 mathEmittedForPrompts.delete(completedPromptSeq);
@@ -4655,7 +4689,7 @@ export function attachLiveCompanionWebSocket(
                             : (reservedImageMode === "graph" ? "Mathematical Graph" : reservedImageMode === "camera_remix" ? "Camera Remix" : "Generated Image");
                           if (rawPrompt) {
                             const imageKey = canonicalizeLiveImageKey(reservedImageMode, reservedImageTitle, rawPrompt);
-                            const alreadyInFlight = inFlightImageKeys.has(imageKey);
+                            const alreadyInFlight = inFlightImageKeys.has(imageKey) || imageBackstopInFlight;
                             const prevEmitted = recentEmittedImages.get(imageKey);
                             const recentlyEmittedSame = Boolean(prevEmitted && (nowMs - prevEmitted.at) < 45_000);
                             if (alreadyInFlight || (recentlyEmittedSame && !allowExplicitRedo)) {
@@ -4735,6 +4769,9 @@ export function attachLiveCompanionWebSocket(
                                 imageEmittedForPrompts.delete(callPromptSeq);
                               }
                             }
+                            if (cancelledToolCallIds.delete(callId)) {
+                              return;
+                            }
                             emitToClient({ type: "tool_status", name: callName, status: "done", detail: String(output.title || output.status || "") });
                             emitAdkEvent(createEvent({
                               author: `live_companion:${callName}`,
@@ -4762,6 +4799,9 @@ export function attachLiveCompanionWebSocket(
                                 const idx = recentEmittedMath.indexOf(reservedMathRecord);
                                 if (idx >= 0) recentEmittedMath.splice(idx, 1);
                               }
+                            }
+                            if (cancelledToolCallIds.delete(callId)) {
+                              return;
                             }
                             const errMsg = err?.message || "Tool execution failed";
                             emitToClient({ type: "tool_status", name: callName, status: "error", detail: errMsg });
@@ -4812,11 +4852,28 @@ export function attachLiveCompanionWebSocket(
                     }
                     void cleanup().then(() => {
                       emitToClient({ type: "closed", code, reason: "Live session closed" });
+                      try { ws.close(1000, "Live session closed"); } catch {}
                     });
                   },
                 },
               });
+              // Bound connect() + setup handshake to 20s so a hung Gemini Live endpoint never locks a user slot for 28 min.
+              session = await Promise.race([
+                connectPromise,
+                new Promise<never>((_, reject) => {
+                  setupTimer = setTimeout(() => reject(new Error("Timed out connecting to Gemini Live.")), 20_000);
+                  setupTimer.unref?.();
+                }),
+              ]);
+              if (setupTimer) {
+                clearTimeout(setupTimer);
+                setupTimer = undefined;
+              }
             } catch (err: unknown) {
+              if (setupTimer) {
+                clearTimeout(setupTimer);
+                setupTimer = undefined;
+              }
               if (canTryVertexFallback(setupCloseCode, String(err))) {
                 console.log(`[live-companion] Developer API ${activeLiveModel} unavailable. Trying Vertex AI.`);
                 liveSession = null;

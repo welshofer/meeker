@@ -13,6 +13,12 @@ steps:
       - "--region=${_REGION}"
       - "--platform=managed"
       - "--allow-unauthenticated"
+      - "--memory=4Gi"
+      - "--cpu=2"
+      - "--no-cpu-throttling"
+      - "--timeout=3600"
+      - "--concurrency=20"
+      - "--session-affinity"
       - "--service-account=meeker-cloud-sa@${PROJECT_ID}.iam.gserviceaccount.com"
       - "--update-env-vars=GOOGLE_GENAI_USE_VERTEXAI=true,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},FIREBASE_PROJECT_ID=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=global,GEMINI_MODEL=${_GEMINI_MODEL},VERTEX_AI_LOCATION=${_REGION},ALLOW_SANDBOX_AUTH=false"
 

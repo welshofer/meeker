@@ -447,7 +447,7 @@ struct CaptureView: View {
                 // A correction moves an existing item into a different reply. Keep
                 // each reply's content together when SwiftUI reconciles the move.
                 let turns = exchanges
-                VStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(turns) { exchange in
                         let selecting = selectingExchange == exchange.id
                         if !exchange.text.isEmpty {
@@ -544,7 +544,7 @@ struct CaptureView: View {
                                 hasVisual: visualCard != nil
                             )
                         }
-                        ForEach(exchange.items, id: \.self) { item in
+                        ForEach(exchange.items, id: \.id) { item in
                             CaptureActionRow(model: model, item: item, selecting: selecting,
                                 isSelected: selection.contains(item.id),
                                 toggle: { if !selection.insert(item.id).inserted { selection.remove(item.id) } },

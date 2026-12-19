@@ -95,6 +95,8 @@ final class AudioBriefPlayer: NSObject {
     @ObservationIgnored private var cachedDiskKeys: Set<String> = []
     @ObservationIgnored private var inflightFetches: [String: Task<(data: Data, fromDisk: Bool), Error>] = [:]
     @ObservationIgnored private var cacheEpoch: Int = 0
+    @ObservationIgnored private var ownsActiveAudioSession = false
+    @ObservationIgnored nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     private let cacheDirectory: URL
     private let diskIOQueue = DispatchQueue(label: "com.meeker.audiocache", qos: .utility)
 
@@ -103,6 +105,15 @@ final class AudioBriefPlayer: NSObject {
             ?? FileManager.default.temporaryDirectory
         self.cacheDirectory = caches.appendingPathComponent("MeekerAudioCache", isDirectory: true)
         super.init()
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.clearMemoryCache()
+            }
+        }
         let dir = cacheDirectory
         let queue = diskIOQueue
         let epoch = cacheEpoch
@@ -115,6 +126,11 @@ final class AudioBriefPlayer: NSObject {
                 self.cachedDiskKeys.formUnion(existing)
             }
         }
+    }
+
+    /// Evicts in-memory WAV buffers without interrupting playback or deleting disk cache.
+    func clearMemoryCache() {
+        memoryCache.removeAll()
     }
 
     func isActive(id: String) -> Bool {
@@ -373,15 +389,21 @@ final class AudioBriefPlayer: NSObject {
         if let controls = reportControls {
             reportControls = nil
             controls.remove()
+        }
+        if let synth = speechSynthesizer {
+            synth.delegate = nil
+            if synth.isSpeaking {
+                synth.stopSpeaking(at: .immediate)
+            }
+        }
+        speechSynthesizer = nil
+        if ownsActiveAudioSession {
+            ownsActiveAudioSession = false
             let audio = AVAudioSession.sharedInstance()
             if audio.category == .playback, audio.mode == .spokenAudio {
                 try? audio.setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
-        if let synth = speechSynthesizer, synth.isSpeaking {
-            synth.stopSpeaking(at: .immediate)
-        }
-        speechSynthesizer = nil
         activeItemId = nil
         isLoading = false
         isPlaying = false
@@ -415,8 +437,14 @@ final class AudioBriefPlayer: NSObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self, let player = self.avPlayer else { return }
-                self.currentTime = player.currentTime
-                self.duration = player.duration
+                let nextTime = player.currentTime
+                if abs(self.currentTime - nextTime) >= 0.05 {
+                    self.currentTime = nextTime
+                }
+                let nextDuration = player.duration
+                if abs(self.duration - nextDuration) >= 0.05 {
+                    self.duration = nextDuration
+                }
                 if !player.isPlaying && !self.isPaused {
                     return
                 }
@@ -523,6 +551,7 @@ final class AudioBriefPlayer: NSObject {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try session.setActive(true)
+        ownsActiveAudioSession = true
 
         let player = try AVAudioPlayer(data: wavData)
         player.delegate = self
@@ -530,6 +559,8 @@ final class AudioBriefPlayer: NSObject {
         player.rate = rate ?? playbackRate
         player.prepareToPlay()
         guard player.play() else {
+            ownsActiveAudioSession = false
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
             throw NSError(domain: "MeekerTTS", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to start audio playback."])
         }
         self.avPlayer = player
@@ -547,6 +578,7 @@ final class AudioBriefPlayer: NSObject {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .spokenAudio)
         try session.setActive(true)
+        ownsActiveAudioSession = true
 
         let controls = ReportControls()
         player.delegate = controls
@@ -554,6 +586,7 @@ final class AudioBriefPlayer: NSObject {
         player.rate = playbackRate
         player.prepareToPlay()
         guard player.play() else {
+            ownsActiveAudioSession = false
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
             throw NSError(domain: "MeekerTTS", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to play audio file."])
         }
@@ -574,6 +607,7 @@ final class AudioBriefPlayer: NSObject {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try? session.setActive(true)
+        ownsActiveAudioSession = true
 
         let synth = AVSpeechSynthesizer()
         synth.delegate = self
@@ -653,16 +687,19 @@ final class AudioBriefPlayer: NSObject {
 
 extension AudioBriefPlayer: AVAudioPlayerDelegate {
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let senderID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self, self.reportControls == nil else { return }
+            guard let self, let current = self.avPlayer, ObjectIdentifier(current) == senderID, self.reportControls == nil else { return }
             self.stop()
         }
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let senderID = ObjectIdentifier(player)
+        let message = error?.localizedDescription
         Task { @MainActor [weak self] in
-            guard let self, self.reportControls == nil else { return }
-            self.lastError = error?.localizedDescription
+            guard let self, let current = self.avPlayer, ObjectIdentifier(current) == senderID, self.reportControls == nil else { return }
+            self.lastError = message
             self.stop()
         }
     }
@@ -670,8 +707,9 @@ extension AudioBriefPlayer: AVAudioPlayerDelegate {
 
 extension AudioBriefPlayer: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        let senderID = ObjectIdentifier(synthesizer)
         Task { @MainActor [weak self] in
-            guard let self, self.reportControls == nil else { return }
+            guard let self, let current = self.speechSynthesizer, ObjectIdentifier(current) == senderID, self.reportControls == nil else { return }
             self.stop()
         }
     }

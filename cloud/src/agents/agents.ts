@@ -248,11 +248,17 @@ export async function askAgent(
     let errEvent: any = null;
     const effectiveUserId = options?.userId || "local";
 
+    let timedOut = false;
+    const iter = runner.runEphemeral({
+      userId: effectiveUserId,
+      newMessage: { role: "user", parts },
+    })[Symbol.asyncIterator]();
+
     const drain = async () => {
-      for await (const ev of runner.runEphemeral({
-        userId: effectiveUserId,
-        newMessage: { role: "user", parts },
-      })) {
+      while (!timedOut) {
+        const step = await iter.next();
+        if (step.done || timedOut) break;
+        const ev = step.value;
         emitAdkEvent(ev, effectiveUserId);
         if (ev.errorCode && String(ev.errorCode).toUpperCase() !== "STOP") errEvent = ev;
         const t = ev.content?.parts?.map((p: any) => p.text).filter(Boolean).join("") ?? "";
@@ -265,12 +271,20 @@ export async function askAgent(
       }
     };
 
+    const drainPromise = drain();
+    // Attach a swallow handler so a late rejection after timeout never surfaces as unhandledRejection.
+    drainPromise.catch(() => {});
+
     try {
-      await runWithAttemptTimeout(drain(), timeoutMs);
+      await runWithAttemptTimeout(drainPromise, timeoutMs);
     } catch (err: any) {
-      if (err instanceof AgentAttemptTimeoutError && attempt < 2) {
-        await sleep(1_500);
-        continue;
+      if (err instanceof AgentAttemptTimeoutError) {
+        timedOut = true;
+        void iter.return?.().catch(() => {});
+        if (attempt < 2) {
+          await sleep(1_500 + Math.floor(Math.random() * 400));
+          continue;
+        }
       }
       throw err;
     }
@@ -280,7 +294,7 @@ export async function askAgent(
     const { msg, isQuota, isOverload, stated } = classifyError(errEvent);
     const sleepS = isQuota || isOverload ? nextAttempt(attempt, stated) : null;
     if (sleepS == null) throw new Error(`Model error ${errEvent.errorCode}: ${msg.slice(0, 200)}`);
-    await sleep(sleepS * 1000);
+    await sleep(sleepS * 1000 + Math.floor(Math.random() * 500));
   }
 }
 

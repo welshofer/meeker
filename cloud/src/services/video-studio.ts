@@ -4231,38 +4231,43 @@ async function masterBroadcastAudio(opts: {
   const voiceWavPath = path.join(tmpDir, "voiceover_raw.wav");
   await fs.writeFile(voiceWavPath, voiceWav);
 
-  const voiceDur = await probeDurationSec(voiceWavPath);
-  const fadeOutStart = Math.max(1.5, voiceDur - 2.2).toFixed(3);
-  const padDur = (voiceDur + 1.0).toFixed(3);
+  try {
+    const voiceDur = await probeDurationSec(voiceWavPath);
+    const fadeOutStart = Math.max(1.5, voiceDur - 2.2).toFixed(3);
+    const padDur = (voiceDur + 1.0).toFixed(3);
 
-  // Warm editorial harmonic chord (explainer) vs deeper lush ambient drone (cinematic)
-  const aevalExpr = mode === "cinematic"
-    ? "0.30*sin(2*PI*73.42*t)+0.24*sin(2*PI*110.00*t)+0.20*sin(2*PI*146.83*t)+0.16*sin(2*PI*220.00*t)*(0.85+0.15*sin(2*PI*0.12*t))|0.30*sin(2*PI*73.65*t)+0.24*sin(2*PI*110.22*t)+0.20*sin(2*PI*147.10*t)+0.16*sin(2*PI*219.65*t)*(0.85+0.15*cos(2*PI*0.10*t))"
-    : "0.28*sin(2*PI*130.81*t)+0.24*sin(2*PI*196.00*t)+0.20*sin(2*PI*261.63*t)+0.14*sin(2*PI*329.63*t)*(0.90+0.10*sin(2*PI*0.15*t))|0.28*sin(2*PI*131.05*t)+0.24*sin(2*PI*196.30*t)+0.20*sin(2*PI*261.25*t)+0.14*sin(2*PI*330.10*t)*(0.90+0.10*cos(2*PI*0.13*t))";
+    // Warm editorial harmonic chord (explainer) vs deeper lush ambient drone (cinematic)
+    const aevalExpr = mode === "cinematic"
+      ? "0.30*sin(2*PI*73.42*t)+0.24*sin(2*PI*110.00*t)+0.20*sin(2*PI*146.83*t)+0.16*sin(2*PI*220.00*t)*(0.85+0.15*sin(2*PI*0.12*t))|0.30*sin(2*PI*73.65*t)+0.24*sin(2*PI*110.22*t)+0.20*sin(2*PI*147.10*t)+0.16*sin(2*PI*219.65*t)*(0.85+0.15*cos(2*PI*0.10*t))"
+      : "0.28*sin(2*PI*130.81*t)+0.24*sin(2*PI*196.00*t)+0.20*sin(2*PI*261.63*t)+0.14*sin(2*PI*329.63*t)*(0.90+0.10*sin(2*PI*0.15*t))|0.28*sin(2*PI*131.05*t)+0.24*sin(2*PI*196.30*t)+0.20*sin(2*PI*261.25*t)+0.14*sin(2*PI*330.10*t)*(0.90+0.10*cos(2*PI*0.13*t))";
 
-  const filterComplex = [
-    `[0:a]aresample=48000,aformat=channel_layouts=stereo,loudnorm=I=-15:TP=-1.5:LRA=11[vo]`,
-    `[1:a]lowpass=f=420,volume=0.05,afade=t=in:st=0:d=1.4,afade=t=out:st=${fadeOutStart}:d=2.0[bed]`,
-    `[vo][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.92[aout]`,
-  ].join(";");
+    const filterComplex = [
+      `[0:a]aresample=48000,aformat=channel_layouts=stereo,loudnorm=I=-15:TP=-1.5:LRA=11[vo]`,
+      `[1:a]lowpass=f=420,volume=0.05,afade=t=in:st=0:d=1.4,afade=t=out:st=${fadeOutStart}:d=2.0[bed]`,
+      `[vo][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.92[aout]`,
+    ].join(";");
 
-  await runFfmpeg(
-    "master-audio",
-    [
-      "-y",
-      "-threads", "2",
-      "-i", voiceWavPath,
-      "-f", "lavfi", "-i", `aevalsrc=${aevalExpr}:s=48000:d=${padDur}`,
-      "-filter_complex", filterComplex,
-      "-map", "[aout]",
-      "-c:a", "aac",
-      "-b:a", "192k",
-      "-ar", "48000",
-      "-ac", "2",
-      outM4aPath,
-    ],
-    180_000,
-  );
+    await runFfmpeg(
+      "master-audio",
+      [
+        "-y",
+        "-threads", "2",
+        "-i", voiceWavPath,
+        "-f", "lavfi", "-i", `aevalsrc=${aevalExpr}:s=48000:d=${padDur}`,
+        "-filter_complex", filterComplex,
+        "-map", "[aout]",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-ar", "48000",
+        "-ac", "2",
+        outM4aPath,
+      ],
+      180_000,
+    );
+  } finally {
+    // Cloud Run /tmp is RAM-backed tmpfs; reclaim uncompressed WAV immediately after AAC encode.
+    await fs.unlink(voiceWavPath).catch(() => {});
+  }
 
   return await probeDurationSec(outM4aPath);
 }
@@ -4351,7 +4356,14 @@ async function compositeBurnedCaptionPills(opts: {
       240_000,
     );
 
+    const previousIn = currentIn;
     currentIn = passOut;
+    // Immediately reclaim prior burned pass MP4 and consumed caption PNGs from tmpfs RAM.
+    const cleanupPaths: string[] = group.map(entry => entry.path);
+    if (previousIn !== inVideoPath) {
+      cleanupPaths.push(previousIn);
+    }
+    await Promise.all(cleanupPaths.map(p => fs.unlink(p).catch(() => {})));
   }
 }
 
@@ -4902,24 +4914,30 @@ async function runVideoPipeline(opts: {
           }
 
           const artworkAspect: "4:3" | "16:9" = aspectRatio === "portrait" ? "16:9" : "4:3";
-          const generatedFiles = await Promise.all(
-            storyboard.scenes.map(async scene => {
-              if (!scene.hasArtworkWindow || !scene.imagePrompt) return null;
-              try {
-                const img = await generateVideoArtworkImage(ai, scene.imagePrompt, artworkAspect);
-                const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
-                const filePath = path.join(tmpDir, `${scene.id}_art.${ext}`);
-                await fs.writeFile(filePath, img.data);
-                return filePath;
-              } catch (artErr: any) {
-                console.warn(`[video-studio] Artwork generation failed on ${scene.id}, falling back to locked text plate:`, String(artErr?.message || artErr).slice(0, 150));
-                return null;
-              }
-            }),
-          );
-          generatedFiles.forEach((f, idx) => {
-            artworkFiles[idx] = f;
-          });
+          const artworkBatchSize = 3;
+          for (let start = 0; start < storyboard.scenes.length; start += artworkBatchSize) {
+            if (isSuperseded()) return null;
+            const batch = storyboard.scenes.slice(start, start + artworkBatchSize);
+            const generatedBatch = await Promise.all(
+              batch.map(async scene => {
+                if (!scene.hasArtworkWindow || !scene.imagePrompt) return null;
+                try {
+                  const img = await generateVideoArtworkImage(ai, scene.imagePrompt, artworkAspect);
+                  const ext = img.mimeType.includes("jpeg") || img.mimeType.includes("jpg") ? "jpg" : "png";
+                  const filePath = path.join(tmpDir, `${scene.id}_art.${ext}`);
+                  await fs.writeFile(filePath, img.data);
+                  return filePath;
+                } catch (artErr: any) {
+                  console.warn(`[video-studio] Artwork generation failed on ${scene.id}, falling back to locked text plate:`, String(artErr?.message || artErr).slice(0, 150));
+                  return null;
+                }
+              }),
+            );
+            generatedBatch.forEach((f, offset) => {
+              artworkFiles[start + offset] = f;
+            });
+            reg.touch();
+          }
         }
         if (isSuperseded()) return null;
 
@@ -5012,6 +5030,11 @@ async function runVideoPipeline(opts: {
               canvasBgHex: palette.darkBgHex,
               sceneIndex: i,
             });
+            await Promise.all(
+              [coverOverlayPngPath, planes.scenePath, planes.midPath, planes.nearPath]
+                .filter((p): p is string => Boolean(p))
+                .map(p => fs.unlink(p).catch(() => {})),
+            );
             clipPaths.push(clipOut);
             continue;
           }
@@ -5063,6 +5086,11 @@ async function runVideoPipeline(opts: {
               durationSec: clipDur,
             });
           }
+          await Promise.all(
+            [overlayPngPath, artPath, planes?.scenePath, planes?.midPath, planes?.nearPath]
+              .filter((p): p is string => Boolean(p))
+              .map(p => fs.unlink(p).catch(() => {})),
+          );
           clipPaths.push(clipOut);
         }
       } else if (cinematicStoryboard) {
@@ -5122,16 +5150,25 @@ async function runVideoPipeline(opts: {
               return { id: seg.id, filePath: rawPath };
             }),
           ),
-          Promise.all(
-            storyboard.segments.map(seg =>
-              synthesizeSegmentAudio({
-                turns: seg.turns,
-                hostVoice: voiceName,
-                cohostVoice: cohostVoiceName,
-                narrationFormat,
-              }),
-            ),
-          ),
+          (async () => {
+            const segments: SynthesizedSegmentAudio[] = [];
+            for (let start = 0; start < storyboard.segments.length; start += 3) {
+              const batch = storyboard.segments.slice(start, start + 3);
+              const batchRes = await Promise.all(
+                batch.map(seg =>
+                  synthesizeSegmentAudio({
+                    turns: seg.turns,
+                    hostVoice: voiceName,
+                    cohostVoice: cohostVoiceName,
+                    narrationFormat,
+                  }),
+                ),
+              );
+              segments.push(...batchRes);
+              reg.touch();
+            }
+            return segments;
+          })(),
         ]);
         if (isSuperseded()) return null;
 
@@ -5199,6 +5236,7 @@ async function runVideoPipeline(opts: {
                 targetDurationSec: targetDur,
                 aspectRatio,
               });
+              await fs.unlink(rawVeoPath).catch(() => {});
             } else if (kf) {
               await renderCinematicKenBurnsFallbackClip({
                 keyframePath: kf.filePath,
@@ -5221,7 +5259,13 @@ async function runVideoPipeline(opts: {
               const pPath = path.join(tmpDir, `${seg.id}_fallback.png`);
               await rasterizeExactSvgToPng(emergencySvg, width, height, pPath);
               await renderLockedPlateClip({ platePngPath: pPath, outPath: clipOut, durationSec: targetDur });
+              await fs.unlink(pPath).catch(() => {});
             }
+            await Promise.all(
+              [ltPngPath, kf?.filePath]
+                .filter((p): p is string => Boolean(p))
+                .map(p => fs.unlink(p).catch(() => {})),
+            );
           } else {
             const plateSvg = renderCinematicDataPlateSvg({
               segment: seg,
@@ -5238,6 +5282,7 @@ async function runVideoPipeline(opts: {
               outPath: clipOut,
               durationSec: targetDur,
             });
+            await fs.unlink(platePngPath).catch(() => {});
           }
           clipPaths.push(clipOut);
         }
@@ -5271,6 +5316,8 @@ async function runVideoPipeline(opts: {
       reg.touch();
 
       const stitchRes = await stitchVideoClipsWithXfade(clipPaths, stitchedVideoPath);
+      // Reclaim all per-scene clips from RAM-backed tmpfs immediately after stitch finishes.
+      await Promise.all(clipPaths.map(p => fs.unlink(p).catch(() => {})));
       if (isSuperseded()) return null;
       reg.touch();
 
@@ -5295,6 +5342,7 @@ async function runVideoPipeline(opts: {
           palette,
           tmpDir,
         });
+        await fs.unlink(stitchedVideoPath).catch(() => {});
         muxVideoSourcePath = burnedPath;
       }
 
@@ -5314,12 +5362,18 @@ async function runVideoPipeline(opts: {
         srtPath,
         outMp4Path: finalMp4Path,
       });
+      await Promise.all(
+        [muxVideoSourcePath, masteredAudioPath, srtPath, thumbPath]
+          .filter((p): p is string => Boolean(p))
+          .map(p => fs.unlink(p).catch(() => {})),
+      );
       if (isSuperseded()) return null;
 
       const [mp4Bytes, finalDurationSec] = await Promise.all([
         fs.readFile(finalMp4Path),
         probeDurationSec(finalMp4Path),
       ]);
+      await fs.unlink(finalMp4Path).catch(() => {});
       return { mp4Bytes, thumbBytes, finalDurationSec, chapters, vttContent };
     });
 

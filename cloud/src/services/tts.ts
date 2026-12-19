@@ -214,15 +214,35 @@ export function extractPcmFromWav(wav: Buffer): { pcm: Buffer; sampleRate: numbe
   return { pcm: wav.subarray(44), sampleRate, channels };
 }
 
+let cachedTtsClientKey = "";
+let cachedTtsClient: GoogleGenAI | null = null;
+
 function resolveTTSGenAIClient(): GoogleGenAI {
   const useVertex = process.env.GOOGLE_GENAI_USE_VERTEXAI !== "false";
   if (useVertex) {
-    const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID;
+    const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
     // Gemini 3.8 Flash TTS is served on Vertex AI's global endpoint.
     const location = process.env.GEMINI_TTS_LOCATION || process.env.GOOGLE_CLOUD_LOCATION || "global";
-    return new GoogleGenAI({ vertexai: true, project, location });
+    const key = `vertex|${project}|${location}|${TTS_SYNTHESIS_TIMEOUT_MS}`;
+    if (cachedTtsClient && cachedTtsClientKey === key) return cachedTtsClient;
+    cachedTtsClientKey = key;
+    cachedTtsClient = new GoogleGenAI({
+      vertexai: true,
+      project,
+      location,
+      httpOptions: { timeout: TTS_SYNTHESIS_TIMEOUT_MS },
+    });
+    return cachedTtsClient;
   }
-  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { apiVersion: "v1beta" } });
+  const apiKey = process.env.GEMINI_API_KEY || "";
+  const key = `apikey|${apiKey}|${TTS_SYNTHESIS_TIMEOUT_MS}`;
+  if (cachedTtsClient && cachedTtsClientKey === key) return cachedTtsClient;
+  cachedTtsClientKey = key;
+  cachedTtsClient = new GoogleGenAI({
+    apiKey,
+    httpOptions: { apiVersion: "v1beta", timeout: TTS_SYNTHESIS_TIMEOUT_MS },
+  });
+  return cachedTtsClient;
 }
 
 function cacheKeyFor(script: string, voiceName: string, style: string): string {

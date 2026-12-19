@@ -42,9 +42,11 @@ gcloud run deploy "$SERVICE_NAME" \
   --region "$REGION" \
   --platform managed \
   --allow-unauthenticated \
-  --memory 1Gi \
+  --memory 4Gi \
+  --cpu 2 \
   --no-cpu-throttling \
-  --timeout 1800 \
+  --timeout 3600 \
+  --concurrency 20 \
   --session-affinity \
   --update-env-vars "$ENV_VARS"
 

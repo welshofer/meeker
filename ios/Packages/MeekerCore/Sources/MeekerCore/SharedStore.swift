@@ -199,6 +199,41 @@ public final class SharedStore: @unchecked Sendable {
         }
     }
 
+    /// Persists an app snapshot under the cross-process lock, informing the caller whether another
+    /// process (WidgetKit, AppIntents, Siri) advanced `stateVersion` since `expectedVersion` so
+    /// out-of-process edits can be merged instead of overwritten.
+    @discardableResult
+    public func persistAppSnapshot(
+        expectedVersion: Int,
+        _ apply: (inout PersistedState, _ hadExternalUpdates: Bool) -> Void
+    ) -> PersistedState {
+        update { state in
+            let hadExternal = state.stateVersion > expectedVersion
+            apply(&state, hadExternal)
+            return true
+        }
+    }
+
+    /// Explicitly recovers from a corrupt `meeker-state-v1.json` snapshot after ensuring its bytes
+    /// are preserved in a quarantine backup file. Moves the corrupt primary file aside and writes
+    /// a fresh writable state so the user is never permanently locked out.
+    @discardableResult
+    public func recoverFromCorruptSnapshot() -> PersistedState {
+        withCrossProcessLock {
+            let current = decodeSnapshot(quarantineOnCorruption: true)
+            guard current.isCorruptSnapshot else {
+                return readLocked()
+            }
+            let fm = FileManager.default
+            try? fm.removeItem(at: fileURL)
+            let fresh = PersistedState()
+            guard writeScrubbedJSONLocked(fresh) else {
+                return readOnlySnapshot()
+            }
+            return readLocked()
+        }
+    }
+
     /// Mutates and persists state only if the store is writable and still belongs
     /// to `expectedAccountKey` (`AccountSession.key(for:)`). Returns `false` without
     /// writing if the snapshot is read-only or the active account changed mid-flight.
@@ -768,11 +803,19 @@ public final class SharedStore: @unchecked Sendable {
         let dir = fileURL.deletingLastPathComponent()
         let stem = fileURL.deletingPathExtension().lastPathComponent
         let prefix = "\(stem).corrupt-"
-        if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+        var existingQuarantines: [(url: URL, modified: Date)] = []
+        if let existing = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        ) {
             for url in existing where url.lastPathComponent.hasPrefix(prefix) && url.pathExtension == "json" {
-                if let existingData = try? Data(contentsOf: url), existingData == data {
+                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let fileSize = values?.fileSize
+                if fileSize == nil || fileSize == data.count,
+                   let existingData = try? Data(contentsOf: url), existingData == data {
                     return
                 }
+                existingQuarantines.append((url, values?.contentModificationDate ?? .distantPast))
             }
         }
         let timestamp = Int(Date().timeIntervalSince1970)
@@ -782,6 +825,16 @@ public final class SharedStore: @unchecked Sendable {
             quarantineURL = fileURL.deletingPathExtension().appendingPathExtension("corrupt-\(timestamp)-\(suffix).json")
         }
         try? fm.copyItem(at: fileURL, to: quarantineURL)
+
+        // Bound retained quarantine backups to the 5 most recent files so repeated corruptions never grow unboundedly.
+        let maxRetainedQuarantines = 5
+        if existingQuarantines.count >= maxRetainedQuarantines {
+            let sorted = existingQuarantines.sorted { $0.modified < $1.modified }
+            let excess = (existingQuarantines.count + 1) - maxRetainedQuarantines
+            for entry in sorted.prefix(max(0, excess)) {
+                try? fm.removeItem(at: entry.url)
+            }
+        }
     }
 
     private func readOnlySnapshot() -> PersistedState {

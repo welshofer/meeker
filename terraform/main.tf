@@ -21,6 +21,8 @@ locals {
     "roles/firebaseauth.viewer",
     "roles/speech.client",
     "roles/logging.logWriter",
+    "roles/storage.objectAdmin",
+    "roles/iam.serviceAccountTokenCreator",
   ])
 }
 

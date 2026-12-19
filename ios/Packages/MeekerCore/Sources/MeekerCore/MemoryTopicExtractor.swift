@@ -117,17 +117,14 @@ public enum MemoryTopicExtractor {
             }
         }
 
-        let weekdayFmt = DateFormatter()
-        weekdayFmt.calendar = calendar
-        weekdayFmt.timeZone = calendar.timeZone
-        weekdayFmt.locale = Locale(identifier: "en_US_POSIX")
-        weekdayFmt.dateFormat = "E"
+        let posixWeekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 
         let startOfToday = calendar.startOfDay(for: referenceDate)
         return (0..<7).reversed().compactMap { offset -> DailyCadencePoint? in
             guard let day = calendar.date(byAdding: .day, value: -offset, to: startOfToday) else { return nil }
             let ymd = ymdString(day, calendar: calendar)
-            let short = String(weekdayFmt.string(from: day).prefix(3))
+            let weekdayIdx = calendar.component(.weekday, from: day) - 1
+            let short = (0..<posixWeekdays.count).contains(weekdayIdx) ? posixWeekdays[weekdayIdx] : "Day"
             return DailyCadencePoint(id: ymd, shortLabel: short, count: countsByYMD[ymd] ?? 0)
         }
     }
