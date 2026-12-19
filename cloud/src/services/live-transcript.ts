@@ -152,6 +152,26 @@ export class LiveTranscript {
   recordVisual(img: LiveVisualInput) {
     this.flushInputOnly();
     if (this.visuals.length >= 16) return;
+    const normTitle = img.title
+      .replace(/[²]/g, "^2")
+      .replace(/[³]/g, "^3")
+      .replace(/[−–—]/g, "-")
+      .replace(/\s+/g, "")
+      .toLowerCase();
+    const nowMs = Date.now();
+    const duplicate = this.visuals.find(existing => {
+      if (existing.id === img.id) return true;
+      if (existing.mode !== img.mode) return false;
+      const existingTitle = existing.title
+        .replace(/[²]/g, "^2")
+        .replace(/[³]/g, "^3")
+        .replace(/[−–—]/g, "-")
+        .replace(/\s+/g, "")
+        .toLowerCase();
+      const existingAt = Date.parse(existing.createdAt || "");
+      return existingTitle === normTitle && Number.isFinite(existingAt) && (nowMs - existingAt) < 45_000;
+    });
+    if (duplicate) return;
     const ext = img.mimeType.includes("png") ? "png" : img.mimeType.includes("webp") ? "webp" : "jpg";
     const assetId = `live_vis_${this.visuals.length + 1}_${img.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || Date.now()}`;
     const record: SessionVisualRecord = {

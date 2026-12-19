@@ -273,6 +273,7 @@ final class LiveCompanionEngine {
     private var serverTurnInFlight = false
     private var turnDrainWatchdogTask: Task<Void, Never>?
     private var suppressAudioUntilUptime: TimeInterval = 0
+    private var activeAssistantTextTurnId: UUID?
 
     func start(
         requestProvider: @escaping @MainActor (Bool) async throws -> URLRequest,
@@ -301,6 +302,7 @@ final class LiveCompanionEngine {
             turns = []
             liveActions = []
         }
+        activeAssistantTextTurnId = nil
         interimUserText = ""
         activeToolLabel = nil
         activeVoiceName = voiceName
@@ -471,11 +473,18 @@ final class LiveCompanionEngine {
     }
 
     func toggleMute() {
+        let shouldFlushUserSpeech = !isAssistantSpeaking
+            && activeToolLabel == nil
+            && (!interimUserText.isEmpty || userAudioLevel > 0.02)
         isMuted.toggle()
         tapBridge?.setMuted(isMuted)
         if isMuted {
             userAudioLevel = 0
-            sendJSON(["type": "audio_end"])
+            // Only flush audioStreamEnd when muting right after active user speech;
+            // muting while Meeker is working or silent must not commit room noise as a new turn.
+            if shouldFlushUserSpeech {
+                sendJSON(["type": "audio_end"])
+            }
         }
     }
 
@@ -1123,6 +1132,7 @@ final class LiveCompanionEngine {
 
         case "interrupted":
             suppressAudioUntilUptime = 0
+            activeAssistantTextTurnId = nil
             interruptAssistantPlayback()
 
         case "transcript":
@@ -1136,15 +1146,30 @@ final class LiveCompanionEngine {
                 return
             }
             let role: LiveTranscriptTurn.Role = roleRaw == "user" ? .user : .assistant
-            if role == .user { interimUserText = "" }
+            if role == .user {
+                interimUserText = ""
+                activeAssistantTextTurnId = nil
+            }
             let newTurn = (obj["newTurn"] as? Bool) ?? false
-            if !newTurn, let lastIdx = turns.indices.last,
-               turns[lastIdx].role == role,
-               turns[lastIdx].mathExpression == nil,
-               turns[lastIdx].generatedImage == nil {
+            if role == .assistant, !newTurn,
+               let activeId = activeAssistantTextTurnId,
+               let activeIdx = turns.lastIndex(where: { $0.id == activeId }) {
+                // Keep a spoken sentence intact even if a math or graph card arrived mid-utterance.
+                turns[activeIdx].text += rawChunk
+            } else if !newTurn, let lastIdx = turns.indices.last,
+                      turns[lastIdx].role == role,
+                      turns[lastIdx].mathExpression == nil,
+                      turns[lastIdx].generatedImage == nil {
                 turns[lastIdx].text += rawChunk
+                if role == .assistant {
+                    activeAssistantTextTurnId = turns[lastIdx].id
+                }
             } else if !rawChunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                turns.append(LiveTranscriptTurn(role: role, text: rawChunk))
+                let turn = LiveTranscriptTurn(role: role, text: rawChunk)
+                turns.append(turn)
+                if role == .assistant {
+                    activeAssistantTextTurnId = turn.id
+                }
             }
 
         case "math_expression":
@@ -1154,11 +1179,23 @@ final class LiveCompanionEngine {
                 let hasLatex = !decoded.resultLatex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let hasMathML = !(decoded.resultMathML?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                 guard hasLatex || hasMathML else { return }
-                turns.append(LiveTranscriptTurn(role: .assistant, text: "", mathExpression: decoded))
+                let now = Date()
+                let incomingSig = Self.canonicalMathSignature(decoded)
+                if let dupIdx = turns.lastIndex(where: { turn in
+                    guard let existing = turn.mathExpression,
+                          now.timeIntervalSince(turn.timestamp) < 45 else { return false }
+                    return existing.id == decoded.id || Self.canonicalMathSignature(existing) == incomingSig
+                }) {
+                    if let existing = turns[dupIdx].mathExpression, decoded.steps.count > existing.steps.count {
+                        turns[dupIdx].mathExpression = decoded
+                    }
+                } else {
+                    turns.append(LiveTranscriptTurn(role: .assistant, text: "", mathExpression: decoded))
+                    MeekerHaptics.actionApproved()
+                }
                 if activeToolLabel == "Writing equation..." {
                     activeToolLabel = nil
                 }
-                MeekerHaptics.actionApproved()
             }
 
         case "live_image":
@@ -1166,16 +1203,29 @@ final class LiveCompanionEngine {
                let imgData = try? JSONSerialization.data(withJSONObject: imgObj),
                let decoded = try? JSONDecoder().decode(LiveGeneratedImage.self, from: imgData),
                !decoded.imageBase64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                turns.append(LiveTranscriptTurn(role: .assistant, text: "", generatedImage: decoded))
+                let now = Date()
+                let incomingKey = Self.canonicalImageDedupKey(decoded)
+                let dupIdx = turns.lastIndex(where: { turn in
+                    guard let existing = turn.generatedImage,
+                          now.timeIntervalSince(turn.timestamp) < 45 else { return false }
+                    return existing.id == decoded.id || Self.canonicalImageDedupKey(existing) == incomingKey
+                })
+                let hasUserSinceDup = dupIdx.map { idx in
+                    turns.dropFirst(idx + 1).contains(where: { $0.role == .user })
+                } ?? true
+                if dupIdx == nil || hasUserSinceDup {
+                    turns.append(LiveTranscriptTurn(role: .assistant, text: "", generatedImage: decoded))
+                    MeekerHaptics.actionApproved()
+                }
                 if activeToolLabel == "Creating image..." {
                     activeToolLabel = nil
                 }
-                MeekerHaptics.actionApproved()
             }
 
         case "turn_complete":
             suppressAudioUntilUptime = 0
             serverTurnInFlight = false
+            activeAssistantTextTurnId = nil
             interimUserText = ""
             finishAssistantTurnIfDrained()
 
@@ -1190,6 +1240,7 @@ final class LiveCompanionEngine {
                     activeToolLabel = nil
                 }
                 serverTurnInFlight = false
+                activeAssistantTextTurnId = nil
                 finishAssistantTurnIfDrained()
             }
 
@@ -1289,8 +1340,36 @@ final class LiveCompanionEngine {
         wsSession = nil
         stopAudioPipeline()
         activeToolLabel = nil
+        activeAssistantTextTurnId = nil
         interimUserText = ""
         state = finalState
+    }
+
+    private static func normalizeMathToken(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        var s = raw
+            .replacingOccurrences(of: "$$", with: "")
+            .replacingOccurrences(of: "$", with: "")
+            .replacingOccurrences(of: "\\quad", with: "")
+            .replacingOccurrences(of: "\\qquad", with: "")
+            .replacingOccurrences(of: "\\,", with: "")
+            .replacingOccurrences(of: "²", with: "^2")
+            .replacingOccurrences(of: "³", with: "^3")
+            .replacingOccurrences(of: "−", with: "-")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
+        if let regex = try? NSRegularExpression(pattern: #"\\(?:text|mathrm|mathbf)\{([^}]*)\}"#) {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
+        }
+        return s.components(separatedBy: .whitespacesAndNewlines).joined().lowercased()
+    }
+
+    private static func canonicalMathSignature(_ expr: LiveMathExpression) -> String {
+        "\(normalizeMathToken(expr.problemLatex))|\(normalizeMathToken(expr.resultLatex))"
+    }
+
+    private static func canonicalImageDedupKey(_ img: LiveGeneratedImage) -> String {
+        "\(img.mode.lowercased())|\(normalizeMathToken(img.title))"
     }
 
     private static func friendlyToolStatus(_ name: String) -> String {
