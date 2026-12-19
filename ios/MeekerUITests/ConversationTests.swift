@@ -328,6 +328,55 @@ final class LiveCameraRotationTests: XCTestCase {
         captureShot.lifetime = .keepAlways
         add(captureShot)
     }
+
+    func testIPadShowsPersistentTalkLiveAffordancesEvenWithDraft() throws {
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let originalOrientation = device.orientation
+        defer { device.orientation = originalOrientation }
+
+        device.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--live-camera-fixture"]
+        app.launch()
+
+        // Tap Trip Plan starter template so draft is non-empty (exact scenario from user screenshot)
+        let tripPlan = app.buttons["capture.starter.trip-plan"].firstMatch
+        if tripPlan.waitForExistence(timeout: 6) {
+            tripPlan.tap()
+        } else {
+            let composer = app.descendants(matching: .any)["capture.composer"].firstMatch
+            XCTAssertTrue(composer.waitForExistence(timeout: 8))
+            composer.tap()
+            composer.typeText("Destination:")
+        }
+
+        // Both persistent Live affordances and Clear button must remain visible with a non-empty draft!
+        let headerLive = app.buttons["capture.live.header"].firstMatch
+        XCTAssertTrue(headerLive.waitForExistence(timeout: 6))
+        let orbLive = app.buttons["capture.live.orb"].firstMatch
+        XCTAssertTrue(orbLive.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["capture.draft.clear"].waitForExistence(timeout: 5))
+
+        let portraitShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        portraitShot.name = "ipad-capture-live-portrait"
+        portraitShot.lifetime = .keepAlways
+        add(portraitShot)
+
+        device.orientation = .landscapeLeft
+        Thread.sleep(forTimeInterval: 0.8)
+        XCTAssertTrue(headerLive.exists)
+        XCTAssertTrue(orbLive.exists)
+
+        let landscapeShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        landscapeShot.name = "ipad-capture-live-landscape"
+        landscapeShot.lifetime = .keepAlways
+        add(landscapeShot)
+
+        // Verify tapping the orb "Talk live" CTA actually opens Live Companion!
+        orbLive.tap()
+        XCTAssertTrue(app.otherElements["live.preview"].firstMatch.waitForExistence(timeout: 6))
+    }
 }
 
 @MainActor

@@ -13,7 +13,7 @@ struct CaptureView: View {
     @State private var exportedPDFURL: URL?
     @State private var showingLiveCompanion = false
     @State private var showingMeetingMode = false
-    private enum CaptureTool { case meeting, options, compose, source(ImportSourceSheet.Start) }
+    private enum CaptureTool { case live, meeting, options, compose, source(ImportSourceSheet.Start) }
     @State private var nextTool: CaptureTool?
     @State private var lastInsertion: CaptureTemplate.Insertion?
     @State private var sourceStart = ImportSourceSheet.Start.link
@@ -63,6 +63,7 @@ struct CaptureView: View {
                             thread
                         } else if !busy && model.pendingRetryAudioURL == nil {
                             CaptureStarterGallery { template in insert(template, fromTools: false) }
+                                .clipped()
                                 .disabled(showingTools || model.showSettings || model.selectedTab != .capture)
                         } else {
                             Spacer()
@@ -114,20 +115,7 @@ struct CaptureView: View {
     }
 
     private var header: some View {
-        HStack {
-            Button {
-                if !hasText && draft.isEmpty {
-                    editorFocused = true
-                } else {
-                    model.archiveAndStartNewSession()
-                }
-            } label: {
-                Image(systemName: "square.and.pencil").font(.title3)
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
-            }
-            .accessibilityLabel("New conversation")
-            .disabled(busy || model.pendingRetryAudioURL != nil)
-            Spacer()
+        ZStack {
             Button {
                 editorFocused = false
                 showingOptions = true
@@ -136,17 +124,55 @@ struct CaptureView: View {
             }
             .accessibilityHint("Conversation options")
             .disabled(busy)
-            Spacer()
-            Button {
-                editorFocused = false
-                model.showSettings = true
-            } label: {
-                AccountAvatar(model: model, size: 38)
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
+
+            HStack(spacing: 8) {
+                Button {
+                    if !hasText && draft.isEmpty {
+                        editorFocused = true
+                    } else {
+                        model.archiveAndStartNewSession()
+                    }
+                } label: {
+                    Image(systemName: "square.and.pencil").font(.title3)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("New conversation")
+                .disabled(busy || model.pendingRetryAudioURL != nil)
+                Spacer(minLength: 8)
+                Button {
+                    editorFocused = false
+                    MeekerHaptics.lightTap()
+                    showingLiveCompanion = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "waveform")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Live")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .foregroundStyle(MeekerTheme.amber)
+                    .background(MeekerTheme.amber.opacity(0.16), in: Capsule())
+                    .overlay(Capsule().stroke(MeekerTheme.amber.opacity(0.45), lineWidth: 1))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .disabled(busy)
+                .accessibilityLabel("Start live conversation")
+                .accessibilityHint("Opens interactive voice and camera chat.")
+                .accessibilityIdentifier("capture.live.header")
+                Button {
+                    editorFocused = false
+                    model.showSettings = true
+                } label: {
+                    AccountAvatar(model: model, size: 38)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .disabled(recording)
+                .accessibilityLabel("Account and settings")
+                .accessibilityIdentifier("capture.settings")
             }
-            .disabled(recording)
-            .accessibilityLabel("Account and settings")
-            .accessibilityIdentifier("capture.settings")
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 12)
@@ -170,7 +196,7 @@ struct CaptureView: View {
                                 VoiceOrb(diameter: size).padding(.bottom, 25)
                                 Text(hasText ? "Add a thought" : "What’s on your mind?")
                                     .font(.title.bold()).multilineTextAlignment(.center)
-                                Text("Tap to speak").font(.body).foregroundStyle(.secondary)
+                                Text("Tap orb to dictate").font(.body).foregroundStyle(.secondary)
                             }
                             .frame(maxWidth: .infinity).contentShape(Rectangle())
                         }
@@ -178,6 +204,34 @@ struct CaptureView: View {
                         .accessibilityLabel("Start voice capture")
                         .accessibilityIdentifier("capture.orb")
                         .disabled(busy || model.pendingRetryAudioURL != nil)
+
+                        Button {
+                            editorFocused = false
+                            MeekerHaptics.lightTap()
+                            showingLiveCompanion = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "waveform")
+                                    .font(.body.weight(.semibold))
+                                Text("Talk live")
+                                    .font(.body.weight(.semibold))
+                            }
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 12)
+                            .foregroundStyle(MeekerTheme.onAccent)
+                            .background(MeekerTheme.amber, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+                        .padding(.top, 22)
+                        .accessibilityLabel("Talk live")
+                        .accessibilityHint("Opens interactive voice and camera conversation.")
+                        .accessibilityIdentifier("capture.live.orb")
+
+                        Text("Interactive voice & camera chat")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 6)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -300,6 +354,27 @@ struct CaptureView: View {
                 .accessibilityIdentifier("capture.mode.\(mode.rawValue)")
             }
             Spacer(minLength: 0)
+            if !draft.isEmpty {
+                Button {
+                    MeekerHaptics.lightTap()
+                    lastInsertion = nil
+                    model.captureDraft = ""
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                        Text("Clear")
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .accessibilityLabel("Clear draft")
+                .accessibilityIdentifier("capture.draft.clear")
+            }
         }
     }
 
@@ -620,6 +695,7 @@ struct CaptureView: View {
     private func openSelectedTool() {
         defer { nextTool = nil }
         switch nextTool {
+        case .live: showingLiveCompanion = true
         case .meeting: showingMeetingMode = true
         case .options: showingOptions = true
         case .compose: editorFocused = true
@@ -634,6 +710,14 @@ struct CaptureView: View {
         NavigationStack {
             List {
                 Section {
+                    Button {
+                        choose(.live)
+                    } label: {
+                        Label("Talk live (voice & camera)", systemImage: "waveform")
+                            .foregroundStyle(MeekerTheme.amber)
+                    }
+                    .disabled(busy)
+                    .accessibilityIdentifier("capture.tool.live")
                     NavigationLink {
                         List(CaptureTemplate.presets) { template in
                             Button {
