@@ -110,29 +110,33 @@ struct LiveCompanionSheet: View {
                     camera.preview.accessibilityValue = UUID().uuidString
                     if ProcessInfo.processInfo.arguments.contains("--live-math-fixture") {
                         engine.turns = [
-                            LiveTranscriptTurn(role: .user, text: "What is the integral I’m showing you?"),
+                            LiveTranscriptTurn(role: .user, text: "Could you solve this quadratic equation step by step?"),
                             LiveTranscriptTurn(
                                 role: .assistant,
-                                text: "The indefinite integral of sine of x dx is negative cosine of x plus C."
+                                text: "To factor $y = x^2 - 8x + 15$, set $y = 0$ and find two numbers that multiply to 15 and add to -8."
                             ),
                             LiveTranscriptTurn(
                                 role: .assistant,
                                 text: "",
                                 mathExpression: LiveMathExpression(
-                                    title: "Indefinite Integral",
-                                    problemLatex: #"\int \sin(x)\,dx"#,
-                                    resultLatex: #"\int \sin(x)\,dx = -\cos(x) + C"#,
+                                    title: "Solving a Quadratic Equation",
+                                    problemLatex: #"y = x^2 - 8x + 15"#,
+                                    resultLatex: #"x = 3 \quad \text{or} \quad x = 5"#,
                                     steps: [
                                         LiveMathStep(
-                                            explanation: "Recall that the derivative of cos(x) is -sin(x).",
-                                            latex: #"\frac{d}{dx}\left(-\cos(x)\right) = \sin(x)"#
+                                            explanation: "Set y equal to zero to find the roots.",
+                                            latex: #"x^2 - 8x + 15 = 0"#
                                         ),
                                         LiveMathStep(
-                                            explanation: "Add the constant of integration C.",
-                                            latex: #"-\cos(x) + C"#
+                                            explanation: "Factor using −3 and −5 (multiply to 15, add to −8).",
+                                            latex: #"(x - 3)(x - 5) = 0"#
+                                        ),
+                                        LiveMathStep(
+                                            explanation: "Set each factor equal to zero.",
+                                            latex: #"x - 3 = 0 \quad \text{or} \quad x - 5 = 0"#
                                         ),
                                     ],
-                                    note: "where C is the constant of integration."
+                                    note: "Roots verified by substituting back into the original quadratic."
                                 )
                             ),
                         ]
@@ -462,6 +466,8 @@ struct LiveCompanionSheet: View {
                     ForEach(engine.turns) { turn in
                         if let math = turn.mathExpression {
                             MathExpressionCardView(expression: math)
+                        } else if turn.role == .assistant && MathMLRenderer.containsRenderableMath(turn.text) {
+                            LiveMathProseTurnView(text: turn.text)
                         } else {
                             let user = turn.role == .user
                             Text(user ? "“\(turn.text)”" : turn.text)

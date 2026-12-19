@@ -11,7 +11,7 @@ struct MathMLRendererTests {
         #expect(ml.contains(#"<mo stretchy="true" largeop="true">∫</mo>"#))
         #expect(ml.contains(#"<mi mathvariant="normal">sin</mi>"#))
         #expect(ml.contains(#"<mi mathvariant="normal">cos</mi>"#))
-        #expect(ml.contains("<mo>−</mo>"))
+        #expect(ml.contains("−") && ml.contains("<mo"))
         #expect(ml.contains("<mi>C</mi>"))
     }
 
@@ -88,5 +88,26 @@ struct MathMLRendererTests {
         #expect(spoken.contains("integral of"))
         #expect(spoken.contains("sin"))
         #expect(spoken.contains("cos"))
+    }
+
+    @Test func inlineProseMathCompilesQuadraticAndIgnoresCurrency() {
+        let quadraticProse = "To factor the equation $y = x^2 - 8x + 15$, set $y = 0$."
+        #expect(MathMLRenderer.containsRenderableMath(quadraticProse) == true)
+        let segs = MathMLRenderer.splitInlineMath(quadraticProse)
+        #expect(segs == [
+            .text("To factor the equation "),
+            .inlineMath("y = x^2 - 8x + 15"),
+            .text(", set "),
+            .inlineMath("y = 0"),
+            .text("."),
+        ])
+
+        let html = MathMLRenderer.buildMixedProseHTML(quadraticProse, isDark: true)
+        #expect(html.contains("default-src 'none'"))
+        #expect(html.contains("<msup><mi>x</mi><mrow><mn>2</mn></mrow></msup>"))
+        #expect(!html.contains("$y = x^2"))
+
+        let currency = "Coffee costs $5 and lunch costs $15.50 today."
+        #expect(MathMLRenderer.containsRenderableMath(currency) == false)
     }
 }

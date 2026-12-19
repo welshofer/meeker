@@ -154,26 +154,44 @@ final class LiveCameraRotationTests: XCTestCase {
         let preview = app.otherElements["live.preview"].firstMatch
         XCTAssertTrue(preview.waitForExistence(timeout: 5))
 
-        let title = app.staticTexts["Indefinite Integral"]
+        let title = app.staticTexts["Solving a Quadratic Equation"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["where C is the constant of integration."].exists)
 
+        // Steps must be expanded by default so step-by-step math is visible immediately.
+        let step1 = app.staticTexts["Set y equal to zero to find the roots."]
+        XCTAssertTrue(step1.waitForExistence(timeout: 5))
+
+        // Expand preview width to verify side-by-side layout when available, or scroll up to verify inline MathML prose.
+        let resize = app.buttons["Resize preview"]
+        if resize.exists {
+            resize.tap()
+        }
+
+        let mathProse = app.otherElements["live.math.prose"].firstMatch
+        if !mathProse.waitForExistence(timeout: 2) {
+            let feed = app.scrollViews.firstMatch
+            if feed.exists { feed.swipeDown() }
+        }
+        XCTAssertTrue(mathProse.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["To factor $y = x^2 - 8x + 15$, set $y = 0$ and find two numbers that multiply to 15 and add to -8."].exists)
+
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "live-math-quadratic-expanded"
+        shot.lifetime = .keepAlways
+        add(shot)
+
+        // Toggle collapse and re-expand.
         let stepsToggle = app.buttons["live.math.stepsToggle"]
         XCTAssertTrue(stepsToggle.waitForExistence(timeout: 5))
         stepsToggle.tap()
-
-        let step1 = app.staticTexts["Recall that the derivative of cos(x) is -sin(x)."]
+        XCTAssertTrue(app.buttons["Show steps (3)"].waitForExistence(timeout: 5))
+        stepsToggle.tap()
         XCTAssertTrue(step1.waitForExistence(timeout: 5))
 
         let copyButton = app.buttons["Copy LaTeX expression"]
         XCTAssertTrue(copyButton.waitForExistence(timeout: 5))
         copyButton.tap()
         XCTAssertTrue(app.buttons["LaTeX copied"].waitForExistence(timeout: 3))
-
-        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        shot.name = "live-math-expanded"
-        shot.lifetime = .keepAlways
-        add(shot)
     }
 }
 

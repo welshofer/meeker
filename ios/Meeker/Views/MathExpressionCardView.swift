@@ -4,7 +4,7 @@ import UIKit
 import WebKit
 
 /// Renders a single mathematical expression natively via WebKit MathML Core with zero JavaScript,
-/// strict offline CSP (`default-src 'none'`), and automatic vertical sizing.
+/// strict offline CSP (`default-src 'none'`), and automatic vertical sizing without layout feedback loops.
 struct MathMLWebView: UIViewRepresentable {
     let latex: String
     var rawMathML: String? = nil
@@ -121,21 +121,156 @@ struct MathMLWebView: UIViewRepresentable {
     }
 }
 
+/// Renders natural-language assistant prose containing `$...$`, `$$...$$`, `\(...\)`, or `\[...\]`
+/// seamlessly as native WebKit MathML Core so raw dollar wrappers and carets never appear on screen.
+struct LiveMathProseTurnView: View {
+    let text: String
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var measuredHeight: CGFloat
+
+    init(text: String) {
+        self.text = text
+        _measuredHeight = State(initialValue: CGFloat(MathMLRenderer.estimatedProseHeight(for: text, widthPt: 300, fontSizePt: 17)))
+    }
+
+    var body: some View {
+        MathProseWebView(
+            text: text,
+            isDark: colorScheme == .dark,
+            fontSizePt: 17,
+            measuredHeight: $measuredHeight
+        )
+        .frame(height: measuredHeight)
+        .accessibilityElement(children: .ignore)
+        .accessibilityIdentifier("live.math.prose")
+        .accessibilityLabel("Meeker, \(MathMLRenderer.accessibleSummary(for: text))")
+    }
+}
+
+private struct MathProseWebView: UIViewRepresentable {
+    let text: String
+    let isDark: Bool
+    var fontSizePt: CGFloat = 17
+    @Binding var measuredHeight: CGFloat
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(measuredHeight: $measuredHeight)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        config.websiteDataStore = .nonPersistent()
+
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: max(30, measuredHeight)), configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.showsVerticalScrollIndicator = false
+        webView.scrollView.showsHorizontalScrollIndicator = false
+        webView.scrollView.alwaysBounceVertical = false
+        webView.scrollView.bouncesZoom = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.navigationDelegate = context.coordinator
+        context.coordinator.observe(webView: webView)
+
+        loadIfNeeded(into: webView, coordinator: context.coordinator)
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.measuredHeight = $measuredHeight
+        loadIfNeeded(into: webView, coordinator: context.coordinator)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.invalidateObservation()
+        uiView.navigationDelegate = nil
+    }
+
+    private func loadIfNeeded(into webView: WKWebView, coordinator: Coordinator) {
+        let widthBucket = Int((webView.bounds.width / 8).rounded())
+        let key = "\(text)\u{1F}\(isDark)\u{1F}\(Int((fontSizePt * 10).rounded()))\u{1F}\(widthBucket)"
+        guard coordinator.lastRenderedKey != key else { return }
+        coordinator.lastRenderedKey = key
+        coordinator.heightAdjustmentsForCurrentLoad = 0
+        let html = MathMLRenderer.buildMixedProseHTML(text, isDark: isDark, fontSizePt: Double(fontSizePt))
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var measuredHeight: Binding<CGFloat>
+        var lastRenderedKey: String?
+        var heightAdjustmentsForCurrentLoad = 0
+        private var contentSizeObservation: NSKeyValueObservation?
+        private weak var observedWebView: WKWebView?
+
+        init(measuredHeight: Binding<CGFloat>) {
+            self.measuredHeight = measuredHeight
+        }
+
+        func observe(webView: WKWebView) {
+            observedWebView = webView
+            contentSizeObservation = webView.scrollView.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.syncHeightIfNeeded()
+                }
+            }
+        }
+
+        func invalidateObservation() {
+            contentSizeObservation?.invalidate()
+            contentSizeObservation = nil
+            observedWebView = nil
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            syncHeightIfNeeded()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            let isInitialAboutBlank = navigationAction.navigationType == .other
+                && (navigationAction.targetFrame?.isMainFrame ?? true)
+                && (navigationAction.request.url == nil || navigationAction.request.url?.absoluteString == "about:blank")
+            decisionHandler(isInitialAboutBlank ? .allow : .cancel)
+        }
+
+        private func syncHeightIfNeeded() {
+            guard let webView = observedWebView, heightAdjustmentsForCurrentLoad < 2 else { return }
+            let reported = webView.scrollView.contentSize.height
+            let currentBoundsHeight = max(measuredHeight.wrappedValue, webView.bounds.height)
+            guard reported.isFinite, reported > currentBoundsHeight + 2 else { return }
+            let target = min(480, max(30, ceil(reported)))
+            guard target > measuredHeight.wrappedValue + 2 else { return }
+            heightAdjustmentsForCurrentLoad += 1
+            measuredHeight.wrappedValue = target
+        }
+    }
+}
+
 /// Interactive native MathML card displayed inline in Live Companion's output box
 /// when Meeker solves a math problem from the camera or voice.
+/// Shows the problem, expanded line-by-line derivation steps (by default), and final typeset result.
 struct MathExpressionCardView: View {
     let expression: LiveMathExpression
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var resultHeight: CGFloat
     @State private var problemHeight: CGFloat
-    @State private var showSteps = false
+    @State private var showSteps = true
     @State private var copiedLatex = false
 
     init(expression: LiveMathExpression) {
         self.expression = expression
         let initialResult = MathMLRenderer.estimatedHeight(for: expression.resultLatex, fontSizePt: 21)
-        let initialProblem = MathMLRenderer.estimatedHeight(for: expression.problemLatex ?? "", fontSizePt: 15)
+        let initialProblem = MathMLRenderer.estimatedHeight(for: expression.problemLatex ?? "", fontSizePt: 16)
         _resultHeight = State(initialValue: CGFloat(initialResult))
         _problemHeight = State(initialValue: CGFloat(initialProblem))
     }
@@ -202,35 +337,12 @@ struct MathExpressionCardView: View {
                         latex: problemLatex,
                         rawMathML: expression.problemMathML,
                         isDark: colorScheme == .dark,
-                        fontSizePt: 15,
+                        fontSizePt: 16,
                         centered: false,
                         measuredHeight: $problemHeight
                     )
                     .frame(height: problemHeight)
-                    .opacity(0.85)
                 }
-            }
-
-            MathMLWebView(
-                latex: expression.resultLatex,
-                rawMathML: expression.resultMathML,
-                isDark: colorScheme == .dark,
-                fontSizePt: 21,
-                centered: true,
-                measuredHeight: $resultHeight
-            )
-            .frame(height: resultHeight)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(voiceOverSummary)
-
-            if let note = expression.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
-                Text(note)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if !expression.steps.isEmpty {
@@ -268,6 +380,37 @@ struct MathExpressionCardView: View {
                     .padding(.top, 2)
                 }
             }
+
+            VStack(alignment: .leading, spacing: 4) {
+                if !expression.steps.isEmpty {
+                    Text("Result")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(MeekerTheme.amber)
+                        .textCase(.uppercase)
+                }
+
+                MathMLWebView(
+                    latex: expression.resultLatex,
+                    rawMathML: expression.resultMathML,
+                    isDark: colorScheme == .dark,
+                    fontSizePt: 21,
+                    centered: true,
+                    measuredHeight: $resultHeight
+                )
+                .frame(height: resultHeight)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(voiceOverSummary)
+            }
+
+            if let note = expression.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                Text(note)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -302,7 +445,7 @@ private struct MathStepRowView: View {
         self.stepNumber = stepNumber
         self.step = step
         self.isDark = isDark
-        _stepHeight = State(initialValue: CGFloat(MathMLRenderer.estimatedHeight(for: step.latex, fontSizePt: 16)))
+        _stepHeight = State(initialValue: CGFloat(MathMLRenderer.estimatedHeight(for: step.latex, fontSizePt: 17)))
     }
 
     var body: some View {
@@ -323,7 +466,7 @@ private struct MathStepRowView: View {
                     latex: step.latex,
                     rawMathML: step.mathML,
                     isDark: isDark,
-                    fontSizePt: 16,
+                    fontSizePt: 17,
                     centered: false,
                     measuredHeight: $stepHeight
                 )

@@ -247,6 +247,256 @@ public enum MathMLRenderer {
         """
     }
 
+    /// A parsed segment of mixed natural-language prose and LaTeX math expressions.
+    public enum MathTextSegment: Hashable, Sendable {
+        case text(String)
+        case inlineMath(String)
+        case blockMath(String)
+    }
+
+    /// Splits a prose string containing `$...$`, `$$...$$`, `\(...\)`, or `\[...\]` into text and math segments.
+    /// Carefully ignores currency values like `$15` or `$5 to $20` while converting real math expressions such as
+    /// `$y = x^2 - 8x + 15$` or `$$\int \sin(x)\,dx = -\cos(x) + C$$`.
+    public static func splitInlineMath(_ text: String) -> [MathTextSegment] {
+        guard !text.isEmpty else { return [] }
+        let chars = Array(text)
+        let n = chars.count
+        var segments: [MathTextSegment] = []
+        var textBuffer = ""
+        var i = 0
+
+        func flushText() {
+            if !textBuffer.isEmpty {
+                segments.append(.text(textBuffer))
+                textBuffer = ""
+            }
+        }
+
+        func findClosing(_ delimiter: [Character], from start: Int, allowNewlines: Bool) -> Int? {
+            let dLen = delimiter.count
+            var j = start
+            while j + dLen <= n {
+                if !allowNewlines && (chars[j] == "\n" || chars[j] == "\r") {
+                    return nil
+                }
+                if chars[j] == "\\" && delimiter == ["$"] && j + 1 < n && chars[j + 1] == "$" {
+                    j += 2
+                    continue
+                }
+                var matches = true
+                for k in 0..<dLen {
+                    if chars[j + k] != delimiter[k] {
+                        matches = false
+                        break
+                    }
+                }
+                if matches {
+                    return j
+                }
+                j += 1
+            }
+            return nil
+        }
+
+        while i < n {
+            // Escaped dollar sign: \$ -> literal $
+            if chars[i] == "\\" && i + 1 < n && chars[i + 1] == "$" {
+                textBuffer.append("$")
+                i += 2
+                continue
+            }
+
+            // Block display math: $$...$$
+            if chars[i] == "$" && i + 1 < n && chars[i + 1] == "$" {
+                if let end = findClosing(["$", "$"], from: i + 2, allowNewlines: true) {
+                    let inner = String(chars[(i + 2)..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !inner.isEmpty {
+                        flushText()
+                        segments.append(.blockMath(inner))
+                        i = end + 2
+                        continue
+                    }
+                }
+            }
+
+            // Block display math: \[...\]
+            if chars[i] == "\\" && i + 1 < n && chars[i + 1] == "[" {
+                if let end = findClosing(["\\", "]"], from: i + 2, allowNewlines: true) {
+                    let inner = String(chars[(i + 2)..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !inner.isEmpty {
+                        flushText()
+                        segments.append(.blockMath(inner))
+                        i = end + 2
+                        continue
+                    }
+                }
+            }
+
+            // Inline math: \(...\)
+            if chars[i] == "\\" && i + 1 < n && chars[i + 1] == "(" {
+                if let end = findClosing(["\\", ")"], from: i + 2, allowNewlines: false) {
+                    let inner = String(chars[(i + 2)..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !inner.isEmpty {
+                        flushText()
+                        segments.append(.inlineMath(inner))
+                        i = end + 2
+                        continue
+                    }
+                }
+            }
+
+            // Inline math: $...$ (guard against currency like "$15" or "$5 and $10")
+            if chars[i] == "$" && (i + 1 < n && chars[i + 1] != "$") {
+                if let end = findClosing(["$"], from: i + 1, allowNewlines: false) {
+                    let rawInner = String(chars[(i + 1)..<end])
+                    if looksLikeInlineMath(rawInner) {
+                        flushText()
+                        segments.append(.inlineMath(rawInner.trimmingCharacters(in: .whitespaces)))
+                        i = end + 1
+                        continue
+                    }
+                }
+            }
+
+            textBuffer.append(chars[i])
+            i += 1
+        }
+
+        flushText()
+        return segments
+    }
+
+    /// Returns `true` when `text` contains at least one renderable inline or display LaTeX expression.
+    public static func containsRenderableMath(_ text: String) -> Bool {
+        guard text.contains("$") || text.contains("\\(") || text.contains("\\[") else { return false }
+        return splitInlineMath(text).contains { seg in
+            switch seg {
+            case .text: return false
+            case .inlineMath, .blockMath: return true
+            }
+        }
+    }
+
+    private static func looksLikeInlineMath(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed.count <= 240 else { return false }
+        // Standard LaTeX rule: $ followed by space or ending with space is usually currency/prose.
+        if raw.first == " " || raw.last == " " { return false }
+        // Reject obvious multi-word currency prose such as "15 to buy lunch and "
+        if trimmed.range(of: #"^\d[\d,.]*\s+[a-z]{2,}"#, options: .regularExpression) != nil {
+            return false
+        }
+        // Reject bare numbers like "$15" or "$20.50" (unless negative/signed like "$-5$")
+        if trimmed.range(of: #"^\d[\d,.]*$"#, options: .regularExpression) != nil {
+            return false
+        }
+        if trimmed.contains("\\") || trimmed.contains("^") || trimmed.contains("_")
+            || trimmed.contains("=") || trimmed.contains("<") || trimmed.contains(">") {
+            return true
+        }
+        let hasOperator = trimmed.contains("+") || trimmed.contains("-") || trimmed.contains("*")
+            || trimmed.contains("/") || trimmed.contains("±") || trimmed.contains("×") || trimmed.contains("÷")
+        let hasParen = trimmed.contains("(") || trimmed.contains(")")
+        let hasAlphaNum = trimmed.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+        if (hasOperator || hasParen) && hasAlphaNum {
+            return true
+        }
+        // Single variable or short symbol like $x$, $y$, $C$, $dx$
+        if trimmed.range(of: #"^[A-Za-z]{1,2}$"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Builds a self-contained, zero-JavaScript, offline HTML document that renders natural-language prose
+    /// seamlessly interleaved with native WebKit MathML Core inline & display expressions.
+    public static func buildMixedProseHTML(
+        _ text: String,
+        isDark: Bool,
+        fontSizePt: Double = 17
+    ) -> String {
+        let ink = isDark ? "#F5F2EE" : "#181512"
+        let clampedFont = max(13, min(24, fontSizePt))
+        let segments = splitInlineMath(text)
+
+        var bodyHTML = ""
+        for segment in segments {
+            switch segment {
+            case .text(let prose):
+                bodyHTML += escapeXML(prose).replacingOccurrences(of: "\n", with: "<br />")
+            case .inlineMath(let expr):
+                bodyHTML += latexToMathML(expr, displayMode: false)
+            case .blockMath(let expr):
+                bodyHTML += #"<div class="math-block">\#(latexToMathML(expr, displayMode: true))</div>"#
+            }
+        }
+
+        return """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
+          <style>
+            :root { color-scheme: \(isDark ? "dark" : "light"); }
+            * { box-sizing: border-box; }
+            html, body {
+              margin: 0;
+              padding: 0;
+              background: transparent;
+              color: \(ink);
+              font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+              font-size: \(String(format: "%.1f", clampedFont))px;
+              line-height: 1.44;
+              -webkit-text-size-adjust: 100%;
+              overflow-wrap: break-word;
+            }
+            .math-prose {
+              padding: 2px 0;
+            }
+            .math-block {
+              display: flex;
+              justify-content: center;
+              overflow-x: auto;
+              padding: 8px 4px;
+              margin: 6px 0;
+            }
+            math {
+              font-family: math, "STIX Two Math", "Cambria Math", "Apple Symbols", "Times New Roman", serif;
+              color: \(ink);
+            }
+            math[display="inline"] {
+              font-size: 1.06em;
+              vertical-align: baseline;
+            }
+            math[display="block"] {
+              font-size: 1.2em;
+            }
+          </style>
+        </head>
+        <body>
+          <div class="math-prose">\(bodyHTML)</div>
+        </body>
+        </html>
+        """
+    }
+
+    /// Conservative initial height estimate (in points) for mixed prose + inline MathML before WebKit reports exact contentSize.
+    public static func estimatedProseHeight(for text: String, widthPt: Double = 320, fontSizePt: Double = 17) -> Double {
+        let charsPerLine = max(24.0, (widthPt / max(10.0, fontSizePt * 0.54)))
+        let paragraphs = text.components(separatedBy: .newlines)
+        var lines = 0.0
+        for p in paragraphs {
+            lines += max(1.0, ceil(Double(max(1, p.count)) / charsPerLine))
+        }
+        let blockBoost = Double(splitInlineMath(text).filter {
+            if case .blockMath = $0 { return true }
+            return false
+        }.count) * 44.0
+        return max(30.0, lines * (fontSizePt * 1.48) + 8.0 + blockBoost)
+    }
+
     /// Estimates an initial intrinsic height (in points) for a LaTeX expression before WebKit finishes layout.
     public static func estimatedHeight(for latex: String, fontSizePt: Double = 20) -> Double {
         let lower = latex.lowercased()
@@ -591,8 +841,25 @@ public enum MathMLRenderer {
             case .rbracket:
                 return Atom(mathML: #"<mo stretchy="false">]</mo>"#, prefersUnderOver: false)
             case .symbol(let s):
-                let mapped = (s == "-") ? "−" : s
-                return Atom(mathML: "<mo>\(escapeXML(mapped))</mo>", prefersUnderOver: false)
+                if s == "-" {
+                    let prev: Token? = pos >= 2 ? tokens[pos - 2] : nil
+                    let isPrefix: Bool
+                    switch prev {
+                    case nil, .lbrace, .lbracket, .amp, .newline:
+                        isPrefix = true
+                    case .symbol(let ps) where ["=", "(", ",", "+", "-", "<", ">", ":", ";"].contains(ps):
+                        isPrefix = true
+                    case .command(let pc) where ["left", "pm", "mp", "le", "leq", "ge", "geq", "neq", "approx", "equiv", "to", "rightarrow", "Rightarrow", "implies", "quad", "qquad"].contains(pc):
+                        isPrefix = true
+                    default:
+                        isPrefix = false
+                    }
+                    if isPrefix {
+                        return Atom(mathML: #"<mo form="prefix" lspace="0em" rspace="0.08em">−</mo>"#, prefersUnderOver: false)
+                    }
+                    return Atom(mathML: "<mo>−</mo>", prefersUnderOver: false)
+                }
+                return Atom(mathML: "<mo>\(escapeXML(s))</mo>", prefersUnderOver: false)
             case .caret, .underscore, .amp:
                 return nil
             case .newline:
