@@ -8,6 +8,7 @@ struct LiveTranscriptTurn: Identifiable, Hashable, Sendable {
     let role: Role
     var text: String
     var mathExpression: LiveMathExpression?
+    var generatedImage: LiveGeneratedImage?
     let timestamp: Date
 
     enum Role: String, Sendable {
@@ -20,12 +21,14 @@ struct LiveTranscriptTurn: Identifiable, Hashable, Sendable {
         role: Role,
         text: String,
         mathExpression: LiveMathExpression? = nil,
+        generatedImage: LiveGeneratedImage? = nil,
         timestamp: Date = Date()
     ) {
         self.id = id
         self.role = role
         self.text = text
         self.mathExpression = mathExpression
+        self.generatedImage = generatedImage
         self.timestamp = timestamp
     }
 }
@@ -1131,7 +1134,10 @@ final class LiveCompanionEngine {
             let role: LiveTranscriptTurn.Role = roleRaw == "user" ? .user : .assistant
             if role == .user { interimUserText = "" }
             let newTurn = (obj["newTurn"] as? Bool) ?? false
-            if !newTurn, let lastIdx = turns.indices.last, turns[lastIdx].role == role, turns[lastIdx].mathExpression == nil {
+            if !newTurn, let lastIdx = turns.indices.last,
+               turns[lastIdx].role == role,
+               turns[lastIdx].mathExpression == nil,
+               turns[lastIdx].generatedImage == nil {
                 turns[lastIdx].text += rawChunk
             } else if !rawChunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 turns.append(LiveTranscriptTurn(role: role, text: rawChunk))
@@ -1145,6 +1151,21 @@ final class LiveCompanionEngine {
                 let hasMathML = !(decoded.resultMathML?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                 guard hasLatex || hasMathML else { return }
                 turns.append(LiveTranscriptTurn(role: .assistant, text: "", mathExpression: decoded))
+                if activeToolLabel == "Writing equation..." {
+                    activeToolLabel = nil
+                }
+                MeekerHaptics.actionApproved()
+            }
+
+        case "live_image":
+            if let imgObj = obj["image"],
+               let imgData = try? JSONSerialization.data(withJSONObject: imgObj),
+               let decoded = try? JSONDecoder().decode(LiveGeneratedImage.self, from: imgData),
+               !decoded.imageBase64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                turns.append(LiveTranscriptTurn(role: .assistant, text: "", generatedImage: decoded))
+                if activeToolLabel == "Creating image..." {
+                    activeToolLabel = nil
+                }
                 MeekerHaptics.actionApproved()
             }
 
@@ -1287,6 +1308,7 @@ final class LiveCompanionEngine {
         case "update_apple_reminder": return "Updating Apple Reminder..."
         case "delete_apple_reminder": return "Deleting Apple Reminder..."
         case "display_math": return "Writing equation..."
+        case "generate_image": return "Creating image..."
         default: return "Working..."
         }
     }

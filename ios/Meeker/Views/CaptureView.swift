@@ -334,7 +334,8 @@ struct CaptureView: View {
                                     corrections = model.transcript
                                     editingTranscript = true
                                 } label: {
-                                    Text(exchange.text).multilineTextAlignment(.leading)
+                                    MathAwareText(text: exchange.text, font: .body, fontSizePt: 16)
+                                        .multilineTextAlignment(.leading)
                                         .padding(.vertical, 11).padding(.horizontal, 14)
                                         .background(MeekerTheme.field, in: RoundedRectangle(cornerRadius: 18))
                                 }
@@ -347,13 +348,16 @@ struct CaptureView: View {
                             VoiceOrb(diameter: 30)
                             if exchange.items.isEmpty {
                                 if let answer = model.captureAnswers[exchange.text] {
-                                    Text(answer).lineSpacing(3).textSelection(.enabled)
+                                    MathAwareText(text: answer, font: .body, fontSizePt: 17, lineSpacing: 3)
                                 } else if processing {
                                     ProgressView().controlSize(.small)
                                     Text("Thinking…").foregroundStyle(.secondary)
                                 } else {
-                                    Text(exchange.id == turns.last?.id && !model.liveSummary.isEmpty ? model.liveSummary : "Saved in Memory")
-                                        .textSelection(.enabled)
+                                    MathAwareText(
+                                        text: exchange.id == turns.last?.id && !model.liveSummary.isEmpty ? model.liveSummary : "Saved in Memory",
+                                        font: .body,
+                                        fontSizePt: 16
+                                    )
                                 }
                             } else {
                                 Text(selecting ? "Select actions" : "Here’s what I heard.")
@@ -1015,7 +1019,9 @@ private struct CaptureActionRow: View {
 
     @ViewBuilder private var receipt: some View {
         if item.kind == .searchQuery {
-            if let text = item.condensedAnswer ?? item.detailedAnswer { Text(text).lineLimit(4) }
+            if let text = item.condensedAnswer ?? item.detailedAnswer {
+                MathAwareText(text: text, font: .body, fontSizePt: 16, lineLimit: 4)
+            }
             HStack {
                 if let count = item.sources?.count { Text("\(count) sources").foregroundStyle(.secondary) }
                 openProject

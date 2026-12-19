@@ -292,10 +292,14 @@ struct MarkdownOutlineView: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(line.indent ? Color.secondary : MeekerTheme.amber)
                         .frame(minWidth: 14, alignment: .leading)
-                    Text((try? AttributedString(markdown: line.text)) ?? AttributedString(line.text))
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if MathMLRenderer.containsRenderableMath(line.text) {
+                        LiveMathProseTurnView(text: line.text, fontSizePt: 15)
+                    } else {
+                        Text((try? AttributedString(markdown: line.text)) ?? AttributedString(line.text))
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .padding(.leading, line.indent ? 18 : 0)
             }

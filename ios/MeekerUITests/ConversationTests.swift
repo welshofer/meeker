@@ -161,11 +161,16 @@ final class LiveCameraRotationTests: XCTestCase {
         let step1 = app.staticTexts["Set y equal to zero to find the roots."]
         XCTAssertTrue(step1.waitForExistence(timeout: 5))
 
-        // Expand preview width to verify side-by-side layout when available, or scroll up to verify inline MathML prose.
+        // Expand preview width to verify wide side-by-side layout when available.
         let resize = app.buttons["Resize preview"]
         if resize.exists {
             resize.tap()
         }
+
+        let cardShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        cardShot.name = "live-math-card-tight"
+        cardShot.lifetime = .keepAlways
+        add(cardShot)
 
         let mathProse = app.otherElements["live.math.prose"].firstMatch
         if !mathProse.waitForExistence(timeout: 2) {
@@ -174,11 +179,6 @@ final class LiveCameraRotationTests: XCTestCase {
         }
         XCTAssertTrue(mathProse.waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["To factor $y = x^2 - 8x + 15$, set $y = 0$ and find two numbers that multiply to 15 and add to -8."].exists)
-
-        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        shot.name = "live-math-quadratic-expanded"
-        shot.lifetime = .keepAlways
-        add(shot)
 
         // Toggle collapse and re-expand.
         let stepsToggle = app.buttons["live.math.stepsToggle"]

@@ -85,6 +85,68 @@ public struct LiveMathExpression: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// An image generated or transformed during a Live Companion session (such as a mathematical
+/// coordinate-plane graph, a camera style remix like manga/cartoon/B&W, or a voice-prompted illustration).
+public struct LiveGeneratedImage: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let caption: String?
+    public let prompt: String
+    public let mode: String
+    public let mimeType: String
+    public let imageBase64: String
+    public let aspectRatio: String?
+    public let model: String?
+    public let createdAt: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        title: String,
+        caption: String? = nil,
+        prompt: String = "",
+        mode: String = "illustration",
+        mimeType: String = "image/jpeg",
+        imageBase64: String,
+        aspectRatio: String? = nil,
+        model: String? = nil,
+        createdAt: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.caption = caption
+        self.prompt = prompt
+        self.mode = mode
+        self.mimeType = mimeType
+        self.imageBase64 = imageBase64
+        self.aspectRatio = aspectRatio
+        self.model = model
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, caption, prompt, mode, mimeType, imageBase64, aspectRatio, model, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "Generated Image"
+        self.caption = try? c.decodeIfPresent(String.self, forKey: .caption)
+        self.prompt = (try? c.decodeIfPresent(String.self, forKey: .prompt)) ?? ""
+        self.mode = (try? c.decodeIfPresent(String.self, forKey: .mode)) ?? "illustration"
+        self.mimeType = (try? c.decodeIfPresent(String.self, forKey: .mimeType)) ?? "image/jpeg"
+        self.imageBase64 = (try? c.decodeIfPresent(String.self, forKey: .imageBase64)) ?? ""
+        self.aspectRatio = try? c.decodeIfPresent(String.self, forKey: .aspectRatio)
+        self.model = try? c.decodeIfPresent(String.self, forKey: .model)
+        self.createdAt = try? c.decodeIfPresent(String.self, forKey: .createdAt)
+    }
+
+    /// Decodes the embedded base64 payload into raw image bytes.
+    public var decodedImageData: Data? {
+        Data(base64Encoded: imageBase64, options: .ignoreUnknownCharacters)
+    }
+}
+
 /// Zero-dependency, offline LaTeX-to-MathML Core compiler and MathML sanitizer for native WebKit rendering.
 /// Runs with zero JavaScript and strict offline CSP (`default-src 'none'; style-src 'unsafe-inline';`).
 public enum MathMLRenderer {
@@ -216,23 +278,18 @@ public enum MathMLRenderer {
               font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
               -webkit-text-size-adjust: 100%;
             }
-            body {
-              min-height: 100vh;
-              display: flex;
-              align-items: center;
-            }
             .math-stage {
               display: flex;
               align-items: center;
               justify-content: \(justify);
               min-width: 100%;
               width: max-content;
-              padding: 8px 6px;
+              padding: 3px 4px;
             }
             math {
               font-family: math, "STIX Two Math", "Cambria Math", "Apple Symbols", "Times New Roman", serif;
               font-size: \(String(format: "%.1f", clampedFont))px;
-              line-height: 1.35;
+              line-height: 1.2;
               color: \(ink);
             }
             mtable {
@@ -502,13 +559,13 @@ public enum MathMLRenderer {
         let lower = latex.lowercased()
         if lower.contains("\\begin{") {
             let rows = max(2, lower.components(separatedBy: "\\\\").count)
-            return Double(rows) * (fontSizePt * 1.65) + 22
+            return Double(rows) * (fontSizePt * 1.45) + 12
         }
         if lower.contains("\\frac") || lower.contains("\\dfrac") || lower.contains("\\binom")
             || lower.contains("\\sum") || lower.contains("\\prod") || lower.contains("\\int") || lower.contains("\\lim") {
-            return max(52, fontSizePt * 2.75)
+            return max(44, fontSizePt * 2.4)
         }
-        return max(40, fontSizePt * 2.05)
+        return max(30, fontSizePt * 1.65)
     }
 
     /// Produces a readable VoiceOver / plain-text summary for a LaTeX expression.

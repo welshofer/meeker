@@ -109,5 +109,24 @@ struct MathMLRendererTests {
 
         let currency = "Coffee costs $5 and lunch costs $15.50 today."
         #expect(MathMLRenderer.containsRenderableMath(currency) == false)
+
+        let importedScan = "Imported Image / Document Scan · Solve\n\nSource text\n$$\\int_{0}^{\\infty} 4 \\cdot \\sin(x) \\, dx$$"
+        #expect(MathMLRenderer.containsRenderableMath(importedScan) == true)
+        let scanHTML = MathMLRenderer.buildMixedProseHTML(importedScan, isDark: true)
+        #expect(scanHTML.contains("<msubsup>"))
+        #expect(scanHTML.contains("∞"))
+        #expect(!scanHTML.contains("$$\\int"))
+    }
+
+    @Test func liveGeneratedImageDecodesResiliently() throws {
+        let b64 = Data([0xFF, 0xD8, 0xFF, 0xD9]).base64EncodedString()
+        let json = """
+        {"id":"img_1","title":"Manga Desk","mode":"camera_remix","mimeType":"image/jpeg","imageBase64":"\(b64)","caption":"Transformed from live camera"}
+        """
+        let decoded = try JSONDecoder().decode(LiveGeneratedImage.self, from: Data(json.utf8))
+        #expect(decoded.id == "img_1")
+        #expect(decoded.title == "Manga Desk")
+        #expect(decoded.mode == "camera_remix")
+        #expect(decoded.decodedImageData == Data([0xFF, 0xD8, 0xFF, 0xD9]))
     }
 }

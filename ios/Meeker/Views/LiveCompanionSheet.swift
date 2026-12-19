@@ -466,6 +466,8 @@ struct LiveCompanionSheet: View {
                     ForEach(engine.turns) { turn in
                         if let math = turn.mathExpression {
                             MathExpressionCardView(expression: math)
+                        } else if let image = turn.generatedImage {
+                            LiveImageCardView(generatedImage: image)
                         } else if turn.role == .assistant && MathMLRenderer.containsRenderableMath(turn.text) {
                             LiveMathProseTurnView(text: turn.text)
                         } else {

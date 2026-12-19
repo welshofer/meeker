@@ -283,9 +283,13 @@ struct ActionItemCard: View {
     @ViewBuilder
     private func researchBriefPreviewBlock(condensed: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Markdown(condensed)
-                .markdownTheme(.meekerCompact)
-                .lineLimit(5)
+            if MathMLRenderer.containsRenderableMath(condensed) {
+                LiveMathProseTurnView(text: condensed, fontSizePt: 15)
+            } else {
+                Markdown(condensed)
+                    .markdownTheme(.meekerCompact)
+                    .lineLimit(5)
+            }
 
             let webCount = item.sources?.count ?? 0
             let userCount = item.userSourceCount ?? 0

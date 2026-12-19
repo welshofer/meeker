@@ -185,7 +185,7 @@ struct ProjectConversationView: View {
                     switch turn.result {
                     case let .matches(text):
                         Text("Local project search").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                        Text(text).lineSpacing(3).textSelection(.enabled)
+                        MathAwareText(text: text, font: .body, fontSizePt: 16, lineSpacing: 3)
                         Button("View sources") { onNavigate(.sources) }
                     case let .format(kind):
                         Label(kind.projectLabel, systemImage: kind.iconName).font(.headline)

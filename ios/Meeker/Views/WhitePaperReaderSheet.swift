@@ -1402,9 +1402,22 @@ private struct WhitePaperReaderSectionSliceView: View {
             ForEach(blocks) { block in
                 switch block {
                 case let .markdown(_, text):
-                    Markdown(text)
-                        .markdownTheme(.meekerEditorial)
-                        .textSelection(.enabled)
+                    if MathMLRenderer.containsRenderableMath(text) {
+                        let paragraphs = text.components(separatedBy: "\n\n")
+                        ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+                            if MathMLRenderer.containsRenderableMath(paragraph) {
+                                LiveMathProseTurnView(text: paragraph, fontSizePt: 16)
+                            } else if !paragraph.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Markdown(paragraph)
+                                    .markdownTheme(.meekerEditorial)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    } else {
+                        Markdown(text)
+                            .markdownTheme(.meekerEditorial)
+                            .textSelection(.enabled)
+                    }
                 case let .figure(_, asset, captionOverride):
                     WhitePaperFigureView(
                         asset: asset,

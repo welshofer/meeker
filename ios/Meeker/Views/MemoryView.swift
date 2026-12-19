@@ -438,9 +438,11 @@ private struct MemoryAnswerView: View {
                 HStack(alignment: .top, spacing: 12) {
                     Image("VoiceOrb").resizable().scaledToFit().frame(width: 36, height: 36)
                         .accessibilityHidden(true)
-                    Text(model.memoryAnswer ?? (model.memoryMatches.isEmpty ? "No matching conversations." : "Related conversations"))
-                        .font(.title3.bold())
-                        .textSelection(.enabled)
+                    MathAwareText(
+                        text: model.memoryAnswer ?? (model.memoryMatches.isEmpty ? "No matching conversations." : "Related conversations"),
+                        font: .title3.bold(),
+                        fontSizePt: 19
+                    )
                 }
                 .padding(.vertical, 14)
                 if model.memoryMatches.contains(where: { $0.sessionId != nil }) {
@@ -463,7 +465,7 @@ private struct MemoryAnswerView: View {
                         }
                         .accessibilityIdentifier("memory.session")
                     } else {
-                        Text(match.text).textSelection(.enabled)
+                        MathAwareText(text: match.text, font: .body, fontSizePt: 16)
                     }
                 }
                 answerActions.listRowSeparator(.hidden)
@@ -591,7 +593,7 @@ private struct ConversationDetail: View {
             if let draft = session.composerDraft {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Unsent draft").font(.headline)
-                    Text(draft).textSelection(.enabled)
+                    MathAwareText(text: draft, font: .body, fontSizePt: 16)
                 }.padding(.vertical, 12)
             }
             if !session.ideasSummary.isEmpty {
@@ -618,7 +620,7 @@ private struct ConversationDetail: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             Text("\(MarkdownExporter.wordCount(session.memoryTranscript)) words").font(.subheadline).foregroundStyle(.secondary)
-                            Text(session.memoryTranscript).textSelection(.enabled).lineSpacing(4)
+                            MathAwareText(text: session.memoryTranscript, font: .body, fontSizePt: 17, lineSpacing: 4)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding()
