@@ -16,7 +16,7 @@ import {
   type NormalizedLiveMathExpression,
 } from "./live-companion";
 
-export type CaptureAssistantMode = "auto" | "math" | "visual" | "chat";
+export type CaptureAssistantMode = "auto" | "math" | "visual" | "math_and_visual" | "chat";
 
 export interface CaptureHistoryTurn {
   role: "user" | "assistant";
@@ -35,7 +35,7 @@ export interface CaptureAssistantInput {
 }
 
 export interface CaptureAssistantResult {
-  kind: "math" | "visual" | "chat" | "action_plan";
+  kind: "math" | "visual" | "math_and_visual" | "chat" | "action_plan";
   reply: string;
   mathExpression?: NormalizedLiveMathExpression;
   image?: NormalizedLiveGeneratedImage;
@@ -68,24 +68,40 @@ const MATH_VERB_RE = /\b(?:solve|factor|factorize|integrate|differentiate|derive
 
 const MATH_SYMBOL_RE = /(?:[a-zA-Z]\s*=\s*[^=\n]*[+\-*/^]|[a-zA-Z]\^\d|\d+\s*[a-zA-Z]\s*[+\-]|\\(?:int|frac|sqrt|sum|lim|sin|cos|tan|log|ln)\b|\b(?:sin|cos|tan|log|ln|sqrt)\s*\([^)]+\)|\d+\s*[\^+\-*/×÷]\s*\d+\s*=)/i;
 
+const STEP_BY_STEP_FOLLOWUP_RE = /\b(?:step\s+by\s+step|show\s+(?:me\s+)?(?:the\s+)?(?:steps?|solution|work|derivation)|walk\s+me\s+through(?:\s+(?:it|the\s+solution|the\s+steps))?|how\s+(?:do|did)\s+(?:you|we|i)\s+(?:solve|get|factor|find)\b|solve\s+(?:it|this|that)\b|vertex|roots?|zeros?|intercepts?|discriminant|quadratic\s+formula|complete\s+the\s+square|verify|check\s+the\s+(?:answer|roots|solution))\b/i;
+
 export function classifyCaptureAssistantIntent(
   message: string,
   opts: {
     preferredMode?: CaptureAssistantMode;
     hasPriorMath?: boolean;
+    hasHistory?: boolean;
     hasProjectContext?: boolean;
   } = {},
-): "math" | "visual" | "chat" | "action_plan" {
+): "math" | "visual" | "math_and_visual" | "chat" | "action_plan" {
   const text = (message || "").trim();
   if (!text) return "chat";
 
+  if (opts.preferredMode === "math_and_visual") return "math_and_visual";
   if (opts.preferredMode === "visual") return "visual";
   if (opts.preferredMode === "math") return "math";
   if (opts.preferredMode === "chat") return "chat";
 
-  // Explicit graph/chart/plot/image requests always win over generic verbs
+  const isStudioDeliverable = /\b(?:google\s+slides?|slide\s*deck|white\s*paper|infographic|video\s+overview|spreadsheet|google\s+sheet)\b/i.test(text);
+  const wantsVisual = !isStudioDeliverable && VISUAL_GRAPH_RE.test(text);
+  const wantsMath = MATH_VERB_RE.test(text)
+    || MATH_SYMBOL_RE.test(text)
+    || ((opts.hasPriorMath || opts.hasHistory) && STEP_BY_STEP_FOLLOWUP_RE.test(text));
+
+  // Combined solve + graph/chart requests (e.g. "Solve and graph y=x^2-8x+15", "Factor and plot ...")
+  // must produce BOTH the step-by-step MathML card AND the plotted graph!
+  if (wantsVisual && (MATH_VERB_RE.test(text) || /\bstep\s+by\s+step\b/i.test(text))) {
+    return "math_and_visual";
+  }
+
+  // Explicit graph/chart/plot/image requests without a solve verb
   // (e.g. "Now graph it", "Chart it", "Plot y = x^2 - 8x + 15").
-  if (VISUAL_GRAPH_RE.test(text) && !/\b(?:google\s+slides?|slide\s*deck|white\s*paper|infographic|video\s+overview|spreadsheet|google\s+sheet)\b/i.test(text)) {
+  if (wantsVisual) {
     return "visual";
   }
 
@@ -95,16 +111,8 @@ export function classifyCaptureAssistantIntent(
     return "action_plan";
   }
 
-  // Explicit math solving, calculus, algebra, or equations.
-  if (MATH_VERB_RE.test(text) || MATH_SYMBOL_RE.test(text)) {
-    return "math";
-  }
-
-  // Contextual follow-ups immediately after solving math (e.g., "show the vertex", "check with quadratic formula").
-  if (
-    opts.hasPriorMath
-    && /\b(?:vertex|roots?|zeros?|intercepts?|discriminant|step\s+by\s+step|quadratic\s+formula|complete\s+the\s+square|derivative|integral|verify|check\s+the\s+(?:answer|roots|solution))\b/i.test(text)
-  ) {
+  // Explicit math solving, calculus, algebra, equations, or step-by-step follow-ups.
+  if (wantsMath) {
     return "math";
   }
 
@@ -233,11 +241,80 @@ export async function runCaptureAssistant(
   const intent = classifyCaptureAssistantIntent(message, {
     preferredMode: input.preferredMode,
     hasPriorMath: Boolean(input.lastMath),
+    hasHistory: history.length > 0,
     hasProjectContext: Boolean(input.projectContext?.trim()),
   });
 
   if (intent === "action_plan") {
     return { kind: "action_plan", reply: "" };
+  }
+
+  const persistVisualIfPossible = async (image: NormalizedLiveGeneratedImage): Promise<SessionVisualRecord | undefined> => {
+    const assetId = `cap_vis_${image.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 18) || Date.now()}`;
+    const ext = image.mimeType.includes("png") ? "png" : image.mimeType.includes("webp") ? "webp" : "jpg";
+    if (!deps.store || !input.sessionId?.trim() || !image.imageBase64) return undefined;
+    const buf = Buffer.from(image.imageBase64, "base64");
+    if (buf.length > 0 && buf.length <= 12 * 1024 * 1024) {
+      await deps.store.saveWhitePaperAssetBlob(input.userId, input.sessionId.trim(), {
+        assetId,
+        fileName: `${assetId}.${ext}`,
+        mimeType: image.mimeType || "image/jpeg",
+        data: buf,
+      }).catch(err => {
+        console.warn("[capture-assistant] Failed to persist visual blob:", err instanceof Error ? err.message : String(err));
+      });
+    }
+    return {
+      id: image.id,
+      assetId,
+      title: image.title,
+      mode: image.mode,
+      mimeType: image.mimeType || "image/jpeg",
+      createdAt: image.createdAt,
+      ...(image.caption ? { caption: image.caption } : {}),
+      ...(image.prompt ? { prompt: image.prompt.slice(0, 600) } : {}),
+      ...(image.aspectRatio ? { aspectRatio: image.aspectRatio } : {}),
+      ...(image.model ? { model: image.model } : {}),
+    };
+  };
+
+  if (intent === "math_and_visual") {
+    const solveMath = deps.synthesizeMath ?? synthesizeMathFromLiveTurn;
+    const planVisual = deps.planVisualPrompt ?? defaultPlanVisualPrompt;
+    const genImage = deps.generateImage ?? generateLiveImageAsset;
+    const priorContext = buildContextSummary(history, input.lastMath, input.projectContext);
+
+    const mathExpression = await solveMath({
+      userText: message,
+      previousUserText: priorContext || undefined,
+      assistantText: "Solve this step by step in clean LaTeX.",
+      videoFrame: null,
+    }).catch(() => null);
+
+    const effectiveMath = mathExpression ?? input.lastMath ?? null;
+    const spec = await planVisual({
+      message,
+      history,
+      lastMath: effectiveMath,
+      projectContext: input.projectContext,
+    });
+    const image = await genImage({
+      title: spec.title,
+      prompt: spec.prompt,
+      mode: spec.mode,
+      aspectRatio: spec.aspectRatio,
+      caption: spec.caption,
+      videoFrame: null,
+    });
+    const visual = await persistVisualIfPossible(image);
+    const reply = image.caption || mathExpression?.note || (mathExpression ? `Solved and graphed ${mathExpression.title}.` : `Here’s ${image.title}.`);
+    return {
+      kind: mathExpression ? "math_and_visual" : "visual",
+      reply,
+      ...(mathExpression ? { mathExpression } : {}),
+      image,
+      visual,
+    };
   }
 
   if (intent === "visual") {
@@ -257,36 +334,7 @@ export async function runCaptureAssistant(
       caption: spec.caption,
       videoFrame: null,
     });
-
-    let visual: SessionVisualRecord | undefined;
-    const assetId = `cap_vis_${image.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 18) || Date.now()}`;
-    const ext = image.mimeType.includes("png") ? "png" : image.mimeType.includes("webp") ? "webp" : "jpg";
-    if (deps.store && input.sessionId?.trim() && image.imageBase64) {
-      const buf = Buffer.from(image.imageBase64, "base64");
-      if (buf.length > 0 && buf.length <= 12 * 1024 * 1024) {
-        await deps.store.saveWhitePaperAssetBlob(input.userId, input.sessionId.trim(), {
-          assetId,
-          fileName: `${assetId}.${ext}`,
-          mimeType: image.mimeType || "image/jpeg",
-          data: buf,
-        }).catch(err => {
-          console.warn("[capture-assistant] Failed to persist visual blob:", err instanceof Error ? err.message : String(err));
-        });
-      }
-      visual = {
-        id: image.id,
-        assetId,
-        title: image.title,
-        mode: image.mode,
-        mimeType: image.mimeType || "image/jpeg",
-        createdAt: image.createdAt,
-        ...(image.caption ? { caption: image.caption } : {}),
-        ...(image.prompt ? { prompt: image.prompt.slice(0, 600) } : {}),
-        ...(image.aspectRatio ? { aspectRatio: image.aspectRatio } : {}),
-        ...(image.model ? { model: image.model } : {}),
-      };
-    }
-
+    const visual = await persistVisualIfPossible(image);
     const reply = image.caption || `Here’s ${image.title}.`;
     return { kind: "visual", reply, image, visual };
   }
@@ -326,6 +374,9 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
     // 1. Intent classification checks
     assert.equal(classifyCaptureAssistantIntent("Solve y=x^2-8x+15"), "math");
+    assert.equal(classifyCaptureAssistantIntent("Solve and graph y=x^2-8x+15"), "math_and_visual");
+    assert.equal(classifyCaptureAssistantIntent("Factor and plot x^2 - 5x + 6"), "math_and_visual");
+    assert.equal(classifyCaptureAssistantIntent("Show me the solution step by step", { hasHistory: true }), "math");
     assert.equal(classifyCaptureAssistantIntent("Find the integral of sin(x) dx"), "math");
     assert.equal(classifyCaptureAssistantIntent("Now graph it", { hasPriorMath: true }), "visual");
     assert.equal(classifyCaptureAssistantIntent("Now chart it", { hasPriorMath: true }), "visual");
@@ -334,6 +385,51 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(classifyCaptureAssistantIntent("Schedule dinner with Sam at 7pm"), "action_plan");
     assert.equal(classifyCaptureAssistantIntent("Research top 10 EV SUVs and write a white paper"), "action_plan");
     assert.equal(classifyCaptureAssistantIntent("Why does this parabola open upward?", { hasPriorMath: true }), "chat");
+
+    // 1b. Combined "Solve and graph y=x^2-8x+15" returns BOTH mathExpression AND image/visual!
+    let plannedWithMath: SessionMathExpression | null | undefined;
+    const combined = await runCaptureAssistant(
+      { userId: "u_cap", sessionId: "sess_cap_combo", message: "Solve and graph y=x^2-8x+15" },
+      {
+        store,
+        synthesizeMath: async () => ({
+          id: "math_combo_1",
+          title: "Solving a Quadratic Equation",
+          problemLatex: "y = x^2 - 8x + 15",
+          resultLatex: "x = 3 \\quad \\text{or} \\quad x = 5",
+          steps: [
+            { id: "c1", explanation: "Set y to 0.", latex: "x^2 - 8x + 15 = 0" },
+            { id: "c2", explanation: "Factor.", latex: "(x - 3)(x - 5) = 0" },
+          ],
+          createdAt: new Date().toISOString(),
+        }),
+        planVisualPrompt: async opts => {
+          plannedWithMath = opts.lastMath;
+          return {
+            title: "Graph of y = x² − 8x + 15",
+            prompt: "Plot parabola y = x^2 - 8x + 15 with roots (3,0), (5,0), vertex (4,-1).",
+            mode: "graph",
+            aspectRatio: "4:3",
+            caption: "Roots at (3, 0) and (5, 0), vertex at (4, −1).",
+          };
+        },
+        generateImage: async opts => ({
+          id: "img_combo_1",
+          title: opts.title,
+          caption: opts.caption,
+          prompt: opts.prompt,
+          mode: opts.mode,
+          mimeType: "image/jpeg",
+          imageBase64: Buffer.from("fake-combo-graph").toString("base64"),
+          aspectRatio: opts.aspectRatio,
+          createdAt: new Date().toISOString(),
+        }),
+      },
+    );
+    assert.equal(combined.kind, "math_and_visual");
+    assert.ok(combined.mathExpression && combined.mathExpression.steps.length === 2, "Combined request must include step-by-step mathExpression");
+    assert.ok(combined.image && combined.visual, "Combined request must also include graph image & visual record");
+    assert.equal(plannedWithMath?.id, "math_combo_1", "Graph planner must receive the freshly solved mathExpression");
 
     // 2. End-to-end "Solve y=x^2-8x+15" -> "Now chart it"
     const solved = await runCaptureAssistant(

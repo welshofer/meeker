@@ -47,6 +47,7 @@ private struct ProjectTurn: Identifiable {
         case loading(String)
         case math(LiveMathExpression, String?)
         case visual(LiveGeneratedImage, String?)
+        case mathAndVisual(LiveMathExpression, LiveGeneratedImage, String?)
         case answer(String)
         case matches(String)
         case format(PeerArtifactKind)
@@ -202,6 +203,12 @@ struct ProjectConversationView: View {
                         if let caption, !caption.isEmpty, caption != image.caption {
                             MathAwareText(text: caption, font: .body, fontSizePt: 15, lineSpacing: 3)
                         }
+                    case let .mathAndVisual(expr, image, note):
+                        MathExpressionCardView(expression: expr)
+                        LiveImageCardView(generatedImage: image)
+                        if let note, !note.isEmpty, note != expr.note, note != image.caption {
+                            MathAwareText(text: note, font: .body, fontSizePt: 15, lineSpacing: 3)
+                        }
                     case let .answer(text):
                         if text.contains("\n") && (text.contains("- ") || text.contains("1. ") || text.contains("###") || text.contains("$$")) {
                             MarkdownOutlineView(markdown: text)
@@ -353,12 +360,22 @@ struct ProjectConversationView: View {
 
         let hasPriorMath = session.turns.contains {
             if case .math = $0.result { return true }
+            if case .mathAndVisual = $0.result { return true }
             return false
         }
-        if let assistantMode = CaptureIntent.directAssistantMode(prompt, hasPriorMath: hasPriorMath),
-           (assistantMode == .math || assistantMode == .visual),
+        let hasPriorVisual = session.turns.contains {
+            if case .visual = $0.result { return true }
+            if case .mathAndVisual = $0.result { return true }
+            return false
+        }
+        if let assistantMode = CaptureIntent.directAssistantMode(prompt, hasPriorMath: hasPriorMath, hasPriorVisual: hasPriorVisual),
+           (assistantMode == .math || assistantMode == .visual || assistantMode == .mathAndVisual),
            !model.cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let status = assistantMode == .visual ? "Creating graph…" : "Solving equation…"
+            let status: String = switch assistantMode {
+            case .visual: "Creating graph…"
+            case .mathAndVisual: "Solving & graphing…"
+            default: "Solving equation…"
+            }
             let turn = ProjectTurn(prompt: prompt, result: .loading(status))
             let turnId = turn.id
             session.turns.append(turn)
@@ -369,6 +386,7 @@ struct ProjectConversationView: View {
             ].filter { !$0.isEmpty }.joined(separator: "\n\n")
             let lastMath = session.turns.reversed().compactMap { t -> LiveMathExpression? in
                 if case let .math(expr, _) = t.result { return expr }
+                if case let .mathAndVisual(expr, _, _) = t.result { return expr }
                 return nil
             }.first
             let history = session.turns.dropLast().suffix(6).compactMap { t -> CaptureAssistantTurn? in
@@ -383,7 +401,9 @@ struct ProjectConversationView: View {
                         projectContext: projectBrief,
                         preferredMode: assistantMode
                     )
-                    if let expr = res.mathExpression {
+                    if let expr = res.mathExpression, let img = res.image, !img.imageBase64.isEmpty {
+                        update(turnId, .mathAndVisual(expr, img, res.reply))
+                    } else if let expr = res.mathExpression {
                         update(turnId, .math(expr, res.reply))
                     } else if let img = res.image, !img.imageBase64.isEmpty {
                         update(turnId, .visual(img, res.reply))

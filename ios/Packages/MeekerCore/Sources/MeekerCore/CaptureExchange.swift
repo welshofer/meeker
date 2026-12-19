@@ -125,73 +125,120 @@ public enum CaptureIntent {
         MemorySearch.keywords(in: question)
     }
 
+    public enum CaptureComposerMode: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+        case chat
+        case research
+        case task
+
+        public var id: String { rawValue }
+
+        public var label: String {
+            switch self {
+            case .chat: "Chat"
+            case .research: "Research"
+            case .task: "Task"
+            }
+        }
+
+        public var iconName: String {
+            switch self {
+            case .chat: "bubble.left.and.bubble.right"
+            case .research: "doc.text.magnifyingglass"
+            case .task: "checklist"
+            }
+        }
+
+        public var placeholder: String {
+            switch self {
+            case .chat: "Message Meeker"
+            case .research: "Research a topic or start a project…"
+            case .task: "Add a task, reminder, or event…"
+            }
+        }
+    }
+
     public enum DirectAssistantMode: String, Codable, Hashable, Sendable {
         case math
         case visual
+        case mathAndVisual = "math_and_visual"
         case chat
     }
 
-    /// Classifies typed Capture turns that should be answered directly inline (step-by-step MathML,
-    /// Nano Banana graphs/charts/images, or conversational replies) instead of creating fake Research Projects.
-    /// Returns `nil` when the turn requests calendar events, tasks/reminders, or explicit multi-source research / Studio deliverables.
-    public static func directAssistantMode(_ text: String, hasPriorMath: Bool = false) -> DirectAssistantMode? {
+    /// Classifies typed Capture turns using a Chat-first policy so interactive chat, step-by-step math,
+    /// graphing, and combined solve+graph requests stay inline instead of creating unwanted Research Projects.
+    /// Returns `nil` when the user explicitly selected `Research` or `Task` mode, or typed an unmistakable
+    /// calendar/reminder/Studio deliverable command.
+    public static func directAssistantMode(
+        _ text: String,
+        hasPriorMath: Bool = false,
+        hasPriorVisual: Bool = false,
+        composerMode: CaptureComposerMode = .chat
+    ) -> DirectAssistantMode? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let lower = trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
 
-        let isStudioOrResearchDeliverable = lower.range(
-            of: #"\b(?:google\s+slides?|slide\s*deck|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|white\s*paper|google\s+sheet|spreadsheet|infographic|video\s+overview|explainer\s+video|parallax\s+story|deep\s+dive|research\b|investigate\b|look\s+up\b)\b"#,
-            options: .regularExpression
-        ) != nil
-
-        // 1. Graphing, charting, plotting, or image generation ("Now graph it", "Now chart it", "Plot y = sin(x)").
-        if !isStudioOrResearchDeliverable,
-           lower.range(
-            of: #"\b(?:graph|chart|plot|visualize|visualise|sketch\s+(?:the\s+)?(?:graph|curve|parabola|function)|draw\s+(?:the\s+)?(?:graph|curve|parabola|function|chart|plot|diagram|picture|image|illustration)|generate\s+(?:an?\s+)?(?:image|picture|photo|illustration|diagram|chart|graph)|create\s+(?:an?\s+)?(?:image|picture|illustration|diagram|chart|graph)|render\s+(?:an?\s+)?(?:image|picture|graph|chart)|turn\s+(?:this|it|that)\s+into\s+(?:manga|anime|cartoon|black\s+and\s+white|sketch|watercolor|pixel\s+art))\b"#,
-            options: .regularExpression
-           ) != nil {
-            return .visual
-        }
-
-        // 2. Explicit Calendar, Reminder/Task, or Research/Project requests stay in the Action Planner.
-        if isStudioOrResearchDeliverable
-            || lower.range(
-                of: #"\b(?:remind\s+me|add\s+(?:a\s+)?(?:reminder|task|todo|to-do|event)|schedule\b|book\s+(?:a|an|my|the)\b|put\s+(?:this|that|it)\s+on\s+my\s+calendar|on\s+my\s+(?:calendar|to-?do)|reschedule\b|don't\s+forget\s+to\b|i\s+need\s+to\b|remember\s+that\b)\b"#,
-                options: .regularExpression
-            ) != nil {
+        // Explicit composer mode overrides always route straight to the Research / Task pipeline.
+        if composerMode == .research || composerMode == .task {
             return nil
         }
 
-        // 3. Explicit math solving, calculus, algebra, or equations ("Solve y=x^2-8x+15", "Integral of sin(x) dx").
-        if lower.range(
+        let lower = trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
+
+        let isStudioOrResearchDeliverable = lower.range(
+            of: #"\b(?:google\s+slides?|slide\s*deck|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|white\s*paper|google\s+sheet|spreadsheet|infographic|video\s+overview|explainer\s+video|parallax\s+story|deep\s+dive|research\b|investigate\b)\b"#,
+            options: .regularExpression
+        ) != nil
+
+        let isExplicitAction = isStudioOrResearchDeliverable
+            || lower.range(
+                of: #"\b(?:remind\s+me|add\s+(?:a\s+)?(?:reminder|task|todo|to-do|event)|schedule\b|book\s+(?:a|an|my|the)\b|put\s+(?:this|that|it)\s+on\s+my\s+calendar|on\s+my\s+(?:calendar|to-?do)|reschedule\b|don't\s+forget\s+to\b|i\s+need\s+to\b|remember\s+that\b)\b"#,
+                options: .regularExpression
+            ) != nil
+
+        let wantsVisual = !isStudioOrResearchDeliverable
+            && lower.range(
+                of: #"\b(?:graph|chart|plot|visualize|visualise|sketch\s+(?:the\s+)?(?:graph|curve|parabola|function)|draw\s+(?:the\s+)?(?:graph|curve|parabola|function|chart|plot|diagram|picture|image|illustration)|generate\s+(?:an?\s+)?(?:image|picture|photo|illustration|diagram|chart|graph)|create\s+(?:an?\s+)?(?:image|picture|illustration|diagram|chart|graph)|render\s+(?:an?\s+)?(?:image|picture|graph|chart)|turn\s+(?:this|it|that)\s+into\s+(?:manga|anime|cartoon|black\s+and\s+white|sketch|watercolor|pixel\s+art))\b"#,
+                options: .regularExpression
+            ) != nil
+
+        let hasMathVerb = lower.range(
             of: #"\b(?:solve|factor|factorize|integrate|differentiate|derive|simplify|expand|evaluate|compute|calculate|quadratic|polynomial|inequality|matrix|eigenvalue|determinant|discriminant|integral|derivative)\b"#,
             options: .regularExpression
         ) != nil
-            || trimmed.range(
-                of: #"(?:[A-Za-z]\s*=\s*[^=\n]*[+\-*/^]|[A-Za-z]\^\d|\d+\s*[A-Za-z]\s*[+\-]|\\(?:int|frac|sqrt|sum|lim|sin|cos|tan|log|ln)\b|\b(?:sin|cos|tan|log|ln|sqrt)\s*\([^)]+\)|\d+\s*[\^+\-*/×÷]\s*\d+\s*=)"#,
-                options: .regularExpression
-            ) != nil {
-            return .math
-        }
 
-        // 4. Math follow-up immediately after a solved equation ("show the vertex", "check the roots").
-        if hasPriorMath,
-           lower.range(
-            of: #"\b(?:vertex|roots?|zeros?|intercepts?|discriminant|step\s+by\s+step|quadratic\s+formula|complete\s+the\s+square|verify|check\s+the\s+(?:answer|roots|solution))\b"#,
+        let hasMathSymbol = trimmed.range(
+            of: #"(?:[A-Za-z]\s*=\s*[^=\n]*[+\-*/^]|[A-Za-z]\^\d|\d+\s*[A-Za-z]\s*[+\-]|\\(?:int|frac|sqrt|sum|lim|sin|cos|tan|log|ln)\b|\b(?:sin|cos|tan|log|ln|sqrt)\s*\([^)]+\)|\d+\s*[\^+\-*/×÷]\s*\d+\s*=)"#,
             options: .regularExpression
-           ) != nil {
+        ) != nil
+
+        let hasStepFollowUp = lower.range(
+            of: #"\b(?:step\s+by\s+step|show\s+(?:me\s+)?(?:the\s+)?(?:steps?|solution|work|derivation)|walk\s+me\s+through|vertex|roots?|zeros?|intercepts?|discriminant|quadratic\s+formula|complete\s+the\s+square|verify|check\s+the\s+(?:answer|roots|solution))\b"#,
+            options: .regularExpression
+        ) != nil
+
+        // 1. Combined solve + graph/chart requests ("Solve and graph y=x^2-8x+15", "Factor and plot ...")
+        // produce BOTH step-by-step MathML AND the plotted graph together!
+        if wantsVisual && (hasMathVerb || lower.contains("step by step")) {
+            return .mathAndVisual
+        }
+
+        // 2. Pure graphing, charting, plotting, or image generation ("Now graph it", "Chart it", "Plot y = sin(x)").
+        if wantsVisual {
+            return .visual
+        }
+
+        // 3. Explicit Calendar, Reminder/Task, or Research/Studio deliverable commands route to the Action Planner.
+        if isExplicitAction {
+            return nil
+        }
+
+        // 4. Explicit math solving, calculus, algebra, equations, or step-by-step follow-ups after math/graphs.
+        if hasMathVerb || hasMathSymbol || ((hasPriorMath || hasPriorVisual) && hasStepFollowUp) {
             return .math
         }
 
-        // 5. Direct conversational questions or chat prompts (rather than turning them into fake Projects).
-        if trimmed.hasSuffix("?")
-            || lower.range(
-                of: #"^(?:why|how|what|explain|can\s+you|could\s+you|would\s+you|tell\s+me|help\s+me|show\s+me|summarize|translate|rewrite|draft|write\s+(?:me\s+)?a\b|hi\b|hello\b|hey\b|thanks\b|thank\s+you\b)"#,
-                options: .regularExpression
-            ) != nil {
-            return .chat
-        }
-
-        return nil
+        // 5. Chat-first default: every other typed prompt stays in fast interactive Chat
+        // (never silently creating a Research Project — users can escalate with 1 tap via "Turn into Project").
+        return .chat
     }
 }

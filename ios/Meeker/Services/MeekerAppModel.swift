@@ -1890,12 +1890,14 @@ final class MeekerAppModel {
     var captureMathCards: [String: LiveMathExpression] = [:]
     var captureVisualCards: [String: LiveGeneratedImage] = [:]
     var captureAssistantStatus: String?
+    var captureComposerMode: CaptureIntent.CaptureComposerMode = .chat
 
     private func resetCaptureConversationState() {
         captureAnswers = [:]
         captureMathCards = [:]
         captureVisualCards = [:]
         captureAssistantStatus = nil
+        captureComposerMode = .chat
     }
 
     func submitCaptureMessage(_ message: String) async {
@@ -1910,6 +1912,34 @@ final class MeekerAppModel {
 
     private func processCaptureTurn(_ text: String) async {
         let id = activeSessionId
+        let activeMode = captureComposerMode
+
+        // Explicit composer modes bypass chat heuristics and directly launch Research Projects or Tasks.
+        if activeMode == .research {
+            let lower = text.lowercased()
+            let isStudioDeliverable = lower.range(
+                of: #"\b(?:google\s+slides?|slide\s*deck|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|white\s*paper|google\s+sheet|spreadsheet|infographic|video\s+overview|explainer\s+video|parallax\s+story)\b"#,
+                options: .regularExpression
+            ) != nil
+            if isStudioDeliverable {
+                await runPipelineNow(forcePlan: true)
+            } else {
+                await escalateCaptureTurnToProject(text)
+            }
+            return
+        }
+
+        if activeMode == .task {
+            let beforeIDs = Set(activeSessionItems.map(\.id))
+            await runPipelineNow(forcePlan: true)
+            guard id == activeSessionId else { return }
+            let addedAny = activeSessionItems.contains { !beforeIDs.contains($0.id) && $0.status != .dismissed }
+            if !addedAny {
+                await escalateCaptureTurnToTask(text, approveImmediately: false)
+            }
+            return
+        }
+
         if let question = dayQuestion(for: text) {
             await answerDayQuestion(question, text: text)
         } else if let updated = CaptureIntent.retimedEvent(text, among: activeSessionItems) {
@@ -1931,13 +1961,72 @@ final class MeekerAppModel {
             lastPlannedText = transcript
             // The answer is already visible in the conversation. Keep it out of the next pipeline input.
             checkpointActiveDraft()
-        } else if let mode = CaptureIntent.directAssistantMode(text, hasPriorMath: !captureMathCards.isEmpty),
-                  hasCloudURL() {
+        } else if let mode = CaptureIntent.directAssistantMode(
+            text,
+            hasPriorMath: !captureMathCards.isEmpty,
+            hasPriorVisual: !captureVisualCards.isEmpty,
+            composerMode: .chat
+        ), hasCloudURL() {
             await respondWithCaptureAssistant(text: text, mode: mode)
         } else if text.count < 4 {
             checkpointActiveDraft()
         } else {
             await runPipelineNow(forcePlan: true)
+        }
+    }
+
+    /// Promotes any Capture chat message or explicit Research-mode prompt into a grounded Research Project
+    /// saved in the Projects tab and linked right inside the active Capture thread.
+    func escalateCaptureTurnToProject(_ exchangeText: String) async {
+        let cleaned = exchangeText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let answerContext = captureAnswers[cleaned]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes: String? = (answerContext?.isEmpty == false)
+            ? String(answerContext!.prefix(600))
+            : nil
+        if let created = await addManualAction(
+            kind: .searchQuery,
+            title: String(cleaned.prefix(120)),
+            notes: notes,
+            dueDate: nil,
+            start: nil,
+            end: nil,
+            allDay: false,
+            approveImmediately: true,
+            sessionId: activeSessionId,
+            sourceText: cleaned
+        ) {
+            lastPlannedText = transcript
+            checkpointActiveDraft()
+            MeekerHaptics.actionApproved()
+            showToast("Started project “\(created.title)”")
+        }
+    }
+
+    /// Promotes a Capture chat turn into a Today task linked inside the active conversation.
+    func escalateCaptureTurnToTask(_ exchangeText: String, approveImmediately: Bool = true) async {
+        let cleaned = exchangeText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let answerContext = captureAnswers[cleaned]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes: String? = (answerContext?.isEmpty == false)
+            ? String(answerContext!.prefix(600))
+            : nil
+        if let created = await addManualAction(
+            kind: .task,
+            title: String(cleaned.prefix(120)),
+            notes: notes,
+            dueDate: nil,
+            start: nil,
+            end: nil,
+            allDay: false,
+            approveImmediately: approveImmediately,
+            sessionId: activeSessionId,
+            sourceText: cleaned
+        ) {
+            lastPlannedText = transcript
+            checkpointActiveDraft()
+            MeekerHaptics.actionApproved()
+            showToast(approveImmediately ? "Added task “\(created.title)” to Today" : "Drafted task “\(created.title)”")
         }
     }
 
@@ -1981,14 +2070,20 @@ final class MeekerAppModel {
         var latestMath: LiveMathExpression? = nil
         for turn in turnsBefore.dropLast().suffix(8) {
             history.append(CaptureAssistantTurn(role: "user", text: turn))
+            var assistantBits: [String] = []
             if let math = captureMathCards[turn] {
                 latestMath = math
                 let p = math.problemLatex.map { "Problem: \($0). " } ?? ""
-                history.append(CaptureAssistantTurn(role: "assistant", text: "\(math.title). \(p)Result: \(math.resultLatex)"))
-            } else if let img = captureVisualCards[turn] {
-                history.append(CaptureAssistantTurn(role: "assistant", text: "Displayed visual: \(img.title). \(img.caption ?? "")"))
-            } else if let ans = captureAnswers[turn] {
-                history.append(CaptureAssistantTurn(role: "assistant", text: ans))
+                assistantBits.append("\(math.title). \(p)Result: \(math.resultLatex)")
+            }
+            if let img = captureVisualCards[turn] {
+                assistantBits.append("Displayed visual: \(img.title). \(img.caption ?? "")")
+            }
+            if assistantBits.isEmpty, let ans = captureAnswers[turn] {
+                assistantBits.append(ans)
+            }
+            if !assistantBits.isEmpty {
+                history.append(CaptureAssistantTurn(role: "assistant", text: assistantBits.joined(separator: "\n")))
             }
         }
         if latestMath == nil {
@@ -2000,6 +2095,7 @@ final class MeekerAppModel {
         captureAssistantStatus = switch mode {
         case .math: "Solving equation…"
         case .visual: "Creating graph…"
+        case .mathAndVisual: "Solving & graphing…"
         case .chat: "Thinking…"
         }
         defer {
@@ -2026,20 +2122,22 @@ final class MeekerAppModel {
                 return
             }
 
+            var attachedCard = false
             if let expr = response.mathExpression {
                 captureMathCards[text] = expr
-                if !response.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    captureAnswers[text] = response.reply
-                }
-                MeekerHaptics.actionApproved()
-            } else if let img = response.image, !img.imageBase64.isEmpty {
+                attachedCard = true
+            }
+            if let img = response.image, !img.imageBase64.isEmpty {
                 captureVisualCards[text] = img
-                if !response.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    captureAnswers[text] = response.reply
+                attachedCard = true
+            }
+            let cleanReply = response.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+            if attachedCard {
+                if !cleanReply.isEmpty {
+                    captureAnswers[text] = cleanReply
                 }
                 MeekerHaptics.actionApproved()
             } else {
-                let cleanReply = response.reply.trimmingCharacters(in: .whitespacesAndNewlines)
                 captureAnswers[text] = cleanReply.isEmpty ? "Done." : cleanReply
             }
 
@@ -9939,7 +10037,9 @@ final class MeekerAppModel {
         allDay: Bool,
         approveImmediately: Bool,
         priority: ActionPriority? = nil,
-        tags: [String]? = nil
+        tags: [String]? = nil,
+        sessionId: String? = nil,
+        sourceText: String? = nil
     ) async -> ActionItem? {
         let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedTitle.isEmpty else { return nil }
@@ -9954,7 +10054,7 @@ final class MeekerAppModel {
         var item = ActionItem(
             id: "act_manual_\(UUID().uuidString.prefix(8))",
             userId: cloudSettings.userId,
-            sessionId: "sess_manual_\(UUID().uuidString.lowercased())",
+            sessionId: sessionId ?? "sess_manual_\(UUID().uuidString.lowercased())",
             kind: kind,
             title: cleanedTitle,
             notes: cleanedNotes,
@@ -9966,7 +10066,7 @@ final class MeekerAppModel {
             dueDate: kind == .task ? dueDate : nil,
             uncertain: false,
             explicitCommand: true,
-            sourceText: "Manually added",
+            sourceText: sourceText ?? "Manually added",
             priority: inferredPriority,
             tags: (tags?.isEmpty == false) ? tags : nil,
             createdAt: nowISO,

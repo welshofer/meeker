@@ -252,10 +252,55 @@ struct CaptureView: View {
                     .accessibilityIdentifier("capture.starter.undo")
                 }
             }
+            if !recording {
+                composerModeBar
+            }
             composer.disabled(recording || requestingMic)
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 14)
+    }
+
+    private var composerModeBar: some View {
+        HStack(spacing: 8) {
+            ForEach(CaptureIntent.CaptureComposerMode.allCases) { mode in
+                let selected = model.captureComposerMode == mode
+                Button {
+                    MeekerHaptics.lightTap()
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) {
+                        if selected && mode != .chat {
+                            model.captureComposerMode = .chat
+                        } else {
+                            model.captureComposerMode = mode
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: mode.iconName)
+                            .font(.caption.weight(.semibold))
+                        Text(mode.label)
+                            .font(.caption.weight(selected ? .semibold : .medium))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(selected ? MeekerTheme.amber : .secondary)
+                    .background(
+                        selected ? MeekerTheme.amber.opacity(0.16) : MeekerTheme.field.opacity(0.6),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .stroke(selected ? MeekerTheme.amber.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .accessibilityLabel("\(mode.label) mode")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("capture.mode.\(mode.rawValue)")
+            }
+            Spacer(minLength: 0)
+        }
     }
 
     private var composer: some View {
@@ -271,7 +316,7 @@ struct CaptureView: View {
                 }
                 .accessibilityLabel("Add to conversation")
                 Divider().frame(height: 18).padding(.bottom, 15).padding(.trailing, 7)
-                TextField("Message Meeker", text: $model.captureDraft, axis: .vertical)
+                TextField(model.captureComposerMode.placeholder, text: $model.captureDraft, axis: .vertical)
                     .lineLimit(1...5).focused($editorFocused).padding(.vertical, 13)
                     .accessibilityIdentifier("capture.composer")
                     .meekerPaste()
@@ -351,6 +396,7 @@ struct CaptureView: View {
                         let visualCard = model.captureVisualCards[exchange.text]
                         let inlineAnswer = model.captureAnswers[exchange.text]
                         let isLatestTurn = exchange.id == turns.last?.id
+                        let hasChatOutput = mathCard != nil || visualCard != nil || inlineAnswer != nil
 
                         if mathCard != nil || visualCard != nil {
                             VStack(alignment: .leading, spacing: 10) {
@@ -371,17 +417,22 @@ struct CaptureView: View {
                             }
                             .padding(.top, 3)
                             .id("answer.\(exchange.id)")
+                        } else if let inlineAnswer {
+                            HStack(alignment: .top, spacing: 9) {
+                                VoiceOrb(diameter: 30)
+                                if inlineAnswer.contains("\n") && (inlineAnswer.contains("- ") || inlineAnswer.contains("1. ") || inlineAnswer.contains("###") || inlineAnswer.contains("$$")) {
+                                    MarkdownOutlineView(markdown: inlineAnswer)
+                                } else {
+                                    MathAwareText(text: inlineAnswer, font: .body, fontSizePt: 17, lineSpacing: 3)
+                                }
+                            }
+                            .padding(.top, 3)
+                            .id("answer.\(exchange.id)")
                         } else {
                             HStack(alignment: exchange.items.isEmpty ? .top : .center, spacing: 9) {
                                 VoiceOrb(diameter: 30)
                                 if exchange.items.isEmpty {
-                                    if let inlineAnswer {
-                                        if inlineAnswer.contains("\n") && (inlineAnswer.contains("- ") || inlineAnswer.contains("1. ") || inlineAnswer.contains("###") || inlineAnswer.contains("$$")) {
-                                            MarkdownOutlineView(markdown: inlineAnswer)
-                                        } else {
-                                            MathAwareText(text: inlineAnswer, font: .body, fontSizePt: 17, lineSpacing: 3)
-                                        }
-                                    } else if processing && isLatestTurn {
+                                    if processing && isLatestTurn {
                                         ProgressView().controlSize(.small)
                                         Text(model.captureAssistantStatus ?? "Thinking…").foregroundStyle(.secondary)
                                     } else if processing {
@@ -409,6 +460,14 @@ struct CaptureView: View {
                             }
                             .padding(.top, 3)
                             .id("answer.\(exchange.id)")
+                        }
+
+                        if isLatestTurn && hasChatOutput && !processing && !recording {
+                            captureEscalationBar(
+                                exchange: exchange,
+                                hasMath: mathCard != nil,
+                                hasVisual: visualCard != nil
+                            )
                         }
                         ForEach(exchange.items, id: \.self) { item in
                             CaptureActionRow(model: model, item: item, selecting: selecting,
@@ -479,6 +538,64 @@ struct CaptureView: View {
                 if ids.count < 2 { selectingExchange = nil }
             }
         }
+    }
+
+    private func captureEscalationBar(
+        exchange: CaptureExchange,
+        hasMath: Bool,
+        hasVisual: Bool
+    ) -> some View {
+        let alreadyProject = exchange.items.contains { $0.kind == .searchQuery }
+        let alreadyTask = exchange.items.contains { $0.kind == .task }
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if hasVisual && !hasMath {
+                    escalationChip("Show steps", icon: "function", id: "capture.escalate.steps") {
+                        model.captureComposerMode = .chat
+                        Task { await model.submitCaptureMessage("Show me the solution step by step") }
+                    }
+                }
+                if hasMath && !hasVisual {
+                    escalationChip("Graph it", icon: "chart.xyaxis.line", id: "capture.escalate.graph") {
+                        model.captureComposerMode = .chat
+                        Task { await model.submitCaptureMessage("Graph it") }
+                    }
+                }
+                if !alreadyProject {
+                    escalationChip("Turn into Project", icon: "folder.badge.plus", id: "capture.escalate.project") {
+                        Task { await model.escalateCaptureTurnToProject(exchange.text) }
+                    }
+                }
+                if !alreadyTask {
+                    escalationChip("Add task", icon: "checkmark.circle", id: "capture.escalate.task") {
+                        Task { await model.escalateCaptureTurnToTask(exchange.text) }
+                    }
+                }
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    private func escalationChip(_ title: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.medium))
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .foregroundStyle(.secondary)
+            .background(MeekerTheme.field.opacity(0.85), in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .accessibilityIdentifier(id)
     }
 
     private var previousDraft: String? {

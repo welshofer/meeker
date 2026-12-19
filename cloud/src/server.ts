@@ -3681,7 +3681,7 @@ const CaptureRespondSchema = z.object({
   })).max(24).optional(),
   lastMath: CaptureMathExpressionSchema.nullable().optional(),
   projectContext: z.string().max(4000).optional(),
-  preferredMode: z.enum(["auto", "math", "visual", "chat"]).optional(),
+  preferredMode: z.enum(["auto", "math", "visual", "math_and_visual", "chat"]).optional(),
   timeZone: z.string().max(64).optional(),
 }).strict();
 
@@ -3725,10 +3725,12 @@ api.post("/capture/respond", asyncHandler(async (req, res) => {
         });
         if (expr.resultLatex?.trim()) assistantLines.push(`Result: $$${stripDelim(expr.resultLatex)}$$`);
         if (expr.note?.trim()) assistantLines.push(expr.note.trim());
-      } else if (result.visual) {
+      }
+      if (result.visual) {
         const label = result.visual.mode === "graph" ? "Graph" : result.visual.mode === "camera_remix" ? "Camera Remix" : "Generated Image";
         assistantLines.push(result.visual.caption ? `[${label}: ${result.visual.title}] ${result.visual.caption}` : `[${label}: ${result.visual.title}]`);
-      } else if (result.reply) {
+      }
+      if (assistantLines.length === 0 && result.reply) {
         assistantLines.push(result.reply);
       }
 

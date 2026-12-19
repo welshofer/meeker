@@ -313,6 +313,14 @@ final class LiveCameraRotationTests: XCTestCase {
         XCTAssertTrue(imageCard.waitForExistence(timeout: 8))
         // Must NOT pollute typed Capture chat with fake "Open project" cards.
         XCTAssertFalse(app.buttons["Open project"].exists)
+        // Composer mode pills (Chat / Research / Task) must be present & interactive.
+        XCTAssertTrue(app.buttons["capture.mode.chat"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["capture.mode.research"].exists)
+        XCTAssertTrue(app.buttons["capture.mode.task"].exists)
+        // 1-tap inline escalation chips on the latest graph turn.
+        XCTAssertTrue(app.buttons["capture.escalate.steps"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["capture.escalate.project"].exists)
+        XCTAssertTrue(app.buttons["capture.escalate.task"].exists)
         Thread.sleep(forTimeInterval: 1.0)
 
         let captureShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
