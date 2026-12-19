@@ -261,6 +261,65 @@ final class LiveCameraRotationTests: XCTestCase {
         transcriptShot.lifetime = .keepAlways
         add(transcriptShot)
     }
+
+    func testProjectBriefAndStudyCardsRenderMathMLWithoutRawDollars() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--project-math-fixture"]
+        app.launch()
+
+        let projectsTab = app.buttons["Projects"].firstMatch
+        XCTAssertTrue(projectsTab.waitForExistence(timeout: 10))
+        projectsTab.tap()
+
+        let projectCard = app.staticTexts["Solving y = x² − 8x + 15"].firstMatch
+        XCTAssertTrue(projectCard.waitForExistence(timeout: 6))
+        projectCard.tap()
+
+        let studyButton = app.buttons["study.open"].firstMatch
+        XCTAssertTrue(studyButton.waitForExistence(timeout: 6))
+        Thread.sleep(forTimeInterval: 1.0)
+        // Raw dollar LaTeX must NOT appear as plain StaticText on the Brief screen.
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "$y = x^2")).firstMatch.exists)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "\\frac")).firstMatch.exists)
+
+        let briefShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        briefShot.name = "project-brief-math"
+        briefShot.lifetime = .keepAlways
+        add(briefShot)
+
+        studyButton.tap()
+        let reveal = app.buttons["study.reveal"].firstMatch
+        XCTAssertTrue(reveal.waitForExistence(timeout: 5))
+        reveal.tap()
+        Thread.sleep(forTimeInterval: 1.0)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "$")).firstMatch.exists)
+
+        let studyShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        studyShot.name = "project-study-card-math"
+        studyShot.lifetime = .keepAlways
+        add(studyShot)
+    }
+
+    func testCaptureTypedChatRendersInlineMathAndGraph() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--capture-math-fixture"]
+        app.launch()
+
+        let mathCard = app.otherElements["live.math.card"].firstMatch
+        XCTAssertTrue(mathCard.waitForExistence(timeout: 8))
+        let imageCard = app.otherElements["live.image.card"].firstMatch
+        XCTAssertTrue(imageCard.waitForExistence(timeout: 8))
+        // Must NOT pollute typed Capture chat with fake "Open project" cards.
+        XCTAssertFalse(app.buttons["Open project"].exists)
+        Thread.sleep(forTimeInterval: 1.0)
+
+        let captureShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        captureShot.name = "capture-typed-math-and-graph"
+        captureShot.lifetime = .keepAlways
+        add(captureShot)
+    }
 }
 
 @MainActor

@@ -8,6 +8,17 @@ import WebKit
 @MainActor
 private enum MathWebKitPool {
     static let nonPersistentStore: WKWebsiteDataStore = .nonPersistent()
+    /// Non-routable local origin so WebKit's site-isolation shares one warm WebContent process
+    /// across all offline MathML views instead of spawning a new XPC process per `baseURL: nil` load.
+    static let localBaseURL = URL(string: "https://math.meeker.invalid/")!
+
+    static func isAllowedInitialNavigation(_ action: WKNavigationAction) -> Bool {
+        guard action.navigationType == .other, (action.targetFrame?.isMainFrame ?? true) else {
+            return false
+        }
+        guard let url = action.request.url else { return true }
+        return url.absoluteString == "about:blank" || url == localBaseURL
+    }
 }
 
 /// WKWebView subclass that notifies its coordinator when layout width changes so DOM height
@@ -90,7 +101,7 @@ struct MathMLWebView: UIViewRepresentable {
             displayMode: true,
             centered: centered
         )
-        webView.loadHTMLString(html, baseURL: nil)
+        webView.loadHTMLString(html, baseURL: MathWebKitPool.localBaseURL)
     }
 
     @MainActor
@@ -113,10 +124,7 @@ struct MathMLWebView: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
         ) {
-            let isInitialAboutBlank = navigationAction.navigationType == .other
-                && (navigationAction.targetFrame?.isMainFrame ?? true)
-                && (navigationAction.request.url == nil || navigationAction.request.url?.absoluteString == "about:blank")
-            decisionHandler(isInitialAboutBlank ? .allow : .cancel)
+            decisionHandler(MathWebKitPool.isAllowedInitialNavigation(navigationAction) ? .allow : .cancel)
         }
 
         func measureExactStageHeight(in webView: WKWebView) {
@@ -240,7 +248,7 @@ private struct MathProseWebView: UIViewRepresentable {
         coordinator.lastRenderedKey = key
         coordinator.hasFinishedLoading = false
         let html = MathMLRenderer.buildMixedProseHTML(text, isDark: isDark, fontSizePt: Double(fontSizePt))
-        webView.loadHTMLString(html, baseURL: nil)
+        webView.loadHTMLString(html, baseURL: MathWebKitPool.localBaseURL)
     }
 
     @MainActor
@@ -263,10 +271,7 @@ private struct MathProseWebView: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
         ) {
-            let isInitialAboutBlank = navigationAction.navigationType == .other
-                && (navigationAction.targetFrame?.isMainFrame ?? true)
-                && (navigationAction.request.url == nil || navigationAction.request.url?.absoluteString == "about:blank")
-            decisionHandler(isInitialAboutBlank ? .allow : .cancel)
+            decisionHandler(MathWebKitPool.isAllowedInitialNavigation(navigationAction) ? .allow : .cancel)
         }
 
         func measureExactProseHeight(in webView: WKWebView) {
@@ -884,7 +889,7 @@ struct MathDocumentWebView: UIViewRepresentable {
         guard coordinator.lastHTML != html else { return }
         coordinator.lastHTML = html
         coordinator.hasFinishedLoading = false
-        webView.loadHTMLString(html, baseURL: nil)
+        webView.loadHTMLString(html, baseURL: MathWebKitPool.localBaseURL)
     }
 
     @MainActor
@@ -907,7 +912,7 @@ struct MathDocumentWebView: UIViewRepresentable {
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             if let html = lastHTML {
                 hasFinishedLoading = false
-                webView.loadHTMLString(html, baseURL: nil)
+                webView.loadHTMLString(html, baseURL: MathWebKitPool.localBaseURL)
             }
         }
 
@@ -916,10 +921,7 @@ struct MathDocumentWebView: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
         ) {
-            let isInitialAboutBlank = navigationAction.navigationType == .other
-                && (navigationAction.targetFrame?.isMainFrame ?? true)
-                && (navigationAction.request.url == nil || navigationAction.request.url?.absoluteString == "about:blank")
-            decisionHandler(isInitialAboutBlank ? .allow : .cancel)
+            decisionHandler(MathWebKitPool.isAllowedInitialNavigation(navigationAction) ? .allow : .cancel)
         }
 
         func measureExactDocHeight(in webView: WKWebView) {

@@ -2099,7 +2099,7 @@ struct ProjectsView: View {
             HStack(alignment: .center, spacing: 12) {
                 Button { workspace = ProjectRequest(item: item) } label: {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(item.title)
+                        Text(MathMLRenderer.prettyPlainText(for: item.title))
                             .font(.title3.bold())
                             .foregroundStyle(.primary)
                             .lineLimit(2)
@@ -2178,7 +2178,7 @@ struct ProjectsView: View {
                         formatKinds: uniqueKinds
                     )
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(item.title)
+                        Text(MathMLRenderer.prettyPlainText(for: item.title))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(2)

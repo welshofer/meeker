@@ -508,6 +508,17 @@ public struct MeekerAPIClient: Sendable {
         return (data, mime)
     }
 
+    public func respondToCapture(_ payload: CaptureAssistantRequest) async throws -> CaptureAssistantResponse {
+        let body = try JSONEncoder().encode(payload)
+        let req = try makeRequest(
+            path: "/api/capture/respond",
+            method: "POST",
+            body: body,
+            timeout: 75
+        )
+        return try await perform(req, as: CaptureAssistantResponse.self)
+    }
+
     public func regenerateWhitePaperAsset(
         reportId: String,
         assetId: String,

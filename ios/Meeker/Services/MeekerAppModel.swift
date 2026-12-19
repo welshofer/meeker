@@ -379,6 +379,28 @@ final class MeekerAppModel {
                         ),
                     ]
                 }
+                if ProcessInfo.processInfo.arguments.contains("--project-math-fixture") {
+                    state.actionItems = [
+                        ActionItem(
+                            id: "fixture-math-project",
+                            sessionId: "fixture-math-sess",
+                            kind: .searchQuery,
+                            title: "Solving y = x² − 8x + 15",
+                            status: .completed,
+                            condensedAnswer: #"The quadratic equation $y = x^2 - 8x + 15$ has roots at $x = 3$ and $x = 5$, a y-intercept at $(0, 15)$, and a vertex at $(4, -1)$. It factors as $y = (x - 3)(x - 5)$."#,
+                            detailedAnswer: """
+                            ## Roots (x-intercepts)
+                            Setting $y = 0$ yields $x^2 - 8x + 15 = 0$, which factors cleanly into $(x - 3)(x - 5) = 0$. The solutions are $x = 3$ and $x = 5$, corresponding to $(3, 0)$ and $(5, 0)$.
+
+                            ## Vertex (Minimum Point)
+                            Using the vertex formula $x = -\\frac{b}{2a}$, the axis of symmetry is $x = -\\frac{-8}{2(1)} = 4$. Substituting $x = 4$ gives $y = -1$.
+
+                            ## Discriminant
+                            The discriminant $\\Delta = b^2 - 4ac = (-8)^2 - 4(1)(15) = 64 - 60 = 4$. Because $\\Delta > 0$ and is a perfect square, the equation has two distinct rational real roots.
+                            """
+                        ),
+                    ]
+                }
                 state.preferences.syncAppleCalendar = false
                 state.preferences.syncAppleReminders = false
                 state.cloudSettings.serverURL = ""
@@ -389,6 +411,60 @@ final class MeekerAppModel {
         }
         guard !initial.isReadOnlySnapshot else { return }
         applyState(initial)
+        #if DEBUG
+        if isUITest && ProcessInfo.processInfo.arguments.contains("--capture-math-fixture") {
+            let solvePrompt = "Solve y=x^2-8x+15"
+            let graphPrompt = "Now graph it"
+            transcript = "\(solvePrompt)\n\n\(graphPrompt)"
+            lastSentText = transcript
+            lastPlannedText = transcript
+            captureMathCards[solvePrompt] = LiveMathExpression(
+                id: "cap_math_fixture",
+                title: "Solving a Quadratic Equation",
+                problemLatex: #"y = x^2 - 8x + 15"#,
+                resultLatex: #"x = 3 \quad \text{or} \quad x = 5"#,
+                steps: [
+                    LiveMathStep(explanation: "Set y equal to zero.", latex: #"x^2 - 8x + 15 = 0"#),
+                    LiveMathStep(explanation: "Factor the quadratic.", latex: #"(x - 3)(x - 5) = 0"#),
+                    LiveMathStep(explanation: "Solve each factor for x.", latex: #"x - 3 = 0 \quad \text{or} \quad x - 5 = 0"#),
+                ],
+                note: "Vertex at (4, −1), y-intercept at (0, 15)."
+            )
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: 480, height: 320))
+            let imgData = renderer.pngData { ctx in
+                UIColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1).setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 480, height: 320))
+                UIColor(white: 0.4, alpha: 0.6).setStroke()
+                let axes = UIBezierPath()
+                axes.move(to: CGPoint(x: 40, y: 240)); axes.addLine(to: CGPoint(x: 440, y: 240))
+                axes.move(to: CGPoint(x: 80, y: 30)); axes.addLine(to: CGPoint(x: 80, y: 290))
+                axes.lineWidth = 1.5
+                axes.stroke()
+                UIColor(red: 0.96, green: 0.60, blue: 0.24, alpha: 1).setStroke()
+                let curve = UIBezierPath()
+                curve.lineWidth = 3.5
+                for px in 0...320 {
+                    let x = Double(px) / 40.0 // 0..8
+                    let y = x * x - 8.0 * x + 15.0
+                    let sx = 80.0 + x * 40.0
+                    let sy = 240.0 - y * 12.0
+                    let pt = CGPoint(x: sx, y: sy)
+                    if px == 0 { curve.move(to: pt) } else { curve.addLine(to: pt) }
+                }
+                curve.stroke()
+            }
+            captureVisualCards[graphPrompt] = LiveGeneratedImage(
+                id: "cap_vis_fixture",
+                title: "Graph of y = x² − 8x + 15",
+                caption: "Roots at (3, 0) and (5, 0), vertex at (4, −1), y-intercept at (0, 15).",
+                prompt: "Plot y = x^2 - 8x + 15",
+                mode: "graph",
+                mimeType: "image/png",
+                imageBase64: imgData.base64EncodedString(),
+                aspectRatio: "4:3"
+            )
+        }
+        #endif
         if activeFocusSession == nil {
             FocusLiveActivityManager.shared.reconcile(nil)
             refreshFocusAlert()
@@ -1811,6 +1887,16 @@ final class MeekerAppModel {
 
     // The composer stays separate from the committed transcript until Send.
     var captureAnswers: [String: String] = [:]
+    var captureMathCards: [String: LiveMathExpression] = [:]
+    var captureVisualCards: [String: LiveGeneratedImage] = [:]
+    var captureAssistantStatus: String?
+
+    private func resetCaptureConversationState() {
+        captureAnswers = [:]
+        captureMathCards = [:]
+        captureVisualCards = [:]
+        captureAssistantStatus = nil
+    }
 
     func submitCaptureMessage(_ message: String) async {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1845,10 +1931,141 @@ final class MeekerAppModel {
             lastPlannedText = transcript
             // The answer is already visible in the conversation. Keep it out of the next pipeline input.
             checkpointActiveDraft()
+        } else if let mode = CaptureIntent.directAssistantMode(text, hasPriorMath: !captureMathCards.isEmpty),
+                  hasCloudURL() {
+            await respondWithCaptureAssistant(text: text, mode: mode)
         } else if text.count < 4 {
             checkpointActiveDraft()
         } else {
             await runPipelineNow(forcePlan: true)
+        }
+    }
+
+    /// Calls Meeker's unified Capture assistant (`/api/capture/respond`) to solve math step-by-step,
+    /// plot graphs/generate visuals, or reply directly in chat — without creating fake Research Projects.
+    func askCaptureAssistant(
+        message: String,
+        sessionId: String? = nil,
+        history: [CaptureAssistantTurn] = [],
+        lastMath: LiveMathExpression? = nil,
+        projectContext: String? = nil,
+        preferredMode: CaptureIntent.DirectAssistantMode? = nil
+    ) async throws -> CaptureAssistantResponse {
+        await ensureFirebaseAuthSession()
+        let request = CaptureAssistantRequest(
+            sessionId: sessionId,
+            message: message,
+            history: history.isEmpty ? nil : history,
+            lastMath: lastMath,
+            projectContext: projectContext,
+            preferredMode: preferredMode?.rawValue ?? "auto",
+            timeZone: TimeZone.current.identifier
+        )
+        return try await performAuthedCloudCall {
+            try await self.api.respondToCapture(request)
+        }
+    }
+
+    private func respondWithCaptureAssistant(text: String, mode: CaptureIntent.DirectAssistantMode) async {
+        debounceTask?.cancel()
+        pendingSince = nil
+        activePipelineTask?.cancel()
+        pipelineGeneration += 1
+        let generation = pipelineGeneration
+        let sessionId = activeSessionId
+        let turnsBefore = transcript.components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var history: [CaptureAssistantTurn] = []
+        var latestMath: LiveMathExpression? = nil
+        for turn in turnsBefore.dropLast().suffix(8) {
+            history.append(CaptureAssistantTurn(role: "user", text: turn))
+            if let math = captureMathCards[turn] {
+                latestMath = math
+                let p = math.problemLatex.map { "Problem: \($0). " } ?? ""
+                history.append(CaptureAssistantTurn(role: "assistant", text: "\(math.title). \(p)Result: \(math.resultLatex)"))
+            } else if let img = captureVisualCards[turn] {
+                history.append(CaptureAssistantTurn(role: "assistant", text: "Displayed visual: \(img.title). \(img.caption ?? "")"))
+            } else if let ans = captureAnswers[turn] {
+                history.append(CaptureAssistantTurn(role: "assistant", text: ans))
+            }
+        }
+        if latestMath == nil {
+            latestMath = sessions.first(where: { $0.id == sessionId })?.mathExpressions?.last
+        }
+
+        busyPlan = false
+        busySummary = true
+        captureAssistantStatus = switch mode {
+        case .math: "Solving equation…"
+        case .visual: "Creating graph…"
+        case .chat: "Thinking…"
+        }
+        defer {
+            if pipelineGeneration == generation && activeSessionId == sessionId {
+                busySummary = false
+                captureAssistantStatus = nil
+            }
+        }
+
+        do {
+            let response = try await askCaptureAssistant(
+                message: text,
+                sessionId: sessionId,
+                history: history,
+                lastMath: latestMath,
+                preferredMode: mode
+            )
+            guard !Task.isCancelled, pipelineGeneration == generation, activeSessionId == sessionId else { return }
+
+            if response.kind == "action_plan" {
+                busySummary = false
+                captureAssistantStatus = nil
+                await runPipelineNow(forcePlan: true)
+                return
+            }
+
+            if let expr = response.mathExpression {
+                captureMathCards[text] = expr
+                if !response.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    captureAnswers[text] = response.reply
+                }
+                MeekerHaptics.actionApproved()
+            } else if let img = response.image, !img.imageBase64.isEmpty {
+                captureVisualCards[text] = img
+                if !response.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    captureAnswers[text] = response.reply
+                }
+                MeekerHaptics.actionApproved()
+            } else {
+                let cleanReply = response.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                captureAnswers[text] = cleanReply.isEmpty ? "Done." : cleanReply
+            }
+
+            lastPlannedText = transcript
+            lastSentText = transcript
+
+            if let saved = response.session {
+                mergeRemoteSession(saved)
+                liveSummary = saved.liveSummary
+                ideasSummary = saved.ideasSummary
+                persistAndReloadWidgets()
+            } else {
+                checkpointActiveDraft()
+            }
+        } catch {
+            guard !Task.isCancelled, pipelineGeneration == generation, activeSessionId == sessionId else { return }
+            if mode == .chat {
+                // Fall back to standard Capture pipeline if chat endpoint is unreachable.
+                busySummary = false
+                captureAssistantStatus = nil
+                await runPipelineNow(forcePlan: true)
+            } else {
+                captureAnswers[text] = "I couldn’t finish that right now (\(error.localizedDescription)). Try again in a moment."
+                lastPlannedText = transcript
+                checkpointActiveDraft()
+            }
         }
     }
 
@@ -9884,7 +10101,7 @@ final class MeekerAppModel {
         lastSentText = transcript
         lastPlannedText = transcript
         lastSyncedTranscript = transcript
-        captureAnswers = [:]
+        resetCaptureConversationState()
         liveSummary = record.shareableSummary
         ideasSummary = record.ideasSummary
         compaction = TokenMetrics.computeCompaction(rawText: transcript, summaryText: liveSummary)
@@ -10076,7 +10293,7 @@ final class MeekerAppModel {
                 clearCurrentCapture()
                 dismissUndoClearBanner()
                 captureDraft = ""
-                captureAnswers = [:]
+                resetCaptureConversationState()
                 actionItems = []
                 sessions = []
                 pendingMutations = []
@@ -10305,7 +10522,7 @@ final class MeekerAppModel {
         clearCurrentCapture()
         dismissUndoClearBanner()
         captureDraft = ""
-        captureAnswers = [:]
+        resetCaptureConversationState()
         iCloudIdentityRestored = false
         dismissedGuestSyncBanner = false
         stopLiveSyncStream()
@@ -10365,7 +10582,7 @@ final class MeekerAppModel {
         lastSyncedTranscript = ""
         activeSessionId = "sess_\(UUID().uuidString.lowercased())"
 
-        captureAnswers = [:]
+        resetCaptureConversationState()
         captureDraft = ""
         if snapshot.hasContent {
             undoableCapture = snapshot
@@ -10435,7 +10652,7 @@ final class MeekerAppModel {
     func archiveAndStartNewSession() {
         checkpointActiveDraft()
         captureDraft = ""
-        captureAnswers = [:]
+        resetCaptureConversationState()
         dismissUndoClearBanner()
         speech.stopRecording()
         LiveActivityManager.shared.end()
@@ -10540,7 +10757,7 @@ final class MeekerAppModel {
 
         if activeSessionId == session.id {
             captureDraft = ""
-            captureAnswers = [:]
+            resetCaptureConversationState()
             speech.stopRecording()
             LiveActivityManager.shared.end()
             debounceTask?.cancel()
@@ -10603,6 +10820,7 @@ final class MeekerAppModel {
         if activeSessionId != session.id {
             checkpointActiveDraft()
             captureDraft = session.composerDraft ?? ""
+            resetCaptureConversationState()
             captureAnswers = session.captureAnswers ?? [:]
         }
         dismissUndoClearBanner()
@@ -11347,17 +11565,20 @@ final class MeekerAppModel {
             .map { $0.replacingOccurrences(of: "- ", with: "").replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces) }
             .first(where: { !$0.isEmpty }) ?? String(rawText.prefix(54))
         let existing = sessions.first(where: { $0.id == activeSessionId })
-        let validCorrected = (proofResult?.corrected == rawText) ? proofResult?.corrected : nil
+        let hasStructuredCaptureArchive = (existing?.mathExpressions?.isEmpty == false) || (existing?.visuals?.isEmpty == false)
+        let validCorrected = (proofResult?.corrected == rawText) ? proofResult?.corrected : (hasStructuredCaptureArchive ? existing?.correctedText : nil)
         let nowISO = ISO8601DateFormatter().string(from: Date())
         var record = MeekerSession(
             id: activeSessionId,
             userId: cloudSettings.userId,
             title: rawText.isEmpty ? "Unsent message" : (existing?.rawText.isEmpty == false ? existing?.title ?? title : title),
-            rawText: rawText,
+            rawText: hasStructuredCaptureArchive ? (existing?.rawText ?? rawText) : rawText,
             correctedText: validCorrected,
-            liveSummary: liveSummary,
-            ideasSummary: ideasSummary,
+            liveSummary: hasStructuredCaptureArchive && !(existing?.liveSummary.isEmpty ?? true) ? (existing?.liveSummary ?? liveSummary) : liveSummary,
+            ideasSummary: hasStructuredCaptureArchive && !(existing?.ideasSummary.isEmpty ?? true) ? (existing?.ideasSummary ?? ideasSummary) : ideasSummary,
             actionItemIds: activeSessionItems.map(\.id),
+            mathExpressions: existing?.mathExpressions,
+            visuals: existing?.visuals,
             compactionRatio: compaction?.ratioPercent,
             createdAt: existing?.createdAt ?? nowISO,
             updatedAt: nowISO

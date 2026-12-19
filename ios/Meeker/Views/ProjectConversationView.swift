@@ -44,6 +44,10 @@ private struct ProjectTurn: Identifiable {
     var result: Result
 
     enum Result {
+        case loading(String)
+        case math(LiveMathExpression, String?)
+        case visual(LiveGeneratedImage, String?)
+        case answer(String)
         case matches(String)
         case format(PeerArtifactKind)
         case proposal(ProjectDeckDraft)
@@ -183,6 +187,27 @@ struct ProjectConversationView: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 12) {
                     switch turn.result {
+                    case let .loading(status):
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(status).foregroundStyle(.secondary)
+                        }
+                    case let .math(expr, note):
+                        MathExpressionCardView(expression: expr)
+                        if let note, !note.isEmpty, note != expr.note {
+                            MathAwareText(text: note, font: .body, fontSizePt: 15, lineSpacing: 3)
+                        }
+                    case let .visual(image, caption):
+                        LiveImageCardView(generatedImage: image)
+                        if let caption, !caption.isEmpty, caption != image.caption {
+                            MathAwareText(text: caption, font: .body, fontSizePt: 15, lineSpacing: 3)
+                        }
+                    case let .answer(text):
+                        if text.contains("\n") && (text.contains("- ") || text.contains("1. ") || text.contains("###") || text.contains("$$")) {
+                            MarkdownOutlineView(markdown: text)
+                        } else {
+                            MathAwareText(text: text, font: .body, fontSizePt: 16, lineSpacing: 3)
+                        }
                     case let .matches(text):
                         Text("Local project search").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                         MathAwareText(text: text, font: .body, fontSizePt: 16, lineSpacing: 3)
@@ -319,6 +344,61 @@ struct ProjectConversationView: View {
         focused = false
         micWarning = nil
         model.rememberProjectMessage(prompt, title: title)
+
+        let formatReq = ProjectFormat(prompt)
+        if formatReq.target != nil {
+            session.turns.append(ProjectTurn(prompt: prompt, result: request(prompt)))
+            return
+        }
+
+        let hasPriorMath = session.turns.contains {
+            if case .math = $0.result { return true }
+            return false
+        }
+        if let assistantMode = CaptureIntent.directAssistantMode(prompt, hasPriorMath: hasPriorMath),
+           (assistantMode == .math || assistantMode == .visual),
+           !model.cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let status = assistantMode == .visual ? "Creating graph…" : "Solving equation…"
+            let turn = ProjectTurn(prompt: prompt, result: .loading(status))
+            let turnId = turn.id
+            session.turns.append(turn)
+            let projectBrief = [
+                title,
+                model.whitePaperReport(for: item)?.abstract ?? item.condensedAnswer ?? "",
+                String((model.whitePaperReport(for: item)?.markdown ?? item.detailedAnswer ?? "").prefix(1800)),
+            ].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            let lastMath = session.turns.reversed().compactMap { t -> LiveMathExpression? in
+                if case let .math(expr, _) = t.result { return expr }
+                return nil
+            }.first
+            let history = session.turns.dropLast().suffix(6).compactMap { t -> CaptureAssistantTurn? in
+                CaptureAssistantTurn(role: "user", text: t.prompt)
+            }
+            Task {
+                do {
+                    let res = try await model.askCaptureAssistant(
+                        message: prompt,
+                        history: history,
+                        lastMath: lastMath,
+                        projectContext: projectBrief,
+                        preferredMode: assistantMode
+                    )
+                    if let expr = res.mathExpression {
+                        update(turnId, .math(expr, res.reply))
+                    } else if let img = res.image, !img.imageBase64.isEmpty {
+                        update(turnId, .visual(img, res.reply))
+                    } else if !res.reply.isEmpty {
+                        update(turnId, .answer(res.reply))
+                    } else {
+                        update(turnId, .matches(localPassages(prompt)))
+                    }
+                } catch {
+                    update(turnId, .matches(localPassages(prompt)))
+                }
+            }
+            return
+        }
+
         session.turns.append(ProjectTurn(prompt: prompt, result: request(prompt)))
     }
 

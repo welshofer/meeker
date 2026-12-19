@@ -37,7 +37,10 @@ struct CaptureView: View {
     private var hasText: Bool { !model.transcript.isEmpty || !model.activeSessionItems.isEmpty }
     private var draft: String { model.captureDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var exchanges: [CaptureExchange] {
-        CaptureExchange.group(text: model.transcript, actions: model.activeSessionItems, answered: Set(model.captureAnswers.keys))
+        let answeredKeys = Set(model.captureAnswers.keys)
+            .union(model.captureMathCards.keys)
+            .union(model.captureVisualCards.keys)
+        return CaptureExchange.group(text: model.transcript, actions: model.activeSessionItems, answered: answeredKeys)
     }
 
     private var proposals: [ActionItem] {
@@ -344,36 +347,69 @@ struct CaptureView: View {
                                 .accessibilityHint("Edit transcript")
                             }
                         }
-                        HStack(alignment: exchange.items.isEmpty ? .top : .center, spacing: 9) {
-                            VoiceOrb(diameter: 30)
-                            if exchange.items.isEmpty {
-                                if let answer = model.captureAnswers[exchange.text] {
-                                    MathAwareText(text: answer, font: .body, fontSizePt: 17, lineSpacing: 3)
-                                } else if processing {
-                                    ProgressView().controlSize(.small)
-                                    Text("Thinking…").foregroundStyle(.secondary)
-                                } else {
-                                    MathAwareText(
-                                        text: exchange.id == turns.last?.id && !model.liveSummary.isEmpty ? model.liveSummary : "Saved in Memory",
-                                        font: .body,
-                                        fontSizePt: 16
-                                    )
+                        let mathCard = model.captureMathCards[exchange.text]
+                        let visualCard = model.captureVisualCards[exchange.text]
+                        let inlineAnswer = model.captureAnswers[exchange.text]
+                        let isLatestTurn = exchange.id == turns.last?.id
+
+                        if mathCard != nil || visualCard != nil {
+                            VStack(alignment: .leading, spacing: 10) {
+                                if let mathCard {
+                                    MathExpressionCardView(expression: mathCard)
                                 }
-                            } else {
-                                Text(selecting ? "Select actions" : "Here’s what I heard.")
-                                Spacer(minLength: 0)
-                                if exchange.items.filter(\.canApproveInConversation).count > 1 {
-                                    Button(selecting ? "Cancel" : "Select") {
-                                        selection = []
-                                        selectingExchange = selecting ? nil : exchange.id
+                                if let visualCard {
+                                    LiveImageCardView(generatedImage: visualCard)
+                                }
+                                if let inlineAnswer, !inlineAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                   inlineAnswer != mathCard?.note,
+                                   inlineAnswer != visualCard?.caption {
+                                    HStack(alignment: .top, spacing: 9) {
+                                        VoiceOrb(diameter: 28)
+                                        MathAwareText(text: inlineAnswer, font: .body, fontSizePt: 16, lineSpacing: 3)
                                     }
-                                    .font(.subheadline)
-                                    .frame(minHeight: 44)
                                 }
                             }
+                            .padding(.top, 3)
+                            .id("answer.\(exchange.id)")
+                        } else {
+                            HStack(alignment: exchange.items.isEmpty ? .top : .center, spacing: 9) {
+                                VoiceOrb(diameter: 30)
+                                if exchange.items.isEmpty {
+                                    if let inlineAnswer {
+                                        if inlineAnswer.contains("\n") && (inlineAnswer.contains("- ") || inlineAnswer.contains("1. ") || inlineAnswer.contains("###") || inlineAnswer.contains("$$")) {
+                                            MarkdownOutlineView(markdown: inlineAnswer)
+                                        } else {
+                                            MathAwareText(text: inlineAnswer, font: .body, fontSizePt: 17, lineSpacing: 3)
+                                        }
+                                    } else if processing && isLatestTurn {
+                                        ProgressView().controlSize(.small)
+                                        Text(model.captureAssistantStatus ?? "Thinking…").foregroundStyle(.secondary)
+                                    } else if processing {
+                                        ProgressView().controlSize(.small)
+                                        Text("Thinking…").foregroundStyle(.secondary)
+                                    } else {
+                                        MathAwareText(
+                                            text: isLatestTurn && !model.liveSummary.isEmpty ? model.liveSummary : "Saved in Memory",
+                                            font: .body,
+                                            fontSizePt: 16
+                                        )
+                                    }
+                                } else {
+                                    Text(selecting ? "Select actions" : "Here’s what I heard.")
+                                    Spacer(minLength: 0)
+                                    if exchange.items.filter(\.canApproveInConversation).count > 1 {
+                                        Button(selecting ? "Cancel" : "Select") {
+                                            selection = []
+                                            selectingExchange = selecting ? nil : exchange.id
+                                        }
+                                        .font(.subheadline)
+                                        .frame(minHeight: 44)
+                                    }
+                                }
+                            }
+                            .padding(.top, 3)
+                            .id("answer.\(exchange.id)")
                         }
-                        .padding(.top, 3)
-                        .id("answer.\(exchange.id)")
                         ForEach(exchange.items, id: \.self) { item in
                             CaptureActionRow(model: model, item: item, selecting: selecting,
                                 isSelected: selection.contains(item.id),

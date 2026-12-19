@@ -963,13 +963,13 @@ private struct WhitePaperReaderHeroCard: View {
                     .foregroundStyle(.white)
             }
 
-            Text(title)
+            Text(MathMLRenderer.prettyPlainText(for: title))
                 .font(.title2.weight(.bold))
                 .foregroundStyle(.white)
                 .fixedSize(horizontal: false, vertical: true)
 
             if let subtitle, !subtitle.isEmpty {
-                Text(subtitle)
+                Text(MathMLRenderer.prettyPlainText(for: subtitle))
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.86))
                     .fixedSize(horizontal: false, vertical: true)
@@ -995,7 +995,7 @@ private struct WhitePaperReaderHeroCard: View {
                         .tracking(0.9)
                         .foregroundStyle(MeekerTheme.warmGold)
 
-                    Text(abstract)
+                    Text(MathMLRenderer.prettyPlainText(for: abstract))
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.92))
                         .fixedSize(horizontal: false, vertical: true)
@@ -1171,19 +1171,19 @@ private struct WhitePaperReaderMetricsGrid: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 10)], spacing: 10) {
                 ForEach(metrics.prefix(6)) { metric in
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(metric.value)
+                        Text(MathMLRenderer.prettyPlainText(for: metric.value))
                             .font(.title3.weight(.bold))
                             .foregroundStyle(MeekerTheme.amber)
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
 
-                        Text(metric.label)
+                        Text(MathMLRenderer.prettyPlainText(for: metric.label))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
 
                         if let note = metric.note, !note.isEmpty {
-                            Text(note)
+                            Text(MathMLRenderer.prettyPlainText(for: note))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
@@ -1403,16 +1403,7 @@ private struct WhitePaperReaderSectionSliceView: View {
                 switch block {
                 case let .markdown(_, text):
                     if MathMLRenderer.containsRenderableMath(text) {
-                        let paragraphs = text.components(separatedBy: "\n\n")
-                        ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
-                            if MathMLRenderer.containsRenderableMath(paragraph) {
-                                LiveMathProseTurnView(text: paragraph, fontSizePt: 16)
-                            } else if !paragraph.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Markdown(paragraph)
-                                    .markdownTheme(.meekerEditorial)
-                                    .textSelection(.enabled)
-                            }
-                        }
+                        MarkdownOutlineView(markdown: text)
                     } else {
                         Markdown(text)
                             .markdownTheme(.meekerEditorial)

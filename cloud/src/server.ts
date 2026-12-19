@@ -7,6 +7,7 @@ import { z } from "zod";
 import { setLogLevel, LogLevel } from "@google/adk";
 import { MODEL, askAgent, askResearchAgent, audioTranscriber, memoryAnswerer, dailyBriefingSynthesizer } from "./agents/agents";
 import { runOrchestrator, type Stage } from "./agents/orchestrator";
+import { runCaptureAssistant } from "./services/capture-assistant";
 import {
   emitDecisionTelemetry,
   evaluateAutonomyGateWithDecisions,
@@ -3651,6 +3652,167 @@ async function executeActionItemRecord(
     return await store.updateActionItem(item.userId, item.id, { status: "failed", error: err?.message || String(err) });
   }
 }
+
+const CaptureMathStepSchema = z.object({
+  id: z.string().max(80).optional(),
+  explanation: z.string().max(600).default(""),
+  latex: z.string().max(1200).default(""),
+  mathML: z.string().max(6000).optional(),
+});
+
+const CaptureMathExpressionSchema = z.object({
+  id: z.string().max(80),
+  title: z.string().max(160),
+  problemLatex: z.string().max(1200).optional(),
+  problemMathML: z.string().max(6000).optional(),
+  resultLatex: z.string().max(1200),
+  resultMathML: z.string().max(6000).optional(),
+  steps: z.array(CaptureMathStepSchema).max(20).default([]),
+  note: z.string().max(800).optional(),
+  createdAt: z.string().max(64).optional(),
+});
+
+const CaptureRespondSchema = z.object({
+  sessionId: z.string().trim().min(1).max(120).optional(),
+  message: z.string().trim().min(1).max(MAX_TRANSCRIPT_CHARS),
+  history: z.array(z.object({
+    role: z.enum(["user", "assistant"]),
+    text: z.string().max(4000),
+  })).max(24).optional(),
+  lastMath: CaptureMathExpressionSchema.nullable().optional(),
+  projectContext: z.string().max(4000).optional(),
+  preferredMode: z.enum(["auto", "math", "visual", "chat"]).optional(),
+  timeZone: z.string().max(64).optional(),
+}).strict();
+
+api.post("/capture/respond", asyncHandler(async (req, res) => {
+  const data = parseOr400(CaptureRespondSchema, req.body || {}, res);
+  if (!data) return;
+  const { userId } = getAuthContext(req);
+  const result = await runCaptureAssistant(
+    {
+      userId,
+      sessionId: data.sessionId,
+      message: data.message,
+      history: data.history,
+      lastMath: data.lastMath ?? null,
+      projectContext: data.projectContext,
+      preferredMode: data.preferredMode,
+      timeZone: data.timeZone,
+    },
+    { store },
+  );
+
+  // Persist Capture math/visual/chat turns directly into Memory (sessions collection)
+  // so Memory immediately contains the full conversation, Notes, Transcript, equations, and visuals.
+  let savedSession = null;
+  if (result.kind !== "action_plan" && data.sessionId && !data.projectContext) {
+    try {
+      const existing = await store.getSession(userId, data.sessionId);
+      const now = new Date().toISOString();
+      const stripDelim = (s: string) => s.trim().replace(/^\$\$|\$\$$/g, "").replace(/^\$|\$$/g, "").trim();
+      const assistantLines: string[] = [];
+      if (result.mathExpression) {
+        const expr = result.mathExpression;
+        assistantLines.push(`**${expr.title}**`);
+        if (expr.problemLatex?.trim()) assistantLines.push(`Problem: $${stripDelim(expr.problemLatex)}$`);
+        expr.steps.forEach((step, idx) => {
+          const exp = step.explanation.trim();
+          const eq = step.latex.trim() ? `$${stripDelim(step.latex)}$` : "";
+          if (exp && eq) assistantLines.push(`${idx + 1}. ${exp}: ${eq}`);
+          else if (eq) assistantLines.push(`${idx + 1}. ${eq}`);
+          else if (exp) assistantLines.push(`${idx + 1}. ${exp}`);
+        });
+        if (expr.resultLatex?.trim()) assistantLines.push(`Result: $$${stripDelim(expr.resultLatex)}$$`);
+        if (expr.note?.trim()) assistantLines.push(expr.note.trim());
+      } else if (result.visual) {
+        const label = result.visual.mode === "graph" ? "Graph" : result.visual.mode === "camera_remix" ? "Camera Remix" : "Generated Image";
+        assistantLines.push(result.visual.caption ? `[${label}: ${result.visual.title}] ${result.visual.caption}` : `[${label}: ${result.visual.title}]`);
+      } else if (result.reply) {
+        assistantLines.push(result.reply);
+      }
+
+      const turnBlock = `You: ${data.message}\nMeeker: ${assistantLines.join("\n")}`;
+      const prevRaw = (existing?.correctedText || existing?.rawText || "").trim();
+      const nextRaw = prevRaw ? `${prevRaw}\n${turnBlock}` : turnBlock;
+
+      const mathList = [...(existing?.mathExpressions ?? [])];
+      if (result.mathExpression) {
+        const sig = `${(result.mathExpression.problemLatex || "").replace(/\s+/g, "")}|${result.mathExpression.resultLatex.replace(/\s+/g, "")}`;
+        const idx = mathList.findIndex(m => `${(m.problemLatex || "").replace(/\s+/g, "")}|${m.resultLatex.replace(/\s+/g, "")}` === sig);
+        if (idx >= 0) mathList[idx] = result.mathExpression;
+        else if (mathList.length < 24) mathList.push(result.mathExpression);
+      }
+      const visualList = [...(existing?.visuals ?? [])];
+      if (result.visual && !visualList.some(v => v.assetId === result.visual!.assetId) && visualList.length < 16) {
+        visualList.push(result.visual);
+      }
+
+      const takeawayLines: string[] = [];
+      for (const expr of mathList) {
+        const p = expr.problemLatex?.trim() ? `$${stripDelim(expr.problemLatex)}$` : "";
+        const r = expr.resultLatex?.trim() ? `$${stripDelim(expr.resultLatex)}$` : "";
+        takeawayLines.push(p && r ? `- **${expr.title}:** ${p} → ${r}` : `- **${expr.title}:** ${r || p}`);
+      }
+      for (const v of visualList) {
+        const label = v.mode === "graph" ? "Graph" : v.mode === "camera_remix" ? "Camera Remix" : "Visual";
+        takeawayLines.push(v.caption ? `- **${label}:** ${v.title} — ${v.caption}` : `- **${label}:** ${v.title}`);
+      }
+      if (!takeawayLines.length && result.reply) {
+        takeawayLines.push(`- ${result.reply.split("\n")[0].slice(0, 220)}`);
+      }
+      const ideasSummary = takeawayLines.join("\n") || existing?.ideasSummary || "";
+
+      const noteSections: string[] = [];
+      for (const expr of mathList) {
+        const block = [`### ${expr.title}`];
+        if (expr.problemLatex?.trim()) block.push(`- **Problem:** $${stripDelim(expr.problemLatex)}$`);
+        expr.steps.forEach((step, idx) => {
+          const exp = step.explanation.trim();
+          const eq = step.latex.trim() ? `$${stripDelim(step.latex)}$` : "";
+          if (exp && eq) block.push(`${idx + 1}. ${exp}: ${eq}`);
+          else if (eq) block.push(`${idx + 1}. ${eq}`);
+          else if (exp) block.push(`${idx + 1}. ${exp}`);
+        });
+        if (expr.resultLatex?.trim()) block.push(`- **Result:** $${stripDelim(expr.resultLatex)}$`);
+        if (expr.note?.trim()) block.push(`- ${expr.note.trim()}`);
+        noteSections.push(block.join("\n"));
+      }
+      if (visualList.length) {
+        noteSections.push([
+          "### Visuals & Graphs",
+          ...visualList.map(v => {
+            const label = v.mode === "graph" ? "Graph" : v.mode === "camera_remix" ? "Camera Remix" : "Visual";
+            return v.caption ? `- **${label} — ${v.title}:** ${v.caption}` : `- **${label}:** ${v.title}`;
+          }),
+        ].join("\n"));
+      }
+      const liveSummary = noteSections.join("\n\n") || existing?.liveSummary || ideasSummary;
+      const derivedTitle = mathList[0]?.title || visualList[0]?.title || existing?.title || deriveSessionTitle(data.message, ideasSummary);
+
+      savedSession = await store.upsertSession({
+        id: data.sessionId,
+        userId,
+        title: derivedTitle,
+        rawText: nextRaw,
+        correctedText: nextRaw,
+        liveSummary,
+        ideasSummary,
+        actionItemIds: existing?.actionItemIds ?? [],
+        ...(mathList.length > 0 ? { mathExpressions: mathList } : {}),
+        ...(visualList.length > 0 ? { visuals: visualList } : {}),
+        wordCount: nextRaw.split(/\s+/).filter(Boolean).length,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      });
+      emitUserSyncEvent(userId, { type: "session_upsert", session: savedSession });
+    } catch (err) {
+      console.warn("[capture/respond] Session persistence warning:", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  res.json({ ...result, ...(savedSession ? { session: savedSession } : {}) });
+}));
 
 // Sessions & Action Items CRUD (drives iOS Inbox, Today, Memory History, and Widgets)
 api.get("/sessions", asyncHandler(async (req, res) => {

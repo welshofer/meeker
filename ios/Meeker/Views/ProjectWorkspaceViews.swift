@@ -2489,13 +2489,29 @@ private struct WorkspaceBriefTabView: View {
 
                 ProjectStudyButton(snapshot: snapshot)
 
-                ForEach(snapshot.takeaways) { point in
-                    Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        if let heading = point.heading, !heading.isEmpty {
-                            Text(heading).font(.headline)
+                let hasMathTakeaways = snapshot.takeaways.contains {
+                    MathMLRenderer.containsRenderableMath($0.detail)
+                        || MathMLRenderer.containsRenderableMath($0.heading ?? "")
+                }
+                if hasMathTakeaways {
+                    let combinedTakeaways = snapshot.takeaways.map { point -> String in
+                        if let heading = point.heading?.trimmingCharacters(in: .whitespacesAndNewlines), !heading.isEmpty {
+                            return "### \(heading)\n\(point.detail)"
                         }
-                        Text(point.detail).lineSpacing(4).textSelection(.enabled)
+                        return point.detail
+                    }.joined(separator: "\n\n")
+                    Divider()
+                    MarkdownOutlineView(markdown: combinedTakeaways)
+                        .accessibilityIdentifier("project.brief.mathTakeaways")
+                } else {
+                    ForEach(snapshot.takeaways) { point in
+                        Divider()
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let heading = point.heading, !heading.isEmpty {
+                                Text(heading).font(.headline)
+                            }
+                            Text(point.detail).lineSpacing(4).textSelection(.enabled)
+                        }
                     }
                 }
 
@@ -2667,14 +2683,34 @@ private struct ProjectStudySheet: View {
             Label(card.source.rawValue, systemImage: card.source == .metric ? "chart.bar" : "rectangle.stack")
                 .font(.headline)
                 .foregroundStyle(MeekerTheme.amber)
-            Text(verbatim: card.prompt)
-                .font(.title.weight(.semibold))
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityFocused($focus, equals: .prompt)
-                .accessibilityIdentifier("study.prompt")
+            if MathMLRenderer.containsRenderableMath(card.prompt) {
+                MathAwareText(text: card.prompt, font: .title.weight(.semibold), fontSizePt: 22)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($focus, equals: .prompt)
+                    .accessibilityIdentifier("study.prompt")
+            } else {
+                Text(verbatim: card.prompt)
+                    .font(.title.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($focus, equals: .prompt)
+                    .accessibilityIdentifier("study.prompt")
+            }
             if session.revealed {
                 Divider()
+            }
+            if MathMLRenderer.containsRenderableMath(card.answer) {
+                // Pre-warm the MathML WebView while the user reads the prompt so tapping
+                // "Reveal answer" displays crisp MathML in 0ms with zero WebKit flash.
+                MathAwareText(text: card.answer, font: .title3, fontSizePt: 18, lineSpacing: 4)
+                    .opacity(session.revealed ? 1 : 0)
+                    .frame(maxHeight: session.revealed ? nil : 0, alignment: .top)
+                    .clipped()
+                    .allowsHitTesting(session.revealed)
+                    .accessibilityHidden(!session.revealed)
+                    .accessibilityFocused($focus, equals: .answer)
+                    .accessibilityIdentifier(session.revealed ? "study.answer" : "study.answer.prewarm")
+            } else if session.revealed {
                 Text(verbatim: card.answer)
                     .font(.title3)
                     .lineSpacing(4)
@@ -2835,8 +2871,8 @@ private struct StudyDesign: Hashable {
     init(card: ProjectStudyCard, includesAnswer: Bool, palette: Palette) {
         self.palette = palette
         category = card.source.rawValue
-        prompt = card.prompt
-        answer = includesAnswer ? card.answer : nil
+        prompt = MathMLRenderer.prettyPlainText(for: card.prompt)
+        answer = includesAnswer ? MathMLRenderer.prettyPlainText(for: card.answer) : nil
     }
 
     var imageDescription: String {
@@ -3084,7 +3120,7 @@ private struct WorkspaceBriefHeroCard: View {
                 }
             }
             if !snapshot.abstract.isEmpty {
-                Text(snapshot.abstract).lineSpacing(4).textSelection(.enabled)
+                MathAwareText(text: snapshot.abstract, font: .body, fontSizePt: 16, lineSpacing: 4)
             } else if snapshot.takeaways.isEmpty && !snapshot.isResearchRunning {
                 Text(snapshot.originKind == .userSources
                      ? "Your sources are ready. Ask a question or choose a format to create something from them."
@@ -3092,7 +3128,8 @@ private struct WorkspaceBriefHeroCard: View {
                     .foregroundStyle(.secondary)
             }
             if let subtitle = snapshot.subtitle, subtitle != snapshot.abstract {
-                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                MathAwareText(text: subtitle, font: .subheadline, fontSizePt: 14)
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3169,19 +3206,19 @@ private struct WorkspaceKeyMetricsGrid: View {
             LazyVGrid(columns: columns, spacing: 10) {
                 ForEach(metrics.prefix(6)) { metric in
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(metric.value)
+                        Text(MathMLRenderer.prettyPlainText(for: metric.value))
                             .font(.title3.weight(.bold))
                             .foregroundStyle(MeekerTheme.amber)
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
 
-                        Text(metric.label)
+                        Text(MathMLRenderer.prettyPlainText(for: metric.label))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
 
                         if let note = metric.note, !note.isEmpty {
-                            Text(note)
+                            Text(MathMLRenderer.prettyPlainText(for: note))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)

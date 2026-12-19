@@ -4841,6 +4841,53 @@ public struct MeekerSession: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public struct CaptureAssistantTurn: Codable, Hashable, Sendable {
+    public var role: String
+    public var text: String
+
+    public init(role: String, text: String) {
+        self.role = role
+        self.text = text
+    }
+}
+
+public struct CaptureAssistantRequest: Encodable, Sendable {
+    public var sessionId: String?
+    public var message: String
+    public var history: [CaptureAssistantTurn]?
+    public var lastMath: LiveMathExpression?
+    public var projectContext: String?
+    public var preferredMode: String?
+    public var timeZone: String?
+
+    public init(
+        sessionId: String? = nil,
+        message: String,
+        history: [CaptureAssistantTurn]? = nil,
+        lastMath: LiveMathExpression? = nil,
+        projectContext: String? = nil,
+        preferredMode: String? = nil,
+        timeZone: String? = TimeZone.current.identifier
+    ) {
+        self.sessionId = sessionId
+        self.message = message
+        self.history = history
+        self.lastMath = lastMath
+        self.projectContext = projectContext
+        self.preferredMode = preferredMode
+        self.timeZone = timeZone
+    }
+}
+
+public struct CaptureAssistantResponse: Decodable, Sendable {
+    public let kind: String
+    public let reply: String
+    public let mathExpression: LiveMathExpression?
+    public let image: LiveGeneratedImage?
+    public let visual: SessionSavedVisual?
+    public let session: MeekerSession?
+}
+
 // MARK: - Preferences, Settings, Widgets & Briefings
 
 public enum LiveThinkingLevel: String, Codable, CaseIterable, Sendable, Identifiable {

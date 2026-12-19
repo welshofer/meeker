@@ -192,4 +192,16 @@ struct MathMLRendererTests {
         #expect(transcriptHTML.contains("math-card"))
         #expect(transcriptHTML.contains("<math"))
     }
+
+    @Test func captureIntentRoutesMathGraphAndChatWithoutFakeProjects() {
+        #expect(CaptureIntent.directAssistantMode("Solve y=x^2-8x+15") == .math)
+        #expect(CaptureIntent.directAssistantMode("Integrate sin(x) dx") == .math)
+        #expect(CaptureIntent.directAssistantMode("Now graph it", hasPriorMath: true) == .visual)
+        #expect(CaptureIntent.directAssistantMode("Now chart it", hasPriorMath: true) == .visual)
+        #expect(CaptureIntent.directAssistantMode("Plot y = sin(x) from 0 to 2pi") == .visual)
+        #expect(CaptureIntent.directAssistantMode("Why does this parabola open upward?", hasPriorMath: true) == .chat)
+        #expect(CaptureIntent.directAssistantMode("Remind me to call Maya tomorrow, book a dive today at 2pm, and research kelp recovery.") == nil)
+        #expect(CaptureIntent.directAssistantMode("Research top 10 EV SUVs and write a white paper") == nil)
+        #expect(CaptureIntent.directAssistantMode("Make 6 slides on battery tech") == nil)
+    }
 }
