@@ -34,7 +34,6 @@ struct MathMLWebView: UIViewRepresentable {
         webView.scrollView.bouncesZoom = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.navigationDelegate = context.coordinator
-        context.coordinator.observe(webView: webView)
 
         loadIfNeeded(into: webView, coordinator: context.coordinator)
         return webView
@@ -46,7 +45,6 @@ struct MathMLWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        coordinator.invalidateObservation()
         uiView.navigationDelegate = nil
     }
 
@@ -54,8 +52,6 @@ struct MathMLWebView: UIViewRepresentable {
         let key = "\(latex)\u{1F}\(rawMathML ?? "")\u{1F}\(isDark)\u{1F}\(Int((fontSizePt * 10).rounded()))\u{1F}\(centered)"
         guard coordinator.lastRenderedKey != key else { return }
         coordinator.lastRenderedKey = key
-        coordinator.didFinishCurrentLoad = false
-        coordinator.heightAdjustmentsForCurrentLoad = 0
         let html = MathMLRenderer.buildDisplayHTML(
             latex: latex,
             rawMathML: rawMathML,
@@ -71,33 +67,13 @@ struct MathMLWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         var measuredHeight: Binding<CGFloat>
         var lastRenderedKey: String?
-        var didFinishCurrentLoad = false
-        var heightAdjustmentsForCurrentLoad = 0
-        private var contentSizeObservation: NSKeyValueObservation?
-        private weak var observedWebView: WKWebView?
 
         init(measuredHeight: Binding<CGFloat>) {
             self.measuredHeight = measuredHeight
         }
 
-        func observe(webView: WKWebView) {
-            observedWebView = webView
-            contentSizeObservation = webView.scrollView.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in
-                    self?.syncHeightIfNeeded()
-                }
-            }
-        }
-
-        func invalidateObservation() {
-            contentSizeObservation?.invalidate()
-            contentSizeObservation = nil
-            observedWebView = nil
-        }
-
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            didFinishCurrentLoad = true
-            syncHeightIfNeeded()
+            measureExactStageHeight(in: webView)
         }
 
         func webView(
@@ -111,15 +87,19 @@ struct MathMLWebView: UIViewRepresentable {
             decisionHandler(isInitialAboutBlank ? .allow : .cancel)
         }
 
-        private func syncHeightIfNeeded() {
-            guard didFinishCurrentLoad, let webView = observedWebView, heightAdjustmentsForCurrentLoad < 2 else { return }
-            let reported = webView.scrollView.contentSize.height
-            let currentBoundsHeight = max(measuredHeight.wrappedValue, webView.bounds.height)
-            guard reported.isFinite, reported > currentBoundsHeight + 2 else { return }
-            let target = min(300, max(28, ceil(reported)))
-            guard target > measuredHeight.wrappedValue + 2 else { return }
-            heightAdjustmentsForCurrentLoad += 1
-            measuredHeight.wrappedValue = target
+        private func measureExactStageHeight(in webView: WKWebView) {
+            // Host-side isolated `.defaultClient` layout probe works even with `allowsContentJavaScript = false`
+            // and measures exact DOM height immune to WebKit's ~95pt `scrollView.contentSize` viewport floor.
+            let script = "Math.ceil(((document.querySelector('.math-stage') || document.body).getBoundingClientRect().height) || 0)"
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self] result in
+                guard let self, case let .success(value) = result, let raw = value as? NSNumber else { return }
+                let h = CGFloat(raw.doubleValue)
+                guard h.isFinite, h >= 14 else { return }
+                let target = min(300, max(24, ceil(h) + 2))
+                if abs(target - self.measuredHeight.wrappedValue) >= 1 {
+                    self.measuredHeight.wrappedValue = target
+                }
+            }
         }
     }
 }
@@ -202,7 +182,6 @@ private struct MathProseWebView: UIViewRepresentable {
         webView.scrollView.bouncesZoom = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.navigationDelegate = context.coordinator
-        context.coordinator.observe(webView: webView)
 
         loadIfNeeded(into: webView, coordinator: context.coordinator)
         return webView
@@ -214,7 +193,6 @@ private struct MathProseWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        coordinator.invalidateObservation()
         uiView.navigationDelegate = nil
     }
 
@@ -223,8 +201,6 @@ private struct MathProseWebView: UIViewRepresentable {
         let key = "\(text)\u{1F}\(isDark)\u{1F}\(Int((fontSizePt * 10).rounded()))\u{1F}\(widthBucket)"
         guard coordinator.lastRenderedKey != key else { return }
         coordinator.lastRenderedKey = key
-        coordinator.didFinishCurrentLoad = false
-        coordinator.heightAdjustmentsForCurrentLoad = 0
         let html = MathMLRenderer.buildMixedProseHTML(text, isDark: isDark, fontSizePt: Double(fontSizePt))
         webView.loadHTMLString(html, baseURL: nil)
     }
@@ -233,33 +209,13 @@ private struct MathProseWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         var measuredHeight: Binding<CGFloat>
         var lastRenderedKey: String?
-        var didFinishCurrentLoad = false
-        var heightAdjustmentsForCurrentLoad = 0
-        private var contentSizeObservation: NSKeyValueObservation?
-        private weak var observedWebView: WKWebView?
 
         init(measuredHeight: Binding<CGFloat>) {
             self.measuredHeight = measuredHeight
         }
 
-        func observe(webView: WKWebView) {
-            observedWebView = webView
-            contentSizeObservation = webView.scrollView.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in
-                    self?.syncHeightIfNeeded()
-                }
-            }
-        }
-
-        func invalidateObservation() {
-            contentSizeObservation?.invalidate()
-            contentSizeObservation = nil
-            observedWebView = nil
-        }
-
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            didFinishCurrentLoad = true
-            syncHeightIfNeeded()
+            measureExactProseHeight(in: webView)
         }
 
         func webView(
@@ -273,15 +229,17 @@ private struct MathProseWebView: UIViewRepresentable {
             decisionHandler(isInitialAboutBlank ? .allow : .cancel)
         }
 
-        private func syncHeightIfNeeded() {
-            guard didFinishCurrentLoad, let webView = observedWebView, heightAdjustmentsForCurrentLoad < 2 else { return }
-            let reported = webView.scrollView.contentSize.height
-            let currentBoundsHeight = max(measuredHeight.wrappedValue, webView.bounds.height)
-            guard reported.isFinite, reported > currentBoundsHeight + 2 else { return }
-            let target = min(640, max(28, ceil(reported)))
-            guard target > measuredHeight.wrappedValue + 2 else { return }
-            heightAdjustmentsForCurrentLoad += 1
-            measuredHeight.wrappedValue = target
+        private func measureExactProseHeight(in webView: WKWebView) {
+            let script = "Math.ceil(((document.querySelector('.math-prose') || document.body).getBoundingClientRect().height) || 0)"
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self] result in
+                guard let self, case let .success(value) = result, let raw = value as? NSNumber else { return }
+                let h = CGFloat(raw.doubleValue)
+                guard h.isFinite, h >= 14 else { return }
+                let target = min(800, max(24, ceil(h) + 4))
+                if abs(target - self.measuredHeight.wrappedValue) >= 1 {
+                    self.measuredHeight.wrappedValue = target
+                }
+            }
         }
     }
 }
@@ -514,9 +472,14 @@ private struct MathStepRowView: View {
 struct LiveImageCardView: View {
     let generatedImage: LiveGeneratedImage
 
-    @State private var decodedImage: UIImage?
+    private let decodedImage: UIImage?
     @State private var showingFullScreen = false
     @State private var savedToPhotos = false
+
+    init(generatedImage: LiveGeneratedImage) {
+        self.generatedImage = generatedImage
+        self.decodedImage = generatedImage.decodedImageData.flatMap(UIImage.init(data:))
+    }
 
     private var iconName: String {
         switch generatedImage.mode {
@@ -607,11 +570,6 @@ struct LiveImageCardView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("live.image.card")
-        .onAppear {
-            if decodedImage == nil, let data = generatedImage.decodedImageData {
-                decodedImage = UIImage(data: data)
-            }
-        }
         .sheet(isPresented: $showingFullScreen) {
             if let uiImage = decodedImage {
                 NavigationStack {

@@ -3828,13 +3828,13 @@ export function attachLiveCompanionWebSocket(
       let lastCompletedUserText = "";
       let previousCompletedUserText = "";
       let currentTurnAssistantText = "";
-      let turnSeq = 0;
-      const mathEmittedForTurns = new Set<number>();
+      let userPromptSeq = 0;
+      const mathEmittedForPrompts = new Set<number>();
       let lastEmittedMathSig = "";
       let lastEmittedMathSteps = 0;
       let lastEmittedMathAt = 0;
       let mathBackstopInFlight = false;
-      const imageEmittedForTurns = new Set<number>();
+      const imageEmittedForPrompts = new Set<number>();
       let imageBackstopInFlight = false;
       const touchedActionIds = new Set<string>();
       const pendingDeviceTools = new Map<
@@ -4275,6 +4275,9 @@ export function attachLiveCompanionWebSocket(
                       }
 
                       if (sc.inputTranscription?.text) {
+                        if (!currentTurnUserText.trim() && sc.inputTranscription.text.trim()) {
+                          userPromptSeq += 1;
+                        }
                         currentTurnUserText += sc.inputTranscription.text;
                       }
                       if (sc.outputTranscription?.text) {
@@ -4322,7 +4325,7 @@ export function attachLiveCompanionWebSocket(
                       }
 
                       if (sc.turnComplete || sc.interactionStatus === "IDLE") {
-                        const completedSeq = turnSeq;
+                        const completedPromptSeq = userPromptSeq;
                         const capturedUser = currentTurnUserText.trim();
                         const capturedAssistant = currentTurnAssistantText.trim();
                         const effectiveUser = capturedUser || lastCompletedUserText;
@@ -4334,7 +4337,6 @@ export function attachLiveCompanionWebSocket(
                         if (capturedUser || capturedAssistant) {
                           currentTurnUserText = "";
                           currentTurnAssistantText = "";
-                          turnSeq += 1;
                         }
 
                         const recentFrame = latestVideoFrame && (Date.now() - latestVideoFrame.receivedAt <= 90_000)
@@ -4347,11 +4349,12 @@ export function attachLiveCompanionWebSocket(
                             userText: effectiveUser,
                             assistantText: capturedAssistant,
                             hasRecentCameraFrame: Boolean(recentFrame),
-                            alreadyEmittedThisTurn: imageEmittedForTurns.has(completedSeq),
+                            alreadyEmittedThisTurn: imageEmittedForPrompts.has(completedPromptSeq),
                           });
 
                         if (wantsImageBackstop) {
                           imageBackstopInFlight = true;
+                          imageEmittedForPrompts.add(completedPromptSeq);
                           emitToClient({ type: "tool_status", name: "generate_image", status: "running" });
                           void synthesizeImage({
                             userText: effectiveUser,
@@ -4361,13 +4364,15 @@ export function attachLiveCompanionWebSocket(
                             generateImage: generateLiveImage,
                           })
                             .then(img => {
-                              if (isClosing || stopping || !img) return;
-                              if (imageEmittedForTurns.has(completedSeq)) return;
-                              imageEmittedForTurns.add(completedSeq);
+                              if (isClosing || stopping || !img) {
+                                imageEmittedForPrompts.delete(completedPromptSeq);
+                                return;
+                              }
                               console.log(`[live-companion] auto_image_backstop user=${auth.userId} mode=${img.mode} title="${img.title}" hasFrame=${Boolean(recentFrame)}`);
                               emitToClient({ type: "live_image", image: img });
                             })
                             .catch(err => {
+                              imageEmittedForPrompts.delete(completedPromptSeq);
                               console.warn("[live-companion] auto_image_backstop failed:", err instanceof Error ? err.message : String(err));
                             })
                             .finally(() => {
@@ -4386,10 +4391,11 @@ export function attachLiveCompanionWebSocket(
                             userText: effectiveUser,
                             assistantText: capturedAssistant,
                             hasRecentCameraFrame: Boolean(recentFrame),
-                            alreadyEmittedThisTurn: mathEmittedForTurns.has(completedSeq),
+                            alreadyEmittedThisTurn: mathEmittedForPrompts.has(completedPromptSeq),
                           })
                         ) {
                           mathBackstopInFlight = true;
+                          mathEmittedForPrompts.add(completedPromptSeq);
                           emitToClient({ type: "tool_status", name: "display_math", status: "running" });
                           void synthesizeMath({
                             userText: effectiveUser,
@@ -4398,14 +4404,15 @@ export function attachLiveCompanionWebSocket(
                             videoFrame: recentFrame,
                           })
                             .then(expr => {
-                              if (isClosing || stopping || !expr) return;
-                              if (mathEmittedForTurns.has(completedSeq)) return;
+                              if (isClosing || stopping || !expr) {
+                                mathEmittedForPrompts.delete(completedPromptSeq);
+                                return;
+                              }
                               const sig = `${(expr.problemLatex || "").replace(/\s+/g, "")}|${expr.resultLatex.replace(/\s+/g, "")}`;
                               const isDuplicateRecent = sig === lastEmittedMathSig
                                 && (Date.now() - lastEmittedMathAt) < 15_000
                                 && expr.steps.length <= lastEmittedMathSteps;
                               if (isDuplicateRecent) return;
-                              mathEmittedForTurns.add(completedSeq);
                               lastEmittedMathSig = sig;
                               lastEmittedMathSteps = expr.steps.length;
                               lastEmittedMathAt = Date.now();
@@ -4413,6 +4420,7 @@ export function attachLiveCompanionWebSocket(
                               emitToClient({ type: "math_expression", expression: expr });
                             })
                             .catch(err => {
+                              mathEmittedForPrompts.delete(completedPromptSeq);
                               console.warn("[live-companion] auto_math_backstop failed:", err instanceof Error ? err.message : String(err));
                             })
                             .finally(() => {
@@ -4429,20 +4437,30 @@ export function attachLiveCompanionWebSocket(
                       for (const call of msg.toolCall.functionCalls) {
                         const callName = call.name || "unknown";
                         const callId = call.id || crypto.randomUUID();
-                        const callTurnSeq = turnSeq;
+                        const callPromptSeq = userPromptSeq;
+                        if (callName === "display_math") {
+                          mathEmittedForPrompts.add(callPromptSeq);
+                        }
+                        if (callName === "generate_image") {
+                          imageEmittedForPrompts.add(callPromptSeq);
+                        }
                         console.log(`[live-companion] tool_call user=${auth.userId} model=${activeLiveModel} tool=${callName}`);
                         emitToClient({ type: "tool_status", name: callName, status: "running" });
 
                         void executeLiveToolCall(callName, (call.args as Record<string, any>) || {}, toolCtx)
                           .then(output => {
-                            if (callName === "display_math" && output.ok === true) {
-                              mathEmittedForTurns.add(callTurnSeq);
-                              lastEmittedMathSig = `${String((call.args as Record<string, any>)?.problem_latex || "").replace(/\s+/g, "")}|${String(output.resultLatex || "").replace(/\s+/g, "")}`;
-                              lastEmittedMathSteps = Number(output.stepCount || 0);
-                              lastEmittedMathAt = Date.now();
+                            if (callName === "display_math") {
+                              if (output.ok === true) {
+                                mathEmittedForPrompts.add(callPromptSeq);
+                                lastEmittedMathSig = `${String((call.args as Record<string, any>)?.problem_latex || "").replace(/\s+/g, "")}|${String(output.resultLatex || "").replace(/\s+/g, "")}`;
+                                lastEmittedMathSteps = Number(output.stepCount || 0);
+                                lastEmittedMathAt = Date.now();
+                              } else {
+                                mathEmittedForPrompts.delete(callPromptSeq);
+                              }
                             }
-                            if (callName === "generate_image" && output.ok === true) {
-                              imageEmittedForTurns.add(callTurnSeq);
+                            if (callName === "generate_image" && output.ok !== true) {
+                              imageEmittedForPrompts.delete(callPromptSeq);
                             }
                             emitToClient({ type: "tool_status", name: callName, status: "done", detail: String(output.title || output.status || "") });
                             emitAdkEvent(createEvent({
@@ -4653,6 +4671,7 @@ export function attachLiveCompanionWebSocket(
             emitToClient({ type: "error", message: "This message is too long. Please split it into smaller messages." });
             return;
           }
+          userPromptSeq += 1;
           currentTurnUserText = clean;
           transcript.typed(clean);
           sendToUpstream("sendClientContent(text)", s => {
@@ -5970,6 +5989,51 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         assert.ok(pushedImg?.image, "Client must receive synthesized live_image event");
         assert.equal(pushedImg!.image!.title, "Manga Camera Remix");
         assert.equal(pushedImg!.image!.mode, "camera_remix");
+
+        // 7. Direct display_math tool call followed by post-tool spoken turnComplete MUST NOT trigger duplicate backstop!
+        const mathCountBeforeDirect = mathMsgs.filter(m => m.type === "math_expression").length;
+        const synthCountBeforeDirect = mathSynthCalls.length;
+        upstreamCallbacks.onmessage?.({
+          serverContent: {
+            inputTranscription: { text: "Can you solve this quadratic equation?" },
+          },
+        } as LiveServerMessage);
+        upstreamCallbacks.onmessage?.({
+          toolCall: {
+            functionCalls: [{
+              id: "call_math_direct_1",
+              name: "display_math",
+              args: {
+                title: "Solving a Quadratic Equation",
+                problem_latex: "y = x^2 - 8x + 15",
+                steps: [{ explanation: "Factor", latex: "(x - 3)(x - 5) = 0" }],
+                result_latex: "x = 3 \\quad \\text{or} \\quad x = 5",
+              },
+            }],
+          },
+        } as unknown as LiveServerMessage);
+        upstreamCallbacks.onmessage?.({
+          serverContent: { turnComplete: true },
+        } as LiveServerMessage);
+        await new Promise(resolve => setTimeout(resolve, 35));
+        // Now Gemini Live speaks its post-tool confirmation WITHOUT new user input -> must NOT re-fire backstop!
+        upstreamCallbacks.onmessage?.({
+          serverContent: {
+            outputTranscription: { text: "I've laid out the steps to solve that quadratic equation on your screen, and the roots are x equals 3 or x equals 5." },
+            turnComplete: true,
+          },
+        } as LiveServerMessage);
+        await new Promise(resolve => setTimeout(resolve, 60));
+        assert.equal(
+          mathSynthCalls.length,
+          synthCountBeforeDirect,
+          "Post-tool spoken turnComplete must never invoke auto_math_backstop when display_math already ran for this user prompt",
+        );
+        assert.equal(
+          mathMsgs.filter(m => m.type === "math_expression").length,
+          mathCountBeforeDirect + 1,
+          "Direct display_math + post-tool speech must emit exactly ONE math_expression card",
+        );
 
         mathClient.close();
         await new Promise(resolve => setTimeout(resolve, 25));

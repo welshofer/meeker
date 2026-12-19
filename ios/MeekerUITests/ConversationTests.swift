@@ -142,6 +142,11 @@ final class LiveCameraRotationTests: XCTestCase {
 
     func testLiveMathCardRendersAndExpandsSteps() throws {
         continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let originalOrientation = device.orientation
+        defer { device.orientation = originalOrientation }
+        device.orientation = .portrait
+
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--live-math-fixture"]
         app.launch()
@@ -154,23 +159,18 @@ final class LiveCameraRotationTests: XCTestCase {
         let preview = app.otherElements["live.preview"].firstMatch
         XCTAssertTrue(preview.waitForExistence(timeout: 5))
 
+        // Release fixture width cap so wide screens (unfolded Duo / iPad) enter side-by-side layout.
+        let resize = app.buttons["Resize preview"]
+        if resize.waitForExistence(timeout: 3) {
+            resize.tap()
+        }
+
         let title = app.staticTexts["Solving a Quadratic Equation"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
 
         // Steps must be expanded by default so step-by-step math is visible immediately.
         let step1 = app.staticTexts["Set y equal to zero to find the roots."]
         XCTAssertTrue(step1.waitForExistence(timeout: 5))
-
-        // Expand preview width to verify wide side-by-side layout when available.
-        let resize = app.buttons["Resize preview"]
-        if resize.exists {
-            resize.tap()
-        }
-
-        let cardShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        cardShot.name = "live-math-card-tight"
-        cardShot.lifetime = .keepAlways
-        add(cardShot)
 
         let mathProse = app.otherElements["live.math.prose"].firstMatch
         if !mathProse.waitForExistence(timeout: 2) {
@@ -179,6 +179,22 @@ final class LiveCameraRotationTests: XCTestCase {
         }
         XCTAssertTrue(mathProse.waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["To factor $y = x^2 - 8x + 15$, set $y = 0$ and find two numbers that multiply to 15 and add to -8."].exists)
+
+        // Allow WebKit DOM height probes to settle, then verify tight vertical card geometry.
+        Thread.sleep(forTimeInterval: 1.5)
+        let card = app.otherElements["live.math.card"].firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+
+        let cardShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        cardShot.name = "live-math-card-h\(Int(card.frame.height.rounded()))"
+        cardShot.lifetime = .keepAlways
+        add(cardShot)
+
+        XCTAssertLessThan(
+            card.frame.height,
+            440,
+            "MathExpressionCardView with 3 single-line steps must stay compact (<440pt), got \(card.frame.height)pt"
+        )
 
         // Toggle collapse and re-expand.
         let stepsToggle = app.buttons["live.math.stepsToggle"]
