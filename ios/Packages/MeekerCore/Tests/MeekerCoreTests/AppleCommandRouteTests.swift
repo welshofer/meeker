@@ -26,4 +26,50 @@ struct AppleCommandRouteTests {
         #expect(AppleCommandRoute.memorySessionURL(id: "   ") == nil)
         #expect(AppleCommandRoute.memorySessionID(from: URL(string: "meeker://today?id=sess_1")!) == nil)
     }
+
+    @Test func windowChromeStatePrioritizesLiveRecordingAndFocusPrivacySafely() {
+        let recording = WindowChromeState(
+            tabTitle: "Capture",
+            isRecording: true,
+            focusRunning: true,
+            focusPaused: false,
+            openTaskCount: 5,
+            pendingSuggestionCount: 2
+        )
+        #expect(recording.title == "Meeker — Capture")
+        #expect(recording.subtitle == "Listening…")
+
+        let focusing = WindowChromeState(
+            tabTitle: "Today",
+            isRecording: false,
+            focusRunning: true,
+            focusPaused: false,
+            openTaskCount: 3,
+            pendingSuggestionCount: 1
+        )
+        #expect(focusing.title == "Meeker — Today")
+        #expect(focusing.subtitle == "Focus active")
+
+        let tasks = WindowChromeState(
+            tabTitle: "Projects",
+            isRecording: false,
+            focusRunning: false,
+            focusPaused: false,
+            openTaskCount: 1,
+            pendingSuggestionCount: 0
+        )
+        #expect(tasks.title == "Meeker — Projects")
+        #expect(tasks.subtitle == "1 open task")
+
+        let clear = WindowChromeState(
+            tabTitle: "   ",
+            isRecording: false,
+            focusRunning: false,
+            focusPaused: false,
+            openTaskCount: 0,
+            pendingSuggestionCount: 0
+        )
+        #expect(clear.title == "Meeker — Capture")
+        #expect(clear.subtitle == "All clear")
+    }
 }

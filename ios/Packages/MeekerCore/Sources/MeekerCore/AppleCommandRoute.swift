@@ -101,3 +101,39 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
         return raw
     }
 }
+
+/// Privacy-safe native macOS titlebar and iPadOS Stage Manager window chrome strings.
+/// Deliberately omits private task titles or spoken transcript text from system chrome.
+public struct WindowChromeState: Equatable, Sendable {
+    public let title: String
+    public let subtitle: String
+
+    public init(
+        tabTitle: String,
+        isRecording: Bool,
+        focusRunning: Bool,
+        focusPaused: Bool,
+        openTaskCount: Int,
+        pendingSuggestionCount: Int
+    ) {
+        let normalizedTab = tabTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tab = normalizedTab.isEmpty ? "Capture" : normalizedTab
+        self.title = "Meeker — \(tab)"
+
+        if isRecording {
+            self.subtitle = "Listening…"
+        } else if focusRunning {
+            self.subtitle = "Focus active"
+        } else if focusPaused {
+            self.subtitle = "Focus paused"
+        } else if pendingSuggestionCount > 0 {
+            self.subtitle = pendingSuggestionCount == 1
+                ? "1 suggestion waiting"
+                : "\(pendingSuggestionCount) suggestions waiting"
+        } else if openTaskCount > 0 {
+            self.subtitle = openTaskCount == 1 ? "1 open task" : "\(openTaskCount) open tasks"
+        } else {
+            self.subtitle = "All clear"
+        }
+    }
+}

@@ -190,6 +190,27 @@ struct MeekerApp: App {
         })
     }
 
+    private var windowChrome: WindowChromeState {
+        let tabTitle: String = switch model.selectedTab {
+        case .capture: "Capture"
+        case .today: "Today"
+        case .projects: "Projects"
+        case .memory: "Memory"
+        }
+        let openTasks = model.actionItems.filter { $0.kind == .task && $0.status == .created }.count
+        let pending = model.actionItems.filter { $0.status == .pending }.count
+        let focusRunning = model.activeFocusSession.map { !$0.isPaused && !$0.isFinished() } ?? false
+        let focusPaused = model.activeFocusSession?.isPaused == true
+        return WindowChromeState(
+            tabTitle: tabTitle,
+            isRecording: model.speech.isRecording,
+            focusRunning: focusRunning,
+            focusPaused: focusPaused,
+            openTaskCount: openTasks,
+            pendingSuggestionCount: pending
+        )
+    }
+
     var body: some Scene {
         WindowGroup { workspace }
             .commands {
@@ -281,6 +302,11 @@ struct MeekerApp: App {
             }
             .environment(model)
             .observeDuoHingePosture()
+            .background(
+                WindowSceneChromeBridge(title: windowChrome.title, subtitle: windowChrome.subtitle)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            )
             .animation(reduceMotion ? nil : .snappy, value: model.toastMessage)
             .task {
                 MeekerNotificationManager.shared.configure(
@@ -331,6 +357,45 @@ struct MeekerApp: App {
                 @unknown default:
                     break
                 }
+            }
+        }
+    }
+}
+
+private struct WindowSceneChromeBridge: UIViewRepresentable {
+    let title: String
+    let subtitle: String
+
+    func makeUIView(context: Context) -> ChromeObserverView {
+        ChromeObserverView()
+    }
+
+    func updateUIView(_ uiView: ChromeObserverView, context: Context) {
+        uiView.apply(title: title, subtitle: subtitle)
+    }
+
+    final class ChromeObserverView: UIView {
+        private var pendingTitle = ""
+        private var pendingSubtitle = ""
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            syncScene()
+        }
+
+        func apply(title: String, subtitle: String) {
+            pendingTitle = title
+            pendingSubtitle = subtitle
+            syncScene()
+        }
+
+        private func syncScene() {
+            guard let windowScene = window?.windowScene else { return }
+            if windowScene.title != pendingTitle {
+                windowScene.title = pendingTitle
+            }
+            if windowScene.subtitle != pendingSubtitle {
+                windowScene.subtitle = pendingSubtitle
             }
         }
     }
