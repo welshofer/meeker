@@ -184,6 +184,10 @@ struct MemoryView: View {
             NavigationLink(value: MemoryRoute.conversation(session.id)) {
                 ConversationRow(session: session, waiting: waiting.count(for: session), search: search)
             }
+            .draggable(session.memoryTranscript.isEmpty ? session.displayTitle : "\(session.displayTitle)\n\n\(session.memoryTranscript)") {
+                Label(session.displayTitle, systemImage: "text.quote")
+                    .padding(8)
+            }
             .contextMenu {
                 if !session.isImportedSource {
                     Button {

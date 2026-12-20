@@ -137,3 +137,32 @@ public struct WindowChromeState: Equatable, Sendable {
         }
     }
 }
+
+/// Normalizes and bounds text payloads dropped from other macOS / iPadOS apps
+/// (Safari, Mail, Apple Notes, Messages) into Meeker Capture.
+public enum AppleDropPayload {
+    public static let maxDroppedCharacters = 8_000
+
+    public static func sanitize(_ droppedStrings: [String]) -> String? {
+        let cleaned = droppedStrings
+            .map { $0.replacingOccurrences(of: "\u{0000}", with: "").trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return nil }
+        let joined = cleaned.joined(separator: "\n\n")
+        if joined.count <= maxDroppedCharacters {
+            return joined
+        }
+        return String(joined.prefix(maxDroppedCharacters))
+    }
+
+    public static func merge(existingDraft: String, droppedStrings: [String]) -> String? {
+        guard let payload = sanitize(droppedStrings) else { return nil }
+        let trimmedDraft = existingDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDraft.isEmpty else { return payload }
+        let combined = "\(trimmedDraft)\n\n\(payload)"
+        if combined.count <= maxDroppedCharacters {
+            return combined
+        }
+        return String(combined.prefix(maxDroppedCharacters))
+    }
+}

@@ -72,4 +72,12 @@ struct AppleCommandRouteTests {
         #expect(clear.title == "Meeker — Capture")
         #expect(clear.subtitle == "All clear")
     }
+
+    @Test func appleDropPayloadSanitizesMergesAndBoundsOversizedDrops() {
+        #expect(AppleDropPayload.sanitize(["   ", "\n"]) == nil)
+        #expect(AppleDropPayload.sanitize(["  Call Maya\u{0000} ", "Tomorrow 10am"]) == "Call Maya\n\nTomorrow 10am")
+        #expect(AppleDropPayload.merge(existingDraft: "Intro", droppedStrings: ["Second line"]) == "Intro\n\nSecond line")
+        let huge = String(repeating: "a", count: AppleDropPayload.maxDroppedCharacters + 500)
+        #expect(AppleDropPayload.sanitize([huge])?.count == AppleDropPayload.maxDroppedCharacters)
+    }
 }

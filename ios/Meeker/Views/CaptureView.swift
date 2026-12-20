@@ -29,6 +29,7 @@ struct CaptureView: View {
     @State private var selection: Set<String> = []
     @State private var lastDismissed: ActionItem?
     @State private var approving = false
+    @State private var isDropTargeted = false
     @FocusState private var editorFocused: Bool
 
     private var recording: Bool { model.speech.isRecording }
@@ -78,6 +79,25 @@ struct CaptureView: View {
                 }
             }
             .background(MeekerTheme.canvas.ignoresSafeArea())
+            .overlay {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(MeekerTheme.amber, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
+            .dropDestination(for: String.self) { items, _ in
+                guard let merged = AppleDropPayload.merge(existingDraft: model.captureDraft, droppedStrings: items) else {
+                    return false
+                }
+                model.captureDraft = merged
+                editorFocused = true
+                MeekerHaptics.lightTap()
+                return true
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
+            }
             .toolbar(.hidden, for: .navigationBar)
             .sheet(item: $editingItem) { item in
                 EditActionSheet(item: item, onSave: model.saveEditedAction)
