@@ -91,4 +91,22 @@ struct FocusWidgetTimelineTests {
         app.mutate { $0.cloudSettings.userId = "other" }
         #expect(widget.focusWidgetTiming() == nil)
     }
+
+    @Test func momentCompletionFractionAndInlineStatusTrackRunningPausedAndFinished() {
+        let idle = FocusWidgetTimeline(nil, now: now).moments[0]
+        #expect(idle.completionFraction == 0)
+        #expect(idle.inlineStatus == "Meeker Focus")
+
+        let halfway = FocusWidgetTimeline(FocusActivityState(timer), now: now.addingTimeInterval(750)).moments[0]
+        #expect(abs(halfway.completionFraction - 0.5) < 0.01)
+        #expect(halfway.inlineStatus == "Focusing")
+
+        let paused = FocusWidgetTimeline(FocusActivityState(timer.paused(at: now.addingTimeInterval(375))), now: now.addingTimeInterval(500)).moments[0]
+        #expect(abs(paused.completionFraction - 0.25) < 0.01)
+        #expect(paused.inlineStatus == "Focus paused")
+
+        let finished = FocusWidgetTimeline(FocusActivityState(timer), now: now.addingTimeInterval(1500)).moments[0]
+        #expect(finished.completionFraction == 1.0)
+        #expect(finished.inlineStatus == "Focus complete")
+    }
 }

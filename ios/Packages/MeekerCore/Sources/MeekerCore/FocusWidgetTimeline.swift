@@ -16,6 +16,31 @@ public struct FocusWidgetTimeline: Sendable {
         public var destination: URL {
             timing == nil ? URL(string: "meeker://today?bucket=tasks")! : FocusActivityState.destination
         }
+
+        public var completionFraction: Double {
+            guard let timing, timing.duration > 0 else { return 0 }
+            switch phase {
+            case .finished:
+                return 1
+            case .paused:
+                let remaining = Double(timing.pausedSeconds ?? 0)
+                return min(1, max(0, (Double(timing.duration) - remaining) / Double(timing.duration)))
+            case .running:
+                let elapsed = date.timeIntervalSince(timing.interval.lowerBound)
+                return min(1, max(0, elapsed / Double(timing.duration)))
+            case nil:
+                return 0
+            }
+        }
+
+        public var inlineStatus: String {
+            switch phase {
+            case .running: "Focusing"
+            case .paused: "Focus paused"
+            case .finished: "Focus complete"
+            case nil: "Meeker Focus"
+            }
+        }
     }
 
     public let moments: [Moment]

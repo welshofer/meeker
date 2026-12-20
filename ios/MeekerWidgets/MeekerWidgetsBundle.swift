@@ -1,3 +1,4 @@
+import AppIntents
 import MeekerCore
 import SwiftUI
 import WidgetKit
@@ -59,7 +60,7 @@ private struct FocusTimerWidget: Widget {
         #if targetEnvironment(macCatalyst)
         .supportedFamilies([.systemSmall])
         #else
-        .supportedFamilies([.systemSmall, .accessoryRectangular])
+        .supportedFamilies([.systemSmall, .accessoryCircular, .accessoryRectangular, .accessoryInline])
         #endif
     }
 }
@@ -144,15 +145,25 @@ private struct FocusWidgetTile: View {
         .progressViewStyle(.linear).labelsHidden().tint(accent)
         .accessibilityHidden(true)
         if !compact {
-            Group {
+            HStack(spacing: 6) {
+                Button(intent: ToggleFocusTimerIntent()) {
+                    Label(timing.pausedSeconds == nil ? "Pause" : "Resume",
+                          systemImage: timing.pausedSeconds == nil ? "pause.fill" : "play.fill")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(accent.opacity(0.18), in: Capsule())
+                        .foregroundStyle(accent)
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
                 if timing.pausedSeconds == nil {
-                    Text("Ends \(timing.interval.upperBound, style: .time)")
-                } else {
-                    Text("Open to resume")
+                    Text(timing.interval.upperBound, style: .time)
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.primary.opacity(0.72))
                 }
             }
-            .font(.caption.weight(.medium)).foregroundStyle(.primary.opacity(0.76))
-            .lineLimit(1).minimumScaleFactor(0.68)
+            .lineLimit(1).minimumScaleFactor(0.7)
         }
     }
 
@@ -174,7 +185,19 @@ private struct FocusWidgetTile: View {
 
     var body: some View {
         Group {
-            if hidden {
+            if family == .accessoryCircular {
+                Gauge(value: moment.completionFraction) {
+                    Image(systemName: symbol)
+                } currentValueLabel: {
+                    Image(systemName: symbol).font(.caption.bold())
+                }
+                .gaugeStyle(.accessoryCircularCapacity)
+                .widgetAccentable()
+                .privacySensitive()
+            } else if family == .accessoryInline {
+                Label(moment.inlineStatus, systemImage: symbol)
+                    .privacySensitive()
+            } else if hidden {
                 Label("Meeker Focus", systemImage: "timer")
                     .font(.caption.bold())
             } else {
