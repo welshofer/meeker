@@ -289,7 +289,7 @@ struct MeekerApp: App {
         switch model.selectedTab {
         case .capture: return (.capture, nil)
         case .today: return (.today, nil)
-        case .projects: return (.project, model.requestedProjectID)
+        case .projects: return (.project, model.activeHandoffProjectId)
         case .memory: return (.memory, model.requestedMemorySessionId)
         }
     }

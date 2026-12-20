@@ -155,5 +155,10 @@ struct FocusRecoveryTests {
         let resumed = try #require(store.toggleActiveFocusTimer(now: t0.addingTimeInterval(600)))
         #expect(!resumed.isPaused)
         #expect(resumed.remainingSeconds(at: t0.addingTimeInterval(600)) == 900)
+
+        let pausedViaControl = try #require(store.setFocusTimerRunning(false, now: t0.addingTimeInterval(700)))
+        #expect(pausedViaControl.isPaused)
+        let resumedViaControl = try #require(store.setFocusTimerRunning(true, now: t0.addingTimeInterval(800)))
+        #expect(!resumedViaControl.isPaused)
     }
 }

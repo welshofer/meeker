@@ -74,6 +74,13 @@
 	<string>Meeker transcribes your spoken thoughts in real time on-device.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>com.meeker.activity.capture</string>
+		<string>com.meeker.activity.today</string>
+		<string>com.meeker.activity.project</string>
+		<string>com.meeker.activity.memory</string>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

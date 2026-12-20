@@ -128,11 +128,12 @@ public enum SpotlightIndexBuilder {
         for session in sessions.prefix(maxSessions) {
             let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let body = session.memoryTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summary = (session.shareableSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = session.shareableSummary.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty || !body.isEmpty else { continue }
             let snippetSource = !summary.isEmpty ? summary : body
             let snippet = String(snippetSource.prefix(220))
-            let keywords = Array(Set(["Meeker", "Memory"] + (session.topics ?? []))).sorted()
+            let topicLabels = MemoryTopicExtractor.extractTopTopics(from: [session], limit: 4).map(\.label)
+            let keywords = Array(Set(["Meeker", "Memory"] + topicLabels)).sorted()
             records.append(SpotlightIndexRecord(
                 id: SpotlightIndexRecord.uniqueIdentifier(for: .session, rawId: session.id),
                 domain: .session,

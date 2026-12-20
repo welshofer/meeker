@@ -15,6 +15,8 @@ struct MeekerWidgetsBundle: WidgetBundle {
         FocusTimerWidget()
         #if !targetEnvironment(macCatalyst)
         QuickCaptureControlWidget()
+        LiveTalkControlWidget()
+        FocusTimerControlWidget()
         #endif
     }
 }

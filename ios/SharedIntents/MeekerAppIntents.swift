@@ -852,3 +852,23 @@ struct StartLiveTalkIntent: AppIntent {
         return .result(opensIntent: OpenURLIntent(AppleCommandRoute.openLiveCompanion.url))
     }
 }
+
+struct SetFocusRunningControlIntent: SetValueIntent {
+    static let title: LocalizedStringResource = "Toggle Meeker Focus Timer"
+    static let description = IntentDescription("Start, pause, or resume your Meeker Focus timer from Control Center.")
+
+    @Parameter(title: "Focus Active")
+    var value: Bool
+
+    init() { self.value = false }
+    init(value: Bool) { self.value = value }
+
+    func perform() async throws -> some IntentResult {
+        _ = SharedStore.shared.setFocusTimerRunning(value)
+        WidgetCenter.shared.reloadAllTimelines()
+        #if !targetEnvironment(macCatalyst)
+        ControlCenter.shared.reloadControls(ofKind: "com.meeker.control.focustimer")
+        #endif
+        return .result()
+    }
+}

@@ -109,7 +109,7 @@ struct AppleCommandRouteTests {
     }
 
     @Test func spotlightIndexBuilderExcludesDismissedAndResolvesDeepLinks() throws {
-        let session = MeekerSession(id: "s1", title: "Garden Plan", rawText: "Buy compost tomorrow", topics: ["garden"])
+        let session = MeekerSession(id: "s1", title: "Garden Plan", rawText: "Buy compost tomorrow")
         let project = ActionItem(id: "p1", kind: .searchQuery, title: "Battery Storage", status: .completed, condensedAnswer: "LFP trends")
         let openTask = ActionItem(id: "t1", kind: .task, title: "Call Maya", status: .created, tags: ["family"])
         let dismissed = ActionItem(id: "t2", kind: .task, title: "Hidden", status: .dismissed)

@@ -249,6 +249,33 @@ public final class SharedStore: @unchecked Sendable {
         return updated
     }
 
+    /// Sets the Focus timer running state explicitly for `ControlWidgetToggle` (`SetValueIntent`).
+    /// When turning on with no active session, starts a 25-minute sprint on the top open confirmed task.
+    @discardableResult
+    public func setFocusTimerRunning(_ running: Bool, now: Date = Date()) -> FocusSessionState? {
+        var updated: FocusSessionState?
+        _ = update { state in
+            guard !state.isReadOnlySnapshot else { return false }
+            if let current = state.activeFocusSession, !current.isFinished(at: now) {
+                if running && current.isPaused {
+                    state.activeFocusSession = current.resumed(at: now)
+                } else if !running && !current.isPaused {
+                    state.activeFocusSession = current.paused(at: now)
+                }
+                updated = state.activeFocusSession
+                return true
+            }
+            guard running,
+                  let target = AppleEntityLookup.openTasks(from: state.actionItems, limit: 1).first(where: { $0.status == .created }) else {
+                return false
+            }
+            state.activeFocusSession = FocusSessionState(itemId: target.id, itemTitle: target.title, startedAt: now)
+            updated = state.activeFocusSession
+            return updated != nil
+        }
+        return updated
+    }
+
     public func load() -> PersistedState {
         withCrossProcessLock {
             readLocked()

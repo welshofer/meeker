@@ -194,6 +194,7 @@ final class MeekerAppModel {
     var requestedCaptureOverlay: AppleCommandRoute?
     var memorySearchFocusNonce: Int = 0
     var requestedMemorySessionId: String?
+    var activeHandoffProjectId: String? { deepLinkedResearchItem?.id ?? requestedProjectID }
     var deepLinkedResearchItem: ActionItem?
     let speech = SpeechCaptureEngine()
     @ObservationIgnored let projectChats = ProjectChatStore()
