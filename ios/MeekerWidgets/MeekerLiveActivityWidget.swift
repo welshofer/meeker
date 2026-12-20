@@ -1,5 +1,6 @@
 #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
 import ActivityKit
+import AppIntents
 import MeekerCore
 import SwiftUI
 import WidgetKit
@@ -306,14 +307,34 @@ private struct FocusRibbon: View {
     var detail: some View {
         VStack(spacing: 9) {
             progress
-            HStack(spacing: 4) {
-                Text("\(state.duration / 60) min focus")
+            HStack(spacing: 8) {
+                if phase != .finished {
+                    Button(intent: ToggleFocusTimerIntent()) {
+                        Label(phase == .paused ? "Resume" : "Pause", systemImage: phase == .paused ? "play.fill" : "pause.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .foregroundStyle(.black)
+                            .background(accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(intent: ExtendFocusTimerIntent(minutes: 5)) {
+                        Text("+5m")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .foregroundStyle(.white)
+                            .background(.white.opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
                 Spacer(minLength: 4)
                 switch phase {
                 case .running:
-                    Text("Ends at \(state.interval.upperBound, style: .time)")
+                    Text("Ends \(state.interval.upperBound, style: .time)")
                 case .paused:
-                    Text("Resume in Meeker")
+                    Text("Paused")
                 case .finished:
                     Text("Open to finish")
                 }

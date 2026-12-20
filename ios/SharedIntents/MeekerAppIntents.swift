@@ -1,7 +1,23 @@
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
+import ActivityKit
+#endif
 import AppIntents
 import Foundation
 import MeekerCore
 import WidgetKit
+
+private func syncFocusLiveActivities(_ session: FocusSessionState?) async {
+    #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
+    let state = session.map(FocusActivityState.init)
+    for activity in Activity<MeekerFocusAttributes>.activities where activity.activityState == .active || activity.activityState == .stale {
+        if let state {
+            await activity.update(ActivityContent(state: state, staleDate: state.staleDate))
+        } else {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+    }
+    #endif
+}
 
 // MARK: - Authenticated Cloud Intent Helper
 
@@ -807,9 +823,33 @@ struct ToggleFocusTimerIntent: AppIntent {
         guard let updated = SharedStore.shared.toggleActiveFocusTimer() else {
             return .result(dialog: "There’s no active Meeker Focus timer right now.")
         }
+        await syncFocusLiveActivities(updated)
         WidgetCenter.shared.reloadAllTimelines()
+        #if !targetEnvironment(macCatalyst)
+        ControlCenter.shared.reloadControls(ofKind: "com.meeker.control.focustimer")
+        #endif
         let status = updated.isPaused ? "Paused" : "Resumed"
         return .result(dialog: IntentDialog(stringLiteral: "\(status) your Meeker Focus timer with \(updated.formattedRemaining()) left."))
+    }
+}
+
+struct ExtendFocusTimerIntent: AppIntent {
+    static let title: LocalizedStringResource = "Extend Meeker Focus Timer"
+    static let description = IntentDescription("Add 5 minutes to the active Meeker Focus timer from the Dynamic Island or Lock Screen.")
+
+    @Parameter(title: "Minutes", default: 5)
+    var minutes: Int
+
+    init() { self.minutes = 5 }
+    init(minutes: Int) { self.minutes = minutes }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard let updated = SharedStore.shared.extendActiveFocusTimer(minutes: minutes) else {
+            return .result(dialog: "There’s no active Meeker Focus timer to extend.")
+        }
+        await syncFocusLiveActivities(updated)
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result(dialog: IntentDialog(stringLiteral: "Added \(minutes) minutes to your Meeker Focus timer."))
     }
 }
 

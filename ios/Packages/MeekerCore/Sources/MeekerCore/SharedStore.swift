@@ -276,6 +276,20 @@ public final class SharedStore: @unchecked Sendable {
         return updated
     }
 
+    /// Extends the active Focus sprint by `minutes` (clamped 1...60) atomically under the cross-process lock.
+    @discardableResult
+    public func extendActiveFocusTimer(minutes: Int = 5, now: Date = Date()) -> FocusSessionState? {
+        let clampedMinutes = max(1, min(60, minutes))
+        var updated: FocusSessionState?
+        _ = update { state in
+            guard !state.isReadOnlySnapshot, let current = state.activeFocusSession else { return false }
+            state.activeFocusSession = current.extended(bySeconds: clampedMinutes * 60, at: now)
+            updated = state.activeFocusSession
+            return updated != nil
+        }
+        return updated
+    }
+
     public func load() -> PersistedState {
         withCrossProcessLock {
             readLocked()
