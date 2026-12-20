@@ -246,4 +246,30 @@ struct AppleDeviceIntelligenceTests {
             #expect(reasons.contains("1C8F.1"))
         }
     }
+
+    @Test func macCatalystEntitlementsUseCanonicalMacOSKeysAndAppSandbox() throws {
+        let testFile = URL(fileURLWithPath: #filePath)
+        let iosRoot = testFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let macAppEntitlements = iosRoot.appendingPathComponent("Meeker/MeekerMac.entitlements")
+        let macAppPlist = try #require(
+            PropertyListSerialization.propertyList(from: try Data(contentsOf: macAppEntitlements), format: nil) as? [String: Any]
+        )
+        #expect((macAppPlist["com.apple.security.app-sandbox"] as? Bool) == true)
+        #expect(macAppPlist["aps-environment"] == nil)
+        #expect((macAppPlist["com.apple.developer.aps-environment"] as? String) != nil)
+        #expect((macAppPlist["com.apple.security.print"] as? Bool) == true)
+        #expect((macAppPlist["com.apple.security.personal-information.calendars"] as? Bool) == true)
+
+        let macWidgetsEntitlements = iosRoot.appendingPathComponent("MeekerWidgets/MeekerWidgetsMac.entitlements")
+        let macWidgetsPlist = try #require(
+            PropertyListSerialization.propertyList(from: try Data(contentsOf: macWidgetsEntitlements), format: nil) as? [String: Any]
+        )
+        #expect((macWidgetsPlist["com.apple.security.app-sandbox"] as? Bool) == true)
+    }
 }
