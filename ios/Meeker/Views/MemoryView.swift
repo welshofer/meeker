@@ -181,11 +181,14 @@ struct MemoryView: View {
 
     private func rows(for sessions: [MeekerSession], waiting: MemoryWaitingIndex) -> some View {
         ForEach(sessions) { session in
+            let dragText = session.memoryTranscript.isEmpty
+                ? session.title
+                : "\(session.title)\n\n\(session.memoryTranscript)"
             NavigationLink(value: MemoryRoute.conversation(session.id)) {
                 ConversationRow(session: session, waiting: waiting.count(for: session), search: search)
             }
-            .draggable(session.memoryTranscript.isEmpty ? session.displayTitle : "\(session.displayTitle)\n\n\(session.memoryTranscript)") {
-                Label(session.displayTitle, systemImage: "text.quote")
+            .draggable(dragText) {
+                Label(session.title, systemImage: "text.quote")
                     .padding(8)
             }
             .contextMenu {
@@ -747,6 +750,10 @@ private struct ConversationDetail: View {
                     Button(action: exportPDF) {
                         Label("Export PDF", systemImage: "doc")
                     }
+                    Button(action: printConversation) {
+                        Label("Print…", systemImage: "printer")
+                    }
+                    .keyboardShortcut("p", modifiers: .command)
                     Button(role: .destructive) {
                         dialog = model.requestDeletion(session)
                     } label: {
@@ -785,6 +792,21 @@ private struct ConversationDetail: View {
             MeekerHaptics.actionApproved()
         } catch {
             model.showToast("Couldn’t create a PDF for this conversation.")
+        }
+    }
+
+    private func printConversation() {
+        do {
+            let url = try ResearchPDFExporter.exportSessionPDF(
+                title: session.title, transcript: session.memoryTranscript, liveSummary: session.shareableSummary,
+                ideasSummary: session.ideasSummary, actionItems: items,
+                capturedAt: session.captureDate ?? Date(), style: model.preferences.reportStyle
+            )
+            if !ResearchPDFExporter.presentNativePrint(pdfURL: url, title: session.title) {
+                model.showToast("Printing isn’t available for this document.")
+            }
+        } catch {
+            model.showToast("Couldn’t prepare this conversation for printing.")
         }
     }
 }

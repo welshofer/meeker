@@ -166,3 +166,24 @@ public enum AppleDropPayload {
         return String(combined.prefix(maxDroppedCharacters))
     }
 }
+
+/// Sanitizes document job metadata for AirPrint (`UIPrintInteractionController`) and
+/// macOS Print (`NSPrintOperation`) so spooler job names never include control characters or path separators.
+public struct ApplePrintJobDescriptor: Equatable, Sendable {
+    public let jobName: String
+
+    public init(rawTitle: String, fallback: String = "Meeker Note") {
+        let stripped = rawTitle
+            .replacingOccurrences(of: #"[\r\n\t/\\:]+"#, with: " ", options: .regularExpression)
+            .unicodeScalars
+            .filter { $0.value >= 0x20 && $0.value != 0x7F }
+        let clean = String(String.UnicodeScalarView(stripped))
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty {
+            self.jobName = fallback
+        } else {
+            self.jobName = String(clean.prefix(80))
+        }
+    }
+}

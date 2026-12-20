@@ -80,4 +80,11 @@ struct AppleCommandRouteTests {
         let huge = String(repeating: "a", count: AppleDropPayload.maxDroppedCharacters + 500)
         #expect(AppleDropPayload.sanitize([huge])?.count == AppleDropPayload.maxDroppedCharacters)
     }
+
+    @Test func applePrintJobDescriptorSanitizesControlCharsAndPaths() {
+        #expect(ApplePrintJobDescriptor(rawTitle: "   \n\t ").jobName == "Meeker Note")
+        #expect(ApplePrintJobDescriptor(rawTitle: "Q4/Plan: \u{0007}Roadmap\nDraft").jobName == "Q4 Plan Roadmap Draft")
+        let long = String(repeating: "X", count: 120)
+        #expect(ApplePrintJobDescriptor(rawTitle: long).jobName.count == 80)
+    }
 }

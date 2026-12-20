@@ -412,3 +412,20 @@ private final class MeekerResearchPrintPageRenderer: UIPrintPageRenderer {
         )
     }
 }
+
+extension ResearchPDFExporter {
+    /// Presents Apple's native AirPrint sheet on iPhone/iPad or the native macOS Print Dialog on Mac Catalyst.
+    @MainActor
+    @discardableResult
+    static func presentNativePrint(pdfURL: URL, title: String) -> Bool {
+        guard UIPrintInteractionController.canPrint(pdfURL) else { return false }
+        let controller = UIPrintInteractionController.shared
+        let info = UIPrintInfo(dictionary: nil)
+        info.outputType = .general
+        info.jobName = ApplePrintJobDescriptor(rawTitle: title).jobName
+        controller.printInfo = info
+        controller.printingItem = pdfURL
+        controller.present(animated: true, completionHandler: nil)
+        return true
+    }
+}
