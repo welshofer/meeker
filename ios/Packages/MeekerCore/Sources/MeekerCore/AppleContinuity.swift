@@ -119,9 +119,10 @@ public enum SpotlightIndexBuilder {
     public static func buildRecords(
         sessions: [MeekerSession],
         actionItems: [ActionItem],
-        enabled: Bool = true
+        enabled: Bool = true,
+        isReadOnlySnapshot: Bool = false
     ) -> [SpotlightIndexRecord] {
-        guard enabled else { return [] }
+        guard enabled, !isReadOnlySnapshot else { return [] }
         var records: [SpotlightIndexRecord] = []
 
         for session in sessions.prefix(maxSessions) {

@@ -11024,6 +11024,7 @@ final class MeekerAppModel {
     }
 
     func signOutGoogle(clearICloudSync: Bool = false) -> Bool {
+        SpotlightIndexer.shared.purgeAll()
         let outgoingSettings = cloudSettings
         credentialSettingsSaveTask?.cancel()
         credentialSettingsSaveTask = nil
@@ -11278,6 +11279,7 @@ final class MeekerAppModel {
     }
 
     func deleteSession(_ session: MeekerSession) {
+        SpotlightIndexer.shared.removeItem(domain: .session, rawId: session.id)
         invalidateRecall(for: session.id)
         let linkedIdSet = Set(session.actionItemIds)
         let nowISO = ISO8601DateFormatter().string(from: Date())

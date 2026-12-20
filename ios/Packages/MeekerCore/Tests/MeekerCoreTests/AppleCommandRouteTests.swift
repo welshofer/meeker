@@ -122,6 +122,7 @@ struct AppleCommandRouteTests {
         #expect(!records.contains { $0.id.contains("t2") })
 
         #expect(SpotlightIndexBuilder.buildRecords(sessions: [session], actionItems: [openTask], enabled: false).isEmpty)
+        #expect(SpotlightIndexBuilder.buildRecords(sessions: [session], actionItems: [openTask], enabled: true, isReadOnlySnapshot: true).isEmpty)
         #expect(SpotlightIndexRecord.resolveURL(fromUniqueIdentifier: "unknown:123") == nil)
     }
 }

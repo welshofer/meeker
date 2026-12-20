@@ -342,6 +342,7 @@ private struct SettingsDetail: View {
     let page: SettingsPage
     @AppStorage(MeekerAppDelegate.switcherKey) private var hideInSwitcher = true
     @AppStorage(LiveActivityManager.previewKey) private var showRecordingPreview = false
+    @AppStorage(SpotlightIndexer.preferenceKey) private var indexInSpotlight = true
     @State private var brandDraft = BrandKit()
     @State private var loadedBrand = false
     @State private var showClearLog = false
@@ -884,6 +885,18 @@ private struct SettingsDetail: View {
         Text("Show recent words on this device’s Lock Screen and Dynamic Island. Paused meetings always hide the transcript.")
             .font(.footnote).foregroundStyle(.secondary)
 
+        Toggle("Search in Apple Spotlight", isOn: $indexInSpotlight)
+            .accessibilityIdentifier("privacy.spotlight")
+            .onChange(of: indexInSpotlight) { _, enabled in
+                if enabled {
+                    SpotlightIndexer.shared.scheduleSync(sessions: model.sessions, actionItems: model.actionItems)
+                } else {
+                    SpotlightIndexer.shared.purgeAll()
+                }
+            }
+        Text("Index saved conversations, projects, and open tasks on this device so Spotlight (⌘Space) can jump straight into Meeker.")
+            .font(.footnote).foregroundStyle(.secondary)
+
         permissionRow(title: "Microphone", icon: "mic.fill", status: microphoneStatus)
         permissionRow(title: "Speech recognition", icon: "waveform", status: speechStatus)
         permissionRow(title: "Camera", icon: "camera.fill", status: cameraStatus)
@@ -892,7 +905,7 @@ private struct SettingsDetail: View {
         permissionRow(title: "Notifications", icon: "bell.badge.fill", status: notificationStatus)
 
         Button(action: openSettings) {
-            Text("Open iOS Settings").font(.headline).frame(maxWidth: .infinity, minHeight: 34)
+            Text(MeekerPlatform.isMac ? "Open System Settings" : "Open iOS Settings").font(.headline).frame(maxWidth: .infinity, minHeight: 34)
                 .foregroundStyle(MeekerTheme.onAccent)
         }
         .buttonStyle(.borderedProminent)
