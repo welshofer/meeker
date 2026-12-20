@@ -424,3 +424,23 @@ public enum AppleAccessibilityRotorBuilder {
         }
     }
 }
+
+/// Resolves adaptive Apple floating chrome treatment (Liquid Glass on iOS/macOS 26+,
+/// translucent system materials on iOS 18+/macOS 15+, and high-contrast opaque fills
+/// whenever Reduce Transparency or Increase Contrast is enabled).
+public enum AppleSurfaceStyle: String, Equatable, Sendable {
+    case liquidGlass
+    case translucentMaterial
+    case highContrastOpaque
+
+    public static func resolve(
+        reduceTransparency: Bool,
+        highContrast: Bool,
+        supportsLiquidGlass: Bool
+    ) -> AppleSurfaceStyle {
+        if reduceTransparency || highContrast {
+            return .highContrastOpaque
+        }
+        return supportsLiquidGlass ? .liquidGlass : .translucentMaterial
+    }
+}

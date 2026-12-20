@@ -196,4 +196,23 @@ struct AppleDeviceIntelligenceTests {
             .init(id: "a2", label: "Event: Board Call")
         ])
     }
+
+    @Test func appleSurfaceStyleHonorsReduceTransparencyAndIncreaseContrastBeforeLiquidGlass() {
+        #expect(
+            AppleSurfaceStyle.resolve(reduceTransparency: false, highContrast: false, supportsLiquidGlass: true)
+            == .liquidGlass
+        )
+        #expect(
+            AppleSurfaceStyle.resolve(reduceTransparency: false, highContrast: false, supportsLiquidGlass: false)
+            == .translucentMaterial
+        )
+        #expect(
+            AppleSurfaceStyle.resolve(reduceTransparency: true, highContrast: false, supportsLiquidGlass: true)
+            == .highContrastOpaque
+        )
+        #expect(
+            AppleSurfaceStyle.resolve(reduceTransparency: false, highContrast: true, supportsLiquidGlass: true)
+            == .highContrastOpaque
+        )
+    }
 }

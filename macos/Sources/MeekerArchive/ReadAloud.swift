@@ -1,4 +1,5 @@
 import AVFoundation
+import MeekerCore
 import NaturalLanguage
 import Observation
 import SwiftUI
@@ -362,6 +363,8 @@ final class ReadAloud {
 struct ReadAloudBar: View {
     @Bindable var narration: ReadAloud
     let toggle: () -> Void
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private var label: String {
         switch narration.phase {
@@ -428,7 +431,55 @@ struct ReadAloudBar: View {
             }
         }
         .padding(.horizontal, 18).padding(.vertical, 12)
-        .background(.bar)
-        .overlay(alignment: .top) { Divider() }
+        .modifier(AdaptiveReadAloudBarChrome(
+            reduceTransparency: reduceTransparency,
+            highContrast: colorSchemeContrast == .increased
+        ))
+    }
+}
+
+private struct AdaptiveReadAloudBarChrome: ViewModifier {
+    let reduceTransparency: Bool
+    let highContrast: Bool
+
+    func body(content: Content) -> some View {
+        let supportsGlass: Bool = {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) { return true }
+            #endif
+            return false
+        }()
+        let style = AppleSurfaceStyle.resolve(
+            reduceTransparency: reduceTransparency,
+            highContrast: highContrast,
+            supportsLiquidGlass: supportsGlass
+        )
+        switch style {
+        case .liquidGlass:
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                content
+                    .glassEffect(.regular, in: .rect(cornerRadius: 14))
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
+            } else {
+                content
+                    .background(.regularMaterial)
+                    .overlay(alignment: .top) { Divider() }
+            }
+            #else
+            content
+                .background(.regularMaterial)
+                .overlay(alignment: .top) { Divider() }
+            #endif
+        case .translucentMaterial:
+            content
+                .background(.regularMaterial)
+                .overlay(alignment: .top) { Divider() }
+        case .highContrastOpaque:
+            content
+                .background(.bar)
+                .overlay(alignment: .top) { Divider() }
+        }
     }
 }

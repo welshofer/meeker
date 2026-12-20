@@ -253,6 +253,8 @@ struct MeekerApp: App {
     @State private var biometricLock = BiometricLockManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     // A tab tap opens the whole day. Deep links set selectedTab directly
     // so their requested reminder, event or schedule stays intact.
@@ -391,20 +393,31 @@ struct MeekerApp: App {
                 }
 
                 if let toast = model.toastMessage {
+                    let supportsGlass: Bool = {
+                        #if compiler(>=6.2)
+                        if #available(iOS 26.0, macCatalyst 26.0, *) { return true }
+                        #endif
+                        return false
+                    }()
+                    let surfaceStyle = AppleSurfaceStyle.resolve(
+                        reduceTransparency: reduceTransparency,
+                        highContrast: colorSchemeContrast == .increased,
+                        supportsLiquidGlass: supportsGlass
+                    )
                     Button {
                         model.dismissToast()
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "sparkles")
-                                .foregroundStyle(MeekerTheme.warmGold)
+                                .foregroundStyle(surfaceStyle == .highContrastOpaque ? MeekerTheme.warmGold : MeekerTheme.amber)
                             Text(toast)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(surfaceStyle == .highContrastOpaque ? .white : .primary)
                                 .multilineTextAlignment(.leading)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(Color(red: 0.14, green: 0.13, blue: 0.12).opacity(0.95), in: Capsule())
+                        .modifier(AdaptiveToastCapsuleChrome(style: surfaceStyle))
                         .shadow(radius: 10, y: 4)
                     }
                     .buttonStyle(.plain)
@@ -650,6 +663,37 @@ private struct MeekerMenuCommands: Commands {
                 model.handleDeepLink(AppleCommandRoute.searchMemory.url)
             }
             .keyboardShortcut("f", modifiers: .command)
+        }
+    }
+}
+
+private struct AdaptiveToastCapsuleChrome: ViewModifier {
+    let style: AppleSurfaceStyle
+
+    func body(content: Content) -> some View {
+        switch style {
+        case .liquidGlass:
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, macCatalyst 26.0, *) {
+                content
+                    .glassEffect(.regular, in: .capsule)
+            } else {
+                content
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+            }
+            #else
+            content
+                .background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+            #endif
+        case .translucentMaterial:
+            content
+                .background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+        case .highContrastOpaque:
+            content
+                .background(Color(red: 0.14, green: 0.13, blue: 0.12).opacity(0.96), in: Capsule())
         }
     }
 }
