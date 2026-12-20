@@ -1318,6 +1318,9 @@ final class MeekerAppModel {
         completion: (@MainActor () -> Void)? = nil
     ) {
         localWriteRevision += 1
+        if !storageUnavailable {
+            SpotlightIndexer.shared.scheduleSync(sessions: sessions, actionItems: actionItems)
+        }
         if markLocalMutation {
             userMutationRevision += 1
             lastActionsETag = nil

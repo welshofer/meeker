@@ -1,6 +1,7 @@
 #if canImport(BackgroundTasks) && !targetEnvironment(macCatalyst)
 import BackgroundTasks
 #endif
+import CoreSpotlight
 import MeekerCore
 import SwiftUI
 import UIKit
@@ -365,6 +366,12 @@ struct MeekerApp: App {
             .onContinueUserActivity(AppleHandoffActivity.today.rawValue) { handleHandoff($0) }
             .onContinueUserActivity(AppleHandoffActivity.project.rawValue) { handleHandoff($0) }
             .onContinueUserActivity(AppleHandoffActivity.memory.rawValue) { handleHandoff($0) }
+            .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                if let identifier = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
+                   let url = SpotlightIndexRecord.resolveURL(fromUniqueIdentifier: identifier) {
+                    model.handleDeepLink(url)
+                }
+            }
             .sheet(isPresented: $model.showSettings) {
                 SettingsView(model: model)
                     .environment(model)

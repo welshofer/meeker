@@ -55,3 +55,113 @@ public enum AppleHandoffActivity: String, CaseIterable, Sendable, Equatable {
         return nil
     }
 }
+
+/// Platform-independent CoreSpotlight record representation used across iOS, iPadOS, and macOS
+/// so Spotlight indexing and tap-to-open deep linking are deterministically unit-testable.
+public struct SpotlightIndexRecord: Equatable, Sendable, Identifiable {
+    public enum Domain: String, Sendable, Equatable {
+        case session = "com.meeker.spotlight.session"
+        case project = "com.meeker.spotlight.project"
+        case action = "com.meeker.spotlight.action"
+    }
+
+    public let id: String
+    public let domain: Domain
+    public let title: String
+    public let snippet: String
+    public let keywords: [String]
+    public let contentModificationDate: Date?
+
+    public var deepLinkURL: URL? {
+        Self.resolveURL(fromUniqueIdentifier: id)
+    }
+
+    public static func uniqueIdentifier(for domain: Domain, rawId: String) -> String {
+        switch domain {
+        case .session: "session:\(rawId)"
+        case .project: "project:\(rawId)"
+        case .action: "action:\(rawId)"
+        }
+    }
+
+    public static func resolveURL(fromUniqueIdentifier identifier: String) -> URL? {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("session:") {
+            let raw = String(trimmed.dropFirst("session:".count))
+            return AppleCommandRoute.memorySessionURL(id: raw)
+        }
+        if trimmed.hasPrefix("project:") {
+            let raw = String(trimmed.dropFirst("project:".count))
+            guard !raw.isEmpty else { return nil }
+            var comps = URLComponents()
+            comps.scheme = "meeker"
+            comps.host = "projects"
+            comps.queryItems = [URLQueryItem(name: "id", value: raw)]
+            return comps.url
+        }
+        if trimmed.hasPrefix("action:") {
+            let raw = String(trimmed.dropFirst("action:".count))
+            guard !raw.isEmpty else { return nil }
+            var comps = URLComponents()
+            comps.scheme = "meeker"
+            comps.host = "today"
+            comps.queryItems = [URLQueryItem(name: "id", value: raw)]
+            return comps.url
+        }
+        return nil
+    }
+}
+
+public enum SpotlightIndexBuilder {
+    public static let maxSessions = 150
+    public static let maxActions = 150
+
+    public static func buildRecords(
+        sessions: [MeekerSession],
+        actionItems: [ActionItem],
+        enabled: Bool = true
+    ) -> [SpotlightIndexRecord] {
+        guard enabled else { return [] }
+        var records: [SpotlightIndexRecord] = []
+
+        for session in sessions.prefix(maxSessions) {
+            let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = session.memoryTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = (session.shareableSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty || !body.isEmpty else { continue }
+            let snippetSource = !summary.isEmpty ? summary : body
+            let snippet = String(snippetSource.prefix(220))
+            let keywords = Array(Set(["Meeker", "Memory"] + (session.topics ?? []))).sorted()
+            records.append(SpotlightIndexRecord(
+                id: SpotlightIndexRecord.uniqueIdentifier(for: .session, rawId: session.id),
+                domain: .session,
+                title: title.isEmpty ? "Meeker Conversation" : title,
+                snippet: snippet,
+                keywords: keywords,
+                contentModificationDate: DateFormatting.parseISO(session.updatedAt)
+            ))
+        }
+
+        let visibleActions = actionItems.filter { $0.status != .dismissed && $0.status != .undone }
+        for item in visibleActions.prefix(maxActions) {
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { continue }
+            let domain: SpotlightIndexRecord.Domain = (item.kind == .searchQuery) ? .project : .action
+            let detail = (item.condensedAnswer ?? item.notes).trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = detail.isEmpty
+                ? (domain == .project ? "Meeker Research Project" : "Meeker \(item.kind.rawValue)")
+                : String(detail.prefix(220))
+            let keywords = Array(Set(["Meeker", domain == .project ? "Project" : "Task"] + (item.tags ?? []))).sorted()
+            records.append(SpotlightIndexRecord(
+                id: SpotlightIndexRecord.uniqueIdentifier(for: domain, rawId: item.id),
+                domain: domain,
+                title: title,
+                snippet: snippet,
+                keywords: keywords,
+                contentModificationDate: DateFormatting.parseISO(item.updatedAt)
+            ))
+        }
+
+        return records
+    }
+}

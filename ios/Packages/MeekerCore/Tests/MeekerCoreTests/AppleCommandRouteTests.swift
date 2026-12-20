@@ -107,4 +107,21 @@ struct AppleCommandRouteTests {
         #expect(safeFallback.absoluteString == "meeker://memory")
         #expect(AppleHandoffActivity.resolveURL(activityType: "com.other.unknown", userInfo: nil) == nil)
     }
+
+    @Test func spotlightIndexBuilderExcludesDismissedAndResolvesDeepLinks() throws {
+        let session = MeekerSession(id: "s1", title: "Garden Plan", rawText: "Buy compost tomorrow", topics: ["garden"])
+        let project = ActionItem(id: "p1", kind: .searchQuery, title: "Battery Storage", status: .completed, condensedAnswer: "LFP trends")
+        let openTask = ActionItem(id: "t1", kind: .task, title: "Call Maya", status: .created, tags: ["family"])
+        let dismissed = ActionItem(id: "t2", kind: .task, title: "Hidden", status: .dismissed)
+
+        let records = SpotlightIndexBuilder.buildRecords(sessions: [session], actionItems: [project, openTask, dismissed])
+        #expect(records.count == 3)
+        #expect(records.contains { $0.id == "session:s1" && $0.deepLinkURL?.absoluteString == "meeker://memory?id=s1" })
+        #expect(records.contains { $0.id == "project:p1" && $0.deepLinkURL?.absoluteString == "meeker://projects?id=p1" })
+        #expect(records.contains { $0.id == "action:t1" && $0.deepLinkURL?.absoluteString == "meeker://today?id=t1" })
+        #expect(!records.contains { $0.id.contains("t2") })
+
+        #expect(SpotlightIndexBuilder.buildRecords(sessions: [session], actionItems: [openTask], enabled: false).isEmpty)
+        #expect(SpotlightIndexRecord.resolveURL(fromUniqueIdentifier: "unknown:123") == nil)
+    }
 }
