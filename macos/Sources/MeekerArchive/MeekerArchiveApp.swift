@@ -6,10 +6,11 @@ import UniformTypeIdentifiers
 struct MeekerArchiveApp: App {
     @State private var reader = ArchiveReader()
     @State private var reading = ReadingPreferences()
+    @State private var showingInspector = false
 
     var body: some Scene {
         Window("Meeker Archive", id: "archive") {
-            ArchiveWindow(reader: reader, reading: reading)
+            ArchiveWindow(reader: reader, reading: reading, showingInspector: $showingInspector)
                 .preferredColorScheme(reading.paper.scheme)
                 .frame(minWidth: 760, minHeight: 480)
                 .onOpenURL { url in reader.open(url) }
@@ -19,6 +20,23 @@ struct MeekerArchiveApp: App {
         .commands {
             SidebarCommands()
             CommandGroup(after: .toolbar) {
+                Divider()
+                Button(showingInspector ? "Hide Note Inspector" : "Show Note Inspector") {
+                    showingInspector.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.option, .command])
+                .disabled(reader.selectedEntry == nil)
+                Divider()
+                Button("Previous Conversation") {
+                    reader.selectAdjacentEntry(offset: -1)
+                }
+                .keyboardShortcut(.upArrow, modifiers: [.option, .command])
+                .disabled(reader.results.count < 2)
+                Button("Next Conversation") {
+                    reader.selectAdjacentEntry(offset: 1)
+                }
+                .keyboardShortcut(.downArrow, modifiers: [.option, .command])
+                .disabled(reader.results.count < 2)
                 Divider()
                 Button("Larger Text") { reading.setSize(reading.pointSize + 1) }
                     .keyboardShortcut("+")
@@ -92,6 +110,7 @@ private extension ArchiveReader {
 struct ArchiveWindow: View {
     @Bindable var reader: ArchiveReader
     let reading: ReadingPreferences
+    @Binding var showingInspector: Bool
     @Environment(\.colorScheme) private var colorScheme
     @State private var targeted = false
     @FocusState private var searching: Bool
@@ -242,6 +261,10 @@ struct ArchiveWindow: View {
         }
         .searchable(text: $reader.search, placement: .toolbar, prompt: "Search conversations and actions")
         .searchFocused($searching)
+        .inspector(isPresented: $showingInspector) {
+            NoteInspectorView(entry: reader.selectedEntry)
+                .inspectorColumnWidth(min: 230, ideal: 270, max: 340)
+        }
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button("Open Backup", systemImage: "folder") { reader.chooseBackup() }
@@ -255,6 +278,9 @@ struct ArchiveWindow: View {
                 .help("Reading settings (⌘,)")
                 Button("Find", systemImage: "text.magnifyingglass") { searching = true }
                     .keyboardShortcut("f")
+                Button("Inspector", systemImage: "sidebar.right") { showingInspector.toggle() }
+                    .help("Toggle Note Inspector (⌥⌘I)")
+                    .disabled(reader.selectedEntry == nil)
             }
         }
     }
@@ -580,6 +606,69 @@ private struct TranscriptView: View {
                 .help("Copy note and actions as Markdown (⇧⌘M)")
                 ShareLink(item: entry.markdownExport(), preview: SharePreview(entry.title, image: Image(systemName: "doc.plaintext")))
             }
+        }
+    }
+}
+
+private struct NoteInspectorView: View {
+    let entry: Archive.Entry?
+
+    var body: some View {
+        if let entry {
+            let stats = entry.statistics()
+            Form {
+                Section("Document") {
+                    LabeledContent("Words", value: stats.wordCount.formatted())
+                    LabeledContent("Reading time", value: stats.estimatedReadingMinutes == 0 ? "—" : "\(stats.estimatedReadingMinutes) min")
+                    if let lang = stats.detectedLanguageName {
+                        LabeledContent("Language", value: lang)
+                    }
+                    if let date = entry.date {
+                        LabeledContent("Updated", value: date.formatted(date: .abbreviated, time: .shortened))
+                    }
+                }
+                Section("Actions") {
+                    LabeledContent("Open", value: "\(stats.openActionCount)")
+                    LabeledContent("Completed", value: "\(stats.completedActionCount)")
+                    if !entry.actions.isEmpty {
+                        Button("Copy All Actions", systemImage: "checklist") {
+                            let lines = entry.actions.map { "- [\($0.status.lowercased() == "completed" ? "x" : " ")] \($0.title)" }
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+                        }
+                    }
+                }
+                if !stats.detectedEntities.isEmpty {
+                    Section("Detected Topics & Names") {
+                        MetadataFlow {
+                            ForEach(stats.detectedEntities, id: \.self) { entity in
+                                Text(entity)
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.quaternary, in: Capsule())
+                            }
+                        }
+                    }
+                }
+                if !stats.uniqueTags.isEmpty {
+                    Section("Tags") {
+                        MetadataFlow {
+                            ForEach(stats.uniqueTags, id: \.self) { tag in
+                                Text("#\(tag)")
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            }
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+        } else {
+            ContentUnavailableView("No Selection", systemImage: "sidebar.right",
+                                   description: Text("Choose a conversation to inspect its details."))
         }
     }
 }

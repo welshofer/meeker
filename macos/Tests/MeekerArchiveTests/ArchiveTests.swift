@@ -510,4 +510,52 @@ struct ArchiveTests {
         #expect(md.contains("  Verified on Sequoia"))
         #expect(md.contains("- [ ] Test AirDrop"))
     }
+
+    @MainActor @Test func noteStatisticsAndAdjacentNavigationWorkDeterministically() async throws {
+        let s1 = MeekerSession(
+            id: "s1",
+            title: "Cupertino Visit",
+            rawText: "Meet Tim Cook at Apple Park in Cupertino to review the Mac Catalyst architecture.",
+            updatedAt: "2026-06-03T12:00:00Z"
+        )
+        let s2 = MeekerSession(
+            id: "s2",
+            title: "Morning Standup",
+            rawText: "Ship TestFlight build for macOS and iOS today.",
+            updatedAt: "2026-06-02T12:00:00Z"
+        )
+        let actions = [
+            ActionItem(id: "a1", sessionId: "s1", kind: .task, title: "Verify entitlements", status: .completed, tags: ["macos", "security"]),
+            ActionItem(id: "a2", sessionId: "s1", kind: .task, title: "Upload archive", status: .created, tags: ["TestFlight", "macos"])
+        ]
+        let file = try fixture(MeekerBackupCodec.encode(sessions: [s1, s2], actionItems: actions, preferences: .init()))
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let suiteName = "inspector-nav-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let reader = ArchiveReader(defaults: defaults)
+        await reader.open(file).value
+        let first = try #require(reader.selectedEntry)
+        #expect(first.title == "Cupertino Visit")
+
+        let stats = first.statistics()
+        #expect(stats.wordCount >= 14)
+        #expect(stats.estimatedReadingMinutes == 1)
+        #expect(stats.completedActionCount == 1)
+        #expect(stats.openActionCount == 1)
+        #expect(stats.uniqueTags == ["macos", "security", "TestFlight"])
+        #expect(stats.detectedLanguageName != nil)
+        #expect(!stats.detectedEntities.isEmpty)
+
+        // Stepping back at index 0 clamps safely to index 0.
+        #expect(reader.selectAdjacentEntry(offset: -1) == first.id)
+        // Stepping forward moves to second entry, then clamps at the end.
+        let nextID = reader.selectAdjacentEntry(offset: 1)
+        #expect(nextID != first.id)
+        #expect(reader.selectedEntry?.title == "Morning Standup")
+        #expect(reader.selectAdjacentEntry(offset: 1) == nextID)
+        #expect(reader.selectAdjacentEntry(offset: -1) == first.id)
+    }
 }

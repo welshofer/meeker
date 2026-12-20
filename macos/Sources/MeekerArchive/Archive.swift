@@ -69,6 +69,45 @@ struct Archive: Sendable {
             self.actions = actions
         }
 
+        struct Statistics: Equatable, Sendable {
+            let wordCount: Int
+            let estimatedReadingMinutes: Int
+            let detectedLanguageName: String?
+            let detectedEntities: [String]
+            let completedActionCount: Int
+            let openActionCount: Int
+            let uniqueTags: [String]
+        }
+
+        func statistics() -> Statistics {
+            let combined = [title, summary, transcript]
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .joined(separator: "\n")
+            let words = combined.split(whereSeparator: \.isWhitespace).count
+            let minutes = words == 0 ? 0 : max(1, Int(ceil(Double(words) / 200.0)))
+            let langCode = AppleNaturalLanguageEngine.dominantLanguageCode(for: combined)
+            let langName = langCode.flatMap { Locale.current.localizedString(forLanguageCode: $0)?.capitalized } ?? langCode
+            let entities = AppleNaturalLanguageEngine.extractNamedEntities(from: combined, limit: 8)
+            let completed = actions.filter { $0.status.lowercased() == "completed" }.count
+            let open = actions.count - completed
+            var tagSeen = Set<String>()
+            var tags: [String] = []
+            for action in actions {
+                for tag in action.tags where tagSeen.insert(tag.lowercased()).inserted {
+                    tags.append(tag)
+                }
+            }
+            return Statistics(
+                wordCount: words,
+                estimatedReadingMinutes: minutes,
+                detectedLanguageName: langName,
+                detectedEntities: entities,
+                completedActionCount: completed,
+                openActionCount: open,
+                uniqueTags: tags
+            )
+        }
+
         func matches(_ query: String) -> Bool {
             let terms = Archive.searchTerms(in: query)
             guard !terms.isEmpty else { return true }
@@ -520,6 +559,24 @@ final class ArchiveReader {
 
     func clearRecentBackups() {
         recentBackups = recentStore.clear()
+    }
+
+    var selectedEntry: Archive.Entry? {
+        guard let selection else { return nil }
+        return results.first(where: { $0.id == selection })
+    }
+
+    @discardableResult
+    func selectAdjacentEntry(offset: Int) -> Int? {
+        guard !results.isEmpty, offset != 0 else { return selection }
+        guard let current = selection,
+              let currentIndex = results.firstIndex(where: { $0.id == current }) else {
+            selection = offset > 0 ? results.first?.id : results.last?.id
+            return selection
+        }
+        let targetIndex = min(results.count - 1, max(0, currentIndex + offset))
+        selection = results[targetIndex].id
+        return selection
     }
 
     func toggleNarration(archiveID: UUID, entryID: Int) {
