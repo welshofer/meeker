@@ -99,12 +99,23 @@ private struct TodayActionHubView: View {
     }
 
     private var heading: some View {
-        Label(family == .systemSmall ? entry.filter.label : "Tasks", systemImage: "checklist")
-            .font(.caption.bold())
-            .foregroundStyle(ink)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .widgetAccentable()
+        HStack(spacing: 5) {
+            Label(family == .systemSmall ? entry.filter.label : "Tasks", systemImage: "checklist")
+                .font(.caption.bold())
+                .foregroundStyle(ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .widgetAccentable()
+            if let badge = entry.focusBadge, family != .systemSmall {
+                Label(badge, systemImage: "moon.fill")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+                    .lineLimit(1)
+                    .widgetAccentable()
+            }
+        }
     }
 
     private var scheduleColumn: some View {

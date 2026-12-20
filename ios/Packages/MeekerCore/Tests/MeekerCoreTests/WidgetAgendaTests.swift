@@ -150,4 +150,16 @@ struct WidgetAgendaTests {
         #expect(agenda.primaryLockScreenItem(at: now)?.id == "evt_soon")
         #expect(agenda.primaryLockScreenItem(at: now.addingTimeInterval(2400))?.id == "tsk_top")
     }
+
+    @Test func widgetAgendaAppliesActiveAppleFocusFilterToOpenTasks() {
+        let now = Date()
+        let work = ActionItem(id: "w1", kind: .task, title: "Prep board deck", status: .created, priority: .high, tags: ["work"])
+        let personal = ActionItem(id: "p1", kind: .task, title: "Buy apples", status: .created, priority: .normal, tags: ["home"])
+        let focus = AppleFocusFilterConfig(tagFilter: "work", highPriorityOnly: true)
+        let agenda = WidgetAgenda(.init(actionItems: [work, personal], widgetFilter: .all), focusFilter: focus)
+
+        #expect(agenda.activeFocusBadge == "#work")
+        #expect(agenda.visibleTasks(at: now).map(\.id) == ["w1"])
+        #expect(WidgetAgenda(.init(actionItems: [work, personal], widgetFilter: .all)).activeFocusBadge == nil)
+    }
 }

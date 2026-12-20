@@ -15,6 +15,7 @@ struct MeekerWidgetEntry: TimelineEntry {
     let tasks: [ActionItem]
     let schedule: [WidgetAgenda.Event]
     let suggestionCount: Int
+    let focusBadge: String?
 
     init(agenda: WidgetAgenda, date: Date = Date()) {
         self.date = date
@@ -23,6 +24,7 @@ struct MeekerWidgetEntry: TimelineEntry {
         tasks = Array(agenda.visibleTasks(at: date).prefix(5))
         schedule = agenda.schedule(at: date)
         suggestionCount = agenda.suggestionCount
+        focusBadge = agenda.activeFocusBadge
     }
 
     static var placeholder: MeekerWidgetEntry {
@@ -63,13 +65,13 @@ struct MeekerTimelineProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (MeekerWidgetEntry) -> Void) {
-        completion(context.isPreview ? .placeholder : MeekerWidgetEntry(agenda: WidgetAgenda(SharedStore.shared.seedStarterDataIfNeeded())))
+        completion(context.isPreview ? .placeholder : MeekerWidgetEntry(agenda: WidgetAgenda(SharedStore.shared.seedStarterDataIfNeeded(), focusFilter: AppleFocusFilterConfig.load())))
     }
 
     func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<MeekerWidgetEntry>) -> Void) {
         Task {
             await Self.refreshFromCloudIfAvailable()
-            let agenda = WidgetAgenda(SharedStore.shared.seedStarterDataIfNeeded())
+            let agenda = WidgetAgenda(SharedStore.shared.seedStarterDataIfNeeded(), focusFilter: AppleFocusFilterConfig.load())
             let now = Date()
             let window = agenda.timeline(from: now, through: now.addingTimeInterval(900))
             let entries = window.dates.map {

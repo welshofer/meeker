@@ -15,13 +15,30 @@ public struct WidgetAgenda: Sendable {
     private let preferences: UserPreferences
     public let filter: WidgetFilterMode
     public let suggestionCount: Int
+    public let activeFocusBadge: String?
 
-    public init(_ state: SharedStore.PersistedState) {
+    public init(_ state: SharedStore.PersistedState, focusFilter: AppleFocusFilterConfig? = nil) {
         preferences = state.preferences
         filter = state.widgetFilter == .all ? .all : .today
         suggestionCount = state.actionItems.lazy.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }.count
-        tasks = state.actionItems.filter {
-            $0.kind == .task && ($0.status == .created || $0.status == .completed)
+        let activeFilter = (focusFilter?.isActive == true) ? focusFilter : nil
+        if let activeFilter {
+            if let tag = activeFilter.tagFilter {
+                activeFocusBadge = "#\(tag)"
+            } else if activeFilter.highPriorityOnly {
+                activeFocusBadge = "Priority"
+            } else {
+                activeFocusBadge = "Focus"
+            }
+        } else {
+            activeFocusBadge = nil
+        }
+        tasks = state.actionItems.filter { item in
+            guard item.kind == .task && (item.status == .created || item.status == .completed) else { return false }
+            if item.status == .created, let activeFilter {
+                return activeFilter.matches(item)
+            }
+            return true
         }
         orderedOpenTasks = ActionSyncMerger.tasksByDeadline(tasks.filter { $0.status == .created }, smart: true)
         events = state.actionItems.compactMap { item -> Event? in
