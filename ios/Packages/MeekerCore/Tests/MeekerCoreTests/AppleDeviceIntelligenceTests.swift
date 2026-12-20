@@ -215,4 +215,35 @@ struct AppleDeviceIntelligenceTests {
             == .highContrastOpaque
         )
     }
+
+    @Test func applePrivacyManifestsDeclareNonTrackingAndAppGroupUserDefaultsReasons() throws {
+        let testFile = URL(fileURLWithPath: #filePath)
+        // .../ios/Packages/MeekerCore/Tests/MeekerCoreTests/AppleDeviceIntelligenceTests.swift -> .../ios
+        let iosRoot = testFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let manifests = [
+            iosRoot.appendingPathComponent("Meeker/PrivacyInfo.xcprivacy"),
+            iosRoot.appendingPathComponent("MeekerWidgets/PrivacyInfo.xcprivacy"),
+        ]
+        for url in manifests {
+            let data = try Data(contentsOf: url)
+            let plist = try #require(
+                PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                "Failed to parse privacy manifest at \(url.path)"
+            )
+            #expect((plist["NSPrivacyTracking"] as? Bool) == false)
+            let apiTypes = try #require(plist["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+            let userDefaultsEntry = try #require(
+                apiTypes.first { ($0["NSPrivacyAccessedAPIType"] as? String) == "NSPrivacyAccessedAPICategoryUserDefaults" }
+            )
+            let reasons = Set((userDefaultsEntry["NSPrivacyAccessedAPITypeReasons"] as? [String]) ?? [])
+            #expect(reasons.contains("CA92.1"))
+            #expect(reasons.contains("1C8F.1"))
+        }
+    }
 }
