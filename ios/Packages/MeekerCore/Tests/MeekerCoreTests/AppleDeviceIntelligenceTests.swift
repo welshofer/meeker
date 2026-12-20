@@ -138,4 +138,19 @@ struct AppleDeviceIntelligenceTests {
         #expect(!AppleSpeechVocabularyBuilder.shouldRequireOnDeviceRecognition(userPrefersOnDevice: true, hardwareSupported: false))
         #expect(!AppleSpeechVocabularyBuilder.shouldRequireOnDeviceRecognition(userPrefersOnDevice: false, hardwareSupported: true))
     }
+
+    @Test func applePencilToolStateHonorsDoubleTapAndSqueezePreferences() {
+        var state = ApplePencilToolState(initial: .pen)
+        #expect(state.handleGesture(preferredAction: .ignore) == .pen)
+
+        state.select(.marker)
+        // switchEraser toggles to eraser and restores last ink tool (.marker).
+        #expect(state.handleGesture(preferredAction: .switchEraser) == .eraser)
+        #expect(state.handleGesture(preferredAction: .switchEraser) == .marker)
+
+        // switchPrevious toggles back and forth between the two most recent tools (.marker <-> .eraser, then .pen <-> .marker).
+        state.select(.pen)
+        #expect(state.handleGesture(preferredAction: .switchPrevious) == .marker)
+        #expect(state.handleGesture(preferredAction: .switchPrevious) == .pen)
+    }
 }

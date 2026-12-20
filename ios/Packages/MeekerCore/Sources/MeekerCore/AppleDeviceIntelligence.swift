@@ -290,3 +290,56 @@ public enum AppleSpeechVocabularyBuilder {
         userPrefersOnDevice && hardwareSupported
     }
 }
+
+/// Deterministic state machine for Apple Pencil 2 double-tap and Apple Pencil Pro squeeze tool switching.
+public struct ApplePencilToolState: Equatable, Sendable {
+    public enum Tool: String, CaseIterable, Equatable, Sendable {
+        case pen
+        case marker
+        case eraser
+    }
+
+    public enum PreferredAction: Equatable, Sendable {
+        case switchEraser
+        case switchPrevious
+        case ignore
+    }
+
+    public private(set) var current: Tool
+    public private(set) var previous: Tool
+    public private(set) var lastInkTool: Tool
+
+    public init(initial: Tool = .pen) {
+        self.current = initial
+        self.previous = initial == .eraser ? .pen : .eraser
+        self.lastInkTool = initial == .eraser ? .pen : initial
+    }
+
+    public mutating func select(_ next: Tool) {
+        guard next != current else { return }
+        previous = current
+        current = next
+        if next != .eraser {
+            lastInkTool = next
+        }
+    }
+
+    @discardableResult
+    public mutating func handleGesture(preferredAction: PreferredAction) -> Tool {
+        switch preferredAction {
+        case .ignore:
+            return current
+        case .switchEraser:
+            if current == .eraser {
+                select(lastInkTool)
+            } else {
+                select(.eraser)
+            }
+            return current
+        case .switchPrevious:
+            let target = previous == current ? (current == .eraser ? lastInkTool : .eraser) : previous
+            select(target)
+            return current
+        }
+    }
+}

@@ -1518,12 +1518,13 @@ private final class SketchCanvas: PKCanvasView {
 }
 
 @MainActor
-private final class SketchSession: NSObject, ObservableObject, PKCanvasViewDelegate {
+private final class SketchSession: NSObject, ObservableObject, PKCanvasViewDelegate, UIPencilInteractionDelegate {
     let canvas = SketchCanvas()
     @Published private(set) var hasInk = false
     @Published private(set) var drawing = false
     @Published private(set) var tool = SketchTool.pen
     @Published private(set) var tone = SketchColor.midnight
+    private var pencilState = ApplePencilToolState(initial: .pen)
 
     override init() {
         super.init()
@@ -1536,16 +1537,58 @@ private final class SketchSession: NSObject, ObservableObject, PKCanvasViewDeleg
         canvas.accessibilityIdentifier = "sketch.canvas"
         canvas.accessibilityLabel = "Drawing area"
         canvas.delegate = self
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = self
+        canvas.addInteraction(pencilInteraction)
         select(.pen, color: .midnight)
     }
 
     func select(_ newTool: SketchTool, color: SketchColor) {
         tool = newTool
         tone = color
+        pencilState.select(Self.coreTool(for: newTool))
         switch tool {
         case .pen: canvas.tool = PKInkingTool(.pen, color: color.color, width: 7)
         case .marker: canvas.tool = PKInkingTool(.marker, color: color.color, width: 28)
         case .eraser: canvas.tool = PKEraserTool(.vector)
+        }
+    }
+
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
+        applyPencilPreference(UIPencilInteraction.preferredTapAction)
+    }
+
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        guard squeeze.phase == .ended else { return }
+        applyPencilPreference(UIPencilInteraction.preferredSqueezeAction)
+    }
+
+    private func applyPencilPreference(_ action: UIPencilPreferredAction) {
+        let mapped: ApplePencilToolState.PreferredAction
+        switch action {
+        case .switchEraser: mapped = .switchEraser
+        case .switchPrevious: mapped = .switchPrevious
+        default: mapped = .ignore
+        }
+        let next = pencilState.handleGesture(preferredAction: mapped)
+        let uiTool = Self.sketchTool(for: next)
+        guard uiTool != tool else { return }
+        select(uiTool, color: tone)
+    }
+
+    private static func coreTool(for tool: SketchTool) -> ApplePencilToolState.Tool {
+        switch tool {
+        case .pen: .pen
+        case .marker: .marker
+        case .eraser: .eraser
+        }
+    }
+
+    private static func sketchTool(for tool: ApplePencilToolState.Tool) -> SketchTool {
+        switch tool {
+        case .pen: .pen
+        case .marker: .marker
+        case .eraser: .eraser
         }
     }
 
@@ -1739,11 +1782,13 @@ private struct SketchEditor: View {
                 Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
             }
             .accessibilityLabel("Undo stroke")
+            .keyboardShortcut("z", modifiers: .command)
             .disabled(session.canvas.undoManager?.canUndo != true)
             Button { session.canvas.undoManager?.redo() } label: {
                 Image(systemName: "arrow.uturn.forward").frame(width: 44, height: 44)
             }
             .accessibilityLabel("Redo stroke")
+            .keyboardShortcut("z", modifiers: [.command, .shift])
             .disabled(session.canvas.undoManager?.canRedo != true)
         }
         .fixedSize()
