@@ -191,6 +191,8 @@ struct ResearchJobBannerInfo: Sendable, Equatable {
 final class MeekerAppModel {
     var selectedTab: AppTab = .capture
     var requestedTodayBucket: String?
+    var requestedCaptureOverlay: AppleCommandRoute?
+    var memorySearchFocusNonce: Int = 0
     var deepLinkedResearchItem: ActionItem?
     let speech = SpeechCaptureEngine()
     @ObservationIgnored let projectChats = ProjectChatStore()
@@ -2176,10 +2178,28 @@ final class MeekerAppModel {
         switch url.host {
         case "capture" where id == nil && bucket != "review":
             selectedTab = .capture
-            if value("action") == "stop", speech.isRecording {
+            let action = value("action")?.lowercased()
+            if action == "new" {
+                archiveAndStartNewSession()
+            } else if action == "toggle-voice" {
+                if pendingRetryAudioURL == nil {
+                    Task { await toggleRecording() }
+                }
+            } else if action == "live" {
+                requestedCaptureOverlay = .openLiveCompanion
+            } else if action == "meeting" {
+                requestedCaptureOverlay = .openMeetingMode
+            } else if action == "stop", speech.isRecording {
                 Task { await toggleRecording() }
             } else if value("autostart") == "true", !speech.isRecording, pendingRetryAudioURL == nil {
                 Task { await toggleRecording() }
+            }
+        case "focus":
+            if value("action")?.lowercased() == "toggle", activeFocusSession != nil {
+                Task { await toggleFocusPause() }
+            } else {
+                requestedTodayBucket = "today"
+                selectedTab = .today
             }
         case "today", "inbox", "capture", "research", "projects", "review":
             if bucket == "research" || url.host == "projects" || url.host == "research" {
@@ -2201,6 +2221,9 @@ final class MeekerAppModel {
             }
         case "memory":
             selectedTab = .memory
+            if value("focus")?.lowercased() == "search" {
+                memorySearchFocusNonce &+= 1
+            }
         case "settings":
             showSettings = true
         default:

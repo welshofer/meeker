@@ -1,0 +1,82 @@
+import Foundation
+
+/// Canonical command routing shared across macOS Menu Bar `Commands`, iPadOS hardware
+/// keyboard shortcuts, Home Screen Quick Actions, Handoff, and Control Center intents.
+public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatable {
+    case openCapture
+    case openToday
+    case openProjects
+    case openMemory
+    case newCaptureSession
+    case toggleVoiceCapture
+    case openLiveCompanion
+    case openMeetingMode
+    case toggleFocusTimer
+    case searchMemory
+    case openSettings
+
+    public var url: URL {
+        switch self {
+        case .openCapture: URL(string: "meeker://capture")!
+        case .openToday: URL(string: "meeker://today")!
+        case .openProjects: URL(string: "meeker://projects")!
+        case .openMemory: URL(string: "meeker://memory")!
+        case .newCaptureSession: URL(string: "meeker://capture?action=new")!
+        case .toggleVoiceCapture: URL(string: "meeker://capture?action=toggle-voice")!
+        case .openLiveCompanion: URL(string: "meeker://capture?action=live")!
+        case .openMeetingMode: URL(string: "meeker://capture?action=meeting")!
+        case .toggleFocusTimer: URL(string: "meeker://focus?action=toggle")!
+        case .searchMemory: URL(string: "meeker://memory?focus=search")!
+        case .openSettings: URL(string: "meeker://settings")!
+        }
+    }
+
+    public var menuTitle: String {
+        switch self {
+        case .openCapture: "Capture"
+        case .openToday: "Today"
+        case .openProjects: "Projects"
+        case .openMemory: "Memory"
+        case .newCaptureSession: "New Capture"
+        case .toggleVoiceCapture: "Start or Stop Dictation"
+        case .openLiveCompanion: "Talk Live"
+        case .openMeetingMode: "Start Meeting Mode"
+        case .toggleFocusTimer: "Pause or Resume Focus"
+        case .searchMemory: "Search Memory"
+        case .openSettings: "Settings…"
+        }
+    }
+
+    public static func parse(_ url: URL) -> AppleCommandRoute? {
+        guard url.scheme?.lowercased() == "meeker" else { return nil }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let action = items.first { $0.name == "action" }?.value?.lowercased()
+        let focus = items.first { $0.name == "focus" }?.value?.lowercased()
+        let id = items.first { $0.name == "id" }?.value
+        let bucket = items.first { $0.name == "bucket" }?.value
+        switch url.host?.lowercased() {
+        case "capture":
+            guard id == nil, bucket == nil else { return nil }
+            switch action {
+            case "new": return .newCaptureSession
+            case "toggle-voice": return .toggleVoiceCapture
+            case "live": return .openLiveCompanion
+            case "meeting": return .openMeetingMode
+            case nil: return .openCapture
+            default: return nil
+            }
+        case "today":
+            return (id == nil && bucket == nil && action == nil) ? .openToday : nil
+        case "projects":
+            return (id == nil && action == nil) ? .openProjects : nil
+        case "memory":
+            return focus == "search" ? .searchMemory : (id == nil ? .openMemory : nil)
+        case "focus":
+            return action == "toggle" ? .toggleFocusTimer : nil
+        case "settings":
+            return .openSettings
+        default:
+            return nil
+        }
+    }
+}

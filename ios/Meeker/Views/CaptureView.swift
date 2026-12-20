@@ -111,6 +111,18 @@ struct CaptureView: View {
                 editorFocused = false
             }
             .onChange(of: model.selectedTab) { editorFocused = false }
+            .onChange(of: model.requestedCaptureOverlay, initial: true) { _, overlay in
+                guard let overlay else { return }
+                model.requestedCaptureOverlay = nil
+                switch overlay {
+                case .openLiveCompanion:
+                    showingLiveCompanion = true
+                case .openMeetingMode:
+                    showingMeetingMode = true
+                default:
+                    break
+                }
+            }
         }
     }
 

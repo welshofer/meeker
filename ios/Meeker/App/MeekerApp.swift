@@ -192,6 +192,9 @@ struct MeekerApp: App {
 
     var body: some Scene {
         WindowGroup { workspace }
+            .commands {
+                MeekerMenuCommands(model: model)
+            }
     }
 
     @ViewBuilder private var workspace: some View {
@@ -329,6 +332,80 @@ struct MeekerApp: App {
                     break
                 }
             }
+        }
+    }
+}
+
+private struct MeekerMenuCommands: Commands {
+    let model: MeekerAppModel
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button(AppleCommandRoute.newCaptureSession.menuTitle) {
+                model.handleDeepLink(AppleCommandRoute.newCaptureSession.url)
+            }
+            .keyboardShortcut("n", modifiers: .command)
+        }
+
+        CommandGroup(replacing: .appSettings) {
+            Button(AppleCommandRoute.openSettings.menuTitle) {
+                model.handleDeepLink(AppleCommandRoute.openSettings.url)
+            }
+            .keyboardShortcut(",", modifiers: .command)
+        }
+
+        CommandMenu("Capture") {
+            Button(model.speech.isRecording ? "Stop Dictation" : "Start Dictation") {
+                model.handleDeepLink(AppleCommandRoute.toggleVoiceCapture.url)
+            }
+            .keyboardShortcut("r", modifiers: [.command, .shift])
+
+            Button(AppleCommandRoute.openLiveCompanion.menuTitle) {
+                model.handleDeepLink(AppleCommandRoute.openLiveCompanion.url)
+            }
+            .keyboardShortcut("l", modifiers: [.command, .shift])
+
+            Button(AppleCommandRoute.openMeetingMode.menuTitle) {
+                model.handleDeepLink(AppleCommandRoute.openMeetingMode.url)
+            }
+            .keyboardShortcut("m", modifiers: [.command, .shift])
+
+            Divider()
+
+            Button(AppleCommandRoute.toggleFocusTimer.menuTitle) {
+                model.handleDeepLink(AppleCommandRoute.toggleFocusTimer.url)
+            }
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+            .disabled(model.activeFocusSession == nil)
+        }
+
+        CommandMenu("Navigate") {
+            Button(AppleCommandRoute.openCapture.menuTitle) {
+                model.handleDeepLink(AppleCommandRoute.openCapture.url)
+            }
+            .keyboardShortcut("1", modifiers: .command)
+
+            Button(AppleCommandRoute.openToday.menuTitle) {
+                model.handleDeepLink(AppleCommandRoute.openToday.url)
+            }
+            .keyboardShortcut("2", modifiers: .command)
+
+            Button(AppleCommandRoute.openProjects.menuTitle) {
+                model.handleDeepLink(AppleCommandRoute.openProjects.url)
+            }
+            .keyboardShortcut("3", modifiers: .command)
+
+            Button(AppleCommandRoute.openMemory.menuTitle) {
+                model.handleDeepLink(AppleCommandRoute.openMemory.url)
+            }
+            .keyboardShortcut("4", modifiers: .command)
+
+            Divider()
+
+            Button(AppleCommandRoute.searchMemory.menuTitle) {
+                model.handleDeepLink(AppleCommandRoute.searchMemory.url)
+            }
+            .keyboardShortcut("f", modifiers: .command)
         }
     }
 }
