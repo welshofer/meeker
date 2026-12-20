@@ -136,7 +136,8 @@ public enum SpotlightIndexBuilder {
             let snippetSource = !summary.isEmpty ? summary : body
             let snippet = String(snippetSource.prefix(220))
             let topicLabels = MemoryTopicExtractor.extractTopTopics(from: [session], limit: 4).map(\.label)
-            let keywords = Array(Set(["Meeker", "Memory"] + topicLabels)).sorted()
+            let nlEntities = AppleNaturalLanguageEngine.extractNamedEntities(from: "\(title) \(snippetSource)", limit: 4)
+            let keywords = Array(Set(["Meeker", "Memory"] + topicLabels + nlEntities)).sorted()
             records.append(SpotlightIndexRecord(
                 id: SpotlightIndexRecord.uniqueIdentifier(for: .session, rawId: session.id),
                 domain: .session,

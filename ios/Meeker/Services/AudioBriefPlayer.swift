@@ -613,7 +613,10 @@ final class AudioBriefPlayer: NSObject {
         synth.delegate = self
         let utterance = AVSpeechUtterance(string: text)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.02
-        utterance.voice = AVSpeechSynthesisVoice(language: Locale.current.identifier) ?? AVSpeechSynthesisVoice(language: "en-US")
+        let detectedLanguage = AppleNaturalLanguageEngine.dominantLanguageCode(for: text)
+        utterance.voice = detectedLanguage.flatMap { AVSpeechSynthesisVoice(language: $0) }
+            ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
+            ?? AVSpeechSynthesisVoice(language: "en-US")
         self.speechSynthesizer = synth
         self.isLoading = false
         self.isPlaying = true

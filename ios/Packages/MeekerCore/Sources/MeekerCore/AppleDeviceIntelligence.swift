@@ -80,3 +80,46 @@ public enum AppleVisionOCRFormatter {
         return String(joined.prefix(maxCharacters))
     }
 }
+
+/// On-device Apple `NaturalLanguage` engine powering offline language detection
+/// (`NLLanguageRecognizer`) and named-entity extraction (`NLTagger`) across iOS, iPadOS, and macOS.
+public enum AppleNaturalLanguageEngine {
+    public static func dominantLanguageCode(for text: String) -> String? {
+        let sample = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1_024))
+        guard sample.count >= 8 else { return nil }
+        #if canImport(NaturalLanguage)
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(sample)
+        guard let lang = recognizer.dominantLanguage, lang != .undetermined else { return nil }
+        return lang.rawValue
+        #else
+        return nil
+        #endif
+    }
+
+    public static func extractNamedEntities(from text: String, limit: Int = 8) -> [String] {
+        let sample = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2_048))
+        guard !sample.isEmpty, limit > 0 else { return [] }
+        #if canImport(NaturalLanguage)
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = sample
+        let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .joinNames]
+        let allowed: Set<NLTag> = [.personalName, .placeName, .organizationName]
+        var seen: Set<String> = []
+        var entities: [String] = []
+        tagger.enumerateTags(in: sample.startIndex..<sample.endIndex, unit: .word, scheme: .nameType, options: options) { tag, range in
+            guard let tag, allowed.contains(tag) else { return true }
+            let token = String(sample[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = token.lowercased()
+            if token.count >= 2 && !seen.contains(key) {
+                seen.insert(key)
+                entities.append(token)
+            }
+            return entities.count < limit
+        }
+        return entities
+        #else
+        return []
+        #endif
+    }
+}

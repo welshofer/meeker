@@ -41,4 +41,23 @@ struct AppleDeviceIntelligenceTests {
         let formatted = AppleVisionOCRFormatter.format(observations)
         #expect(formatted == "Whiteboard Notes\nAction: Ship macOS TestFlight")
     }
+
+    @Test func naturalLanguageEngineDetectsDominantLanguageAndExtractsEntities() {
+        #expect(AppleNaturalLanguageEngine.dominantLanguageCode(for: "hi") == nil)
+        let spanish = AppleNaturalLanguageEngine.dominantLanguageCode(
+            for: "Buenos días, necesito revisar la agenda de mañana antes de la reunión."
+        )
+        #expect(spanish == "es")
+
+        let english = AppleNaturalLanguageEngine.dominantLanguageCode(
+            for: "Schedule a flight from Seattle to Cupertino for Tim Cook at Apple."
+        )
+        #expect(english == "en")
+
+        let entities = AppleNaturalLanguageEngine.extractNamedEntities(
+            from: "Meet Tim Cook at Apple Park in Cupertino next Tuesday.",
+            limit: 6
+        )
+        #expect(!entities.isEmpty)
+    }
 }
