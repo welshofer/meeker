@@ -133,4 +133,21 @@ struct WidgetAgendaTests {
         #expect(dates.contains(midnight))
         #expect(agenda.visibleTasks(at: midnight).first?.id == task.id)
     }
+
+    @Test func lockScreenPrimaryItemTracksActiveEventAndFallsBackToTopTask() {
+        let now = Date()
+        let event = ActionItem(
+            id: "evt_soon",
+            kind: .calendarEvent,
+            title: "Design Review",
+            status: .scheduled,
+            start: DateFormatting.isoString(now.addingTimeInterval(600)),
+            end: DateFormatting.isoString(now.addingTimeInterval(1800))
+        )
+        let task = ActionItem(id: "tsk_top", kind: .task, title: "Send notes", status: .created)
+        let agenda = WidgetAgenda(.init(actionItems: [event, task]))
+
+        #expect(agenda.primaryLockScreenItem(at: now)?.id == "evt_soon")
+        #expect(agenda.primaryLockScreenItem(at: now.addingTimeInterval(2400))?.id == "tsk_top")
+    }
 }

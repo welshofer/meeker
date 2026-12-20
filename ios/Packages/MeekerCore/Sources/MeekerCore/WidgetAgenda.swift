@@ -74,4 +74,13 @@ public struct WidgetAgenda: Sendable {
         let refresh = ordered.count > dates.count ? (dates.last ?? now) : horizon
         return (dates, refresh)
     }
+
+    /// Resolves the single authoritative item displayed and deep-linked by the Lock Screen
+    /// widget at `date` so label and tap destination never drift across timeline entries.
+    public func primaryLockScreenItem(at date: Date) -> ActionItem? {
+        if let firstEvent = schedule(at: date).first {
+            return firstEvent.item
+        }
+        return visibleTasks(at: date).first ?? orderedOpenTasks.first?.item
+    }
 }
