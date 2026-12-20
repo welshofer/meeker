@@ -125,4 +125,16 @@ struct AppleCommandRouteTests {
         #expect(SpotlightIndexBuilder.buildRecords(sessions: [session], actionItems: [openTask], enabled: true, isReadOnlySnapshot: true).isEmpty)
         #expect(SpotlightIndexRecord.resolveURL(fromUniqueIdentifier: "unknown:123") == nil)
     }
+
+    @Test func appleHomeQuickActionsExposeDistinctTitlesSymbolsAndMeekerURLs() {
+        let types = Set(AppleHomeQuickAction.allCases.map(\.rawValue))
+        #expect(types.count == AppleHomeQuickAction.allCases.count)
+        for action in AppleHomeQuickAction.allCases {
+            #expect(!action.title.isEmpty)
+            #expect(!action.systemImage.isEmpty)
+            #expect(AppleHomeQuickAction.resolveURL(shortcutType: action.rawValue) == action.url)
+            #expect(action.url.scheme == "meeker")
+        }
+        #expect(AppleHomeQuickAction.resolveURL(shortcutType: "com.meeker.unknown") == nil)
+    }
 }

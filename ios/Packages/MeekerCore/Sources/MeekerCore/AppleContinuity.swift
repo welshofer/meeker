@@ -166,3 +166,51 @@ public enum SpotlightIndexBuilder {
         return records
     }
 }
+
+/// Home Screen Quick Actions (`UIApplicationShortcutItem`) offered on iPhone and iPad SpringBoard.
+public enum AppleHomeQuickAction: String, CaseIterable, Sendable, Equatable {
+    case speakThought = "com.meeker.quickaction.speak"
+    case talkLive = "com.meeker.quickaction.live"
+    case todayAgenda = "com.meeker.quickaction.today"
+    case searchMemory = "com.meeker.quickaction.memory"
+
+    public var title: String {
+        switch self {
+        case .speakThought: "Speak a Thought"
+        case .talkLive: "Talk Live"
+        case .todayAgenda: "Today’s Agenda"
+        case .searchMemory: "Search Memory"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .speakThought: "Start voice dictation"
+        case .talkLive: "Voice & camera companion"
+        case .todayAgenda: "Schedule & open tasks"
+        case .searchMemory: "Find past notes"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .speakThought: "mic.fill"
+        case .talkLive: "waveform"
+        case .todayAgenda: "calendar"
+        case .searchMemory: "magnifyingglass"
+        }
+    }
+
+    public var url: URL {
+        switch self {
+        case .speakThought: URL(string: "meeker://capture?autostart=true")!
+        case .talkLive: AppleCommandRoute.openLiveCompanion.url
+        case .todayAgenda: AppleCommandRoute.openToday.url
+        case .searchMemory: AppleCommandRoute.searchMemory.url
+        }
+    }
+
+    public static func resolveURL(shortcutType: String) -> URL? {
+        AppleHomeQuickAction(rawValue: shortcutType)?.url
+    }
+}

@@ -87,6 +87,52 @@ private enum MorningBriefingBackgroundTask {
 }
 #endif
 
+@MainActor
+final class MeekerQuickActionRouter {
+    static let shared = MeekerQuickActionRouter()
+    private var pendingURL: URL?
+    private var handler: (@MainActor (URL) -> Void)?
+
+    func bind(_ handler: @escaping @MainActor (URL) -> Void) {
+        self.handler = handler
+        if let pending = pendingURL {
+            pendingURL = nil
+            handler(pending)
+        }
+    }
+
+    @discardableResult
+    func receive(shortcutType: String) -> Bool {
+        guard let url = AppleHomeQuickAction.resolveURL(shortcutType: shortcutType) else { return false }
+        if let handler {
+            handler(url)
+        } else {
+            pendingURL = url
+        }
+        return true
+    }
+}
+
+final class MeekerQuickActionSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        if let item = connectionOptions.shortcutItem {
+            _ = MeekerQuickActionRouter.shared.receive(shortcutType: item.type)
+        }
+    }
+
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(MeekerQuickActionRouter.shared.receive(shortcutType: shortcutItem.type))
+    }
+}
+
 final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
     static let switcherKey = "meeker.hideInAppSwitcher"
     static let morningBriefingTaskId = MorningBriefingBackgroundTask.identifier
@@ -102,7 +148,31 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
         MeekerNotificationManager.shared.registerCategories()
         MorningBriefingBackgroundTask.register()
         MorningBriefingBackgroundTask.scheduleNext()
+        #if !targetEnvironment(macCatalyst)
+        application.shortcutItems = AppleHomeQuickAction.allCases.map { action in
+            UIApplicationShortcutItem(
+                type: action.rawValue,
+                localizedTitle: action.title,
+                localizedSubtitle: action.subtitle,
+                icon: UIApplicationShortcutIcon(systemImageName: action.systemImage),
+                userInfo: nil
+            )
+        }
+        #endif
         return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        if let item = options.shortcutItem {
+            _ = MeekerQuickActionRouter.shared.receive(shortcutType: item.type)
+        }
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = MeekerQuickActionSceneDelegate.self
+        return config
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
@@ -339,6 +409,9 @@ struct MeekerApp: App {
                         Task { await model.syncPushDeviceRegistration(apnsToken: tokenHex) }
                     }
                 )
+                MeekerQuickActionRouter.shared.bind { url in
+                    model.handleDeepLink(url)
+                }
                 await MeekerNotificationManager.shared.registerForRemoteNotificationsIfAuthorized()
                 model.syncMorningBriefingLocally()
                 #if DEBUG
