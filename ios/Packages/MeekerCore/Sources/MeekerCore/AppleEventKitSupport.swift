@@ -1,0 +1,41 @@
+import Foundation
+
+/// Pure Apple EventKit & iCalendar (RFC 5545) mapping primitives for MeekerCore.
+public struct AppleRecurrenceSpec: Equatable, Sendable {
+    public enum Frequency: String, Equatable, Sendable {
+        case daily
+        case weekly
+        case monthly
+    }
+
+    public let frequency: Frequency
+    public let interval: Int
+    /// Gregorian weekday ordinals (1 = Sunday ... 7 = Saturday), non-empty for weekday rules.
+    public let weekdays: [Int]
+    public let rruleString: String
+
+    public init(rule: RecurrenceRule) {
+        switch rule {
+        case .daily:
+            self.frequency = .daily
+            self.interval = 1
+            self.weekdays = []
+            self.rruleString = "FREQ=DAILY;INTERVAL=1"
+        case .weekdays:
+            self.frequency = .weekly
+            self.interval = 1
+            self.weekdays = [2, 3, 4, 5, 6] // Mon-Fri
+            self.rruleString = "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR"
+        case .weekly:
+            self.frequency = .weekly
+            self.interval = 1
+            self.weekdays = []
+            self.rruleString = "FREQ=WEEKLY;INTERVAL=1"
+        case .monthly:
+            self.frequency = .monthly
+            self.interval = 1
+            self.weekdays = []
+            self.rruleString = "FREQ=MONTHLY;INTERVAL=1"
+        }
+    }
+}

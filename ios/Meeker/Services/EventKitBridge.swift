@@ -115,6 +115,7 @@ final class EventKitBridge: @unchecked Sendable {
                     event.startDate = start
                     let nextDay = Calendar.current.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
                     event.endDate = max(end, event.isAllDay ? nextDay : start.addingTimeInterval(900))
+                    Self.applyRecurrence(item.recurrence, to: event)
 
                     try store.save(event, span: .thisEvent)
                     let identifier = event.eventIdentifier ?? event.calendarItemIdentifier
@@ -479,6 +480,7 @@ final class EventKitBridge: @unchecked Sendable {
                     } else {
                         reminder.dueDateComponents = nil
                     }
+                    Self.applyRecurrence(item.recurrence, to: reminder)
 
                     try store.save(reminder, commit: true)
                     continuation.resume(returning: reminder.calendarItemIdentifier)
@@ -1172,6 +1174,34 @@ final class EventKitBridge: @unchecked Sendable {
         case "low": return .low
         default: return .normal
         }
+    }
+
+    private static func applyRecurrence(_ rule: RecurrenceRule?, to item: EKCalendarItem) {
+        if let existing = item.recurrenceRules {
+            for old in existing { item.removeRecurrenceRule(old) }
+        }
+        guard let rule else { return }
+        let spec = AppleRecurrenceSpec(rule: rule)
+        let freq: EKRecurrenceFrequency = switch spec.frequency {
+        case .daily: .daily
+        case .weekly: .weekly
+        case .monthly: .monthly
+        }
+        let days: [EKRecurrenceDayOfWeek]? = spec.weekdays.isEmpty ? nil : spec.weekdays.compactMap { ordinal in
+            EKWeekday(rawValue: ordinal).map { EKRecurrenceDayOfWeek($0) }
+        }
+        let ekRule = EKRecurrenceRule(
+            recurrenceWith: freq,
+            interval: spec.interval,
+            daysOfTheWeek: days,
+            daysOfTheMonth: nil,
+            monthsOfTheYear: nil,
+            weeksOfTheYear: nil,
+            daysOfTheYear: nil,
+            setPositions: nil,
+            end: nil
+        )
+        item.addRecurrenceRule(ekRule)
     }
 
     private static func hexString(from cgColor: CGColor?) -> String? {
