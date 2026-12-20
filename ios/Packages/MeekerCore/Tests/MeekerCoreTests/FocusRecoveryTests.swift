@@ -132,4 +132,28 @@ struct FocusRecoveryTests {
         let backup = try MeekerBackupCodec.encode(sessions: [], actionItems: [task], preferences: .init())
         #expect(!String(decoding: backup, as: UTF8.self).contains("focusCheckpoint"))
     }
+
+    @Test func startAndToggleFocusTimerWorkAtomicallyAcrossIntentCalls() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SharedStore(directoryURL: dir, tokenStore: InMemoryTokenBackend())
+        store.mutate { state in
+            state.cloudSettings.userId = "u1"
+            state.actionItems = [ActionItem(id: "t1", userId: "u1", kind: .task, title: "Write Swift tests", status: .created)]
+        }
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let started = try #require(store.startFocusTimer(itemId: "t1", minutes: 20, now: t0))
+        #expect(started.itemId == "t1")
+        #expect(started.totalDurationSeconds == 1_200)
+        #expect(!started.isPaused)
+
+        let paused = try #require(store.toggleActiveFocusTimer(now: t0.addingTimeInterval(300)))
+        #expect(paused.isPaused)
+        #expect(paused.pausedRemainingSeconds == 900)
+
+        let resumed = try #require(store.toggleActiveFocusTimer(now: t0.addingTimeInterval(600)))
+        #expect(!resumed.isPaused)
+        #expect(resumed.remainingSeconds(at: t0.addingTimeInterval(600)) == 900)
+    }
 }

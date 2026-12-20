@@ -40,5 +40,32 @@ struct MeekerShortcutsProvider: AppShortcutsProvider {
             shortTitle: "Quick Add Task",
             systemImageName: "checklist"
         )
+        AppShortcut(
+            intent: StartFocusTimerIntent(),
+            phrases: [
+                "Start a focus timer in \(.applicationName)",
+                "Focus in \(.applicationName)",
+            ],
+            shortTitle: "Start Focus",
+            systemImageName: "timer"
+        )
+        AppShortcut(
+            intent: ToggleFocusTimerIntent(),
+            phrases: [
+                "Pause my \(.applicationName) focus timer",
+                "Resume my \(.applicationName) focus timer",
+            ],
+            shortTitle: "Pause/Resume Focus",
+            systemImageName: "pause.circle"
+        )
+        AppShortcut(
+            intent: StartLiveTalkIntent(),
+            phrases: [
+                "Talk live with \(.applicationName)",
+                "Start live voice in \(.applicationName)",
+            ],
+            shortTitle: "Talk Live",
+            systemImageName: "waveform.circle.fill"
+        )
     }
 }

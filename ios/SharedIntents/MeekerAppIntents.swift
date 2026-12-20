@@ -773,3 +773,82 @@ struct MeekerProjectQuery: EntityStringQuery {
             .map(MeekerProjectEntity.init)
     }
 }
+
+// MARK: - Focus Timer, Entity Action & Deep-Launch Intents
+
+struct StartFocusTimerIntent: AppIntent {
+    static let title: LocalizedStringResource = "Start Focus Timer in Meeker"
+    static let description = IntentDescription("Start a focused work sprint on a Meeker task.")
+
+    @Parameter(title: "Task")
+    var task: MeekerTaskEntity?
+
+    @Parameter(title: "Minutes", default: 25)
+    var minutes: Int
+
+    init() { self.minutes = 25 }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard let session = SharedStore.shared.startFocusTimer(itemId: task?.id, minutes: minutes) else {
+            return .result(dialog: "You don’t have an open task ready to focus on in Meeker.")
+        }
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result(dialog: IntentDialog(stringLiteral: "Started a \(session.totalDurationSeconds / 60)-minute focus sprint on \"\(session.itemTitle)\"."))
+    }
+}
+
+struct ToggleFocusTimerIntent: AppIntent {
+    static let title: LocalizedStringResource = "Pause or Resume Meeker Focus"
+    static let description = IntentDescription("Pause an active Meeker Focus timer or resume a paused one.")
+
+    init() {}
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard let updated = SharedStore.shared.toggleActiveFocusTimer() else {
+            return .result(dialog: "There’s no active Meeker Focus timer right now.")
+        }
+        WidgetCenter.shared.reloadAllTimelines()
+        let status = updated.isPaused ? "Paused" : "Resumed"
+        return .result(dialog: IntentDialog(stringLiteral: "\(status) your Meeker Focus timer with \(updated.formattedRemaining()) left."))
+    }
+}
+
+struct CompleteTaskEntityIntent: AppIntent {
+    static let title: LocalizedStringResource = "Complete Meeker Task"
+    static let description = IntentDescription("Mark a specific Meeker task complete from Siri or Apple Shortcuts.")
+
+    @Parameter(title: "Task")
+    var task: MeekerTaskEntity
+
+    init() {}
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let toggle = ToggleTaskCompletionIntent(itemId: task.id)
+        _ = try await toggle.perform()
+        return .result(dialog: IntentDialog(stringLiteral: "Updated \"\(task.title)\" in Meeker."))
+    }
+}
+
+struct StartVoiceCaptureIntent: AppIntent {
+    static let title: LocalizedStringResource = "Speak a Thought in Meeker"
+    static let description = IntentDescription("Open Meeker and start voice dictation immediately.")
+    static let openAppWhenRun: Bool = true
+
+    init() {}
+
+    func perform() async throws -> some IntentResult & OpensIntent {
+        return .result(opensIntent: OpenURLIntent(URL(string: "meeker://capture?autostart=true")!))
+    }
+}
+
+struct StartLiveTalkIntent: AppIntent {
+    static let title: LocalizedStringResource = "Talk Live with Meeker"
+    static let description = IntentDescription("Launch Meeker directly into a live voice and camera conversation.")
+    static let openAppWhenRun: Bool = true
+
+    init() {}
+
+    func perform() async throws -> some IntentResult & OpensIntent {
+        return .result(opensIntent: OpenURLIntent(AppleCommandRoute.openLiveCompanion.url))
+    }
+}

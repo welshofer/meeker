@@ -205,6 +205,50 @@ public final class SharedStore: @unchecked Sendable {
         return state.activeFocusSession.map(FocusActivityState.init)
     }
 
+    /// Starts a Focus sprint on the requested open task (or top open confirmed task if `itemId == nil`)
+    /// directly from Siri, Shortcuts, Control Center, or Interactive Widgets.
+    @discardableResult
+    public func startFocusTimer(itemId: String? = nil, minutes: Int = 25, now: Date = Date()) -> FocusSessionState? {
+        let clampedMinutes = max(5, min(120, minutes))
+        var started: FocusSessionState?
+        _ = update { state in
+            guard !state.isReadOnlySnapshot else { return false }
+            let candidate: ActionItem?
+            if let itemId, !itemId.isEmpty {
+                candidate = state.actionItems.first { $0.id == itemId && $0.kind == .task && $0.status == .created }
+            } else {
+                candidate = AppleEntityLookup.openTasks(from: state.actionItems, limit: 1).first { $0.status == .created }
+            }
+            guard let target = candidate else { return false }
+            let session = FocusSessionState(
+                itemId: target.id,
+                itemTitle: target.title,
+                durationSeconds: clampedMinutes * 60,
+                startedAt: now
+            )
+            state.activeFocusSession = session
+            started = state.activeFocusSession
+            return started != nil
+        }
+        return started
+    }
+
+    /// Pauses a running Focus timer or resumes a paused one atomically under the cross-process lock.
+    @discardableResult
+    public func toggleActiveFocusTimer(now: Date = Date()) -> FocusSessionState? {
+        var updated: FocusSessionState?
+        _ = update { state in
+            guard !state.isReadOnlySnapshot, let current = state.activeFocusSession, !current.isFinished(at: now) else {
+                return false
+            }
+            let next = current.isPaused ? current.resumed(at: now) : current.paused(at: now)
+            state.activeFocusSession = next
+            updated = state.activeFocusSession
+            return updated != nil
+        }
+        return updated
+    }
+
     public func load() -> PersistedState {
         withCrossProcessLock {
             readLocked()
