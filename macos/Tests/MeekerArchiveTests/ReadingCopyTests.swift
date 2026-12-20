@@ -107,4 +107,15 @@ struct ReadingCopyTests {
         }
         await #expect(throws: CancellationError.self) { try await job.value }
     }
+
+    @MainActor @Test func nativePrintOperationSanitizesTitleAndBuildsFromPDF() async throws {
+        let note = Archive.Entry(id: 9, title: "  Q4/Plan:\nRoadmap  ", date: nil,
+                                 transcript: "Print verification note.", actions: [action])
+        let copy = try await ReadingCopy.make(for: note)
+        let op = try copy.makePrintOperation(title: note.title)
+        #expect(op.jobTitle == "Q4 Plan Roadmap")
+        #expect(op.showsPrintPanel == true)
+        #expect(ReadingCopy.sanitizedPrintJobTitle(for: "   \n\t ") == "Meeker note")
+        #expect(ReadingCopy.sanitizedPrintJobTitle(for: String(repeating: "a", count: 120)).count == 80)
+    }
 }

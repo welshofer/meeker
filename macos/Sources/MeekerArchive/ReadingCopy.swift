@@ -20,6 +20,45 @@ struct ReadingCopy: Transferable {
         try await NoteTypesetter.shared.render(entry)
     }
 
+    static func sanitizedPrintJobTitle(for rawTitle: String) -> String {
+        let collapsed = rawTitle
+            .replacingOccurrences(of: "[/\\\\:\\r\\n\\t]+", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return "Meeker note" }
+        return String(collapsed.prefix(80))
+    }
+
+    @MainActor
+    func makePrintOperation(title: String = "Meeker note") throws -> NSPrintOperation {
+        guard let pdf = PDFDocument(data: data), pdf.pageCount == pageCount else {
+            throw Issue.layout
+        }
+        let info = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo()
+        info.isHorizontallyCentered = true
+        info.isVerticallyCentered = false
+        guard let operation = pdf.printOperation(for: info, scalingMode: .pageScaleDownToFit, autoRotate: true) else {
+            throw Issue.layout
+        }
+        operation.jobTitle = Self.sanitizedPrintJobTitle(for: title)
+        operation.showsPrintPanel = true
+        operation.showsProgressPanel = true
+        return operation
+    }
+
+    @MainActor
+    static func printEntry(_ entry: Archive.Entry) {
+        Task { @MainActor in
+            guard let copy = try? await ReadingCopy.make(for: entry),
+                  let operation = try? copy.makePrintOperation(title: entry.title) else { return }
+            if let window = NSApp.keyWindow {
+                operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+            } else {
+                operation.run()
+            }
+        }
+    }
+
     enum Issue: LocalizedError, Equatable {
         case tooLarge, layout
 
@@ -177,7 +216,7 @@ struct ReadingCopySheet: View {
     var body: some View {
         Group {
             if let preview {
-                ReadingCopyPreview(document: preview)
+                ReadingCopyPreview(document: preview, title: entry.title)
             } else {
                 VStack(spacing: 18) {
                     if let error {
@@ -218,6 +257,7 @@ struct ReadingCopyPreview: View {
     }
 
     let document: Document
+    var title: String = "Meeker note"
     private var copy: ReadingCopy { document.copy }
     @Environment(\.dismiss) private var dismiss
 
@@ -234,6 +274,16 @@ struct ReadingCopyPreview: View {
                     .padding(.horizontal, 12).padding(.vertical, 7)
                     .background(.quaternary, in: Capsule())
                     .draggable(copy) { Label("Meeker note.pdf", systemImage: "doc.richtext").padding() }
+                Button("Print…", systemImage: "printer") {
+                    guard let operation = try? copy.makePrintOperation(title: title) else { return }
+                    if let window = NSApp.keyWindow {
+                        operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+                    } else {
+                        operation.run()
+                    }
+                }
+                .keyboardShortcut("p", modifiers: .command)
+                .help("Print this note (⌘P)")
                 ShareLink(item: copy, preview: SharePreview("Meeker note.pdf", image: Image(systemName: "doc.richtext"))) {
                     Label("Share PDF", systemImage: "square.and.arrow.up")
                 }

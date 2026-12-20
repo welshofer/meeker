@@ -37,6 +37,16 @@ struct MeekerArchiveApp: App {
                     .keyboardShortcut("w", modifiers: [.command, .shift])
                     .disabled(reader.archive == nil && !reader.loading)
             }
+            CommandGroup(replacing: .printItem) {
+                Button("Print…") {
+                    guard let selected = reader.selection,
+                          let entry = reader.results.first(where: { $0.id == selected }) else { return }
+                    reader.narration.stop()
+                    ReadingCopy.printEntry(entry)
+                }
+                .keyboardShortcut("p", modifiers: .command)
+                .disabled(reader.selection == nil || !reader.results.contains { $0.id == reader.selection })
+            }
         }
 
         Settings {
@@ -456,6 +466,11 @@ private struct TranscriptView: View {
         .sheet(isPresented: $previewingPDF) { ReadingCopySheet(entry: entry) }
         .onDisappear { copyResetTask?.cancel() }
         .toolbar {
+            Button("Print", systemImage: "printer") {
+                narration.stop()
+                ReadingCopy.printEntry(entry)
+            }
+            .help("Print this note (⌘P)")
             Button("Preview PDF", systemImage: "doc.richtext") {
                 narration.stop()
                 previewingPDF = true
