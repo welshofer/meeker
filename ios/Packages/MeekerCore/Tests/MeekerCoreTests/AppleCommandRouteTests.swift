@@ -161,4 +161,23 @@ struct AppleCommandRouteTests {
         AppleFocusFilterConfig.save(AppleFocusFilterConfig(), defaults: defaults)
         #expect(AppleFocusFilterConfig.load(defaults: defaults) == nil)
     }
+
+    @Test func appleEntityLookupOrdersOpenTasksAndFiltersProjects() {
+        let items = [
+            ActionItem(id: "t1", kind: .task, title: "Buy soil", status: .created, priority: .normal, tags: ["garden"]),
+            ActionItem(id: "t2", kind: .task, title: "Ship Mac build", status: .created, pinned: true, priority: .high, tags: ["work"]),
+            ActionItem(id: "t3", kind: .task, title: "Done item", status: .completed, priority: .urgent),
+            ActionItem(id: "p1", kind: .searchQuery, title: "Apple Silicon ML", status: .completed, condensedAnswer: "Neural Engine notes"),
+            ActionItem(id: "p2", kind: .searchQuery, title: "Deleted project", status: .dismissed)
+        ]
+
+        let open = AppleEntityLookup.openTasks(from: items)
+        #expect(open.map(\.id) == ["t2", "t1"])
+        #expect(AppleEntityLookup.openTasks(from: items, matching: "garden").map(\.id) == ["t1"])
+        #expect(AppleEntityLookup.openTasks(from: items, focusFilter: AppleFocusFilterConfig(tagFilter: "work")).map(\.id) == ["t2"])
+
+        let projects = AppleEntityLookup.activeProjects(from: items)
+        #expect(projects.map(\.id) == ["p1"])
+        #expect(AppleEntityLookup.activeProjects(from: items, matching: "neural").map(\.id) == ["p1"])
+    }
 }

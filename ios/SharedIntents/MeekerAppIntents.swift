@@ -672,3 +672,104 @@ struct MeekerFocusFilterIntent: SetFocusFilterIntent {
         return .result()
     }
 }
+
+// MARK: - First-Class Apple Shortcuts & Siri Entities
+
+struct MeekerTaskEntity: AppEntity, Identifiable {
+    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Meeker Task")
+    static let defaultQuery = MeekerTaskQuery()
+
+    let id: String
+    let title: String
+    let subtitle: String
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(
+            title: LocalizedStringResource(stringLiteral: title),
+            subtitle: subtitle.isEmpty ? nil : LocalizedStringResource(stringLiteral: subtitle),
+            image: .init(systemName: "checklist")
+        )
+    }
+
+    init(item: ActionItem) {
+        self.id = item.id
+        self.title = item.title
+        var meta: [String] = []
+        if item.effectivePriority >= .high { meta.append(item.effectivePriority.displayName) }
+        if let due = item.dueDate, !due.isEmpty { meta.append(due) }
+        self.subtitle = meta.joined(separator: " · ")
+    }
+}
+
+struct MeekerTaskQuery: EntityStringQuery {
+    func entities(for identifiers: [String]) async throws -> [MeekerTaskEntity] {
+        let idSet = Set(identifiers)
+        let state = SharedStore.shared.load()
+        return state.actionItems
+            .filter { $0.kind == .task && idSet.contains($0.id) && $0.status != .dismissed && $0.status != .undone }
+            .map(MeekerTaskEntity.init)
+    }
+
+    func entities(matching string: String) async throws -> [MeekerTaskEntity] {
+        let state = SharedStore.shared.load()
+        return AppleEntityLookup.openTasks(
+            from: state.actionItems,
+            matching: string,
+            focusFilter: AppleFocusFilterConfig.load()
+        ).map(MeekerTaskEntity.init)
+    }
+
+    func suggestedEntities() async throws -> [MeekerTaskEntity] {
+        let state = SharedStore.shared.load()
+        return AppleEntityLookup.openTasks(
+            from: state.actionItems,
+            focusFilter: AppleFocusFilterConfig.load()
+        ).map(MeekerTaskEntity.init)
+    }
+}
+
+struct MeekerProjectEntity: AppEntity, Identifiable {
+    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Meeker Project")
+    static let defaultQuery = MeekerProjectQuery()
+
+    let id: String
+    let title: String
+    let subtitle: String
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(
+            title: LocalizedStringResource(stringLiteral: title),
+            subtitle: subtitle.isEmpty ? nil : LocalizedStringResource(stringLiteral: subtitle),
+            image: .init(systemName: "folder")
+        )
+    }
+
+    init(item: ActionItem) {
+        self.id = item.id
+        self.title = item.title
+        let summary = (item.condensedAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.subtitle = String(summary.prefix(70))
+    }
+}
+
+struct MeekerProjectQuery: EntityStringQuery {
+    func entities(for identifiers: [String]) async throws -> [MeekerProjectEntity] {
+        let idSet = Set(identifiers)
+        let state = SharedStore.shared.load()
+        return state.actionItems
+            .filter { $0.kind == .searchQuery && idSet.contains($0.id) && $0.status != .dismissed && $0.status != .undone }
+            .map(MeekerProjectEntity.init)
+    }
+
+    func entities(matching string: String) async throws -> [MeekerProjectEntity] {
+        let state = SharedStore.shared.load()
+        return AppleEntityLookup.activeProjects(from: state.actionItems, matching: string)
+            .map(MeekerProjectEntity.init)
+    }
+
+    func suggestedEntities() async throws -> [MeekerProjectEntity] {
+        let state = SharedStore.shared.load()
+        return AppleEntityLookup.activeProjects(from: state.actionItems)
+            .map(MeekerProjectEntity.init)
+    }
+}

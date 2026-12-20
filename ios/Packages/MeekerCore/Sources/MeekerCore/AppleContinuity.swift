@@ -279,3 +279,54 @@ public struct AppleFocusFilterConfig: Codable, Equatable, Sendable {
         }
     }
 }
+
+/// Pure entity lookup logic powering App Intents `EntityStringQuery` for Meeker Tasks and Projects.
+public enum AppleEntityLookup {
+    public static func openTasks(
+        from items: [ActionItem],
+        matching query: String? = nil,
+        focusFilter: AppleFocusFilterConfig? = nil,
+        limit: Int = 25
+    ) -> [ActionItem] {
+        let q = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return items.filter { item in
+            guard item.kind == .task,
+                  item.status != .completed,
+                  item.status != .dismissed,
+                  item.status != .undone else { return false }
+            if let focusFilter, focusFilter.isActive, !focusFilter.matches(item) {
+                return false
+            }
+            guard let q, !q.isEmpty else { return true }
+            if item.title.lowercased().contains(q) { return true }
+            if (item.tags ?? []).contains(where: { $0.lowercased().contains(q) }) { return true }
+            return item.notes.lowercased().contains(q)
+        }
+        .sorted { a, b in
+            if (a.pinned == true) != (b.pinned == true) { return a.pinned == true }
+            if a.effectivePriority != b.effectivePriority { return a.effectivePriority > b.effectivePriority }
+            return a.updatedAt > b.updatedAt
+        }
+        .prefix(limit)
+        .map { $0 }
+    }
+
+    public static func activeProjects(
+        from items: [ActionItem],
+        matching query: String? = nil,
+        limit: Int = 25
+    ) -> [ActionItem] {
+        let q = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return items.filter { item in
+            guard item.kind == .searchQuery,
+                  item.status != .dismissed,
+                  item.status != .undone else { return false }
+            guard let q, !q.isEmpty else { return true }
+            if item.title.lowercased().contains(q) { return true }
+            return (item.condensedAnswer ?? "").lowercased().contains(q)
+        }
+        .sorted { $0.updatedAt > $1.updatedAt }
+        .prefix(limit)
+        .map { $0 }
+    }
+}
