@@ -112,4 +112,30 @@ struct AppleDeviceIntelligenceTests {
         #expect(!AppleNowPlayingPolicy.shouldAutoResumeAfterInterruption(pausedByInterruption: false, systemSuggestsResume: true))
         #expect(!AppleNowPlayingPolicy.shouldAutoResumeAfterInterruption(pausedByInterruption: true, systemSuggestsResume: false))
     }
+
+    @Test func speechVocabularyBuilderDeduplicatesTrimsBoundsAndGatesOnDeviceRecognition() {
+        let longTitle = String(repeating: "a", count: 80)
+        let phrases = AppleSpeechVocabularyBuilder.build(
+            projectTitles: ["  Meeker Catalyst  ", "meeker catalyst", "Voice Capture", "x", longTitle, "Q4 Roadmap"],
+            tags: ["#AppleSilicon", "appleSilicon", "#TestFlight"],
+            extraPhrases: ["Meeker", "StandBy"]
+        )
+        #expect(phrases.first == "Meeker")
+        #expect(phrases.contains("Meeker Catalyst"))
+        #expect(phrases.contains("Q4 Roadmap"))
+        #expect(phrases.contains("AppleSilicon"))
+        #expect(phrases.contains("TestFlight"))
+        #expect(phrases.contains("StandBy"))
+        #expect(!phrases.contains("Voice Capture"))
+        #expect(!phrases.contains(longTitle))
+        #expect(Set(phrases.map { $0.lowercased() }).count == phrases.count)
+
+        let many = (1...120).map { "Project \($0)" }
+        let bounded = AppleSpeechVocabularyBuilder.build(projectTitles: many, tags: [])
+        #expect(bounded.count == AppleSpeechVocabularyBuilder.maxContextualStrings)
+
+        #expect(AppleSpeechVocabularyBuilder.shouldRequireOnDeviceRecognition(userPrefersOnDevice: true, hardwareSupported: true))
+        #expect(!AppleSpeechVocabularyBuilder.shouldRequireOnDeviceRecognition(userPrefersOnDevice: true, hardwareSupported: false))
+        #expect(!AppleSpeechVocabularyBuilder.shouldRequireOnDeviceRecognition(userPrefersOnDevice: false, hardwareSupported: true))
+    }
 }

@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import MeekerCore
 import Observation
 import Speech
 
@@ -202,6 +203,7 @@ final class SpeechCaptureEngine {
     var onUnexpectedStop: (@MainActor (URL?, String) -> Void)?
 
     static let maxRecordingDurationSeconds: Double = 900 // 15-minute single-take safety guard
+    static let preferOnDeviceSpeechKey = "meeker.apple.preferOnDeviceSpeech"
 
     @ObservationIgnored private var audioEngine: AVAudioEngine?
     @ObservationIgnored private var speechRecognizer: SFSpeechRecognizer?
@@ -310,6 +312,22 @@ final class SpeechCaptureEngine {
                 let req = SFSpeechAudioBufferRecognitionRequest()
                 req.shouldReportPartialResults = true
                 req.addsPunctuation = true
+                req.taskHint = .dictation
+                let cachedState = SharedStore.shared.load()
+                let projectTitles = cachedState.actionItems
+                    .filter { $0.kind == .searchQuery && $0.status != .dismissed }
+                    .map(\.title)
+                    + cachedState.sessions.prefix(12).map(\.title)
+                let tags = cachedState.actionItems.compactMap(\.tags).flatMap { $0 }
+                req.contextualStrings = AppleSpeechVocabularyBuilder.build(
+                    projectTitles: projectTitles,
+                    tags: tags
+                )
+                let preferOnDevice = UserDefaults.standard.bool(forKey: Self.preferOnDeviceSpeechKey)
+                req.requiresOnDeviceRecognition = AppleSpeechVocabularyBuilder.shouldRequireOnDeviceRecognition(
+                    userPrefersOnDevice: preferOnDevice,
+                    hardwareSupported: recognizer.supportsOnDeviceRecognition
+                )
                 self.recognitionRequest = req
                 request = req
 

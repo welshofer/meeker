@@ -343,6 +343,7 @@ private struct SettingsDetail: View {
     @AppStorage(MeekerAppDelegate.switcherKey) private var hideInSwitcher = true
     @AppStorage(LiveActivityManager.previewKey) private var showRecordingPreview = false
     @AppStorage(SpotlightIndexer.preferenceKey) private var indexInSpotlight = true
+    @AppStorage(SpeechCaptureEngine.preferOnDeviceSpeechKey) private var preferOnDeviceSpeech = false
     @AppStorage(EventKitBridge.preferredCalendarKey) private var preferredCalendarId = ""
     @State private var writableAppleCalendars: [AppleCalendarCandidate] = []
     @State private var brandDraft = BrandKit()
@@ -919,6 +920,11 @@ private struct SettingsDetail: View {
                 }
             }
         Text("Index saved conversations, projects, and open tasks on this device so Spotlight (⌘Space) can jump straight into Meeker.")
+            .font(.footnote).foregroundStyle(.secondary)
+
+        Toggle("Prefer on-device Apple Speech", isOn: $preferOnDeviceSpeech)
+            .accessibilityIdentifier("privacy.onDeviceSpeech")
+        Text("Keep live dictation on this device’s Apple Neural Engine when your device language supports offline Speech recognition, using your project names and tags as hints.")
             .font(.footnote).foregroundStyle(.secondary)
 
         permissionRow(title: "Microphone", icon: "mic.fill", status: microphoneStatus)

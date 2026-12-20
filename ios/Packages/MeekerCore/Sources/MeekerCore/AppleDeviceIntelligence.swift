@@ -241,3 +241,52 @@ public enum AppleNowPlayingPolicy {
         pausedByInterruption && systemSuggestsResume
     }
 }
+
+/// Builds bounded contextual recognition phrases and on-device privacy flags
+/// for Apple's `SFSpeechAudioBufferRecognitionRequest` (Neural Engine dictation).
+public enum AppleSpeechVocabularyBuilder {
+    public static let maxContextualStrings = 80
+    public static let maxPhraseLength = 64
+
+    public static func build(
+        projectTitles: [String],
+        tags: [String],
+        extraPhrases: [String] = []
+    ) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+
+        func appendCandidate(_ raw: String) {
+            guard result.count < maxContextualStrings else { return }
+            let collapsed = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            guard collapsed.count >= 2, collapsed.count <= maxPhraseLength else { return }
+            let key = collapsed.lowercased()
+            guard key != "voice capture", !seen.contains(key) else { return }
+            seen.insert(key)
+            result.append(collapsed)
+        }
+
+        appendCandidate("Meeker")
+        for title in projectTitles {
+            appendCandidate(title)
+        }
+        for rawTag in tags {
+            let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+            appendCandidate(stripped)
+        }
+        for phrase in extraPhrases {
+            appendCandidate(phrase)
+        }
+        return result
+    }
+
+    public static func shouldRequireOnDeviceRecognition(
+        userPrefersOnDevice: Bool,
+        hardwareSupported: Bool
+    ) -> Bool {
+        userPrefersOnDevice && hardwareSupported
+    }
+}
