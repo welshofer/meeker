@@ -62,6 +62,7 @@ struct MemoryView: View {
                             .frame(width: 44, height: 44)
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                     .accessibilityLabel("History & exports")
                     .accessibilityIdentifier("memory.history")
                 }
@@ -114,6 +115,7 @@ struct MemoryView: View {
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     }
                     .foregroundStyle(.primary)
+                    .hoverEffect(.highlight)
                     .listRowBackground(Color.clear)
                 }
             }
@@ -131,6 +133,23 @@ struct MemoryView: View {
             .sheet(item: $editing) { MemoryEditor(model: model, session: $0) }
             .quickLookPreview($previewURL)
             .refreshable { await model.checkCloudHealthAndSync() }
+            .onChange(of: model.memorySearchFocusNonce) { _, _ in
+                path.removeAll()
+                focused = .search
+            }
+            .onChange(of: model.requestedMemorySessionId, initial: true) { _, sessionId in
+                guard let sessionId,
+                      model.sessions.contains(where: { $0.id == sessionId }) else { return }
+                model.requestedMemorySessionId = nil
+                path = [.conversation(sessionId)]
+            }
+            .onKeyPress(.escape) {
+                guard filtering else { return .ignored }
+                search = ""
+                selectedTopic = nil
+                focused = nil
+                return .handled
+            }
         }
     }
 

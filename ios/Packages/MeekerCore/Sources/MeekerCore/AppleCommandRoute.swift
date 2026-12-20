@@ -79,4 +79,25 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
             return nil
         }
     }
+
+    /// Builds a canonical `meeker://memory?id=<sessionId>` deep link used by Spotlight,
+    /// Handoff, and keyboard/command navigation.
+    public static func memorySessionURL(id: String) -> URL? {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "meeker"
+        comps.host = "memory"
+        comps.queryItems = [URLQueryItem(name: "id", value: trimmed)]
+        return comps.url
+    }
+
+    public static func memorySessionID(from url: URL) -> String? {
+        guard url.scheme?.lowercased() == "meeker", url.host?.lowercased() == "memory" else { return nil }
+        let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "id" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return nil }
+        return raw
+    }
 }

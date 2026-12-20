@@ -193,6 +193,7 @@ final class MeekerAppModel {
     var requestedTodayBucket: String?
     var requestedCaptureOverlay: AppleCommandRoute?
     var memorySearchFocusNonce: Int = 0
+    var requestedMemorySessionId: String?
     var deepLinkedResearchItem: ActionItem?
     let speech = SpeechCaptureEngine()
     @ObservationIgnored let projectChats = ProjectChatStore()
@@ -2221,7 +2222,9 @@ final class MeekerAppModel {
             }
         case "memory":
             selectedTab = .memory
-            if value("focus")?.lowercased() == "search" {
+            if let sessionId = AppleCommandRoute.memorySessionID(from: url) {
+                requestedMemorySessionId = sessionId
+            } else if value("focus")?.lowercased() == "search" {
                 memorySearchFocusNonce &+= 1
             }
         case "settings":

@@ -18,4 +18,12 @@ struct AppleCommandRouteTests {
         #expect(AppleCommandRoute.parse(URL(string: "meeker://capture?bucket=review")!) == nil)
         #expect(AppleCommandRoute.parse(URL(string: "meeker://capture?autostart=true")!) == .openCapture)
     }
+
+    @Test func memorySessionURLRoundTripsAndRejectsEmptyIdentifiers() throws {
+        let url = try #require(AppleCommandRoute.memorySessionURL(id: "sess_live_42"))
+        #expect(url.absoluteString == "meeker://memory?id=sess_live_42")
+        #expect(AppleCommandRoute.memorySessionID(from: url) == "sess_live_42")
+        #expect(AppleCommandRoute.memorySessionURL(id: "   ") == nil)
+        #expect(AppleCommandRoute.memorySessionID(from: URL(string: "meeker://today?id=sess_1")!) == nil)
+    }
 }
