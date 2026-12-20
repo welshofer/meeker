@@ -139,12 +139,16 @@ final class EventKitBridge: @unchecked Sendable {
 
                     event.title = item.title
                     event.notes = item.notes.isEmpty ? "Captured with Meeker" : item.notes
-                    let start = item.start.flatMap(DateFormatting.parseISO) ?? Date().addingTimeInterval(3600)
-                    let end = item.end.flatMap(DateFormatting.parseISO) ?? start.addingTimeInterval(1800)
-                    event.isAllDay = item.allDay ?? false
-                    event.startDate = start
-                    let nextDay = Calendar.current.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
-                    event.endDate = max(end, event.isAllDay ? nextDay : start.addingTimeInterval(900))
+                    let span = AppleEventKitDateSpan(
+                        startRaw: item.start,
+                        endRaw: item.end,
+                        allDay: item.allDay ?? false,
+                        timeZoneIdentifier: item.timeZone
+                    )
+                    event.isAllDay = span.isAllDay
+                    event.startDate = span.startDate
+                    event.endDate = span.endDate
+                    event.timeZone = span.timeZone
                     if let deepLink = AppleEventKitLinks.deepLinkURL(forActionId: item.id) {
                         event.url = deepLink
                     }

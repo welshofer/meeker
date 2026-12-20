@@ -138,3 +138,51 @@ public struct EventStoreChangeCoalescer: Sendable, Equatable {
         lastScheduledAt = nil
     }
 }
+
+/// Converts Meeker's ActionItem timing into Apple `EKEvent` dates and timeZone.
+/// Specifically converts exclusive RFC 5545 all-day end boundaries into EventKit's
+/// inclusive calendar-day `endDate` so 1-day all-day events never spill onto a 2nd day.
+public struct AppleEventKitDateSpan: Equatable, Sendable {
+    public let startDate: Date
+    public let endDate: Date
+    public let isAllDay: Bool
+    public let timeZone: TimeZone?
+
+    public init(
+        startRaw: String?,
+        endRaw: String?,
+        allDay: Bool,
+        timeZoneIdentifier: String? = nil,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) {
+        self.isAllDay = allDay
+        let parsedStart = startRaw.flatMap(DateFormatting.parseISO) ?? now.addingTimeInterval(3600)
+        if allDay {
+            let startDay = calendar.startOfDay(for: parsedStart)
+            self.startDate = startDay
+            if let parsedEnd = endRaw.flatMap(DateFormatting.parseISO) {
+                let endDay = calendar.startOfDay(for: parsedEnd)
+                // If endDay is strictly after startDay (exclusive RFC 5545 boundary like Dec 26 for a Dec 25 event),
+                // step back 1 second so EKEvent's inclusive endDate stays on the final intended calendar day.
+                if endDay > startDay {
+                    self.endDate = endDay.addingTimeInterval(-1)
+                } else {
+                    self.endDate = calendar.date(byAdding: DateComponents(day: 1, second: -1), to: startDay) ?? startDay
+                }
+            } else {
+                self.endDate = calendar.date(byAdding: DateComponents(day: 1, second: -1), to: startDay) ?? startDay
+            }
+            self.timeZone = nil
+        } else {
+            self.startDate = parsedStart
+            let parsedEnd = endRaw.flatMap(DateFormatting.parseISO) ?? parsedStart.addingTimeInterval(1800)
+            self.endDate = max(parsedEnd, parsedStart.addingTimeInterval(900))
+            if let id = timeZoneIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                self.timeZone = TimeZone(identifier: id)
+            } else {
+                self.timeZone = nil
+            }
+        }
+    }
+}

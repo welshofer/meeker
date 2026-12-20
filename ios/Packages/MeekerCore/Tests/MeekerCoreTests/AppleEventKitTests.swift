@@ -81,4 +81,43 @@ struct AppleEventKitTests {
         #expect(!allDayICS.contains("BEGIN:VALARM"))
         #expect(allDayICS.contains("URL:meeker://today?id=evt_dayoff"))
     }
+
+    @Test func eventKitDateSpanKeepsSingleDayAllDayEventsOnOneDayAndPreservesTimeZone() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+
+        let singleDayNilEnd = AppleEventKitDateSpan(
+            startRaw: "2026-12-25",
+            endRaw: nil,
+            allDay: true,
+            calendar: cal
+        )
+        #expect(cal.isDate(singleDayNilEnd.startDate, inSameDayAs: singleDayNilEnd.endDate))
+
+        let singleDayExclusiveEnd = AppleEventKitDateSpan(
+            startRaw: "2026-12-25",
+            endRaw: "2026-12-26",
+            allDay: true,
+            calendar: cal
+        )
+        #expect(cal.isDate(singleDayExclusiveEnd.startDate, inSameDayAs: singleDayExclusiveEnd.endDate))
+
+        let twoDayExclusiveEnd = AppleEventKitDateSpan(
+            startRaw: "2026-12-25",
+            endRaw: "2026-12-27",
+            allDay: true,
+            calendar: cal
+        )
+        #expect(cal.dateComponents([.day], from: cal.startOfDay(for: twoDayExclusiveEnd.startDate), to: cal.startOfDay(for: twoDayExclusiveEnd.endDate)).day == 1)
+
+        let timed = AppleEventKitDateSpan(
+            startRaw: "2026-12-21T10:00:00Z",
+            endRaw: "2026-12-21T10:45:00Z",
+            allDay: false,
+            timeZoneIdentifier: "America/New_York",
+            calendar: cal
+        )
+        #expect(timed.timeZone?.identifier == "America/New_York")
+        #expect(timed.endDate.timeIntervalSince(timed.startDate) == 2700)
+    }
 }
