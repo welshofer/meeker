@@ -22,6 +22,7 @@ private extension MeekerSession {
 }
 
 struct MemoryView: View {
+    @Environment(\.openWindow) private var openWindow
     @Bindable var model: MeekerAppModel
     @State private var path: [MemoryRoute] = []
     @State private var question = ""
@@ -192,6 +193,13 @@ struct MemoryView: View {
                     .padding(8)
             }
             .contextMenu {
+                if MeekerPlatform.isMac || UIDevice.current.userInterfaceIdiom == .pad {
+                    Button {
+                        openWindow(id: AppleWindowSceneID.memoryConversation, value: session.id)
+                    } label: {
+                        Label("Open in New Window", systemImage: "macwindow.badge.plus")
+                    }
+                }
                 if !session.isImportedSource {
                     Button {
                         dialog = model.requestContinuation(session)
@@ -581,6 +589,17 @@ private struct MemoryAnswerView: View {
 }
 
 // An answer can cite a conversation older than the archive cached on this device.
+struct MemoryConversationWindowView: View {
+    let model: MeekerAppModel
+    let sessionId: String
+
+    var body: some View {
+        NavigationStack {
+            ConversationDestination(model: model, id: sessionId)
+        }
+    }
+}
+
 private struct ConversationDestination: View {
     let model: MeekerAppModel
     let id: String

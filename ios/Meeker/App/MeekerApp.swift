@@ -301,6 +301,27 @@ struct MeekerApp: App {
             .commands {
                 MeekerMenuCommands(model: model)
             }
+
+        WindowGroup("Conversation", id: AppleWindowSceneID.memoryConversation, for: String.self) { $sessionId in
+            Group {
+                if biometricLock.isLocked {
+                    ContentUnavailableView(
+                        "Meeker is Locked",
+                        systemImage: biometricLock.biometrySymbol,
+                        description: Text("Unlock Meeker to view this conversation.")
+                    )
+                } else if let validId = AppleWindowSceneID.validatedSessionID(sessionId) {
+                    MemoryConversationWindowView(model: model, sessionId: validId)
+                } else {
+                    ContentUnavailableView(
+                        "Conversation unavailable",
+                        systemImage: "bubble.left"
+                    )
+                }
+            }
+            .environment(model)
+            .modifier(WorkspaceStyle())
+        }
     }
 
     private func handleHandoff(_ activity: NSUserActivity) {

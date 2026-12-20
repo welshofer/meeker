@@ -214,4 +214,13 @@ struct AppleCommandRouteTests {
         }
         #expect(received)
     }
+
+    @Test func appleWindowSceneIDValidatesSessionPayloadsSafely() {
+        #expect(AppleWindowSceneID.memoryConversation == "meeker.window.memory")
+        #expect(AppleWindowSceneID.validatedSessionID("  sess_42  ") == "sess_42")
+        #expect(AppleWindowSceneID.validatedSessionID(nil) == nil)
+        #expect(AppleWindowSceneID.validatedSessionID("   ") == nil)
+        #expect(AppleWindowSceneID.validatedSessionID("sess_1\nmalformed") == nil)
+        #expect(AppleWindowSceneID.validatedSessionID(String(repeating: "a", count: 200)) == nil)
+    }
 }

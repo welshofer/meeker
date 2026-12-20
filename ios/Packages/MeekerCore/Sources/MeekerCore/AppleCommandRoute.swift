@@ -187,3 +187,19 @@ public struct ApplePrintJobDescriptor: Equatable, Sendable {
         }
     }
 }
+
+/// Scene identifiers and payload validation for multi-window SwiftUI scenes
+/// on iPadOS Stage Manager and macOS Catalyst.
+public enum AppleWindowSceneID {
+    public static let memoryConversation = "meeker.window.memory"
+
+    public static func validatedSessionID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 128,
+              !trimmed.contains(where: \.isNewline) else {
+            return nil
+        }
+        return trimmed
+    }
+}
