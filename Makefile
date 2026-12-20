@@ -1,4 +1,4 @@
-.PHONY: mac-build mac-test help setup doctor cloud-install cloud-dev cloud-build cloud-check memory-bank deploy ios-gen ios-test ios-build check
+.PHONY: mac-build mac-test mac-catalyst-build help setup doctor cloud-install cloud-dev cloud-build cloud-check memory-bank deploy ios-gen ios-test ios-build check
 
 .DEFAULT_GOAL := help
 
@@ -67,6 +67,9 @@ check: cloud-check cloud-build ios-test ios-build
 
 mac-build:
 	bash macos/build.sh
+
+mac-catalyst-build:
+	set -o pipefail && xcodebuild -project ios/Meeker.xcodeproj -scheme Meeker -destination 'generic/platform=macOS,variant=Mac Catalyst' CODE_SIGNING_ALLOWED=NO build
 
 mac-test:
 	swift test --package-path macos --jobs 4

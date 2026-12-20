@@ -49,6 +49,10 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<key>MEEKER_APP_GROUP_ID</key>
+	<string>$(MEEKER_APP_GROUP_ID)</string>
 	<key>MEEKER_DEFAULT_SERVER_URL</key>
 	<string>$(MEEKER_DEFAULT_SERVER_URL)</string>
 	<key>NSAppTransportSecurity</key>

@@ -316,4 +316,21 @@ struct SharedStoreLockTests {
         let pushes = ActionSyncMerger.computeDivergentMutationsToPush(merged: [dupA, dupB], remote: [remote])
         #expect(pushes.count == 1)
     }
+
+    @Test func resolvedAppGroupIdentifierSupportsMacCatalystTeamPrefixAndSafeFallbacks() {
+        #expect(SharedStore.resolvedAppGroupIdentifier(infoDictionary: nil) == "group.com.meeker.shared")
+        #expect(SharedStore.resolvedAppGroupIdentifier(infoDictionary: [
+            SharedStore.appGroupInfoKey: "QGNJVQUKK7.group.com.meeker.shared"
+        ]) == "QGNJVQUKK7.group.com.meeker.shared")
+        // Unexpanded build settings or empty team prefix must fall back safely.
+        #expect(SharedStore.resolvedAppGroupIdentifier(infoDictionary: [
+            SharedStore.appGroupInfoKey: "$(DEVELOPMENT_TEAM).group.com.meeker.shared"
+        ]) == "group.com.meeker.shared")
+        #expect(SharedStore.resolvedAppGroupIdentifier(infoDictionary: [
+            SharedStore.appGroupInfoKey: ".group.com.meeker.shared"
+        ]) == "group.com.meeker.shared")
+        #expect(SharedStore.resolvedAppGroupIdentifier(infoDictionary: [
+            SharedStore.appGroupInfoKey: "com.attacker.other"
+        ]) == "group.com.meeker.shared")
+    }
 }

@@ -1,4 +1,6 @@
+#if canImport(CoreMotion) && !targetEnvironment(macCatalyst)
 import CoreMotion
+#endif
 import MeekerCore
 import SwiftUI
 import UIKit
@@ -1350,6 +1352,7 @@ private struct ParallaxStoryPlayerChromeOverlay: View {
 /// Thread-safe wrapper around `CMMotionManager` so `deinit` and `dismantleUIView` can both stop
 /// device motion updates cleanly without Swift 6 actor-isolation warnings or sensor leaks.
 private final class ParallaxMotionSensorBox: @unchecked Sendable {
+    #if canImport(CoreMotion) && !targetEnvironment(macCatalyst)
     private let lock = NSLock()
     private let manager = CMMotionManager()
     private let queue: OperationQueue = {
@@ -1393,6 +1396,11 @@ private final class ParallaxMotionSensorBox: @unchecked Sendable {
     deinit {
         stop()
     }
+    #else
+    var isAvailable: Bool { false }
+    func start(interval: TimeInterval = 1.0 / 60.0, onSample: @escaping @Sendable (_ roll: Double, _ pitch: Double) -> Void) {}
+    func stop() {}
+    #endif
 }
 
 @MainActor

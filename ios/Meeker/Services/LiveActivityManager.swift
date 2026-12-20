@@ -1,4 +1,6 @@
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
 import ActivityKit
+#endif
 import Foundation
 import MeekerCore
 
@@ -7,6 +9,7 @@ import MeekerCore
 final class LiveActivityManager {
     static let shared = LiveActivityManager()
     static let previewKey = "meeker.activity.transcriptPreview"
+    #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
     private var clock = MeetingActivityClock()
     private var latestState: MeekerCaptureAttributes.ContentState?
     private var currentActivityId: String?
@@ -100,6 +103,13 @@ final class LiveActivityManager {
             }
         }
     }
+    #else
+    func start(sessionId: String, meeting: Bool = false) {}
+    func update(transcript: String, detectedActions: Int, isAnalyzing: Bool, audioLevel: Double,
+                meetingSeconds: Int? = nil, paused: Bool = false, interrupted: Bool = false) {}
+    func clearPreview() {}
+    func end() {}
+    #endif
 }
 
 /// Keep Focus independent from recording. Serialize ActivityKit calls across
@@ -107,6 +117,7 @@ final class LiveActivityManager {
 @MainActor
 final class FocusLiveActivityManager {
     static let shared = FocusLiveActivityManager()
+    #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
     private var pending: Task<Void, Never>?
 
     func reconcile(_ timer: FocusSessionState?, allowStart: Bool = false) {
@@ -141,4 +152,7 @@ final class FocusLiveActivityManager {
             }
         }
     }
+    #else
+    func reconcile(_ timer: FocusSessionState?, allowStart: Bool = false) {}
+    #endif
 }

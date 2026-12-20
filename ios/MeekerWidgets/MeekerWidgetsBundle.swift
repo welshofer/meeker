@@ -7,11 +7,15 @@ struct MeekerWidgetsBundle: WidgetBundle {
     var body: some Widget {
         TodayActionHubWidget()
         QuickCaptureWidget()
+        #if !targetEnvironment(macCatalyst)
         MeekerLockScreenWidget()
         MeekerLiveActivityWidget()
         MeekerFocusLiveActivity()
+        #endif
         FocusTimerWidget()
+        #if !targetEnvironment(macCatalyst)
         QuickCaptureControlWidget()
+        #endif
     }
 }
 
@@ -50,7 +54,11 @@ private struct FocusTimerWidget: Widget {
         }
         .configurationDisplayName("Meeker Focus")
         .description("Follow a timer or choose a reminder to focus on. Your reminder title stays in Meeker.")
+        #if targetEnvironment(macCatalyst)
+        .supportedFamilies([.systemSmall])
+        #else
         .supportedFamilies([.systemSmall, .accessoryRectangular])
+        #endif
     }
 }
 

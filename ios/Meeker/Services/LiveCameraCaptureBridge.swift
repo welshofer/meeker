@@ -109,8 +109,10 @@ final class LiveCameraCaptureBridge {
     private func sessionForCapture() -> AVCaptureSession {
         if let captureSession { return captureSession }
         let session = AVCaptureSession()
+        #if !targetEnvironment(macCatalyst)
         // Voice chat owns the audio session and its echo cancellation.
         session.automaticallyConfiguresApplicationAudioSession = false
+        #endif
         captureSession = session
         installSessionObservers(for: session)
         preview.connect(to: session)

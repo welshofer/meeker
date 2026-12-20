@@ -1,3 +1,4 @@
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
 import ActivityKit
 import MeekerCore
 import SwiftUI
@@ -354,3 +355,4 @@ private struct FocusRibbon: View {
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 }
+#endif

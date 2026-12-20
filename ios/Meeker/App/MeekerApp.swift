@@ -1,8 +1,11 @@
+#if canImport(BackgroundTasks) && !targetEnvironment(macCatalyst)
 import BackgroundTasks
+#endif
 import MeekerCore
 import SwiftUI
 import UIKit
 
+#if canImport(BackgroundTasks) && !targetEnvironment(macCatalyst)
 private final class BackgroundRefreshCompletionGuard: @unchecked Sendable {
     private let lock = NSLock()
     private var completed = false
@@ -75,6 +78,13 @@ private enum MorningBriefingBackgroundTask {
         try? BGTaskScheduler.shared.submit(req)
     }
 }
+#else
+private enum MorningBriefingBackgroundTask {
+    static let identifier = "com.meeker.morning-briefing"
+    static func register() {}
+    static func scheduleNext() {}
+}
+#endif
 
 final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
     static let switcherKey = "meeker.hideInAppSwitcher"

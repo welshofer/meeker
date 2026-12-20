@@ -1,6 +1,8 @@
 import AVFoundation
 import MeekerCore
+#if canImport(VisionKit) && !targetEnvironment(macCatalyst)
 import VisionKit
+#endif
 import PencilKit
 import PhotosUI
 import SwiftUI
@@ -1163,9 +1165,11 @@ private struct PageComposer: View {
             List {
                 Section {
                     if available > 0 {
+                        #if canImport(VisionKit) && !targetEnvironment(macCatalyst)
                         if VNDocumentCameraViewController.isSupported {
                             Button("Scan pages", systemImage: "doc.viewfinder", action: openCamera)
                         }
+                        #endif
                         PhotosPicker(
                             selection: $photos, maxSelectionCount: available,
                             selectionBehavior: .ordered, matching: .images
@@ -1245,6 +1249,7 @@ private struct PageComposer: View {
                     return transfer.page
                 }
             }
+            #if canImport(VisionKit) && !targetEnvironment(macCatalyst)
             .fullScreenCover(isPresented: $scanning) {
                 PageScanner { outcome in
                     scanning = false
@@ -1259,6 +1264,7 @@ private struct PageComposer: View {
                 }
                 .ignoresSafeArea()
             }
+            #endif
             .onDisappear { job?.cancel() }
         }
     }
@@ -1360,6 +1366,7 @@ private struct PageComposer: View {
     }
 }
 
+#if canImport(VisionKit) && !targetEnvironment(macCatalyst)
 private struct PageScanner: UIViewControllerRepresentable {
     // VisionKit supplies an immutable scan. Pass it once to the main actor before reading any page.
     enum Outcome: @unchecked Sendable {
@@ -1404,6 +1411,7 @@ private struct PageScanner: UIViewControllerRepresentable {
         }
     }
 }
+#endif
 
 // MARK: - PencilKit sources
 

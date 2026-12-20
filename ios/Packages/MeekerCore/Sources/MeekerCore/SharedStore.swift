@@ -9,7 +9,23 @@ import Foundation
 /// WidgetKit Home/Lock Screen widgets, Control Center widgets, Live Activities, and Siri App Intents.
 public final class SharedStore: @unchecked Sendable {
     public static let appGroupIdentifier = "group.com.meeker.shared"
+    public static let appGroupInfoKey = "MEEKER_APP_GROUP_ID"
     public static let shared = SharedStore()
+
+    /// Resolves the platform-specific App Group identifier (e.g. `TEAMID.group.com.meeker.shared`
+    /// under macOS App Sandbox on Mac Catalyst, or `group.com.meeker.shared` on iOS/iPadOS).
+    public static func resolvedAppGroupIdentifier(infoDictionary: [String: Any]? = Bundle.main.infoDictionary) -> String {
+        if let raw = infoDictionary?[appGroupInfoKey] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty,
+               !trimmed.contains("$("),
+               !trimmed.hasPrefix("."),
+               trimmed.hasSuffix(appGroupIdentifier) {
+                return trimmed
+            }
+        }
+        return appGroupIdentifier
+    }
 
     public struct PersistedState: Codable, Sendable {
         public var sessions: [MeekerSession]
@@ -139,9 +155,13 @@ public final class SharedStore: @unchecked Sendable {
 
     public init(directoryURL: URL? = nil, tokenStore: (any SecureTokenBackend)? = nil) {
         let baseDir: URL
+        let groupId = Self.resolvedAppGroupIdentifier()
         if let directoryURL {
             baseDir = directoryURL
-        } else if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupIdentifier) {
+        } else if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId)
+                    ?? (groupId != Self.appGroupIdentifier
+                        ? FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupIdentifier)
+                        : nil) {
             baseDir = groupURL
         } else {
             baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first

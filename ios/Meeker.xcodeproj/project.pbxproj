@@ -146,6 +146,7 @@
 		B4B1B958F773728F94FB057F /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
 		B4C38540421E8A9401D88156 /* DuoAdaptiveLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DuoAdaptiveLayout.swift; sourceTree = "<group>"; };
 		B98FC59D3B914F3E20FFDD6D /* LiveCompanionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCompanionSheet.swift; sourceTree = "<group>"; };
+		C37490EE7D6882615100604B /* MeekerMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MeekerMac.entitlements; sourceTree = "<group>"; };
 		CFD18030E1B3710A5EEC405A /* MeekerWidgetsBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeekerWidgetsBundle.swift; sourceTree = "<group>"; };
 		D61BA8E7CFB5B8BBA45ADB36 /* ProjectConversationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectConversationView.swift; sourceTree = "<group>"; };
 		D7A9BC7D546810ED03917FB6 /* LiveActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityManager.swift; sourceTree = "<group>"; };
@@ -154,6 +155,7 @@
 		DEFF452BD5734059114006BC /* WhitePaperFigureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhitePaperFigureView.swift; sourceTree = "<group>"; };
 		E2C2A1BD1B7E28E5A59CE7FD /* GoogleAuthManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleAuthManager.swift; sourceTree = "<group>"; };
 		E3FFAEE55746D82C1DFC31C3 /* WhitePaperAssetCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhitePaperAssetCache.swift; sourceTree = "<group>"; };
+		E42A905759A3F24A3E156046 /* MeekerWidgetsMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MeekerWidgetsMac.entitlements; sourceTree = "<group>"; };
 		E6EC0B53780C77E5E998B872 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		EA433D8C862DB2D1B89F74D0 /* MeekerCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MeekerCore; path = Packages/MeekerCore; sourceTree = SOURCE_ROOT; };
 		EF3BF3546C09AC8B84FD720F /* LiveCompanionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCompanionEngine.swift; sourceTree = "<group>"; };
@@ -264,6 +266,7 @@
 				6B6DDB51220420674EF2BA0C /* MeekerWidgetProvider.swift */,
 				67A5414F6DDB59C5763CBB84 /* MeekerWidgets.entitlements */,
 				CFD18030E1B3710A5EEC405A /* MeekerWidgetsBundle.swift */,
+				E42A905759A3F24A3E156046 /* MeekerWidgetsMac.entitlements */,
 				93D1A0DD39B867AE0FD24F12 /* PrivacyInfo.xcprivacy */,
 				04285260532091CFA83A7697 /* QuickCaptureControlWidget.swift */,
 				6AAE6D3FC4FB4333D09E3C53 /* QuickCaptureWidget.swift */,
@@ -334,6 +337,7 @@
 			children = (
 				AC74CBAE5BAAC3C6DA9F5F76 /* Info.plist */,
 				DB1898F451D1D8EC070B65C2 /* Meeker.entitlements */,
+				C37490EE7D6882615100604B /* MeekerMac.entitlements */,
 				8F6AB00EFA1CF43F5A7BFFC2 /* PrivacyInfo.xcprivacy */,
 				D2057217F610C1C829A7ADFA /* App */,
 				A469A5C9C94057ED94F6E1FE /* Resources */,
@@ -592,6 +596,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Meeker/Meeker.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = Meeker/MeekerMac.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Meeker/Info.plist;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -641,9 +646,11 @@
 				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 37;
 				DEBUG_INFORMATION_FORMAT = dwarf;
+				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -662,11 +669,15 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				MARKETING_VERSION = 2.9.1;
+				MEEKER_APP_GROUP_ID = group.com.meeker.shared;
+				"MEEKER_APP_GROUP_ID[sdk=macosx*]" = "$(DEVELOPMENT_TEAM).group.com.meeker.shared";
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = YES;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 6.0;
@@ -678,6 +689,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = MeekerWidgets/MeekerWidgets.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = MeekerWidgets/MeekerWidgetsMac.entitlements;
 				INFOPLIST_FILE = MeekerWidgets/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.meeker.app.widgets;
@@ -693,6 +705,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Meeker/Meeker.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = Meeker/MeekerMac.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Meeker/Info.plist;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -742,9 +755,11 @@
 				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 37;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -757,10 +772,14 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				MARKETING_VERSION = 2.9.1;
+				MEEKER_APP_GROUP_ID = group.com.meeker.shared;
+				"MEEKER_APP_GROUP_ID[sdk=macosx*]" = "$(DEVELOPMENT_TEAM).group.com.meeker.shared";
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = YES;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 6.0;
@@ -806,6 +825,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = MeekerWidgets/MeekerWidgets.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = MeekerWidgets/MeekerWidgetsMac.entitlements;
 				INFOPLIST_FILE = MeekerWidgets/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.meeker.app.widgets;

@@ -63,7 +63,7 @@ private struct DuoHingeProbeRepresentable: UIViewRepresentable {
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = false
 
-        #if compiler(>=6.4)
+        #if compiler(>=6.4) && !targetEnvironment(macCatalyst)
         if #available(iOS 27.1, *) {
             let interaction = UIHingeInteraction { [weak state] _, update in
                 let angle = update.hinge.map { Double($0.angle) }
