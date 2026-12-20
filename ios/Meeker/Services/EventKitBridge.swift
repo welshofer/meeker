@@ -21,6 +21,8 @@ final class EventKitBridge: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.meeker.eventkit", qos: .userInitiated)
     private var _store: EKEventStore?
     private var changeObserver: NSObjectProtocol?
+    private var changeDebounceWorkItem: DispatchWorkItem?
+    private var changeCoalescer = EventStoreChangeCoalescer(windowSeconds: 0.35)
 
     private init() {}
 
@@ -77,14 +79,26 @@ final class EventKitBridge: @unchecked Sendable {
                 NotificationCenter.default.removeObserver(existing)
                 self.changeObserver = nil
             }
+            self.changeDebounceWorkItem?.cancel()
+            self.changeDebounceWorkItem = nil
             let store = self.storeOnQueue()
             self.changeObserver = NotificationCenter.default.addObserver(
                 forName: .EKEventStoreChanged,
                 object: store,
                 queue: nil
-            ) { _ in
-                Task { @MainActor in
-                    onChange()
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.queue.async {
+                    let delay = self.changeCoalescer.registerChange(at: ProcessInfo.processInfo.systemUptime)
+                    self.changeDebounceWorkItem?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        self?.changeCoalescer.markFlushed()
+                        Task { @MainActor in
+                            onChange()
+                        }
+                    }
+                    self.changeDebounceWorkItem = work
+                    self.queue.asyncAfter(deadline: .now() + delay, execute: work)
                 }
             }
         }

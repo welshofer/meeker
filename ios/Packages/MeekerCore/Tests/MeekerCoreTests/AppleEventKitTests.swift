@@ -36,4 +36,16 @@ struct AppleEventKitTests {
         #expect(AppleCalendarSelection.selectWritableCalendar(from: [holidays, work, home], preferredId: "home")?.id == "home")
         #expect(AppleCalendarSelection.selectWritableCalendar(from: [holidays]) == nil)
     }
+
+    @Test func eventStoreCoalescerAbsorbsRapidICloudSyncBursts() {
+        var coalescer = EventStoreChangeCoalescer(windowSeconds: 0.35)
+        #expect(coalescer.registerChange(at: 10.00) == 0.35)
+        #expect(coalescer.coalescedCount == 0)
+        #expect(coalescer.registerChange(at: 10.05) == 0.35)
+        #expect(coalescer.registerChange(at: 10.12) == 0.35)
+        #expect(coalescer.coalescedCount == 2)
+        coalescer.markFlushed()
+        #expect(coalescer.registerChange(at: 12.00) == 0.35)
+        #expect(coalescer.coalescedCount == 2)
+    }
 }

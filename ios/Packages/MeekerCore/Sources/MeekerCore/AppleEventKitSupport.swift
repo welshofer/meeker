@@ -102,3 +102,28 @@ public enum AppleCalendarSelection {
         return writable.first
     }
 }
+
+/// Deterministic burst-coalescing state machine for rapid iCloud `EKEventStoreChanged` waves.
+public struct EventStoreChangeCoalescer: Sendable, Equatable {
+    public let windowSeconds: TimeInterval
+    public private(set) var lastScheduledAt: TimeInterval?
+    public private(set) var coalescedCount: Int = 0
+
+    public init(windowSeconds: TimeInterval = 0.35) {
+        self.windowSeconds = max(0.05, windowSeconds)
+    }
+
+    /// Returns the delay until the coalesced refresh should fire, incrementing `coalescedCount`
+    /// when a prior notification within `windowSeconds` was absorbed.
+    public mutating func registerChange(at uptime: TimeInterval) -> TimeInterval {
+        if let prev = lastScheduledAt, uptime - prev < windowSeconds {
+            coalescedCount += 1
+        }
+        lastScheduledAt = uptime
+        return windowSeconds
+    }
+
+    public mutating func markFlushed() {
+        lastScheduledAt = nil
+    }
+}
