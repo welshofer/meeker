@@ -19,15 +19,28 @@ enum ReadingPace: String, CaseIterable {
 
 enum ReadingEvent: Sendable {
     case position(Int)
+    case word(location: Int, length: Int)
     case ended
 }
 
 @MainActor
 protocol ReadingEngine: AnyObject {
     func begin(_ text: String, pace: ReadingPace, receive: @escaping (ReadingEvent) -> Void) -> Bool
+    func begin(_ text: String, pace: ReadingPace, preferredVoiceIdentifier: String?, receive: @escaping (ReadingEvent) -> Void) -> Bool
     func pause() -> Bool
     func resume() -> Bool
     func stop()
+}
+
+extension ReadingEngine {
+    func begin(
+        _ text: String,
+        pace: ReadingPace,
+        preferredVoiceIdentifier: String?,
+        receive: @escaping (ReadingEvent) -> Void
+    ) -> Bool {
+        begin(text, pace: pace, receive: receive)
+    }
 }
 
 /// One synthesizer and delegate per reading. Only a position or completion
@@ -125,7 +138,53 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
         return voices[index]
     }
 
-    static func utterance(_ text: String, pace: ReadingPace) -> AVSpeechUtterance? {
+    struct VoiceOption: Identifiable, Equatable, Sendable {
+        let id: String
+        let displayName: String
+        let language: String
+        let qualityLabel: String?
+    }
+
+    static func installedEligibleVoices() -> [VoiceOption] {
+        let voices = AVSpeechSynthesisVoice.speechVoices()
+            .filter { isEligibleVoice(VoiceDescriptor($0)) }
+            .sorted { lhs, rhs in
+                let qrL = qualityRank(lhs.quality)
+                let qrR = qualityRank(rhs.quality)
+                if qrL != qrR { return qrL > qrR }
+                if lhs.language != rhs.language { return lhs.language < rhs.language }
+                return lhs.name < rhs.name
+            }
+        var seen = Set<String>()
+        var options: [VoiceOption] = []
+        for voice in voices where seen.insert(voice.identifier).inserted {
+            let qualityLabel: String? = switch voice.quality {
+            case .premium: "Premium"
+            case .enhanced: "Enhanced"
+            default: nil
+            }
+            let suffix = qualityLabel.map { " (\($0))" } ?? ""
+            options.append(VoiceOption(
+                id: voice.identifier,
+                displayName: "\(voice.name) · \(voice.language)\(suffix)",
+                language: voice.language,
+                qualityLabel: qualityLabel
+            ))
+            if options.count >= 40 { break }
+        }
+        return options
+    }
+
+    static func utterance(_ text: String, pace: ReadingPace, preferredVoiceIdentifier: String? = nil) -> AVSpeechUtterance? {
+        if let requested = preferredVoiceIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !requested.isEmpty,
+           let explicit = AVSpeechSynthesisVoice(identifier: requested),
+           isEligibleVoice(VoiceDescriptor(explicit)) {
+            let phrase = AVSpeechUtterance(string: text)
+            phrase.voice = explicit
+            phrase.rate = pace.rate
+            return phrase
+        }
         let sample = String(text.prefix(1_024))
         let language = NLLanguageRecognizer.dominantLanguage(for: sample)?.rawValue
         let currentLocale = AVSpeechSynthesisVoice.currentLanguageCode()
@@ -156,7 +215,18 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
     }
 
     func begin(_ text: String, pace: ReadingPace, receive: @escaping (ReadingEvent) -> Void) -> Bool {
-        guard let phrase = Self.utterance(text, pace: pace) else { return false }
+        begin(text, pace: pace, preferredVoiceIdentifier: nil, receive: receive)
+    }
+
+    func begin(
+        _ text: String,
+        pace: ReadingPace,
+        preferredVoiceIdentifier: String?,
+        receive: @escaping (ReadingEvent) -> Void
+    ) -> Bool {
+        guard let phrase = Self.utterance(text, pace: pace, preferredVoiceIdentifier: preferredVoiceIdentifier) else {
+            return false
+        }
         report = receive
         speaker.delegate = self
         submit(speaker, phrase)
@@ -175,8 +245,9 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
     nonisolated func speechSynthesizer(
         _ synthesizer: AVSpeechSynthesizer, willSpeakRangeOfSpeechString range: NSRange, utterance: AVSpeechUtterance
     ) {
-        let offset = range.location
-        Task { @MainActor [weak self] in self?.report?(.position(offset)) }
+        let location = range.location
+        let length = range.length
+        Task { @MainActor [weak self] in self?.report?(.word(location: location, length: length)) }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
@@ -193,13 +264,25 @@ final class ReadAloud {
     enum Phase { case idle, reading, paused }
 
     private static let paceKey = "reading.pace"
+    private static let voiceKey = "reading.voiceIdentifier"
     private let defaults: UserDefaults
 
     var pace: ReadingPace {
         didSet { defaults.set(pace.rawValue, forKey: Self.paceKey) }
     }
+    var preferredVoiceIdentifier: String {
+        didSet {
+            let trimmed = preferredVoiceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                defaults.removeObject(forKey: Self.voiceKey)
+            } else {
+                defaults.set(trimmed, forKey: Self.voiceKey)
+            }
+        }
+    }
     private(set) var phase: Phase = .idle
     private(set) var progress = 0.0
+    private(set) var spokenRange: NSRange?
     private(set) var issue: String?
     private let makeEngine: @MainActor () -> any ReadingEngine
     private var engine: (any ReadingEngine)?
@@ -211,6 +294,7 @@ final class ReadAloud {
     ) {
         self.defaults = defaults
         self.pace = ReadingPace(rawValue: defaults.string(forKey: Self.paceKey) ?? "") ?? .standard
+        self.preferredVoiceIdentifier = defaults.string(forKey: Self.voiceKey) ?? ""
         self.makeEngine = makeEngine
     }
 
@@ -230,15 +314,24 @@ final class ReadAloud {
             let current = makeEngine()
             let ticket = UUID()
             generation = ticket
-            let length = Double(text.utf16.count)
+            let totalUTF16 = text.utf16.count
+            let length = Double(totalUTF16)
             engine = current
             phase = .reading
-            let started = current.begin(text, pace: pace) { [weak self] event in
+            let started = current.begin(
+                text,
+                pace: pace,
+                preferredVoiceIdentifier: preferredVoiceIdentifier.isEmpty ? nil : preferredVoiceIdentifier
+            ) { [weak self] event in
                 guard let self, ticket == self.generation else { return }
                 switch event {
                 case .position(let offset):
                     guard offset >= 0, Double(offset) <= length else { return }
                     self.progress = max(self.progress, Double(offset) / length)
+                case .word(let location, let wordLength):
+                    guard location >= 0, wordLength >= 0, location + wordLength <= totalUTF16 else { return }
+                    self.progress = max(self.progress, Double(location) / length)
+                    self.spokenRange = wordLength > 0 ? NSRange(location: location, length: wordLength) : nil
                 case .ended:
                     self.reset()
                 }
@@ -255,6 +348,7 @@ final class ReadAloud {
         engine = nil
         phase = .idle
         progress = 0
+        spokenRange = nil
         issue = nil
     }
 
@@ -300,6 +394,18 @@ struct ReadAloudBar: View {
                     .help("\(label) (⌥⌘R)")
                 if narration.phase == .idle {
                     Spacer(minLength: 0)
+                    let voices = MacReadingEngine.installedEligibleVoices()
+                    if !voices.isEmpty {
+                        Picker("Voice", selection: $narration.preferredVoiceIdentifier) {
+                            Text("Automatic Voice").tag("")
+                            ForEach(voices) { voice in
+                                Text(voice.displayName).tag(voice.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 210)
+                        .help("Apple speech voice")
+                    }
                     Picker("Reading speed", selection: $narration.pace) {
                         ForEach(ReadingPace.allCases, id: \.self) { speed in
                             Text(speed.rawValue).tag(speed)

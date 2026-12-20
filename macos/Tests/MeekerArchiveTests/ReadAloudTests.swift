@@ -188,4 +188,39 @@ struct ReadAloudTests {
             #expect(suite.string(forKey: "other") == "untouched")
         }
     }
+
+    @Test func spokenWordRangeTracksUTF16BoundsHighlightsWordAndPersistsVoicePreference() async throws {
+        try await isolated { suite in
+            let engine = SilentReader()
+            let narration = ReadAloud(defaults: suite) { engine }
+            narration.preferredVoiceIdentifier = "com.apple.voice.enhanced.en-US.Zoe"
+            let reopened = ReadAloud(defaults: suite) { SilentReader() }
+            #expect(reopened.preferredVoiceIdentifier == "com.apple.voice.enhanced.en-US.Zoe")
+
+            let text = "Hello Apple Silicon"
+            narration.toggle(text)
+            let receive = try #require(engine.receive)
+            receive(.word(location: 6, length: 5))
+            #expect(narration.spokenRange == NSRange(location: 6, length: 5))
+
+            // Out-of-bounds UTF-16 ranges are safely ignored.
+            receive(.word(location: 50, length: 5))
+            #expect(narration.spokenRange == NSRange(location: 6, length: 5))
+
+            let highlighted = TranscriptHighlighting.attributed(
+                text,
+                query: "Hello",
+                highlightColor: .yellow,
+                spokenRange: narration.spokenRange,
+                spokenColor: .blue
+            )
+            let blueRuns = highlighted.runs.compactMap { run -> String? in
+                run.backgroundColor == .blue ? String(highlighted[run.range].characters) : nil
+            }
+            #expect(blueRuns == ["Apple"])
+
+            narration.stop()
+            #expect(narration.spokenRange == nil)
+        }
+    }
 }

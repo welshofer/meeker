@@ -310,13 +310,25 @@ struct ArchiveWindow: View {
 }
 
 enum TranscriptHighlighting {
-    static func attributed(_ content: String, query: String, highlightColor: Color) -> AttributedString {
+    static func attributed(
+        _ content: String,
+        query: String,
+        highlightColor: Color,
+        spokenRange: NSRange? = nil,
+        spokenColor: Color? = nil
+    ) -> AttributedString {
         var attributed = AttributedString(content)
         let ranges = Archive.highlightRanges(in: content, query: query)
         for range in ranges {
             guard let lower = AttributedString.Index(range.lowerBound, within: attributed),
                   let upper = AttributedString.Index(range.upperBound, within: attributed) else { continue }
             attributed[lower..<upper].backgroundColor = highlightColor
+        }
+        if let spokenRange, spokenRange.length > 0, let spokenColor,
+           let swiftRange = Range(spokenRange, in: content),
+           let lower = AttributedString.Index(swiftRange.lowerBound, within: attributed),
+           let upper = AttributedString.Index(swiftRange.upperBound, within: attributed) {
+            attributed[lower..<upper].backgroundColor = spokenColor
         }
         return attributed
     }
@@ -393,11 +405,18 @@ private struct TranscriptView: View {
         }
     }
 
-    private func renderedText(_ content: String) -> Text {
-        guard !Archive.searchTerms(in: searchQuery).isEmpty else {
+    private func renderedText(_ content: String, includeSpokenWord: Bool = false) -> Text {
+        let activeSpoken = includeSpokenWord ? narration.spokenRange : nil
+        guard !Archive.searchTerms(in: searchQuery).isEmpty || activeSpoken != nil else {
             return Text(content)
         }
-        return Text(TranscriptHighlighting.attributed(content, query: searchQuery, highlightColor: highlightBackground))
+        return Text(TranscriptHighlighting.attributed(
+            content,
+            query: searchQuery,
+            highlightColor: highlightBackground,
+            spokenRange: activeSpoken,
+            spokenColor: Color.accentColor.opacity(0.32)
+        ))
     }
 
     var body: some View {
@@ -432,7 +451,7 @@ private struct TranscriptView: View {
                     }
                 }
                 if !entry.transcript.isEmpty {
-                    renderedText(entry.transcript)
+                    renderedText(entry.transcript, includeSpokenWord: true)
                         .font(reading.bodyFont).lineSpacing(reading.leading)
                         .foregroundStyle(reading.paper.ink)
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
