@@ -75,6 +75,53 @@ struct Archive: Sendable {
             return terms.allSatisfy(containsTerm)
         }
 
+        /// Formats the reviewed note and linked actions into clean Markdown (excluding any hidden drafts or metadata).
+        func markdownExport() -> String {
+            var lines: [String] = ["# \(title)"]
+            if let date {
+                lines.append("")
+                lines.append("*\(date.formatted(date: .long, time: .shortened))*")
+            }
+            let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedSummary.isEmpty && trimmedSummary != trimmedTranscript {
+                lines.append("")
+                lines.append("## Summary")
+                lines.append("")
+                lines.append(trimmedSummary)
+            }
+            if !trimmedTranscript.isEmpty {
+                lines.append("")
+                lines.append("## Transcript")
+                lines.append("")
+                lines.append(trimmedTranscript)
+            }
+            if !actions.isEmpty {
+                lines.append("")
+                lines.append("## Actions")
+                lines.append("")
+                for action in actions {
+                    let done = action.status.lowercased() == "completed"
+                    var itemLine = "- [\(done ? "x" : " ")] \(action.title)"
+                    var meta: [String] = []
+                    if let schedule = action.scheduleLabel, !schedule.isEmpty {
+                        meta.append(schedule)
+                    }
+                    if !action.tags.isEmpty {
+                        meta.append(action.tags.map { "#\($0)" }.joined(separator: " "))
+                    }
+                    if !meta.isEmpty {
+                        itemLine += " (\(meta.joined(separator: " · ")))"
+                    }
+                    lines.append(itemLine)
+                    if !action.notes.isEmpty {
+                        lines.append("  \(action.notes)")
+                    }
+                }
+            }
+            return lines.joined(separator: "\n")
+        }
+
         private func containsTerm(_ term: String) -> Bool {
             if title.localizedStandardContains(term)
                 || summary.localizedStandardContains(term)

@@ -49,6 +49,12 @@ struct MeekerArchiveApp: App {
                         }
                     }
                 }
+                Button("Reveal in Finder") {
+                    if let url = reader.currentURL {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
+                .disabled(reader.currentURL == nil)
                 Button("Close Backup") { reader.close() }
                     .keyboardShortcut("w", modifiers: [.command, .shift])
                     .disabled(reader.archive == nil && !reader.loading)
@@ -140,6 +146,18 @@ struct ArchiveWindow: View {
                 NSDocumentController.shared.noteNewRecentDocumentURL(url)
             }
         }
+        .background(
+            ArchiveWindowProxyBridge(
+                representedURL: reader.currentURL,
+                title: reader.archive?.name ?? "Meeker Archive",
+                subtitle: reader.archive.map { count in
+                    let n = count.entries.count
+                    return n == 1 ? "1 conversation" : "\(n) conversations"
+                } ?? ""
+            )
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        )
     }
 
     private var browser: some View {
@@ -528,8 +546,50 @@ private struct TranscriptView: View {
                 }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
                 .help("Copy transcript (⇧⌘C)")
-                ShareLink(item: entry.transcript)
+                Button("Copy Markdown", systemImage: "doc.plaintext") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(entry.markdownExport(), forType: .string)
+                    copyResetTask?.cancel()
+                    withAnimation(.easeInOut(duration: 0.15)) { copied = true }
+                    copyResetTask = Task {
+                        try? await Task.sleep(for: .milliseconds(1_800))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeInOut(duration: 0.2)) { copied = false }
+                    }
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .help("Copy note and actions as Markdown (⇧⌘M)")
+                ShareLink(item: entry.markdownExport(), preview: SharePreview(entry.title, image: Image(systemName: "doc.plaintext")))
             }
         }
+    }
+}
+
+/// Binds native macOS `NSWindow.representedURL` proxy icon, title, and subtitle to the opened backup.
+private struct ArchiveWindowProxyBridge: NSViewRepresentable {
+    let representedURL: URL?
+    let title: String
+    let subtitle: String
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            apply(to: view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            apply(to: nsView.window)
+        }
+    }
+
+    @MainActor
+    private func apply(to window: NSWindow?) {
+        guard let window else { return }
+        window.title = title
+        window.subtitle = subtitle
+        window.representedURL = representedURL
     }
 }

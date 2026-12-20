@@ -488,4 +488,26 @@ struct ArchiveTests {
         reader.close()
         #expect(reader.currentURL == nil)
     }
+
+    @Test func markdownExportFormatsSummaryTranscriptAndActionChecklistWithoutLeakingDrafts() {
+        let entry = Archive.Entry(
+            id: 7,
+            title: "Design Review",
+            date: Date(timeIntervalSince1970: 1_760_000_000),
+            summary: "Agreed on Catalyst toolbar layout.",
+            transcript: "Let's ship the macOS proxy icon and Markdown export.",
+            actions: [
+                .init(id: 1, title: "Add representedURL", symbol: "checklist", status: "Completed", notes: "Verified on Sequoia", scheduleLabel: "Today", tags: ["macos", "catalyst"]),
+                .init(id: 2, title: "Test AirDrop", symbol: "checklist", status: "Created")
+            ]
+        )
+        let md = entry.markdownExport()
+        #expect(md.contains("# Design Review"))
+        #expect(md.contains("## Summary"))
+        #expect(md.contains("Agreed on Catalyst toolbar layout."))
+        #expect(md.contains("## Transcript"))
+        #expect(md.contains("- [x] Add representedURL (Today · #macos #catalyst)"))
+        #expect(md.contains("  Verified on Sequoia"))
+        #expect(md.contains("- [ ] Test AirDrop"))
+    }
 }
