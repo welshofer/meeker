@@ -1,3 +1,4 @@
+import AppIntents
 import MeekerCore
 import SwiftUI
 import WidgetKit
@@ -16,8 +17,9 @@ struct MeekerWidgetEntry: TimelineEntry {
     let schedule: [WidgetAgenda.Event]
     let suggestionCount: Int
     let focusBadge: String?
+    let showCalendarBanner: Bool
 
-    init(agenda: WidgetAgenda, date: Date = Date()) {
+    init(agenda: WidgetAgenda, date: Date = Date(), showCalendarBanner: Bool = true) {
         self.date = date
         snapshot = agenda.snapshot(at: date)
         filter = agenda.filter
@@ -25,6 +27,7 @@ struct MeekerWidgetEntry: TimelineEntry {
         schedule = agenda.schedule(at: date)
         suggestionCount = agenda.suggestionCount
         focusBadge = agenda.activeFocusBadge
+        self.showCalendarBanner = showCalendarBanner
     }
 
     static var placeholder: MeekerWidgetEntry {
@@ -151,7 +154,7 @@ struct MeekerTimelineProvider: TimelineProvider {
 
     /// Best-effort 3-second Cloud Run sync: drains queued offline widget mutations and pulls authoritative
     /// remote updates when the foreground app is NOT actively mutating state.
-    private static func refreshFromCloudIfAvailable() async {
+    static func refreshFromCloudIfAvailable() async {
         let now = Date()
         var initial = SharedStore.shared.load()
         guard !Task.isCancelled,
@@ -365,6 +368,74 @@ struct MeekerTimelineProvider: TimelineProvider {
             SharedStore.pruneDailyBriefing(in: &persisted)
             persisted.cloudSettings.lastSyncISO = ISO8601DateFormatter().string(from: Date())
         }
+    }
+}
+
+enum TodayWidgetScopeOption: String, AppEnum {
+    case automatic
+    case today
+    case allOpen
+    case pinnedOnly
+    case highPriority
+
+    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Task Scope")
+    static let caseDisplayRepresentations: [TodayWidgetScopeOption: DisplayRepresentation] = [
+        .automatic: "Automatic",
+        .today: "Today & Overdue",
+        .allOpen: "All Open Tasks",
+        .pinnedOnly: "Pinned Only",
+        .highPriority: "High & Urgent",
+    ]
+
+    var preset: TodayWidgetPreset {
+        TodayWidgetPreset(rawValue: rawValue) ?? .automatic
+    }
+}
+
+struct TodayWidgetConfigurationIntent: WidgetConfigurationIntent {
+    static let title: LocalizedStringResource = "Configure Meeker Today"
+    static let description = IntentDescription("Choose which tasks and calendar details appear in this widget.")
+
+    @Parameter(title: "Scope", default: .automatic)
+    var scope: TodayWidgetScopeOption
+
+    @Parameter(title: "Tag Filter")
+    var tagFilter: String?
+
+    @Parameter(title: "Show Next Calendar Event", default: true)
+    var showCalendar: Bool
+}
+
+struct MeekerConfigurableTimelineProvider: AppIntentTimelineProvider {
+    func placeholder(in context: Context) -> MeekerWidgetEntry {
+        .placeholder
+    }
+
+    func snapshot(for configuration: TodayWidgetConfigurationIntent, in context: Context) async -> MeekerWidgetEntry {
+        if context.isPreview { return .placeholder }
+        let agenda = WidgetAgenda(
+            SharedStore.shared.seedStarterDataIfNeeded(),
+            focusFilter: AppleFocusFilterConfig.load(),
+            preset: configuration.scope.preset,
+            customTag: configuration.tagFilter
+        )
+        return MeekerWidgetEntry(agenda: agenda, showCalendarBanner: configuration.showCalendar)
+    }
+
+    func timeline(for configuration: TodayWidgetConfigurationIntent, in context: Context) async -> Timeline<MeekerWidgetEntry> {
+        await MeekerTimelineProvider.refreshFromCloudIfAvailable()
+        let agenda = WidgetAgenda(
+            SharedStore.shared.seedStarterDataIfNeeded(),
+            focusFilter: AppleFocusFilterConfig.load(),
+            preset: configuration.scope.preset,
+            customTag: configuration.tagFilter
+        )
+        let now = Date()
+        let window = agenda.timeline(from: now, through: now.addingTimeInterval(900))
+        let entries = window.dates.map {
+            MeekerWidgetEntry(agenda: agenda, date: $0, showCalendarBanner: configuration.showCalendar)
+        }
+        return Timeline(entries: entries, policy: .after(window.refresh))
     }
 }
 

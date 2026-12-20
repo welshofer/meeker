@@ -1,5 +1,22 @@
 import Foundation
 
+/// Per-widget scope selected through Apple's Edit Widget (`AppIntentConfiguration`) sheet.
+public enum TodayWidgetPreset: String, CaseIterable, Codable, Sendable, Equatable {
+    case automatic
+    case today
+    case allOpen
+    case pinnedOnly
+    case highPriority
+
+    public var badgeLabel: String? {
+        switch self {
+        case .automatic, .today, .allOpen: nil
+        case .pinnedOnly: "Pinned"
+        case .highPriority: "Priority"
+        }
+    }
+}
+
 /// One read of the shared store feeds both Siri and all dated WidgetKit entries.
 public struct WidgetAgenda: Sendable {
     public struct Event: Identifiable, Sendable {
@@ -17,12 +34,34 @@ public struct WidgetAgenda: Sendable {
     public let suggestionCount: Int
     public let activeFocusBadge: String?
 
-    public init(_ state: SharedStore.PersistedState, focusFilter: AppleFocusFilterConfig? = nil) {
+    public init(
+        _ state: SharedStore.PersistedState,
+        focusFilter: AppleFocusFilterConfig? = nil,
+        preset: TodayWidgetPreset = .automatic,
+        customTag: String? = nil
+    ) {
         preferences = state.preferences
-        filter = state.widgetFilter == .all ? .all : .today
+        switch preset {
+        case .automatic:
+            filter = state.widgetFilter == .all ? .all : .today
+        case .today:
+            filter = .today
+        case .allOpen, .pinnedOnly, .highPriority:
+            filter = .all
+        }
         suggestionCount = state.actionItems.lazy.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }.count
         let activeFilter = (focusFilter?.isActive == true) ? focusFilter : nil
-        if let activeFilter {
+        let cleanTag = customTag?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+            .lowercased()
+        let requiredTag = (cleanTag?.isEmpty == false) ? cleanTag : nil
+
+        if let requiredTag {
+            activeFocusBadge = "#\(requiredTag)"
+        } else if let presetBadge = preset.badgeLabel {
+            activeFocusBadge = presetBadge
+        } else if let activeFilter {
             if let tag = activeFilter.tagFilter {
                 activeFocusBadge = "#\(tag)"
             } else if activeFilter.highPriorityOnly {
@@ -33,10 +72,21 @@ public struct WidgetAgenda: Sendable {
         } else {
             activeFocusBadge = nil
         }
+
         tasks = state.actionItems.filter { item in
             guard item.kind == .task && (item.status == .created || item.status == .completed) else { return false }
-            if item.status == .created, let activeFilter {
-                return activeFilter.matches(item)
+            if item.status == .created {
+                if let activeFilter, !activeFilter.matches(item) { return false }
+                if preset == .pinnedOnly, item.pinned != true { return false }
+                if preset == .highPriority, item.effectivePriority < .high { return false }
+                if let requiredTag {
+                    let tags = (item.tags ?? []).map {
+                        $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+                            .lowercased()
+                    }
+                    if !tags.contains(requiredTag) { return false }
+                }
             }
             return true
         }

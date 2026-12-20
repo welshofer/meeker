@@ -8,12 +8,16 @@ struct TodayActionHubWidget: Widget {
     let kind: String = "MeekerTodayHubWidget"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: MeekerTimelineProvider()) { entry in
+        AppIntentConfiguration(
+            kind: kind,
+            intent: TodayWidgetConfigurationIntent.self,
+            provider: MeekerConfigurableTimelineProvider()
+        ) { entry in
             TodayActionHubView(entry: entry)
                 .containerBackground(.fill.tertiary, for: .widget)
         }
         .configurationDisplayName("Meeker Today")
-        .description("See upcoming events, check off tasks and start a voice capture.")
+        .description("See upcoming events, check off tasks, customize by tag or priority, and start a voice capture.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge])
     }
 }
@@ -266,7 +270,7 @@ private struct TodayActionHubView: View {
                 filterButton
                 microphone
             }
-            if family != .systemExtraLarge, let event = entry.schedule.first {
+            if family != .systemExtraLarge, entry.showCalendarBanner, let event = entry.schedule.first {
                 eventLink(event, banner: true)
                     .padding(7)
                     .background(WidgetPalette.cobalt.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))

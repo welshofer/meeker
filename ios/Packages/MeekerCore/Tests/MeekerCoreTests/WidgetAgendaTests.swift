@@ -162,4 +162,23 @@ struct WidgetAgendaTests {
         #expect(agenda.visibleTasks(at: now).map(\.id) == ["w1"])
         #expect(WidgetAgenda(.init(actionItems: [work, personal], widgetFilter: .all)).activeFocusBadge == nil)
     }
+
+    @Test func widgetAgendaSupportsEditWidgetPresetsAndCustomTagFiltering() {
+        let now = Date()
+        let pinned = ActionItem(id: "pin1", kind: .task, title: "Pinned item", status: .created, pinned: true, priority: .normal, tags: ["home"])
+        let urgent = ActionItem(id: "urg1", kind: .task, title: "Urgent item", status: .created, pinned: false, priority: .urgent, tags: ["ops"])
+        let state = SharedStore.PersistedState(actionItems: [pinned, urgent], widgetFilter: .today)
+
+        let pinnedAgenda = WidgetAgenda(state, preset: .pinnedOnly)
+        #expect(pinnedAgenda.activeFocusBadge == "Pinned")
+        #expect(pinnedAgenda.visibleTasks(at: now).map(\.id) == ["pin1"])
+
+        let highAgenda = WidgetAgenda(state, preset: .highPriority)
+        #expect(highAgenda.activeFocusBadge == "Priority")
+        #expect(highAgenda.visibleTasks(at: now).map(\.id) == ["urg1"])
+
+        let taggedAgenda = WidgetAgenda(state, preset: .allOpen, customTag: " #Ops ")
+        #expect(taggedAgenda.activeFocusBadge == "#ops")
+        #expect(taggedAgenda.visibleTasks(at: now).map(\.id) == ["urg1"])
+    }
 }
