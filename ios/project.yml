@@ -94,6 +94,7 @@ targets:
         NSCalendarsFullAccessUsageDescription: Meeker shows your calendar in Today and Schedule, answers questions about your day, checks for conflicts and adds events you approve.
         NSRemindersFullAccessUsageDescription: Meeker reads and writes your Apple Reminders lists and syncs checkmarks across Meeker and Widgets.
         NSPhotoLibraryAddUsageDescription: Meeker saves generated research infographics to your Photos library when you tap Save to Photos.
+        NSFaceIDUsageDescription: Meeker uses Face ID or Touch ID to unlock your private notes, memories, and tasks on this device.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         CFBundleURLTypes:

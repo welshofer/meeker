@@ -250,6 +250,7 @@ struct MeekerApp: App {
     @UIApplicationDelegateAdaptor(MeekerAppDelegate.self) private var appDelegate
     @State private var model = MeekerAppModel()
     @State private var darwinNotifier = AppleDarwinNotifier()
+    @State private var biometricLock = BiometricLockManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -463,13 +464,52 @@ struct MeekerApp: App {
                 .environment(model)
             }
             .modifier(WorkspaceStyle())
+            .overlay {
+                if biometricLock.isLocked {
+                    ZStack {
+                        MeekerTheme.canvas.ignoresSafeArea()
+                        VStack(spacing: 18) {
+                            Image(systemName: biometricLock.biometrySymbol)
+                                .font(.system(size: 46, weight: .medium))
+                                .foregroundStyle(MeekerTheme.amber)
+                                .accessibilityHidden(true)
+                            Text("Meeker is Locked")
+                                .font(.title2.bold())
+                            Text("Authenticate with \(biometricLock.biometryLabel) to continue.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 300)
+                            if let error = biometricLock.lastError {
+                                Text(error)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button {
+                                Task { await biometricLock.authenticate() }
+                            } label: {
+                                Label("Unlock with \(biometricLock.biometryLabel)", systemImage: biometricLock.biometrySymbol)
+                                    .font(.headline)
+                                    .foregroundStyle(MeekerTheme.onAccent)
+                            }
+                            .controlSize(.large)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(biometricLock.isAuthenticating)
+                        }
+                        .padding(32)
+                    }
+                    .transition(.opacity)
+                }
+            }
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .active:
+                    biometricLock.noteBecameActive()
                     model.handleAppBecameActive()
                 case .inactive:
                     break
                 case .background:
+                    biometricLock.noteDidEnterBackground()
                     model.stopLiveSyncStream()
                     model.checkpointActiveDraft()
                 @unknown default:

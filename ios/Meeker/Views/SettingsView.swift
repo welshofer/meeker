@@ -891,6 +891,17 @@ private struct SettingsDetail: View {
         Text("Hide your work when Meeker becomes inactive. Anyone using your unlocked device can still open Meeker.")
             .font(.footnote).foregroundStyle(.secondary)
 
+        Toggle(
+            "Lock with \(BiometricLockManager.shared.biometryLabel)",
+            isOn: Binding(
+                get: { BiometricLockManager.shared.isEnabled },
+                set: { BiometricLockManager.shared.setEnabled($0) }
+            )
+        )
+        .accessibilityIdentifier("privacy.biometric")
+        Text("Require \(BiometricLockManager.shared.biometryLabel) or device passcode when returning to Meeker.")
+            .font(.footnote).foregroundStyle(.secondary)
+
         Toggle("Show transcript in Live Activities", isOn: $showRecordingPreview)
             .onChange(of: showRecordingPreview) { _, enabled in
                 if !enabled { LiveActivityManager.shared.clearPreview() }
