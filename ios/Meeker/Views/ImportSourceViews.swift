@@ -478,6 +478,26 @@ struct ImportSourceSheet: View {
                     selectedPhoto = nil
                 }
             )
+            if let photo = selectedPhoto, !isProcessingPhoto {
+                Button("Extract text on-device (Live Text OCR)", systemImage: "text.viewfinder") {
+                    isProcessingPhoto = true
+                    errorMessage = nil
+                    Task {
+                        let extracted = await AppleVisionOCR.recognizeText(from: photo.data)
+                        await MainActor.run {
+                            isProcessingPhoto = false
+                            if extracted.isEmpty {
+                                errorMessage = "No readable text found in this photo."
+                            } else {
+                                pastedText = pastedText.isEmpty ? extracted : "\(pastedText)\n\n\(extracted)"
+                                mode = .text
+                                MeekerHaptics.actionApproved()
+                            }
+                        }
+                    }
+                }
+                .disabled(isSubmitting)
+            }
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button("Take a photo", systemImage: "camera") { showCamera = true }.disabled(isProcessingPhoto)
             }
