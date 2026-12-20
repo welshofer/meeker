@@ -634,3 +634,41 @@ struct QuickAddTaskIntent: AppIntent {
         return .result(dialog: IntentDialog(stringLiteral: "Added \"\(cleaned)\"\(prioNote) to your Meeker tasks."))
     }
 }
+
+// MARK: - Apple Focus Mode Filter (iOS, iPadOS & macOS System Focus)
+
+struct MeekerFocusFilterIntent: SetFocusFilterIntent {
+    static let title: LocalizedStringResource = "Set Meeker Focus Filter"
+    static let description = IntentDescription("Filter Meeker tasks by tag or priority and quiet non-urgent alerts when an Apple Focus is active.")
+
+    @Parameter(title: "Focus Tag", description: "Only show tasks carrying this tag (for example, work or personal).")
+    var tagFilter: String?
+
+    @Parameter(title: "High & Urgent Only", default: false)
+    var highPriorityOnly: Bool
+
+    @Parameter(title: "Quiet Non-Urgent Alerts", default: false)
+    var quietNotifications: Bool
+
+    var displayRepresentation: DisplayRepresentation {
+        var parts: [String] = []
+        if let tag = tagFilter?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty {
+            parts.append("#\(tag.trimmingCharacters(in: CharacterSet(charactersIn: "#")))")
+        }
+        if highPriorityOnly { parts.append("High & Urgent") }
+        if quietNotifications { parts.append("Quiet Alerts") }
+        let subtitle = parts.isEmpty ? "Show all tasks" : parts.joined(separator: " · ")
+        return DisplayRepresentation(title: "Meeker Focus", subtitle: LocalizedStringResource(stringLiteral: subtitle))
+    }
+
+    func perform() async throws -> some IntentResult {
+        let config = AppleFocusFilterConfig(
+            tagFilter: tagFilter,
+            highPriorityOnly: highPriorityOnly,
+            quietNotifications: quietNotifications
+        )
+        AppleFocusFilterConfig.save(config)
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result()
+    }
+}

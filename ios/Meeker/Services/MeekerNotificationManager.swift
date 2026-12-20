@@ -349,6 +349,10 @@ final class MeekerNotificationManager: NSObject {
         reportId: String? = nil
     ) {
         let appState = UIApplication.shared.applicationState
+        // If an active Apple Focus Filter requests quiet alerts, suppress non-urgent studio completion banners.
+        if AppleFocusFilterConfig.load()?.quietNotifications == true && threadId != "meeker-alerts" {
+            return
+        }
         // If the app is active in the foreground AND the user is already staring right at this exact report sheet,
         // skip the redundant OS banner (in-app toast + live UI already updates right in front of them!).
         if appState == .active && activeVisibleResearchItemId == itemId {

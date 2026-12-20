@@ -214,3 +214,68 @@ public enum AppleHomeQuickAction: String, CaseIterable, Sendable, Equatable {
         AppleHomeQuickAction(rawValue: shortcutType)?.url
     }
 }
+
+/// Active Apple Focus Mode filter configuration written by `SetFocusFilterIntent`
+/// and shared across the main app, widgets, and local notification routing via App Group defaults.
+public struct AppleFocusFilterConfig: Codable, Equatable, Sendable {
+    public static let storageKey = "meeker.apple.focusFilterConfig"
+
+    public let tagFilter: String?
+    public let highPriorityOnly: Bool
+    public let quietNotifications: Bool
+    public let updatedAtISO: String
+
+    public init(
+        tagFilter: String? = nil,
+        highPriorityOnly: Bool = false,
+        quietNotifications: Bool = false,
+        updatedAtISO: String = DateFormatting.isoString()
+    ) {
+        let cleaned = tagFilter?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+            .lowercased()
+        self.tagFilter = (cleaned?.isEmpty == false) ? cleaned : nil
+        self.highPriorityOnly = highPriorityOnly
+        self.quietNotifications = quietNotifications
+        self.updatedAtISO = updatedAtISO
+    }
+
+    public var isActive: Bool {
+        tagFilter != nil || highPriorityOnly || quietNotifications
+    }
+
+    public func matches(_ item: ActionItem) -> Bool {
+        if highPriorityOnly, item.effectivePriority < .high {
+            return false
+        }
+        if let requiredTag = tagFilter {
+            let itemTags = (item.tags ?? []).map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+                    .lowercased()
+            }
+            if !itemTags.contains(requiredTag) {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func load(defaults: UserDefaults? = nil) -> AppleFocusFilterConfig? {
+        let store = defaults ?? UserDefaults(suiteName: SharedStore.resolvedAppGroupIdentifier()) ?? .standard
+        guard let data = store.data(forKey: storageKey) else { return nil }
+        return try? JSONDecoder().decode(AppleFocusFilterConfig.self, from: data)
+    }
+
+    public static func save(_ config: AppleFocusFilterConfig?, defaults: UserDefaults? = nil) {
+        let store = defaults ?? UserDefaults(suiteName: SharedStore.resolvedAppGroupIdentifier()) ?? .standard
+        guard let config, config.isActive else {
+            store.removeObject(forKey: storageKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(config) {
+            store.set(data, forKey: storageKey)
+        }
+    }
+}

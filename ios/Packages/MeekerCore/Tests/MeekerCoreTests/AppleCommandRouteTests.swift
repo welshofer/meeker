@@ -137,4 +137,28 @@ struct AppleCommandRouteTests {
         }
         #expect(AppleHomeQuickAction.resolveURL(shortcutType: "com.meeker.unknown") == nil)
     }
+
+    @Test func appleFocusFilterMatchesTagsAndPrioritiesAndPersistsCleanly() throws {
+        let suiteName = "com.meeker.tests.focusfilter.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let config = AppleFocusFilterConfig(tagFilter: " #Work ", highPriorityOnly: true, quietNotifications: true)
+        #expect(config.tagFilter == "work")
+        #expect(config.isActive)
+
+        let workHigh = ActionItem(kind: .task, title: "Ship release", status: .created, priority: .high, tags: ["work"])
+        let workNormal = ActionItem(kind: .task, title: "Read memo", status: .created, priority: .normal, tags: ["work"])
+        let homeUrgent = ActionItem(kind: .task, title: "Fix leak", status: .created, priority: .urgent, tags: ["home"])
+
+        #expect(config.matches(workHigh))
+        #expect(!config.matches(workNormal))
+        #expect(!config.matches(homeUrgent))
+
+        AppleFocusFilterConfig.save(config, defaults: defaults)
+        #expect(AppleFocusFilterConfig.load(defaults: defaults) == config)
+
+        AppleFocusFilterConfig.save(AppleFocusFilterConfig(), defaults: defaults)
+        #expect(AppleFocusFilterConfig.load(defaults: defaults) == nil)
+    }
 }
