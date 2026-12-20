@@ -18,4 +18,12 @@ struct AppleEventKitTests {
         let monthly = AppleRecurrenceSpec(rule: .monthly)
         #expect(monthly.frequency == .monthly && monthly.rruleString == "FREQ=MONTHLY;INTERVAL=1")
     }
+
+    @Test func eventKitLinksGenerateDeepLinksAndDefaultTimedAlarmsOnly() {
+        #expect(AppleEventKitLinks.deepLinkURL(forActionId: "act_9")?.absoluteString == "meeker://today?id=act_9")
+        #expect(AppleEventKitLinks.deepLinkURL(forActionId: "   ") == nil)
+        #expect(AppleEventKitLinks.defaultAlertOffset(isAllDay: false, existingAlarmCount: 0) == -900)
+        #expect(AppleEventKitLinks.defaultAlertOffset(isAllDay: false, existingAlarmCount: 1) == nil)
+        #expect(AppleEventKitLinks.defaultAlertOffset(isAllDay: true, existingAlarmCount: 0) == nil)
+    }
 }

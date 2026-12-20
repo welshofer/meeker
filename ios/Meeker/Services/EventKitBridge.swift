@@ -115,6 +115,15 @@ final class EventKitBridge: @unchecked Sendable {
                     event.startDate = start
                     let nextDay = Calendar.current.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
                     event.endDate = max(end, event.isAllDay ? nextDay : start.addingTimeInterval(900))
+                    if let deepLink = AppleEventKitLinks.deepLinkURL(forActionId: item.id) {
+                        event.url = deepLink
+                    }
+                    if let offset = AppleEventKitLinks.defaultAlertOffset(
+                        isAllDay: event.isAllDay,
+                        existingAlarmCount: event.alarms?.count ?? 0
+                    ) {
+                        event.addAlarm(EKAlarm(relativeOffset: offset))
+                    }
                     Self.applyRecurrence(item.recurrence, to: event)
 
                     try store.save(event, span: .thisEvent)
@@ -479,6 +488,9 @@ final class EventKitBridge: @unchecked Sendable {
                         reminder.dueDateComponents = Calendar.current.dateComponents(components, from: dueDate)
                     } else {
                         reminder.dueDateComponents = nil
+                    }
+                    if let deepLink = AppleEventKitLinks.deepLinkURL(forActionId: item.id) {
+                        reminder.url = deepLink
                     }
                     Self.applyRecurrence(item.recurrence, to: reminder)
 

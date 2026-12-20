@@ -39,3 +39,23 @@ public struct AppleRecurrenceSpec: Equatable, Sendable {
         }
     }
 }
+
+/// Deep-link URLs and default alert offsets attached to native Apple Calendar events & Reminders.
+public enum AppleEventKitLinks {
+    public static let defaultTimedEventAlertOffsetSeconds: TimeInterval = -900 // 15 min before
+
+    public static func deepLinkURL(forActionId id: String) -> URL? {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "meeker"
+        comps.host = "today"
+        comps.queryItems = [URLQueryItem(name: "id", value: trimmed)]
+        return comps.url
+    }
+
+    public static func defaultAlertOffset(isAllDay: Bool, existingAlarmCount: Int) -> TimeInterval? {
+        guard !isAllDay, existingAlarmCount == 0 else { return nil }
+        return defaultTimedEventAlertOffsetSeconds
+    }
+}
