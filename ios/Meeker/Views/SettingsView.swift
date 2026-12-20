@@ -343,6 +343,8 @@ private struct SettingsDetail: View {
     @AppStorage(MeekerAppDelegate.switcherKey) private var hideInSwitcher = true
     @AppStorage(LiveActivityManager.previewKey) private var showRecordingPreview = false
     @AppStorage(SpotlightIndexer.preferenceKey) private var indexInSpotlight = true
+    @AppStorage(EventKitBridge.preferredCalendarKey) private var preferredCalendarId = ""
+    @State private var writableAppleCalendars: [AppleCalendarCandidate] = []
     @State private var brandDraft = BrandKit()
     @State private var loadedBrand = false
     @State private var showClearLog = false
@@ -574,10 +576,21 @@ private struct SettingsDetail: View {
                 else { requestCalendarAccess() }
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(calendarStatus == .denied ? "Open iOS Settings" : "Allow full calendar access")
+                    Text(calendarStatus == .denied ? (MeekerPlatform.isMac ? "Open System Settings" : "Open iOS Settings") : "Allow full calendar access")
                     Text("Full access lets Meeker show your events in Today and Schedule.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+            }
+        } else if model.preferences.syncAppleCalendar && calendarStatus == .granted {
+            Picker("Save new events to", selection: $preferredCalendarId) {
+                Text("System Default").tag("")
+                ForEach(writableAppleCalendars) { cal in
+                    Text(cal.sourceTitle.isEmpty ? cal.title : "\(cal.title) (\(cal.sourceTitle))")
+                        .tag(cal.id)
+                }
+            }
+            .task(id: calendarStatus) {
+                writableAppleCalendars = await EventKitBridge.shared.fetchWritableCalendars()
             }
         }
 

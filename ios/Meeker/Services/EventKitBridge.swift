@@ -166,6 +166,28 @@ final class EventKitBridge: @unchecked Sendable {
         }
     }
 
+    /// Enumerates all writable Apple Calendars (iCloud, CalDAV, Local) off `@MainActor`.
+    func fetchWritableCalendars() async -> [AppleCalendarCandidate] {
+        guard Self.hasCalendarAuthorization else { return [] }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let store = self.storeOnQueue()
+                let defaultId = store.defaultCalendarForNewEvents?.calendarIdentifier
+                let candidates = store.calendars(for: .event).map { cal in
+                    AppleCalendarCandidate(
+                        id: cal.calendarIdentifier,
+                        title: cal.title,
+                        sourceTitle: cal.source?.title ?? "",
+                        isWritable: cal.allowsContentModifications,
+                        isDefault: cal.calendarIdentifier == defaultId,
+                        colorHex: Self.hexString(from: cal.cgColor)
+                    )
+                }
+                continuation.resume(returning: AppleCalendarSelection.sortedWritableCalendars(from: candidates))
+            }
+        }
+    }
+
     func removeCalendarEvent(identifier: String) async {
         guard await ensureCalendarAccess() else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in

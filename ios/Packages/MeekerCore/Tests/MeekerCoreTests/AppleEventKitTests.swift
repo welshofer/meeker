@@ -35,6 +35,9 @@ struct AppleEventKitTests {
         #expect(AppleCalendarSelection.selectWritableCalendar(from: [holidays, work, home], preferredId: "hol")?.id == "work")
         #expect(AppleCalendarSelection.selectWritableCalendar(from: [holidays, work, home], preferredId: "home")?.id == "home")
         #expect(AppleCalendarSelection.selectWritableCalendar(from: [holidays]) == nil)
+
+        let sorted = AppleCalendarSelection.sortedWritableCalendars(from: [holidays, work, home])
+        #expect(sorted.map(\.id) == ["home", "work"])
     }
 
     @Test func eventStoreCoalescerAbsorbsRapidICloudSyncBursts() {

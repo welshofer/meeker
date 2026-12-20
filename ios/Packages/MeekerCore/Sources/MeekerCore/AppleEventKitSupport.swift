@@ -101,6 +101,17 @@ public enum AppleCalendarSelection {
         }
         return writable.first
     }
+
+    public static func sortedWritableCalendars(from candidates: [AppleCalendarCandidate]) -> [AppleCalendarCandidate] {
+        candidates
+            .filter(\.isWritable)
+            .sorted { a, b in
+                if a.isDefault != b.isDefault { return a.isDefault }
+                let lhs = a.title.localizedCaseInsensitiveCompare(b.title)
+                if lhs != .orderedSame { return lhs == .orderedAscending }
+                return a.sourceTitle.localizedCaseInsensitiveCompare(b.sourceTitle) == .orderedAscending
+            }
+    }
 }
 
 /// Deterministic burst-coalescing state machine for rapid iCloud `EKEventStoreChanged` waves.
