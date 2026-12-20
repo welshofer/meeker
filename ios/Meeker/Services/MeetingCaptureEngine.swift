@@ -225,10 +225,17 @@ final class MeetingCaptureEngine {
     @ObservationIgnored private var activeMeetingId: String?
     @ObservationIgnored private var nextChunkIndexSeed = 0
     @ObservationIgnored private var totalCapturedSecondsSeed: Double = 0
-    @ObservationIgnored private var interruptionObserver: NSObjectProtocol?
-    @ObservationIgnored private var routeChangeObserver: NSObjectProtocol?
-    @ObservationIgnored private var configChangeObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var routeChangeObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var configChangeObserver: NSObjectProtocol?
     @ObservationIgnored private var routeRebuildTask: Task<Void, Never>?
+
+    deinit {
+        let nc = NotificationCenter.default
+        if let obs = interruptionObserver { nc.removeObserver(obs) }
+        if let obs = routeChangeObserver { nc.removeObserver(obs) }
+        if let obs = configChangeObserver { nc.removeObserver(obs) }
+    }
 
     private static let maxRetainedFailedChunks = 12
 
@@ -739,8 +746,14 @@ final class MeetingCaptureEngine {
             NotificationCenter.default.removeObserver(obs)
             configChangeObserver = nil
         }
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine?.stop()
+        tapWriter?.setPaused(true)
+        if let engine = audioEngine {
+            if engine.isRunning {
+                engine.stop()
+            }
+            engine.inputNode.removeTap(onBus: 0)
+            engine.reset()
+        }
         audioEngine = nil
         tapWriter = nil
         if deactivateSession {

@@ -262,12 +262,19 @@ public enum ActionSyncMerger {
             }
         }
 
-        return byId.values.sorted { a, b in
-            if a.updatedAt != b.updatedAt {
-                return isNewer(a.updatedAt, than: b.updatedAt)
+        return byId.values
+            .map { (item: $0, updated: DateFormatting.parseISO($0.updatedAt)) }
+            .sorted { lhs, rhs in
+                if lhs.item.updatedAt != rhs.item.updatedAt {
+                    if let l = lhs.updated, let r = rhs.updated {
+                        if l != r { return l > r }
+                    } else {
+                        return lhs.item.updatedAt > rhs.item.updatedAt
+                    }
+                }
+                return lhs.item.id < rhs.item.id
             }
-            return a.id < b.id
-        }
+            .map(\.item)
     }
 
     /// Identifies items whose reconciled local state holds a newer terminal transition (`.dismissed`,
@@ -479,12 +486,19 @@ public enum ActionSyncMerger {
             }
         }
 
-        return byId.values.sorted { a, b in
-            if a.updatedAt != b.updatedAt {
-                return isNewer(a.updatedAt, than: b.updatedAt)
+        return byId.values
+            .map { (session: $0, updated: DateFormatting.parseISO($0.updatedAt)) }
+            .sorted { lhs, rhs in
+                if lhs.session.updatedAt != rhs.session.updatedAt {
+                    if let l = lhs.updated, let r = rhs.updated {
+                        if l != r { return l > r }
+                    } else {
+                        return lhs.session.updatedAt > rhs.session.updatedAt
+                    }
+                }
+                return lhs.session.id < rhs.session.id
             }
-            return a.id < b.id
-        }
+            .map(\.session)
     }
 
     /// Case-insensitive multi-field search filter for Today Inbox action items (including #tags).

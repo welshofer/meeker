@@ -5916,6 +5916,10 @@ public enum DateFormatting {
 
     public static func parseISO(_ iso: String) -> Date? {
         guard !iso.isEmpty else { return nil }
+        if let fast = fastParseISO8601WithTimeZone(iso) {
+            return fast
+        }
+
         let cache = FormatterCache.shared
         let tz = TimeZone.current
         cache.lock.lock()
@@ -5939,6 +5943,120 @@ public enum DateFormatting {
 
         cache.syncTimeZone(cache.ymd, timeZone: tz)
         return cache.ymd.date(from: iso)
+    }
+
+    /// Lock-free, zero-ICU ASCII parser for standard RFC 3339 / ISO-8601 timestamps with an explicit
+    /// timezone (`Z`, `+HH:MM`, `-HH:MM`, `+HHMM`, or `-HHMM`) and optional fractional seconds.
+    /// Avoids `NSISO8601DateFormatter` / `icu::GregorianCalendar::clone()` overhead in hot merge & sort loops.
+    private static func fastParseISO8601WithTimeZone(_ iso: String) -> Date? {
+        let utf8 = iso.utf8
+        let count = utf8.count
+        // Minimum length: "YYYY-MM-DDTHH:MM:SSZ" (20 bytes)
+        guard count >= 20 else { return nil }
+
+        var idx = utf8.startIndex
+        @inline(__always) func byte(at i: String.UTF8View.Index) -> UInt8 { utf8[i] }
+        @inline(__always) func digit(_ b: UInt8) -> Int? {
+            guard b >= 48 && b <= 57 else { return nil }
+            return Int(b - 48)
+        }
+        @inline(__always) func read2() -> Int? {
+            guard idx < utf8.endIndex, let d0 = digit(byte(at: idx)) else { return nil }
+            idx = utf8.index(after: idx)
+            guard idx < utf8.endIndex, let d1 = digit(byte(at: idx)) else { return nil }
+            idx = utf8.index(after: idx)
+            return d0 * 10 + d1
+        }
+        @inline(__always) func read4() -> Int? {
+            guard let hi = read2(), let lo = read2() else { return nil }
+            return hi * 100 + lo
+        }
+        @inline(__always) func expect(_ expected: UInt8) -> Bool {
+            guard idx < utf8.endIndex, byte(at: idx) == expected else { return false }
+            idx = utf8.index(after: idx)
+            return true
+        }
+
+        guard let year = read4(), expect(45), // '-'
+              let month = read2(), expect(45), // '-'
+              let day = read2(),
+              idx < utf8.endIndex, (byte(at: idx) == 84 || byte(at: idx) == 116) // 'T' or 't'
+        else { return nil }
+        idx = utf8.index(after: idx)
+
+        guard let hour = read2(), expect(58), // ':'
+              let minute = read2(), expect(58), // ':'
+              let second = read2()
+        else { return nil }
+
+        guard (1...9999).contains(year),
+              (1...12).contains(month),
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...59).contains(second) else { return nil }
+
+        let maxDay: Int
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+        case 4, 6, 9, 11: maxDay = 30
+        case 2:
+            let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            maxDay = isLeap ? 29 : 28
+        default:
+            return nil
+        }
+        guard (1...maxDay).contains(day) else { return nil }
+
+        var fractionalSeconds: Double = 0
+        if idx < utf8.endIndex, byte(at: idx) == 46 { // '.'
+            idx = utf8.index(after: idx)
+            var fracDigits = 0
+            var scale = 0.1
+            while idx < utf8.endIndex, let d = digit(byte(at: idx)) {
+                if fracDigits < 9 {
+                    fractionalSeconds += Double(d) * scale
+                    scale *= 0.1
+                }
+                fracDigits += 1
+                idx = utf8.index(after: idx)
+            }
+            guard fracDigits > 0 else { return nil }
+        }
+
+        guard idx < utf8.endIndex else { return nil }
+        let tzMarker = byte(at: idx)
+        idx = utf8.index(after: idx)
+
+        let tzOffsetSeconds: Int
+        if tzMarker == 90 || tzMarker == 122 { // 'Z' or 'z'
+            guard idx == utf8.endIndex else { return nil }
+            tzOffsetSeconds = 0
+        } else if tzMarker == 43 || tzMarker == 45 { // '+' or '-'
+            let sign = (tzMarker == 43) ? 1 : -1
+            guard let offHour = read2() else { return nil }
+            if idx < utf8.endIndex, byte(at: idx) == 58 { // optional ':'
+                idx = utf8.index(after: idx)
+            }
+            guard let offMinute = read2(), idx == utf8.endIndex else { return nil }
+            guard (0...23).contains(offHour), (0...59).contains(offMinute) else { return nil }
+            tzOffsetSeconds = sign * (offHour * 3600 + offMinute * 60)
+        } else {
+            return nil
+        }
+
+        // Proleptic Gregorian civil date -> days since 1970-01-01 (Howard Hinnant algorithm).
+        let adjY = month <= 2 ? year - 1 : year
+        let era = (adjY >= 0 ? adjY : adjY - 399) / 400
+        let yoe = adjY - era * 400
+        let adjM = month > 2 ? month - 3 : month + 9
+        let doy = (153 * adjM + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let daysSinceEpoch = era * 146_097 + doe - 719_468
+
+        let epochSeconds = Double(daysSinceEpoch) * 86_400.0
+            + Double(hour * 3600 + minute * 60 + second - tzOffsetSeconds)
+            + fractionalSeconds
+        return Date(timeIntervalSince1970: epochSeconds)
     }
 
     public static func shortEventString(_ date: Date) -> String {

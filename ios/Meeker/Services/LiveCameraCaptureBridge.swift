@@ -362,9 +362,14 @@ final class LiveCameraPreview: UIView {
         let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
         rotationCoordinator = coordinator
 
-        // RotationCoordinator delivers both observations on the main queue.
+        // RotationCoordinator normally delivers on the main queue; guard against off-main KVO
+        // delivery during Duo fold/unfold or sheet teardown so Swift 6 never traps.
         previewObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.refreshPreviewAngle() }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.refreshPreviewAngle() }
+            } else {
+                Task { @MainActor [weak self] in self?.refreshPreviewAngle() }
+            }
         }
         let mirrored = device.position == .front
         captureObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.initial, .new]) { coordinator, _ in

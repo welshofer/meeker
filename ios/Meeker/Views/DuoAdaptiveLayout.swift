@@ -66,26 +66,26 @@ private struct DuoHingeProbeRepresentable: UIViewRepresentable {
         #if compiler(>=6.4)
         if #available(iOS 27.1, *) {
             let interaction = UIHingeInteraction { [weak state] _, update in
-                MainActor.assumeIsolated {
-                    guard let state else { return }
-                    guard let hinge = update.hinge else {
-                        state.posture = .unavailable
-                        state.angleRadians = nil
-                        return
-                    }
-                    state.angleRadians = Double(hinge.angle)
+                let angle = update.hinge.map { Double($0.angle) }
+                let posture: DuoHingePosture = {
+                    guard let hinge = update.hinge else { return .unavailable }
                     switch hinge.status {
-                    case .closed:
-                        state.posture = .closed
-                    case .partiallyOpen:
-                        state.posture = .partiallyOpen
-                    case .fullyOpen:
-                        state.posture = .fullyOpen
-                    case .unknown:
-                        state.posture = .unavailable
-                    @unknown default:
-                        state.posture = .unavailable
+                    case .closed: return .closed
+                    case .partiallyOpen: return .partiallyOpen
+                    case .fullyOpen: return .fullyOpen
+                    case .unknown: return .unavailable
+                    @unknown default: return .unavailable
                     }
+                }()
+                let apply: @MainActor () -> Void = {
+                    guard let state else { return }
+                    state.angleRadians = angle
+                    state.posture = posture
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { apply() }
+                } else {
+                    Task { @MainActor in apply() }
                 }
             }
             view.addInteraction(interaction)

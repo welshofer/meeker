@@ -3,9 +3,82 @@ import MeekerCore
 import SwiftUI
 import UIKit
 
+private final class BackgroundRefreshCompletionGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+    private let task: BGAppRefreshTask
+
+    init(task: BGAppRefreshTask) {
+        self.task = task
+    }
+
+    func finish(success: Bool) {
+        let shouldFinish: Bool = lock.withLock {
+            guard !completed else { return false }
+            completed = true
+            return true
+        }
+        if shouldFinish {
+            task.setTaskCompleted(success: success)
+        }
+    }
+}
+
+/// Non-actor registration bridge for `BGTaskScheduler` so Swift 6 never inherits
+/// `@MainActor` isolation from `UIApplicationDelegate` into the launch handler
+/// invoked on `com.apple.BGTaskScheduler` (which otherwise traps via `_dispatch_assert_queue_fail`).
+private enum MorningBriefingBackgroundTask {
+    static let identifier = "com.meeker.morning-briefing"
+
+    static func register() {
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            scheduleNext()
+            let completion = BackgroundRefreshCompletionGuard(task: refreshTask)
+            let work = Task.detached(priority: .utility) {
+                guard !Task.isCancelled else {
+                    completion.finish(success: false)
+                    return
+                }
+                let state = SharedStore.shared.load()
+                guard !Task.isCancelled, !state.isReadOnlySnapshot else {
+                    completion.finish(success: false)
+                    return
+                }
+                let prefs = state.preferences
+                let schedule = await MainActor.run {
+                    MeekerNotificationManager.shared.syncMorningBriefingSchedule(
+                        enabled: prefs.morningBriefingEnabled,
+                        hour: prefs.morningBriefingHour,
+                        minute: prefs.morningBriefingMinute
+                    )
+                }
+                let success = await withTaskCancellationHandler {
+                    await schedule.value
+                } onCancel: {
+                    schedule.cancel()
+                }
+                completion.finish(success: success && !Task.isCancelled)
+            }
+            refreshTask.expirationHandler = {
+                work.cancel()
+            }
+        }
+    }
+
+    static func scheduleNext() {
+        let req = BGAppRefreshTaskRequest(identifier: identifier)
+        req.earliestBeginDate = Date(timeIntervalSinceNow: 6 * 3600)
+        try? BGTaskScheduler.shared.submit(req)
+    }
+}
+
 final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
     static let switcherKey = "meeker.hideInAppSwitcher"
-    static let morningBriefingTaskId = "com.meeker.morning-briefing"
+    static let morningBriefingTaskId = MorningBriefingBackgroundTask.identifier
 
     func application(
         _ application: UIApplication,
@@ -16,34 +89,8 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
             NotificationCenter.default.addObserver(self, selector: #selector(updatePreview(_:)), name: name, object: nil)
         }
         MeekerNotificationManager.shared.registerCategories()
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.morningBriefingTaskId, using: nil) { task in
-            guard let refreshTask = task as? BGAppRefreshTask else {
-                task.setTaskCompleted(success: false)
-                return
-            }
-            Self.scheduleNextMorningBriefingRefresh()
-            let work = Task { @MainActor in
-                let state = SharedStore.shared.load()
-                guard !state.isReadOnlySnapshot else {
-                    refreshTask.setTaskCompleted(success: false)
-                    return
-                }
-                let prefs = state.preferences
-                let schedule = MeekerNotificationManager.shared.syncMorningBriefingSchedule(
-                    enabled: prefs.morningBriefingEnabled,
-                    hour: prefs.morningBriefingHour,
-                    minute: prefs.morningBriefingMinute
-                )
-                let success = await withTaskCancellationHandler {
-                    await schedule.value
-                } onCancel: {
-                    schedule.cancel()
-                }
-                refreshTask.setTaskCompleted(success: success && !Task.isCancelled)
-            }
-            refreshTask.expirationHandler = { work.cancel() }
-        }
-        Self.scheduleNextMorningBriefingRefresh()
+        MorningBriefingBackgroundTask.register()
+        MorningBriefingBackgroundTask.scheduleNext()
         return true
     }
 
@@ -80,10 +127,8 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
-    static func scheduleNextMorningBriefingRefresh() {
-        let req = BGAppRefreshTaskRequest(identifier: morningBriefingTaskId)
-        req.earliestBeginDate = Date(timeIntervalSinceNow: 6 * 3600)
-        try? BGTaskScheduler.shared.submit(req)
+    nonisolated static func scheduleNextMorningBriefingRefresh() {
+        MorningBriefingBackgroundTask.scheduleNext()
     }
 }
 
@@ -254,7 +299,7 @@ struct MeekerApp: App {
                     .environment(model)
                     .modifier(WorkspaceStyle())
             }
-            .sheet(item: $model.deepLinkedResearchItem) { item in
+            .projectWorkspacePresentation(item: $model.deepLinkedResearchItem) { item in
                 ResearchReportSheet(item: item) { depth in
                     await model.rerunResearch(item, depth: depth)
                 }

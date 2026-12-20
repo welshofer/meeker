@@ -45,6 +45,102 @@ private final class ManagedBackgroundTaskBox: @unchecked Sendable {
     }
 }
 
+/// Thread-safe monotonic tracker of the latest `SharedStore.PersistedState.stateVersion`
+/// written or loaded by this process. Updated synchronously on `persistQueue` right after
+/// every write so back-to-back async persists never mistake their own preceding write for
+/// an out-of-process WidgetKit/Siri edit.
+private final class PersistVersionTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var version: Int = 0
+
+    func latest(atLeast floor: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return max(version, floor)
+    }
+
+    func advance(to newVersion: Int) {
+        lock.lock()
+        if newVersion > version {
+            version = newVersion
+        }
+        lock.unlock()
+    }
+
+    func reset(to newVersion: Int) {
+        lock.lock()
+        version = newVersion
+        lock.unlock()
+    }
+}
+
+/// Ref-counted UIKit background-execution assertion guarding all App Group `flock` I/O
+/// queued on `persistQueue` so iOS RunningBoard never suspends the app mid-lock (`0xDEAD10CC`).
+private final class PersistQueueBackgroundAssertion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeCount = 0
+    private var currentBox: ManagedBackgroundTaskBox?
+
+    @MainActor
+    func acquire() {
+        let needsStart: Bool = lock.withLock {
+            activeCount += 1
+            return currentBox == nil
+        }
+        guard needsStart else { return }
+
+        let box = ManagedBackgroundTaskBox()
+        let id = UIApplication.shared.beginBackgroundTask(withName: "meeker.persist") { [weak self] in
+            let expiredId = box.takeForExpiration()
+            self?.clearBoxIfMatching(box)
+            if expiredId != .invalid {
+                UIApplication.shared.endBackgroundTask(expiredId)
+            }
+        }
+        guard id != .invalid else { return }
+        guard box.store(id) else {
+            UIApplication.shared.endBackgroundTask(id)
+            return
+        }
+
+        let shouldEndImmediately: Bool = lock.withLock {
+            guard activeCount > 0, currentBox == nil else { return true }
+            currentBox = box
+            return false
+        }
+        if shouldEndImmediately {
+            let taken = box.take()
+            if taken != .invalid {
+                UIApplication.shared.endBackgroundTask(taken)
+            }
+        }
+    }
+
+    func release() {
+        let boxToEnd: ManagedBackgroundTaskBox? = lock.withLock {
+            activeCount = max(0, activeCount - 1)
+            guard activeCount == 0 else { return nil }
+            let box = currentBox
+            currentBox = nil
+            return box
+        }
+        guard let boxToEnd else { return }
+        let id = boxToEnd.take()
+        guard id != .invalid else { return }
+        Task { @MainActor in
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    private func clearBoxIfMatching(_ box: ManagedBackgroundTaskBox) {
+        lock.withLock {
+            if currentBox === box {
+                currentBox = nil
+            }
+        }
+    }
+}
+
 enum AppTab: Hashable {
     case capture
     case today
@@ -202,7 +298,9 @@ final class MeekerAppModel {
     private(set) var storageUnavailable = true
     private(set) var storageCorrupt = false
     private let wpCache = WhitePaperAssetCache.shared
-    private let persistQueue = DispatchQueue(label: "com.meeker.persist", qos: .utility)
+    private let persistQueue = DispatchQueue(label: "com.meeker.persist", qos: .userInitiated)
+    @ObservationIgnored private let persistVersionTracker = PersistVersionTracker()
+    @ObservationIgnored private let persistBackgroundAssertion = PersistQueueBackgroundAssertion()
     @ObservationIgnored private let apiURLSession: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.urlCache = nil
@@ -542,6 +640,8 @@ final class MeekerAppModel {
         let recovered = store.recoverFromCorruptSnapshot()
         storageCorrupt = recovered.isCorruptSnapshot
         guard !recovered.isReadOnlySnapshot else { return }
+        lastAppliedStoreVersion = recovered.stateVersion
+        persistVersionTracker.reset(to: recovered.stateVersion)
         openWorkspace()
         Task { await checkCloudHealthAndSync() }
     }
@@ -569,7 +669,11 @@ final class MeekerAppModel {
         let current = cloudSettings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if current.isEmpty || current.contains("127.0.0.1") || current.contains("localhost") {
             cloudSettings.serverURL = configuredDefault
-            store.mutate { $0.cloudSettings.serverURL = configuredDefault }
+            let updated = store.mutate { $0.cloudSettings.serverURL = configuredDefault }
+            if !updated.isReadOnlySnapshot {
+                lastAppliedStoreVersion = max(lastAppliedStoreVersion, updated.stateVersion)
+                persistVersionTracker.advance(to: updated.stateVersion)
+            }
         }
     }
 
@@ -586,9 +690,13 @@ final class MeekerAppModel {
             changed = true
         }
         if changed {
-            store.mutate { state in
+            let updated = store.mutate { state in
                 state.cloudSettings.googleIosClientId = cloudSettings.googleIosClientId
                 state.cloudSettings.firebaseWebApiKey = cloudSettings.firebaseWebApiKey
+            }
+            if !updated.isReadOnlySnapshot {
+                lastAppliedStoreVersion = max(lastAppliedStoreVersion, updated.stateVersion)
+                persistVersionTracker.advance(to: updated.stateVersion)
             }
         }
     }
@@ -731,8 +839,14 @@ final class MeekerAppModel {
         // Returning from background: read App Group state on the same serial persistQueue (never blocking MainActor)
         // so any out-of-process Widget/Siri edits merge cleanly once pending writes flush.
         let storeRef = store
+        let bgAssertion = persistBackgroundAssertion
+        bgAssertion.acquire()
         persistQueue.async { [weak self] in
-            let diskState = storeRef.load()
+            let diskState: SharedStore.PersistedState
+            do {
+                defer { bgAssertion.release() }
+                diskState = storeRef.load()
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if !diskState.isReadOnlySnapshot, diskState.stateVersion > self.lastAppliedStoreVersion {
@@ -1189,6 +1303,7 @@ final class MeekerAppModel {
         self.pendingMutations = state.pendingMutations
         self.lastActionsETag = nil
         self.lastAppliedStoreVersion = max(self.lastAppliedStoreVersion, state.stateVersion)
+        self.persistVersionTracker.advance(to: state.stateVersion)
         MeekerHaptics.isEnabled = state.preferences.enableHaptics
         warmCachedReportsForResearchItems()
     }
@@ -1215,7 +1330,7 @@ final class MeekerAppModel {
         let revision = localWriteRevision
         let expectedVersion = lastAppliedStoreVersion
 
-        let applySnapshot: (inout SharedStore.PersistedState, Bool) -> Void = { state, hadExternalUpdates in
+        let applySnapshot: @Sendable (inout SharedStore.PersistedState, Bool) -> Void = { state, hadExternalUpdates in
             if hadExternalUpdates,
                AccountSession.key(for: state.cloudSettings) == AccountSession.key(for: cloudSnap) {
                 // Preserve out-of-process WidgetKit / Siri / AppIntent mutations instead of clobbering them.
@@ -1254,23 +1369,40 @@ final class MeekerAppModel {
             }
         }
 
+        let versionTracker = persistVersionTracker
         if synchronous {
             // Finish queued snapshots before a synchronous commit.
             persistQueue.sync {}
-            let persisted = storeRef.persistAppSnapshot(expectedVersion: expectedVersion, applySnapshot)
+            let effectiveExpected = versionTracker.latest(atLeast: expectedVersion)
+            let persisted = storeRef.persistAppSnapshot(expectedVersion: effectiveExpected, applySnapshot)
             guard !persisted.isReadOnlySnapshot else {
                 showToast("Couldn’t save changes on this device. Please try again.")
                 completion?()
                 return
             }
+            versionTracker.advance(to: persisted.stateVersion)
             lastAppliedStoreVersion = max(lastAppliedStoreVersion, persisted.stateVersion)
             completion?()
         } else {
+            let bgAssertion = persistBackgroundAssertion
+            bgAssertion.acquire()
             persistQueue.async { [weak self] in
-                let persisted = storeRef.persistAppSnapshot(expectedVersion: expectedVersion, applySnapshot)
+                let persisted: SharedStore.PersistedState
+                var mergedExternal = false
+                do {
+                    defer { bgAssertion.release() }
+                    let effectiveExpected = versionTracker.latest(atLeast: expectedVersion)
+                    persisted = storeRef.persistAppSnapshot(expectedVersion: effectiveExpected) { state, hadExternal in
+                        mergedExternal = hadExternal
+                        applySnapshot(&state, hadExternal)
+                    }
+                    if !persisted.isReadOnlySnapshot {
+                        versionTracker.advance(to: persisted.stateVersion)
+                    }
+                }
                 let version = persisted.stateVersion
                 let failed = persisted.isReadOnlySnapshot
-                let hadMerge = persisted.stateVersion > expectedVersion + 1
+                let hadMerge = mergedExternal
                 Task { @MainActor [weak self] in
                     defer { completion?() }
                     guard let self else { return }
@@ -1416,11 +1548,18 @@ final class MeekerAppModel {
         let generation = accountSession.generation
         let previous = activeFocusSession.map { FocusCheckpoint($0, accountID: account) }
         let storeRef = store
+        let bgAssertion = persistBackgroundAssertion
+        let versionTracker = persistVersionTracker
+        bgAssertion.acquire()
         let (saved, changed): (SharedStore.PersistedState, Bool) = await withCheckedContinuation { continuation in
             persistQueue.async {
+                defer { bgAssertion.release() }
                 var applied = false
                 let snapshot = storeRef.mutate { state in
                     applied = state.replaceFocus(previous, with: next, accountID: account)
+                }
+                if !snapshot.isReadOnlySnapshot {
+                    versionTracker.advance(to: snapshot.stateVersion)
                 }
                 continuation.resume(returning: (snapshot, applied))
             }
@@ -10890,6 +11029,7 @@ final class MeekerAppModel {
         Self.unregisterPushDeviceBestEffort(settings: outgoingSettings, deviceId: Self.stablePushDeviceId)
         localWriteRevision += 1
         lastAppliedStoreVersion = max(lastAppliedStoreVersion, result.stateVersion)
+        persistVersionTracker.advance(to: result.stateVersion)
         accountSession.invalidate()
         identityMirrorTask?.cancel()
         identityMirrorTask = nil
@@ -10919,7 +11059,7 @@ final class MeekerAppModel {
 
     func updatePreferences(_ mutatePrefs: (inout UserPreferences) -> Void) {
         mutatePrefs(&preferences)
-        preferences.updatedAt = ISO8601DateFormatter().string(from: Date())
+        preferences.updatedAt = DateFormatting.isoString()
         MeekerHaptics.isEnabled = preferences.enableHaptics
         persistAndReloadWidgets()
         if cloudReachable {

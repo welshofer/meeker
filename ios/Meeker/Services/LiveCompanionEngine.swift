@@ -2,6 +2,7 @@
 import Foundation
 import MeekerCore
 import Observation
+import UIKit
 
 struct LiveTranscriptTurn: Identifiable, Hashable, Sendable {
     let id: UUID
@@ -50,6 +51,7 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
     private var echoHoldUntilUptime: TimeInterval = 0
     private var isSpeakerphoneRoute = true
     private var lastMeterUptime: TimeInterval = 0
+    private var stopped = false
 
     // ~100ms chunks at 16kHz mono 16-bit PCM = 3,200 bytes
     private static let chunkByteSize = 3_200
@@ -79,6 +81,15 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
         self.converterInputChannels = inputFormat.channelCount
         self.onPCMChunk = onPCMChunk
         self.onMicLevel = onMicLevel
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        pendingPCM.removeAll(keepingCapacity: false)
+        pendingSilenceBytes = 0
+        converter = nil
+        lock.unlock()
     }
 
     func setMuted(_ isMuted: Bool) {
@@ -132,6 +143,10 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
         let targetBytesForBuffer = max(2, Int((Double(buffer.frameLength) * ratio).rounded()) * 2)
 
         lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
         let isMuted = muted
         let inEchoGuard = isSpeakerphoneRoute && (assistantSpeaking || now < echoHoldUntilUptime)
         if isMuted {
@@ -200,6 +215,10 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
         var hardLockedNow = false
 
         lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
         // Re-check echo guard inside lock right before emitting so any concurrent setAssistantSpeaking(true)
         // takes effect immediately without leaking a single speaker frame.
         let postNow = ProcessInfo.processInfo.systemUptime
@@ -243,6 +262,66 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
 
         for frame in framesToEmit {
             onPCMChunk(frame)
+        }
+    }
+}
+
+/// Serializes off-main `AVAudioSession` deactivation with a generation counter so tearing down
+/// VoiceProcessingIO never stalls `@MainActor` AND a queued deactivation cannot clobber a
+/// newly started Live session.
+private final class LiveAudioSessionCoordinator: @unchecked Sendable {
+    static let shared = LiveAudioSessionCoordinator()
+    private let queue = DispatchQueue(label: "com.meeker.live.audiosession", qos: .userInitiated)
+    private let lock = NSLock()
+    private var generation: Int = 0
+
+    func willActivate() {
+        lock.withLock { generation += 1 }
+        queue.sync {}
+    }
+
+    func deactivateOffMainIfCurrent() {
+        let targetGen = lock.withLock { () -> Int in
+            generation += 1
+            return generation
+        }
+        queue.async { [self] in
+            guard self.lock.withLock({ self.generation == targetGen }) else { return }
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+}
+
+private final class LiveSaveBackgroundTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskId: UIBackgroundTaskIdentifier = .invalid
+    private var expiredBeforeSet = false
+
+    func store(_ id: UIBackgroundTaskIdentifier) -> Bool {
+        lock.withLock {
+            if expiredBeforeSet {
+                taskId = .invalid
+                return false
+            }
+            taskId = id
+            return true
+        }
+    }
+
+    func takeForExpiration() -> UIBackgroundTaskIdentifier {
+        lock.withLock {
+            let id = taskId
+            taskId = .invalid
+            if id == .invalid { expiredBeforeSet = true }
+            return id
+        }
+    }
+
+    func take() -> UIBackgroundTaskIdentifier {
+        lock.withLock {
+            let id = taskId
+            taskId = .invalid
+            return id
         }
     }
 }
@@ -312,9 +391,10 @@ final class LiveCompanionEngine {
     @ObservationIgnored private var playerNode: AVAudioPlayerNode?
     @ObservationIgnored private var playbackFormat: AVAudioFormat?
     @ObservationIgnored private var tapBridge: LiveMicAudioTapBridge?
-    @ObservationIgnored private var routeObserver: NSObjectProtocol?
-    @ObservationIgnored private var interruptionObserver: NSObjectProtocol?
-    @ObservationIgnored private var configChangeObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var routeObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var configChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private var saveBackgroundTaskBox: LiveSaveBackgroundTaskBox?
     @ObservationIgnored private var configChangeDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var isAudioInterrupted = false
     @ObservationIgnored private var ownsActiveAudioSession = false
@@ -325,6 +405,13 @@ final class LiveCompanionEngine {
     @ObservationIgnored private var turnDrainWatchdogTask: Task<Void, Never>?
     @ObservationIgnored private var suppressAudioUntilUptime: TimeInterval = 0
     @ObservationIgnored private var activeAssistantTextTurnId: UUID?
+
+    deinit {
+        let nc = NotificationCenter.default
+        if let obs = configChangeObserver { nc.removeObserver(obs) }
+        if let obs = routeObserver { nc.removeObserver(obs) }
+        if let obs = interruptionObserver { nc.removeObserver(obs) }
+    }
 
     func start(
         requestProvider: @escaping @MainActor (Bool) async throws -> URLRequest,
@@ -516,6 +603,7 @@ final class LiveCompanionEngine {
         pendingSaveRetainer = self
         state = .idle
         pingLoopTask?.cancel()
+        beginSaveBackgroundTask()
         stopAudioPipeline()
         sendJSON(["type": "stop"])
         let gen = connectionGeneration
@@ -523,6 +611,41 @@ final class LiveCompanionEngine {
             try? await Task.sleep(for: .seconds(5))
             guard let self, self.connectionGeneration == gen, self.waitingForSave else { return }
             self.tearDownInternal(finalState: .idle)
+        }
+    }
+
+    private func beginSaveBackgroundTask() {
+        endSaveBackgroundTask()
+        let box = LiveSaveBackgroundTaskBox()
+        let id = UIApplication.shared.beginBackgroundTask(withName: "meeker.live.save") { [weak self] in
+            let expiredId = box.takeForExpiration()
+            if expiredId != .invalid {
+                UIApplication.shared.endBackgroundTask(expiredId)
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.saveBackgroundTaskBox === box {
+                    self.saveBackgroundTaskBox = nil
+                }
+                if self.waitingForSave {
+                    self.tearDownInternal(finalState: .idle)
+                }
+            }
+        }
+        guard id != .invalid else { return }
+        if box.store(id) {
+            saveBackgroundTaskBox = box
+        } else {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    private func endSaveBackgroundTask() {
+        guard let box = saveBackgroundTaskBox else { return }
+        saveBackgroundTaskBox = nil
+        let id = box.take()
+        if id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
         }
     }
 
@@ -616,6 +739,7 @@ final class LiveCompanionEngine {
         stopAudioPipeline()
 
         AudioBriefPlayer.shared.stop()
+        LiveAudioSessionCoordinator.shared.willActivate()
         let session = AVAudioSession.sharedInstance()
         // CRITICAL: Do NOT include .allowBluetoothA2DP with .voiceChat — A2DP is output-only and
         // forces split input/output audio clocks, disabling hardware Acoustic Echo Cancellation (AEC).
@@ -704,8 +828,11 @@ final class LiveCompanionEngine {
             try engine.start()
             player.play()
         } catch {
-            inputNode.removeTap(onBus: 0)
+            bridge.stop()
+            player.stop()
             engine.stop()
+            inputNode.removeTap(onBus: 0)
+            engine.reset()
             self.tapBridge = nil
             stopAudioPipeline()
             throw error
@@ -865,13 +992,17 @@ final class LiveCompanionEngine {
             NotificationCenter.default.removeObserver(obs)
             interruptionObserver = nil
         }
-        audioEngine?.inputNode.removeTap(onBus: 0)
+        tapBridge?.stop()
+        tapBridge = nil
         playerNode?.stop()
-        audioEngine?.stop()
+        if let engine = audioEngine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+            engine.reset()
+        }
         audioEngine = nil
         playerNode = nil
         playbackFormat = nil
-        tapBridge = nil
         playbackGeneration += 1
         serverTurnInFlight = false
         turnDrainWatchdogTask?.cancel()
@@ -886,7 +1017,7 @@ final class LiveCompanionEngine {
             ownsActiveAudioSession = false
             Self.activeAudioEngineCount = max(0, Self.activeAudioEngineCount - 1)
             if Self.activeAudioEngineCount == 0 {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                LiveAudioSessionCoordinator.shared.deactivateOffMainIfCurrent()
             }
         }
     }
@@ -1452,6 +1583,7 @@ final class LiveCompanionEngine {
     private func tearDownInternal(finalState: ConnectionState) {
         waitingForSave = false
         pendingSaveRetainer = nil
+        endSaveBackgroundTask()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         pingLoopTask?.cancel()

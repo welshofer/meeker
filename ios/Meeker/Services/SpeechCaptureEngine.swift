@@ -61,11 +61,19 @@ private final class AudioTapWriter: @unchecked Sendable {
         }
     }
 
+    /// Marks the writer closed immediately so in-flight CoreAudio tap callbacks skip both
+    /// disk writes and `SFSpeechAudioBufferRecognitionRequest.append` while tearing down.
+    func markStopping() {
+        lock.withLock {
+            isClosed = true
+        }
+    }
+
     /// Appends an audio buffer without performing disk I/O on CoreAudio's thread.
-    func append(_ buffer: AVAudioPCMBuffer) -> (count: Int, shouldEmitMeter: Bool, hitDurationCap: Bool) {
+    func append(_ buffer: AVAudioPCMBuffer) -> (accepted: Bool, count: Int, shouldEmitMeter: Bool, hitDurationCap: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
-        let (count, shouldEmit, hitNow, shouldWrite): (Int, Bool, Bool, Bool) = lock.withLock {
-            guard !isClosed else { return (bufferCount, false, false, false) }
+        let (accepted, count, shouldEmit, hitNow, shouldWrite): (Bool, Int, Bool, Bool, Bool) = lock.withLock {
+            guard !isClosed else { return (false, bufferCount, false, false, false) }
             bufferCount += 1
             let ratio = fileFormatSampleRate / max(1.0, buffer.format.sampleRate)
             let frames = Int64((Double(buffer.frameLength) * ratio).rounded())
@@ -82,7 +90,7 @@ private final class AudioTapWriter: @unchecked Sendable {
             }
             let emit = (bufferCount == 1) || (now - lastMeterUptime >= Self.meterIntervalSeconds)
             if emit { lastMeterUptime = now }
-            return (bufferCount, emit, hit, writeAllowed)
+            return (true, bufferCount, emit, hit, writeAllowed)
         }
 
         if shouldWrite, let copy = Self.copyPCMBuffer(buffer) {
@@ -124,7 +132,7 @@ private final class AudioTapWriter: @unchecked Sendable {
                 }
             }
         }
-        return (count, shouldEmit, hitNow)
+        return (accepted, count, shouldEmit, hitNow)
     }
 
     func close() -> URL? {
@@ -202,7 +210,7 @@ final class SpeechCaptureEngine {
     @ObservationIgnored private var tapWriter: AudioTapWriter?
     @ObservationIgnored private var prefixTranscript = ""
     @ObservationIgnored private var lastCapturedAudioURL: URL?
-    @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
+    @ObservationIgnored nonisolated(unsafe) private var sessionObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var isStarting = false
     @ObservationIgnored private var captureToken = UUID()
     @ObservationIgnored private var isDrainingFinalResult = false
@@ -212,6 +220,12 @@ final class SpeechCaptureEngine {
     init() {
         Task.detached(priority: .utility) {
             Self.pruneOrphanedTempCaptures()
+        }
+    }
+
+    deinit {
+        for obs in sessionObservers {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 
@@ -384,11 +398,13 @@ final class SpeechCaptureEngine {
 
     @discardableResult
     private func stopRecordingInternal(deactivateSession: Bool, allowFinalDrain: Bool = true) -> URL? {
+        tapWriter?.markStopping()
         if let engine = audioEngine {
             if engine.isRunning {
                 engine.stop()
             }
             engine.inputNode.removeTap(onBus: 0)
+            engine.reset()
         }
         audioEngine = nil
 
@@ -584,8 +600,9 @@ final class SpeechCaptureEngine {
         inputNode.removeTap(onBus: 0)
         // Pass format: nil so CoreAudio uses the negotiated bus format without format-mismatch NSExceptions.
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { buffer, _ in
-            request?.append(buffer)
             let result = writer.append(buffer)
+            guard result.accepted else { return }
+            request?.append(buffer)
             if result.hitDurationCap {
                 onDurationLimitReached()
             }
