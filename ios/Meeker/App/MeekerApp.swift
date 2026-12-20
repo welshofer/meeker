@@ -211,11 +211,32 @@ struct MeekerApp: App {
         )
     }
 
+    private var activeHandoff: (kind: AppleHandoffActivity, targetId: String?) {
+        if let project = model.deepLinkedResearchItem {
+            return (.project, project.id)
+        }
+        switch model.selectedTab {
+        case .capture: return (.capture, nil)
+        case .today: return (.today, nil)
+        case .projects: return (.project, model.requestedProjectID)
+        case .memory: return (.memory, model.requestedMemorySessionId)
+        }
+    }
+
     var body: some Scene {
         WindowGroup { workspace }
             .commands {
                 MeekerMenuCommands(model: model)
             }
+    }
+
+    private func handleHandoff(_ activity: NSUserActivity) {
+        if let url = AppleHandoffActivity.resolveURL(
+            activityType: activity.activityType,
+            userInfo: activity.userInfo
+        ) {
+            model.handleDeepLink(url)
+        }
     }
 
     @ViewBuilder private var workspace: some View {
@@ -333,6 +354,17 @@ struct MeekerApp: App {
             .onOpenURL { url in
                 model.handleDeepLink(url)
             }
+            .userActivity(activeHandoff.kind.rawValue, isActive: !model.storageUnavailable) { activity in
+                let spec = activeHandoff
+                activity.title = spec.kind.defaultTitle
+                activity.isEligibleForHandoff = true
+                activity.isEligibleForSearch = false
+                activity.addUserInfoEntries(from: spec.kind.userInfo(targetId: spec.targetId))
+            }
+            .onContinueUserActivity(AppleHandoffActivity.capture.rawValue) { handleHandoff($0) }
+            .onContinueUserActivity(AppleHandoffActivity.today.rawValue) { handleHandoff($0) }
+            .onContinueUserActivity(AppleHandoffActivity.project.rawValue) { handleHandoff($0) }
+            .onContinueUserActivity(AppleHandoffActivity.memory.rawValue) { handleHandoff($0) }
             .sheet(isPresented: $model.showSettings) {
                 SettingsView(model: model)
                     .environment(model)

@@ -65,6 +65,11 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         LSApplicationCategoryType: public.app-category.productivity
         MEEKER_APP_GROUP_ID: $(MEEKER_APP_GROUP_ID)
+        NSUserActivityTypes:
+          - com.meeker.activity.capture
+          - com.meeker.activity.today
+          - com.meeker.activity.project
+          - com.meeker.activity.memory
         BGTaskSchedulerPermittedIdentifiers:
           - com.meeker.morning-briefing
         UIBackgroundModes:

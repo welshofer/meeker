@@ -87,4 +87,24 @@ struct AppleCommandRouteTests {
         let long = String(repeating: "X", count: 120)
         #expect(ApplePrintJobDescriptor(rawTitle: long).jobName.count == 80)
     }
+
+    @Test func appleHandoffActivityEncodesAndResolvesAcrossDevicesSafely() throws {
+        for activity in AppleHandoffActivity.allCases {
+            let info = activity.userInfo(targetId: "item_42")
+            let url = try #require(AppleHandoffActivity.resolveURL(activityType: activity.rawValue, userInfo: info))
+            #expect(url.scheme == "meeker")
+        }
+        let projectURL = try #require(AppleHandoffActivity.resolveURL(
+            activityType: AppleHandoffActivity.project.rawValue,
+            userInfo: [AppleHandoffActivity.targetIDKey: "proj_99"]
+        ))
+        #expect(projectURL.absoluteString == "meeker://projects?id=proj_99")
+        // Foreign schemes in userInfo must be rejected in favor of canonical fallback.
+        let safeFallback = try #require(AppleHandoffActivity.resolveURL(
+            activityType: AppleHandoffActivity.memory.rawValue,
+            userInfo: [AppleHandoffActivity.deepLinkKey: "javascript:alert(1)"]
+        ))
+        #expect(safeFallback.absoluteString == "meeker://memory")
+        #expect(AppleHandoffActivity.resolveURL(activityType: "com.other.unknown", userInfo: nil) == nil)
+    }
 }
