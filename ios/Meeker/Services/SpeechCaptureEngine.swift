@@ -362,6 +362,7 @@ final class SpeechCaptureEngine {
             engine.prepare()
             try engine.start()
             isRecording = true
+            AppleHapticsEngine.shared.play(.voiceStart)
             sampleRateHz = Int(inputFormat.sampleRate)
             recordingStartDate = Date()
             installAudioSessionObservers()
@@ -392,6 +393,9 @@ final class SpeechCaptureEngine {
             finishDrainingFinalTranscript()
         }
         let url = isRecording ? stopRecordingInternal(deactivateSession: true, allowFinalDrain: allowFinalDrain) : nil
+        if url != nil {
+            AppleHapticsEngine.shared.play(.voiceStop)
+        }
         lastCapturedAudioURL = url
         return url
     }

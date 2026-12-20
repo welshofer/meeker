@@ -60,4 +60,17 @@ struct AppleDeviceIntelligenceTests {
         )
         #expect(!entities.isEmpty)
     }
+
+    @Test func hapticSignaturesProvideMonotonicBoundedTapticPulses() {
+        for signature in AppleHapticSignature.allCases {
+            #expect(!signature.pulses.isEmpty)
+            var lastTime: TimeInterval = -1
+            for pulse in signature.pulses {
+                #expect(pulse.relativeTime >= lastTime)
+                #expect((0...1).contains(pulse.intensity))
+                #expect((0...1).contains(pulse.sharpness))
+                lastTime = pulse.relativeTime
+            }
+        }
+    }
 }

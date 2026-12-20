@@ -123,3 +123,55 @@ public enum AppleNaturalLanguageEngine {
         #endif
     }
 }
+
+/// Platform-independent CoreHaptics pattern definitions played on Apple Taptic Engine hardware.
+public enum AppleHapticSignature: String, CaseIterable, Sendable, Equatable {
+    case voiceStart
+    case voiceStop
+    case actionApproved
+    case focusComplete
+    case scheduleConflict
+
+    public struct Pulse: Equatable, Sendable {
+        public let relativeTime: TimeInterval
+        public let intensity: Float
+        public let sharpness: Float
+
+        public init(relativeTime: TimeInterval, intensity: Float, sharpness: Float) {
+            self.relativeTime = max(0, relativeTime)
+            self.intensity = min(1, max(0, intensity))
+            self.sharpness = min(1, max(0, sharpness))
+        }
+    }
+
+    public var pulses: [Pulse] {
+        switch self {
+        case .voiceStart:
+            return [
+                Pulse(relativeTime: 0.0, intensity: 0.55, sharpness: 0.45),
+                Pulse(relativeTime: 0.065, intensity: 0.85, sharpness: 0.72),
+            ]
+        case .voiceStop:
+            return [
+                Pulse(relativeTime: 0.0, intensity: 0.70, sharpness: 0.55),
+                Pulse(relativeTime: 0.08, intensity: 0.35, sharpness: 0.25),
+            ]
+        case .actionApproved:
+            return [
+                Pulse(relativeTime: 0.0, intensity: 0.60, sharpness: 0.65),
+                Pulse(relativeTime: 0.055, intensity: 0.90, sharpness: 0.80),
+            ]
+        case .focusComplete:
+            return [
+                Pulse(relativeTime: 0.0, intensity: 0.55, sharpness: 0.50),
+                Pulse(relativeTime: 0.11, intensity: 0.75, sharpness: 0.68),
+                Pulse(relativeTime: 0.22, intensity: 0.95, sharpness: 0.85),
+            ]
+        case .scheduleConflict:
+            return [
+                Pulse(relativeTime: 0.0, intensity: 0.85, sharpness: 0.90),
+                Pulse(relativeTime: 0.09, intensity: 0.85, sharpness: 0.90),
+            ]
+        }
+    }
+}
