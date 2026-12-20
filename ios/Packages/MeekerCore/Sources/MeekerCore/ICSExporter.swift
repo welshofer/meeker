@@ -59,6 +59,19 @@ public enum ICSExporter {
                 let cats = tags.map { escapeText($0) }.joined(separator: ",")
                 lines.append("CATEGORIES:\(cats)")
             }
+            if let rule = item.recurrence {
+                lines.append("RRULE:\(AppleRecurrenceSpec(rule: rule).rruleString)")
+            }
+            if let deepLink = AppleEventKitLinks.deepLinkURL(forActionId: item.id) {
+                lines.append("URL:\(deepLink.absoluteString)")
+            }
+            if item.allDay != true {
+                lines.append("BEGIN:VALARM")
+                lines.append("ACTION:DISPLAY")
+                lines.append("DESCRIPTION:\(escapeText(item.title))")
+                lines.append("TRIGGER:-PT15M")
+                lines.append("END:VALARM")
+            }
             lines.append("END:VEVENT")
         }
 

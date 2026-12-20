@@ -51,4 +51,34 @@ struct AppleEventKitTests {
         #expect(coalescer.registerChange(at: 12.00) == 0.35)
         #expect(coalescer.coalescedCount == 2)
     }
+
+    @Test func icsExporterEmitsRRuleDeepLinkAndTimedVAlarmForAppleCalendar() {
+        let timed = ActionItem(
+            id: "evt_standup",
+            kind: .calendarEvent,
+            title: "Morning Standup",
+            status: .scheduled,
+            start: "2026-12-21T09:00:00Z",
+            end: "2026-12-21T09:30:00Z",
+            allDay: false,
+            recurrence: .weekdays
+        )
+        let timedICS = ICSExporter.exportCalendar(events: [timed])
+        #expect(timedICS.contains("RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR"))
+        #expect(timedICS.contains("URL:meeker://today?id=evt_standup"))
+        #expect(timedICS.contains("BEGIN:VALARM"))
+        #expect(timedICS.contains("TRIGGER:-PT15M"))
+
+        let allDay = ActionItem(
+            id: "evt_dayoff",
+            kind: .calendarEvent,
+            title: "Holiday",
+            status: .scheduled,
+            start: "2026-12-25",
+            allDay: true
+        )
+        let allDayICS = ICSExporter.exportCalendar(events: [allDay])
+        #expect(!allDayICS.contains("BEGIN:VALARM"))
+        #expect(allDayICS.contains("URL:meeker://today?id=evt_dayoff"))
+    }
 }
