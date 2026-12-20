@@ -33,6 +33,22 @@ struct MeekerArchiveApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Open Backup…") { reader.chooseBackup() }
                     .keyboardShortcut("o")
+                Menu("Open Recent") {
+                    if reader.recentBackups.isEmpty {
+                        Text("No Recent Backups")
+                    } else {
+                        ForEach(reader.recentBackups, id: \.path) { url in
+                            Button(url.lastPathComponent) {
+                                reader.open(url)
+                            }
+                        }
+                        Divider()
+                        Button("Clear Menu") {
+                            reader.clearRecentBackups()
+                            NSDocumentController.shared.clearRecentDocuments(nil)
+                        }
+                    }
+                }
                 Button("Close Backup") { reader.close() }
                     .keyboardShortcut("w", modifiers: [.command, .shift])
                     .disabled(reader.archive == nil && !reader.loading)
@@ -119,6 +135,11 @@ struct ArchiveWindow: View {
         )) {
             Button("OK", role: .cancel) {}
         } message: { Text(reader.error ?? "") }
+        .onChange(of: reader.currentURL) { _, url in
+            if let url {
+                NSDocumentController.shared.noteNewRecentDocumentURL(url)
+            }
+        }
     }
 
     private var browser: some View {
@@ -234,6 +255,22 @@ struct ArchiveWindow: View {
             } else {
                 Button("Open Backup…") { reader.chooseBackup() }
                     .controlSize(.large).buttonStyle(.borderedProminent)
+                if !reader.recentBackups.isEmpty {
+                    VStack(spacing: 4) {
+                        Text("Recent backups").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        ForEach(reader.recentBackups.prefix(3), id: \.path) { url in
+                            Button {
+                                reader.open(url)
+                            } label: {
+                                Label(url.lastPathComponent, systemImage: "clock.arrow.circlepath")
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .buttonStyle(.link)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
             }
             Label("Read-only · No sign-in required", systemImage: "lock")
                 .foregroundStyle(.secondary)

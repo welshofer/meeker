@@ -445,4 +445,47 @@ struct ArchiveTests {
         }
         #expect(highlightedRuns == ["Café", "passport", "tomorrow", "passport"])
     }
+
+    @MainActor @Test func recentBackupsTrackValidOpensDeduplicateCapAndClearCleanly() async throws {
+        let suiteName = "recent-backups-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let valid1 = try fixture(MeekerBackupCodec.encode(
+            sessions: [MeekerSession(rawText: "First")], actionItems: [], preferences: .init()))
+        let valid2 = try fixture(MeekerBackupCodec.encode(
+            sessions: [MeekerSession(rawText: "Second")], actionItems: [], preferences: .init()))
+        let invalid = try fixture(Data("{broken".utf8))
+        defer { for url in [valid1, valid2, invalid] { try? FileManager.default.removeItem(at: url) } }
+
+        let reader = ArchiveReader(defaults: defaults)
+        #expect(reader.recentBackups.isEmpty)
+        await reader.open(valid1).value
+        #expect(reader.currentURL == valid1.standardizedFileURL)
+        #expect(reader.recentBackups == [valid1.standardizedFileURL])
+
+        await reader.open(invalid).value
+        #expect(reader.recentBackups == [valid1.standardizedFileURL])
+
+        await reader.open(valid2).value
+        #expect(reader.recentBackups == [valid2.standardizedFileURL, valid1.standardizedFileURL])
+
+        // Re-opening valid1 moves it to the top without duplicating.
+        await reader.open(valid1).value
+        #expect(reader.recentBackups == [valid1.standardizedFileURL, valid2.standardizedFileURL])
+
+        // Store enforces maxItems cap and rejects non-JSON URLs.
+        let store = RecentBackupsStore(defaults: defaults)
+        _ = store.record(URL(fileURLWithPath: "/tmp/ignored.txt"))
+        for i in 1...12 {
+            _ = store.record(URL(fileURLWithPath: "/tmp/backup-\(i).json"))
+        }
+        #expect(store.load().count == RecentBackupsStore.maxItems)
+        #expect(store.load().first?.lastPathComponent == "backup-12.json")
+
+        reader.clearRecentBackups()
+        #expect(reader.recentBackups.isEmpty)
+        reader.close()
+        #expect(reader.currentURL == nil)
+    }
 }

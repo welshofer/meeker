@@ -409,17 +409,70 @@ private actor ArchiveLoader {
     func load(_ url: URL) throws -> Archive { try Archive(url: url) }
 }
 
+/// Bounded, read-only LRU history of recently opened local Meeker JSON backups.
+struct RecentBackupsStore {
+    static let maxItems = 8
+    private static let key = "archive.recentBackupPaths"
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func load() -> [URL] {
+        let raw = defaults.stringArray(forKey: Self.key) ?? []
+        var seen = Set<String>()
+        var urls: [URL] = []
+        for path in raw {
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            guard url.pathExtension.lowercased() == "json",
+                  seen.insert(url.path).inserted else { continue }
+            urls.append(url)
+            if urls.count >= Self.maxItems { break }
+        }
+        return urls
+    }
+
+    @discardableResult
+    func record(_ url: URL) -> [URL] {
+        guard url.isFileURL, url.pathExtension.lowercased() == "json" else { return load() }
+        let normalized = url.standardizedFileURL
+        var updated = load().filter { $0.path != normalized.path }
+        updated.insert(normalized, at: 0)
+        if updated.count > Self.maxItems {
+            updated = Array(updated.prefix(Self.maxItems))
+        }
+        defaults.set(updated.map(\.path), forKey: Self.key)
+        return updated
+    }
+
+    @discardableResult
+    func clear() -> [URL] {
+        defaults.removeObject(forKey: Self.key)
+        return []
+    }
+}
+
 @MainActor @Observable
 final class ArchiveReader {
     private(set) var archive: Archive?
+    private(set) var currentURL: URL?
+    private(set) var recentBackups: [URL]
     private(set) var loading = false
     let narration: ReadAloud
+    private let recentStore: RecentBackupsStore
     var selection: Int? {
         didSet { if oldValue != selection { narration.stop() } }
     }
 
-    init(narration: ReadAloud = ReadAloud()) {
+    init(narration: ReadAloud = ReadAloud(), defaults: UserDefaults = .standard) {
         self.narration = narration
+        self.recentStore = RecentBackupsStore(defaults: defaults)
+        self.recentBackups = recentStore.load()
+    }
+
+    func clearRecentBackups() {
+        recentBackups = recentStore.clear()
     }
 
     func toggleNarration(archiveID: UUID, entryID: Int) {
@@ -502,6 +555,8 @@ final class ArchiveReader {
             case .success(let document):
                 self.narration.stop()
                 self.archive = document
+                self.currentURL = url.standardizedFileURL
+                self.recentBackups = self.recentStore.record(url)
                 self.resetSearch()
             case .failure(let issue):
                 self.error = issue.localizedDescription
@@ -516,6 +571,7 @@ final class ArchiveReader {
         worker = nil
         loading = false
         archive = nil
+        currentURL = nil
         resetSearch()
         error = nil
     }
