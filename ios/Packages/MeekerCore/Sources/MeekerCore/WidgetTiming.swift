@@ -52,3 +52,22 @@ public enum WidgetTiming {
         }
     }
 }
+
+/// Platform rendering profile for WidgetKit surfaces across iOS 18+ Tinted Home Screen,
+/// StandBy Night Mode, and macOS Desktop desaturated/vibrant widgets.
+public struct WidgetSurfaceProfile: Equatable, Sendable {
+    public let isFullColor: Bool
+    public let showsBackground: Bool
+
+    public init(isFullColor: Bool, showsBackground: Bool) {
+        self.isFullColor = isFullColor
+        self.showsBackground = showsBackground
+    }
+
+    /// Translucent accented fills replace solid opaque fills in tinted/vibrant modes
+    /// so primary CTAs never collapse into washed-out solid blocks.
+    public var usesTranslucentAccentFill: Bool { !isFullColor }
+    public var primaryFillOpacity: Double { isFullColor ? 1.0 : 0.22 }
+    public var secondaryFillOpacity: Double { showsBackground ? (isFullColor ? 0.08 : 0.14) : 0.16 }
+    public var usesHighContrastForeground: Bool { !isFullColor || !showsBackground }
+}

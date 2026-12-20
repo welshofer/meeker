@@ -20,14 +20,20 @@ struct QuickCaptureWidget: Widget {
 private struct QuickCaptureWidgetView: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.widgetRenderingMode) private var renderingMode
+    @Environment(\.showsWidgetContainerBackground) private var showsBackground
     let entry: MeekerWidgetEntry
+
+    private var surface: WidgetSurfaceProfile {
+        WidgetSurfaceProfile(isFullColor: renderingMode == .fullColor, showsBackground: showsBackground)
+    }
 
     private var accentInk: Color { colorScheme == .dark ? .orange : WidgetPalette.amber }
 
     var body: some View {
         VStack(spacing: 10) {
             HStack {
-                Text("Capture").font(.headline)
+                Text("Capture").font(.headline).widgetAccentable()
                 Spacer()
                 Button(intent: CycleAutonomyModeIntent()) {
                     HStack(spacing: 4) {
@@ -37,7 +43,7 @@ private struct QuickCaptureWidgetView: View {
                     .font(.caption.weight(.medium))
                     .padding(.horizontal, 9)
                     .frame(minHeight: 28)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
+                    .background(Color.primary.opacity(surface.secondaryFillOpacity), in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Change automation, currently \(entry.snapshot.autonomyMode.displayName)")
@@ -47,15 +53,25 @@ private struct QuickCaptureWidgetView: View {
                     Label("Speak", systemImage: "waveform")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(WidgetPalette.amber, in: RoundedRectangle(cornerRadius: 14))
-                        .foregroundStyle(.white)
+                        .background(
+                            WidgetPalette.amber.opacity(surface.primaryFillOpacity),
+                            in: RoundedRectangle(cornerRadius: 14)
+                        )
+                        .overlay {
+                            if surface.usesTranslucentAccentFill {
+                                RoundedRectangle(cornerRadius: 14)
+                                    .strokeBorder(.primary.opacity(0.35), lineWidth: 1)
+                            }
+                        }
+                        .foregroundStyle(surface.usesTranslucentAccentFill ? Color.primary : Color.white)
+                        .widgetAccentable()
                 }
                 if family != .systemSmall {
                     Link(destination: URL(string: "meeker://memory")!) {
                         Label("Ask Memory", systemImage: "bubble.left.and.bubble.right")
                             .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
+                            .background(Color.primary.opacity(surface.secondaryFillOpacity), in: RoundedRectangle(cornerRadius: 14))
                     }
                 }
             }

@@ -75,4 +75,21 @@ struct WidgetTimingTests {
         let instant = try #require(WidgetAgenda(.init(actionItems: [noEnd])).schedule(at: start).first)
         #expect(WidgetTiming.schedule(instant, at: start) == "Now")
     }
+
+    @Test func widgetSurfaceProfileAdaptsToTintedDesktopAndStandByModes() {
+        let full = WidgetSurfaceProfile(isFullColor: true, showsBackground: true)
+        #expect(!full.usesTranslucentAccentFill)
+        #expect(full.primaryFillOpacity == 1.0)
+        #expect(!full.usesHighContrastForeground)
+
+        let tinted = WidgetSurfaceProfile(isFullColor: false, showsBackground: true)
+        #expect(tinted.usesTranslucentAccentFill)
+        #expect(tinted.primaryFillOpacity < 0.5)
+        #expect(tinted.usesHighContrastForeground)
+
+        let standby = WidgetSurfaceProfile(isFullColor: false, showsBackground: false)
+        #expect(standby.usesTranslucentAccentFill)
+        #expect(standby.usesHighContrastForeground)
+        #expect(standby.secondaryFillOpacity > full.secondaryFillOpacity)
+    }
 }

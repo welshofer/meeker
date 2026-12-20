@@ -22,7 +22,13 @@ private struct TodayActionHubView: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorScheme) private var appearance
+    @Environment(\.widgetRenderingMode) private var renderingMode
+    @Environment(\.showsWidgetContainerBackground) private var showsBackground
     let entry: MeekerWidgetEntry
+
+    private var surface: WidgetSurfaceProfile {
+        WidgetSurfaceProfile(isFullColor: renderingMode == .fullColor, showsBackground: showsBackground)
+    }
 
     private var ink: Color { appearance == .dark ? .orange : WidgetPalette.amber }
     private var detail: Color { appearance == .dark ? Color(white: 0.79) : Color(white: 0.34) }
@@ -62,9 +68,15 @@ private struct TodayActionHubView: View {
         Link(destination: URL(string: "meeker://capture?autostart=true")!) {
             Image(systemName: "mic.fill")
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(surface.usesTranslucentAccentFill ? Color.primary : Color.white)
                 .frame(width: 30, height: 30)
-                .background(WidgetPalette.amber, in: Circle())
+                .background(WidgetPalette.amber.opacity(surface.primaryFillOpacity), in: Circle())
+                .overlay {
+                    if surface.usesTranslucentAccentFill {
+                        Circle().strokeBorder(.primary.opacity(0.35), lineWidth: 1)
+                    }
+                }
+                .widgetAccentable()
         }
         .accessibilityLabel("Capture a thought")
     }
