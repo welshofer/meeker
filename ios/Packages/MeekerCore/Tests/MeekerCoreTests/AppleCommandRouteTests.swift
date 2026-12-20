@@ -223,4 +223,20 @@ struct AppleCommandRouteTests {
         #expect(AppleWindowSceneID.validatedSessionID("sess_1\nmalformed") == nil)
         #expect(AppleWindowSceneID.validatedSessionID(String(repeating: "a", count: 200)) == nil)
     }
+
+    @Test func spotlightIndexDiffEmitsOnlyChangedUpsertsAndRemovedIDs() {
+        let r1 = SpotlightIndexRecord(id: "session:1", domain: .session, title: "Standup", snippet: "Ship build", keywords: ["Meeker"], contentModificationDate: nil)
+        let r2 = SpotlightIndexRecord(id: "action:2", domain: .action, title: "Upload", snippet: "TestFlight", keywords: ["Meeker"], contentModificationDate: nil)
+        let r2Updated = SpotlightIndexRecord(id: "action:2", domain: .action, title: "Upload Build 38", snippet: "TestFlight", keywords: ["Meeker"], contentModificationDate: nil)
+        let r3 = SpotlightIndexRecord(id: "project:3", domain: .project, title: "Catalyst", snippet: "Mac native", keywords: ["Meeker"], contentModificationDate: nil)
+
+        // Identical snapshot -> empty diff (zero Spotlight writes).
+        let noop = SpotlightIndexDiff.compute(previous: [r1, r2], current: [r1, r2])
+        #expect(noop.isEmpty)
+
+        // r1 deleted, r2 modified, r3 added -> minimal diff without touching unchanged items.
+        let diff = SpotlightIndexDiff.compute(previous: [r1, r2], current: [r2Updated, r3])
+        #expect(diff.removedIDs == ["session:1"])
+        #expect(diff.upserted == [r2Updated, r3])
+    }
 }

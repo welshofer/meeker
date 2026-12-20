@@ -172,6 +172,44 @@ public enum SpotlightIndexBuilder {
     }
 }
 
+/// Computes minimal incremental CoreSpotlight upserts and deletions between snapshots,
+/// preventing full-domain wipe/rebuild churn on iOS, iPadOS, and macOS.
+public struct SpotlightIndexDiff: Equatable, Sendable {
+    public let upserted: [SpotlightIndexRecord]
+    public let removedIDs: [String]
+
+    public var isEmpty: Bool { upserted.isEmpty && removedIDs.isEmpty }
+
+    public static func compute(
+        previous: [SpotlightIndexRecord],
+        current: [SpotlightIndexRecord]
+    ) -> SpotlightIndexDiff {
+        var prevByID: [String: SpotlightIndexRecord] = [:]
+        prevByID.reserveCapacity(previous.count)
+        for rec in previous {
+            prevByID[rec.id] = rec
+        }
+
+        var currentIDs = Set<String>()
+        currentIDs.reserveCapacity(current.count)
+        var upserted: [SpotlightIndexRecord] = []
+        for rec in current {
+            guard currentIDs.insert(rec.id).inserted else { continue }
+            if prevByID[rec.id] != rec {
+                upserted.append(rec)
+            }
+        }
+
+        let removed = previous
+            .map(\.id)
+            .filter { !currentIDs.contains($0) }
+        var seenRemoved = Set<String>()
+        let uniqueRemoved = removed.filter { seenRemoved.insert($0).inserted }
+
+        return SpotlightIndexDiff(upserted: upserted, removedIDs: uniqueRemoved)
+    }
+}
+
 /// Home Screen Quick Actions (`UIApplicationShortcutItem`) offered on iPhone and iPad SpringBoard.
 public enum AppleHomeQuickAction: String, CaseIterable, Sendable, Equatable {
     case speakThought = "com.meeker.quickaction.speak"
