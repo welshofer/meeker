@@ -343,3 +343,40 @@ public struct ApplePencilToolState: Equatable, Sendable {
         }
     }
 }
+
+/// Hardware-backed Apple Data Protection & iCloud Backup exclusion helpers for transient audio and caches.
+public enum AppleDataProtection {
+    public static var cacheWriteOptions: Data.WritingOptions {
+        #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || targetEnvironment(macCatalyst)
+        return [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        #else
+        return [.atomic]
+        #endif
+    }
+
+    @discardableResult
+    public static func applyProtection(to url: URL, excludeFromBackup: Bool = true) -> Bool {
+        var succeeded = true
+        #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || targetEnvironment(macCatalyst)
+        do {
+            try FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+        } catch {
+            succeeded = false
+        }
+        #endif
+        if excludeFromBackup {
+            var mutableURL = url
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            do {
+                try mutableURL.setResourceValues(values)
+            } catch {
+                succeeded = false
+            }
+        }
+        return succeeded
+    }
+}

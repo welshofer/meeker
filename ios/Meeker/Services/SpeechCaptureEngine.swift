@@ -59,6 +59,9 @@ private final class AudioTapWriter: @unchecked Sendable {
                 commonFormat: .pcmFormatFloat32,
                 interleaved: false
             )
+            if self.audioFile != nil {
+                AppleDataProtection.applyProtection(to: fileURL, excludeFromBackup: true)
+            }
         }
     }
 

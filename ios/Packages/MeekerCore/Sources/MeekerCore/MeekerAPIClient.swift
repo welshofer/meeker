@@ -337,6 +337,9 @@ public struct MeekerAPIClient: Sendable {
                     throw MeekerAPIError.decodingError(error.localizedDescription)
                 }
             } catch let urlErr as URLError {
+                if urlErr.code == .cancelled && Task.isCancelled {
+                    throw CancellationError()
+                }
                 if isIdempotentGet && shouldRetry(urlError: urlErr) && attempt + 1 < attemptsAllowed {
                     lastError = urlErr
                     try await sleepRetryBackoff(attempt: attempt)

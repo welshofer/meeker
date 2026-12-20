@@ -153,4 +153,18 @@ struct AppleDeviceIntelligenceTests {
         #expect(state.handleGesture(preferredAction: .switchPrevious) == .marker)
         #expect(state.handleGesture(preferredAction: .switchPrevious) == .pen)
     }
+
+    @Test func dataProtectionSetsBackupExclusionOnTransientFiles() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeker-dp-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = dir.appendingPathComponent("sample.wav")
+        try Data("RIFF".utf8).write(to: file, options: AppleDataProtection.cacheWriteOptions)
+        let ok = AppleDataProtection.applyProtection(to: file, excludeFromBackup: true)
+        #expect(ok)
+        let excluded = try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        #expect(excluded == true)
+    }
 }

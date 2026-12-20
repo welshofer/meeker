@@ -119,6 +119,7 @@ final class AudioBriefPlayer: NSObject {
         let epoch = cacheEpoch
         queue.async { [weak self] in
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            AppleDataProtection.applyProtection(to: dir, excludeFromBackup: true)
             let existing = Self.scanDiskCacheKeys(in: dir)
             guard !existing.isEmpty else { return }
             Task { @MainActor in
@@ -516,7 +517,9 @@ final class AudioBriefPlayer: NSObject {
         let epoch = cacheEpoch
         diskIOQueue.async { [weak self] in
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
+            AppleDataProtection.applyProtection(to: dir, excludeFromBackup: true)
+            try? data.write(to: url, options: AppleDataProtection.cacheWriteOptions)
+            AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
             let removedKeys = Self.pruneDiskCacheIfNeeded(in: dir, maxFiles: 24)
             guard !removedKeys.isEmpty else { return }
             Task { @MainActor in
@@ -853,11 +856,11 @@ private final class ReportControls: NSObject, AVAudioPlayerDelegate {
             MPMediaItemPropertyArtwork: artwork,
             MPMediaItemPropertyPlaybackDuration: state.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: state.elapsed,
-            MPNowPlayingInfoPropertyPlaybackRate: state.playing ? state.rate : 0,
+            MPNowPlayingInfoPropertyPlaybackRate: state.rate,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue
         ]
-        center.playbackState = state.playing ? .playing : .paused
+        center.playbackState = state.rate > 0 ? .playing : .paused
     }
 
     func remove() {

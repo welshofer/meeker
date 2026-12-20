@@ -64,6 +64,8 @@
 	<string>Meeker shows your calendar in Today and Schedule, answers questions about your day, checks for conflicts and adds events you approve.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Meeker uses your camera to photograph a project source or show a whiteboard, schedule, or receipt during a live conversation.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Meeker uses Face ID or Touch ID to unlock your private notes, memories, and tasks on this device.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Meeker listens to your spoken thoughts and brain dumps to organize events, tasks, and notes.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
