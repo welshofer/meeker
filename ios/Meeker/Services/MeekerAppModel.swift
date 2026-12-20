@@ -871,6 +871,38 @@ final class MeekerAppModel {
         }
     }
 
+    /// Lightweight reconciliation invoked when a Darwin notification signals that an AppIntent,
+    /// Widget, Control Center toggle, or Dynamic Island button wrote a newer `stateVersion`.
+    func reloadExternalAppGroupUpdatesIfNeeded() {
+        guard !storageUnavailable else { return }
+        let storeRef = store
+        let bgAssertion = persistBackgroundAssertion
+        bgAssertion.acquire()
+        persistQueue.async { [weak self] in
+            let diskState: SharedStore.PersistedState
+            do {
+                defer { bgAssertion.release() }
+                diskState = storeRef.load()
+            }
+            Task { @MainActor [weak self] in
+                guard let self, !diskState.isReadOnlySnapshot,
+                      diskState.stateVersion > self.lastAppliedStoreVersion else { return }
+                let sameAccount = diskState.cloudSettings.userId == self.cloudSettings.userId
+                    && diskState.cloudSettings.suppressAutoCloudIdentityRestore == self.cloudSettings.suppressAutoCloudIdentityRestore
+                if !sameAccount { self.accountSession.invalidate() }
+                let mergedFromDisk = sameAccount ? ActionSyncMerger.mergeActions(
+                    local: self.actionItems,
+                    remote: diskState.actionItems,
+                    pendingMutations: self.pendingMutations + diskState.pendingMutations
+                ) : diskState.actionItems
+                self.applyState(diskState)
+                self.actionItems = mergedFromDisk
+                self.lastActionsETag = nil
+                self.syncLocalBriefingWithCurrentActions()
+            }
+        }
+    }
+
     private func finishAppBecameActive() {
         let orphanedAppleItems: [(id: String, kind: ActionItemKind, appleId: String)] = actionItems.compactMap { item in
             guard (item.status == .dismissed || item.status == .undone),

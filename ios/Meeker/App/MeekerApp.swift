@@ -249,6 +249,7 @@ private final class SwitcherCover: UIView {
 struct MeekerApp: App {
     @UIApplicationDelegateAdaptor(MeekerAppDelegate.self) private var appDelegate
     @State private var model = MeekerAppModel()
+    @State private var darwinNotifier = AppleDarwinNotifier()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -413,6 +414,7 @@ struct MeekerApp: App {
                     model.handleDeepLink(url)
                 }
                 LiveActivityManager.shared.reconcileOrphanedActivities()
+                darwinNotifier.startObserving()
                 await MeekerNotificationManager.shared.registerForRemoteNotificationsIfAuthorized()
                 model.syncMorningBriefingLocally()
                 #if DEBUG
@@ -428,6 +430,9 @@ struct MeekerApp: App {
             }
             .onOpenURL { url in
                 model.handleDeepLink(url)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .meekerExternalStoreDidChange)) { _ in
+                model.reloadExternalAppGroupUpdatesIfNeeded()
             }
             .userActivity(activeHandoff.kind.rawValue, isActive: !model.storageUnavailable) { activity in
                 let spec = activeHandoff

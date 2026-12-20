@@ -180,4 +180,38 @@ struct AppleCommandRouteTests {
         #expect(projects.map(\.id) == ["p1"])
         #expect(AppleEntityLookup.activeProjects(from: items, matching: "neural").map(\.id) == ["p1"])
     }
+
+    @Test func appleDarwinNotifierDeliversCrossProcessSignal() async {
+        let uniqueName = "com.meeker.tests.darwin.\(UUID().uuidString)"
+        let notifier = AppleDarwinNotifier(name: uniqueName)
+        notifier.startObserving()
+        defer { notifier.stopObserving() }
+
+        let received: Bool = await withCheckedContinuation { continuation in
+            final class Box: @unchecked Sendable {
+                var token: NSObjectProtocol?
+                var resumed = false
+            }
+            let box = Box()
+            box.token = NotificationCenter.default.addObserver(
+                forName: .meekerExternalStoreDidChange,
+                object: nil,
+                queue: nil
+            ) { _ in
+                guard !box.resumed else { return }
+                box.resumed = true
+                if let token = box.token { NotificationCenter.default.removeObserver(token) }
+                continuation.resume(returning: true)
+            }
+            AppleDarwinNotifier.postStateDidChange(name: uniqueName)
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                guard !box.resumed else { return }
+                box.resumed = true
+                if let token = box.token { NotificationCenter.default.removeObserver(token) }
+                continuation.resume(returning: false)
+            }
+        }
+        #expect(received)
+    }
 }

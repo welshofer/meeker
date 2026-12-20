@@ -1,3 +1,6 @@
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 import Foundation
 
 /// Apple Continuity Handoff (`NSUserActivity`) definitions and privacy-safe codecs
@@ -329,5 +332,61 @@ public enum AppleEntityLookup {
         .sorted { $0.updatedAt > $1.updatedAt }
         .prefix(limit)
         .map { $0 }
+    }
+}
+
+public extension Notification.Name {
+    static let meekerExternalStoreDidChange = Notification.Name("com.meeker.shared.externalStoreDidChange")
+}
+
+/// Lightweight signal-only Apple Darwin Notification Center bridge (`CFNotificationCenterGetDarwinNotifyCenter`)
+/// enabling instant cross-process wakeups from Widgets, Control Center, Dynamic Island, and Siri into Meeker.
+public final class AppleDarwinNotifier: @unchecked Sendable {
+    public static let stateDidChangeName = "com.meeker.shared.stateDidChange"
+    private let name: String
+    private var isRegistered = false
+
+    public init(name: String = AppleDarwinNotifier.stateDidChangeName) {
+        self.name = name
+    }
+
+    public static func postStateDidChange(name: String = stateDidChangeName) {
+        #if canImport(CoreFoundation) && !os(Linux)
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterPostNotification(center, CFNotificationName(name as CFString), nil, nil, true)
+        #endif
+    }
+
+    public func startObserving() {
+        #if canImport(CoreFoundation) && !os(Linux)
+        guard !isRegistered else { return }
+        isRegistered = true
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            { _, _, _, _, _ in
+                NotificationCenter.default.post(name: .meekerExternalStoreDidChange, object: nil)
+            },
+            name as CFString,
+            nil,
+            .deliverImmediately
+        )
+        #endif
+    }
+
+    public func stopObserving() {
+        #if canImport(CoreFoundation) && !os(Linux)
+        guard isRegistered else { return }
+        isRegistered = false
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterRemoveObserver(center, observer, CFNotificationName(name as CFString), nil)
+        #endif
+    }
+
+    deinit {
+        stopObserving()
     }
 }

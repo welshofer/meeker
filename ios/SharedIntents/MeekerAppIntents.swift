@@ -106,6 +106,7 @@ struct ToggleTaskCompletionIntent: AppIntent {
         guard enqueued, let updated = toggledItem, let mut = queuedMut else { return .result() }
         let completed = updated.status == .completed
         WidgetCenter.shared.reloadAllTimelines()
+        AppleDarwinNotifier.postStateDidChange()
 
         do {
             let res = try await runAuthedIntentCall(
@@ -825,6 +826,7 @@ struct ToggleFocusTimerIntent: AppIntent {
         }
         await syncFocusLiveActivities(updated)
         WidgetCenter.shared.reloadAllTimelines()
+        AppleDarwinNotifier.postStateDidChange()
         #if !targetEnvironment(macCatalyst)
         ControlCenter.shared.reloadControls(ofKind: "com.meeker.control.focustimer")
         #endif
@@ -906,6 +908,7 @@ struct SetFocusRunningControlIntent: SetValueIntent {
     func perform() async throws -> some IntentResult {
         _ = SharedStore.shared.setFocusTimerRunning(value)
         WidgetCenter.shared.reloadAllTimelines()
+        AppleDarwinNotifier.postStateDidChange()
         #if !targetEnvironment(macCatalyst)
         ControlCenter.shared.reloadControls(ofKind: "com.meeker.control.focustimer")
         #endif
