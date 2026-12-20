@@ -73,4 +73,31 @@ struct AppleDeviceIntelligenceTests {
             }
         }
     }
+
+    @Test func actionableNotificationCommandsValidateIdentifiersAndItemIDs() {
+        #expect(
+            AppleNotificationQuickAction.backgroundCommand(
+                actionIdentifier: AppleNotificationQuickAction.extendFocus5m.rawValue,
+                itemId: nil
+            ) == .extendFocus(minutes: 5)
+        )
+        #expect(
+            AppleNotificationQuickAction.backgroundCommand(
+                actionIdentifier: AppleNotificationQuickAction.completeTask.rawValue,
+                itemId: "act_7"
+            ) == .completeTask(itemId: "act_7")
+        )
+        #expect(
+            AppleNotificationQuickAction.backgroundCommand(
+                actionIdentifier: AppleNotificationQuickAction.snoozeTaskTomorrow.rawValue,
+                itemId: "act_8"
+            ) == .snoozeTask(itemId: "act_8")
+        )
+        #expect(
+            AppleNotificationQuickAction.backgroundCommand(
+                actionIdentifier: AppleNotificationQuickAction.completeTask.rawValue,
+                itemId: "   "
+            ) == nil
+        )
+    }
 }

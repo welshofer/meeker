@@ -175,3 +175,52 @@ public enum AppleHapticSignature: String, CaseIterable, Sendable, Equatable {
         }
     }
 }
+
+/// Interactive `UNNotificationAction` identifiers handled from iPhone Lock Screen,
+/// Apple Watch wrist alerts, iPad, and macOS Notification Center.
+public enum AppleNotificationQuickAction: String, CaseIterable, Sendable, Equatable {
+    public static let taskReminderCategory = "MEEKER_TASK_REMINDER"
+
+    case extendFocus5m = "MEEKER_FOCUS_EXTEND_5M"
+    case completeTask = "MEEKER_TASK_COMPLETE"
+    case snoozeTaskTomorrow = "MEEKER_TASK_SNOOZE_TOMORROW"
+
+    public var title: String {
+        switch self {
+        case .extendFocus5m: "Add 5 min"
+        case .completeTask: "Mark Complete"
+        case .snoozeTaskTomorrow: "Snooze Tomorrow"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .extendFocus5m: "plus.circle"
+        case .completeTask: "checkmark.circle"
+        case .snoozeTaskTomorrow: "clock.arrow.circlepath"
+        }
+    }
+
+    public enum BackgroundCommand: Equatable, Sendable {
+        case extendFocus(minutes: Int)
+        case completeTask(itemId: String)
+        case snoozeTask(itemId: String)
+    }
+
+    public static func backgroundCommand(
+        actionIdentifier: String,
+        itemId: String?
+    ) -> BackgroundCommand? {
+        guard let action = AppleNotificationQuickAction(rawValue: actionIdentifier) else { return nil }
+        switch action {
+        case .extendFocus5m:
+            return .extendFocus(minutes: 5)
+        case .completeTask:
+            guard let id = itemId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return nil }
+            return .completeTask(itemId: id)
+        case .snoozeTaskTomorrow:
+            guard let id = itemId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return nil }
+            return .snoozeTask(itemId: id)
+        }
+    }
+}

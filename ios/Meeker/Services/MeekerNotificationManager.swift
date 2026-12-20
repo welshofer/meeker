@@ -2,6 +2,7 @@ import Foundation
 import MeekerCore
 import UIKit
 @preconcurrency import UserNotifications
+import WidgetKit
 
 /// Optional local notification manager for long-running Meeker jobs:
 /// White Papers, Research Briefs, Infographics, Video Overviews, and Full White Paper Audio narrations.
@@ -60,11 +61,40 @@ final class MeekerNotificationManager: NSObject {
             hiddenPreviewsBodyPlaceholder: "Morning brief",
             options: []
         )
+        let focusActions = [
+            UNNotificationAction(
+                identifier: AppleNotificationQuickAction.extendFocus5m.rawValue,
+                title: AppleNotificationQuickAction.extendFocus5m.title,
+                options: [],
+                icon: UNNotificationActionIcon(systemImageName: AppleNotificationQuickAction.extendFocus5m.symbol)
+            )
+        ]
         let focusCategory = UNNotificationCategory(
-            identifier: FocusFinishAlert.category, actions: [], intentIdentifiers: [],
+            identifier: FocusFinishAlert.category, actions: focusActions, intentIdentifiers: [],
             hiddenPreviewsBodyPlaceholder: "Focus timer", options: []
         )
-        center.setNotificationCategories([videoCategory, briefingCategory, focusCategory])
+        let taskActions = [
+            UNNotificationAction(
+                identifier: AppleNotificationQuickAction.completeTask.rawValue,
+                title: AppleNotificationQuickAction.completeTask.title,
+                options: [],
+                icon: UNNotificationActionIcon(systemImageName: AppleNotificationQuickAction.completeTask.symbol)
+            ),
+            UNNotificationAction(
+                identifier: AppleNotificationQuickAction.snoozeTaskTomorrow.rawValue,
+                title: AppleNotificationQuickAction.snoozeTaskTomorrow.title,
+                options: [],
+                icon: UNNotificationActionIcon(systemImageName: AppleNotificationQuickAction.snoozeTaskTomorrow.symbol)
+            )
+        ]
+        let taskCategory = UNNotificationCategory(
+            identifier: AppleNotificationQuickAction.taskReminderCategory,
+            actions: taskActions,
+            intentIdentifiers: [],
+            hiddenPreviewsBodyPlaceholder: "Meeker task",
+            options: []
+        )
+        center.setNotificationCategories([videoCategory, briefingCategory, focusCategory, taskCategory])
     }
 
     func registerForRemoteNotificationsIfAuthorized() async {
@@ -411,6 +441,23 @@ extension MeekerNotificationManager: UNUserNotificationCenterDelegate {
     ) {
         let content = response.notification.request.content
         let action = response.actionIdentifier
+        let itemId = content.userInfo["itemId"] as? String
+        if let command = AppleNotificationQuickAction.backgroundCommand(actionIdentifier: action, itemId: itemId) {
+            Task.detached(priority: .userInitiated) {
+                switch command {
+                case .extendFocus(let minutes):
+                    _ = SharedStore.shared.extendActiveFocusTimer(minutes: minutes)
+                case .completeTask(let id):
+                    _ = SharedStore.shared.toggleTaskCompletion(itemId: id)
+                case .snoozeTask(let id):
+                    _ = SharedStore.shared.snoozeTask(itemId: id)
+                }
+                WidgetCenter.shared.reloadAllTimelines()
+                AppleDarwinNotifier.postStateDidChange()
+                await MainActor.run { completionHandler() }
+            }
+            return
+        }
         let url = BriefingAction.destination(
             category: content.categoryIdentifier,
             action: action == UNNotificationDefaultActionIdentifier ? nil : action,
