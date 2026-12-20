@@ -140,10 +140,11 @@ private struct CapturePanel: View {
 
     private var bars: some View {
         let heights = [6.0, 12, 18, 10, 15, 8, 4]
+        let safeLevel = CapturePhase.clampedAudioLevel(state.audioLevel, suspended: phase.suspended)
         return HStack(spacing: 2) {
             ForEach(heights.indices, id: \.self) { index in
                 Capsule().fill(accent.gradient)
-                    .frame(width: 2, height: 3 + heights[index] * state.audioLevel)
+                    .frame(width: 2, height: 3 + heights[index] * safeLevel)
             }
         }
         .frame(height: 21)

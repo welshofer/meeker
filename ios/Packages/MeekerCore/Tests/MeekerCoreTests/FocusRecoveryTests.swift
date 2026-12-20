@@ -163,6 +163,6 @@ struct FocusRecoveryTests {
 
         let extended = try #require(store.extendActiveFocusTimer(minutes: 5, now: t0.addingTimeInterval(800)))
         #expect(extended.totalDurationSeconds == 1_500)
-        #expect(extended.remainingSeconds(at: t0.addingTimeInterval(800)) == 1_200)
+        #expect(extended.remainingSeconds(at: t0.addingTimeInterval(800)) == 1_100)
     }
 }

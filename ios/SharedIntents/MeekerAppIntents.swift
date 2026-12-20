@@ -6,6 +6,11 @@ import Foundation
 import MeekerCore
 import WidgetKit
 
+private func notifyWidgetsAndApp() {
+    WidgetCenter.shared.reloadAllTimelines()
+    AppleDarwinNotifier.postStateDidChange()
+}
+
 private func syncFocusLiveActivities(_ session: FocusSessionState?) async {
     #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
     let state = session.map(FocusActivityState.init)
@@ -105,8 +110,7 @@ struct ToggleTaskCompletionIntent: AppIntent {
         }
         guard enqueued, let updated = toggledItem, let mut = queuedMut else { return .result() }
         let completed = updated.status == .completed
-        WidgetCenter.shared.reloadAllTimelines()
-        AppleDarwinNotifier.postStateDidChange()
+        notifyWidgetsAndApp()
 
         do {
             let res = try await runAuthedIntentCall(
@@ -165,7 +169,7 @@ struct ApproveActionIntent: AppIntent {
                         persisted.actionItems[idx] = serverItem
                     }
                 }
-                WidgetCenter.shared.reloadAllTimelines()
+                notifyWidgetsAndApp()
                 return .result()
             }
         } catch is CancellationError {
@@ -192,7 +196,7 @@ struct ApproveActionIntent: AppIntent {
                         persisted.actionItems[idx].updatedAt = DateFormatting.isoString()
                     }
                 }
-                WidgetCenter.shared.reloadAllTimelines()
+                notifyWidgetsAndApp()
                 return .result()
             } catch is CancellationError {
                 return .result()
@@ -222,7 +226,7 @@ struct ApproveActionIntent: AppIntent {
                 into: persisted.pendingMutations
             )
         }
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
         return .result()
     }
 }
@@ -256,7 +260,7 @@ struct DismissActionIntent: AppIntent {
             state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             state.lastLocalMutationAtISO = nowISO
         }
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
         guard enqueued else { return .result() }
 
         do {
@@ -319,7 +323,7 @@ struct SnoozeTaskIntent: AppIntent {
             state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             state.lastLocalMutationAtISO = nowISO
         }
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
         guard enqueued, let dueDate = updatedDueDate else { return .result() }
 
         do {
@@ -357,7 +361,7 @@ struct TogglePinActionIntent: AppIntent {
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
 
         let updated = SharedStore.shared.togglePin(itemId: itemId)
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
         if let pinned = updated?.pinned {
             do {
                 _ = try await runAuthedIntentCall(
@@ -396,7 +400,7 @@ struct CycleAutonomyModeIntent: AppIntent {
             updatedPreferences = state.preferences
         }
         guard updated else { return .result() }
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
         let preferencesToSync = updatedPreferences
         _ = try? await runAuthedIntentCall(
             expectedAccountKey: accountKey,
@@ -416,7 +420,7 @@ struct CycleWidgetFilterIntent: AppIntent {
         SharedStore.shared.mutate { state in
             state.widgetFilter = state.widgetFilter == .all ? .today : .all
         }
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
         return .result()
     }
 }
@@ -486,7 +490,7 @@ struct CaptureThoughtIntent: AppIntent {
             guard mirrored != nil else {
                 return .result(dialog: "Saved in the cloud. Open Meeker to sync this device.")
             }
-            WidgetCenter.shared.reloadAllTimelines()
+            notifyWidgetsAndApp()
             return .result(dialog: IntentDialog(stringLiteral: cloud.spokenSummary))
         }
 
@@ -510,7 +514,7 @@ struct CaptureThoughtIntent: AppIntent {
         guard saved != nil else {
             return .result(dialog: "I couldn’t save that thought. Open Meeker and try again.")
         }
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
         let count = parsed.items.count
         let reply = count == 0
             ? "Saved your thought to Meeker."
@@ -627,7 +631,7 @@ struct QuickAddTaskIntent: AppIntent {
         guard let saved else {
             return .result(dialog: "I couldn’t save that task. Open Meeker and try again.")
         }
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
 
         let accountKey = AccountSession.key(for: saved.cloudSettings)
         if let serverItem = try? await runAuthedIntentCall(
@@ -685,7 +689,7 @@ struct MeekerFocusFilterIntent: SetFocusFilterIntent {
             quietNotifications: quietNotifications
         )
         AppleFocusFilterConfig.save(config)
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
         return .result()
     }
 }
@@ -809,7 +813,7 @@ struct StartFocusTimerIntent: AppIntent {
         guard let session = SharedStore.shared.startFocusTimer(itemId: task?.id, minutes: minutes) else {
             return .result(dialog: "You don’t have an open task ready to focus on in Meeker.")
         }
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
         return .result(dialog: IntentDialog(stringLiteral: "Started a \(session.totalDurationSeconds / 60)-minute focus sprint on \"\(session.itemTitle)\"."))
     }
 }
@@ -825,8 +829,7 @@ struct ToggleFocusTimerIntent: AppIntent {
             return .result(dialog: "There’s no active Meeker Focus timer right now.")
         }
         await syncFocusLiveActivities(updated)
-        WidgetCenter.shared.reloadAllTimelines()
-        AppleDarwinNotifier.postStateDidChange()
+        notifyWidgetsAndApp()
         #if !targetEnvironment(macCatalyst)
         ControlCenter.shared.reloadControls(ofKind: "com.meeker.control.focustimer")
         #endif
@@ -850,7 +853,7 @@ struct ExtendFocusTimerIntent: AppIntent {
             return .result(dialog: "There’s no active Meeker Focus timer to extend.")
         }
         await syncFocusLiveActivities(updated)
-        WidgetCenter.shared.reloadAllTimelines()
+        notifyWidgetsAndApp()
         return .result(dialog: IntentDialog(stringLiteral: "Added \(minutes) minutes to your Meeker Focus timer."))
     }
 }
@@ -907,8 +910,7 @@ struct SetFocusRunningControlIntent: SetValueIntent {
 
     func perform() async throws -> some IntentResult {
         _ = SharedStore.shared.setFocusTimerRunning(value)
-        WidgetCenter.shared.reloadAllTimelines()
-        AppleDarwinNotifier.postStateDidChange()
+        notifyWidgetsAndApp()
         #if !targetEnvironment(macCatalyst)
         ControlCenter.shared.reloadControls(ofKind: "com.meeker.control.focustimer")
         #endif
