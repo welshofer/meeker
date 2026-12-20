@@ -100,4 +100,16 @@ struct AppleDeviceIntelligenceTests {
             ) == nil
         )
     }
+
+    @Test func nowPlayingPolicyClampsRatesAndGatesInterruptionAutoResume() {
+        #expect(AppleNowPlayingPolicy.clampedRate(1.5) == 1.5)
+        #expect(AppleNowPlayingPolicy.clampedRate(.nan) == 1.0)
+        #expect(AppleNowPlayingPolicy.clampedRate(-2.0) == 1.0)
+        #expect(AppleNowPlayingPolicy.clampedRate(5.0) == 2.0)
+        #expect(AppleNowPlayingPolicy.clampedRate(0.1) == 0.5)
+
+        #expect(AppleNowPlayingPolicy.shouldAutoResumeAfterInterruption(pausedByInterruption: true, systemSuggestsResume: true))
+        #expect(!AppleNowPlayingPolicy.shouldAutoResumeAfterInterruption(pausedByInterruption: false, systemSuggestsResume: true))
+        #expect(!AppleNowPlayingPolicy.shouldAutoResumeAfterInterruption(pausedByInterruption: true, systemSuggestsResume: false))
+    }
 }

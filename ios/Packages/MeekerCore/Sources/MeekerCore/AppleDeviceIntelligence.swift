@@ -224,3 +224,20 @@ public enum AppleNotificationQuickAction: String, CaseIterable, Sendable, Equata
         }
     }
 }
+
+/// Pure policy helpers for Apple `MPNowPlayingInfoCenter`, Mac Media Keys, and AirPods interruption recovery.
+public enum AppleNowPlayingPolicy {
+    public static let supportedRates: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+
+    public static func clampedRate(_ requested: Float) -> Float {
+        guard requested.isFinite, requested > 0 else { return 1.0 }
+        return min(2.0, max(0.5, requested))
+    }
+
+    public static func shouldAutoResumeAfterInterruption(
+        pausedByInterruption: Bool,
+        systemSuggestsResume: Bool
+    ) -> Bool {
+        pausedByInterruption && systemSuggestsResume
+    }
+}

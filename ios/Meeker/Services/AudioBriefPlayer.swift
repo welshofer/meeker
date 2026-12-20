@@ -220,6 +220,16 @@ final class AudioBriefPlayer: NSObject {
         seek(to: player.currentTime + delta)
     }
 
+    func setPlaybackRate(_ rate: Float) {
+        let clamped = AppleNowPlayingPolicy.clampedRate(rate)
+        playbackRate = clamped
+        if let player = avPlayer {
+            player.enableRate = true
+            player.rate = clamped
+            updateNowPlaying()
+        }
+    }
+
     func cyclePlaybackRate() {
         let rates: [Float] = [1.0, 1.25, 1.5, 2.0]
         let nextIndex = ((rates.firstIndex(where: { abs($0 - playbackRate) < 0.05 }) ?? 0) + 1) % rates.count
@@ -724,6 +734,7 @@ extension AudioBriefPlayer: AVSpeechSynthesizerDelegate {
 private final class ReportControls: NSObject, AVAudioPlayerDelegate {
     nonisolated let sessionID = UUID()
     private var cleanup: [() -> Void] = []
+    private var pausedByInterruption = false
     private let artwork = MPMediaItemArtwork(
         boundsSize: CGSize(width: 640, height: 640), requestHandler: ReportControls.cover
     )
@@ -751,15 +762,52 @@ private final class ReportControls: NSObject, AVAudioPlayerDelegate {
                   seconds.isFinite else { return nil }
             return .seek(seconds)
         }
+        let rateCmd = commands.changePlaybackRateCommand
+        let oldRates = rateCmd.supportedPlaybackRates
+        let oldRateEnabled = rateCmd.isEnabled
+        rateCmd.supportedPlaybackRates = AppleNowPlayingPolicy.supportedRates.map(NSNumber.init)
+        let rateToken = rateCmd.addTarget { [id = sessionID] event in
+            guard let rate = (event as? MPChangePlaybackRateCommandEvent)?.playbackRate else { return .commandFailed }
+            Task { @MainActor in
+                let owner = AudioBriefPlayer.shared
+                guard owner.reportPlayback?.sessionID == id else { return }
+                owner.setPlaybackRate(rate)
+            }
+            return .success
+        }
+        rateCmd.isEnabled = true
+        cleanup.append {
+            rateCmd.removeTarget(rateToken)
+            rateCmd.supportedPlaybackRates = oldRates
+            rateCmd.isEnabled = oldRateEnabled
+        }
 
         let id = sessionID
         let session = AVAudioSession.sharedInstance()
         let center = NotificationCenter.default
         let interrupt = center.addObserver(forName: AVAudioSession.interruptionNotification,
-                                           object: session, queue: .main) { note in
+                                           object: session, queue: .main) { [weak self] note in
             guard let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  AVAudioSession.InterruptionType(rawValue: value) == .began else { return }
-            Self.send(.pause, from: id)
+                  let type = AVAudioSession.InterruptionType(rawValue: value) else { return }
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch type {
+                case .began:
+                    self.pausedByInterruption = AudioBriefPlayer.shared.isPlaying
+                    Self.send(.pause, from: id)
+                case .ended:
+                    let resume = AppleNowPlayingPolicy.shouldAutoResumeAfterInterruption(
+                        pausedByInterruption: self.pausedByInterruption,
+                        systemSuggestsResume: shouldResume
+                    )
+                    self.pausedByInterruption = false
+                    if resume { Self.send(.play, from: id) }
+                @unknown default:
+                    break
+                }
+            }
         }
         let disconnect = center.addObserver(forName: AVAudioSession.routeChangeNotification,
                                             object: session, queue: .main) { note in
@@ -798,20 +846,27 @@ private final class ReportControls: NSObject, AVAudioPlayerDelegate {
     }
 
     func publish(_ state: ReportPlayback) {
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = [
             MPMediaItemPropertyTitle: ReportPlayback.title,
+            MPMediaItemPropertyArtist: "Meeker",
             MPMediaItemPropertyArtwork: artwork,
             MPMediaItemPropertyPlaybackDuration: state.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: state.elapsed,
-            MPNowPlayingInfoPropertyPlaybackRate: state.rate,
+            MPNowPlayingInfoPropertyPlaybackRate: state.playing ? state.rate : 0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue
         ]
+        center.playbackState = state.playing ? .playing : .paused
     }
 
     func remove() {
+        pausedByInterruption = false
         for action in cleanup.reversed() { action() }
         cleanup.removeAll()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = nil
+        center.playbackState = .stopped
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
