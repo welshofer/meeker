@@ -59,3 +59,46 @@ public enum AppleEventKitLinks {
         return defaultTimedEventAlertOffsetSeconds
     }
 }
+
+public struct AppleCalendarCandidate: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let sourceTitle: String
+    public let isWritable: Bool
+    public let isDefault: Bool
+    public let colorHex: String?
+
+    public init(
+        id: String,
+        title: String,
+        sourceTitle: String = "",
+        isWritable: Bool,
+        isDefault: Bool = false,
+        colorHex: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.sourceTitle = sourceTitle
+        self.isWritable = isWritable
+        self.isDefault = isDefault
+        self.colorHex = colorHex
+    }
+}
+
+public enum AppleCalendarSelection {
+    /// Resolves the best writable Apple Calendar: preferred ID (if writable) → default calendar (if writable) → first writable calendar.
+    public static func selectWritableCalendar(
+        from candidates: [AppleCalendarCandidate],
+        preferredId: String? = nil
+    ) -> AppleCalendarCandidate? {
+        let writable = candidates.filter(\.isWritable)
+        if let preferredId, !preferredId.isEmpty,
+           let match = writable.first(where: { $0.id == preferredId }) {
+            return match
+        }
+        if let def = writable.first(where: \.isDefault) {
+            return def
+        }
+        return writable.first
+    }
+}

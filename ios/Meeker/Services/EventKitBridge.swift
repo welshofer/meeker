@@ -16,6 +16,7 @@ private struct UncheckedSendableBox<Value>: @unchecked Sendable {
 /// `@MainActor` during cold launch or tab transitions.
 final class EventKitBridge: @unchecked Sendable {
     static let shared = EventKitBridge()
+    static let preferredCalendarKey = "meeker.apple.preferredEventCalendarId"
 
     private let queue = DispatchQueue(label: "com.meeker.eventkit", qos: .userInitiated)
     private var _store: EKEventStore?
@@ -91,10 +92,14 @@ final class EventKitBridge: @unchecked Sendable {
 
     // MARK: - Apple Calendar Sync & Snapshots
 
-    func createOrUpdateCalendarEvent(for item: ActionItem) async throws -> String {
+    func createOrUpdateCalendarEvent(
+        for item: ActionItem,
+        preferredCalendarId: String? = nil
+    ) async throws -> String {
         guard await ensureCalendarAccess() else {
             throw NSError(domain: "MeekerEventKit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Calendar permission not granted."])
         }
+        let targetCalId = preferredCalendarId ?? UserDefaults.standard.string(forKey: Self.preferredCalendarKey)
         return try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
@@ -102,9 +107,20 @@ final class EventKitBridge: @unchecked Sendable {
                     let event: EKEvent
                     if let existingId = item.appleEventId, let found = store.event(withIdentifier: existingId) {
                         event = found
+                        if event.calendar?.allowsContentModifications != true,
+                           let fallback = self.resolveWritableEventCalendarOnQueue(store: store, preferredId: targetCalId) {
+                            event.calendar = fallback
+                        }
                     } else {
                         event = EKEvent(eventStore: store)
-                        event.calendar = store.defaultCalendarForNewEvents
+                        guard let writable = self.resolveWritableEventCalendarOnQueue(store: store, preferredId: targetCalId) else {
+                            throw NSError(
+                                domain: "MeekerEventKit",
+                                code: 2,
+                                userInfo: [NSLocalizedDescriptionKey: "No writable Apple Calendar is available on this device."]
+                            )
+                        }
+                        event.calendar = writable
                     }
 
                     event.title = item.title
@@ -1186,6 +1202,28 @@ final class EventKitBridge: @unchecked Sendable {
         case "low": return .low
         default: return .normal
         }
+    }
+
+    private func resolveWritableEventCalendarOnQueue(
+        store: EKEventStore,
+        preferredId: String?
+    ) -> EKCalendar? {
+        let defaultId = store.defaultCalendarForNewEvents?.calendarIdentifier
+        let calendars = store.calendars(for: .event)
+        let candidates = calendars.map { cal in
+            AppleCalendarCandidate(
+                id: cal.calendarIdentifier,
+                title: cal.title,
+                sourceTitle: cal.source?.title ?? "",
+                isWritable: cal.allowsContentModifications,
+                isDefault: cal.calendarIdentifier == defaultId,
+                colorHex: Self.hexString(from: cal.cgColor)
+            )
+        }
+        guard let selected = AppleCalendarSelection.selectWritableCalendar(from: candidates, preferredId: preferredId) else {
+            return nil
+        }
+        return calendars.first { $0.calendarIdentifier == selected.id }
     }
 
     private static func applyRecurrence(_ rule: RecurrenceRule?, to item: EKCalendarItem) {

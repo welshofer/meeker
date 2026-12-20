@@ -26,4 +26,14 @@ struct AppleEventKitTests {
         #expect(AppleEventKitLinks.defaultAlertOffset(isAllDay: false, existingAlarmCount: 1) == nil)
         #expect(AppleEventKitLinks.defaultAlertOffset(isAllDay: true, existingAlarmCount: 0) == nil)
     }
+
+    @Test func calendarSelectionSkipsReadOnlyDefaultsAndPrefersWritableMatch() {
+        let holidays = AppleCalendarCandidate(id: "hol", title: "US Holidays", isWritable: false, isDefault: true)
+        let work = AppleCalendarCandidate(id: "work", title: "Work", isWritable: true, isDefault: false)
+        let home = AppleCalendarCandidate(id: "home", title: "Home", isWritable: true, isDefault: false)
+
+        #expect(AppleCalendarSelection.selectWritableCalendar(from: [holidays, work, home], preferredId: "hol")?.id == "work")
+        #expect(AppleCalendarSelection.selectWritableCalendar(from: [holidays, work, home], preferredId: "home")?.id == "home")
+        #expect(AppleCalendarSelection.selectWritableCalendar(from: [holidays]) == nil)
+    }
 }
