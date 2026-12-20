@@ -27,13 +27,26 @@ final class LiveActivityManager {
         clock = MeetingActivityClock()
         let attrs = MeekerCaptureAttributes(sessionId: sessionId, startedAt: Date())
         var state = MeekerCaptureAttributes.ContentState(transcriptPreview: "")
-        state.phase = meeting ? .meeting : .listening
+        let initialPhase: CapturePhase = meeting ? .meeting : .listening
+        state.phase = initialPhase
         if let activity = try? Activity.request(
             attributes: attrs,
-            content: ActivityContent(state: state, staleDate: nil),
+            content: ActivityContent(state: state, staleDate: initialPhase.staleDate()),
             pushType: nil
         ) {
             currentActivityId = activity.id
+        }
+    }
+
+    /// Ends any orphaned capture Live Activities left behind after a prior process termination.
+    func reconcileOrphanedActivities() {
+        let activeId = currentActivityId
+        Task.detached(priority: .utility) {
+            for activity in Activity<MeekerCaptureAttributes>.activities where activity.id != activeId {
+                var cleanState = activity.content.state
+                cleanState.transcriptPreview = ""
+                await activity.end(ActivityContent(state: cleanState, staleDate: nil), dismissalPolicy: .immediate)
+            }
         }
     }
 
@@ -57,7 +70,7 @@ final class LiveActivityManager {
             wordCount: preview.words,
             detectedActionsCount: detectedActions,
             isAnalyzing: isAnalyzing,
-            audioLevel: phase.suspended ? 0 : min(1, max(0.05, audioLevel)),
+            audioLevel: CapturePhase.clampedAudioLevel(audioLevel, suspended: phase.suspended),
             statusPhase: phase.title
         )
         state.phase = phase
@@ -83,7 +96,8 @@ final class LiveActivityManager {
             await previous?.value
             guard !Task.isCancelled,
                   let activity = Activity<MeekerCaptureAttributes>.activities.first(where: { $0.id == id }) else { return }
-            await activity.update(ActivityContent(state: state, staleDate: nil))
+            let staleDate = state.displayPhase.staleDate()
+            await activity.update(ActivityContent(state: state, staleDate: staleDate))
         }
     }
 
@@ -105,6 +119,7 @@ final class LiveActivityManager {
     }
     #else
     func start(sessionId: String, meeting: Bool = false) {}
+    func reconcileOrphanedActivities() {}
     func update(transcript: String, detectedActions: Int, isAnalyzing: Bool, audioLevel: Double,
                 meetingSeconds: Int? = nil, paused: Bool = false, interrupted: Bool = false) {}
     func clearPreview() {}

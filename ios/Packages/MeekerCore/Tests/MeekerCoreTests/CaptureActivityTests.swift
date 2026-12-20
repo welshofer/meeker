@@ -59,4 +59,16 @@ struct CaptureActivityTests {
         #expect(!MeetingActivityClock.shouldResume(wasPaused: true, systemAllows: false))
         #expect(MeetingActivityClock.shouldResume(wasPaused: false, systemAllows: true))
     }
+
+    @Test func captureStaleDateAndClampedAudioGuardNonFiniteInputs() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(CapturePhase.listening.staleDate(at: now) == now.addingTimeInterval(120))
+        #expect(CapturePhase.paused.staleDate(at: now) == now.addingTimeInterval(1_800))
+
+        #expect(CapturePhase.clampedAudioLevel(.nan, suspended: false) == 0)
+        #expect(CapturePhase.clampedAudioLevel(.infinity, suspended: false) == 0)
+        #expect(CapturePhase.clampedAudioLevel(-5.0, suspended: false) == 0.05)
+        #expect(CapturePhase.clampedAudioLevel(4.2, suspended: false) == 1.0)
+        #expect(CapturePhase.clampedAudioLevel(0.8, suspended: true) == 0)
+    }
 }

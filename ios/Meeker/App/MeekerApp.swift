@@ -412,6 +412,7 @@ struct MeekerApp: App {
                 MeekerQuickActionRouter.shared.bind { url in
                     model.handleDeepLink(url)
                 }
+                LiveActivityManager.shared.reconcileOrphanedActivities()
                 await MeekerNotificationManager.shared.registerForRemoteNotificationsIfAuthorized()
                 model.syncMorningBriefingLocally()
                 #if DEBUG

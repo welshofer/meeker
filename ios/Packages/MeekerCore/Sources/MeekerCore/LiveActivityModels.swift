@@ -61,6 +61,18 @@ public enum CapturePhase: String, Codable, Sendable, CaseIterable {
         }
         return (words.count, remaining < 0 ? "…" + text : text)
     }
+
+    /// Rolling staleness horizon so SpringBoard / Dynamic Island never freezes indefinitely
+    /// on "Listening…" if iOS terminates the process mid-recording.
+    public func staleDate(at now: Date = .now) -> Date {
+        now.addingTimeInterval(suspended ? 1_800 : 120)
+    }
+
+    /// Guards CoreGraphics Dynamic Island bar geometry against NaN / Infinite audio RMS samples.
+    public static func clampedAudioLevel(_ level: Double, suspended: Bool) -> Double {
+        guard !suspended, level.isFinite else { return 0 }
+        return min(1.0, max(0.05, level))
+    }
 }
 
 /// The system renders the timer between updates. Move the anchor only when
