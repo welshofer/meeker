@@ -124,6 +124,19 @@ struct MemoryView: View {
             .scrollContentBackground(.hidden)
             .background(MeekerTheme.canvas)
             .scrollDismissesKeyboard(.interactively)
+            .accessibilityRotor("Waiting Items") {
+                let visible = filtering ? results : model.sessions
+                let counts = Dictionary(uniqueKeysWithValues: visible.map { ($0.id, waiting.count(for: $0)) })
+                ForEach(AppleAccessibilityRotorBuilder.waitingSessionEntries(sessions: visible, waitingCounts: counts)) { entry in
+                    AccessibilityRotorEntry(entry.label, id: entry.id)
+                }
+            }
+            .accessibilityRotor("Imported Sources") {
+                let visible = filtering ? results : model.sessions
+                ForEach(AppleAccessibilityRotorBuilder.importedSourceEntries(sessions: visible)) { entry in
+                    AccessibilityRotorEntry(entry.label, id: entry.id)
+                }
+            }
             .navigationTitle("Memory")
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: MemoryRoute.self) { route in
@@ -226,6 +239,7 @@ struct MemoryView: View {
                 }
             }
             .accessibilityIdentifier("memory.session")
+            .id(session.id)
             .listRowBackground(Color.clear)
         }
     }

@@ -167,4 +167,33 @@ struct AppleDeviceIntelligenceTests {
         let excluded = try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
         #expect(excluded == true)
     }
+
+    @Test func accessibilityRotorBuilderEmitsWaitingImportedAndProposalEntries() {
+        let s1 = MeekerSession(id: "sess_1", title: "Weekly Sync", rawText: "Review metrics")
+        let s2 = MeekerSession(id: "src_pdf_9", title: "Board Deck", rawText: "Q4 numbers")
+        let s3 = MeekerSession(id: "sess_3", title: "Quiet Note", rawText: "No waiting items")
+
+        let waiting = AppleAccessibilityRotorBuilder.waitingSessionEntries(
+            sessions: [s1, s2, s3],
+            waitingCounts: ["sess_1": 2, "src_pdf_9": 1]
+        )
+        #expect(waiting == [
+            .init(id: "sess_1", label: "Weekly Sync, 2 waiting"),
+            .init(id: "src_pdf_9", label: "Board Deck, 1 waiting")
+        ])
+
+        let imported = AppleAccessibilityRotorBuilder.importedSourceEntries(sessions: [s1, s2, s3])
+        #expect(imported == [.init(id: "src_pdf_9", label: "Board Deck")])
+
+        let items = [
+            ActionItem(id: "a1", kind: .task, title: "Send deck", status: .pending),
+            ActionItem(id: "a2", kind: .calendarEvent, title: "Board Call", status: .created),
+            ActionItem(id: "a3", kind: .task, title: "Ignored", status: .dismissed)
+        ]
+        let proposals = AppleAccessibilityRotorBuilder.actionProposalEntries(items: items)
+        #expect(proposals == [
+            .init(id: "a1", label: "Task: Send deck"),
+            .init(id: "a2", label: "Event: Board Call")
+        ])
+    }
 }

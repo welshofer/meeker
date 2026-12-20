@@ -624,6 +624,12 @@ struct CaptureView: View {
                 .padding(.horizontal, 16).padding(.vertical, 14)
             }
             .scrollDismissesKeyboard(.interactively)
+            .accessibilityRotor("Action Proposals") {
+                let allItems = exchanges.flatMap(\.items)
+                ForEach(AppleAccessibilityRotorBuilder.actionProposalEntries(items: allItems)) { entry in
+                    AccessibilityRotorEntry(entry.label, id: entry.id)
+                }
+            }
             .onChange(of: model.requestedCaptureItemID, initial: true) { _, id in
                 guard let id else { return }
                 proxy.scrollTo(id, anchor: .center)

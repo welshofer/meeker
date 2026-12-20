@@ -380,3 +380,47 @@ public enum AppleDataProtection {
         return succeeded
     }
 }
+
+/// Builds concise, deterministic entries for SwiftUI `.accessibilityRotor` custom VoiceOver rotors.
+public enum AppleAccessibilityRotorBuilder {
+    public struct Entry: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let label: String
+
+        public init(id: String, label: String) {
+            self.id = id
+            self.label = label
+        }
+    }
+
+    public static func waitingSessionEntries(
+        sessions: [MeekerSession],
+        waitingCounts: [String: Int]
+    ) -> [Entry] {
+        sessions.compactMap { session in
+            let count = waitingCounts[session.id] ?? 0
+            guard count > 0 else { return nil }
+            let cleanTitle = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = cleanTitle.isEmpty ? "Conversation" : cleanTitle
+            let suffix = count == 1 ? "1 waiting" : "\(count) waiting"
+            return Entry(id: session.id, label: "\(name), \(suffix)")
+        }
+    }
+
+    public static func importedSourceEntries(sessions: [MeekerSession]) -> [Entry] {
+        sessions.compactMap { session in
+            guard session.id.hasPrefix("src_") else { return nil }
+            let cleanTitle = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return Entry(id: session.id, label: cleanTitle.isEmpty ? "Imported source" : cleanTitle)
+        }
+    }
+
+    public static func actionProposalEntries(items: [ActionItem]) -> [Entry] {
+        items.compactMap { item in
+            guard item.status != .dismissed && item.status != .undone else { return nil }
+            let cleanTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanTitle.isEmpty else { return nil }
+            return Entry(id: item.id, label: "\(item.kind.displayName): \(cleanTitle)")
+        }
+    }
+}
