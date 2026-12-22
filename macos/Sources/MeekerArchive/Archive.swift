@@ -496,45 +496,209 @@ private actor ArchiveLoader {
 }
 
 /// Bounded, read-only LRU history of recently opened local Meeker JSON backups.
+/// Persists app-scoped read-only security-scoped bookmarks so `File > Open Recent`
+/// and Welcome recents remain readable across sandboxed relaunches, with a raw-path
+/// fallback when running unsandboxed (for example, CLI unit tests with synthetic paths).
 struct RecentBackupsStore {
     static let maxItems = 8
-    private static let key = "archive.recentBackupPaths"
-    private let defaults: UserDefaults
+    static let bookmarksKey = "archive.recentBackupBookmarks"
+    static let legacyPathsKey = "archive.recentBackupPaths"
 
-    init(defaults: UserDefaults = .standard) {
+    struct Entry: Codable, Equatable {
+        let bookmarkData: Data?
+        let path: String
+    }
+
+    private let defaults: UserDefaults
+    private let isSandboxed: Bool
+
+    init(
+        defaults: UserDefaults = .standard,
+        isSandboxed: Bool = ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+    ) {
         self.defaults = defaults
+        self.isSandboxed = isSandboxed
+    }
+
+    private static func isValidBackupURL(_ url: URL) -> Bool {
+        url.isFileURL
+            && ["", "localhost"].contains(url.host?.lowercased() ?? "")
+            && url.pathExtension.lowercased() == "json"
+            && !url.path.utf8.contains(0)
+    }
+
+    private static func canonicalPath(for url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    private func createBookmark(for url: URL) -> Data? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if let scopedData = try? url.bookmarkData(
+            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) {
+            return scopedData
+        }
+        guard !isSandboxed else { return nil }
+        return try? url.bookmarkData(
+            options: [],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+    }
+
+    private func resolveBookmark(_ data: Data) -> (url: URL, refreshedData: Data?)? {
+        var isStale = false
+        let resolved: URL
+        if let scopedURL = try? URL(
+            resolvingBookmarkData: data,
+            options: .withSecurityScope,
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) {
+            resolved = scopedURL
+        } else if !isSandboxed,
+                  let plainURL = try? URL(
+                      resolvingBookmarkData: data,
+                      options: [],
+                      relativeTo: nil,
+                      bookmarkDataIsStale: &isStale
+                  ) {
+            resolved = plainURL
+        } else {
+            return nil
+        }
+
+        // Keep `resolved` unmodified so its security-scope token remains attached.
+        let scoped = resolved.startAccessingSecurityScopedResource()
+        defer { if scoped { resolved.stopAccessingSecurityScopedResource() } }
+        guard Self.isValidBackupURL(resolved),
+              FileManager.default.fileExists(atPath: resolved.path) else {
+            return nil
+        }
+        if let values = try? resolved.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
+           values.isSymbolicLink == true || values.isRegularFile == false {
+            return nil
+        }
+        let refreshed = isStale ? createBookmark(for: resolved) : nil
+        return (resolved, refreshed)
+    }
+
+    private func decodeStoredEntries() -> (entries: [Entry], migratedLegacy: Bool) {
+        if let data = defaults.data(forKey: Self.bookmarksKey),
+           let decoded = try? JSONDecoder().decode([Entry].self, from: data) {
+            return (decoded, false)
+        }
+        if let legacy = defaults.stringArray(forKey: Self.legacyPathsKey), !legacy.isEmpty {
+            return (legacy.map { Entry(bookmarkData: nil, path: $0) }, true)
+        }
+        return ([], false)
+    }
+
+    private func persist(_ entries: [Entry]) {
+        if entries.isEmpty {
+            defaults.removeObject(forKey: Self.bookmarksKey)
+        } else if let encoded = try? JSONEncoder().encode(entries) {
+            defaults.set(encoded, forKey: Self.bookmarksKey)
+        }
+        defaults.removeObject(forKey: Self.legacyPathsKey)
+    }
+
+    private func resolveStoredEntries() -> (urls: [URL], entries: [Entry], mutated: Bool) {
+        let (stored, migratedLegacy) = decodeStoredEntries()
+        var mutated = migratedLegacy
+        var seen = Set<String>()
+        var urls: [URL] = []
+        var kept: [Entry] = []
+
+        for entry in stored {
+            if let data = entry.bookmarkData {
+                guard let resolved = resolveBookmark(data) else {
+                    mutated = true
+                    continue
+                }
+                let key = Self.canonicalPath(for: resolved.url)
+                guard seen.insert(key).inserted else {
+                    mutated = true
+                    continue
+                }
+                if resolved.refreshedData != nil {
+                    mutated = true
+                }
+                urls.append(resolved.url)
+                kept.append(Entry(bookmarkData: resolved.refreshedData ?? data, path: resolved.url.path))
+            } else {
+                guard !isSandboxed else {
+                    mutated = true
+                    continue
+                }
+                let url = URL(fileURLWithPath: entry.path).standardizedFileURL
+                guard Self.isValidBackupURL(url) else {
+                    mutated = true
+                    continue
+                }
+                let key = Self.canonicalPath(for: url)
+                guard seen.insert(key).inserted else {
+                    mutated = true
+                    continue
+                }
+                urls.append(url)
+                kept.append(Entry(bookmarkData: nil, path: url.path))
+            }
+            if urls.count >= Self.maxItems {
+                if stored.count > kept.count {
+                    mutated = true
+                }
+                break
+            }
+        }
+        return (urls, kept, mutated)
     }
 
     func load() -> [URL] {
-        let raw = defaults.stringArray(forKey: Self.key) ?? []
-        var seen = Set<String>()
-        var urls: [URL] = []
-        for path in raw {
-            let url = URL(fileURLWithPath: path).standardizedFileURL
-            guard url.pathExtension.lowercased() == "json",
-                  seen.insert(url.path).inserted else { continue }
-            urls.append(url)
-            if urls.count >= Self.maxItems { break }
+        let resolved = resolveStoredEntries()
+        if resolved.mutated {
+            persist(resolved.entries)
         }
-        return urls
+        return resolved.urls
+    }
+
+    func storedEntries() -> [Entry] {
+        decodeStoredEntries().entries
     }
 
     @discardableResult
     func record(_ url: URL) -> [URL] {
-        guard url.isFileURL, url.pathExtension.lowercased() == "json" else { return load() }
-        let normalized = url.standardizedFileURL
-        var updated = load().filter { $0.path != normalized.path }
-        updated.insert(normalized, at: 0)
-        if updated.count > Self.maxItems {
-            updated = Array(updated.prefix(Self.maxItems))
+        guard Self.isValidBackupURL(url) else { return load() }
+        let bookmarkData = createBookmark(for: url)
+        let existing = resolveStoredEntries()
+        if isSandboxed && bookmarkData == nil {
+            if existing.mutated {
+                persist(existing.entries)
+            }
+            return existing.urls
         }
-        defaults.set(updated.map(\.path), forKey: Self.key)
-        return updated
+
+        let targetKey = Self.canonicalPath(for: url)
+        var urls: [URL] = [url]
+        var entries: [Entry] = [Entry(bookmarkData: bookmarkData, path: url.standardizedFileURL.path)]
+
+        for (existingURL, existingEntry) in zip(existing.urls, existing.entries) {
+            guard Self.canonicalPath(for: existingURL) != targetKey else { continue }
+            urls.append(existingURL)
+            entries.append(existingEntry)
+            if urls.count >= Self.maxItems { break }
+        }
+        persist(entries)
+        return urls
     }
 
     @discardableResult
     func clear() -> [URL] {
-        defaults.removeObject(forKey: Self.key)
+        defaults.removeObject(forKey: Self.bookmarksKey)
+        defaults.removeObject(forKey: Self.legacyPathsKey)
         return []
     }
 }
@@ -659,11 +823,14 @@ final class ArchiveReader {
             case .success(let document):
                 self.narration.stop()
                 self.archive = document
-                self.currentURL = url.standardizedFileURL
+                self.currentURL = url
                 self.recentBackups = self.recentStore.record(url)
                 self.resetSearch()
             case .failure(let issue):
                 self.error = issue.localizedDescription
+                if let cocoa = issue as? CocoaError, cocoa.code == .fileReadNoSuchFile {
+                    self.recentBackups = self.recentStore.load()
+                }
             }
         }
     }

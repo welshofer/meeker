@@ -69,6 +69,8 @@ struct MeekerArchiveApp: App {
                 }
                 Button("Reveal in Finder") {
                     if let url = reader.currentURL {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
                 }

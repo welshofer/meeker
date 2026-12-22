@@ -461,21 +461,21 @@ struct ArchiveTests {
         let reader = ArchiveReader(defaults: defaults)
         #expect(reader.recentBackups.isEmpty)
         await reader.open(valid1).value
-        #expect(reader.currentURL == valid1.standardizedFileURL)
-        #expect(reader.recentBackups == [valid1.standardizedFileURL])
+        #expect(reader.currentURL?.resolvingSymlinksInPath() == valid1.resolvingSymlinksInPath())
+        #expect(reader.recentBackups.map { $0.resolvingSymlinksInPath() } == [valid1.resolvingSymlinksInPath()])
 
         await reader.open(invalid).value
-        #expect(reader.recentBackups == [valid1.standardizedFileURL])
+        #expect(reader.recentBackups.map { $0.resolvingSymlinksInPath() } == [valid1.resolvingSymlinksInPath()])
 
         await reader.open(valid2).value
-        #expect(reader.recentBackups == [valid2.standardizedFileURL, valid1.standardizedFileURL])
+        #expect(reader.recentBackups.map { $0.resolvingSymlinksInPath() } == [valid2.resolvingSymlinksInPath(), valid1.resolvingSymlinksInPath()])
 
         // Re-opening valid1 moves it to the top without duplicating.
         await reader.open(valid1).value
-        #expect(reader.recentBackups == [valid1.standardizedFileURL, valid2.standardizedFileURL])
+        #expect(reader.recentBackups.map { $0.resolvingSymlinksInPath() } == [valid1.resolvingSymlinksInPath(), valid2.resolvingSymlinksInPath()])
 
         // Store enforces maxItems cap and rejects non-JSON URLs.
-        let store = RecentBackupsStore(defaults: defaults)
+        let store = RecentBackupsStore(defaults: defaults, isSandboxed: false)
         _ = store.record(URL(fileURLWithPath: "/tmp/ignored.txt"))
         for i in 1...12 {
             _ = store.record(URL(fileURLWithPath: "/tmp/backup-\(i).json"))
@@ -487,6 +487,85 @@ struct ArchiveTests {
         #expect(reader.recentBackups.isEmpty)
         reader.close()
         #expect(reader.currentURL == nil)
+    }
+
+    @Test func archiveEntitlementsEnableAppScopedBookmarksReadOnlyWithoutNetwork() throws {
+        let testFile = URL(fileURLWithPath: #filePath)
+        // .../macos/Tests/MeekerArchiveTests/ArchiveTests.swift -> .../macos/Archive.entitlements
+        let entitlementsURL = testFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Archive.entitlements")
+        let data = try Data(contentsOf: entitlementsURL)
+        let plist = try #require(
+            PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+            "Failed to parse macos/Archive.entitlements"
+        )
+        #expect((plist["com.apple.security.app-sandbox"] as? Bool) == true)
+        #expect((plist["com.apple.security.files.user-selected.read-only"] as? Bool) == true)
+        #expect((plist["com.apple.security.files.bookmarks.app-scope"] as? Bool) == true)
+        #expect(plist["com.apple.security.network.client"] == nil)
+        #expect(plist["com.apple.security.files.user-selected.read-write"] == nil)
+    }
+
+    @Test func recentBackupsPersistSecurityScopedBookmarksAndPruneMissingOrNonJSONTargets() throws {
+        let suiteName = "recent-bookmarks-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeker-bookmarks-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let keepURL = dir.appendingPathComponent("keep.json")
+        let deleteLaterURL = dir.appendingPathComponent("ephemeral.json")
+        let renameToTxtURL = dir.appendingPathComponent("renamed.json")
+        let bytes = try MeekerBackupCodec.encode(
+            sessions: [MeekerSession(rawText: "Bookmark round-trip")],
+            actionItems: [],
+            preferences: .init()
+        )
+        try bytes.write(to: keepURL)
+        try bytes.write(to: deleteLaterURL)
+        try bytes.write(to: renameToTxtURL)
+
+        let store = RecentBackupsStore(defaults: defaults, isSandboxed: true)
+        _ = store.record(keepURL)
+        _ = store.record(deleteLaterURL)
+        _ = store.record(renameToTxtURL)
+
+        // All 3 real files must persist non-empty bookmark data (never raw-only paths in sandboxed mode).
+        let persisted = store.storedEntries()
+        #expect(persisted.count == 3)
+        #expect(persisted.allSatisfy { ($0.bookmarkData?.isEmpty == false) })
+
+        // Re-instantiating store simulates relaunch: resolves bookmark URLs readable by ArchiveFile.read.
+        let relaunched = RecentBackupsStore(defaults: defaults, isSandboxed: true)
+        let loadedBeforeMutation = relaunched.load()
+        #expect(loadedBeforeMutation.count == 3)
+        let resolvedKeep = try #require(loadedBeforeMutation.last)
+        #expect(try ArchiveFile.read(resolvedKeep) == bytes)
+
+        // Delete one target and rename another to .txt: load() must prune both cleanly and retain keep.json.
+        try FileManager.default.removeItem(at: deleteLaterURL)
+        let txtURL = dir.appendingPathComponent("renamed.txt")
+        try FileManager.default.moveItem(at: renameToTxtURL, to: txtURL)
+
+        let loadedAfterMutation = relaunched.load()
+        #expect(loadedAfterMutation.count == 1)
+        #expect(loadedAfterMutation[0].resolvingSymlinksInPath() == keepURL.resolvingSymlinksInPath())
+        #expect(relaunched.storedEntries().count == 1)
+
+        // Sandboxed mode must also prune un-bookmarked legacy raw path arrays.
+        let legacySuite = "recent-legacy-\(UUID().uuidString)"
+        let legacyDefaults = try #require(UserDefaults(suiteName: legacySuite))
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        legacyDefaults.set([keepURL.path], forKey: RecentBackupsStore.legacyPathsKey)
+        let sandboxedLegacy = RecentBackupsStore(defaults: legacyDefaults, isSandboxed: true)
+        #expect(sandboxedLegacy.load().isEmpty)
+        #expect(legacyDefaults.stringArray(forKey: RecentBackupsStore.legacyPathsKey) == nil)
     }
 
     @Test func markdownExportFormatsSummaryTranscriptAndActionChecklistWithoutLeakingDrafts() {
