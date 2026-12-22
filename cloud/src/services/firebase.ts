@@ -53,6 +53,8 @@ export interface AccountMergeResult {
   reportsMerged: number;
   assetsMerged: number;
   memoriesMerged: number;
+  meetingsMerged?: number;
+  shareLinksMigrated?: number;
 }
 
 export interface WhitePaperAssetStreamDescriptor {
@@ -1010,15 +1012,29 @@ export class InMemoryStore implements DataStore {
       reportsMerged: 0,
       assetsMerged: 0,
       memoriesMerged: 0,
+      meetingsMerged: 0,
+      shareLinksMigrated: 0,
     };
     if (!fromUserId || !toUserId || fromUserId === toUserId) return out;
 
+    const sessionVisualRefs: Array<{ sessionId: string; assetId: string }> = [];
+    const seenSessionVisualKeys = new Set<string>();
     for (const s of [...this.sessions.values()].filter(x => x.userId === fromUserId)) {
       const targetKey = this.sk(toUserId, s.id);
       const ex = this.sessions.get(targetKey);
+      let winning: SessionRecord = ex ?? { ...s, userId: toUserId };
       if (!ex || (s.updatedAt || "") > (ex.updatedAt || "")) {
-        this.sessions.set(targetKey, { ...s, userId: toUserId });
+        winning = { ...s, userId: toUserId };
+        this.sessions.set(targetKey, winning);
         out.sessionsMerged++;
+      }
+      const winningAssetIds = new Set((winning.visuals ?? []).map(v => v.assetId));
+      for (const v of s.visuals ?? []) {
+        if (!v.assetId || !winningAssetIds.has(v.assetId)) continue;
+        const dedupKey = `${s.id}::${v.assetId}`;
+        if (seenSessionVisualKeys.has(dedupKey)) continue;
+        seenSessionVisualKeys.add(dedupKey);
+        sessionVisualRefs.push({ sessionId: s.id, assetId: v.assetId });
       }
     }
     for (const a of [...this.actions.values()].filter(x => x.userId === fromUserId)) {
@@ -1038,12 +1054,27 @@ export class InMemoryStore implements DataStore {
         out.memoriesMerged++;
       }
     }
+    for (const mtg of [...this.meetings.values()].filter(x => x.userId === fromUserId)) {
+      const targetKey = this.sk(toUserId, mtg.id);
+      const ex = this.meetings.get(targetKey);
+      if (!ex || (mtg.updatedAt || "") > (ex.updatedAt || "")) {
+        this.meetings.set(targetKey, { ...mtg, userId: toUserId });
+        out.meetingsMerged = (out.meetingsMerged ?? 0) + 1;
+      }
+    }
+
+    const copiedReportIds = new Set<string>();
+    const targetReportShareTokens = new Map<string, string>();
     for (const r of [...this.reports.values()].filter(x => x.userId === fromUserId)) {
       const targetKey = this.sk(toUserId, r.id);
       const ex = this.reports.get(targetKey);
       if (!ex || (r.updatedAt || "") > (ex.updatedAt || "")) {
         this.reports.set(targetKey, { ...r, userId: toUserId });
+        copiedReportIds.add(r.id);
+        if (r.shareToken) targetReportShareTokens.set(r.id, r.shareToken);
         out.reportsMerged++;
+      } else if (ex.shareToken) {
+        targetReportShareTokens.set(r.id, ex.shareToken);
       }
       const prefix = `${fromUserId}::${r.id}::`;
       for (const [k, blob] of [...this.reportAssets.entries()]) {
@@ -1055,6 +1086,35 @@ export class InMemoryStore implements DataStore {
         }
       }
     }
+
+    // Copy parentless Capture/Live session visual blobs stored under researchReports/{sessionId}/assets/{assetId}.
+    for (const ref of sessionVisualRefs) {
+      const srcBlob = this.reportAssets.get(this.ak(fromUserId, ref.sessionId, ref.assetId));
+      if (!srcBlob) continue;
+      const dstKey = this.ak(toUserId, ref.sessionId, ref.assetId);
+      if (!this.reportAssets.has(dstKey)) {
+        this.reportAssets.set(dstKey, { ...srcBlob, data: Buffer.from(srcBlob.data) });
+        out.assetsMerged++;
+      }
+    }
+
+    // Migrate active shareLinks ownership to toUserId, or revoke superseded/orphaned links
+    // so stale anonymous tokens can neither leak nor outlive revocation/deletion.
+    const nowMs = Date.now();
+    for (const [tok, link] of [...this.shareLinks.entries()]) {
+      if (link.userId !== fromUserId || link.revoked) continue;
+      const expired = Date.parse(link.expiresAt) <= nowMs;
+      const ownedByTarget =
+        !expired &&
+        (copiedReportIds.has(link.reportId) || targetReportShareTokens.get(link.reportId) === link.token);
+      if (ownedByTarget) {
+        this.shareLinks.set(tok, { ...link, userId: toUserId });
+        out.shareLinksMigrated = (out.shareLinksMigrated ?? 0) + 1;
+      } else {
+        this.shareLinks.set(tok, { ...link, revoked: true });
+      }
+    }
+
     const fromPrefs = this.prefs.get(fromUserId);
     if (fromPrefs && !this.prefs.has(toUserId)) {
       this.prefs.set(toUserId, { ...fromPrefs });
@@ -2145,6 +2205,8 @@ export class FirestoreStore implements DataStore {
       reportsMerged: 0,
       assetsMerged: 0,
       memoriesMerged: 0,
+      meetingsMerged: 0,
+      shareLinksMigrated: 0,
     };
     const fromSafe = safeSeg(fromUserId, "");
     const toSafe = safeSeg(toUserId, "");
@@ -2152,8 +2214,52 @@ export class FirestoreStore implements DataStore {
 
     const fromRef = this.userRef(fromSafe);
     const toRef = this.userRef(toSafe);
+    const sessionVisualRefs: Array<{ sessionReportId: string; assetId: string }> = [];
+    const seenSessionVisualKeys = new Set<string>();
 
-    const copyFlat = async (colName: "sessions" | "actionItems" | "memories"): Promise<number> => {
+    const copyAssetDoc = async (
+      reportId: string,
+      aDoc: { id: string; ref: FirebaseFirestore.DocumentReference; data: () => Record<string, any> | undefined; exists?: boolean },
+      targetReportRef: FirebaseFirestore.DocumentReference,
+    ): Promise<boolean> => {
+      if (aDoc.exists === false) return false;
+      const rawAsset = aDoc.data();
+      if (!rawAsset) return false;
+      const targetAssetRef = targetReportRef.collection("assets").doc(aDoc.id);
+      const existingAsset = await targetAssetRef.get();
+      if (existingAsset.exists) return false;
+      const assetData = { ...rawAsset };
+      if (assetData.storageBackend === "gcs" && assetData.gcsBucket && assetData.gcsPath) {
+        const srcBucket = String(assetData.gcsBucket);
+        const srcPath = String(assetData.gcsPath);
+        const dstPath = buildMergedAssetGcsPath(toSafe, reportId, aDoc.id);
+        if (srcPath !== dstPath) {
+          try {
+            await this.copyGcsObject(srcBucket, srcPath, dstPath);
+            assetData.gcsPath = dstPath;
+          } catch (err: any) {
+            console.warn(
+              `[firebase] GCS copy failed during merge (${srcPath} -> ${dstPath}); skipping asset to prevent cross-user deletion:`,
+              err?.message || err,
+            );
+            return false;
+          }
+        }
+      }
+      await targetAssetRef.set(assetData);
+      const chunksSnap = await aDoc.ref.collection("chunks").get();
+      const chunkRanges = planChunkBatchRanges(chunksSnap.docs.length, 4);
+      for (const { start, end } of chunkRanges) {
+        await Promise.all(
+          chunksSnap.docs.slice(start, end).map(cDoc =>
+            targetAssetRef.collection("chunks").doc(cDoc.id).set(cDoc.data()),
+          ),
+        );
+      }
+      return true;
+    };
+
+    const copyFlat = async (colName: "sessions" | "actionItems" | "memories" | "meetings"): Promise<number> => {
       const snap = await fromRef.collection(colName).get();
       if (snap.empty) return 0;
       const toWrite: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, any> }> = [];
@@ -2167,15 +2273,44 @@ export class FirestoreStore implements DataStore {
           const existing = existingSnaps[j];
           const targetRef = toRef.collection(colName).doc(doc.id);
           const srcData = { ...doc.data(), userId: toSafe } as Record<string, any>;
+          let willWrite = true;
           if (existing.exists) {
             const exData = existing.data() as Record<string, any>;
             // Monotonic dismissal: never let an anonymous non-dismissed copy resurrect a dismissed action.
-            if (colName === "actionItems" && exData?.status === "dismissed") continue;
-            const exTs = String(exData?.updatedAt || exData?.timestamp || "");
-            const srcTs = String(srcData?.updatedAt || srcData?.timestamp || "");
-            if (!(colName === "actionItems" && srcData?.status === "dismissed") && exTs >= srcTs) continue;
+            if (colName === "actionItems" && exData?.status === "dismissed") {
+              willWrite = false;
+            } else {
+              const exTs = String(exData?.updatedAt || exData?.timestamp || "");
+              const srcTs = String(srcData?.updatedAt || srcData?.timestamp || "");
+              if (!(colName === "actionItems" && srcData?.status === "dismissed") && exTs >= srcTs) {
+                willWrite = false;
+              }
+            }
           }
-          toWrite.push({ ref: targetRef, data: srcData });
+          if (colName === "sessions") {
+            const srcVisuals = Array.isArray(srcData.visuals) ? srcData.visuals : [];
+            const winningVisuals = willWrite
+              ? srcVisuals
+              : Array.isArray((existing.data() as Record<string, any> | undefined)?.visuals)
+                ? ((existing.data() as Record<string, any>).visuals as Array<Record<string, any>>)
+                : [];
+            const winningAssetIds = new Set(
+              winningVisuals.map(v => (typeof v?.assetId === "string" ? safeSeg(v.assetId, "asset") : "")).filter(Boolean),
+            );
+            const sessionReportId = safeSeg(doc.id, "wp");
+            for (const v of srcVisuals) {
+              if (typeof v?.assetId !== "string" || !v.assetId) continue;
+              const assetId = safeSeg(v.assetId, "asset");
+              if (!winningAssetIds.has(assetId)) continue;
+              const dedupKey = `${sessionReportId}::${assetId}`;
+              if (seenSessionVisualKeys.has(dedupKey)) continue;
+              seenSessionVisualKeys.add(dedupKey);
+              sessionVisualRefs.push({ sessionReportId, assetId });
+            }
+          }
+          if (willWrite) {
+            toWrite.push({ ref: targetRef, data: srcData });
+          }
         }
       }
       // Commit writes in WriteBatches of 150 (well below Firestore's 500-op and 10 MiB batch limits).
@@ -2192,51 +2327,94 @@ export class FirestoreStore implements DataStore {
     out.sessionsMerged = await copyFlat("sessions");
     out.actionsMerged = await copyFlat("actionItems");
     out.memoriesMerged = await copyFlat("memories");
+    out.meetingsMerged = await copyFlat("meetings");
 
+    const copiedReportIds = new Set<string>();
+    const targetReportShareTokens = new Map<string, string>();
     const fromReports = await fromRef.collection("researchReports").get();
     for (const rDoc of fromReports.docs) {
       const targetReportRef = toRef.collection("researchReports").doc(rDoc.id);
       const existing = await targetReportRef.get();
       const srcData = { ...rDoc.data(), userId: toSafe } as Record<string, any>;
+      const reportKey = String(srcData.id || rDoc.id);
       if (!existing.exists || String(srcData.updatedAt || "") > String((existing.data() as any)?.updatedAt || "")) {
         await targetReportRef.set(srcData);
+        copiedReportIds.add(rDoc.id);
+        copiedReportIds.add(reportKey);
+        if (typeof srcData.shareToken === "string" && srcData.shareToken) {
+          targetReportShareTokens.set(rDoc.id, srcData.shareToken);
+          targetReportShareTokens.set(reportKey, srcData.shareToken);
+        }
         out.reportsMerged++;
+      } else {
+        const existingShareToken = (existing.data() as any)?.shareToken;
+        if (typeof existingShareToken === "string" && existingShareToken) {
+          targetReportShareTokens.set(rDoc.id, existingShareToken);
+          targetReportShareTokens.set(reportKey, existingShareToken);
+        }
       }
       const assetsSnap = await rDoc.ref.collection("assets").get();
       for (const aDoc of assetsSnap.docs) {
-        const targetAssetRef = targetReportRef.collection("assets").doc(aDoc.id);
-        const existingAsset = await targetAssetRef.get();
-        if (!existingAsset.exists) {
-          const assetData = { ...aDoc.data() } as Record<string, any>;
-          if (assetData.storageBackend === "gcs" && assetData.gcsBucket && assetData.gcsPath) {
-            const srcBucket = String(assetData.gcsBucket);
-            const srcPath = String(assetData.gcsPath);
-            const dstPath = buildMergedAssetGcsPath(toSafe, rDoc.id, aDoc.id);
-            if (srcPath !== dstPath) {
-              try {
-                await this.copyGcsObject(srcBucket, srcPath, dstPath);
-                assetData.gcsPath = dstPath;
-              } catch (err: any) {
-                console.warn(
-                  `[firebase] GCS copy failed during merge (${srcPath} -> ${dstPath}); skipping asset to prevent cross-user deletion:`,
-                  err?.message || err,
-                );
-                continue;
-              }
-            }
-          }
-          await targetAssetRef.set(assetData);
-          const chunksSnap = await aDoc.ref.collection("chunks").get();
-          const chunkRanges = planChunkBatchRanges(chunksSnap.docs.length, 4);
-          for (const { start, end } of chunkRanges) {
-            await Promise.all(
-              chunksSnap.docs.slice(start, end).map(cDoc =>
-                targetAssetRef.collection("chunks").doc(cDoc.id).set(cDoc.data()),
-              ),
-            );
-          }
+        if (await copyAssetDoc(rDoc.id, aDoc, targetReportRef)) {
           out.assetsMerged++;
         }
+      }
+    }
+
+    // Copy parentless Capture/Live session visual blobs under users/{from}/researchReports/{sessionId}/assets/{assetId}.
+    for (const ref of sessionVisualRefs) {
+      const fromAssetSnap = await fromRef
+        .collection("researchReports")
+        .doc(ref.sessionReportId)
+        .collection("assets")
+        .doc(ref.assetId)
+        .get();
+      if (!fromAssetSnap.exists) continue;
+      const targetReportRef = toRef.collection("researchReports").doc(ref.sessionReportId);
+      if (await copyAssetDoc(ref.sessionReportId, fromAssetSnap, targetReportRef)) {
+        out.assetsMerged++;
+      }
+    }
+
+    // Migrate active shareLinks from fromSafe to toSafe, or revoke superseded/orphaned/expired links.
+    const SHARE_BATCH_LIMIT = 50;
+    const nowMs = Date.now();
+    const shareQueryUserIds = fromUserId === fromSafe ? [fromSafe] : [fromUserId, fromSafe];
+    for (const sourceUid of shareQueryUserIds) {
+      while (true) {
+        const snap = await this.db
+          .collection("shareLinks")
+          .where("userId", "==", sourceUid)
+          .where("revoked", "==", false)
+          .limit(SHARE_BATCH_LIMIT)
+          .get();
+        if (snap.empty) break;
+        const batch = this.db.batch();
+        let batchUpdates = 0;
+        let migratedInBatch = 0;
+        for (const d of snap.docs) {
+          const cur = d.data() as ReportShareLink;
+          if (cur.revoked) continue;
+          const reportSafeId = safeSeg(cur.reportId, "");
+          const expired = Date.parse(cur.expiresAt) <= nowMs;
+          const ownedByTarget =
+            !expired &&
+            (copiedReportIds.has(cur.reportId) ||
+              (reportSafeId !== "" && copiedReportIds.has(reportSafeId)) ||
+              targetReportShareTokens.get(cur.reportId) === cur.token ||
+              (reportSafeId !== "" && targetReportShareTokens.get(reportSafeId) === cur.token));
+          if (ownedByTarget) {
+            batch.set(d.ref, { userId: toSafe }, { merge: true });
+            migratedInBatch++;
+          } else {
+            batch.set(d.ref, { revoked: true }, { merge: true });
+          }
+          batchUpdates++;
+        }
+        if (batchUpdates === 0) break;
+        await batch.commit();
+        out.shareLinksMigrated = (out.shareLinksMigrated ?? 0) + migratedInBatch;
+        if (snap.docs.length < SHARE_BATCH_LIMIT) break;
       }
     }
 
@@ -3236,7 +3414,16 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       const docs = new Map<string, Record<string, any>>();
       const setCalls: Array<{ path: string; merge?: boolean; data: Record<string, any> }> = [];
       const orderByCalls: Array<{ path: string; field: string; dir: string; filters: string[]; limit?: number }> = [];
-      const clone = <T>(v: T): T => (v && typeof v === "object" ? JSON.parse(JSON.stringify(v)) : v);
+      const clone = <T>(v: T): T => {
+        if (Buffer.isBuffer(v)) return Buffer.from(v) as unknown as T;
+        if (Array.isArray(v)) return v.map(clone) as unknown as T;
+        if (v && typeof v === "object") {
+          const copy: Record<string, any> = {};
+          for (const [k, val] of Object.entries(v)) copy[k] = clone(val);
+          return copy as T;
+        }
+        return v;
+      };
 
       const makeDocRef = (docPath: string): any => ({
         id: docPath.split("/").pop()!,
@@ -3309,6 +3496,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
             empty: rows.length === 0,
             docs: rows.map(r => ({
               id: r.path.split("/").pop()!,
+              exists: true,
               ref: makeDocRef(r.path),
               data: () => clone(r.data),
             })),
@@ -3437,6 +3625,230 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       const dstAssetDoc = docs.get("users/google_dst/researchReports/wp_gcs_1/assets/video-main");
       assert.equal(dstAssetDoc?.gcsPath, "users/google_dst/reports/wp_gcs_1/video-main");
       assert.equal(buildMergedAssetGcsPath("google_dst", "wp_gcs_1", "video-main"), "users/google_dst/reports/wp_gcs_1/video-main");
+
+      // 5. SEC-2: mergeAccountData migrates shareLinks, revokes superseded duplicates, copies parentless session visuals,
+      // and migrates meetings (idempotent on repeat merge, with cross-user negative controls and GCS failure guard).
+      {
+        const anonUid = "anon_sec2";
+        const googleUid = "google_sec2";
+        const otherUid = "u_other_sec2";
+        const activeToken = "a".repeat(64);
+        const staleToken = "b".repeat(64);
+        const visualBytes = Buffer.from("fake-png-visual-payload");
+        const meetingRecord: MeetingSessionRecord = {
+          id: "mtg_sec2_1",
+          userId: anonUid,
+          title: "Q4 Architecture Review",
+          status: "finalized",
+          speakerNames: { spk_1: "Alex" },
+          segments: [],
+          decisions: ["Ship security fixes"],
+          openQuestions: [],
+          actionItemIds: [],
+          durationSeconds: 420,
+          createdAt: "2026-12-20T10:00:00.000Z",
+          updatedAt: "2026-12-20T10:07:00.000Z",
+        };
+        const visualSession: SessionRecord = {
+          id: "sess_vis_sec2",
+          userId: anonUid,
+          title: "Live Whiteboard Sketch",
+          rawText: "Show system diagram",
+          liveSummary: "System diagram",
+          ideasSummary: "",
+          actionItemIds: [],
+          visuals: [
+            {
+              id: "v1",
+              assetId: "vis-diagram-1",
+              title: "System Diagram",
+              mode: "illustration",
+              mimeType: "image/png",
+            },
+          ],
+          wordCount: 3,
+          createdAt: "2026-12-20T11:00:00.000Z",
+          updatedAt: "2026-12-20T11:00:00.000Z",
+        };
+
+        // 5a. InMemoryStore verification
+        const mem = new InMemoryStore();
+        await mem.upsertWhitePaperReport({ ...wpReport, id: "wp_sec2_shared", userId: anonUid, updatedAt: "2026-12-20T10:00:00.000Z" });
+        await mem.saveReportShareLink({
+          token: activeToken,
+          userId: anonUid,
+          reportId: "wp_sec2_shared",
+          createdAt: "2026-12-20T10:01:00.000Z",
+          expiresAt: futureExp,
+          revoked: false,
+          viewCount: 0,
+          includeSlidesLink: true,
+          includeAudio: true,
+        });
+        await mem.upsertWhitePaperReport({ ...wpReport, id: "wp_sec2_stale", userId: anonUid, updatedAt: "2026-12-19T10:00:00.000Z" });
+        await mem.upsertWhitePaperReport({ ...wpReport, id: "wp_sec2_stale", userId: googleUid, updatedAt: "2026-12-21T10:00:00.000Z" });
+        await mem.saveReportShareLink({
+          token: staleToken,
+          userId: anonUid,
+          reportId: "wp_sec2_stale",
+          createdAt: "2026-12-19T10:01:00.000Z",
+          expiresAt: futureExp,
+          revoked: false,
+          viewCount: 0,
+          includeSlidesLink: false,
+          includeAudio: false,
+        });
+        await mem.upsertSession(visualSession);
+        await mem.saveWhitePaperAssetBlob(anonUid, visualSession.id, {
+          assetId: "vis-diagram-1",
+          fileName: "diagram.png",
+          mimeType: "image/png",
+          data: visualBytes,
+        });
+        await mem.upsertMeetingSession(meetingRecord);
+
+        const memMerge1 = await mem.mergeAccountData(anonUid, googleUid);
+        assert.equal(memMerge1.shareLinksMigrated, 1);
+        assert.equal(memMerge1.meetingsMerged, 1);
+        assert.equal(memMerge1.assetsMerged, 1);
+        // Superseded report's anonymous share link is revoked immediately
+        assert.equal(await mem.getReportShareLink(staleToken), null);
+        // Active share link migrated to googleUid and stays active across idempotent repeat merge
+        const migratedMemLink = await mem.getReportShareLink(activeToken);
+        assert.equal(migratedMemLink?.userId, googleUid);
+        const memMerge2 = await mem.mergeAccountData(anonUid, googleUid);
+        assert.equal(memMerge2.shareLinksMigrated, 0);
+        assert.equal(memMerge2.meetingsMerged, 0);
+        assert.equal(memMerge2.assetsMerged, 0);
+        assert.equal((await mem.getReportShareLink(activeToken))?.userId, googleUid);
+        // Negative controls: unrelated user cannot revoke or read migrated visual/meeting
+        assert.equal(await mem.revokeReportShareLinks(otherUid, "wp_sec2_shared"), 0);
+        assert.equal(await mem.getWhitePaperAssetBlob(otherUid, visualSession.id, "vis-diagram-1"), null);
+        assert.equal(await mem.getMeetingSession(otherUid, meetingRecord.id), null);
+        // Google user can revoke migrated link, read parentless visual blob, and read meeting
+        assert.equal(await mem.revokeReportShareLinks(googleUid, "wp_sec2_shared"), 1);
+        assert.equal(await mem.getReportShareLink(activeToken), null);
+        const memVisBlob = await mem.getWhitePaperAssetBlob(googleUid, visualSession.id, "vis-diagram-1");
+        assert.ok(memVisBlob && memVisBlob.data.equals(visualBytes));
+        const memMtg = await mem.getMeetingSession(googleUid, meetingRecord.id);
+        assert.equal(memMtg?.userId, googleUid);
+        assert.equal(memMtg?.title, meetingRecord.title);
+
+        // 5b. FirestoreStore verification (inline visual + GCS visual + GCS failure guard + shareLinks + meetings)
+        const fsActiveToken = "d".repeat(64);
+        const fsStaleToken = "e".repeat(64);
+        await fsStore.upsertWhitePaperReport({ ...wpReport, id: "wp_fs_shared", userId: anonUid, updatedAt: "2026-12-20T10:00:00.000Z" });
+        await fsStore.saveReportShareLink({
+          token: fsActiveToken,
+          userId: anonUid,
+          reportId: "wp_fs_shared",
+          createdAt: "2026-12-20T10:01:00.000Z",
+          expiresAt: futureExp,
+          revoked: false,
+          viewCount: 0,
+          includeSlidesLink: true,
+          includeAudio: true,
+        });
+        await fsStore.upsertWhitePaperReport({ ...wpReport, id: "wp_fs_stale", userId: anonUid, updatedAt: "2026-12-19T10:00:00.000Z" });
+        await fsStore.upsertWhitePaperReport({ ...wpReport, id: "wp_fs_stale", userId: googleUid, updatedAt: "2026-12-21T10:00:00.000Z" });
+        await fsStore.saveReportShareLink({
+          token: fsStaleToken,
+          userId: anonUid,
+          reportId: "wp_fs_stale",
+          createdAt: "2026-12-19T10:01:00.000Z",
+          expiresAt: futureExp,
+          revoked: false,
+          viewCount: 0,
+          includeSlidesLink: false,
+          includeAudio: false,
+        });
+        await fsStore.upsertSession({
+          ...visualSession,
+          visuals: [
+            visualSession.visuals![0],
+            {
+              id: "v2",
+              assetId: "vis-gcs-2",
+              title: "GCS Diagram",
+              mode: "illustration",
+              mimeType: "image/png",
+            },
+          ],
+        });
+        await fsStore.saveWhitePaperAssetBlob(anonUid, visualSession.id, {
+          assetId: "vis-diagram-1",
+          fileName: "diagram.png",
+          mimeType: "image/png",
+          data: visualBytes,
+        });
+        docs.set(`users/${anonUid}/researchReports/${visualSession.id}/assets/vis-gcs-2`, {
+          assetId: "vis-gcs-2",
+          fileName: "gcs-diagram.png",
+          mimeType: "image/png",
+          storageBackend: "gcs",
+          gcsBucket: "meeker-assets-bucket",
+          gcsPath: `users/${anonUid}/reports/${visualSession.id}/vis-gcs-2-gcs-diagram.png`,
+          byteSize: 4096,
+        });
+        await fsStore.upsertMeetingSession(meetingRecord);
+
+        const gcsCountBefore = copiedGcs.length;
+        const fsMerge1 = await fsStore.mergeAccountData(anonUid, googleUid);
+        assert.equal(fsMerge1.shareLinksMigrated, 1);
+        assert.equal(fsMerge1.meetingsMerged, 1);
+        assert.equal(fsMerge1.assetsMerged, 2);
+        assert.equal(copiedGcs.length, gcsCountBefore + 1);
+        assert.deepEqual(copiedGcs[copiedGcs.length - 1], {
+          bucket: "meeker-assets-bucket",
+          srcPath: `users/${anonUid}/reports/${visualSession.id}/vis-gcs-2-gcs-diagram.png`,
+          dstPath: `users/${googleUid}/reports/${visualSession.id}/vis-gcs-2`,
+        });
+        assert.equal(await fsStore.getReportShareLink(fsStaleToken), null);
+        assert.equal((await fsStore.getReportShareLink(fsActiveToken))?.userId, googleUid);
+        // Repeat merge is strictly idempotent (zero duplicate GCS copies or link revocations)
+        const fsMerge2 = await fsStore.mergeAccountData(anonUid, googleUid);
+        assert.equal(fsMerge2.shareLinksMigrated, 0);
+        assert.equal(fsMerge2.meetingsMerged, 0);
+        assert.equal(fsMerge2.assetsMerged, 0);
+        assert.equal(copiedGcs.length, gcsCountBefore + 1);
+        assert.equal((await fsStore.getReportShareLink(fsActiveToken))?.userId, googleUid);
+        // Negative controls + ownership verification
+        assert.equal(await fsStore.revokeReportShareLinks(otherUid, "wp_fs_shared"), 0);
+        assert.equal(await fsStore.getWhitePaperAssetBlob(otherUid, visualSession.id, "vis-diagram-1"), null);
+        assert.equal(await fsStore.getMeetingSession(otherUid, meetingRecord.id), null);
+        assert.equal(await fsStore.revokeReportShareLinks(googleUid, "wp_fs_shared"), 1);
+        assert.equal(await fsStore.getReportShareLink(fsActiveToken), null);
+        const fsVisBlob = await fsStore.getWhitePaperAssetBlob(googleUid, visualSession.id, "vis-diagram-1");
+        assert.ok(fsVisBlob && fsVisBlob.data.equals(visualBytes));
+        const fsMtg = await fsStore.getMeetingSession(googleUid, meetingRecord.id);
+        assert.equal(fsMtg?.userId, googleUid);
+        assert.equal(fsMtg?.title, meetingRecord.title);
+
+        // 5c. GCS copy failure guard on parentless session visual skips target metadata
+        const failingFsStore = new FirestoreStore(mockDb as unknown as FirebaseFirestore.Firestore, {
+          copyGcsObject: async () => {
+            throw new Error("simulated GCS outage");
+          },
+        });
+        await failingFsStore.upsertSession({
+          ...visualSession,
+          id: "sess_vis_gcs_fail",
+          userId: "anon_fail",
+          visuals: [{ id: "vf", assetId: "vis-fail-1", title: "Fail", mode: "graph", mimeType: "image/png" }],
+        });
+        docs.set("users/anon_fail/researchReports/sess_vis_gcs_fail/assets/vis-fail-1", {
+          assetId: "vis-fail-1",
+          fileName: "fail.png",
+          mimeType: "image/png",
+          storageBackend: "gcs",
+          gcsBucket: "meeker-assets-bucket",
+          gcsPath: "users/anon_fail/reports/sess_vis_gcs_fail/vis-fail-1-fail.png",
+          byteSize: 2048,
+        });
+        const failMerge = await failingFsStore.mergeAccountData("anon_fail", "google_fail");
+        assert.equal(failMerge.assetsMerged, 0);
+        assert.equal(docs.get("users/google_fail/researchReports/sess_vis_gcs_fail/assets/vis-fail-1"), undefined);
+      }
     }
 
     console.log("firebase store self-check ✓");
