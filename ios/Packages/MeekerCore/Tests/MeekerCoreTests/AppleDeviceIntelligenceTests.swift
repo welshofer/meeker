@@ -199,6 +199,151 @@ struct AppleDeviceIntelligenceTests {
         #expect(!AppleNowPlayingPolicy.shouldAutoResumeAfterInterruption(pausedByInterruption: true, systemSuggestsResume: false))
     }
 
+    @Test func liveAudioInterruptionPolicyResumesOnMuteTapAndGuardsFailedRestarts() {
+        let pausedState = LiveAudioInterruptionPolicy.State(
+            isInterrupted: true,
+            isMuted: true,
+            activeToolLabel: LiveAudioInterruptionPolicy.manualResumeBanner
+        )
+
+        // When interrupted in an active session, Mute/Unmute triggers engine recovery instead of a plain mute flip.
+        #expect(
+            LiveAudioInterruptionPolicy.decisionForMuteTap(
+                state: pausedState,
+                sessionActive: true,
+                isAssistantSpeaking: false,
+                hasPendingUserSpeech: true
+            ) == .attemptInterruptionResume
+        )
+
+        // Successful hardware restart clears interruption flag, unmutes on manual resume, and clears the paused banner.
+        let resumed = LiveAudioInterruptionPolicy.applyingResumeOutcome(
+            to: pausedState,
+            engineRunning: true,
+            unmuteOnSuccess: true
+        )
+        #expect(!resumed.isInterrupted)
+        #expect(!resumed.isMuted)
+        #expect(resumed.activeToolLabel == nil)
+
+        // Auto-resume after .ended(.shouldResume) preserves user's pre-existing mute choice and non-interruption banners.
+        let mutedToolState = LiveAudioInterruptionPolicy.State(
+            isInterrupted: true,
+            isMuted: true,
+            activeToolLabel: "Searching Memory Bank..."
+        )
+        let autoResumed = LiveAudioInterruptionPolicy.applyingResumeOutcome(
+            to: mutedToolState,
+            engineRunning: true,
+            unmuteOnSuccess: false
+        )
+        #expect(!autoResumed.isInterrupted)
+        #expect(autoResumed.isMuted)
+        #expect(autoResumed.activeToolLabel == "Searching Memory Bank...")
+
+        // Failed hardware restart keeps isInterrupted == true (preserving SIGABRT guard) and shows manual resume banner.
+        let failed = LiveAudioInterruptionPolicy.applyingResumeOutcome(
+            to: pausedState,
+            engineRunning: false,
+            unmuteOnSuccess: true
+        )
+        #expect(failed.isInterrupted)
+        #expect(failed.isMuted)
+        #expect(failed.activeToolLabel == LiveAudioInterruptionPolicy.manualResumeBanner)
+
+        // Unmuted pre-call interrupted state also triggers engine recovery and clears interruptedBanner cleanly.
+        let unmutedPaused = LiveAudioInterruptionPolicy.State(
+            isInterrupted: true,
+            isMuted: false,
+            activeToolLabel: LiveAudioInterruptionPolicy.interruptedBanner
+        )
+        #expect(
+            LiveAudioInterruptionPolicy.decisionForMuteTap(
+                state: unmutedPaused,
+                sessionActive: true,
+                isAssistantSpeaking: false,
+                hasPendingUserSpeech: false
+            ) == .attemptInterruptionResume
+        )
+        let unmutedResumed = LiveAudioInterruptionPolicy.applyingResumeOutcome(
+            to: unmutedPaused,
+            engineRunning: true,
+            unmuteOnSuccess: true
+        )
+        #expect(!unmutedResumed.isInterrupted)
+        #expect(!unmutedResumed.isMuted)
+        #expect(unmutedResumed.activeToolLabel == nil)
+
+        // Failed restart from interruptedBanner transitions to manualResumeBanner while keeping isInterrupted == true.
+        let failedFromBegan = LiveAudioInterruptionPolicy.applyingResumeOutcome(
+            to: unmutedPaused,
+            engineRunning: false,
+            unmuteOnSuccess: true
+        )
+        #expect(failedFromBegan.isInterrupted)
+        #expect(!failedFromBegan.isMuted)
+        #expect(failedFromBegan.activeToolLabel == LiveAudioInterruptionPolicy.manualResumeBanner)
+
+        // Inactive session falls back to plain mute toggle even if interrupted flag was set.
+        #expect(
+            LiveAudioInterruptionPolicy.decisionForMuteTap(
+                state: unmutedPaused,
+                sessionActive: false,
+                isAssistantSpeaking: false,
+                hasPendingUserSpeech: true
+            ) == .toggleMute(nextMuted: true, flushUserSpeech: false)
+        )
+
+        // Normal (non-interrupted) mute preserves audio_end flush semantics only when muting after user speech.
+        let activeListening = LiveAudioInterruptionPolicy.State(isInterrupted: false, isMuted: false, activeToolLabel: nil)
+        #expect(
+            LiveAudioInterruptionPolicy.decisionForMuteTap(
+                state: activeListening,
+                sessionActive: true,
+                isAssistantSpeaking: false,
+                hasPendingUserSpeech: true
+            ) == .toggleMute(nextMuted: true, flushUserSpeech: true)
+        )
+        #expect(
+            LiveAudioInterruptionPolicy.decisionForMuteTap(
+                state: activeListening,
+                sessionActive: true,
+                isAssistantSpeaking: true,
+                hasPendingUserSpeech: true
+            ) == .toggleMute(nextMuted: true, flushUserSpeech: false)
+        )
+        #expect(
+            LiveAudioInterruptionPolicy.decisionForMuteTap(
+                state: activeListening,
+                sessionActive: true,
+                isAssistantSpeaking: false,
+                hasPendingUserSpeech: false
+            ) == .toggleMute(nextMuted: true, flushUserSpeech: false)
+        )
+        let busyToolListening = LiveAudioInterruptionPolicy.State(
+            isInterrupted: false,
+            isMuted: false,
+            activeToolLabel: "Checking your calendar..."
+        )
+        #expect(
+            LiveAudioInterruptionPolicy.decisionForMuteTap(
+                state: busyToolListening,
+                sessionActive: true,
+                isAssistantSpeaking: false,
+                hasPendingUserSpeech: true
+            ) == .toggleMute(nextMuted: true, flushUserSpeech: false)
+        )
+        let mutedNormal = LiveAudioInterruptionPolicy.State(isInterrupted: false, isMuted: true, activeToolLabel: nil)
+        #expect(
+            LiveAudioInterruptionPolicy.decisionForMuteTap(
+                state: mutedNormal,
+                sessionActive: true,
+                isAssistantSpeaking: false,
+                hasPendingUserSpeech: true
+            ) == .toggleMute(nextMuted: false, flushUserSpeech: false)
+        )
+    }
+
     @Test func speechVocabularyBuilderDeduplicatesTrimsBoundsAndGatesOnDeviceRecognition() {
         let longTitle = String(repeating: "a", count: 80)
         let phrases = AppleSpeechVocabularyBuilder.build(

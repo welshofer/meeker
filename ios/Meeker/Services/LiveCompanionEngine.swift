@@ -650,19 +650,98 @@ final class LiveCompanionEngine {
     }
 
     func toggleMute() {
-        let shouldFlushUserSpeech = !isAssistantSpeaking
-            && activeToolLabel == nil
-            && (!interimUserText.isEmpty || userAudioLevel > 0.02)
-        isMuted.toggle()
-        tapBridge?.setMuted(isMuted)
-        if isMuted {
-            userAudioLevel = 0
-            // Only flush audioStreamEnd when muting right after active user speech;
-            // muting while Meeker is working or silent must not commit room noise as a new turn.
-            if shouldFlushUserSpeech {
-                sendJSON(["type": "audio_end"])
+        let currentState = LiveAudioInterruptionPolicy.State(
+            isInterrupted: isAudioInterrupted,
+            isMuted: isMuted,
+            activeToolLabel: activeToolLabel
+        )
+        let decision = LiveAudioInterruptionPolicy.decisionForMuteTap(
+            state: currentState,
+            sessionActive: state.isActive,
+            isAssistantSpeaking: isAssistantSpeaking,
+            hasPendingUserSpeech: !interimUserText.isEmpty || userAudioLevel > 0.02
+        )
+        switch decision {
+        case .attemptInterruptionResume:
+            resumeAudioAfterInterruption(unmuteOnSuccess: true)
+        case .toggleMute(let nextMuted, let flushUserSpeech):
+            isMuted = nextMuted
+            tapBridge?.setMuted(nextMuted)
+            if nextMuted {
+                userAudioLevel = 0
+                // Only flush audioStreamEnd when muting right after active user speech;
+                // muting while Meeker is working or silent must not commit room noise as a new turn.
+                if flushUserSpeech {
+                    sendJSON(["type": "audio_end"])
+                }
             }
         }
+    }
+
+    private func resumeAudioAfterInterruption(unmuteOnSuccess: Bool) {
+        guard state.isActive else { return }
+        var engineRunning = false
+        let session = AVAudioSession.sharedInstance()
+
+        // Reactivate AVAudioSession before touching the paused engine or observers so tapping Mute
+        // during an active phone call never tears down `interruptionObserver` before `.ended(.shouldResume)`.
+        let sessionActivated: Bool
+        do {
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            sessionActivated = true
+        } catch {
+            sessionActivated = false
+        }
+
+        if sessionActivated {
+            do {
+                if let engine = audioEngine {
+                    try engine.start()
+                    if engine.isRunning {
+                        let nowSpeaker = Self.detectSpeakerphoneRoute(session)
+                        isSpeakerphoneRoute = nowSpeaker
+                        tapBridge?.setSpeakerphoneRoute(nowSpeaker)
+                        playerNode?.play()
+                        engineRunning = true
+                    } else {
+                        try startAudioPipeline()
+                        engineRunning = audioEngine?.isRunning == true
+                    }
+                } else {
+                    try startAudioPipeline()
+                    engineRunning = audioEngine?.isRunning == true
+                }
+            } catch {
+                do {
+                    try startAudioPipeline()
+                    engineRunning = audioEngine?.isRunning == true
+                } catch {
+                    engineRunning = false
+                }
+            }
+            if !engineRunning, state.isActive {
+                installInterruptionObserver(on: session)
+            }
+        }
+
+        let currentState = LiveAudioInterruptionPolicy.State(
+            isInterrupted: isAudioInterrupted,
+            isMuted: isMuted,
+            activeToolLabel: activeToolLabel
+        )
+        let nextState = LiveAudioInterruptionPolicy.applyingResumeOutcome(
+            to: currentState,
+            engineRunning: engineRunning,
+            unmuteOnSuccess: unmuteOnSuccess
+        )
+        isAudioInterrupted = nextState.isInterrupted
+        isMuted = nextState.isMuted
+        activeToolLabel = nextState.activeToolLabel
+        tapBridge?.setMuted(nextState.isMuted)
+    }
+
+    private func clearActiveToolLabel() {
+        activeToolLabel = isAudioInterrupted ? LiveAudioInterruptionPolicy.manualResumeBanner : nil
     }
 
     func sendTextNudge(_ text: String) {
@@ -869,6 +948,14 @@ final class LiveCompanionEngine {
         }
 
         // Cleanly pause & recover audio engine if a phone call or Siri interrupts Live Companion.
+        installInterruptionObserver(on: session)
+    }
+
+    private func installInterruptionObserver(on session: AVAudioSession) {
+        if let existing = interruptionObserver {
+            NotificationCenter.default.removeObserver(existing)
+            interruptionObserver = nil
+        }
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: session,
@@ -881,44 +968,22 @@ final class LiveCompanionEngine {
                 switch type {
                 case .began:
                     self.isAudioInterrupted = true
-                    self.playerNode?.pause()
+                    // Flush stale pre-call playback buffers and release speakerphone echo lock before pausing
+                    // (isAudioInterrupted == true ensures interruptAssistantPlayback never calls player.play()).
+                    self.interruptAssistantPlayback(immediateMicRelease: true)
                     self.audioEngine?.pause()
-                    self.activeToolLabel = "Paused for audio interruption"
+                    self.activeToolLabel = LiveAudioInterruptionPolicy.interruptedBanner
                 case .ended:
                     let shouldResume = rawOpts.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? true
                     guard shouldResume, self.state.isActive else {
                         // Keep `isAudioInterrupted = true` while engine remains paused so incoming WS audio
                         // never calls `player.play()` on a stopped AVAudioEngine (`SIGABRT`).
                         if self.state.isActive {
-                            self.activeToolLabel = "Audio paused — tap Mute/Unmute to resume"
+                            self.activeToolLabel = LiveAudioInterruptionPolicy.manualResumeBanner
                         }
                         return
                     }
-                    self.isAudioInterrupted = false
-                    do {
-                        try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
-                        if let engine = self.audioEngine {
-                            try engine.start()
-                            if engine.isRunning {
-                                self.playerNode?.play()
-                            }
-                        } else {
-                            try self.startAudioPipeline()
-                        }
-                        if self.activeToolLabel == "Paused for audio interruption" {
-                            self.activeToolLabel = nil
-                        }
-                    } catch {
-                        do {
-                            try self.startAudioPipeline()
-                            if self.activeToolLabel == "Paused for audio interruption" {
-                                self.activeToolLabel = nil
-                            }
-                        } catch {
-                            self.isAudioInterrupted = true
-                            self.activeToolLabel = "Audio paused — tap Mute/Unmute to resume"
-                        }
-                    }
+                    self.resumeAudioAfterInterruption(unmuteOnSuccess: false)
                 @unknown default:
                     break
                 }
@@ -1366,7 +1431,7 @@ final class LiveCompanionEngine {
             if let lvl = obj["thinkingLevel"] as? String, let parsed = LiveThinkingLevel(rawValue: lvl) {
                 activeThinkingLevel = parsed
             }
-            activeToolLabel = nil
+            clearActiveToolLabel()
             state = .connected
             // Re-assert camera state in case the user toggled camera while reconnecting.
             if cameraEnabled {
@@ -1486,7 +1551,7 @@ final class LiveCompanionEngine {
                 }
             } else if status == "IDLE" {
                 if activeToolLabel == "Thinking in background..." {
-                    activeToolLabel = nil
+                    clearActiveToolLabel()
                 }
                 serverTurnInFlight = false
                 activeAssistantTextTurnId = nil
@@ -1503,7 +1568,7 @@ final class LiveCompanionEngine {
             if status == "running" {
                 activeToolLabel = Self.friendlyToolStatus(name)
             } else {
-                activeToolLabel = nil
+                clearActiveToolLabel()
             }
 
         case "action_upsert":
@@ -1540,7 +1605,7 @@ final class LiveCompanionEngine {
                     "result": result,
                 ])
                 if self.activeToolLabel == Self.friendlyToolStatus(tool) {
-                    self.activeToolLabel = nil
+                    self.clearActiveToolLabel()
                 }
             }
 

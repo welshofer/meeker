@@ -322,6 +322,72 @@ public enum AppleNowPlayingPolicy {
     }
 }
 
+/// Pure recovery state machine for Live Companion `AVAudioSession` interruptions
+/// and Mute/Unmute resume gestures.
+public enum LiveAudioInterruptionPolicy {
+    public static let interruptedBanner = "Paused for audio interruption"
+    public static let manualResumeBanner = "Audio paused — tap Mute/Unmute to resume"
+
+    public struct State: Equatable, Sendable {
+        public var isInterrupted: Bool
+        public var isMuted: Bool
+        public var activeToolLabel: String?
+
+        public init(isInterrupted: Bool = false, isMuted: Bool = false, activeToolLabel: String? = nil) {
+            self.isInterrupted = isInterrupted
+            self.isMuted = isMuted
+            self.activeToolLabel = activeToolLabel
+        }
+    }
+
+    public enum MuteTapAction: Equatable, Sendable {
+        case attemptInterruptionResume
+        case toggleMute(nextMuted: Bool, flushUserSpeech: Bool)
+    }
+
+    public static func isInterruptionBanner(_ label: String?) -> Bool {
+        label == interruptedBanner || label == manualResumeBanner
+    }
+
+    public static func decisionForMuteTap(
+        state: State,
+        sessionActive: Bool,
+        isAssistantSpeaking: Bool,
+        hasPendingUserSpeech: Bool
+    ) -> MuteTapAction {
+        if state.isInterrupted && sessionActive {
+            return .attemptInterruptionResume
+        }
+        let nextMuted = !state.isMuted
+        let shouldFlush = nextMuted
+            && !isAssistantSpeaking
+            && state.activeToolLabel == nil
+            && hasPendingUserSpeech
+        return .toggleMute(nextMuted: nextMuted, flushUserSpeech: shouldFlush)
+    }
+
+    public static func applyingResumeOutcome(
+        to state: State,
+        engineRunning: Bool,
+        unmuteOnSuccess: Bool
+    ) -> State {
+        var next = state
+        if engineRunning {
+            next.isInterrupted = false
+            if unmuteOnSuccess {
+                next.isMuted = false
+            }
+            if isInterruptionBanner(next.activeToolLabel) {
+                next.activeToolLabel = nil
+            }
+        } else {
+            next.isInterrupted = true
+            next.activeToolLabel = manualResumeBanner
+        }
+        return next
+    }
+}
+
 /// Builds bounded contextual recognition phrases and on-device privacy flags
 /// for Apple's `SFSpeechAudioBufferRecognitionRequest` (Neural Engine dictation).
 public enum AppleSpeechVocabularyBuilder {
