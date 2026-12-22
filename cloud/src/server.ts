@@ -82,8 +82,11 @@ import {
 import { transcribeWithCloudStt, DEFAULT_MAX_SPEAKERS } from "./services/cloud-stt";
 import {
   CURATED_MEEKER_VOICES,
+  DISMISSED_ACTION_ARTIFACT_CLEAR_PATCH,
   LIVE_MODEL,
   attachLiveCompanionWebSocket,
+  cleanupActionLinkedReports,
+  cleanupSessionLinkedActions,
 } from "./services/live-companion";
 import {
   MAX_TTS_INPUT_CHARS,
@@ -3899,25 +3902,20 @@ api.delete("/sessions/:id", asyncHandler(async (req, res) => {
   emitUserSyncEvent(userId, { type: "session_delete", sessionId });
 
   const cascade = req.query.cascadeActions === "true" || req.query.cascadeActions === "1";
-  const linked = await store.listActionItems(userId, { sessionId });
-  const toRemove = cascade
-    ? linked.filter(i => i.status !== "completed")
-    : linked.filter(i => i.status === "pending");
-
-  for (const item of toRemove) {
-    await cleanupExternalWorkspaceItem(item, googleAccessToken);
-    if (item.status === "pending") {
-      await store.deleteActionItem(userId, item.id);
-      emitUserSyncEvent(userId, { type: "action_delete", itemId: item.id });
-    } else {
-      const dismissed = await store.updateActionItem(userId, item.id, { status: "dismissed", externalId: undefined });
-      if (dismissed) emitUserSyncEvent(userId, { type: "action_upsert", item: dismissed });
-    }
-  }
+  const removedActionsCount = await cleanupSessionLinkedActions({
+    store,
+    userId,
+    sessionId,
+    cascade,
+    cleanupExternalItem: async item => {
+      await cleanupExternalWorkspaceItem(item, googleAccessToken);
+    },
+    emitSyncEvent: event => emitUserSyncEvent(userId, event),
+  });
 
   res.json({
     ok: true,
-    removedActionsCount: toRemove.length,
+    removedActionsCount,
     snapshot: await store.buildWidgetSnapshot(userId),
   });
 }));
@@ -4096,45 +4094,7 @@ api.patch("/actions/:id", asyncHandler(async (req, res) => {
     ? {
         ...data,
         externalId: undefined,
-        ...(data.status === "dismissed"
-          ? {
-              condensedAnswer: undefined,
-              detailedAnswer: undefined,
-              sources: undefined,
-              whitePaperId: undefined,
-              whitePaperStatus: undefined,
-              whitePaperStage: undefined,
-              whitePaperProgress: undefined,
-              whitePaperFigureCount: undefined,
-              whitePaperWordCount: undefined,
-              googleDocUrl: undefined,
-              googleSlidesUrl: undefined,
-              googleSlidesStatus: undefined,
-              googleSlidesProgress: undefined,
-              googleSlidesCount: undefined,
-              googleSheetUrl: undefined,
-              googleSheetStatus: undefined,
-              googleSheetProgress: undefined,
-              googleSheetTabCount: undefined,
-              infographicStatus: undefined,
-              infographicProgress: undefined,
-              infographicOrientation: undefined,
-              infographicDriveUrl: undefined,
-              videoStatus: undefined,
-              videoProgress: undefined,
-              videoMode: undefined,
-              videoDurationSeconds: undefined,
-              videoDriveUrl: undefined,
-              videoVariantCount: undefined,
-              parallaxStoryStatus: undefined,
-              parallaxStoryCount: undefined,
-              fullAudioStatus: undefined,
-              fullAudioProgress: undefined,
-              fullAudioDurationSeconds: undefined,
-              fullAudioFormat: undefined,
-              error: undefined,
-            }
-          : {}),
+        ...(data.status === "dismissed" ? DISMISSED_ACTION_ARTIFACT_CLEAR_PATCH : {}),
       }
     : { ...data };
 
@@ -4143,16 +4103,7 @@ api.patch("/actions/:id", asyncHandler(async (req, res) => {
   if (data.conflictWarning === "") patchToApply.conflictWarning = undefined;
 
   if (data.status === "dismissed") {
-    if (existing.whitePaperId) {
-      await store.deleteWhitePaperReport(userId, existing.whitePaperId).catch(() => {});
-    }
-    if (existing.kind === "searchQuery") {
-      await store.deleteWhitePaperReport(userId, briefSlidesReportIdForItem(existing.id)).catch(() => {});
-      await store.deleteWhitePaperReport(userId, briefSheetReportIdForItem(existing.id)).catch(() => {});
-      await store.deleteWhitePaperReport(userId, briefInfographicReportIdForItem(existing.id)).catch(() => {});
-      await store.deleteWhitePaperReport(userId, briefVideoReportIdForItem(existing.id)).catch(() => {});
-      await store.deleteWhitePaperReport(userId, briefParallaxStoryReportIdForItem(existing.id)).catch(() => {});
-    }
+    await cleanupActionLinkedReports(store, userId, existing);
   }
 
   const updated = await store.updateActionItem(userId, req.params.id, patchToApply);
@@ -4172,7 +4123,12 @@ api.patch("/actions/:id", asyncHandler(async (req, res) => {
           isOpenProposal(sib) &&
           sib.title.trim().toLowerCase() === normTitle
         ) {
-          await store.updateActionItem(userId, sib.id, { status: "dismissed", externalId: undefined });
+          await cleanupActionLinkedReports(store, userId, sib);
+          await store.updateActionItem(userId, sib.id, {
+            status: "dismissed",
+            externalId: undefined,
+            ...DISMISSED_ACTION_ARTIFACT_CLEAR_PATCH,
+          });
           removedIds.add(sib.id);
         }
       }
@@ -4277,16 +4233,7 @@ api.delete("/actions/:id", asyncHandler(async (req, res) => {
   if (existing) {
     await syncManualMemory(existing, "remove");
     workspaceWarning = await cleanupExternalWorkspaceItem(existing, googleAccessToken);
-    if (existing.whitePaperId) {
-      await store.deleteWhitePaperReport(userId, existing.whitePaperId).catch(() => {});
-    }
-    if (existing.kind === "searchQuery") {
-      await store.deleteWhitePaperReport(userId, briefSlidesReportIdForItem(existing.id)).catch(() => {});
-      await store.deleteWhitePaperReport(userId, briefSheetReportIdForItem(existing.id)).catch(() => {});
-      await store.deleteWhitePaperReport(userId, briefInfographicReportIdForItem(existing.id)).catch(() => {});
-      await store.deleteWhitePaperReport(userId, briefVideoReportIdForItem(existing.id)).catch(() => {});
-      await store.deleteWhitePaperReport(userId, briefParallaxStoryReportIdForItem(existing.id)).catch(() => {});
-    }
+    await cleanupActionLinkedReports(store, userId, existing);
   }
   await store.deleteActionItem(userId, req.params.id);
   emitUserSyncEvent(userId, { type: "action_delete", itemId: req.params.id });

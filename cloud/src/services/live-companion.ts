@@ -88,6 +88,117 @@ export const CURATED_MEEKER_VOICES = [
 
 export const DEFAULT_VOICE_NAME = "Aoede";
 export const DEFAULT_LIVE_THINKING_LEVEL: LiveThinkingLevel = "LOW";
+
+export const DISMISSED_ACTION_ARTIFACT_CLEAR_PATCH: Partial<ActionItemRecord> = {
+  condensedAnswer: undefined,
+  detailedAnswer: undefined,
+  sources: undefined,
+  whitePaperId: undefined,
+  whitePaperStatus: undefined,
+  whitePaperStage: undefined,
+  whitePaperProgress: undefined,
+  whitePaperFigureCount: undefined,
+  whitePaperWordCount: undefined,
+  googleDocUrl: undefined,
+  googleDocVariantCount: undefined,
+  googleSlidesUrl: undefined,
+  googleSlidesStatus: undefined,
+  googleSlidesProgress: undefined,
+  googleSlidesCount: undefined,
+  slidesVariantCount: undefined,
+  googleSheetUrl: undefined,
+  googleSheetStatus: undefined,
+  googleSheetProgress: undefined,
+  googleSheetTabCount: undefined,
+  infographicStatus: undefined,
+  infographicProgress: undefined,
+  infographicOrientation: undefined,
+  infographicDriveUrl: undefined,
+  infographicVariantCount: undefined,
+  videoStatus: undefined,
+  videoProgress: undefined,
+  videoMode: undefined,
+  videoDurationSeconds: undefined,
+  videoDriveUrl: undefined,
+  videoVariantCount: undefined,
+  parallaxStoryStatus: undefined,
+  parallaxStoryCount: undefined,
+  userSourceCount: undefined,
+  fullAudioStatus: undefined,
+  fullAudioProgress: undefined,
+  fullAudioDurationSeconds: undefined,
+  fullAudioFormat: undefined,
+  error: undefined,
+};
+
+/**
+ * Deletes an action item's primary WhitePaperReport (when set) plus all 5 sibling
+ * standalone studio reports (slides, sheet, infographic, video, parallax story) and
+ * revokes their active public `/r/:token` share links via `store.deleteWhitePaperReport`.
+ */
+export async function cleanupActionLinkedReports(
+  store: DataStore,
+  userId: string,
+  item: Pick<ActionItemRecord, "id" | "kind" | "whitePaperId">,
+): Promise<void> {
+  const reportIds = new Set<string>();
+  if (item.whitePaperId) {
+    reportIds.add(item.whitePaperId);
+  }
+  if (item.kind === "searchQuery") {
+    reportIds.add(briefSlidesReportIdForItem(item.id));
+    reportIds.add(briefSheetReportIdForItem(item.id));
+    reportIds.add(briefInfographicReportIdForItem(item.id));
+    reportIds.add(briefVideoReportIdForItem(item.id));
+    reportIds.add(briefParallaxStoryReportIdForItem(item.id));
+  }
+  for (const reportId of reportIds) {
+    await store.deleteWhitePaperReport(userId, reportId).catch(() => {});
+  }
+}
+
+export function selectSessionCascadeActions(
+  linked: ActionItemRecord[],
+  cascade: boolean,
+): ActionItemRecord[] {
+  if (!cascade) {
+    return linked.filter(i => i.status === "pending");
+  }
+  return linked.filter(
+    i => i.status !== "dismissed" && (i.status !== "completed" || i.kind === "searchQuery"),
+  );
+}
+
+export async function cleanupSessionLinkedActions(opts: {
+  store: DataStore;
+  userId: string;
+  sessionId: string;
+  cascade: boolean;
+  cleanupExternalItem?: (item: ActionItemRecord) => Promise<void>;
+  emitSyncEvent?: (event: { type: "action_delete"; itemId: string } | { type: "action_upsert"; item: ActionItemRecord }) => void;
+}): Promise<number> {
+  const linked = await opts.store.listActionItems(opts.userId, { sessionId: opts.sessionId });
+  const toRemove = selectSessionCascadeActions(linked, opts.cascade);
+
+  for (const item of toRemove) {
+    await opts.cleanupExternalItem?.(item);
+    await cleanupActionLinkedReports(opts.store, opts.userId, item);
+    if (item.status === "pending") {
+      await opts.store.deleteActionItem(opts.userId, item.id);
+      opts.emitSyncEvent?.({ type: "action_delete", itemId: item.id });
+    } else {
+      const dismissed = await opts.store.updateActionItem(opts.userId, item.id, {
+        status: "dismissed",
+        externalId: undefined,
+        ...DISMISSED_ACTION_ARTIFACT_CLEAR_PATCH,
+      });
+      if (dismissed) {
+        opts.emitSyncEvent?.({ type: "action_upsert", item: dismissed });
+      }
+    }
+  }
+  return toRemove.length;
+}
 const DEFAULT_LIVE_LANGUAGE = "en-US";
 
 const MAX_AUDIO_CHUNK_BYTES = 192_000; // ~6 seconds of 16kHz mono PCM16
@@ -1836,9 +1947,11 @@ export async function executeLiveToolCall(
           else if (target.kind === "task") await gtasksDeleteTask(ctx.googleAccessToken, target.externalId);
         } catch {}
       }
+      await cleanupActionLinkedReports(ctx.store, ctx.userId, target);
       const updated = await ctx.store.updateActionItem(ctx.userId, target.id, {
         status: "dismissed",
         externalId: undefined,
+        ...DISMISSED_ACTION_ARTIFACT_CLEAR_PATCH,
         updatedAt: now,
       });
       if (updated) {
@@ -6580,6 +6693,213 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         await new Promise<void>(resolve => wss.close(() => resolve()));
         await new Promise<void>(resolve => httpServer.close(() => resolve()));
       }
+    }
+
+    // SEC-3: Deleting a white-paper action via Live Companion delete_action or DELETE /api/sessions/:id?cascadeActions=true
+    // deletes primary + sibling reports, revokes active share links, and clears artifact metadata,
+    // while non-cascading session deletion preserves completed tasks and completed research projects.
+    {
+      const sec3Store = new InMemoryStore();
+      const uid = "u_sec3";
+      const futureExp = new Date(Date.now() + 86_400_000).toISOString();
+      const makeReport = (id: string, actionItemId: string): WhitePaperReport => ({
+        id,
+        userId: uid,
+        actionItemId,
+        query: "Quantum Battery Economics",
+        title: "Quantum Battery Economics",
+        abstract: "Summary",
+        markdown: "# Quantum Battery Economics",
+        sources: [],
+        assets: [],
+        style: "editorial",
+        engine: "vertex-adk-multi-agent",
+        status: "completed",
+        stageLabel: "Complete",
+        progressPercent: 100,
+        wordCount: 100,
+        estimatedReadMinutes: 1,
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      });
+
+      // Path A: Live Companion executeLiveToolCall("delete_action")
+      const liveActionId = "act_live_wp_1";
+      const liveReportId = "wp_live_sec3_1";
+      const liveSlidesId = briefSlidesReportIdForItem(liveActionId);
+      const liveTokenPrimary = "1".repeat(64);
+      const liveTokenSlides = "2".repeat(64);
+      await sec3Store.upsertActionItem({
+        id: liveActionId,
+        userId: uid,
+        sessionId: "sess_live_wp",
+        kind: "searchQuery",
+        title: "Quantum Battery Economics",
+        notes: "",
+        status: "completed",
+        uncertain: false,
+        explicitCommand: true,
+        whitePaperId: liveReportId,
+        whitePaperStatus: "completed",
+        googleSlidesStatus: "completed",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      });
+      await sec3Store.upsertWhitePaperReport(makeReport(liveReportId, liveActionId));
+      await sec3Store.upsertWhitePaperReport(makeReport(liveSlidesId, liveActionId));
+      await sec3Store.saveReportShareLink({
+        token: liveTokenPrimary,
+        userId: uid,
+        reportId: liveReportId,
+        createdAt: "2026-12-20T00:01:00.000Z",
+        expiresAt: futureExp,
+        revoked: false,
+        viewCount: 0,
+        includeSlidesLink: true,
+        includeAudio: true,
+      });
+      await sec3Store.saveReportShareLink({
+        token: liveTokenSlides,
+        userId: uid,
+        reportId: liveSlidesId,
+        createdAt: "2026-12-20T00:01:00.000Z",
+        expiresAt: futureExp,
+        revoked: false,
+        viewCount: 0,
+        includeSlidesLink: true,
+        includeAudio: false,
+      });
+
+      const liveDelRes = await executeLiveToolCall(
+        "delete_action",
+        { title_query: "Quantum Battery Economics", kind: "searchQuery" },
+        {
+          userId: uid,
+          store: sec3Store,
+          prefs: await sec3Store.getPreferences(uid),
+          sessionId: "sess_live_wp",
+          touchedActionIds: new Set<string>(),
+          emitToClient: () => {},
+        },
+      );
+      assert.equal(liveDelRes.status, "dismissed");
+      assert.equal(await sec3Store.getWhitePaperReport(uid, liveReportId), null);
+      assert.equal(await sec3Store.getWhitePaperReport(uid, liveSlidesId), null);
+      assert.equal(await sec3Store.getReportShareLink(liveTokenPrimary), null);
+      assert.equal(await sec3Store.getReportShareLink(liveTokenSlides), null);
+      const dismissedLiveAction = await sec3Store.getActionItem(uid, liveActionId);
+      assert.equal(dismissedLiveAction?.status, "dismissed");
+      assert.equal(dismissedLiveAction?.whitePaperId, undefined);
+      assert.equal(dismissedLiveAction?.whitePaperStatus, undefined);
+      assert.equal(dismissedLiveAction?.googleSlidesStatus, undefined);
+
+      // Path B: DELETE /api/sessions/:id (non-cascading vs cascadeActions=true)
+      const sessId = "sess_cascade_sec3";
+      const completedTaskId = "act_task_done_sec3";
+      const pendingTaskId = "act_task_pending_sec3";
+      const completedWpActionId = "act_wp_done_sec3";
+      const sessReportId = "wp_sess_sec3_1";
+      const sessVideoId = briefVideoReportIdForItem(completedWpActionId);
+      const sessTokenPrimary = "3".repeat(64);
+      const sessTokenVideo = "4".repeat(64);
+      await sec3Store.upsertActionItem({
+        id: completedTaskId,
+        userId: uid,
+        sessionId: sessId,
+        kind: "task",
+        title: "Book lab time",
+        notes: "",
+        status: "completed",
+        uncertain: false,
+        explicitCommand: true,
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      });
+      await sec3Store.upsertActionItem({
+        id: pendingTaskId,
+        userId: uid,
+        sessionId: sessId,
+        kind: "task",
+        title: "Unconfirmed follow-up",
+        notes: "",
+        status: "pending",
+        uncertain: false,
+        explicitCommand: false,
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      });
+      await sec3Store.upsertActionItem({
+        id: completedWpActionId,
+        userId: uid,
+        sessionId: sessId,
+        kind: "searchQuery",
+        title: "Solid-State Electrolyte White Paper",
+        notes: "",
+        status: "completed",
+        uncertain: false,
+        explicitCommand: true,
+        whitePaperId: sessReportId,
+        whitePaperStatus: "completed",
+        videoStatus: "completed",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      });
+      await sec3Store.upsertWhitePaperReport(makeReport(sessReportId, completedWpActionId));
+      await sec3Store.upsertWhitePaperReport(makeReport(sessVideoId, completedWpActionId));
+      await sec3Store.saveReportShareLink({
+        token: sessTokenPrimary,
+        userId: uid,
+        reportId: sessReportId,
+        createdAt: "2026-12-20T00:01:00.000Z",
+        expiresAt: futureExp,
+        revoked: false,
+        viewCount: 0,
+        includeSlidesLink: true,
+        includeAudio: true,
+      });
+      await sec3Store.saveReportShareLink({
+        token: sessTokenVideo,
+        userId: uid,
+        reportId: sessVideoId,
+        createdAt: "2026-12-20T00:01:00.000Z",
+        expiresAt: futureExp,
+        revoked: false,
+        viewCount: 0,
+        includeSlidesLink: false,
+        includeAudio: false,
+      });
+
+      // Negative control / preservation: cascade=false removes only pending items and preserves completed task + report + share link
+      const nonCascadeCount = await cleanupSessionLinkedActions({
+        store: sec3Store,
+        userId: uid,
+        sessionId: sessId,
+        cascade: false,
+      });
+      assert.equal(nonCascadeCount, 1);
+      assert.equal(await sec3Store.getActionItem(uid, pendingTaskId), null);
+      assert.equal((await sec3Store.getActionItem(uid, completedTaskId))?.status, "completed");
+      assert.ok(await sec3Store.getWhitePaperReport(uid, sessReportId));
+      assert.ok(await sec3Store.getReportShareLink(sessTokenPrimary));
+
+      // Cascade delete (cascade=true) removes completed searchQuery report + sibling video report + share links,
+      // clears artifact fields, and still preserves the completed task.
+      const cascadeCount = await cleanupSessionLinkedActions({
+        store: sec3Store,
+        userId: uid,
+        sessionId: sessId,
+        cascade: true,
+      });
+      assert.equal(cascadeCount, 1);
+      assert.equal((await sec3Store.getActionItem(uid, completedTaskId))?.status, "completed");
+      assert.equal(await sec3Store.getWhitePaperReport(uid, sessReportId), null);
+      assert.equal(await sec3Store.getWhitePaperReport(uid, sessVideoId), null);
+      assert.equal(await sec3Store.getReportShareLink(sessTokenPrimary), null);
+      assert.equal(await sec3Store.getReportShareLink(sessTokenVideo), null);
+      const dismissedSessWp = await sec3Store.getActionItem(uid, completedWpActionId);
+      assert.equal(dismissedSessWp?.status, "dismissed");
+      assert.equal(dismissedSessWp?.whitePaperId, undefined);
+      assert.equal(dismissedSessWp?.videoStatus, undefined);
     }
 
     console.log("live-companion.ts: all checks passed!");
