@@ -13,6 +13,8 @@ final class BiometricLockManager {
     private(set) var policy: BiometricLockPolicy
     private(set) var isAuthenticating = false
     private(set) var lastError: String?
+    private var deepLinkDispatcher: (@MainActor (URL) -> Void)?
+    private var lockStateObserver: (@MainActor (Bool) -> Void)?
 
     var isEnabled: Bool {
         policy.isEnabled
@@ -20,6 +22,14 @@ final class BiometricLockManager {
 
     var isLocked: Bool {
         policy.isLocked
+    }
+
+    var shouldAllowCommands: Bool {
+        policy.shouldAllowCommands
+    }
+
+    var pendingDeepLink: URL? {
+        policy.pendingDeepLink
     }
 
     var biometryLabel: String {
@@ -51,20 +61,113 @@ final class BiometricLockManager {
         self.policy = BiometricLockPolicy(isEnabled: enabled, graceIntervalSeconds: 5)
     }
 
-    func setEnabled(_ enabled: Bool) {
+    func setLockStateObserver(_ observer: @escaping @MainActor (Bool) -> Void) {
+        lockStateObserver = observer
+        observer(policy.isLocked)
+    }
+
+    private func notifyLockStateIfChanged(from previousLocked: Bool) {
+        if policy.isLocked != previousLocked {
+            lockStateObserver?(policy.isLocked)
+        }
+    }
+
+    func bindDeepLinkDispatcher(_ dispatcher: @escaping @MainActor (URL) -> Void) {
+        deepLinkDispatcher = dispatcher
+        drainPendingDeepLinkIfUnlocked()
+    }
+
+    /// Dispatches `url` immediately when unlocked (after checking grace expiry),
+    /// or queues it in `policy` until authentication succeeds.
+    func dispatchOrQueueDeepLink(_ url: URL, fallback: (@MainActor (URL) -> Void)? = nil) {
+        let wasLocked = policy.isLocked
+        let allowed = policy.routeOrQueueDeepLink(url)
+        notifyLockStateIfChanged(from: wasLocked)
+        guard let allowed else { return }
+        if let dispatcher = deepLinkDispatcher ?? fallback {
+            dispatcher(allowed)
+        }
+    }
+
+    private func drainPendingDeepLinkIfUnlocked() {
+        guard let dispatcher = deepLinkDispatcher,
+              let pending = policy.takePendingDeepLink() else { return }
+        dispatcher(pending)
+    }
+
+    private func applyEnabled(_ enabled: Bool) {
+        let wasLocked = policy.isLocked
         UserDefaults.standard.set(enabled, forKey: Self.preferenceKey)
         policy.setEnabled(enabled)
         lastError = nil
+        notifyLockStateIfChanged(from: wasLocked)
+    }
+
+    /// Enabling lock takes effect immediately; disabling requires biometric/passcode authentication
+    /// whenever the device supports local authentication.
+    @discardableResult
+    func setEnabledWithAuthentication(_ enabled: Bool) async -> Bool {
+        if enabled {
+            applyEnabled(true)
+            return true
+        }
+        guard policy.requiresAuthenticationToDisable else {
+            applyEnabled(false)
+            return true
+        }
+        guard !isAuthenticating else { return false }
+        isAuthenticating = true
+        lastError = nil
+        defer { isAuthenticating = false }
+
+        let context = LAContext()
+        context.localizedCancelTitle = "Cancel"
+        var evalError: NSError?
+        let authPolicy: LAPolicy = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &evalError)
+            ? .deviceOwnerAuthentication
+            : .deviceOwnerAuthenticationWithBiometrics
+
+        let supportsAuth = context.canEvaluatePolicy(authPolicy, error: &evalError)
+        guard supportsAuth else {
+            if policy.canDisable(authenticated: false, deviceSupportsAuthentication: false) {
+                applyEnabled(false)
+                return true
+            }
+            return false
+        }
+
+        do {
+            let reason = "Authenticate with \(biometryLabel) to turn off Meeker app lock."
+            let ok = try await context.evaluatePolicy(authPolicy, localizedReason: reason)
+            if policy.canDisable(authenticated: ok, deviceSupportsAuthentication: true) {
+                applyEnabled(false)
+                return true
+            }
+            return false
+        } catch {
+            lastError = "Authentication required to turn off \(biometryLabel) lock."
+            return false
+        }
     }
 
     func noteDidEnterBackground() {
         policy.noteBackgrounded()
     }
 
+    func noteWillEnterForeground() {
+        let wasLocked = policy.isLocked
+        policy.noteWillEnterForeground()
+        notifyLockStateIfChanged(from: wasLocked)
+    }
+
     func noteBecameActive() {
+        let wasLocked = policy.isLocked
         policy.noteBecameActive()
-        if policy.isLocked {
+        notifyLockStateIfChanged(from: wasLocked)
+        if policy.consumeAutoPromptIfNeeded() {
             Task { await authenticate() }
+        } else if !policy.isLocked {
+            drainPendingDeepLinkIfUnlocked()
         }
     }
 
@@ -83,7 +186,10 @@ final class BiometricLockManager {
 
         guard context.canEvaluatePolicy(authPolicy, error: &evalError) else {
             // Device has neither biometrics nor passcode configured — unlock safely so user is not trapped.
+            let wasLocked = policy.isLocked
             policy.markUnlocked()
+            notifyLockStateIfChanged(from: wasLocked)
+            drainPendingDeepLinkIfUnlocked()
             return
         }
 
@@ -91,7 +197,10 @@ final class BiometricLockManager {
             let reason = "Unlock Meeker to view your private notes, projects, and tasks."
             let ok = try await context.evaluatePolicy(authPolicy, localizedReason: reason)
             if ok {
+                let wasLocked = policy.isLocked
                 policy.markUnlocked()
+                notifyLockStateIfChanged(from: wasLocked)
+                drainPendingDeepLinkIfUnlocked()
             }
         } catch {
             lastError = "Authentication cancelled. Tap Unlock to try again."

@@ -142,8 +142,12 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         for name in [UIScene.willDeactivateNotification, UIScene.didEnterBackgroundNotification,
-                     UIScene.didActivateNotification, UIScene.didDisconnectNotification] {
+                     UIScene.willEnterForegroundNotification, UIScene.didActivateNotification,
+                     UIScene.didDisconnectNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(updatePreview(_:)), name: name, object: nil)
+        }
+        BiometricLockManager.shared.setLockStateObserver { locked in
+            BiometricLockWindowCoordinator.shared.sync(isLocked: locked)
         }
         MeekerNotificationManager.shared.registerCategories()
         MorningBriefingBackgroundTask.register()
@@ -189,6 +193,24 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
     // synchronously so a presented sheet cannot appear above the privacy view.
     @objc private func updatePreview(_ notification: Notification) {
         guard let scene = notification.object as? UIWindowScene else { return }
+        if notification.name == UIScene.didDisconnectNotification {
+            BiometricLockWindowCoordinator.shared.removeScene(scene)
+        } else if notification.name == UIScene.didEnterBackgroundNotification {
+            let anyForeground = UIApplication.shared.connectedScenes.contains {
+                $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive
+            }
+            if !anyForeground {
+                BiometricLockManager.shared.noteDidEnterBackground()
+            }
+        } else if notification.name == UIScene.willEnterForegroundNotification {
+            BiometricLockManager.shared.noteWillEnterForeground()
+            if BiometricLockManager.shared.isLocked {
+                BiometricLockWindowCoordinator.shared.sync(isLocked: true)
+            }
+        } else if notification.name == UIScene.didActivateNotification {
+            BiometricLockManager.shared.noteBecameActive()
+            BiometricLockWindowCoordinator.shared.sync(isLocked: BiometricLockManager.shared.isLocked)
+        }
         let leaving = notification.name == UIScene.willDeactivateNotification
             || notification.name == UIScene.didEnterBackgroundNotification
         let hide = leaving && (UserDefaults.standard.object(forKey: Self.switcherKey) as? Bool ?? true)
@@ -243,6 +265,214 @@ private final class SwitcherCover: UIView {
     }
 
     required init?(coder: NSCoder) { nil }
+}
+
+private struct BiometricLockShieldView: View {
+    let biometricLock: BiometricLockManager
+
+    var body: some View {
+        ZStack {
+            MeekerTheme.canvas.ignoresSafeArea()
+            VStack(spacing: 18) {
+                Image(systemName: biometricLock.biometrySymbol)
+                    .font(.system(size: 46, weight: .medium))
+                    .foregroundStyle(MeekerTheme.amber)
+                    .accessibilityHidden(true)
+                Text("Meeker is Locked")
+                    .font(.title2.bold())
+                Text("Authenticate with \(biometricLock.biometryLabel) to continue.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 300)
+                if let error = biometricLock.lastError {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    Task { await biometricLock.authenticate() }
+                } label: {
+                    Label("Unlock with \(biometricLock.biometryLabel)", systemImage: biometricLock.biometrySymbol)
+                        .font(.headline)
+                        .foregroundStyle(MeekerTheme.onAccent)
+                }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .disabled(biometricLock.isAuthenticating)
+                .accessibilityIdentifier("biometricLock.unlock")
+            }
+            .padding(32)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityIdentifier("biometricLock.shield")
+    }
+}
+
+/// Covers every connected `UIWindowScene` above presented sheets and full-screen covers
+/// whenever `BiometricLockManager.shared.isLocked` is true.
+@MainActor
+private final class BiometricLockWindowCoordinator {
+    static let shared = BiometricLockWindowCoordinator()
+
+    #if !targetEnvironment(macCatalyst)
+    private var lockWindows: [ObjectIdentifier: UIWindow] = [:]
+    #else
+    private final class CatalystLockContainerView: UIView {
+        override var canBecomeFirstResponder: Bool { true }
+    }
+    private final class WeakHiddenView {
+        weak var view: UIView?
+        let wasHidden: Bool
+        init(_ view: UIView) {
+            self.view = view
+            self.wasHidden = view.isHidden
+        }
+    }
+    private final class CatalystOverlayEntry {
+        let container: CatalystLockContainerView
+        let controller: UIHostingController<BiometricLockShieldView>
+        var hiddenSiblings: [ObjectIdentifier: WeakHiddenView] = [:]
+
+        init(controller: UIHostingController<BiometricLockShieldView>) {
+            self.controller = controller
+            let container = CatalystLockContainerView(frame: .zero)
+            container.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            container.isUserInteractionEnabled = true
+            container.accessibilityViewIsModal = true
+            controller.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            controller.view.frame = container.bounds
+            container.addSubview(controller.view)
+            self.container = container
+        }
+
+        func hideSiblings(in window: UIWindow) {
+            for subview in window.subviews where subview !== container && !(subview is SwitcherCover) {
+                let id = ObjectIdentifier(subview)
+                if hiddenSiblings[id] == nil {
+                    hiddenSiblings[id] = WeakHiddenView(subview)
+                }
+                subview.isHidden = true
+            }
+        }
+
+        func restoreSiblings() {
+            for record in hiddenSiblings.values {
+                record.view?.isHidden = record.wasHidden
+            }
+            hiddenSiblings.removeAll()
+        }
+    }
+    private var catalystOverlays: [ObjectIdentifier: CatalystOverlayEntry] = [:]
+    #endif
+
+    func sync(isLocked: Bool) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        #if !targetEnvironment(macCatalyst)
+        if isLocked {
+            let activeIds = Set(scenes.map(ObjectIdentifier.init))
+            for (sceneId, window) in lockWindows where !activeIds.contains(sceneId) {
+                window.isHidden = true
+                window.rootViewController = nil
+                window.windowScene = nil
+                lockWindows.removeValue(forKey: sceneId)
+            }
+            for scene in scenes {
+                let sceneId = ObjectIdentifier(scene)
+                let lockWindow: UIWindow
+                if let existing = lockWindows[sceneId] {
+                    lockWindow = existing
+                } else {
+                    let window = UIWindow(windowScene: scene)
+                    window.windowLevel = UIWindow.Level.normal + 10
+                    window.backgroundColor = .clear
+                    window.accessibilityViewIsModal = true
+                    let host = UIHostingController(rootView: BiometricLockShieldView(biometricLock: BiometricLockManager.shared))
+                    host.view.backgroundColor = .clear
+                    window.rootViewController = host
+                    lockWindows[sceneId] = window
+                    lockWindow = window
+                }
+                for existingWindow in scene.windows where existingWindow !== lockWindow && existingWindow.windowLevel == .normal {
+                    existingWindow.endEditing(true)
+                }
+                lockWindow.frame = scene.coordinateSpace.bounds
+                if lockWindow.isHidden || !lockWindow.isKeyWindow {
+                    lockWindow.makeKeyAndVisible()
+                }
+            }
+        } else {
+            for (_, window) in lockWindows {
+                let scene = window.windowScene
+                window.isHidden = true
+                window.rootViewController = nil
+                window.windowScene = nil
+                if let primary = scene?.windows.first(where: { $0 !== window && $0.windowLevel == .normal && !$0.isHidden }) {
+                    primary.makeKey()
+                }
+            }
+            lockWindows.removeAll()
+        }
+        #else
+        if isLocked {
+            var activeWindowIds: Set<ObjectIdentifier> = []
+            for scene in scenes {
+                for window in scene.windows where window.windowLevel == .normal {
+                    let winId = ObjectIdentifier(window)
+                    activeWindowIds.insert(winId)
+                    let entry: CatalystOverlayEntry
+                    if let existing = catalystOverlays[winId] {
+                        entry = existing
+                    } else {
+                        let host = UIHostingController(rootView: BiometricLockShieldView(biometricLock: BiometricLockManager.shared))
+                        entry = CatalystOverlayEntry(controller: host)
+                        catalystOverlays[winId] = entry
+                    }
+                    window.endEditing(true)
+                    if entry.container.superview !== window {
+                        window.addSubview(entry.container)
+                    }
+                    entry.container.frame = window.bounds
+                    entry.controller.view.frame = entry.container.bounds
+                    entry.hideSiblings(in: window)
+                    window.bringSubviewToFront(entry.container)
+                    entry.container.becomeFirstResponder()
+                }
+            }
+            for (winId, entry) in catalystOverlays where !activeWindowIds.contains(winId) {
+                entry.restoreSiblings()
+                entry.container.removeFromSuperview()
+                catalystOverlays.removeValue(forKey: winId)
+            }
+        } else {
+            for (_, entry) in catalystOverlays {
+                entry.restoreSiblings()
+                entry.container.removeFromSuperview()
+            }
+            catalystOverlays.removeAll()
+        }
+        #endif
+    }
+
+    func removeScene(_ scene: UIWindowScene) {
+        #if !targetEnvironment(macCatalyst)
+        let sceneId = ObjectIdentifier(scene)
+        if let window = lockWindows.removeValue(forKey: sceneId) {
+            window.isHidden = true
+            window.rootViewController = nil
+            window.windowScene = nil
+        }
+        #else
+        for window in scene.windows {
+            let winId = ObjectIdentifier(window)
+            if let entry = catalystOverlays.removeValue(forKey: winId) {
+                entry.restoreSiblings()
+                entry.container.removeFromSuperview()
+            }
+        }
+        #endif
+    }
 }
 
 @main
@@ -301,18 +531,12 @@ struct MeekerApp: App {
     var body: some Scene {
         WindowGroup { workspace }
             .commands {
-                MeekerMenuCommands(model: model)
+                MeekerMenuCommands(model: model, biometricLock: biometricLock)
             }
 
         WindowGroup("Conversation", id: AppleWindowSceneID.memoryConversation, for: String.self) { $sessionId in
             Group {
-                if biometricLock.isLocked {
-                    ContentUnavailableView(
-                        "Meeker is Locked",
-                        systemImage: biometricLock.biometrySymbol,
-                        description: Text("Unlock Meeker to view this conversation.")
-                    )
-                } else if let validId = AppleWindowSceneID.validatedSessionID(sessionId) {
+                if let validId = AppleWindowSceneID.validatedSessionID(sessionId) {
                     MemoryConversationWindowView(model: model, sessionId: validId)
                 } else {
                     ContentUnavailableView(
@@ -323,6 +547,18 @@ struct MeekerApp: App {
             }
             .environment(model)
             .modifier(WorkspaceStyle())
+            .overlay {
+                if biometricLock.isLocked {
+                    BiometricLockShieldView(biometricLock: biometricLock)
+                        .transition(.opacity)
+                }
+            }
+        }
+    }
+
+    private func routeDeepLink(_ url: URL) {
+        biometricLock.dispatchOrQueueDeepLink(url) { allowedURL in
+            model.handleDeepLink(allowedURL)
         }
     }
 
@@ -331,13 +567,14 @@ struct MeekerApp: App {
             activityType: activity.activityType,
             userInfo: activity.userInfo
         ) {
-            model.handleDeepLink(url)
+            routeDeepLink(url)
         }
     }
 
     @ViewBuilder private var workspace: some View {
-        if model.storageUnavailable {
-            ContentUnavailableView {
+        Group {
+            if model.storageUnavailable {
+                ContentUnavailableView {
                 Label("Can’t open Meeker", systemImage: "externaldrive.badge.exclamationmark")
             } description: {
                 Text(
@@ -437,16 +674,20 @@ struct MeekerApp: App {
             )
             .animation(reduceMotion ? nil : .snappy, value: model.toastMessage)
             .task {
+                biometricLock.bindDeepLinkDispatcher { url in
+                    model.handleDeepLink(url)
+                }
+                BiometricLockWindowCoordinator.shared.sync(isLocked: biometricLock.isLocked)
                 MeekerNotificationManager.shared.configure(
                     onDeepLink: { url in
-                        model.handleDeepLink(url)
+                        routeDeepLink(url)
                     },
                     onDeviceTokenUpdated: { tokenHex in
                         Task { await model.syncPushDeviceRegistration(apnsToken: tokenHex) }
                     }
                 )
                 MeekerQuickActionRouter.shared.bind { url in
-                    model.handleDeepLink(url)
+                    routeDeepLink(url)
                 }
                 LiveActivityManager.shared.reconcileOrphanedActivities()
                 darwinNotifier.startObserving()
@@ -456,7 +697,7 @@ struct MeekerApp: App {
                 let args = ProcessInfo.processInfo.arguments
                 if let idx = args.firstIndex(of: "--open-url"), idx + 1 < args.count,
                    let launchURL = URL(string: args[idx + 1]) {
-                    model.handleDeepLink(launchURL)
+                    routeDeepLink(launchURL)
                 }
                 #endif
                 await model.checkCloudHealthAndSync()
@@ -464,12 +705,12 @@ struct MeekerApp: App {
                 model.startLiveSyncStream()
             }
             .onOpenURL { url in
-                model.handleDeepLink(url)
+                routeDeepLink(url)
             }
             .onReceive(NotificationCenter.default.publisher(for: .meekerExternalStoreDidChange)) { _ in
                 model.reloadExternalAppGroupUpdatesIfNeeded()
             }
-            .userActivity(activeHandoff.kind.rawValue, isActive: !model.storageUnavailable) { activity in
+            .userActivity(activeHandoff.kind.rawValue, isActive: !model.storageUnavailable && !biometricLock.isLocked) { activity in
                 let spec = activeHandoff
                 activity.title = spec.kind.defaultTitle
                 activity.isEligibleForHandoff = true
@@ -483,7 +724,7 @@ struct MeekerApp: App {
             .onContinueUserActivity(CSSearchableItemActionType) { activity in
                 if let identifier = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
                    let url = SpotlightIndexRecord.resolveURL(fromUniqueIdentifier: identifier) {
-                    model.handleDeepLink(url)
+                    routeDeepLink(url)
                 }
             }
             .sheet(isPresented: $model.showSettings) {
@@ -498,47 +739,11 @@ struct MeekerApp: App {
                 .environment(model)
             }
             .modifier(WorkspaceStyle())
-            .overlay {
-                if biometricLock.isLocked {
-                    ZStack {
-                        MeekerTheme.canvas.ignoresSafeArea()
-                        VStack(spacing: 18) {
-                            Image(systemName: biometricLock.biometrySymbol)
-                                .font(.system(size: 46, weight: .medium))
-                                .foregroundStyle(MeekerTheme.amber)
-                                .accessibilityHidden(true)
-                            Text("Meeker is Locked")
-                                .font(.title2.bold())
-                            Text("Authenticate with \(biometricLock.biometryLabel) to continue.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: 300)
-                            if let error = biometricLock.lastError {
-                                Text(error)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Button {
-                                Task { await biometricLock.authenticate() }
-                            } label: {
-                                Label("Unlock with \(biometricLock.biometryLabel)", systemImage: biometricLock.biometrySymbol)
-                                    .font(.headline)
-                                    .foregroundStyle(MeekerTheme.onAccent)
-                            }
-                            .controlSize(.large)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(biometricLock.isAuthenticating)
-                        }
-                        .padding(32)
-                    }
-                    .transition(.opacity)
-                }
-            }
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .active:
                     biometricLock.noteBecameActive()
+                    BiometricLockWindowCoordinator.shared.sync(isLocked: biometricLock.isLocked)
                     model.handleAppBecameActive()
                 case .inactive:
                     break
@@ -549,6 +754,13 @@ struct MeekerApp: App {
                 @unknown default:
                     break
                 }
+            }
+        }
+        }
+        .overlay {
+            if biometricLock.isLocked {
+                BiometricLockShieldView(biometricLock: biometricLock)
+                    .transition(.opacity)
             }
         }
     }
@@ -595,74 +807,94 @@ private struct WindowSceneChromeBridge: UIViewRepresentable {
 
 private struct MeekerMenuCommands: Commands {
     let model: MeekerAppModel
+    let biometricLock: BiometricLockManager
+
+    private func trigger(_ route: AppleCommandRoute) {
+        guard biometricLock.shouldAllowCommands else { return }
+        biometricLock.dispatchOrQueueDeepLink(route.url) { allowedURL in
+            model.handleDeepLink(allowedURL)
+        }
+    }
 
     var body: some Commands {
+        let locked = !biometricLock.shouldAllowCommands
+
         CommandGroup(replacing: .newItem) {
             Button(AppleCommandRoute.newCaptureSession.menuTitle) {
-                model.handleDeepLink(AppleCommandRoute.newCaptureSession.url)
+                trigger(.newCaptureSession)
             }
             .keyboardShortcut("n", modifiers: .command)
+            .disabled(locked)
         }
 
         CommandGroup(replacing: .appSettings) {
             Button(AppleCommandRoute.openSettings.menuTitle) {
-                model.handleDeepLink(AppleCommandRoute.openSettings.url)
+                trigger(.openSettings)
             }
             .keyboardShortcut(",", modifiers: .command)
+            .disabled(locked)
         }
 
         CommandMenu("Capture") {
             Button(model.speech.isRecording ? "Stop Dictation" : "Start Dictation") {
-                model.handleDeepLink(AppleCommandRoute.toggleVoiceCapture.url)
+                trigger(.toggleVoiceCapture)
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
+            .disabled(locked)
 
             Button(AppleCommandRoute.openLiveCompanion.menuTitle) {
-                model.handleDeepLink(AppleCommandRoute.openLiveCompanion.url)
+                trigger(.openLiveCompanion)
             }
             .keyboardShortcut("l", modifiers: [.command, .shift])
+            .disabled(locked)
 
             Button(AppleCommandRoute.openMeetingMode.menuTitle) {
-                model.handleDeepLink(AppleCommandRoute.openMeetingMode.url)
+                trigger(.openMeetingMode)
             }
             .keyboardShortcut("m", modifiers: [.command, .shift])
+            .disabled(locked)
 
             Divider()
 
             Button(AppleCommandRoute.toggleFocusTimer.menuTitle) {
-                model.handleDeepLink(AppleCommandRoute.toggleFocusTimer.url)
+                trigger(.toggleFocusTimer)
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
-            .disabled(model.activeFocusSession == nil)
+            .disabled(locked || model.activeFocusSession == nil)
         }
 
         CommandMenu("Navigate") {
             Button(AppleCommandRoute.openCapture.menuTitle) {
-                model.handleDeepLink(AppleCommandRoute.openCapture.url)
+                trigger(.openCapture)
             }
             .keyboardShortcut("1", modifiers: .command)
+            .disabled(locked)
 
             Button(AppleCommandRoute.openToday.menuTitle) {
-                model.handleDeepLink(AppleCommandRoute.openToday.url)
+                trigger(.openToday)
             }
             .keyboardShortcut("2", modifiers: .command)
+            .disabled(locked)
 
             Button(AppleCommandRoute.openProjects.menuTitle) {
-                model.handleDeepLink(AppleCommandRoute.openProjects.url)
+                trigger(.openProjects)
             }
             .keyboardShortcut("3", modifiers: .command)
+            .disabled(locked)
 
             Button(AppleCommandRoute.openMemory.menuTitle) {
-                model.handleDeepLink(AppleCommandRoute.openMemory.url)
+                trigger(.openMemory)
             }
             .keyboardShortcut("4", modifiers: .command)
+            .disabled(locked)
 
             Divider()
 
             Button(AppleCommandRoute.searchMemory.menuTitle) {
-                model.handleDeepLink(AppleCommandRoute.searchMemory.url)
+                trigger(.searchMemory)
             }
             .keyboardShortcut("f", modifiers: .command)
+            .disabled(locked)
         }
     }
 }

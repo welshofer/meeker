@@ -896,12 +896,22 @@ private struct SettingsDetail: View {
             "Lock with \(BiometricLockManager.shared.biometryLabel)",
             isOn: Binding(
                 get: { BiometricLockManager.shared.isEnabled },
-                set: { BiometricLockManager.shared.setEnabled($0) }
+                set: { enabled in
+                    Task {
+                        await BiometricLockManager.shared.setEnabledWithAuthentication(enabled)
+                    }
+                }
             )
         )
+        .disabled(BiometricLockManager.shared.isAuthenticating)
         .accessibilityIdentifier("privacy.biometric")
         Text("Require \(BiometricLockManager.shared.biometryLabel) or device passcode when returning to Meeker.")
             .font(.footnote).foregroundStyle(.secondary)
+        if let lockError = BiometricLockManager.shared.lastError, BiometricLockManager.shared.isEnabled {
+            Text(lockError)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
 
         Toggle("Show transcript in Live Activities", isOn: $showRecordingPreview)
             .onChange(of: showRecordingPreview) { _, enabled in

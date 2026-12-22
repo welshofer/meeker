@@ -30,6 +30,92 @@ struct AppleDeviceIntelligenceTests {
         #expect(!enabled.isLocked)
     }
 
+    @Test func biometricLockPolicyGatesDeepLinksCommandsAndDisableAuthentication() throws {
+        let settingsURL = try #require(URL(string: "meeker://settings"))
+        let liveURL = try #require(URL(string: "meeker://capture?action=live"))
+
+        var policy = BiometricLockPolicy(isEnabled: true, graceIntervalSeconds: 5)
+        #expect(policy.isLocked)
+        #expect(!policy.shouldAllowCommands)
+        #expect(policy.requiresAuthenticationToDisable)
+        #expect(!policy.canDisable(authenticated: false, deviceSupportsAuthentication: true))
+        #expect(policy.canDisable(authenticated: true, deviceSupportsAuthentication: true))
+        #expect(policy.canDisable(authenticated: false, deviceSupportsAuthentication: false))
+
+        // While locked, deep links queue (latest wins) and are never dispatched or popped.
+        #expect(policy.routeOrQueueDeepLink(settingsURL) == nil)
+        #expect(policy.pendingDeepLink == settingsURL)
+        #expect(policy.takePendingDeepLink() == nil)
+        #expect(policy.routeOrQueueDeepLink(liveURL) == nil)
+        #expect(policy.pendingDeepLink == liveURL)
+
+        // Unlocking enables commands and yields the queued deep link exactly once.
+        policy.markUnlocked()
+        #expect(policy.shouldAllowCommands)
+        #expect(policy.takePendingDeepLink() == liveURL)
+        #expect(policy.takePendingDeepLink() == nil)
+        #expect(policy.pendingDeepLink == nil)
+
+        // Once unlocked, deep links pass straight through without queuing.
+        #expect(policy.routeOrQueueDeepLink(settingsURL) == settingsURL)
+        #expect(policy.pendingDeepLink == nil)
+
+        // Duplicate background callbacks keep the earliest timestamp for grace enforcement.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        policy.noteBackgrounded(at: t0)
+        policy.noteBackgrounded(at: t0.addingTimeInterval(4))
+        policy.noteBecameActive(at: t0.addingTimeInterval(6))
+        #expect(policy.isLocked)
+
+        // Warm-wake deep link arriving after grace expiry (before noteBecameActive) locks and queues immediately.
+        policy.markUnlocked()
+        policy.noteBackgrounded(at: t0)
+        #expect(policy.routeOrQueueDeepLink(settingsURL, at: t0.addingTimeInterval(10)) == nil)
+        #expect(policy.isLocked)
+        #expect(policy.pendingDeepLink == settingsURL)
+        #expect(policy.needsAutoPrompt)
+
+        // Warm-wake deep link within grace period passes straight through without locking.
+        policy.markUnlocked()
+        #expect(policy.takePendingDeepLink() == settingsURL)
+        policy.noteBackgrounded(at: t0)
+        #expect(policy.routeOrQueueDeepLink(liveURL, at: t0.addingTimeInterval(2)) == liveURL)
+        #expect(!policy.isLocked)
+
+        // willEnterForeground enforces grace expiry before .foregroundInactive callbacks.
+        policy.noteWillEnterForeground(at: t0.addingTimeInterval(10))
+        #expect(policy.isLocked)
+        #expect(policy.needsAutoPrompt)
+
+        // Auto-prompt fires at most once per lock episode so cancelling CoreAuthUI (.inactive -> .active) never loops.
+        let firstPrompt = policy.consumeAutoPromptIfNeeded()
+        #expect(firstPrompt)
+        let secondPrompt = policy.consumeAutoPromptIfNeeded()
+        #expect(!secondPrompt)
+        policy.noteBecameActive(at: t0.addingTimeInterval(12))
+        #expect(policy.isLocked)
+        let afterCancelActive = policy.consumeAutoPromptIfNeeded()
+        #expect(!afterCancelActive)
+
+        // Backgrounding while locked and returning re-arms auto-prompt once.
+        policy.noteBackgrounded(at: t0.addingTimeInterval(15))
+        policy.noteBecameActive(at: t0.addingTimeInterval(16))
+        #expect(policy.isLocked)
+        let rearmedPrompt = policy.consumeAutoPromptIfNeeded()
+        #expect(rearmedPrompt)
+        let rearmedRepeat = policy.consumeAutoPromptIfNeeded()
+        #expect(!rearmedRepeat)
+
+        // Disabling lock clears pending routes and allows commands.
+        #expect(policy.routeOrQueueDeepLink(settingsURL, at: t0.addingTimeInterval(17)) == nil)
+        policy.setEnabled(false)
+        #expect(!policy.isLocked)
+        #expect(policy.shouldAllowCommands)
+        #expect(!policy.requiresAuthenticationToDisable)
+        #expect(policy.pendingDeepLink == nil)
+        #expect(!policy.needsAutoPrompt)
+    }
+
     @Test func visionOCRFormatterDropsLowConfidenceNoiseAndPreservesReadingOrder() {
         let observations: [AppleVisionOCRFormatter.Observation] = [
             .init(text: "  Whiteboard Notes  ", confidence: 0.94),

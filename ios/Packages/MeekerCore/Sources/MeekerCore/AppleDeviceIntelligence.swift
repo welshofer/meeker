@@ -9,37 +9,115 @@ public struct BiometricLockPolicy: Equatable, Sendable {
     public var graceIntervalSeconds: TimeInterval
     public private(set) var isLocked: Bool
     public private(set) var backgroundedAt: Date?
+    public private(set) var pendingDeepLink: URL?
+    public private(set) var needsAutoPrompt: Bool
 
     public init(isEnabled: Bool, graceIntervalSeconds: TimeInterval = 5, startLocked: Bool? = nil) {
         self.isEnabled = isEnabled
         self.graceIntervalSeconds = max(0, graceIntervalSeconds)
-        self.isLocked = startLocked ?? isEnabled
+        let initiallyLocked = startLocked ?? isEnabled
+        self.isLocked = initiallyLocked
+        self.pendingDeepLink = nil
+        self.needsAutoPrompt = initiallyLocked
+    }
+
+    public var shouldAllowCommands: Bool {
+        !isLocked
+    }
+
+    public var requiresAuthenticationToDisable: Bool {
+        isEnabled
+    }
+
+    public func canDisable(authenticated: Bool, deviceSupportsAuthentication: Bool) -> Bool {
+        guard isEnabled else { return true }
+        if !deviceSupportsAuthentication {
+            return true
+        }
+        return authenticated
+    }
+
+    private mutating func lockIfGraceExpired(at now: Date) {
+        guard isEnabled else {
+            isLocked = false
+            backgroundedAt = nil
+            needsAutoPrompt = false
+            return
+        }
+        if let leftAt = backgroundedAt, now.timeIntervalSince(leftAt) >= graceIntervalSeconds {
+            isLocked = true
+            needsAutoPrompt = true
+            backgroundedAt = nil
+        }
+    }
+
+    /// Returns `url` immediately when unlocked (after checking grace expiry); queues `url` (latest wins) and returns `nil` when locked.
+    public mutating func routeOrQueueDeepLink(_ url: URL, at now: Date = Date()) -> URL? {
+        lockIfGraceExpired(at: now)
+        if isLocked {
+            pendingDeepLink = url
+            return nil
+        }
+        return url
+    }
+
+    /// Atomically returns and clears any queued deep link once unlocked; returns `nil` while locked.
+    public mutating func takePendingDeepLink() -> URL? {
+        guard !isLocked else { return nil }
+        let pending = pendingDeepLink
+        pendingDeepLink = nil
+        return pending
+    }
+
+    /// Consumes the one-shot auto-prompt flag for the current lock episode so cancelling Face ID
+    /// (which triggers an `.inactive -> .active` transition) never re-prompts in a loop.
+    public mutating func consumeAutoPromptIfNeeded() -> Bool {
+        guard isLocked, needsAutoPrompt else { return false }
+        needsAutoPrompt = false
+        return true
     }
 
     public mutating func noteBackgrounded(at now: Date = Date()) {
         guard isEnabled else {
             isLocked = false
             backgroundedAt = nil
+            needsAutoPrompt = false
             return
         }
-        backgroundedAt = now
+        if backgroundedAt == nil {
+            backgroundedAt = now
+        }
+        if isLocked {
+            needsAutoPrompt = true
+        }
+    }
+
+    public mutating func noteWillEnterForeground(at now: Date = Date()) {
+        guard isEnabled else {
+            isLocked = false
+            backgroundedAt = nil
+            needsAutoPrompt = false
+            return
+        }
+        lockIfGraceExpired(at: now)
+        backgroundedAt = nil
     }
 
     public mutating func noteBecameActive(at now: Date = Date()) {
         guard isEnabled else {
             isLocked = false
             backgroundedAt = nil
+            needsAutoPrompt = false
             return
         }
-        if let leftAt = backgroundedAt, now.timeIntervalSince(leftAt) >= graceIntervalSeconds {
-            isLocked = true
-        }
+        lockIfGraceExpired(at: now)
         backgroundedAt = nil
     }
 
     public mutating func markUnlocked() {
         isLocked = false
         backgroundedAt = nil
+        needsAutoPrompt = false
     }
 
     public mutating func setEnabled(_ enabled: Bool) {
@@ -47,6 +125,8 @@ public struct BiometricLockPolicy: Equatable, Sendable {
         if !enabled {
             isLocked = false
             backgroundedAt = nil
+            pendingDeepLink = nil
+            needsAutoPrompt = false
         }
     }
 }
