@@ -592,6 +592,28 @@ function readSingleHeader(headers: http.IncomingHttpHeaders, name: string): stri
   return typeof raw === "string" ? raw : undefined;
 }
 
+function waitForDecoderDrain(
+  decoder: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress,
+  signal: AbortSignal,
+): Promise<void> {
+  if (decoder.destroyed || decoder.writableEnded || signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise<void>(resolve => {
+    const settle = () => {
+      decoder.off("drain", settle);
+      decoder.off("close", settle);
+      decoder.off("error", settle);
+      signal.removeEventListener("abort", settle);
+      resolve();
+    };
+    decoder.once("drain", settle);
+    decoder.once("close", settle);
+    decoder.once("error", settle);
+    signal.addEventListener("abort", settle, { once: true });
+  });
+}
+
 async function readPinnedResponseBodyWithLimit(
   res: PinnedHttpResponse,
   maxBytes: number,
@@ -600,6 +622,11 @@ async function readPinnedResponseBodyWithLimit(
 ): Promise<Buffer> {
   const limitMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
   const limitErr = () => new SourceIngestionError(`Remote response exceeds ${limitMb} MB limit`, 413);
+  const abortErr = () => {
+    const reason = signal.reason;
+    if (reason instanceof SourceIngestionError) return reason;
+    return new SourceIngestionError(`Timed out fetching URL after ${Math.round(timeoutMs / 1000)}s`, 502);
+  };
 
   const declaredLen = readSingleHeader(res.headers, "content-length");
   if (declaredLen) {
@@ -640,13 +667,13 @@ async function readPinnedResponseBodyWithLimit(
 
   const onAbort = () => {
     res.destroy?.();
-    decompressor?.destroy();
+    if (decompressor && !decompressor.destroyed) {
+      decompressor.destroy(abortErr());
+    }
   };
   if (signal.aborted) {
     onAbort();
-    const reason = signal.reason;
-    if (reason instanceof SourceIngestionError) throw reason;
-    throw new SourceIngestionError(`Timed out fetching URL after ${Math.round(timeoutMs / 1000)}s`, 502);
+    throw abortErr();
   }
   signal.addEventListener("abort", onAbort, { once: true });
 
@@ -655,6 +682,7 @@ async function readPinnedResponseBodyWithLimit(
       const chunks: Buffer[] = [];
       let total = 0;
       for await (const chunk of res.body) {
+        if (signal.aborted) break;
         const buf = Buffer.isBuffer(chunk)
           ? chunk
           : typeof chunk === "string"
@@ -668,6 +696,7 @@ async function readPinnedResponseBodyWithLimit(
         }
         chunks.push(buf);
       }
+      if (signal.aborted) throw abortErr();
       return Buffer.concat(chunks, total);
     }
 
@@ -679,6 +708,17 @@ async function readPinnedResponseBodyWithLimit(
     let rawTotal = 0;
 
     const decodePromise = new Promise<Buffer>((resolve, reject) => {
+      let settled = false;
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        res.destroy?.();
+        reject(
+          err instanceof SourceIngestionError
+            ? err
+            : new SourceIngestionError(`Failed to decode response: ${err.message}`, 502),
+        );
+      };
       decoder.on("data", (outChunk: Buffer) => {
         decodedTotal += outChunk.byteLength;
         if (decodedTotal > maxBytes) {
@@ -688,17 +728,30 @@ async function readPinnedResponseBodyWithLimit(
         }
         decodedChunks.push(outChunk);
       });
-      decoder.once("error", err => {
-        res.destroy?.();
-        reject(err instanceof SourceIngestionError ? err : new SourceIngestionError(`Failed to decode response: ${err.message}`, 502));
-      });
+      decoder.once("error", fail);
       decoder.once("end", () => {
+        if (settled) return;
+        settled = true;
         resolve(Buffer.concat(decodedChunks, decodedTotal));
       });
+      decoder.once("close", () => {
+        if (settled) return;
+        settled = true;
+        res.destroy?.();
+        reject(
+          signal.aborted
+            ? abortErr()
+            : new SourceIngestionError("Response decompression stream closed unexpectedly", 502),
+        );
+      });
     });
+    // Attach a rejection handler before the write loop so early decoder teardown
+    // during backpressure never triggers an unhandledRejection before await decodePromise.
+    decodePromise.catch(() => {});
 
     try {
       for await (const chunk of res.body) {
+        if (decoder.destroyed || signal.aborted) break;
         const buf = Buffer.isBuffer(chunk)
           ? chunk
           : typeof chunk === "string"
@@ -711,12 +764,13 @@ async function readPinnedResponseBodyWithLimit(
           decoder.destroy(limitErr());
           break;
         }
-        if (decoder.destroyed) break;
+        if (decoder.destroyed || signal.aborted) break;
         if (!decoder.write(buf)) {
-          await new Promise<void>(resolve => decoder.once("drain", resolve));
+          await waitForDecoderDrain(decoder, signal);
+          if (decoder.destroyed || signal.aborted) break;
         }
       }
-      if (!decoder.destroyed) decoder.end();
+      if (!decoder.destroyed && !signal.aborted) decoder.end();
     } catch (err) {
       res.destroy?.();
       if (!decoder.destroyed) decoder.destroy(err instanceof Error ? err : new Error(String(err)));
@@ -725,11 +779,7 @@ async function readPinnedResponseBodyWithLimit(
     return await decodePromise;
   } catch (err: any) {
     if (err instanceof SourceIngestionError) throw err;
-    if (signal.aborted) {
-      const reason = signal.reason;
-      if (reason instanceof SourceIngestionError) throw reason;
-      throw new SourceIngestionError(`Timed out fetching URL after ${Math.round(timeoutMs / 1000)}s`, 502);
-    }
+    if (signal.aborted) throw abortErr();
     throw new SourceIngestionError(`Failed reading response body: ${err?.message || String(err)}`, 502);
   } finally {
     signal.removeEventListener("abort", onAbort);
@@ -2504,6 +2554,180 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           }),
         /exceeds .* limit/,
       );
+
+      // Backpressured compressed stream teardown: oversized, corrupt, abort mid-backpressure, and valid large gzip
+      {
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => {
+          unhandled.push(reason);
+        };
+        process.on("unhandledRejection", onUnhandled);
+        const origGunzipWrite = zlib.Gunzip.prototype.write;
+        let backpressureHits = 0;
+        let onNextBackpressure: ((decoder: zlib.Gunzip) => void) | null = null;
+        zlib.Gunzip.prototype.write = function (this: zlib.Gunzip, ...args: any[]) {
+          const ok = origGunzipWrite.apply(this, args as any);
+          if (!ok) {
+            backpressureHits++;
+            const cb = onNextBackpressure;
+            if (cb) {
+              onNextBackpressure = null;
+              cb(this);
+            }
+          }
+          return ok;
+        } as typeof zlib.Gunzip.prototype.write;
+        try {
+          const withDeadline = async <T>(label: string, p: Promise<T>, ms = 1_000): Promise<T> => {
+            let timer: NodeJS.Timeout | undefined;
+            try {
+              return await Promise.race([
+                p,
+                new Promise<never>((_, reject) => {
+                  timer = setTimeout(() => reject(new Error(`${label} hung past ${ms}ms`)), ms);
+                }),
+              ]);
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          };
+
+          // Build a deterministic >64KB compressed payload (exceeds Node zlib writableHighWaterMark)
+          // whose decompressed output exceeds maxBytes (96KB)
+          const pseudoRandom = Buffer.alloc(72 * 1024);
+          let seed = 0x12345678;
+          for (let i = 0; i < pseudoRandom.byteLength; i++) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            pseudoRandom[i] = (seed >>> 24) & 0xff;
+          }
+          const backpressuredBombGz = zlib.gzipSync(Buffer.concat([pseudoRandom, Buffer.alloc(64 * 1024, 0)]));
+          assert.ok(backpressuredBombGz.byteLength > 65_536, "Compressed test chunk must exceed zlib highWaterMark");
+
+          const hitsBeforeBomb = backpressureHits;
+          await assert.rejects(
+            () =>
+              withDeadline(
+                "backpressured zip-bomb",
+                readPinnedResponseBodyWithLimit(
+                  {
+                    statusCode: 200,
+                    headers: { "content-type": "text/plain", "content-encoding": "gzip" },
+                    body: (async function* () {
+                      yield backpressuredBombGz;
+                    })(),
+                    destroy: () => {},
+                  },
+                  96 * 1024,
+                  new AbortController().signal,
+                  1_000,
+                ),
+              ),
+            (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 413,
+          );
+          assert.ok(backpressureHits > hitsBeforeBomb, "zip-bomb sub-test must trigger decoder backpressure");
+
+          // Backpressured corrupt gzip (>64KB chunk) must reject with 502 without hanging
+          const backpressuredCorrupt = Buffer.concat([
+            Buffer.from([0x1f, 0x8b, 0x08, 0x00]),
+            Buffer.alloc(70 * 1024, 0xff),
+          ]);
+          const hitsBeforeCorrupt = backpressureHits;
+          await assert.rejects(
+            () =>
+              withDeadline(
+                "backpressured corrupt gzip",
+                readPinnedResponseBodyWithLimit(
+                  {
+                    statusCode: 200,
+                    headers: { "content-type": "text/plain", "content-encoding": "gzip" },
+                    body: (async function* () {
+                      yield backpressuredCorrupt;
+                    })(),
+                    destroy: () => {},
+                  },
+                  256 * 1024,
+                  new AbortController().signal,
+                  1_000,
+                ),
+              ),
+            (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 502,
+          );
+          assert.ok(backpressureHits > hitsBeforeCorrupt, "corrupt gzip sub-test must trigger decoder backpressure");
+
+          // AbortSignal firing strictly while waitForDecoderDrain is awaiting backpressure must settle <1s with 502
+          const abortCtrl = new AbortController();
+          const partialGz = zlib.gzipSync(pseudoRandom).subarray(0, 70 * 1024);
+          assert.ok(partialGz.byteLength > 65_536, "Partial gzip chunk must exceed zlib highWaterMark");
+          let releaseBody: (() => void) | undefined;
+          let abortedWhileAwaitingDrain = false;
+          const hitsBeforeAbort = backpressureHits;
+          onNextBackpressure = decoder => {
+            // Fires right after decoder.write() returns false and waitForDecoderDrain attaches its listeners.
+            queueMicrotask(() => {
+              abortedWhileAwaitingDrain = decoder.writableNeedDrain && !decoder.destroyed;
+              abortCtrl.abort();
+            });
+          };
+          await assert.rejects(
+            () =>
+              withDeadline(
+                "backpressured abort",
+                readPinnedResponseBodyWithLimit(
+                  {
+                    statusCode: 200,
+                    headers: { "content-type": "text/plain", "content-encoding": "gzip" },
+                    body: (async function* () {
+                      yield partialGz;
+                      await new Promise<void>(resolve => {
+                        releaseBody = resolve;
+                      });
+                    })(),
+                    destroy: () => {
+                      releaseBody?.();
+                    },
+                  },
+                  256 * 1024,
+                  abortCtrl.signal,
+                  1_000,
+                ),
+              ),
+            (err: unknown) => err instanceof SourceIngestionError && err.statusCode === 502,
+          );
+          assert.ok(backpressureHits > hitsBeforeAbort, "abort sub-test must trigger decoder backpressure");
+          assert.equal(abortedWhileAwaitingDrain, true, "abort must fire while decoder is actively awaiting drain");
+
+          // Preservation check: valid >64KB compressed payload under maxBytes still decodes identically
+          const validLargeGz = zlib.gzipSync(pseudoRandom);
+          assert.ok(validLargeGz.byteLength > 65_536, "Valid large gzip chunk must exercise backpressure drain");
+          const hitsBeforeValid = backpressureHits;
+          const decodedLarge = await withDeadline(
+            "valid large gzip",
+            readPinnedResponseBodyWithLimit(
+              {
+                statusCode: 200,
+                headers: { "content-type": "application/octet-stream", "content-encoding": "gzip" },
+                body: (async function* () {
+                  yield validLargeGz;
+                })(),
+                destroy: () => {},
+              },
+              256 * 1024,
+              new AbortController().signal,
+              1_000,
+            ),
+          );
+          assert.ok(backpressureHits > hitsBeforeValid, "valid large gzip sub-test must trigger decoder backpressure");
+          assert.ok(decodedLarge.equals(pseudoRandom), "Valid backpressured gzip must decode identically");
+
+          // Let pending microtasks/timers flush and assert zero unhandled rejections
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(unhandled.length, 0, `Expected zero unhandledRejection events, got ${unhandled.length}`);
+        } finally {
+          onNextBackpressure = null;
+          zlib.Gunzip.prototype.write = origGunzipWrite;
+          process.off("unhandledRejection", onUnhandled);
+        }
+      }
     }
 
     // 3. YouTube ID detection across all URL forms
