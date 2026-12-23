@@ -14,6 +14,7 @@ import { buildMeekerSelfKnowledgePrompt, isMeekerSelfKnowledgeQuery } from "../u
 try { (process as any).loadEnvFile?.(); } catch {}
 
 export const MODEL = process.env.GEMINI_MODEL || process.env.MODEL || "gemini-4-hydrogen";
+export const DEEP_RESEARCH_SEARCH_MODEL = process.env.GEMINI_WHITEPAPER_AUTHOR_MODEL || "gemini-4-neon";
 
 // Default to Vertex AI ADC on GCP/Cloud Run unless explicitly disabled for API-key local mode.
 if (process.env.GOOGLE_GENAI_USE_VERTEXAI !== "false") {
@@ -41,6 +42,9 @@ type AdkThinkingConfig = NonNullable<
 >;
 const LOW_THINKING_CONFIG: AdkThinkingConfig = {
   thinkingLevel: "LOW" as AdkThinkingConfig["thinkingLevel"],
+};
+const MEDIUM_THINKING_CONFIG: AdkThinkingConfig = {
+  thinkingLevel: "MEDIUM" as AdkThinkingConfig["thinkingLevel"],
 };
 
 export type AgentFactory = () => LlmAgent;
@@ -86,6 +90,20 @@ export const groundedSearcher: AgentFactory = () => new LlmAgent({
     "Follow the exact CONDENSED / DETAILED output format requested in the user prompt.",
   ].join(" "),
   generateContentConfig: { thinkingConfig: LOW_THINKING_CONFIG },
+  tools: [GOOGLE_SEARCH],
+});
+
+export const deepGroundedSearcher: AgentFactory = () => new LlmAgent({
+  name: "deep_grounded_searcher",
+  model: new Gemini({ model: DEEP_RESEARCH_SEARCH_MODEL }),
+  instruction: [
+    "You are Meeker's principal research analyst delivering serious, verified, executive-grade deep-dive research.",
+    "Perform multiple targeted Google Searches to cross-check claims across primary official documentation, peer-reviewed papers, regulatory filings, and authoritative benchmarks — never settle for shallow SEO summaries.",
+    "Never confuse the Meeker app with Mary Meeker or Meeker, Colorado unless the user explicitly asks about Mary Meeker or Colorado.",
+    "Synthesize dense, deeply sourced GitHub-Flavored Markdown reports with exact numbers, release dates, methodological caveats, comparison tables, competing viewpoints, and concrete recommendations.",
+    "Follow the exact CONDENSED / DETAILED output format requested in the user prompt.",
+  ].join(" "),
+  generateContentConfig: { thinkingConfig: MEDIUM_THINKING_CONFIG },
   tools: [GOOGLE_SEARCH],
 });
 
@@ -314,6 +332,18 @@ export async function askResearchAgent(
       { ...options, timeoutMs: options?.timeoutMs ?? 25_000 },
     );
     return { ...resp, selfKnowledge: true };
+  }
+  if (depth === "deep") {
+    try {
+      const resp = await askAgent(
+        deepGroundedSearcher,
+        buildResearchPrompt(query, depth),
+        { ...options, timeoutMs: options?.timeoutMs ?? 150_000 },
+      );
+      return { ...resp, selfKnowledge: false };
+    } catch (err: any) {
+      console.warn(`[agents] deepGroundedSearcher (${DEEP_RESEARCH_SEARCH_MODEL}) failed, falling back to groundedSearcher:`, String(err?.message || err).slice(0, 140));
+    }
   }
   const resp = await askAgent(
     groundedSearcher,

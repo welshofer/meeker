@@ -5,7 +5,15 @@ import { fileURLToPath } from "node:url";
 import type { BrandKit, ReportStyle } from "../types";
 import { ensureAccessibleColorOnBg, isValidHexColor } from "./brand-kit";
 
-export type ChartKind = "bar" | "horizontalBar" | "line" | "donut" | "waterfall";
+export type ChartKind =
+  | "bar"
+  | "horizontalBar"
+  | "line"
+  | "donut"
+  | "waterfall"
+  | "timeline"
+  | "flow"
+  | "smallMultiples";
 
 export interface ChartRenderOptions {
   /** Override outer SVG canvas background (e.g. matching a slide theme's canvasBgHex seamlessly). */
@@ -14,6 +22,13 @@ export interface ChartRenderOptions {
   borderless?: boolean;
   /** Show top colored accent bar (default true; set false for borderless slide charts). */
   showTopRule?: boolean;
+  /**
+   * Subtractive editorial craft mode (inspired by Google DemoLab research-visuals):
+   * 3:2 (960x640) borderless pure #FFFFFF flat canvas, tabular numerals, single restrained focal
+   * accent + neutral gray supporting marks, solid ground text halos, no card chrome, no top
+   * accent bar, no subtitle, and no in-canvas source footer (attribution sits in figcaption).
+   */
+  subtractive?: boolean;
   /** Optional active Brand Kit overriding primary & secondary series palette colors. */
   brandKit?: BrandKit;
   /** Fit the chart to a split or full-width Slides figure and omit repeated slide headings. */
@@ -37,6 +52,56 @@ export interface ChartSeries {
   values: number[];
 }
 
+export interface ChartMilestone {
+  date: string;
+  label: string;
+  detail?: string;
+  highlight?: boolean;
+}
+
+export interface ChartFlowNode {
+  id: string;
+  label: string;
+  sublabel?: string;
+  lane?: number;
+  highlight?: boolean;
+}
+
+export interface ChartFlowEdge {
+  from: string;
+  to: string;
+  label?: string;
+}
+
+export interface ChartSmallMultiplePanel {
+  title: string;
+  unit?: string;
+  categories: string[];
+  values: number[];
+  highlightIndex?: number;
+}
+
+export interface AnnotatedCutoutCallout {
+  label: string;
+  detail?: string;
+  side: "left" | "right";
+  /** Normalized X coordinate inside the centered subject image bounds (0..1). */
+  targetX: number;
+  /** Normalized Y coordinate inside the centered subject image bounds (0..1). */
+  targetY: number;
+  highlight?: boolean;
+}
+
+export interface AnnotatedCutoutSpec {
+  /** Concise declarative heading (omit on standalone named cutaways). */
+  title?: string;
+  /** Transparent RGBA PNG buffer produced by Nano Banana 3. */
+  imageData: Buffer;
+  imageMimeType: string;
+  /** 2–8 concise margin callouts pointing to exact subject parts. */
+  callouts: AnnotatedCutoutCallout[];
+}
+
 export interface PublicationChartSpec {
   kind: ChartKind;
   title: string;
@@ -46,12 +111,17 @@ export interface PublicationChartSpec {
   categories?: string[];
   points?: ChartDataPoint[];
   series?: ChartSeries[];
+  milestones?: ChartMilestone[];
+  nodes?: ChartFlowNode[];
+  edges?: ChartFlowEdge[];
+  panels?: ChartSmallMultiplePanel[];
   /** Optional factual reference in the same units as the horizontal slide bars. */
   benchmark?: { label: string; value: number };
 }
 
 interface StylePalette {
   slide?: boolean;
+  subtractive?: boolean;
   bg: string;
   cardBg: string;
   border: string;
@@ -195,19 +265,62 @@ function renderWrappedText(opts: {
   fontWeight?: string | number;
   fill: string;
   verticalCenter?: boolean;
+  haloBg?: string;
+  haloWidth?: number;
 }): string {
-  const { x, y, lines, lineHeight, anchor, fontFamily, fontSize, fontWeight, fill, verticalCenter } = opts;
+  const { x, y, lines, lineHeight, anchor, fontFamily, fontSize, fontWeight, fill, verticalCenter, haloBg, haloWidth } = opts;
   const weightAttr = fontWeight ? ` font-weight="${fontWeight}"` : "";
+  const haloAttr = haloBg
+    ? ` paint-order="stroke" stroke="${haloBg}" stroke-width="${haloWidth ?? 4.5}" stroke-linejoin="round"`
+    : "";
   const startY = verticalCenter && lines.length > 1
     ? y - ((lines.length - 1) * lineHeight) / 2
     : y;
   if (lines.length <= 1) {
-    return `<text x="${x.toFixed(1)}" y="${startY.toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(fontFamily)}" font-size="${fontSize}"${weightAttr} fill="${fill}">${escXml(lines[0] || "")}</text>`;
+    return `<text x="${x.toFixed(1)}" y="${startY.toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(fontFamily)}" font-size="${fontSize}"${weightAttr} fill="${fill}"${haloAttr}>${escXml(lines[0] || "")}</text>`;
   }
   const tspans = lines
     .map((line, idx) => `<tspan x="${x.toFixed(1)}" dy="${idx === 0 ? 0 : lineHeight}">${escXml(line)}</tspan>`)
     .join("");
-  return `<text x="${x.toFixed(1)}" y="${startY.toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(fontFamily)}" font-size="${fontSize}"${weightAttr} fill="${fill}">${tspans}</text>`;
+  return `<text x="${x.toFixed(1)}" y="${startY.toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(fontFamily)}" font-size="${fontSize}"${weightAttr} fill="${fill}"${haloAttr}>${tspans}</text>`;
+}
+
+function subtractivePalette(basePal: StylePalette, canvasBgHex?: string, brandKit?: BrandKit): StylePalette {
+  const ground = canvasBgHex && isValidHexColor(canvasBgHex) ? canvasBgHex : "#FFFFFF";
+  const rawAccent = brandKit?.enabled && isValidHexColor(brandKit.primaryHex)
+    ? brandKit.primaryHex
+    : basePal.primary === "#111111" ? "#1D4ED8" : basePal.primary;
+  const accent = ensureAccessibleColorOnBg(rawAccent, ground, 3.5);
+  const rawSecond = brandKit?.enabled && isValidHexColor(brandKit.secondaryHex)
+    ? brandKit.secondaryHex
+    : "#0F766E";
+  const secondHue = ensureAccessibleColorOnBg(rawSecond, ground, 3.5);
+  const sans = "-apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif";
+  return {
+    subtractive: true,
+    bg: ground,
+    cardBg: ground,
+    border: "#D8DCE0",
+    title: "#111111",
+    subtitle: "#575B5F",
+    axis: "#575B5F",
+    grid: "#E6E9ED",
+    muted: "#767B82",
+    primary: accent,
+    // Restrained palette: focal accent first, neutral grays for supporting series, second hue only if multi-series demands it.
+    series: [accent, "#6B7280", secondHue, "#9CA3AF", "#374151", "#CBD5E1"],
+    fontHeading: sans,
+    fontBody: sans,
+  };
+}
+
+function subtractiveBarFill(p: ChartDataPoint, points: ChartDataPoint[], pal: StylePalette, isNegative: boolean): string {
+  if (isNegative) return "#B91C1C";
+  const hasExplicitHighlight = points.some(pt => pt.highlight);
+  if (hasExplicitHighlight) {
+    return p.highlight ? pal.primary : "#CBD5E1";
+  }
+  return pal.primary;
 }
 
 function formatNumber(n: number, unit?: string, slide = false): string {
@@ -311,14 +424,19 @@ export function renderPublicationChartSVG(
     ...(opts?.canvasBgHex ? { bg: opts.canvasBgHex, cardBg: opts.canvasBgHex } : {}),
   };
   const slide = opts?.slide;
-  const pal = slide ? slideChartPalette(reportPalette, slide) : reportPalette;
-  const borderless = Boolean(slide || opts?.borderless);
-  const showTopRule = !slide && (opts?.showTopRule ?? !borderless);
-  const W = slide ? (slide.wide ? 1600 : 900) : 920;
-  const H = slide ? 640 : 520;
-  const title = truncateLabel(spec.title || "Quantitative Analysis", 66);
-  const subtitle = spec.subtitle ? truncateLabel(spec.subtitle, 92) : "";
-  const source = spec.sourceNote ? truncateLabel(spec.sourceNote, 106) : "";
+  const isSubtractive = Boolean(!slide && opts?.subtractive);
+  const pal = slide
+    ? slideChartPalette(reportPalette, slide)
+    : isSubtractive
+      ? subtractivePalette(basePal, opts?.canvasBgHex, opts?.brandKit)
+      : reportPalette;
+  const borderless = Boolean(slide || isSubtractive || opts?.borderless);
+  const showTopRule = !slide && !isSubtractive && (opts?.showTopRule ?? !borderless);
+  const W = slide ? (slide.wide ? 1600 : 900) : isSubtractive ? 960 : 920;
+  const H = slide ? 640 : isSubtractive ? 640 : 520;
+  const title = truncateLabel(spec.title || "Quantitative Analysis", isSubtractive ? 78 : 66);
+  const subtitle = !isSubtractive && spec.subtitle ? truncateLabel(spec.subtitle, 92) : "";
+  const source = !isSubtractive && spec.sourceNote ? truncateLabel(spec.sourceNote, 106) : "";
 
   const headerLines: string[] = [
     borderless
@@ -328,10 +446,23 @@ export function renderPublicationChartSVG(
   if (showTopRule) {
     headerLines.push(`<rect x="0" y="0" width="${W}" height="5" rx="2" fill="${pal.primary}"/>`);
   }
-  const padX = borderless ? 20 : 32;
+  const padX = isSubtractive ? 28 : borderless ? 20 : 32;
   const labels = slide && slideChartLabels(spec, slide.title, pal, W, H);
   if (labels) headerLines.push(...labels.header);
-  else headerLines.push(
+  else if (isSubtractive) {
+    const titleLines = wrapLabelLines(title, 68, 2);
+    headerLines.push(renderWrappedText({
+      x: padX,
+      y: 36,
+      lines: titleLines,
+      lineHeight: 28,
+      anchor: "start",
+      fontFamily: pal.fontHeading,
+      fontSize: 22,
+      fontWeight: 700,
+      fill: pal.title,
+    }));
+  } else headerLines.push(
     `<text x="${padX}" y="${borderless ? 32 : 40}" font-family="${escXml(pal.fontHeading)}" font-size="24" font-weight="700" fill="${pal.title}">${escXml(title)}</text>`,
   );
   if (subtitle && !labels) {
@@ -339,11 +470,25 @@ export function renderPublicationChartSVG(
       `<text x="${padX}" y="${borderless ? 56 : 64}" font-family="${escXml(pal.fontBody)}" font-size="15.5" fill="${pal.subtitle}">${escXml(subtitle)}</text>`,
     );
   }
-  const plotTop = labels?.top ?? (subtitle ? (borderless ? 82 : 90) : (borderless ? 60 : 70));
-  const plotBottom = labels?.bottom ?? (H - (source ? 48 : 26));
+  const subTitleHeight = isSubtractive ? (wrapLabelLines(title, 68, 2).length > 1 ? 84 : 62) : 0;
+  const plotTop = labels?.top ?? (isSubtractive ? subTitleHeight : subtitle ? (borderless ? 82 : 90) : (borderless ? 60 : 70));
+  const plotBottom = labels?.bottom ?? (H - (isSubtractive ? 24 : source ? 48 : 26));
 
   let bodySvg = "";
-  if (spec.kind === "line" && spec.series && spec.series.length > 0 && spec.categories && spec.categories.length >= 2) {
+  if (spec.kind === "timeline" && ((spec.milestones && spec.milestones.length >= 2) || (spec.points && spec.points.length >= 2))) {
+    const milestones: ChartMilestone[] = spec.milestones && spec.milestones.length >= 2
+      ? spec.milestones
+      : (spec.points || []).map(p => ({
+          date: formatNumber(p.value, spec.unit),
+          label: p.label,
+          highlight: p.highlight,
+        }));
+    bodySvg = renderTimelineChart(milestones, pal, W, plotTop, plotBottom, padX);
+  } else if (spec.kind === "flow" && spec.nodes && spec.nodes.length >= 2) {
+    bodySvg = renderFlowDiagram(spec.nodes, spec.edges || [], pal, W, plotTop, plotBottom, padX);
+  } else if (spec.kind === "smallMultiples" && spec.panels && spec.panels.length >= 2) {
+    bodySvg = renderSmallMultiplesChart(spec.panels, spec.unit, pal, W, plotTop, plotBottom, padX);
+  } else if (spec.kind === "line" && spec.series && spec.series.length > 0 && spec.categories && spec.categories.length >= 2) {
     bodySvg = renderLineChart(spec.categories, spec.series, spec.unit, pal, W, plotTop, plotBottom);
   } else if (spec.kind === "donut" && spec.points && spec.points.length >= 2) {
     bodySvg = renderDonutChart(spec.points, spec.unit, pal, W, plotTop, plotBottom);
@@ -377,8 +522,9 @@ export function renderPublicationChartSVG(
        <text x="${padX}" y="${H - 13}" font-family="${escXml(pal.fontBody)}" font-size="12.5" fill="${pal.muted}">${escXml(source)}</text>`
     : "";
 
+  const svgStyleAttr = isSubtractive ? ` style="font-variant-numeric: tabular-nums;"` : "";
   return [
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${escXml(title)}">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${escXml(title)}"${svgStyleAttr}>`,
     ...headerLines,
     bodySvg,
     footerSvg,
@@ -502,12 +648,17 @@ function renderVerticalBarChart(
     const yBot = Math.max(zeroY, yVal);
     const h = Math.max(3, yBot - yTop);
     const x = left + idx * slotW + (slotW - barW) / 2;
-    const fill = v < 0 ? "#DC2626" : p.highlight ? pal.series[0] : pal.series[idx % pal.series.length];
-    out.push(`<rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="6" fill="${fill}" opacity="0.93"/>`);
+    const fill = pal.subtractive
+      ? subtractiveBarFill(p, safePts, pal, v < 0)
+      : (v < 0 ? "#DC2626" : p.highlight ? pal.series[0] : pal.series[idx % pal.series.length]);
+    const barRx = pal.subtractive ? 2 : 6;
+    out.push(`<rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="${barRx}" fill="${fill}"${pal.subtractive ? "" : ' opacity="0.93"'}/>`);
     const labelY = v < 0
       ? Math.min(top + chartH + 15, yBot + 17)
       : Math.max(top + 15, yTop - 8);
-    out.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="15.5" font-weight="700" fill="${v < 0 ? "#B91C1C" : pal.title}">${escXml(formatNumber(v, unit))}</text>`);
+    const valHalo = pal.subtractive ? ` paint-order="stroke" stroke="${pal.bg}" stroke-width="4.5" stroke-linejoin="round"` : "";
+    const valFill = v < 0 ? "#B91C1C" : (pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? pal.axis : pal.title);
+    out.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="15.5" font-weight="${pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? 600 : 700}" fill="${valFill}"${valHalo}>${escXml(formatNumber(v, unit))}</text>`);
     const wrapped = wrapLabelLines(p.label, maxCharsPerLine, 2);
     out.push(renderWrappedText({
       x: x + barW / 2,
@@ -654,11 +805,14 @@ function renderHorizontalBarChart(
       const xVal = xOf(p.value);
       const bx = Math.min(zeroX, xVal);
       const bw = Math.max(4, Math.abs(xVal - zeroX));
-      const fill = p.value < 0 ? "#DC2626" : p.highlight ? pal.series[0] : pal.series[idx % pal.series.length];
-      out.push(`<rect x="${bx.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${barH.toFixed(1)}" rx="6" fill="${fill}" opacity="0.93"/>`);
+      const fill = pal.subtractive
+        ? subtractiveBarFill(p, safePts, pal, p.value < 0)
+        : (p.value < 0 ? "#DC2626" : p.highlight ? pal.series[0] : pal.series[idx % pal.series.length]);
+      out.push(`<rect x="${bx.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${barH.toFixed(1)}" rx="${pal.subtractive ? 2 : 6}" fill="${fill}"${pal.subtractive ? "" : ' opacity="0.93"'}/>`);
       const labelX = p.value < 0 ? bx - 8 : bx + bw + 8;
       const anchor = p.value < 0 ? "end" : "start";
-      out.push(`<text x="${labelX.toFixed(1)}" y="${(y + barH / 2 + 5).toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(pal.fontBody)}" font-size="15" font-weight="700" fill="${p.value < 0 ? "#B91C1C" : pal.title}">${escXml(formatNumber(p.value, unit))}</text>`);
+      const valHalo = pal.subtractive ? ` paint-order="stroke" stroke="${pal.bg}" stroke-width="4.5" stroke-linejoin="round"` : "";
+      out.push(`<text x="${labelX.toFixed(1)}" y="${(y + barH / 2 + 5).toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(pal.fontBody)}" font-size="15" font-weight="700" fill="${p.value < 0 ? "#B91C1C" : pal.title}"${valHalo}>${escXml(formatNumber(p.value, unit))}</text>`);
     });
     return out.join("\n");
   }
@@ -682,9 +836,11 @@ function renderHorizontalBarChart(
     const mag = Math.abs(p.value);
     const w = (mag / maxMag) * chartW;
     const y = top + idx * rowH + (rowH - barH) / 2;
-    const fill = allNegative
-      ? (p.highlight ? "#991B1B" : lossRamp[idx % lossRamp.length])
-      : (p.highlight ? pal.series[0] : pal.series[idx % pal.series.length]);
+    const fill = pal.subtractive
+      ? (allNegative ? (p.highlight ? "#991B1B" : "#CBD5E1") : subtractiveBarFill(p, safePts, pal, false))
+      : allNegative
+        ? (p.highlight ? "#991B1B" : lossRamp[idx % lossRamp.length])
+        : (p.highlight ? pal.series[0] : pal.series[idx % pal.series.length]);
     const wrapped = wrapLabelLines(p.label, maxCharsPerLine, 2);
     out.push(renderWrappedText({
       x: left - 14,
@@ -694,12 +850,14 @@ function renderHorizontalBarChart(
       anchor: "end",
       fontFamily: pal.fontBody,
       fontSize: 15,
-      fontWeight: 600,
-      fill: pal.title,
+      fontWeight: pal.subtractive && safePts.some(pt => pt.highlight) ? (p.highlight ? 700 : 500) : 600,
+      fill: pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? pal.axis : pal.title,
       verticalCenter: true,
     }));
-    out.push(`<rect x="${left}" y="${y.toFixed(1)}" width="${Math.max(4, w).toFixed(1)}" height="${barH.toFixed(1)}" rx="6" fill="${fill}" opacity="0.93"/>`);
-    out.push(`<text x="${(left + Math.max(4, w) + 10).toFixed(1)}" y="${(y + barH / 2 + 5.5).toFixed(1)}" text-anchor="start" font-family="${escXml(pal.fontBody)}" font-size="15.5" font-weight="700" fill="${allNegative ? "#991B1B" : pal.title}">${escXml(formatNumber(p.value, unit))}</text>`);
+    out.push(`<rect x="${left}" y="${y.toFixed(1)}" width="${Math.max(4, w).toFixed(1)}" height="${barH.toFixed(1)}" rx="${pal.subtractive ? 2 : 6}" fill="${fill}"${pal.subtractive ? "" : ' opacity="0.93"'}/>`);
+    const valHalo = pal.subtractive ? ` paint-order="stroke" stroke="${pal.bg}" stroke-width="4.5" stroke-linejoin="round"` : "";
+    const valFill = allNegative ? "#991B1B" : (pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? pal.axis : pal.title);
+    out.push(`<text x="${(left + Math.max(4, w) + 10).toFixed(1)}" y="${(y + barH / 2 + 5.5).toFixed(1)}" text-anchor="start" font-family="${escXml(pal.fontBody)}" font-size="15.5" font-weight="${pal.subtractive && safePts.some(pt => pt.highlight) && !p.highlight ? 600 : 700}" fill="${valFill}"${valHalo}>${escXml(formatNumber(p.value, unit))}</text>`);
   });
 
   return out.join("\n");
@@ -814,7 +972,8 @@ function renderLineChart(
         : idx === coords.length - 1;
       if (showLabel) {
         const anchor = idx === 0 ? "start" : idx === coords.length - 1 ? "end" : "middle";
-        out.push(`<text x="${c.x.toFixed(1)}" y="${Math.max(plotTop + 14, c.y - 12).toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(pal.fontBody)}" font-size="14" font-weight="700" fill="${color}">${escXml(formatNumber(c.val, unit))}</text>`);
+        const haloAttr = pal.subtractive ? ` paint-order="stroke" stroke="${pal.bg}" stroke-width="5" stroke-linejoin="round"` : "";
+        out.push(`<text x="${c.x.toFixed(1)}" y="${Math.max(plotTop + 14, c.y - 12).toFixed(1)}" text-anchor="${anchor}" font-family="${escXml(pal.fontBody)}" font-size="14" font-weight="700" fill="${color}"${haloAttr}>${escXml(formatNumber(c.val, unit))}</text>`);
       }
     });
   });
@@ -1010,7 +1169,7 @@ function renderWaterfallChart(
     } else {
       labelY = Math.max(top + 15, drawY - 8);
     }
-    out.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="15" font-weight="700" fill="${seg.isTotal ? pal.title : fill}">${escXml(signedLabel)}</text>`);
+    out.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="${escXml(pal.fontBody)}" font-size="15" font-weight="700" fill="${seg.isTotal ? pal.title : fill}"${pal.subtractive ? ` paint-order="stroke" stroke="${pal.bg}" stroke-width="4.5" stroke-linejoin="round"` : ""}>${escXml(signedLabel)}</text>`);
 
     const wrapped = wrapLabelLines(seg.label, maxCharsPerLine, 2);
     out.push(renderWrappedText({
@@ -1026,6 +1185,585 @@ function renderWaterfallChart(
     }));
   });
 
+  return out.join("\n");
+}
+
+function renderTimelineChart(
+  milestones: ChartMilestone[],
+  pal: StylePalette,
+  W: number,
+  top: number,
+  bottom: number,
+  padX: number,
+): string {
+  const safe = milestones
+    .filter(m => String(m?.label || "").trim().length > 0)
+    .slice(0, 7);
+  if (safe.length < 2) return "";
+
+  const left = Math.max(padX + 66, 94);
+  const right = W - Math.max(padX + 66, 94);
+  const spanW = Math.max(200, right - left);
+  const spineY = top + (bottom - top) * 0.5;
+  const out: string[] = [];
+
+  // Quiet horizontal milestone spine
+  out.push(`<line x1="${left.toFixed(1)}" y1="${spineY.toFixed(1)}" x2="${right.toFixed(1)}" y2="${spineY.toFixed(1)}" stroke="${pal.border}" stroke-width="2"/>`);
+
+  const step = spanW / (safe.length - 1);
+  const colBudget = Math.max(120, Math.min(230, step * 1.55));
+  const maxLabelChars = Math.max(14, Math.min(26, Math.floor(colBudget / 8.2)));
+  const maxDetailChars = Math.max(16, Math.min(30, Math.floor(colBudget / 7.2)));
+
+  safe.forEach((m, idx) => {
+    const cx = left + step * idx;
+    const above = idx % 2 === 0;
+    const isHi = Boolean(m.highlight);
+    const stemLen = 42;
+    const stemEndY = above ? spineY - stemLen : spineY + stemLen;
+
+    // Quiet vertical hairline stem
+    out.push(`<line x1="${cx.toFixed(1)}" y1="${spineY.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${stemEndY.toFixed(1)}" stroke="${isHi ? pal.primary : pal.border}" stroke-width="${isHi ? 1.8 : 1.25}"/>`);
+    // Node marker on spine with white knockout ring
+    out.push(`<circle cx="${cx.toFixed(1)}" cy="${spineY.toFixed(1)}" r="${isHi ? 9 : 7}" fill="${pal.bg}"/>`);
+    out.push(`<circle cx="${cx.toFixed(1)}" cy="${spineY.toFixed(1)}" r="${isHi ? 6.5 : 4.8}" fill="${isHi ? pal.primary : pal.axis}"/>`);
+
+    const dateText = truncateLabel(String(m.date || ""), 18);
+    const labelLines = wrapLabelLines(m.label, maxLabelChars, 2);
+    const detailLines = m.detail ? wrapLabelLines(m.detail, maxDetailChars, 2) : [];
+
+    // Clamp text X cleanly so first/last items never clip canvas margins
+    const halfBox = Math.min(colBudget / 2, 108);
+    const textX = Math.max(padX + halfBox, Math.min(W - padX - halfBox, cx));
+
+    if (above) {
+      const detailH = detailLines.length * 15.5;
+      const labelH = labelLines.length * 18.5;
+      const detailY = stemEndY - 12 - (detailLines.length > 0 ? (detailLines.length - 1) * 15.5 : 0);
+      const labelY = stemEndY - 12 - detailH - (detailLines.length > 0 ? 6 : 0) - (labelLines.length - 1) * 18.5;
+      const dateY = labelY - 20;
+
+      if (dateText) {
+        out.push(renderWrappedText({
+          x: textX,
+          y: Math.max(top + 14, dateY),
+          lines: [dateText],
+          lineHeight: 16,
+          anchor: "middle",
+          fontFamily: pal.fontBody,
+          fontSize: 13.5,
+          fontWeight: 700,
+          fill: isHi ? pal.primary : pal.axis,
+          haloBg: pal.bg,
+        }));
+      }
+      out.push(renderWrappedText({
+        x: textX,
+        y: Math.max(top + 34, labelY),
+        lines: labelLines,
+        lineHeight: 18.5,
+        anchor: "middle",
+        fontFamily: pal.fontBody,
+        fontSize: 15,
+        fontWeight: isHi ? 700 : 600,
+        fill: pal.title,
+        haloBg: pal.bg,
+      }));
+      if (detailLines.length > 0) {
+        out.push(renderWrappedText({
+          x: textX,
+          y: Math.max(top + 34 + labelH, detailY),
+          lines: detailLines,
+          lineHeight: 15.5,
+          anchor: "middle",
+          fontFamily: pal.fontBody,
+          fontSize: 12.5,
+          fill: pal.subtitle,
+          haloBg: pal.bg,
+        }));
+      }
+    } else {
+      let curY = stemEndY + 20;
+      if (dateText) {
+        out.push(renderWrappedText({
+          x: textX,
+          y: curY,
+          lines: [dateText],
+          lineHeight: 16,
+          anchor: "middle",
+          fontFamily: pal.fontBody,
+          fontSize: 13.5,
+          fontWeight: 700,
+          fill: isHi ? pal.primary : pal.axis,
+          haloBg: pal.bg,
+        }));
+        curY += 20;
+      }
+      out.push(renderWrappedText({
+        x: textX,
+        y: curY,
+        lines: labelLines,
+        lineHeight: 18.5,
+        anchor: "middle",
+        fontFamily: pal.fontBody,
+        fontSize: 15,
+        fontWeight: isHi ? 700 : 600,
+        fill: pal.title,
+        haloBg: pal.bg,
+      }));
+      curY += labelLines.length * 18.5 + 4;
+      if (detailLines.length > 0 && curY + detailLines.length * 15.5 <= bottom + 8) {
+        out.push(renderWrappedText({
+          x: textX,
+          y: curY,
+          lines: detailLines,
+          lineHeight: 15.5,
+          anchor: "middle",
+          fontFamily: pal.fontBody,
+          fontSize: 12.5,
+          fill: pal.subtitle,
+          haloBg: pal.bg,
+        }));
+      }
+    }
+  });
+
+  return out.join("\n");
+}
+
+function renderFlowDiagram(
+  nodes: ChartFlowNode[],
+  edges: ChartFlowEdge[],
+  pal: StylePalette,
+  W: number,
+  top: number,
+  bottom: number,
+  padX: number,
+): string {
+  const safeNodes = nodes
+    .filter(n => String(n?.id || "").trim() && String(n?.label || "").trim())
+    .slice(0, 10);
+  if (safeNodes.length < 2) return "";
+
+  const nodeMap = new Map(safeNodes.map(n => [n.id, n]));
+  const safeEdges = edges.filter(e => nodeMap.has(e.from) && nodeMap.has(e.to) && e.from !== e.to);
+
+  // Compute topological column (lane) cleanly, respecting explicit numeric lanes if provided.
+  const hasExplicitLanes = safeNodes.some(n => typeof n.lane === "number" && Number.isFinite(n.lane));
+  const laneOf = new Map<string, number>();
+
+  if (hasExplicitLanes) {
+    const rawLanes = safeNodes.map(n => Math.max(0, Math.floor(Number(n.lane) || 0)));
+    const uniqueSorted = [...new Set(rawLanes)].sort((a, b) => a - b);
+    const remap = new Map(uniqueSorted.map((v, i) => [v, i]));
+    safeNodes.forEach((n, idx) => laneOf.set(n.id, remap.get(rawLanes[idx]) ?? 0));
+  } else {
+    const incoming = new Map<string, number>(safeNodes.map(n => [n.id, 0]));
+    const adj = new Map<string, string[]>(safeNodes.map(n => [n.id, []]));
+    for (const e of safeEdges) {
+      adj.get(e.from)!.push(e.to);
+      incoming.set(e.to, (incoming.get(e.to) ?? 0) + 1);
+    }
+    const queue = safeNodes.filter(n => (incoming.get(n.id) ?? 0) === 0).map(n => n.id);
+    if (queue.length === 0) queue.push(safeNodes[0].id);
+    for (const id of queue) laneOf.set(id, 0);
+
+    let guard = 0;
+    while (queue.length > 0 && guard < safeNodes.length * 6) {
+      guard++;
+      const cur = queue.shift()!;
+      const curLane = laneOf.get(cur) ?? 0;
+      for (const nxt of adj.get(cur) || []) {
+        const candidate = Math.min(4, curLane + 1);
+        if ((laneOf.get(nxt) ?? -1) < candidate) {
+          laneOf.set(nxt, candidate);
+          queue.push(nxt);
+        }
+      }
+    }
+    safeNodes.forEach((n, idx) => {
+      if (!laneOf.has(n.id)) laneOf.set(n.id, Math.min(3, idx));
+    });
+  }
+
+  // Group nodes by column
+  const colCount = Math.max(1, Math.max(...laneOf.values()) + 1);
+  const columns: ChartFlowNode[][] = Array.from({ length: colCount }, () => []);
+  for (const n of safeNodes) {
+    columns[laneOf.get(n.id) ?? 0].push(n);
+  }
+
+  const usableW = W - padX * 2;
+  const usableH = Math.max(180, bottom - top - 12);
+  const gapX = colCount >= 4 ? 44 : 62;
+  const boxW = Math.min(230, Math.max(140, (usableW - gapX * (colCount - 1)) / colCount));
+  const totalGridW = colCount * boxW + (colCount - 1) * gapX;
+  const startX = padX + (usableW - totalGridW) / 2;
+
+  const pos = new Map<string, { x: number; y: number; w: number; h: number; cx: number; cy: number }>();
+  columns.forEach((col, cIdx) => {
+    const colX = startX + cIdx * (boxW + gapX);
+    const maxRows = Math.max(1, col.length);
+    const gapY = maxRows >= 4 ? 18 : 26;
+    const boxH = Math.min(92, Math.max(60, (usableH - gapY * (maxRows - 1)) / maxRows));
+    const colH = maxRows * boxH + (maxRows - 1) * gapY;
+    const startY = top + (usableH - colH) / 2;
+    col.forEach((node, rIdx) => {
+      const y = startY + rIdx * (boxH + gapY);
+      pos.set(node.id, {
+        x: colX,
+        y,
+        w: boxW,
+        h: boxH,
+        cx: colX + boxW / 2,
+        cy: y + boxH / 2,
+      });
+    });
+  });
+
+  const out: string[] = [
+    `<defs>`,
+    `  <marker id="meeker-flow-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">`,
+    `    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="${pal.muted}"/>`,
+    `  </marker>`,
+    `  <marker id="meeker-flow-arrow-hi" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">`,
+    `    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="${pal.primary}"/>`,
+    `  </marker>`,
+    `</defs>`,
+  ];
+
+  // Draw directed hairline connectors first (underneath nodes)
+  for (const e of safeEdges) {
+    const a = pos.get(e.from);
+    const b = pos.get(e.to);
+    if (!a || !b) continue;
+    const hiEdge = Boolean(nodeMap.get(e.from)?.highlight && nodeMap.get(e.to)?.highlight);
+    const stroke = hiEdge ? pal.primary : pal.muted;
+    const marker = hiEdge ? "url(#meeker-flow-arrow-hi)" : "url(#meeker-flow-arrow)";
+
+    let pathD: string;
+    let midX: number;
+    let midY: number;
+
+    if (Math.abs(a.cx - b.cx) < 8) {
+      // Vertical connector in same column
+      const goingDown = b.cy > a.cy;
+      const y1 = goingDown ? a.y + a.h : a.y;
+      const y2 = goingDown ? b.y - 3 : b.y + b.h + 3;
+      pathD = `M ${a.cx.toFixed(1)} ${y1.toFixed(1)} L ${b.cx.toFixed(1)} ${y2.toFixed(1)}`;
+      midX = a.cx;
+      midY = (y1 + y2) / 2;
+    } else if (b.cx > a.cx) {
+      // Forward left-to-right smooth Bézier
+      const x1 = a.x + a.w;
+      const y1 = a.cy;
+      const x2 = b.x - 3;
+      const y2 = b.cy;
+      const ctrl = Math.max(22, (x2 - x1) * 0.48);
+      pathD = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + ctrl).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - ctrl).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      midX = (x1 + x2) / 2;
+      midY = (y1 + y2) / 2 - 7;
+    } else {
+      // Feedback loop routing cleanly below the boxes
+      const x1 = a.cx;
+      const y1 = a.y + a.h;
+      const x2 = b.cx;
+      const y2 = b.y + b.h + 3;
+      const arcY = Math.min(bottom - 14, Math.max(y1, y2) + 34);
+      pathD = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${arcY.toFixed(1)}, ${x2.toFixed(1)} ${arcY.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      midX = (x1 + x2) / 2;
+      midY = arcY - 6;
+    }
+
+    out.push(`<path d="${pathD}" fill="none" stroke="${stroke}" stroke-width="${hiEdge ? 1.9 : 1.4}" marker-end="${marker}"/>`);
+    if (e.label?.trim()) {
+      out.push(renderWrappedText({
+        x: midX,
+        y: midY,
+        lines: [truncateLabel(e.label, 18)],
+        lineHeight: 14,
+        anchor: "middle",
+        fontFamily: pal.fontBody,
+        fontSize: 11.5,
+        fontWeight: 600,
+        fill: hiEdge ? pal.primary : pal.axis,
+        haloBg: pal.bg,
+        haloWidth: 5,
+      }));
+    }
+  }
+
+  // Draw crisp subtractive node frames (hairline stroke, zero drop shadow, focal border only on highlight)
+  const maxLabelChars = Math.max(12, Math.floor((boxW - 22) / 8.2));
+  const maxSubChars = Math.max(14, Math.floor((boxW - 22) / 6.9));
+  for (const n of safeNodes) {
+    const p = pos.get(n.id)!;
+    const isHi = Boolean(n.highlight);
+    const fill = isHi ? "#F8FAFC" : pal.bg;
+    const stroke = isHi ? pal.primary : pal.border;
+    const strokeW = isHi ? 2 : 1.25;
+    out.push(`<rect x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" width="${p.w.toFixed(1)}" height="${p.h.toFixed(1)}" rx="4" fill="${fill}" stroke="${stroke}" stroke-width="${strokeW}"/>`);
+
+    const labelLines = wrapLabelLines(n.label, maxLabelChars, 2);
+    const subLines = n.sublabel ? wrapLabelLines(n.sublabel, maxSubChars, 2) : [];
+    const hasSub = subLines.length > 0;
+    const labelY = hasSub ? p.cy - (subLines.length * 6.5) - 2 : p.cy + 5;
+
+    out.push(renderWrappedText({
+      x: p.cx,
+      y: labelY,
+      lines: labelLines,
+      lineHeight: 17,
+      anchor: "middle",
+      fontFamily: pal.fontBody,
+      fontSize: 14,
+      fontWeight: isHi ? 700 : 600,
+      fill: isHi ? pal.primary : pal.title,
+      verticalCenter: true,
+    }));
+    if (hasSub) {
+      out.push(renderWrappedText({
+        x: p.cx,
+        y: p.cy + (labelLines.length * 8.5) + 4,
+        lines: subLines,
+        lineHeight: 14.5,
+        anchor: "middle",
+        fontFamily: pal.fontBody,
+        fontSize: 11.8,
+        fill: pal.subtitle,
+        verticalCenter: true,
+      }));
+    }
+  }
+
+  return out.join("\n");
+}
+
+function renderSmallMultiplesChart(
+  panels: ChartSmallMultiplePanel[],
+  defaultUnit: string | undefined,
+  pal: StylePalette,
+  W: number,
+  top: number,
+  bottom: number,
+  padX: number,
+): string {
+  const safePanels = panels
+    .filter(p => Array.isArray(p?.categories) && Array.isArray(p?.values) && p.categories.length >= 2 && p.values.length >= 2)
+    .slice(0, 4);
+  if (safePanels.length < 2) return "";
+
+  const cols = safePanels.length === 3 ? 3 : 2;
+  const rows = Math.ceil(safePanels.length / cols);
+  const gapX = 34;
+  const gapY = 30;
+  const usableW = W - padX * 2;
+  const usableH = Math.max(180, bottom - top - 8);
+  const cellW = (usableW - gapX * (cols - 1)) / cols;
+  const cellH = (usableH - gapY * (rows - 1)) / rows;
+  const out: string[] = [];
+
+  safePanels.forEach((panel, pIdx) => {
+    const col = pIdx % cols;
+    const row = Math.floor(pIdx / cols);
+    const x0 = padX + col * (cellW + gapX);
+    const y0 = top + row * (cellH + gapY);
+    const unit = panel.unit ?? defaultUnit;
+
+    // Quiet hairline top rule separating panel (no outer card box!)
+    out.push(`<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${(x0 + cellW).toFixed(1)}" y2="${y0.toFixed(1)}" stroke="${pal.border}" stroke-width="1"/>`);
+    out.push(`<text x="${x0.toFixed(1)}" y="${(y0 + 20).toFixed(1)}" font-family="${escXml(pal.fontBody)}" font-size="14.5" font-weight="700" fill="${pal.title}">${escXml(truncateLabel(panel.title, Math.floor(cellW / 8.5)))}</text>`);
+
+    const count = Math.min(panel.categories.length, panel.values.length, 6);
+    const items = Array.from({ length: count }, (_, i) => ({
+      label: String(panel.categories[i] ?? ""),
+      value: Number.isFinite(Number(panel.values[i])) ? Number(panel.values[i]) : 0,
+    }));
+    const maxMag = niceUpperBound(Math.max(...items.map(it => Math.abs(it.value)), 1) * 1.08);
+    const hiIdx = typeof panel.highlightIndex === "number" && panel.highlightIndex >= 0 && panel.highlightIndex < items.length
+      ? panel.highlightIndex
+      : items.reduce((best, it, i) => (Math.abs(it.value) > Math.abs(items[best].value) ? i : best), 0);
+
+    const pTop = y0 + 34;
+    const pBot = y0 + cellH - 8;
+    const rowH = Math.max(24, (pBot - pTop) / items.length);
+    const barH = Math.min(24, Math.max(12, rowH * 0.54));
+    const labelW = Math.min(cellW * 0.36, 128);
+    const valW = Math.min(cellW * 0.24, 78);
+    const barLeft = x0 + labelW + 8;
+    const barMaxW = Math.max(48, cellW - labelW - valW - 14);
+    const maxCatChars = Math.max(8, Math.floor(labelW / 7.5));
+
+    out.push(`<line x1="${barLeft.toFixed(1)}" y1="${pTop.toFixed(1)}" x2="${barLeft.toFixed(1)}" y2="${(pTop + rowH * items.length).toFixed(1)}" stroke="${pal.border}" stroke-width="1"/>`);
+
+    items.forEach((it, i) => {
+      const cy = pTop + i * rowH + rowH / 2;
+      const bw = Math.max(3, (Math.abs(it.value) / maxMag) * barMaxW);
+      const isHi = i === hiIdx;
+      const fill = it.value < 0 ? "#B91C1C" : isHi ? pal.primary : "#CBD5E1";
+
+      out.push(`<text x="${(barLeft - 8).toFixed(1)}" y="${(cy + 4.5).toFixed(1)}" text-anchor="end" font-family="${escXml(pal.fontBody)}" font-size="12.5" font-weight="${isHi ? 700 : 500}" fill="${isHi ? pal.title : pal.axis}">${escXml(truncateLabel(it.label, maxCatChars))}</text>`);
+      out.push(`<rect x="${barLeft.toFixed(1)}" y="${(cy - barH / 2).toFixed(1)}" width="${bw.toFixed(1)}" height="${barH.toFixed(1)}" rx="2" fill="${fill}"/>`);
+      out.push(`<text x="${(barLeft + bw + 7).toFixed(1)}" y="${(cy + 4.5).toFixed(1)}" text-anchor="start" font-family="${escXml(pal.fontBody)}" font-size="12.5" font-weight="${isHi ? 700 : 600}" fill="${it.value < 0 ? "#B91C1C" : isHi ? pal.title : pal.axis}" paint-order="stroke" stroke="${pal.bg}" stroke-width="4" stroke-linejoin="round">${escXml(formatNumber(it.value, unit))}</text>`);
+    });
+  });
+
+  return out.join("\n");
+}
+
+/**
+ * Composites a text-free transparent RGBA cutout from Nano Banana 3 onto a clean 960x640 (3:2)
+ * borderless flat SVG canvas with quiet hairline leader lines, white-ringed focal target dots,
+ * and unboxed left/right margin labels (auto-relaxed to guarantee zero text collisions).
+ */
+export function renderAnnotatedCutoutSVG(
+  spec: AnnotatedCutoutSpec,
+  style: ReportStyle = "editorial",
+  opts?: { canvasBgHex?: string; brandKit?: BrandKit },
+): string {
+  const basePal = REPORT_STYLE_PALETTES[style] || REPORT_STYLE_PALETTES.editorial;
+  const pal = subtractivePalette(basePal, opts?.canvasBgHex, opts?.brandKit);
+  const W = 960;
+  const H = 640;
+  const padX = 24;
+  const cleanTitle = spec.title?.trim() ? truncateLabel(spec.title.trim(), 74) : "";
+  const subjectTop = cleanTitle ? 74 : 26;
+  const subjectBottom = H - 24;
+
+  const validCallouts = (spec.callouts || [])
+    .filter(c => String(c?.label || "").trim().length > 0 && Number.isFinite(c?.targetX) && Number.isFinite(c?.targetY))
+    .slice(0, 8);
+  const leftCallouts = validCallouts.filter(c => c.side === "left").slice(0, 4);
+  const rightCallouts = validCallouts.filter(c => c.side !== "left").slice(0, 4);
+
+  const hasLeft = leftCallouts.length > 0;
+  const hasRight = rightCallouts.length > 0;
+  const leftMarginW = hasLeft ? 222 : 44;
+  const rightMarginW = hasRight ? 222 : 44;
+  const imgX = leftMarginW + 18;
+  const imgW = Math.max(320, W - leftMarginW - rightMarginW - 36);
+  const imgY = subjectTop;
+  const imgH = subjectBottom - subjectTop;
+
+  const safeMime = /^image\/(png|webp|jpeg|jpg)$/i.test(spec.imageMimeType)
+    ? spec.imageMimeType.toLowerCase()
+    : "image/png";
+  const dataUri = `data:${safeMime};base64,${spec.imageData.toString("base64")}`;
+
+  const clamp01 = (v: number) => Math.max(0.06, Math.min(0.94, v));
+
+  // Distribute callout label Y positions in open margin so labels never overlap or clip canvas
+  const layoutMarginSide = (
+    items: AnnotatedCutoutCallout[],
+  ): Array<{ callout: AnnotatedCutoutCallout; tx: number; ty: number; ly: number }> => {
+    const mapped = items
+      .map(callout => ({
+        callout,
+        tx: imgX + clamp01(callout.targetX) * imgW,
+        ty: imgY + clamp01(callout.targetY) * imgH,
+        ly: imgY + clamp01(callout.targetY) * imgH,
+      }))
+      .sort((a, b) => a.ty - b.ty);
+    if (!mapped.length) return [];
+
+    const minY = subjectTop + 34;
+    const maxY = H - 46;
+    const minGap = mapped.length >= 4 ? 72 : 84;
+
+    // Forward pass: push down overlapping items
+    mapped[0].ly = Math.max(minY, Math.min(maxY, mapped[0].ly));
+    for (let i = 1; i < mapped.length; i++) {
+      mapped[i].ly = Math.max(mapped[i].ly, mapped[i - 1].ly + minGap);
+    }
+    // Backward pass: pull up if last item exceeds maxY
+    if (mapped[mapped.length - 1].ly > maxY) {
+      mapped[mapped.length - 1].ly = maxY;
+      for (let i = mapped.length - 2; i >= 0; i--) {
+        mapped[i].ly = Math.min(mapped[i].ly, mapped[i + 1].ly - minGap);
+      }
+      if (mapped[0].ly < minY) {
+        const evenGap = (maxY - minY) / Math.max(1, mapped.length - 1);
+        mapped.forEach((m, i) => {
+          m.ly = minY + i * evenGap;
+        });
+      }
+    }
+    return mapped;
+  };
+
+  const laidLeft = layoutMarginSide(leftCallouts);
+  const laidRight = layoutMarginSide(rightCallouts);
+
+  const out: string[] = [
+    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${escXml(cleanTitle || "Annotated cutaway diagram")}" style="font-variant-numeric: tabular-nums;">`,
+    `<rect x="0" y="0" width="${W}" height="${H}" fill="${pal.bg}"/>`,
+  ];
+
+  if (cleanTitle) {
+    out.push(`<text x="${padX}" y="40" font-family="${escXml(pal.fontHeading)}" font-size="22" font-weight="700" fill="${pal.title}">${escXml(cleanTitle)}</text>`);
+  }
+
+  // Unstretched transparent RGBA cutout centered cleanly on flat ground
+  out.push(`<image x="${imgX.toFixed(1)}" y="${imgY.toFixed(1)}" width="${imgW.toFixed(1)}" height="${imgH.toFixed(1)}" preserveAspectRatio="xMidYMid meet" href="${dataUri}" xlink:href="${dataUri}"/>`);
+
+  const renderCallout = (
+    item: { callout: AnnotatedCutoutCallout; tx: number; ty: number; ly: number },
+    side: "left" | "right",
+  ) => {
+    const isHi = Boolean(item.callout.highlight);
+    const stroke = isHi ? pal.primary : "#8B9096";
+    const labelAnchor: "end" | "start" = side === "left" ? "end" : "start";
+    const textX = side === "left" ? leftMarginW - 10 : W - rightMarginW + 10;
+    const lineStartX = side === "left" ? leftMarginW - 2 : W - rightMarginW + 2;
+    const elbowX = side === "left" ? imgX - 4 : imgX + imgW + 4;
+
+    // Subtle white knockout behind leader line + quiet hairline leader
+    const points = `${lineStartX.toFixed(1)},${item.ly.toFixed(1)} ${elbowX.toFixed(1)},${item.ly.toFixed(1)} ${item.tx.toFixed(1)},${item.ty.toFixed(1)}`;
+    out.push(`<polyline points="${points}" fill="none" stroke="${pal.bg}" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/>`);
+    out.push(`<polyline points="${points}" fill="none" stroke="${stroke}" stroke-width="${isHi ? 1.6 : 1.2}" stroke-linejoin="round" stroke-linecap="round"/>`);
+
+    // Focal dot with crisp white halo ring so it remains visible over dark/bright cutouts
+    out.push(`<circle cx="${item.tx.toFixed(1)}" cy="${item.ty.toFixed(1)}" r="5.4" fill="${pal.bg}"/>`);
+    out.push(`<circle cx="${item.tx.toFixed(1)}" cy="${item.ty.toFixed(1)}" r="3.2" fill="${isHi ? pal.primary : pal.title}"/>`);
+
+    const labelLines = wrapLabelLines(item.callout.label, 22, 2);
+    const detailLines = item.callout.detail ? wrapLabelLines(item.callout.detail, 26, 2) : [];
+
+    out.push(renderWrappedText({
+      x: textX,
+      y: detailLines.length > 0 ? item.ly - 4 : item.ly + 4,
+      lines: labelLines,
+      lineHeight: 16.5,
+      anchor: labelAnchor,
+      fontFamily: pal.fontBody,
+      fontSize: 13.8,
+      fontWeight: isHi ? 700 : 600,
+      fill: isHi ? pal.primary : pal.title,
+      verticalCenter: detailLines.length === 0,
+      haloBg: pal.bg,
+      haloWidth: 4,
+    }));
+
+    if (detailLines.length > 0) {
+      out.push(renderWrappedText({
+        x: textX,
+        y: item.ly + (labelLines.length * 16.5) - 2,
+        lines: detailLines,
+        lineHeight: 14.5,
+        anchor: labelAnchor,
+        fontFamily: pal.fontBody,
+        fontSize: 11.8,
+        fill: pal.subtitle,
+        haloBg: pal.bg,
+        haloWidth: 4,
+      }));
+    }
+  };
+
+  laidLeft.forEach(item => renderCallout(item, "left"));
+  laidRight.forEach(item => renderCallout(item, "right"));
+
+  out.push(`</svg>`);
   return out.join("\n");
 }
 
@@ -1188,6 +1926,82 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   }, "technical", { canvasBgHex: "#0E173B", slide: { ...slide, wide: true, inkHex: "#FFFFFF" } });
   assert.ok(wide.includes('viewBox="0 0 1600 640"') && wide.includes('fill="#FFFFFF"'));
   assert.ok(wide.includes("-$0.002") && wide.includes("$0.001") && wide.includes('width="0.0"'));
+
+  // Subtractive craft mode (3:2 960x640 borderless pure #FFFFFF, tabular-nums, single accent + neutral gray, no subtitle/in-canvas source)
+  const subBar = renderPublicationChartSVG({
+    kind: "bar",
+    title: "Solid-state cells reach 450 Wh/kg",
+    subtitle: "This subtitle must be omitted in subtractive mode",
+    unit: "Wh/kg",
+    sourceNote: "Source: DOE 2026 [1]",
+    points: [
+      { label: "LFP", value: 180 },
+      { label: "NMC 811", value: 280 },
+      { label: "Solid-State", value: 450, highlight: true },
+    ],
+  }, "consulting", { subtractive: true });
+  assert.ok(subBar.includes('viewBox="0 0 960 640"'), "Subtractive chart must use 3:2 960x640 canvas");
+  assert.ok(subBar.includes("font-variant-numeric: tabular-nums"), "Subtractive chart must enable tabular-nums");
+  assert.ok(subBar.includes('fill="#FFFFFF"'), "Subtractive chart must default to pure #FFFFFF ground");
+  assert.ok(!subBar.includes('rx="12"') && !subBar.includes('height="5"'), "Subtractive chart must omit card chrome & top accent bar");
+  assert.ok(!subBar.includes("This subtitle must be omitted") && !subBar.includes("Source: DOE 2026"), "Subtractive chart must omit subtitle & in-canvas source footer");
+  assert.ok(subBar.includes('fill="#CBD5E1"') && subBar.includes('paint-order="stroke"'), "Subtractive chart must mute non-highlighted bars and add text halos");
+
+  // New SVG families: timeline, flow, smallMultiples
+  const timelineSvg = renderPublicationChartSVG({
+    kind: "timeline",
+    title: "Solid-state manufacturing milestones",
+    milestones: [
+      { date: "2024", label: "Pilot line", detail: "100 MWh cell sampling" },
+      { date: "2026", label: "Dry cathode", detail: "400 Wh/kg automotive spec", highlight: true },
+      { date: "2028", label: "Gigafactory", detail: "20 GWh commercial scale" },
+    ],
+  }, "technical", { subtractive: true });
+  assert.ok(timelineSvg.includes("Pilot line") && timelineSvg.includes("2026") && timelineSvg.includes("Gigafactory"));
+
+  const flowSvg = renderPublicationChartSVG({
+    kind: "flow",
+    title: "Verification loop catches raster defects before embed",
+    nodes: [
+      { id: "plan", label: "Route visual", sublabel: "SVG vs cutout vs direct", lane: 0 },
+      { id: "gen", label: "Generate asset", sublabel: "Nano Banana 3 (2K)", lane: 1, highlight: true },
+      { id: "qa", label: "Vision QA", sublabel: "Max 1 targeted fix", lane: 2 },
+    ],
+    edges: [
+      { from: "plan", to: "gen", label: "brief" },
+      { from: "gen", to: "qa", label: "PNG" },
+    ],
+  }, "consulting", { subtractive: true });
+  assert.ok(flowSvg.includes("Route visual") && flowSvg.includes("meeker-flow-arrow") && flowSvg.includes("Max 1 targeted fix"));
+
+  const smSvg = renderPublicationChartSVG({
+    kind: "smallMultiples",
+    title: "Latency and cost diverge across model tiers",
+    panels: [
+      { title: "Median Latency", unit: "ms", categories: ["Hydrogen", "Neon", "Carbon"], values: [180, 520, 1140], highlightIndex: 0 },
+      { title: "Input Cost", unit: "$", categories: ["Hydrogen", "Neon", "Carbon"], values: [0.3, 1.5, 4.0], highlightIndex: 0 },
+    ],
+  }, "minimalist", { subtractive: true });
+  assert.ok(smSvg.includes("Median Latency") && smSvg.includes("180 ms") && smSvg.includes("$0.3"));
+
+  // Annotated transparent cutout compositor (image + code)
+  const cutoutSvg = renderAnnotatedCutoutSVG({
+    title: "Solid-state pouch cell cross-section",
+    imageData: Buffer.from("fake-rgba-png"),
+    imageMimeType: "image/png",
+    callouts: [
+      { label: "Lithium metal anode", detail: "20 um foil layer", side: "left", targetX: 0.3, targetY: 0.28, highlight: true },
+      { label: "Sulfide electrolyte", detail: "Solid ceramic separator", side: "left", targetX: 0.48, targetY: 0.30 },
+      { label: "High-Ni cathode", detail: "Dry-coated NMC 811", side: "right", targetX: 0.72, targetY: 0.55 },
+      { label: "Pouch seal", detail: "Aluminum laminate", side: "right", targetX: 0.82, targetY: 0.80 },
+    ],
+  }, "technical");
+  assert.ok(cutoutSvg.includes('viewBox="0 0 960 640"'));
+  assert.ok(cutoutSvg.includes("data:image/png;base64,") && cutoutSvg.includes("xlink:href="));
+  assert.ok(cutoutSvg.includes("<polyline ") && cutoutSvg.includes("Lithium metal anode") && cutoutSvg.includes("High-Ni cathode"));
+  // Verify close left-side targetY (0.28 and 0.30) were relaxed apart to prevent label overlap
+  const leftYs = [...new Set([...cutoutSvg.matchAll(/<polyline points="220\.0,([\d.]+)/g)].map(m => Number(m[1])))];
+  assert.ok(leftYs.length === 2 && Math.abs(leftYs[1] - leftYs[0]) >= 60, `Expected relaxed callout spacing, got ${leftYs}`);
 
   console.log("chart-svg self-check ✓");
 }

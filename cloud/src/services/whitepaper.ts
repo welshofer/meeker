@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { Background, GoogleGenAI, ThinkingLevel, type ImageConfig } from "@google/genai";
+import { Background, GoogleGenAI, ImageTask, ThinkingLevel, type ImageConfig } from "@google/genai";
 import type {
   ActionItemRecord,
   EditorialVoice,
@@ -28,7 +28,12 @@ import type {
 } from "../types";
 import { briefSlidesReportIdForItem, type DataStore } from "./firebase";
 import { cleanJsonString, safeSeg, usesOnlyProjectSources } from "../utils/server-utils";
-import { renderPublicationChartSVG, type PublicationChartSpec } from "./chart-svg";
+import {
+  renderAnnotatedCutoutSVG,
+  renderPublicationChartSVG,
+  type AnnotatedCutoutCallout,
+  type PublicationChartSpec,
+} from "./chart-svg";
 import { buildWhitePaperExportMarkdown, normalizeReportStyle, renderWhitePaperStandaloneHTML } from "./report-html";
 import { getVisualThemeById, normalizeVisualThemeId, resolveVisualTheme } from "./visual-themes";
 import { buildZipArchive } from "./zip-builder";
@@ -59,12 +64,18 @@ export function createGenAIClient(timeoutMs = 300_000): GoogleGenAI {
   return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { timeout: timeoutMs } });
 }
 
-function createDeepResearchClient(): GoogleGenAI | null {
+export function createDeepResearchClient(): GoogleGenAI | null {
   if (process.env.ENABLE_DEEP_RESEARCH_AGENT === "false") return null;
-  if (process.env.GEMINI_API_KEY) {
-    return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { timeout: 30_000 } });
-  }
-  return createGenAIClient();
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) return null;
+  // Deep Research Preview is exclusively served by the Gemini Developer Interactions API (v1beta).
+  // Explicitly set vertexai: false so GOOGLE_GENAI_USE_VERTEXAI=true on Cloud Run never hijacks
+  // this client onto Vertex AI (which returns HTTP 404 text/html for /v1beta/interactions).
+  return new GoogleGenAI({
+    vertexai: false,
+    apiKey,
+    httpOptions: { apiVersion: "v1beta", timeout: 60_000 },
+  });
 }
 
 export function whitePaperIdForItem(actionItemId: string): string {
@@ -447,22 +458,23 @@ export function normalizeEditorialVoice(raw?: string | null): EditorialVoice {
 }
 
 export function styleArtDirection(style: ReportStyle): string {
+  const subtractiveCore = "Uniform flat pure #FFFFFF seamless background (never warm cream, beige, card boxes, heavy borders, or drop shadows), #111111 ink, neutral grays for supporting elements, generous open margins, and one restrained focal accent.";
   switch (style) {
     case "consulting":
-      return "McKinsey/BCG strategy consulting aesthetic: deep navy (#0F2942), crisp ice blue (#0284C7), cool slate, pure white canvas, razor-sharp geometric clarity, zero clutter.";
+      return `McKinsey/BCG strategy consulting aesthetic: deep navy (#0F2942) focal accent with slate-gray supporting marks, razor-sharp geometric clarity, zero clutter. ${subtractiveCore}`;
     case "academic":
-      return "Nature/IEEE scientific journal aesthetic: understated deep slate blue (#1E3A5F) and burgundy accents on crisp white paper, scholarly precision, clean vector-like composition.";
+      return `Nature/IEEE scientific journal aesthetic: understated deep slate blue (#1E3A5F) focal accent with scholarly precision, clean vector-like clarity. ${subtractiveCore}`;
     case "technical":
-      return "Modern systems engineering whitepaper aesthetic: slate dark headers, cobalt blue (#1D4ED8) and cyan accents, clean architectural lines, high-precision blueprint clarity.";
+      return `Modern systems engineering whitepaper aesthetic: cobalt blue (#1D4ED8) focal accent, crisp technical linework, high-precision blueprint clarity. ${subtractiveCore}`;
     case "minimalist":
-      return "Swiss modernist gallery aesthetic: monochrome charcoal and pure white with one subtle warm accent, generous negative space, geometric balance.";
+      return `Swiss modernist gallery aesthetic: stark charcoal (#111111) with one restrained cobalt or vermilion focal accent, disciplined whitespace, geometric balance. ${subtractiveCore}`;
     case "editorial":
     default:
-      return "High-end editorial magazine aesthetic (The Economist / Financial Times Weekend): warm charcoal, burnished amber gold (#B45309), muted teal and cream paper accents, refined studio lighting.";
+      return `High-end editorial magazine aesthetic (The Economist / Financial Times Weekend): charcoal ink, burnished amber (#B45309) focal accent, clean editorial restraint and crisp studio lighting. ${subtractiveCore}`;
   }
 }
 
-function dedupeSources(lists: GroundingSource[][]): GroundingSource[] {
+function dedupeSources(lists: GroundingSource[][], maxSources = 60): GroundingSource[] {
   const seen = new Set<string>();
   const out: GroundingSource[] = [];
   for (const list of lists) {
@@ -470,7 +482,7 @@ function dedupeSources(lists: GroundingSource[][]): GroundingSource[] {
       if (!s?.uri || seen.has(s.uri)) continue;
       seen.add(s.uri);
       out.push({ uri: s.uri, title: (s.title || s.uri).trim().slice(0, 220) });
-      if (out.length >= 36) return out;
+      if (out.length >= maxSources) return out;
     }
   }
   return out;
@@ -492,19 +504,135 @@ function extractGroundingFromResponse(res: any): GroundingSource[] {
   return extractUniqueGroundingSources(res?.candidates?.[0]?.groundingMetadata);
 }
 
-function extractUrlsFromText(text: string): GroundingSource[] {
+export function extractUrlsFromText(text: string): GroundingSource[] {
   const out: GroundingSource[] = [];
   const seen = new Set<string>();
-  const mdLinkRegex = /\[([^\]]{2,140})\]\((https?:\/\/[^)\s]+)\)/g;
+  const addUrl = (rawUri: string, rawTitle?: string) => {
+    const uri = rawUri.replace(/[.,;:!?)\]]+$/, "").trim();
+    if (!/^https?:\/\/\S+$/i.test(uri) || seen.has(uri)) return;
+    seen.add(uri);
+    const title = (rawTitle || "").trim();
+    out.push({ uri, title: title || uri });
+  };
+
+  // 1. Standard Markdown links: [Title](https://...)
+  const mdLinkRegex = /\[([^\]]{2,160})\]\((https?:\/\/[^)\s]+)\)/g;
   let m: RegExpExecArray | null;
   while ((m = mdLinkRegex.exec(text)) !== null) {
-    const uri = m[2];
-    if (!seen.has(uri)) {
-      seen.add(uri);
-      out.push({ uri, title: m[1].trim() });
-    }
+    addUrl(m[2], m[1]);
+  }
+
+  // 2. Reference-style footnotes: [1]: https://... "Optional Title"
+  const refDefRegex = /^\s*\[([^\]]{1,40})\]:\s*(https?:\/\/\S+)(?:\s+["'(]([^"')]{2,160})["')])?/gm;
+  while ((m = refDefRegex.exec(text)) !== null) {
+    addUrl(m[2], m[3] || m[1]);
+  }
+
+  // 3. Bare URLs (e.g. numbered References / Sources lines emitted by Deep Research)
+  const bareUrlRegex = /https?:\/\/[^\s<>()[\]"']+/g;
+  while ((m = bareUrlRegex.exec(text)) !== null) {
+    addUrl(m[0]);
   }
   return out;
+}
+
+export function extractDeepResearchOutput(state: any): string {
+  if (typeof state?.output_text === "string" && state.output_text.trim()) {
+    return state.output_text.trim();
+  }
+  const steps = Array.isArray(state?.steps) ? state.steps : [];
+  const modelTextParts: string[] = [];
+  for (const step of steps) {
+    if (step?.type && step.type !== "model_output" && step.type !== "text") continue;
+    const contents = Array.isArray(step?.content) ? step.content : [];
+    for (const c of contents) {
+      if (c?.type === "text" && typeof c.text === "string" && c.text.trim()) {
+        modelTextParts.push(c.text.trim());
+      }
+    }
+  }
+  if (modelTextParts.length > 0) return modelTextParts.join("\n\n").trim();
+
+  // Fallback for any steps without explicit type="model_output" or legacy outputs array
+  const fallbackSteps = steps
+    .flatMap((s: any) => Array.isArray(s?.content) ? s.content : [])
+    .filter((c: any) => c?.type === "text" && typeof c.text === "string")
+    .map((c: any) => c.text.trim())
+    .filter(Boolean);
+  if (fallbackSteps.length > 0) return fallbackSteps.join("\n\n").trim();
+
+  const legacyOutputs = Array.isArray(state?.outputs) ? state.outputs : [];
+  return legacyOutputs
+    .filter((o: any) => typeof o?.text === "string" && o.text.trim())
+    .map((o: any) => o.text.trim())
+    .join("\n\n")
+    .trim();
+}
+
+export function extractDeepResearchSources(state: any, markdownText: string): GroundingSource[] {
+  const structured: GroundingSource[] = [];
+  const seen = new Set<string>();
+  const add = (uri: unknown, title?: unknown) => {
+    if (typeof uri !== "string") return;
+    const clean = uri.replace(/[.,;:!?)\]]+$/, "").trim();
+    if (!/^https?:\/\/\S+$/i.test(clean) || seen.has(clean)) return;
+    seen.add(clean);
+    const cleanTitle = typeof title === "string" && title.trim() ? title.trim().slice(0, 220) : clean;
+    structured.push({ uri: clean, title: cleanTitle });
+  };
+
+  const inspectAnnotations = (annotations: any) => {
+    if (!Array.isArray(annotations)) return;
+    for (const ann of annotations) {
+      add(ann?.url || ann?.uri || ann?.source || ann?.url_citation?.url, ann?.title || ann?.url_citation?.title);
+    }
+  };
+
+  for (const step of Array.isArray(state?.steps) ? state.steps : []) {
+    for (const c of Array.isArray(step?.content) ? step.content : []) {
+      inspectAnnotations(c?.annotations);
+      if (c?.type === "google_search_result" || c?.type === "url_context_result") {
+        const results = Array.isArray(c?.result) ? c.result : [c?.result];
+        for (const r of results) {
+          add(r?.url || r?.uri, r?.title);
+        }
+      }
+    }
+  }
+  for (const out of Array.isArray(state?.outputs) ? state.outputs : []) {
+    inspectAnnotations(out?.annotations);
+  }
+  if (state?.groundingMetadata) {
+    for (const s of extractUniqueGroundingSources(state.groundingMetadata)) {
+      add(s.uri, s.title);
+    }
+  }
+  return dedupeSources([structured, extractUrlsFromText(markdownText)], 60);
+}
+
+export function extractDeepResearchThinkingSummary(state: any): string | null {
+  const steps = Array.isArray(state?.steps) ? state.steps : [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    const contents = Array.isArray(step?.content) ? step.content : [];
+    for (let j = contents.length - 1; j >= 0; j--) {
+      const c = contents[j];
+      if (c?.type === "thought" || step?.type === "thought") {
+        const raw = Array.isArray(c?.summary)
+          ? c.summary.map((s: any) => (typeof s === "string" ? s : s?.text || "")).join(" ")
+          : typeof c?.summary === "string"
+            ? c.summary
+            : typeof c?.text === "string"
+              ? c.text
+              : "";
+        const clean = raw.replace(/\*\*|__|#+/g, "").replace(/\s+/g, " ").trim();
+        if (clean.length >= 8) {
+          return clean.slice(0, 96);
+        }
+      }
+    }
+  }
+  return null;
 }
 
 export interface ResearchTrack {
@@ -538,14 +666,34 @@ interface FigureSlotSpec {
   surroundingContext?: string;
 }
 
-interface VisualBrief {
+export type VisualRenderMode =
+  | "svg_chart"
+  | "svg_flow"
+  | "svg_timeline"
+  | "svg_small_multiples"
+  | "cutout_annotated"
+  | "nano_banana_direct";
+
+export interface CutoutPlanSpec {
+  /** Text-free isolated subject description rendered on a transparent RGBA canvas. */
+  subjectPrompt: string;
+  /** Omit top canvas heading when the standalone cutaway is named directly in prose. */
+  omitHeading?: boolean;
+  /** 2–6 concise margin callouts pointing to exact normalized subject coordinates (0..1). */
+  callouts: AnnotatedCutoutCallout[];
+}
+
+export interface VisualBrief {
   id: string;
   kind: WhitePaperAssetKind;
+  renderMode?: VisualRenderMode;
   title: string;
   caption: string;
   sourceNote?: string;
   prompt?: string;
   chartSpec?: PublicationChartSpec;
+  cutoutSpec?: CutoutPlanSpec;
+  surroundingContext?: string;
 }
 
 function extractSurroundingFigureContexts(
@@ -584,72 +732,138 @@ function extractSurroundingFigureContexts(
   });
 }
 
-// ---- Stage 1: Opportunistic Gemini Deep Research via Interactions API ------
+// ---- Stage 1: Google Gemini Deep Research Agent via Interactions API -------
 
-async function tryGeminiDeepResearch(
+export const DEFAULT_DEEP_RESEARCH_BUDGET_MS = 20 * 60_000;
+
+export async function tryGeminiDeepResearch(
   query: string,
   budgetMs: number,
   isAborted: () => Promise<boolean>,
+  options?: {
+    onProgress?: (stageLabel: string, elapsedMs: number) => Promise<void> | void;
+    clientOverride?: any;
+    pollIntervalMs?: number;
+  },
 ): Promise<{ markdown: string; sources: GroundingSource[]; engine: string } | null> {
-  const client = createDeepResearchClient();
+  const client = options?.clientOverride ?? createDeepResearchClient();
   if (!client || !(client as any).interactions?.create) return null;
 
+  const dateCtx = getCurrentDateContext();
+  const researchInput = [
+    `CURRENT DATE: ${dateCtx.fullDate}.`,
+    `Conduct an exhaustive, authoritative, publication-grade deep research investigation on: "${query}".`,
+    `Focus strictly on current ${dateCtx.currentYear} developments, latest production models/releases/pricing/benchmarks as of ${dateCtx.monthYear}, and clearly distinguish legacy ${dateCtx.legacyYear}–early ${dateCtx.priorYear} systems as historical baselines rather than current state of the art.`,
+    "Prioritize primary official documentation, vendor release notes, regulatory filings, peer-reviewed papers, and authoritative industry/academic benchmarks over generic blog posts or SEO listicles.",
+    "Verify conflicting claims across multiple independent sources, explain methodological caveats, include concrete tables of hard metrics/specs/pricing/dates, cover real-world production case studies, risks/counterarguments, and deliver an actionable strategic roadmap.",
+    "Format in thorough GitHub-Flavored Markdown with numbered ## sections, ### subsections, Markdown comparison tables, and inline Markdown source links [Source Title](https://...) throughout.",
+  ].join("\n");
+
+  const agentCandidates = Array.from(new Set([DEEP_RESEARCH_AGENT, "deep-research-preview-04-2026"]));
+  let created: any = null;
+  let usedAgent = DEEP_RESEARCH_AGENT;
+
+  for (const candidateAgent of agentCandidates) {
+    try {
+      created = await (client as any).interactions.create({
+        agent: candidateAgent,
+        input: researchInput,
+        background: true,
+        agent_config: { type: "deep-research", thinking_summaries: "auto" },
+      });
+      usedAgent = candidateAgent;
+      if (created?.id) break;
+    } catch (createErr: any) {
+      console.warn(
+        `[whitepaper] Deep Research create failed for ${candidateAgent}:`,
+        String(createErr?.message || createErr).slice(0, 180),
+      );
+    }
+  }
+
+  if (!created?.id) {
+    console.warn("[whitepaper] Deep Research agent unavailable; falling back to grounded Vertex multi-agent dossiers.");
+    return null;
+  }
+
+  const startedAt = Date.now();
+  const deadline = startedAt + Math.max(15_000, budgetMs);
+  const pollMs = Math.max(50, options?.pollIntervalMs ?? 7_000);
+  let poll = 0;
+  let consecutivePollErrors = 0;
+  let lastSummary = "";
+  let lastHeartbeatAt = startedAt;
+  console.log(`[whitepaper] Started Google Deep Research (${usedAgent}, id=${created.id}, budget=${Math.round(budgetMs / 60_000)}m)`);
+
   try {
-    const dateCtx = getCurrentDateContext();
-    const created: any = await (client as any).interactions.create({
-      agent: DEEP_RESEARCH_AGENT,
-      input: [
-        `CURRENT DATE: ${dateCtx.fullDate}.`,
-        `Produce a dense, authoritative research synthesis on: "${query}".`,
-        `Focus strictly on current ${dateCtx.currentYear} developments, latest production models/releases/pricing/benchmarks as of ${dateCtx.monthYear}, and clearly distinguish legacy ${dateCtx.legacyYear}–early ${dateCtx.priorYear} systems as historical baselines rather than current state of the art.`,
-        "Prioritize primary official documentation, vendor release notes, peer-reviewed papers, and authoritative industry reports over generic blog posts.",
-        "Include concrete up-to-date statistics, exact dates, quantitative benchmarks, named primary sources, counterarguments/risks, and actionable recommendations.",
-        "Format in clean GitHub-Flavored Markdown with numbered ## sections and inline source links.",
-      ].join("\n"),
-      background: true,
-      agent_config: { type: "deep-research", thinking_summaries: "auto" },
-    });
-
-    if (!created?.id) return null;
-    const deadline = Date.now() + budgetMs;
-    let poll = 0;
-
     while (Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, poll === 0 ? 3_500 : 4_500));
+      await new Promise(r => setTimeout(r, poll === 0 ? Math.min(pollMs, 5_000) : pollMs));
       poll++;
       if (await isAborted()) {
         await (client as any).interactions.cancel?.(created.id).catch(() => {});
         return null;
       }
 
-      const state: any = await (client as any).interactions.get(created.id);
+      let state: any;
+      try {
+        state = await (client as any).interactions.get(created.id);
+        consecutivePollErrors = 0;
+      } catch (pollErr: any) {
+        consecutivePollErrors++;
+        console.warn(
+          `[whitepaper] Deep Research poll error #${consecutivePollErrors} (${created.id}):`,
+          String(pollErr?.message || pollErr).slice(0, 140),
+        );
+        if (consecutivePollErrors >= 6) {
+          console.warn(`[whitepaper] Deep Research aborted after ${consecutivePollErrors} consecutive poll errors.`);
+          return null;
+        }
+        continue;
+      }
+
       const status = String(state?.status || "").toLowerCase();
       if (status === "completed") {
-        const text = typeof state.output_text === "string" && state.output_text.trim()
-          ? state.output_text.trim()
-          : (state.steps || [])
-              .flatMap((s: any) => Array.isArray(s?.content) ? s.content : [])
-              .filter((c: any) => c?.type === "text" && typeof c.text === "string")
-              .map((c: any) => c.text)
-              .join("\n\n")
-              .trim();
-        if (text.length < 400) return null;
-        const sources = extractUrlsFromText(text);
-        return { markdown: text, sources, engine: DEEP_RESEARCH_AGENT };
+        const text = extractDeepResearchOutput(state);
+        if (text.length < 400) {
+          console.warn(`[whitepaper] Deep Research returned unexpectedly short text (${text.length} chars); using fallback.`);
+          return null;
+        }
+        const sources = extractDeepResearchSources(state, text);
+        const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+        console.log(
+          `[whitepaper] Deep Research completed (${usedAgent}, ${text.length} chars, ${sources.length} sources in ${elapsedSec}s)`,
+        );
+        return { markdown: text, sources, engine: usedAgent };
       }
 
       if (status === "failed" || status === "cancelled" || status === "canceled") {
-        const errCode = state?.errors?.[0]?.code || state?.errors?.[0]?.message || status;
-        console.log(`[whitepaper] Deep Research agent unavailable (${errCode}); using Vertex multi-agent dossiers.`);
+        const errCode = state?.errors?.[0]?.code || state?.errors?.[0]?.message || state?.error || status;
+        console.warn(`[whitepaper] Deep Research agent terminated (${errCode}); falling back to Vertex multi-agent dossiers.`);
         return null;
+      }
+
+      // Emit live thinking summary or periodic heartbeat so iOS shows real progress and stale reaper never trips
+      const now = Date.now();
+      const elapsedMs = now - startedAt;
+      const thoughtSummary = extractDeepResearchThinkingSummary(state);
+      if (options?.onProgress && (thoughtSummary && thoughtSummary !== lastSummary || now - lastHeartbeatAt >= 18_000)) {
+        lastHeartbeatAt = now;
+        if (thoughtSummary) lastSummary = thoughtSummary;
+        const mins = Math.floor(elapsedMs / 60_000);
+        const secs = Math.floor((elapsedMs % 60_000) / 1000);
+        const clock = mins > 0 ? `${mins}m ${String(secs).padStart(2, "0")}s` : `${secs}s`;
+        const label = lastSummary
+          ? `Deep Research (${clock}): ${lastSummary}`
+          : `Google Deep Research investigating & verifying primary sources (${clock})...`;
+        await Promise.resolve(options.onProgress(label, elapsedMs)).catch(() => {});
       }
     }
 
-    console.log(`[whitepaper] Deep Research exceeded ${Math.round(budgetMs / 1000)}s parallel budget; continuing with grounded dossiers.`);
+    console.warn(`[whitepaper] Deep Research exceeded ${Math.round(budgetMs / 60_000)}m budget; cancelling and using fallback.`);
     await (client as any).interactions.cancel?.(created.id).catch(() => {});
     return null;
   } catch (err: any) {
-    console.log(`[whitepaper] Deep Research skipped (${String(err?.message || err).slice(0, 120)}); using Vertex multi-agent dossiers.`);
+    console.warn(`[whitepaper] Deep Research failed (${String(err?.message || err).slice(0, 140)}); falling back to Vertex multi-agent dossiers.`);
     return null;
   }
 }
@@ -836,7 +1050,7 @@ async function runGroundedTrack(
         ...subQBlock,
         ...disagreeBlock,
         "",
-        `Use live Google Search thoroughly to capture the LATEST ${dateCtx.currentYear} state of the art. Produce a dense, evidence-rich research memo (350-500 words) packed with:`,
+        `Use live Google Search thoroughly to capture the LATEST ${dateCtx.currentYear} state of the art. Produce a dense, deeply sourced research memo (650-950 words) packed with:`,
         `- Concrete numbers, percentages, dollar figures, benchmarks, and EXACT publication/release dates or years`,
         `- Primary official documentation, vendor announcements, peer-reviewed papers, or named enterprise case studies (avoid low-authority SEO listicles or outdated ${dateCtx.legacyYear} blog posts)`,
         `- Explicit identification of current ${dateCtx.currentYear} production models/versions vs. deprecated ${dateCtx.legacyYear}/early-${dateCtx.priorYear} predecessors`,
@@ -845,7 +1059,7 @@ async function runGroundedTrack(
       ].join("\n"),
       config: {
         tools: [{ googleSearch: {} }],
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
       },
     });
     return {
@@ -883,11 +1097,12 @@ async function authorWhitePaper(
     .map((s, idx) => `[${idx + 1}] ${s.title} — ${s.uri}`)
     .join("\n");
 
+  const hasDeepResearch = Boolean(deepResearchSeed && deepResearchSeed.trim().length >= 800);
   const researchBody = [
-    deepResearchSeed ? `GEMINI DEEP RESEARCH SYNTHESIS:\n${deepResearchSeed.slice(0, 14_000)}` : "",
+    deepResearchSeed ? `AUTHORITATIVE GOOGLE DEEP RESEARCH REPORT (PRESERVE FULL DEPTH, DATA, TABLES & CITATIONS):\n${deepResearchSeed.slice(0, 90_000)}` : "",
     dossiers
       .filter(d => d.findings)
-      .map((d, i) => `### Research Track ${i + 1}: ${d.angle}\n${d.findings}`)
+      .map((d, i) => `### Supplemental Research Track ${i + 1}: ${d.angle}\n${d.findings}`)
       .join("\n\n"),
   ].filter(Boolean).join("\n\n");
 
@@ -934,7 +1149,9 @@ CRITICAL TEMPORAL & FACTUAL RIGOR RULES (MANDATORY):
 - Never contradict yourself between sections (e.g., quoting outdated low benchmark scores in Section 3 while noting benchmark saturation in Section 5).
 - Explicitly address the Research Sub-Questions and reconcile or transparently contrast the Expected Source Disagreements using verified evidence.
 
-WRITE A COMPLETE, SERIOUS, PUBLICATION-GRADE WHITE PAPER (2,400–3,800 words).
+${hasDeepResearch
+  ? "WRITE A COMPLETE, EXHAUSTIVE, PUBLICATION-GRADE WHITE PAPER (3,500–6,500 words). CRITICAL: Do NOT compress, flatten, or summarize away the depth of the Google Deep Research Report above — preserve every substantive finding, quantitative benchmark, comparison table, technical detail, caveat, counterargument, and primary source citation in full analytical rigor."
+  : "WRITE A COMPLETE, SERIOUS, PUBLICATION-GRADE WHITE PAPER (2,800–4,500 words) with exhaustive analytical depth, primary data tables, and rigorous counterarguments."}
 Return ONLY valid JSON with this exact schema:
 {
   "title": "Polished publication title",
@@ -971,7 +1188,9 @@ REQUIREMENTS FOR "markdown":
       contents: prompt,
       config: {
         responseMimeType: "application/json",
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        thinkingConfig: {
+          thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH,
+        },
         maxOutputTokens: 65_536,
       },
     });
@@ -1453,7 +1672,7 @@ Return ONLY valid JSON matching this schema:
           config: {
             responseMimeType: "application/json",
             thinkingConfig: {
-              thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+              thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH,
             },
             maxOutputTokens: 65_536,
           },
@@ -1558,6 +1777,7 @@ async function planVisualAssets(
   style: ReportStyle,
 ): Promise<VisualBrief[]> {
   const artDir = styleArtDirection(style);
+  const slotById = new Map(draft.figureSlots.map(s => [s.id.toLowerCase(), s]));
   const slotContractText = draft.figureSlots
     .map((slot, idx) => [
       `- ${slot.id} (Figure ${idx + 1}):`,
@@ -1568,7 +1788,7 @@ async function planVisualAssets(
     ].filter(Boolean).join("\n"))
     .join("\n\n");
 
-  const prompt = `You are a Publication Visual Art Director designing 5 cohesive, executive-grade visual assets for a white paper.
+  const prompt = `You are a Publication Visual Art Director trained in subtractive research visualization (one unboxed subject at full scale on seamless #FFFFFF ground, tabular numbers, single restrained focal accent, zero chartjunk).
 
 TITLE: ${draft.title}
 SUBTITLE: ${draft.subtitle}
@@ -1580,65 +1800,54 @@ ${slotContractText}
 WHITE PAPER EXCERPT (contains {{FIGURE:fig-1}} through {{FIGURE:fig-4}}):
 ${draft.markdown.slice(0, 14_000)}
 
-Design EXACTLY 5 visual assets as valid JSON:
+ROUTING BY VISUAL FAMILY (CHOOSE THE BEST FIT FOR EACH SLOT):
+1. Tables & spec matrices ALREADY live as native Markdown tables in the white paper — NEVER create a chart or image that duplicates an adjacent Markdown table!
+2. Quantitative charts, multi-metric comparisons, timelines, and software/process flows -> EXACT DETERMINISTIC SVG ("chartSpec"):
+   - Quantitative data (>=3 verified numbers from the white paper): kind="chart", renderMode="svg_chart", chartSpec.kind in ["bar","horizontalBar","line","donut","waterfall"].
+   - Comparing 2-4 related metrics across categories (ALWAYS prefer over dual axes!): kind="chart", renderMode="svg_small_multiples", chartSpec.kind="smallMultiples" with "panels": [{ "title", "unit", "categories", "values", "highlightIndex" }].
+   - Chronological milestones / roadmaps: kind="chart", renderMode="svg_timeline", chartSpec.kind="timeline" with "milestones": [{ "date", "label", "detail", "highlight" }].
+   - Software pipelines, AI agent loops, architecture stacks, decision workflows (crisp exact text, zero garbled raster labels!): kind="diagram", renderMode="svg_flow", chartSpec.kind="flow" with "nodes": [{ "id", "label", "sublabel", "lane", "highlight" }] and "edges": [{ "from", "to", "label" }].
+3. Hardware cutaways, physical assemblies, layered devices, anatomy -> TRANSPARENT CUTOUT + SVG LEADER CALLOUTS ("cutout_annotated"):
+   - kind="diagram", renderMode="cutout_annotated", with "cutoutSpec": { "subjectPrompt": "Isolated, centered, 100% TEXT-FREE physical cutaway / exploded isometric assembly on transparent background...", "callouts": [{ "label": "<=24 chars", "detail": "<=32 chars", "side": "left|right", "targetX": 0.35, "targetY": 0.4, "highlight": true }] }.
+   - Provide 4 to 6 concise callouts balanced across "left" and "right" margins with accurate normalized (targetX, targetY) coordinates inside [0.15..0.85]. NEVER ask for text inside subjectPrompt!
+4. Maps, biology, natural science, editorial scenes, physical metaphors -> DIRECT NANO BANANA 3 ("nano_banana_direct"):
+   - kind="diagram" | "infographic" | "photo", renderMode="nano_banana_direct", prompt specifying uniform seamless flat #FFFFFF ground (no card frame, no shadows, no warm cream/beige background), 3:2 editorial composition, minimal short labels only (or zero text on editorial scenes), single restrained accent + neutral grays.
+
+ADAPTIVE RESTRAINT & VARIETY:
+- Always emit "cover" PLUS 2 to 4 figure assets (subset of fig-1..fig-4).
+- Include all 4 figures when the white paper has 4 distinct, evidence-backed visual opportunities; emit 2 to 3 figures on text-first conceptual topics rather than forcing filler.
+- NEVER repeat the same chart kind twice (e.g. pair a horizontalBar with smallMultiples, flow, timeline, or cutout_annotated).
+- Use concise declarative sentence-case titles ("Solid-state cells reach 450 Wh/kg", not generic "Chart of Density"). Avoid subtitles, buzzwords, raw slugs, or em dashes.
+
+Return valid JSON:
 {
   "assets": [
     {
       "id": "cover",
       "kind": "cover",
+      "renderMode": "nano_banana_direct",
       "title": "Cover hero artwork title",
       "caption": "Editorial cover illustration",
-      "prompt": "Detailed studio art-direction prompt for a 16:9 widescreen hero cover visual matching the style system. CRITICAL: NO text, NO words, NO letters, NO logos inside the cover image — pure high-end editorial visual composition."
+      "prompt": "Detailed studio art-direction prompt for a 16:9 widescreen editorial hero cover visual matching the style system. CRITICAL: ZERO text, ZERO words, ZERO letters, ZERO numbers, ZERO logos inside the cover image — pure high-end editorial visual composition."
     },
     {
       "id": "fig-1",
       "kind": "chart | diagram | infographic | photo",
-      "title": "Title directly fulfilling fig-1 slot contract",
+      "renderMode": "svg_chart | svg_small_multiples | svg_timeline | svg_flow | cutout_annotated | nano_banana_direct",
+      "title": "Concise declarative sentence-case title fulfilling fig-1 slot contract",
       "caption": "1-2 sentence publication caption interpreting what Figure 1 shows. DO NOT start with 'Figure 1:' and DO NOT include '(Source: ...)' inside caption.",
       "sourceNote": "Source: Named sources from the white paper [1][2]",
-      "chartSpec": {
-        "kind": "bar | horizontalBar | line | donut",
-        "title": "Chart headline",
-        "subtitle": "Short axis/scope subtitle",
-        "unit": "% | $ | Wh/kg | ms | etc",
-        "points": [ { "label": "Concise Distinct Label (<=24 chars)", "value": 42, "highlight": true } ],
-        "categories": ["2024", "2025", "2026"],
-        "series": [ { "name": "Series A", "values": [10, 20, 35] } ]
-      }
-    },
-    {
-      "id": "fig-2",
-      "kind": "diagram | chart | infographic | photo",
-      "title": "Title directly fulfilling fig-2 slot contract",
-      "caption": "Pure prose caption (NO leading 'Figure 2:' and NO trailing '(Source: ...)')",
-      "sourceNote": "Source: Meeker Research Synthesis",
-      "prompt": "Ultra-clean, flat editorial vector architecture/process diagram on pure white background matching the style system. Clear geometric boxes, crisp directional arrows, minimal legible short labels (max 2-3 words per box), generous whitespace, publication quality. Use ONLY the current models/technologies named in the white paper."
-    },
-    {
-      "id": "fig-3",
-      "kind": "chart | infographic | diagram | photo",
-      "title": "Title directly fulfilling fig-3 slot contract",
-      "caption": "Pure prose caption (NO leading 'Figure 3:' and NO trailing '(Source: ...)')",
-      "sourceNote": "Source: ...",
-      "chartSpec": { "...ONLY include if kind is chart and backed by >=3 real numbers matching fig-3's exact prose topic..." },
-      "prompt": "...ONLY include if kind is infographic/diagram/photo — directly depicting fig-3's exact prose topic..."
-    },
-    {
-      "id": "fig-4",
-      "kind": "infographic | photo | diagram | chart",
-      "title": "Title directly fulfilling fig-4 slot contract",
-      "caption": "Pure prose caption (NO leading 'Figure 4:' and NO trailing '(Source: ...)')",
-      "sourceNote": "Source: Meeker Visual Studio",
-      "prompt": "Detailed editorial photography, architecture diagram, or executive visual framework prompt directly matching fig-4's exact prose topic, 16:9 widescreen, high contrast, studio quality."
+      "chartSpec": { "...include for svg_chart / svg_small_multiples / svg_timeline / svg_flow..." },
+      "cutoutSpec": { "...include ONLY for cutout_annotated..." },
+      "prompt": "...include ONLY for nano_banana_direct..."
     }
   ]
 }
 
 STRICT ALIGNMENT & QUALITY RULES:
-1. NEVER mismatch a figure with its surrounding prose! Every single asset fig-1..fig-4 MUST depict the exact topic stated in its slot contract and Exact Surrounding Prose above.
-2. For any "chart" asset, EVERY number in chartSpec MUST come directly from verified figures in the white paper text above (use "points" for bar/horizontalBar/donut; use "categories"+"series" for line). Keep each bar/category label concise and uniquely distinguishing (never duplicate prefixes that get hard to tell apart). If a slot's exact prose topic does not have >= 3 real numbers for a chart, make it an "infographic" or "diagram" matching that exact topic instead of substituting an unrelated chart!
-3. Never repeat the same chart kind twice if you have two charts (e.g., pair a horizontalBar with a line or donut).
-4. NEVER prefix captions with "Figure N:" and NEVER append "(Source: ...)" inside "caption" (put attribution exclusively in "sourceNote").`;
+1. NEVER mismatch a figure with its surrounding prose! Every asset fig-1..fig-4 MUST depict the exact topic stated in its slot contract and Exact Surrounding Prose above.
+2. For any numeric chartSpec, EVERY number MUST come directly from verified figures in the white paper text above. Keep labels concise and uniquely distinguishing. Use highlight: true on the single focal bar/milestone/node carrying the main takeaway.
+3. NEVER prefix captions with "Figure N:" and NEVER append "(Source: ...)" inside "caption" (put attribution exclusively in "sourceNote").`;
 
   const res = await ai.models.generateContent({
     model: WHITEPAPER_FAST_MODEL,
@@ -1653,21 +1862,59 @@ STRICT ALIGNMENT & QUALITY RULES:
   const rawList: any[] = Array.isArray(parsed.assets) ? parsed.assets : [];
 
   const validKinds = new Set<WhitePaperAssetKind>(["cover", "chart", "diagram", "infographic", "photo"]);
+  const validRenderModes = new Set<VisualRenderMode>([
+    "svg_chart",
+    "svg_flow",
+    "svg_timeline",
+    "svg_small_multiples",
+    "cutout_annotated",
+    "nano_banana_direct",
+  ]);
   const out: VisualBrief[] = [];
   for (const item of rawList.slice(0, 5)) {
     const id = safeSeg(item?.id, `fig-${out.length}`);
     const kind: WhitePaperAssetKind = validKinds.has(item?.kind) ? item.kind : (id === "cover" ? "cover" : "infographic");
+    const renderMode: VisualRenderMode | undefined = validRenderModes.has(item?.renderMode) ? item.renderMode : undefined;
     const sourceNote = item?.sourceNote ? String(item.sourceNote).slice(0, 160) : undefined;
     const rawCaption = String(item?.caption || item?.title || "").slice(0, 320);
     const cleanedCaption = cleanFigureCaption(rawCaption, sourceNote) || String(item?.title || "").slice(0, 140);
+
+    let cutoutSpec: CutoutPlanSpec | undefined;
+    if (item?.cutoutSpec && typeof item.cutoutSpec === "object") {
+      const subjectPrompt = String(item.cutoutSpec.subjectPrompt || "").trim().slice(0, 1200);
+      const rawCallouts = Array.isArray(item.cutoutSpec.callouts) ? item.cutoutSpec.callouts : [];
+      const callouts: AnnotatedCutoutCallout[] = rawCallouts
+        .filter((c: any) => String(c?.label || "").trim().length > 0 && Number.isFinite(Number(c?.targetX)) && Number.isFinite(Number(c?.targetY)))
+        .slice(0, 6)
+        .map((c: any, idx: number) => ({
+          label: String(c.label).trim().slice(0, 36),
+          detail: c.detail ? String(c.detail).trim().slice(0, 48) : undefined,
+          side: c.side === "left" || c.side === "right" ? c.side : (idx % 2 === 0 ? "left" : "right"),
+          targetX: Math.max(0.08, Math.min(0.92, Number(c.targetX))),
+          targetY: Math.max(0.08, Math.min(0.92, Number(c.targetY))),
+          highlight: Boolean(c.highlight),
+        }));
+      if (subjectPrompt.length >= 12 && callouts.length >= 2) {
+        cutoutSpec = {
+          subjectPrompt,
+          omitHeading: Boolean(item.cutoutSpec.omitHeading),
+          callouts,
+        };
+      }
+    }
+
+    const matchedSlot = slotById.get(id.toLowerCase());
     out.push({
       id,
       kind,
+      renderMode,
       title: String(item?.title || draft.title).slice(0, 140),
       caption: cleanedCaption,
       sourceNote,
       prompt: item?.prompt ? String(item.prompt).slice(0, 1600) : undefined,
       chartSpec: item?.chartSpec && typeof item.chartSpec === "object" ? item.chartSpec : undefined,
+      cutoutSpec,
+      surroundingContext: matchedSlot?.surroundingContext,
     });
   }
 
@@ -1676,6 +1923,7 @@ STRICT ALIGNMENT & QUALITY RULES:
     out.unshift({
       id: "cover",
       kind: "cover",
+      renderMode: "nano_banana_direct",
       title: draft.title,
       caption: "Editorial cover artwork",
       prompt: `Minimalist editorial cover illustration representing ${draft.title}. ${artDir} No text, no words, no watermarks.`,
@@ -1684,20 +1932,66 @@ STRICT ALIGNMENT & QUALITY RULES:
   return out;
 }
 
-function hasValidChartData(spec?: PublicationChartSpec): boolean {
+export function hasValidChartData(spec?: PublicationChartSpec): boolean {
   if (!spec) return false;
   if (spec.kind === "line") {
     return Array.isArray(spec.categories) && spec.categories.length >= 2
       && Array.isArray(spec.series) && spec.series.length >= 1
-      && spec.series.some(s => Array.isArray(s.values) && s.values.filter(Number.isFinite).length >= 2);
+      && spec.series.some(s => Array.isArray(s.values) && s.values.filter(v => Number.isFinite(Number(v))).length >= 2);
+  }
+  if (spec.kind === "timeline") {
+    const validMilestones = Array.isArray(spec.milestones)
+      && spec.milestones.filter(m => String(m?.label || "").trim().length > 0).length >= 2;
+    const validPoints = Array.isArray(spec.points)
+      && spec.points.filter(p => String(p?.label || "").trim().length > 0 && Number.isFinite(Number(p?.value))).length >= 2;
+    return validMilestones || validPoints;
+  }
+  if (spec.kind === "flow") {
+    return Array.isArray(spec.nodes)
+      && spec.nodes.filter(n => String(n?.id || "").trim().length > 0 && String(n?.label || "").trim().length > 0).length >= 2;
+  }
+  if (spec.kind === "smallMultiples") {
+    return Array.isArray(spec.panels)
+      && spec.panels.filter(
+        p => Array.isArray(p?.categories) && Array.isArray(p?.values)
+          && p.categories.length >= 2
+          && p.values.filter(v => Number.isFinite(Number(v))).length >= 2,
+      ).length >= 2;
   }
   return Array.isArray(spec.points) && spec.points.filter(p => Number.isFinite(Number(p?.value))).length >= 2;
 }
+
+function hasValidCutoutSpec(spec?: CutoutPlanSpec): boolean {
+  return Boolean(
+    spec
+    && typeof spec.subjectPrompt === "string"
+    && spec.subjectPrompt.trim().length >= 12
+    && Array.isArray(spec.callouts)
+    && spec.callouts.filter(c => String(c?.label || "").trim().length > 0 && Number.isFinite(c?.targetX) && Number.isFinite(c?.targetY)).length >= 2,
+  );
+}
+
+export type GoogleImageAspectRatio = "16:9" | "3:2" | "4:3" | "3:4" | "2:3" | "4:5" | "5:4" | "1:1" | "21:9";
 
 export interface GoogleImageGenOptions {
   background?: "AUTO" | "TRANSPARENT" | "OPAQUE";
   outputMimeType?: "image/png" | "image/jpeg";
   referenceImages?: Array<{ data: Buffer; mimeType: string }>;
+  /**
+   * Nano Banana 3 thinking level (`MINIMAL` | `MEDIUM` | `HIGH`).
+   * NEVER accepts `LOW` (HTTP 400 on gemini-nano-banana-3).
+   * Stripped automatically on non-Nano-Banana-3 fallback models.
+   */
+  thinkingLevel?: "MINIMAL" | "MEDIUM" | "HIGH";
+  /** Optional Nano Banana 3 specialized task (`SVG_LAYERING` or `UPSCALE`). */
+  task?: "SVG_LAYERING" | "UPSCALE";
+}
+
+function mapNanoBananaThinkingLevel(level?: "MINIMAL" | "MEDIUM" | "HIGH"): ThinkingLevel | undefined {
+  if (level === "HIGH") return ThinkingLevel.HIGH;
+  if (level === "MEDIUM") return ThinkingLevel.MEDIUM;
+  if (level === "MINIMAL") return ThinkingLevel.MINIMAL;
+  return undefined;
 }
 
 function isUnsupportedImageConfigError(err: unknown): boolean {
@@ -1707,19 +2001,20 @@ function isUnsupportedImageConfigError(err: unknown): boolean {
     status === 400
     || /\b400\b|INVALID_ARGUMENT|BAD_REQUEST|not supported|unsupported|unknown name|cannot find field/i.test(msg);
   if (!looksLike400) return false;
-  return /background|output_?mime_?type|image_?config|transparency/i.test(msg);
+  return /background|output_?mime_?type|image_?config|transparency|thinking_?config|thinking_?level|svg_?layering|upscale|\btask\b/i.test(msg);
 }
 
 export async function generateImageWithGoogleModel(
   ai: GoogleGenAI,
   prompt: string,
   preferredModel: string,
-  aspectRatio: "16:9" | "4:3" | "3:4" | "1:1" = "16:9",
+  aspectRatio: GoogleImageAspectRatio = "16:9",
   imageSize: "1K" | "2K" | "4K" = "2K",
   options?: GoogleImageGenOptions,
-): Promise<{ data: Buffer; mimeType: string; model: string }> {
+): Promise<{ data: Buffer; mimeType: string; model: string; svgText?: string }> {
   const wantsBackground = Boolean(options?.background);
-  const baseCandidates = wantsBackground
+  const wantsNb3Feature = wantsBackground || Boolean(options?.task);
+  const baseCandidates = wantsNb3Feature
     ? [WHITEPAPER_IMAGE_MODEL, preferredModel, WHITEPAPER_IMAGE_FALLBACK_MODEL]
     : [preferredModel, WHITEPAPER_IMAGE_FALLBACK_MODEL];
   const candidates = baseCandidates.filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
@@ -1735,12 +2030,13 @@ export async function generateImageWithGoogleModel(
         { text: prompt },
       ]
     : prompt;
+  const mappedThinking = mapNanoBananaThinkingLevel(options?.thinkingLevel);
 
   let lastErr: any;
   for (const model of candidates) {
     const isNanoBanana3 = /nano-banana-3/i.test(model);
     for (const size of sizesToTry) {
-      const buildImageConfig = (includeBg: boolean, includeMime: boolean): ImageConfig => {
+      const buildImageConfig = (includeBg: boolean, includeMime: boolean, includeTask: boolean): ImageConfig => {
         const cfg: ImageConfig = {
           aspectRatio,
           imageSize: size,
@@ -1753,35 +2049,65 @@ export async function generateImageWithGoogleModel(
         } else if (includeMime && options?.outputMimeType) {
           cfg.outputMimeType = options.outputMimeType;
         }
+        if (includeTask && options?.task) {
+          cfg.task = options.task as ImageTask;
+        }
         return cfg;
       };
 
-      // Keep background + outputMimeType intact on gemini-nano-banana-3; strip them on non-nano-banana-3
-      // fallback models when options.background is set so fallbacks never 400 on unsupported fields.
+      // Keep Nano Banana 3 native features intact on gemini-nano-banana-3; strip them on non-NB3
+      // fallback models so fallbacks never 400 on unsupported fields.
       const allowBgOnModel = !wantsBackground || isNanoBanana3;
       const allowMimeOnModel = isNanoBanana3 || !wantsBackground;
-      const attempts: Array<{ label: string; imageConfig: ImageConfig }> = [
-        { label: "primary", imageConfig: buildImageConfig(allowBgOnModel, allowMimeOnModel) },
+      const allowTaskOnModel = isNanoBanana3 && Boolean(options?.task);
+      const allowThinkingOnModel = isNanoBanana3 && Boolean(mappedThinking);
+      const attempts: Array<{ label: string; imageConfig: ImageConfig; thinkingLevel?: ThinkingLevel }> = [
+        {
+          label: "primary",
+          imageConfig: buildImageConfig(allowBgOnModel, allowMimeOnModel, allowTaskOnModel),
+          ...(allowThinkingOnModel ? { thinkingLevel: mappedThinking } : {}),
+        },
       ];
 
       for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx++) {
         const attempt = attempts[attemptIdx];
         try {
+          const wantsSvgText = attempt.imageConfig.task === ImageTask.SVG_LAYERING;
+          const reqConfig: Record<string, any> = {
+            responseModalities: wantsSvgText ? ["TEXT", "IMAGE"] : ["IMAGE"],
+            imageConfig: attempt.imageConfig,
+          };
+          if (attempt.thinkingLevel) {
+            reqConfig.thinkingConfig = { thinkingLevel: attempt.thinkingLevel };
+          }
           const res = await ai.models.generateContent({
             model,
             contents,
-            config: {
-              responseModalities: ["IMAGE"],
-              imageConfig: attempt.imageConfig,
-            },
+            config: reqConfig,
           });
           const parts = res.candidates?.[0]?.content?.parts || [];
+          const textBlob = wantsSvgText
+            ? parts
+                .filter((p: any) => typeof p.text === "string" && !p.thought)
+                .map((p: any) => p.text)
+                .join("\n")
+            : "";
+          const svgMatch = textBlob.match(/<svg[\s\S]*?<\/svg>/i);
           const img = parts.find((p: any) => p.inlineData?.data && p.inlineData?.mimeType?.startsWith("image/"));
           if (img?.inlineData?.data) {
             return {
               data: Buffer.from(img.inlineData.data, "base64"),
               mimeType: img.inlineData.mimeType || "image/png",
               model,
+              ...(svgMatch ? { svgText: svgMatch[0] } : {}),
+            };
+          }
+          if (svgMatch) {
+            return {
+              data: Buffer.from(svgMatch[0], "utf8"),
+              mimeType: "image/svg+xml",
+              model,
+              svgText: svgMatch[0],
             };
           }
           lastErr = new Error(`Model ${model} (${size}) returned no image data`);
@@ -1794,17 +2120,35 @@ export async function generateImageWithGoogleModel(
 
           if (attempt.label === "primary" && isUnsupportedImageConfigError(err)) {
             const msg = String(err?.message || err || "");
-            if (
+            if (isNanoBanana3 && /thinking_?config|thinking_?level/i.test(msg) && attempt.thinkingLevel) {
+              attempts.push({
+                label: "without-thinkingConfig",
+                imageConfig: attempt.imageConfig,
+              });
+            } else if (isNanoBanana3 && /svg_?layering|upscale|\btask\b/i.test(msg) && attempt.imageConfig.task) {
+              attempts.push({
+                label: "without-task",
+                imageConfig: buildImageConfig(Boolean(attempt.imageConfig.background), Boolean(attempt.imageConfig.outputMimeType), false),
+                ...(attempt.thinkingLevel ? { thinkingLevel: attempt.thinkingLevel } : {}),
+              });
+            } else if (
               isNanoBanana3
               && /output_?mime_?type/i.test(msg)
               && attempt.imageConfig.outputMimeType
               && attempt.imageConfig.background
             ) {
               // Retry nano-banana-3 preserving native background while omitting outputMimeType
-              attempts.push({ label: "without-outputMimeType", imageConfig: buildImageConfig(true, false) });
-            } else if (attempt.imageConfig.background || attempt.imageConfig.outputMimeType) {
-              // Explicit 400 on background/imageConfig -> retry without them
-              attempts.push({ label: "stripped-imageConfig", imageConfig: buildImageConfig(false, false) });
+              attempts.push({
+                label: "without-outputMimeType",
+                imageConfig: buildImageConfig(true, false, Boolean(attempt.imageConfig.task)),
+                ...(attempt.thinkingLevel ? { thinkingLevel: attempt.thinkingLevel } : {}),
+              });
+            } else if (attempt.imageConfig.background || attempt.imageConfig.outputMimeType || attempt.imageConfig.task || attempt.thinkingLevel) {
+              // Explicit 400 on background/imageConfig -> retry without optional fields
+              attempts.push({
+                label: "stripped-imageConfig",
+                imageConfig: buildImageConfig(false, false, false),
+              });
             }
           }
         }
@@ -1814,7 +2158,178 @@ export async function generateImageWithGoogleModel(
   throw lastErr || new Error("Image generation failed");
 }
 
-async function materializeVisualAsset(
+export type VisualAuditMode = "cover" | "cutout" | "figure";
+
+export interface VisualAuditResult {
+  pass: boolean;
+  severity: "ok" | "fix" | "drop";
+  issues: string[];
+  fixPrompt?: string;
+}
+
+/**
+ * Multimodal Visual QA audit modeled on Google DemoLab research-visuals:
+ * inspects generated Nano Banana 3 rasters for spelling errors, garbled glyphs, unwanted baked-in
+ * text on cutouts/covers, wrong arrow directions, clipping, warm-ground/card-box bleed, and
+ * mismatch against surrounding prose. Always fails open if the audit model itself errors.
+ */
+export async function auditVisualAssetWithVision(
+  ai: GoogleGenAI,
+  image: { data: Buffer; mimeType: string },
+  brief: VisualBrief,
+  mode: VisualAuditMode,
+): Promise<VisualAuditResult> {
+  if (!image?.data?.length || !image.mimeType?.startsWith("image/") || image.mimeType.includes("svg")) {
+    return { pass: true, severity: "ok", issues: [] };
+  }
+  const checklist = mode === "cutout"
+    ? [
+        "1. MUST BE 100% TEXT-FREE: fail with severity='fix' if ANY text, words, letters, numbers, labels, arrows, or leader lines appear anywhere in the image.",
+        "2. Subject isolation & framing: subject must be cleanly centered, unclipped, on a transparent/clean isolated ground with NO rectangular card box, border, or opaque poster background.",
+        "3. Factual accuracy: object/cutaway must accurately match the requested physical/hardware subject.",
+      ].join("\n")
+    : mode === "cover"
+      ? [
+          "1. MUST BE 100% TEXT-FREE: fail with severity='fix' if ANY words, letters, watermarks, or garbled title text appear on the cover art.",
+          "2. Visual integrity: no severe anatomical/geometric glitches, awkward cropping, or low-contrast muddy composition.",
+        ].join("\n")
+      : [
+          "1. Spelling & legibility: fail if ANY visible label has misspelled words, garbled glyphs, overlapping text, or clipped edges.",
+          "2. Factual & directional accuracy: check arrow directions, units, and numeric values against the surrounding prose below; fail if numbers/units contradict prose.",
+          "3. Subtractive craft: background should be clean, uniform, and seamless (flag heavy card boxes, drop shadows, or warm beige/cream border artifacts if severe).",
+        ].join("\n");
+
+  const auditPrompt = `You are a strict Publication Visual QA Editor inspecting a generated research white-paper figure.
+
+ASSET ID: ${brief.id} (${mode})
+INTENDED TITLE: ${brief.title}
+INTENDED CAPTION: ${brief.caption}
+${brief.surroundingContext ? `SURROUNDING PROSE EXCERPT: "${brief.surroundingContext.slice(0, 700)}"` : ""}
+
+INSPECTION CHECKLIST:
+${checklist}
+
+Return strict JSON:
+{
+  "pass": true | false,
+  "severity": "ok" | "fix" | "drop",
+  "issues": ["Concise concrete defect 1"],
+  "fixPrompt": "ONLY when severity='fix': one surgical single-paragraph image-editing instruction telling Nano Banana 3 the exact edits to make while preserving everything else verbatim."
+}
+
+Set severity="ok" and pass=true when the visual is publication-ready (minor stylistic taste differences should PASS). Set severity="fix" for concrete fixable defects (baked-in text on cutout/cover, typo, clipped edge, wrong arrow). Set severity="drop" ONLY if fundamentally broken, off-topic, or hallucinated beyond a single edit.`;
+
+  try {
+    const res = await ai.models.generateContent({
+      model: WHITEPAPER_FAST_MODEL,
+      contents: [
+        {
+          inlineData: {
+            mimeType: image.mimeType,
+            data: image.data.toString("base64"),
+          },
+        },
+        { text: auditPrompt },
+      ],
+      config: {
+        responseMimeType: "application/json",
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        maxOutputTokens: 1024,
+      },
+    });
+    const raw = res?.text || "";
+    if (!raw.trim()) return { pass: true, severity: "ok", issues: [] };
+    const parsed = JSON.parse(cleanJsonString(raw));
+    const issues = Array.isArray(parsed.issues)
+      ? parsed.issues.map((s: any) => String(s || "").trim()).filter(Boolean).slice(0, 6)
+      : [];
+    const severity: VisualAuditResult["severity"] =
+      parsed.severity === "drop" || parsed.severity === "fix" || parsed.severity === "ok"
+        ? parsed.severity
+        : (parsed.pass === false ? "fix" : "ok");
+    const pass = severity === "ok" ? true : Boolean(parsed.pass);
+    const fixPrompt = typeof parsed.fixPrompt === "string" && parsed.fixPrompt.trim().length > 8
+      ? parsed.fixPrompt.trim().slice(0, 900)
+      : undefined;
+    return { pass, severity: pass ? "ok" : severity, issues, ...(pass ? {} : { fixPrompt }) };
+  } catch (err: any) {
+    console.warn(`[whitepaper] Vision QA audit skipped for "${brief.id}":`, String(err?.message || err).slice(0, 140));
+    return { pass: true, severity: "ok", issues: [] };
+  }
+}
+
+function buildSvgAssetFromChartSpec(
+  brief: VisualBrief,
+  figureNumber: number | undefined,
+  style: ReportStyle,
+  now: string,
+  slug: string,
+): { meta: WhitePaperAsset; blob: WhitePaperAssetBlob } {
+  const rawSpec = brief.chartSpec!;
+  const cleanSpec: PublicationChartSpec = {
+    ...rawSpec,
+    title: rawSpec.title || brief.title,
+    sourceNote: rawSpec.sourceNote || brief.sourceNote,
+    points: rawSpec.points?.map(p => ({
+      label: String(p.label ?? ""),
+      value: Number(p.value),
+      highlight: Boolean(p.highlight),
+    })),
+    series: rawSpec.series?.map(s => ({
+      name: String(s.name ?? "Series"),
+      values: (s.values || []).map(Number),
+    })),
+    milestones: rawSpec.milestones?.map(m => ({
+      date: String(m.date ?? ""),
+      label: String(m.label ?? ""),
+      detail: m.detail ? String(m.detail) : undefined,
+      highlight: Boolean(m.highlight),
+    })),
+    nodes: rawSpec.nodes?.map(n => ({
+      id: String(n.id ?? ""),
+      label: String(n.label ?? ""),
+      sublabel: n.sublabel ? String(n.sublabel) : undefined,
+      lane: typeof n.lane === "number" && Number.isFinite(n.lane) ? n.lane : undefined,
+      highlight: Boolean(n.highlight),
+    })),
+    edges: rawSpec.edges?.map(e => ({
+      from: String(e.from ?? ""),
+      to: String(e.to ?? ""),
+      label: e.label ? String(e.label) : undefined,
+    })),
+    panels: rawSpec.panels?.map(p => ({
+      title: String(p.title ?? ""),
+      unit: p.unit ? String(p.unit) : undefined,
+      categories: (p.categories || []).map(String),
+      values: (p.values || []).map(Number),
+      highlightIndex: typeof p.highlightIndex === "number" && Number.isFinite(p.highlightIndex) ? p.highlightIndex : undefined,
+    })),
+  };
+  const svg = renderPublicationChartSVG(cleanSpec, style, { subtractive: true });
+  const data = Buffer.from(svg, "utf8");
+  const fileName = `${brief.id}-${slug}.svg`;
+  const isDiagramKind = cleanSpec.kind === "flow" || brief.kind === "diagram";
+  return {
+    meta: {
+      id: brief.id,
+      kind: isDiagramKind ? "diagram" : "chart",
+      figureNumber,
+      title: brief.title,
+      caption: brief.caption,
+      sourceNote: brief.sourceNote,
+      fileName,
+      mimeType: "image/svg+xml",
+      width: 960,
+      height: 640,
+      model: cleanSpec.kind === "flow" ? "meeker-svg-diagram" : "meeker-svg-chart",
+      byteSize: data.length,
+      createdAt: now,
+    },
+    blob: { assetId: brief.id, fileName, mimeType: "image/svg+xml", data },
+  };
+}
+
+export async function materializeVisualAsset(
   ai: GoogleGenAI,
   brief: VisualBrief,
   figureNumber: number | undefined,
@@ -1823,52 +2338,161 @@ async function materializeVisualAsset(
   const now = new Date().toISOString();
   const slug = slugifyTitle(brief.title).slice(0, 32);
 
-  // 1. Deterministic Vector SVG for exact quantitative charts
-  if (brief.kind === "chart" && hasValidChartData(brief.chartSpec)) {
-    const cleanSpec: PublicationChartSpec = {
-      ...brief.chartSpec!,
-      title: brief.chartSpec!.title || brief.title,
-      sourceNote: brief.chartSpec!.sourceNote || brief.sourceNote,
-      points: brief.chartSpec!.points?.map(p => ({
-        label: String(p.label ?? ""),
-        value: Number(p.value),
-        highlight: Boolean(p.highlight),
-      })),
-      series: brief.chartSpec!.series?.map(s => ({
-        name: String(s.name ?? "Series"),
-        values: (s.values || []).map(Number),
-      })),
-    };
-    const svg = renderPublicationChartSVG(cleanSpec, style);
-    const data = Buffer.from(svg, "utf8");
-    const fileName = `${brief.id}-${slug}.svg`;
-    return {
-      meta: {
-        id: brief.id,
-        kind: "chart",
-        figureNumber,
-        title: brief.title,
-        caption: brief.caption,
-        sourceNote: brief.sourceNote,
-        fileName,
-        mimeType: "image/svg+xml",
-        width: 920,
-        height: 500,
-        model: "meeker-svg-chart",
-        byteSize: data.length,
-        createdAt: now,
-      },
-      blob: { assetId: brief.id, fileName, mimeType: "image/svg+xml", data },
-    };
+  // 1. Deterministic Vector SVG for exact quantitative charts, timelines, small multiples & flows
+  const prefersSvgChart =
+    hasValidChartData(brief.chartSpec)
+    && brief.renderMode !== "cutout_annotated"
+    && (
+      brief.kind === "chart"
+      || brief.renderMode === "svg_chart"
+      || brief.renderMode === "svg_flow"
+      || brief.renderMode === "svg_timeline"
+      || brief.renderMode === "svg_small_multiples"
+      || brief.chartSpec?.kind === "flow"
+      || brief.chartSpec?.kind === "timeline"
+      || brief.chartSpec?.kind === "smallMultiples"
+    );
+  if (prefersSvgChart) {
+    return buildSvgAssetFromChartSpec(brief, figureNumber, style, now, slug);
   }
 
-  // 2. Google Gemini Native Image Models (Nano Banana 3 / Nano Banana 2.1)
+  // 2. Transparent RGBA Nano Banana 3 Cutout + Crisp SVG Hairline Leader-Line Callouts (image + code)
+  if ((brief.renderMode === "cutout_annotated" || brief.cutoutSpec) && hasValidCutoutSpec(brief.cutoutSpec)) {
+    const cutoutSpec = brief.cutoutSpec!;
+    const cutoutPrompt = [
+      cutoutSpec.subjectPrompt,
+      styleArtDirection(style),
+      "CRITICAL CUTOUT REQUIREMENTS: Isolated single subject centered cleanly with generous transparent padding around all edges on a fully transparent RGBA background. ZERO text, ZERO words, ZERO letters, ZERO numbers, ZERO arrows, ZERO leader lines, ZERO callout boxes, ZERO outer frame or card background.",
+    ].join(" ");
+    try {
+      let cutout = await generateImageWithGoogleModel(
+        ai,
+        cutoutPrompt,
+        WHITEPAPER_IMAGE_MODEL,
+        "3:2",
+        "2K",
+        { background: "TRANSPARENT", outputMimeType: "image/png", thinkingLevel: "HIGH" },
+      );
+
+      // Vision QA pass on raw transparent cutout (max 1 targeted fix, else fallback/drop)
+      let audit = await auditVisualAssetWithVision(ai, cutout, brief, "cutout");
+      if (!audit.pass && audit.severity === "fix" && audit.fixPrompt) {
+        try {
+          cutout = await generateImageWithGoogleModel(
+            ai,
+            `${audit.fixPrompt} Keep the exact subject geometry and composition on a fully transparent RGBA background with ZERO text, letters, numbers, or leader lines.`,
+            WHITEPAPER_IMAGE_MODEL,
+            "3:2",
+            "2K",
+            {
+              background: "TRANSPARENT",
+              outputMimeType: "image/png",
+              thinkingLevel: "HIGH",
+              referenceImages: [{ data: cutout.data, mimeType: cutout.mimeType }],
+            },
+          );
+          audit = await auditVisualAssetWithVision(ai, cutout, brief, "cutout");
+        } catch (fixErr: any) {
+          console.warn(`[whitepaper] Cutout fix pass failed for "${brief.id}":`, String(fixErr?.message || fixErr).slice(0, 140));
+        }
+      }
+
+      if (!audit.pass && audit.severity === "drop") {
+        console.warn(`[whitepaper] Vision QA dropped cutout "${brief.id}":`, audit.issues.join("; "));
+        if (hasValidChartData(brief.chartSpec)) {
+          return buildSvgAssetFromChartSpec(brief, figureNumber, style, now, slug);
+        }
+        return null;
+      }
+
+      const compositeSvg = renderAnnotatedCutoutSVG(
+        {
+          title: cutoutSpec.omitHeading ? undefined : brief.title,
+          imageData: cutout.data,
+          imageMimeType: cutout.mimeType,
+          callouts: cutoutSpec.callouts,
+        },
+        style,
+      );
+      const data = Buffer.from(compositeSvg, "utf8");
+      const fileName = `${brief.id}-${slug}.svg`;
+      return {
+        meta: {
+          id: brief.id,
+          kind: "diagram", // Wire-compatible with iOS WhitePaperAssetKind
+          figureNumber,
+          title: brief.title,
+          caption: brief.caption,
+          sourceNote: brief.sourceNote,
+          fileName,
+          mimeType: "image/svg+xml",
+          width: 960,
+          height: 640,
+          prompt: cutoutPrompt,
+          model: `${cutout.model}+svg-cutout`,
+          byteSize: data.length,
+          createdAt: now,
+        },
+        blob: { assetId: brief.id, fileName, mimeType: "image/svg+xml", data },
+      };
+    } catch (err: any) {
+      console.warn(`[whitepaper] Cutout generation failed for "${brief.id}":`, String(err?.message || err).slice(0, 160));
+      if (hasValidChartData(brief.chartSpec)) {
+        return buildSvgAssetFromChartSpec(brief, figureNumber, style, now, slug);
+      }
+      // Fall through to direct Nano Banana 3 if a direct prompt exists, otherwise return null
+      if (!brief.prompt) return null;
+    }
+  }
+
+  // 3. Direct Google Gemini Native Image Models (Nano Banana 3 / Nano Banana 2.1) + Multimodal Vision QA
   const preferredModel = brief.kind === "diagram" ? WHITEPAPER_DIAGRAM_MODEL : WHITEPAPER_IMAGE_MODEL;
-  const effectivePrompt = brief.prompt
+  const aspectRatio: GoogleImageAspectRatio = brief.kind === "cover" ? "16:9" : "3:2";
+  const basePrompt = brief.prompt
     || `Clean editorial ${brief.kind} illustrating "${brief.title}" for a white paper. ${styleArtDirection(style)}`;
+  const effectivePrompt = brief.kind === "cover"
+    ? `${basePrompt} CRITICAL: ZERO text, ZERO letters, ZERO numbers, ZERO watermarks.`
+    : `${basePrompt} Surface rule: seamless uniform flat pure #FFFFFF background blending into white paper (no card frame, no shadows, no warm beige/cream wash), crisp minimal short labels only.`;
 
   try {
-    const generated = await generateImageWithGoogleModel(ai, effectivePrompt, preferredModel, "16:9");
+    let generated = await generateImageWithGoogleModel(
+      ai,
+      effectivePrompt,
+      preferredModel,
+      aspectRatio,
+      "2K",
+      { thinkingLevel: "HIGH" },
+    );
+
+    const auditMode: VisualAuditMode = brief.kind === "cover" ? "cover" : "figure";
+    let audit = await auditVisualAssetWithVision(ai, generated, brief, auditMode);
+    if (!audit.pass && audit.severity === "fix" && audit.fixPrompt) {
+      try {
+        generated = await generateImageWithGoogleModel(
+          ai,
+          `${audit.fixPrompt} Preserve all accurate visual structure, seamless #FFFFFF background, and exact verified terminology.`,
+          preferredModel,
+          aspectRatio,
+          "2K",
+          {
+            thinkingLevel: "HIGH",
+            referenceImages: [{ data: generated.data, mimeType: generated.mimeType }],
+          },
+        );
+        audit = await auditVisualAssetWithVision(ai, generated, brief, auditMode);
+      } catch (fixErr: any) {
+        console.warn(`[whitepaper] Vision QA fix pass failed for "${brief.id}":`, String(fixErr?.message || fixErr).slice(0, 140));
+      }
+    }
+
+    if (!audit.pass && audit.severity === "drop" && brief.kind !== "cover") {
+      console.warn(`[whitepaper] Vision QA dropped visual "${brief.id}":`, audit.issues.join("; "));
+      if (hasValidChartData(brief.chartSpec)) {
+        return buildSvgAssetFromChartSpec(brief, figureNumber, style, now, slug);
+      }
+      return null;
+    }
+
     const ext = generated.mimeType.includes("jpeg") || generated.mimeType.includes("jpg") ? "jpg"
       : generated.mimeType.includes("webp") ? "webp" : "png";
     const fileName = brief.id === "cover" ? `cover.${ext}` : `${brief.id}-${slug}.${ext}`;
@@ -1882,8 +2506,8 @@ async function materializeVisualAsset(
         sourceNote: brief.sourceNote,
         fileName,
         mimeType: generated.mimeType,
-        width: 1920,
-        height: 1080,
+        width: aspectRatio === "3:2" ? 1536 : 1920,
+        height: aspectRatio === "3:2" ? 1024 : 1080,
         prompt: effectivePrompt,
         model: generated.model,
         byteSize: generated.data.length,
@@ -1893,6 +2517,9 @@ async function materializeVisualAsset(
     };
   } catch (err: any) {
     console.warn(`[whitepaper] Skipping failed visual "${brief.id}":`, err?.message || err);
+    if (hasValidChartData(brief.chartSpec)) {
+      return buildSvgAssetFromChartSpec(brief, figureNumber, style, now, slug);
+    }
     return null;
   }
 }
@@ -2091,42 +2718,81 @@ async function runWhitePaperPipeline(opts: {
       userId,
     );
 
-    if (!(await checkpoint("planning", "Architecting white paper structure & search plan...", 8))) return;
+    if (!(await checkpoint("planning", "Architecting deep research plan & starting Google Deep Research...", 6))) return;
 
-    // 1. Run Research Architect + opportunistic Deep Research (60s parallel budget) concurrently
-    const deepResearchBudgetMs = Number(process.env.DEEP_RESEARCH_BUDGET_MS) || 60_000;
-    const deepResearchPromise = tryGeminiDeepResearch(item.title, deepResearchBudgetMs, isAborted);
+    // 1. Run Research Architect + Google Deep Research (real 20m budget with live thinking summaries!) concurrently
+    const deepResearchBudgetMs = Number(process.env.DEEP_RESEARCH_BUDGET_MS) || DEFAULT_DEEP_RESEARCH_BUDGET_MS;
+    const deepResearchConfigured = Boolean(createDeepResearchClient());
+    let deepResearchPct = 10;
+    const deepResearchPromise = deepResearchConfigured
+      ? tryGeminiDeepResearch(item.title, deepResearchBudgetMs, isAborted, {
+          onProgress: async (stageLabel, elapsedMs) => {
+            // Smoothly climb 10% -> 44% across a multi-minute Deep Research run while keeping updatedAt fresh!
+            const elapsedMin = elapsedMs / 60_000;
+            deepResearchPct = Math.min(44, Math.max(deepResearchPct, 10 + Math.round(Math.min(1, elapsedMin / 10) * 34)));
+            await checkpoint("researching", stageLabel, deepResearchPct);
+          },
+        })
+      : Promise.resolve(null);
+
     const plan = await planResearch(ai, item.title);
     if (await isAborted()) return;
 
-    // 2. Immediately fire all 6 parallel Google-Search-grounded research tracks while Deep Research runs alongside!
-    if (!(await checkpoint("researching", `Researching ${plan.tracks.length} live grounded tracks...`, 16, { title: plan.title, subtitle: plan.subtitle }))) return;
-    let doneTracks = 0;
-    const trackResults = await Promise.all(
-      plan.tracks.map(async track => {
-        const r = await runGroundedTrack(ai, item.title, track, {
-          subQuestions: plan.subQuestions,
-          expectedDisagreements: plan.expectedDisagreements,
-        });
-        doneTracks++;
-        const pct = 16 + Math.round((doneTracks / plan.tracks.length) * 30);
-        await checkpoint("researching", `Grounded research (${doneTracks}/${plan.tracks.length}): ${track.angle.slice(0, 42)}`, pct);
-        return r;
-      }),
-    );
-    if (await isAborted()) return;
+    let deepResearch: { markdown: string; sources: GroundingSource[]; engine: string } | null = null;
+    let trackResults: Array<{ angle: string; findings: string; sources: GroundingSource[] }> = [];
 
-    const deepResearch = await deepResearchPromise;
-    if (await isAborted()) return;
+    if (deepResearchConfigured) {
+      if (!(await checkpoint(
+        "researching",
+        "Google Deep Research autonomously searching, reading & verifying primary sources...",
+        12,
+        { title: plan.title, subtitle: plan.subtitle },
+      ))) return;
+      deepResearch = await deepResearchPromise;
+      if (await isAborted()) return;
+    }
+
+    // 2. If Deep Research succeeded with rich sourcing, run targeted supplemental tracks only if <8 sources;
+    //    if Deep Research was unavailable or failed, run all 6 deep Vertex grounded tracks as full fallback!
+    if (deepResearch) {
+      if (deepResearch.sources.length < 8) {
+        const extraTracks = plan.tracks.slice(0, 3);
+        await checkpoint("researching", `Supplementing Deep Research with ${extraTracks.length} live verification tracks...`, 45);
+        trackResults = await Promise.all(
+          extraTracks.map(track =>
+            runGroundedTrack(ai, item.title, track, {
+              subQuestions: plan.subQuestions,
+              expectedDisagreements: plan.expectedDisagreements,
+            }),
+          ),
+        );
+      }
+    } else {
+      if (!(await checkpoint("researching", `Researching ${plan.tracks.length} live grounded tracks...`, 16, { title: plan.title, subtitle: plan.subtitle }))) return;
+      let doneTracks = 0;
+      trackResults = await Promise.all(
+        plan.tracks.map(async track => {
+          const r = await runGroundedTrack(ai, item.title, track, {
+            subQuestions: plan.subQuestions,
+            expectedDisagreements: plan.expectedDisagreements,
+          });
+          doneTracks++;
+          const pct = 16 + Math.round((doneTracks / plan.tracks.length) * 30);
+          await checkpoint("researching", `Grounded research (${doneTracks}/${plan.tracks.length}): ${track.angle.slice(0, 42)}`, pct);
+          return r;
+        }),
+      );
+      if (await isAborted()) return;
+    }
 
     const dossiers = trackResults.map(r => ({ angle: r.angle, findings: r.findings }));
     const rawSources = dedupeSources([
       ...(deepResearch ? [deepResearch.sources] : []),
       ...trackResults.map(r => r.sources),
       item.sources || [],
-    ]);
+    ], 60);
     await checkpoint("researching", `Resolving & verifying ${rawSources.length} primary sources...`, 48);
-    let sources = await resolveGroundingSources(rawSources, 28);
+    let sources = await resolveGroundingSources(rawSources, 48);
     if (await isAborted()) return;
     if (isDecisionsApiEnabled() && sources.length >= 2) {
       try {
@@ -2399,7 +3065,10 @@ export async function regenerateSingleWhitePaperAsset(opts: {
     : `${basePrompt}\n\nProduce a fresh, crisp, visually distinct editorial take with high legibility.`;
 
   const preferred = existing.kind === "diagram" ? WHITEPAPER_DIAGRAM_MODEL : WHITEPAPER_IMAGE_MODEL;
-  const generated = await generateImageWithGoogleModel(ai, prompt, preferred, "16:9");
+  const regenAspect: GoogleImageAspectRatio = existing.kind === "cover" ? "16:9" : "3:2";
+  const generated = await generateImageWithGoogleModel(ai, prompt, preferred, regenAspect, "2K", {
+    thinkingLevel: "HIGH",
+  });
   const ext = generated.mimeType.includes("jpeg") || generated.mimeType.includes("jpg") ? "jpg"
     : generated.mimeType.includes("webp") ? "webp" : "png";
   const oldFileName = existing.fileName;
@@ -2646,7 +3315,7 @@ export async function refineWhitePaperJob(opts: {
       if (parsed.newChartSpec && typeof parsed.newChartSpec === "object") {
         try {
           const spec = parsed.newChartSpec as PublicationChartSpec;
-          const svg = renderPublicationChartSVG(spec, chosenStyle, { brandKit });
+          const svg = renderPublicationChartSVG(spec, chosenStyle, { brandKit, subtractive: true });
           if (svg.includes("<svg")) {
             const maxFig = nextAssets.reduce((m, a) => Math.max(m, a.figureNumber || 0), 0);
             const nextFig = maxFig + 1;
@@ -4184,6 +4853,185 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(calls[2].config.imageConfig.background, undefined);
     assert.equal(calls[2].config.imageConfig.outputMimeType, undefined);
 
+    // 9b. Nano Banana 3 research-visuals upgrades: 3:2 + thinkingLevel HIGH + 400 fallback + SVG_LAYERING
+    const nb3OptCalls: any[] = [];
+    const fakeAiNb3 = {
+      models: {
+        async generateContent(req: any) {
+          nb3OptCalls.push(req);
+          if (req.config?.thinkingConfig && nb3OptCalls.length === 1) {
+            throw Object.assign(new Error("400 INVALID_ARGUMENT: thinkingConfig not supported"), { status: 400 });
+          }
+          if (req.config?.imageConfig?.task === ImageTask.SVG_LAYERING) {
+            return {
+              candidates: [{
+                content: {
+                  parts: [
+                    { text: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 960 640\"><rect width=\"960\" height=\"640\" fill=\"#FFFFFF\"/></svg>" },
+                    { inlineData: { mimeType: "image/png", data: Buffer.from("svg_png").toString("base64") } },
+                  ],
+                },
+              }],
+            };
+          }
+          return {
+            candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: Buffer.from("nb3_32").toString("base64") } }] } }],
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const r32 = await generateImageWithGoogleModel(
+      fakeAiNb3,
+      "Editorial scientific diagram",
+      WHITEPAPER_IMAGE_MODEL,
+      "3:2",
+      "2K",
+      { thinkingLevel: "HIGH" },
+    );
+    assert.equal(r32.model, WHITEPAPER_IMAGE_MODEL);
+    assert.equal(nb3OptCalls[0].config.imageConfig.aspectRatio, "3:2");
+    assert.equal(nb3OptCalls[0].config.thinkingConfig.thinkingLevel, ThinkingLevel.HIGH);
+    assert.equal(nb3OptCalls[1].config.thinkingConfig, undefined, "Should retry without thinkingConfig on 400");
+
+    const rSvgLayer = await generateImageWithGoogleModel(
+      fakeAiNb3,
+      "Layered schematic",
+      WHITEPAPER_IMAGE_MODEL,
+      "3:2",
+      "2K",
+      { task: "SVG_LAYERING", thinkingLevel: "MEDIUM" },
+    );
+    assert.ok(rSvgLayer.svgText?.includes("<svg "), "SVG_LAYERING should surface extracted SVG text");
+    assert.deepEqual(nb3OptCalls[2].config.responseModalities, ["TEXT", "IMAGE"]);
+
+    // 9c. materializeVisualAsset — transparent cutout + SVG leader callouts + vision QA 1-retry fix + SVG fallback
+    const cutoutFlowCalls: any[] = [];
+    let visionTurn = 0;
+    const fakeAiCutout = {
+      models: {
+        async generateContent(req: any) {
+          cutoutFlowCalls.push(req);
+          if (req.model === WHITEPAPER_FAST_MODEL) {
+            visionTurn++;
+            if (visionTurn === 1) {
+              return {
+                text: JSON.stringify({
+                  pass: false,
+                  severity: "fix",
+                  issues: ["Unwanted label text baked onto battery tab"],
+                  fixPrompt: "Remove all text from the battery tab while keeping the pouch cell geometry unchanged.",
+                }),
+              };
+            }
+            return { text: JSON.stringify({ pass: true, severity: "ok", issues: [] }) };
+          }
+          return {
+            candidates: [{
+              content: {
+                parts: [{ inlineData: { mimeType: "image/png", data: Buffer.from(`cutout_v${cutoutFlowCalls.length}`).toString("base64") } }],
+              },
+            }],
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const cutoutRes = await materializeVisualAsset(
+      fakeAiCutout,
+      {
+        id: "fig-2",
+        kind: "diagram",
+        renderMode: "cutout_annotated",
+        title: "Solid-state pouch cell stack",
+        caption: "Layered electrode architecture with sulfide solid separator.",
+        sourceNote: "Source: Battery Lab [1]",
+        cutoutSpec: {
+          subjectPrompt: "Isometric cross-section cutaway of a solid-state lithium pouch battery cell",
+          callouts: [
+            { label: "Lithium anode", detail: "20 um foil", side: "left", targetX: 0.32, targetY: 0.30, highlight: true },
+            { label: "Sulfide separator", detail: "Solid ceramic", side: "right", targetX: 0.65, targetY: 0.52 },
+          ],
+        },
+      },
+      2,
+      "technical",
+    );
+    assert.ok(cutoutRes, "Cutout composite should succeed after 1 targeted vision QA fix");
+    assert.equal(cutoutRes!.meta.kind, "diagram", "Must preserve iOS wire-safe kind='diagram'");
+    assert.equal(cutoutRes!.meta.mimeType, "image/svg+xml");
+    assert.ok(cutoutRes!.meta.model?.includes("+svg-cutout"));
+    const cutoutSvgText = cutoutRes!.blob.data.toString("utf8");
+    assert.ok(cutoutSvgText.includes("data:image/png;base64,") && cutoutSvgText.includes("Lithium anode") && cutoutSvgText.includes("<polyline "));
+    // Verify image-to-image retry sent original cutout PNG in referenceImages with TRANSPARENT background
+    const imgCalls = cutoutFlowCalls.filter(c => c.model === WHITEPAPER_IMAGE_MODEL);
+    assert.equal(imgCalls.length, 2, "Should invoke Nano Banana 3 once initially + once for targeted QA fix");
+    assert.equal(imgCalls[0].config.imageConfig.background, Background.TRANSPARENT);
+    assert.equal(imgCalls[0].config.thinkingConfig.thinkingLevel, ThinkingLevel.HIGH);
+    assert.ok(Array.isArray(imgCalls[1].contents) && imgCalls[1].contents[0].inlineData?.mimeType === "image/png");
+
+    // 9d. materializeVisualAsset — persistent drop falls back to SVG flow diagram when chartSpec exists, or drops cleanly
+    const fakeAiAlwaysDrop = {
+      models: {
+        async generateContent(req: any) {
+          if (req.model === WHITEPAPER_FAST_MODEL) {
+            return { text: JSON.stringify({ pass: false, severity: "drop", issues: ["Severely garbled anatomy"] }) };
+          }
+          return {
+            candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: Buffer.from("bad_img").toString("base64") } }] } }],
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const droppedNoFallback = await materializeVisualAsset(
+      fakeAiAlwaysDrop,
+      {
+        id: "fig-3",
+        kind: "infographic",
+        renderMode: "nano_banana_direct",
+        title: "Broken direct diagram",
+        caption: "Should be dropped by Vision QA.",
+        prompt: "Test direct figure",
+      },
+      3,
+      "consulting",
+    );
+    assert.equal(droppedNoFallback, null, "Persistent severity='drop' with no SVG fallback must drop cleanly");
+
+    const droppedWithFlowFallback = await materializeVisualAsset(
+      fakeAiAlwaysDrop,
+      {
+        id: "fig-4",
+        kind: "diagram",
+        renderMode: "cutout_annotated",
+        title: "Fallback pipeline flow",
+        caption: "Falls back to crisp SVG flow.",
+        cutoutSpec: {
+          subjectPrompt: "Cutaway hardware pipeline module",
+          callouts: [
+            { label: "Ingress", side: "left", targetX: 0.25, targetY: 0.5 },
+            { label: "Compute", side: "right", targetX: 0.75, targetY: 0.5 },
+          ],
+        },
+        chartSpec: {
+          kind: "flow",
+          title: "Fallback pipeline flow",
+          nodes: [
+            { id: "a", label: "Ingress", lane: 0 },
+            { id: "b", label: "Compute", lane: 1, highlight: true },
+          ],
+          edges: [{ from: "a", to: "b", label: "batch" }],
+        },
+      },
+      4,
+      "consulting",
+    );
+    assert.ok(droppedWithFlowFallback, "Dropped cutout with valid flow chartSpec should fall back cleanly to SVG");
+    assert.equal(droppedWithFlowFallback!.meta.model, "meeker-svg-diagram");
+    assert.equal(droppedWithFlowFallback!.meta.kind, "diagram");
+    assert.ok(droppedWithFlowFallback!.blob.data.toString("utf8").includes("meeker-flow-arrow"));
+
     // 10. synthesizeLegacyWhitePaperVariants + getWhitePaperVariantContent + rolling variant cap
     const longMarkdown = "## 1. Executive Context\n\n" + "Verified 2026 findings across enterprise infrastructure show dramatic efficiency improvements across production deployments. ".repeat(14);
     const legacyWebReport: WhitePaperReport = {
@@ -4338,6 +5186,92 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(capped.nextVariants[5].id, "wpv_7");
     assert.equal(capped.droppedVariants.length, 1);
     assert.equal(capped.droppedVariants[0].id, "wpv_1");
+
+    // 11. Deep Research Interactions client & polling self-checks (vertexai: false + v1beta + thought summaries + citations + retry)
+    const prevUseVertex = process.env.GOOGLE_GENAI_USE_VERTEXAI;
+    const prevApiKey = process.env.GEMINI_API_KEY;
+    const prevEnableDr = process.env.ENABLE_DEEP_RESEARCH_AGENT;
+    try {
+      process.env.GOOGLE_GENAI_USE_VERTEXAI = "true";
+      process.env.GEMINI_API_KEY = "test-dr-key";
+      delete process.env.ENABLE_DEEP_RESEARCH_AGENT;
+      const drClient = createDeepResearchClient() as any;
+      assert.ok(drClient, "createDeepResearchClient must initialize when GEMINI_API_KEY is set");
+      assert.equal(drClient.vertexai, false, "Deep Research client MUST force vertexai: false even when GOOGLE_GENAI_USE_VERTEXAI=true");
+      assert.equal(drClient.httpOptions?.apiVersion, "v1beta", "Deep Research client MUST pin apiVersion='v1beta'");
+    } finally {
+      if (prevUseVertex === undefined) delete process.env.GOOGLE_GENAI_USE_VERTEXAI;
+      else process.env.GOOGLE_GENAI_USE_VERTEXAI = prevUseVertex;
+      if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevApiKey;
+      if (prevEnableDr === undefined) delete process.env.ENABLE_DEEP_RESEARCH_AGENT;
+      else process.env.ENABLE_DEEP_RESEARCH_AGENT = prevEnableDr;
+    }
+
+    const drProgressLabels: string[] = [];
+    let drGetCount = 0;
+    const longDrReport = "## 1. Deep Synthesis\n\n" + "Verified primary findings from 2026 DOE and IEA reports [1]. ".repeat(30) +
+      "\n\n[DOE Report](https://energy.gov/2026-solid-state)\n\n[1]: https://iea.org/global-ev-2026 \"IEA Global EV 2026\"\nSee also https://nature.com/articles/s41560-026-0001.";
+    const fakeDrClient = {
+      interactions: {
+        async create(req: any) {
+          assert.equal(req.background, true);
+          assert.equal(req.agent_config?.type, "deep-research");
+          return { id: "int_dr_test_1" };
+        },
+        async get(id: string) {
+          assert.equal(id, "int_dr_test_1");
+          drGetCount++;
+          if (drGetCount === 1) {
+            return {
+              id,
+              status: "in_progress",
+              steps: [{ type: "thought", content: [{ type: "thought", summary: "Evaluating 2026 sulfide electrolyte manufacturing yields" }] }],
+            };
+          }
+          if (drGetCount === 2) {
+            throw new Error("503 transient poll error");
+          }
+          return {
+            id,
+            status: "completed",
+            output_text: longDrReport,
+            steps: [
+              {
+                type: "model_output",
+                content: [
+                  {
+                    type: "text",
+                    text: longDrReport,
+                    annotations: [{ url: "https://arxiv.org/abs/2604.01234", title: "Solid-State Yield Benchmarks 2026" }],
+                  },
+                ],
+              },
+            ],
+          };
+        },
+        async cancel() {},
+      },
+    };
+    const drResult = await tryGeminiDeepResearch(
+      "Solid-state battery manufacturing bottlenecks",
+      30_000,
+      async () => false,
+      {
+        clientOverride: fakeDrClient,
+        pollIntervalMs: 50,
+        onProgress: label => { drProgressLabels.push(label); },
+      },
+    );
+    assert.ok(drResult, "tryGeminiDeepResearch should survive transient poll error and complete");
+    assert.equal(drResult!.engine, DEEP_RESEARCH_AGENT);
+    assert.ok(drResult!.markdown.includes("Verified primary findings"));
+    assert.ok(drProgressLabels.some(l => l.includes("sulfide electrolyte")), "Should emit live thinking summary progress");
+    const drUris = drResult!.sources.map(s => s.uri);
+    assert.ok(drUris.includes("https://arxiv.org/abs/2604.01234"), "Should extract structured step annotations");
+    assert.ok(drUris.includes("https://energy.gov/2026-solid-state"), "Should extract markdown links");
+    assert.ok(drUris.includes("https://iea.org/global-ev-2026"), "Should extract reference-style footnote URLs");
+    assert.ok(drUris.includes("https://nature.com/articles/s41560-026-0001"), "Should extract bare URLs");
 
     console.log("whitepaper self-check ✓");
   })().catch(err => {

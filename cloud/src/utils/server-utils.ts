@@ -42,12 +42,12 @@ export function buildResearchPrompt(query: string, depth: ResearchDepth = "brief
       "- ## Recommendations & Next Steps (2-4 actionable bullets)",
     ].join("\n"),
     deep: [
-      "Write an exhaustive, executive-grade GitHub-Flavored Markdown deep-dive report (600-950 words) using:",
-      "- ## Executive Context (background, stakes, and latest developments)",
-      "- ## Detailed Analysis (organized into 2-3 ### subsections with concrete figures, dates, pricing, or technical specifics)",
-      "- ## Data & Comparison Table (Markdown table summarizing metrics, specs, or timeline milestones)",
-      "- ## Risks, Caveats & Trade-offs (callout blockquote `> **Watch Out:** ...` + concise bullets)",
-      "- ## Actionable Playbook (numbered step-by-step recommendations)",
+      "Write an exhaustive, authoritative, primary-source-verified GitHub-Flavored Markdown deep-dive report (1,400-2,400 words) using:",
+      "- ## Executive Thesis & Current Landscape (direct synthesis, stakes, exact dates, and current state of the art vs. legacy baselines)",
+      "- ## Deep Technical / Analytical Breakdown (organized into 3-4 substantive ### subsections with hard numbers, unit economics, architecture/mechanics, and named primary sources)",
+      "- ## Quantitative Evidence & Comparison Table (comprehensive GFM Markdown table summarizing verified metrics, pricing, benchmarks, or timeline milestones)",
+      "- ## Real-World Adoption & Counter-Evidence (named deployments, conflicting benchmarks, methodological caveats, and blockquote `> **Critical Caveat:** ...`)",
+      "- ## Actionable Playbook & Next Steps (concrete, prioritized, numbered recommendations with clear trade-offs and triggers)",
     ].join("\n"),
     compare: [
       "Write a decision-ready GitHub-Flavored Markdown comparison report (350-700 words) using:",

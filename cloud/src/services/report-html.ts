@@ -446,6 +446,8 @@ function cssForStyle(
     };
   }
 
+  const isSeamlessLightFigure = !visualTheme?.isDark && p.canvasBg.toUpperCase() === p.figureBg.toUpperCase();
+
   return `
     :root {
       --wp-accent: ${p.accent};
@@ -544,6 +546,7 @@ function cssForStyle(
       font-family: ${p.headingFont};
       font-size: 15pt;
       font-weight: 700;
+      font-variant-numeric: tabular-nums;
       color: var(--wp-accent);
       line-height: 1.2;
     }
@@ -603,6 +606,7 @@ function cssForStyle(
       border-collapse: collapse;
       margin: 16px 0 20px 0;
       font-size: 9.6pt;
+      font-variant-numeric: tabular-nums;
     }
     table.compact-table {
       break-inside: avoid;
@@ -625,21 +629,22 @@ function cssForStyle(
     }
     tbody tr:nth-child(even) { background: ${p.tableRowAltBg}; }
     .wp-figure {
-      margin: 20px 0 22px 0;
-      padding: 12px;
-      background: ${p.figureBg};
-      border: 1px solid ${p.cellBorder};
-      border-radius: 10px;
+      margin: 24px 0 26px 0;
+      padding: ${isSeamlessLightFigure ? "0" : "12px"};
+      background: ${isSeamlessLightFigure ? "transparent" : p.figureBg};
+      border: ${isSeamlessLightFigure ? "none" : `1px solid ${p.cellBorder}`};
+      border-radius: ${isSeamlessLightFigure ? "0" : "10px"};
+      font-variant-numeric: tabular-nums;
       break-inside: avoid;
     }
     .wp-figure img, .wp-figure .svg-frame svg {
       width: 100%;
       height: auto;
-      border-radius: 6px;
+      border-radius: ${isSeamlessLightFigure ? "0" : "6px"};
       display: block;
     }
     .wp-figure figcaption {
-      margin-top: 9px;
+      margin-top: 10px;
       font-size: 9.2pt;
       color: var(--wp-muted);
       line-height: 1.45;
@@ -653,7 +658,7 @@ function cssForStyle(
       font-size: 8.2pt;
       letter-spacing: 0.06em;
     }
-    .fig-src { font-size: 8pt; color: var(--wp-muted); margin-top: 3px; }
+    .fig-src { font-size: 8.2pt; font-style: italic; color: var(--wp-muted); margin-top: 4px; }
     sup.cite { color: var(--wp-accent); font-weight: 600; font-size: 7.5pt; }
     code { font-family: ${p.monoFont}; font-size: 9.2pt; background: ${p.codeBg}; padding: 1px 4px; border-radius: 4px; }
     pre { background: ${p.preBg}; border: 1px solid ${p.preBorder}; border-radius: 8px; padding: 12px; overflow-x: auto; break-inside: avoid; }
@@ -921,8 +926,10 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     updatedAt: "2026-12-13T00:00:00Z",
   };
   for (const st of VALID_REPORT_STYLES) {
-    const html = renderWhitePaperStandaloneHTML(sample, [{ assetId: "fig-1", fileName: "fig-1.svg", mimeType: "image/svg+xml", data: Buffer.from("<svg id=\"ok\"></svg>") }], st);
-    assert.ok(html.includes(`<svg id="ok"></svg>`) && html.includes("450 Wh/kg"));
+    const html = renderWhitePaperStandaloneHTML(sample, [{ assetId: "fig-1", fileName: "fig-1.svg", mimeType: "image/svg+xml", data: Buffer.from("<svg id=\"ok\"><image href=\"data:image/png;base64,QUJD\"/></svg>") }], st);
+    assert.ok(html.includes(`<svg id="ok"><image href="data:image/png;base64,QUJD"/></svg>`) && html.includes("450 Wh/kg"));
+    assert.ok(html.includes("font-variant-numeric: tabular-nums"), `${st} should enable tabular-nums`);
+    assert.ok(html.includes("border: none;") && html.includes("background: transparent;"), `${st} light canvas should render borderless subtractive figures`);
   }
 
   // Standalone HTML with explicit visualThemeId (dark + light themes)
@@ -930,6 +937,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(standaloneDark.includes("--wp-canvas-bg: #090A0D"), "dark standalone theme should apply obsidian canvas");
   assert.ok(standaloneDark.includes("--wp-header-bg: #010102"), "dark standalone theme should apply dark header bg");
   assert.ok(standaloneDark.includes("ECLIPSE BRIEF"), "standalone theme should render theme docsStyleLabel kicker");
+  assert.ok(standaloneDark.includes("border: 1px solid rgba(255,255,255,0.14);"), "dark theme should retain clean surface framing around figures");
   const standaloneSwiss = renderWhitePaperStandaloneHTML(sample, [], "minimalist", undefined, "swiss_modernism");
   assert.ok(standaloneSwiss.includes("--wp-accent: #DC2626"), "swiss standalone theme should apply primary red accent");
   assert.ok(standaloneSwiss.includes("SWISS GRID"));

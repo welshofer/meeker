@@ -99,7 +99,7 @@ const SLIDES_INTENT_RX = /\b(google\s+slides?|slide\s+deck|slides?\s+deck|presen
 const SHEET_INTENT_RX = /\b(google\s+sheets?|spreadsheet|make\s+(?:a|me\s+a)?\s*sheet\b|create\s+(?:a|me\s+a)?\s*(?:google\s+)?sheet\b)/i;
 const INFOGRAPHIC_INTENT_RX = /\b(infographic|visual\s+poster|one[- ]?page\s+(?:visual|poster|infographic))\b/i;
 const VIDEO_INTENT_RX = /\b(video\s+overview|explainer\s+video|cinematic\s+video|video\s+brief(?:ing)?|turn\s+(?:this|it|that)\s+into\s+a\s+video|(?:create|make|generate|render|produce)\s+(?:a|an|me\s+a|me\s+an)?\s*(?:short\s+|cinematic\s+|explainer\s+|vertical\s+|portrait\s+|landscape\s+|widescreen\s+)?video\b)/i;
-const WHITEPAPER_INTENT_RX = /\b(white\s*paper|formal\s+research\s+paper|full\s+research\s+report|(?:thorough|comprehensive|full|deep|detailed)\s+research\s+(?:document|paper|report)|illustrated\s+(?:research\s+)?report)\b/i;
+const WHITEPAPER_INTENT_RX = /\b(white\s*paper|deep\s+research|formal\s+research\s+paper|full\s+research\s+report|(?:thorough|comprehensive|full|deep|detailed)\s+research(?:\s+(?:document|paper|report|analysis|study|briefing))?|illustrated\s+(?:research\s+)?report)\b/i;
 
 const FILLER_AUDIENCE_RX = /^(?:hey|hi|hello|um|uh|so|well|like|ok|okay|please|and|the|a|an|to|for|of|that|this|it|going|forward|me|us|you)$/i;
 
@@ -520,6 +520,20 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     });
     assert.equal(wpDoc.plan.searchQueries[0].requestedArtifact, "whitepaper");
     assert.equal(wpDoc.plan.searchQueries[0].whitePaper, true);
+
+    // Regression: plain "Do deep research on X" MUST route directly to full whitepaper / Deep Research engine
+    const drDirect = await drive(planResolver(), {
+      refISO: "2026-12-23T11:20:00",
+      rawText: "Do deep research on solid-state battery manufacturing bottlenecks",
+      planRaw: JSON.stringify({
+        ideasSummary: "Solid-state battery manufacturing bottlenecks",
+        calendarEvents: [],
+        tasks: [],
+        searchQueries: [{ query: "Solid-state battery manufacturing bottlenecks" }],
+      }),
+    });
+    assert.equal(drDirect.plan.searchQueries[0].requestedArtifact, "whitepaper");
+    assert.equal(drDirect.plan.searchQueries[0].whitePaper, true);
 
     // Infographic intent detection (landscape & portrait) + rescue from tasks
     const infoRescued = await drive(planResolver(), {
