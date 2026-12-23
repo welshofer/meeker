@@ -19,13 +19,50 @@ export function usesOnlyProjectSources(
 }
 
 // Coerce a model's raw text into parseable JSON: keep the outermost {...} (dropping code fences
-// and surrounding prose) and trailing commas. "{}" for empty input.
+// and surrounding prose), escape raw control chars inside JSON string literals (which LLMs can emit
+// in long Markdown fields), and drop trailing commas. "{}" for empty input.
 export function cleanJsonString(rawText: string): string {
   if (!rawText) return "{}";
   let text = rawText.trim();
   const objStart = text.indexOf("{"), objEnd = text.lastIndexOf("}");
   if (objStart !== -1 && objEnd > objStart) text = text.slice(objStart, objEnd + 1);
-  return text.replace(/,\s*([}\]])/g, "$1");
+
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === "\"") {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (code < 0x20) {
+        if (ch === "\n") out += "\\n";
+        else if (ch === "\r") out += "\\r";
+        else if (ch === "\t") out += "\\t";
+        else out += `\\u${code.toString(16).padStart(4, "0")}`;
+        continue;
+      }
+      out += ch;
+    } else {
+      if (ch === "\"") inString = true;
+      out += ch;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
 }
 
 export type ResearchDepth = "brief" | "deep" | "compare";
@@ -905,6 +942,8 @@ export function rankPriorityTasks<T extends { pinned?: boolean; priority?: strin
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   (async () => {
   assert.equal(cleanJsonString('```json\n{"a":1,}\n```'), '{"a":1}');
+  const ctrlParsed = JSON.parse(cleanJsonString('{"md":"line 1\nline 2\tindented\r\nline 3",}'));
+  assert.equal(ctrlParsed.md, "line 1\nline 2\tindented\r\nline 3");
   assert.equal(splitTiers("CONDENSED: Short.\nDETAILED: Long explanation.").condensed, "Short.");
   const richSplit = splitTiers(
     "**CONDENSED:** Top picks in Tokyo are Glitch and Koffee Mameya.\n**DETAILED:**\n```markdown\n## Overview\nGreat coffee.\n\n| Shop | Neighborhood |\n| --- | --- |\n| Glitch | Jimbocho |\n```",

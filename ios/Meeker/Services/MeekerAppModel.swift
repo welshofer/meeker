@@ -2399,13 +2399,14 @@ final class MeekerAppModel {
             end: nil,
             allDay: false,
             approveImmediately: true,
+            requestedArtifact: .whitepaper,
             sessionId: activeSessionId,
             sourceText: cleaned
         ) {
             lastPlannedText = transcript
             checkpointActiveDraft()
             MeekerHaptics.actionApproved()
-            showToast("Started project “\(created.title)”")
+            showToast("Started Deep Research for “\(created.title)”")
         }
     }
 
@@ -3398,6 +3399,22 @@ final class MeekerAppModel {
                         try await self.api.approveAction(id: item.id)
                     }
                     guard accountSession.accepts(accountReq, in: cloudSettings), !isDismissedOrUndoneLocally(id: item.id) else { return }
+                    if var serverItem = res.item,
+                       serverItem.isAnyBackgroundJobActive || serverItem.whitePaperStatus?.isInProgress == true {
+                        cloudReachable = true
+                        serverItem.appleEventId = appleId ?? serverItem.appleEventId
+                        replaceItem(serverItem)
+                        syncLocalBriefingWithCurrentActions()
+                        persistAndReloadWidgets()
+                        MeekerHaptics.actionApproved()
+                        if let wpId = serverItem.whitePaperId, serverItem.whitePaperStatus?.isInProgress == true {
+                            startPollingWhitePaper(reportId: wpId, itemId: serverItem.id)
+                            showToast("Deep Research started — this can take several minutes; we'll notify you when ready.")
+                        } else {
+                            showToast("Started \"\(serverItem.title)\" in background.")
+                        }
+                        return
+                    }
                     if var serverItem = res.item,
                        serverItem.status == .completed,
                        let ans = serverItem.condensedAnswer, !ans.isEmpty,
@@ -4874,7 +4891,8 @@ final class MeekerAppModel {
     func upgradeToWhitePaper(
         _ item: ActionItem,
         style: ReportStyle? = nil,
-        editorialVoice: EditorialVoice? = nil
+        editorialVoice: EditorialVoice? = nil,
+        instructions: String? = nil
     ) async {
         do { try requireSourceScope(item) }
         catch { showToast(error.localizedDescription); return }
@@ -4884,6 +4902,14 @@ final class MeekerAppModel {
         }
         let chosenStyle = style ?? preferences.reportStyle
         let chosenVoice = editorialVoice ?? preferences.editorialVoice
+        let resolvedInstructions: String? = {
+            for candidate in [instructions, item.deliverableInstructions, item.notes] {
+                guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { continue }
+                if trimmed.lowercased().hasPrefix("full illustrated white paper") { continue }
+                return trimmed
+            }
+            return nil
+        }()
         let safeId = item.id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         let optimisticReportId = item.whitePaperId ?? String("wp_\(safeId)".prefix(64))
         let previousItem = actionItems.first(where: { $0.id == item.id })
@@ -4891,9 +4917,10 @@ final class MeekerAppModel {
 
         // Immediate optimistic in-progress state so BOTH ResearchReportSheet and ActionItemCard update in <16ms
         var optimisticItem = previousItem ?? item
+        optimisticItem.requestedArtifact = .whitepaper
         optimisticItem.whitePaperId = optimisticReportId
         optimisticItem.whitePaperStatus = .queued
-        optimisticItem.whitePaperStage = "Starting White Paper Studio..."
+        optimisticItem.whitePaperStage = "Starting Google Deep Research..."
         optimisticItem.whitePaperProgress = 4
         optimisticItem.error = nil
         if optimisticItem.status == .failed { optimisticItem.status = .pending }
@@ -4910,12 +4937,12 @@ final class MeekerAppModel {
             style: chosenStyle,
             editorialVoice: chosenVoice,
             status: .queued,
-            stageLabel: "Starting White Paper Studio...",
+            stageLabel: "Starting Google Deep Research...",
             progressPercent: 4
         )
         optimisticReport.editorialVoice = chosenVoice
         optimisticReport.status = .queued
-        optimisticReport.stageLabel = "Starting White Paper Studio..."
+        optimisticReport.stageLabel = "Starting Google Deep Research..."
         optimisticReport.progressPercent = 4
         optimisticReport.error = nil
         whitePaperReports[optimisticReportId] = optimisticReport
@@ -4928,7 +4955,8 @@ final class MeekerAppModel {
                     itemId: item.id,
                     style: chosenStyle,
                     query: item.title,
-                    editorialVoice: chosenVoice
+                    editorialVoice: chosenVoice,
+                    instructions: resolvedInstructions
                 )
             }
             guard !isDismissedOrUndoneLocally(id: item.id) else { return }
@@ -10527,6 +10555,7 @@ final class MeekerAppModel {
         end: String?,
         allDay: Bool,
         approveImmediately: Bool,
+        requestedArtifact: RequestedArtifactKind? = nil,
         priority: ActionPriority? = nil,
         tags: [String]? = nil,
         sessionId: String? = nil,
@@ -10558,6 +10587,7 @@ final class MeekerAppModel {
             uncertain: false,
             explicitCommand: true,
             sourceText: sourceText ?? "Manually added",
+            requestedArtifact: kind == .searchQuery ? requestedArtifact : nil,
             priority: inferredPriority,
             tags: (tags?.isEmpty == false) ? tags : nil,
             createdAt: nowISO,

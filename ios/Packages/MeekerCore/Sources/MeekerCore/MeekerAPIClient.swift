@@ -455,18 +455,22 @@ public struct MeekerAPIClient: Sendable {
         itemId: String,
         style: ReportStyle,
         query: String? = nil,
-        editorialVoice: EditorialVoice? = nil
+        editorialVoice: EditorialVoice? = nil,
+        instructions: String? = nil
     ) async throws -> WhitePaperStartResponse {
         struct Req: Encodable {
             let style: String
             let query: String?
             let editorialVoice: String?
+            let instructions: String?
         }
+        let cleanedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = try JSONEncoder().encode(
             Req(
                 style: style.rawValue,
                 query: query,
-                editorialVoice: editorialVoice?.rawValue
+                editorialVoice: editorialVoice?.rawValue,
+                instructions: cleanedInstructions?.isEmpty == false ? cleanedInstructions : nil
             )
         )
         let req = try makeRequest(

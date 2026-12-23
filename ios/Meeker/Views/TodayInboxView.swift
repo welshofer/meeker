@@ -2628,10 +2628,26 @@ private struct ProjectCover: View {
 
 private struct ProjectComposer: View {
     enum Output: String, CaseIterable {
-        case brief = "Research brief"
+        case deepResearch = "Deep Research"
+        case brief = "Quick brief"
         case sheet = "Google Sheet"
         case infographic = "Infographic"
         case video = "Video"
+
+        var footerDescription: String {
+            switch self {
+            case .deepResearch:
+                return "Runs Google Deep Research across primary sources with verified citations and publication visuals (typically 3–15 min). We'll notify you when ready."
+            case .brief:
+                return "Fast 15-second grounded web summary."
+            case .sheet:
+                return "Builds a structured Google Sheet from live web research."
+            case .infographic:
+                return "Generates a high-resolution editorial infographic from live research."
+            case .video:
+                return "Produces a narrated video overview with custom visuals."
+            }
+        }
     }
 
     let model: MeekerAppModel
@@ -2640,7 +2656,7 @@ private struct ProjectComposer: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var notes = ""
-    @State private var output = Output.brief
+    @State private var output = Output.deepResearch
     @State private var orientation = InfographicOrientation.portrait
     @State private var mode = VideoProductionMode.explainer
     @State private var ratio = VideoAspectRatio.landscape
@@ -2658,7 +2674,7 @@ private struct ProjectComposer: View {
                             .meekerPaste()
                     }
                 }
-                Section("Start with") {
+                Section {
                     Picker("Output", selection: $output) {
                         ForEach(Output.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
@@ -2675,6 +2691,10 @@ private struct ProjectComposer: View {
                             ForEach(VideoAspectRatio.allCases, id: \.self) { Text($0.displayName).tag($0) }
                         }
                     }
+                } header: {
+                    Text("Start with")
+                } footer: {
+                    Text(output.footerDescription)
                 }
                 if let failure { Text(failure).foregroundStyle(.red) }
                 Button { onImport(); dismiss() } label: { Label("Import a source", systemImage: "square.and.arrow.down") }
@@ -2698,7 +2718,7 @@ private struct ProjectComposer: View {
 
     private func create() {
         let title = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let instructions = notes.isEmpty ? nil : notes
+        let instructions = notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : notes.trimmingCharacters(in: .whitespacesAndNewlines)
         failure = nil
         busy = true
         Task {
@@ -2706,6 +2726,18 @@ private struct ProjectComposer: View {
             do {
                 let item: ActionItem?
                 switch output {
+                case .deepResearch:
+                    item = await model.addManualAction(
+                        kind: .searchQuery,
+                        title: title,
+                        notes: instructions,
+                        dueDate: nil,
+                        start: nil,
+                        end: nil,
+                        allDay: false,
+                        approveImmediately: true,
+                        requestedArtifact: .whitepaper
+                    )
                 case .brief:
                     item = await model.addManualAction(kind: .searchQuery, title: title, notes: instructions, dueDate: nil,
                                                        start: nil, end: nil, allDay: false, approveImmediately: true)

@@ -1642,6 +1642,17 @@ struct ProjectWorkspaceSheet: View {
                         }
                         .disabled(isRefreshing)
 
+                        Button {
+                            MeekerHaptics.lightTap()
+                            let target = liveItem
+                            Task {
+                                await appModel?.upgradeToWhitePaper(target)
+                            }
+                        } label: {
+                            Label("Run Deep Research", systemImage: "sparkles.rectangle.stack")
+                        }
+                        .disabled(isRefreshing || liveItem.isWhitePaperGenerating)
+
                         if onRerunResearch != nil {
                             Button {
                                 MeekerHaptics.lightTap()
@@ -1651,7 +1662,7 @@ struct ProjectWorkspaceSheet: View {
                                     rerunWebResearch()
                                 }
                             } label: {
-                                Label(snapshot.originKind == .userSources ? "Add web research" : "Run web research again", systemImage: "globe")
+                                Label(snapshot.originKind == .userSources ? "Add web research" : "Refresh web synthesis", systemImage: "globe")
                             }
                             .disabled(isRefreshing)
                         }
@@ -2051,7 +2062,7 @@ struct ProjectWorkspaceSheet: View {
         workspaceError = nil
         Task {
             defer { isRefreshing = false }
-            await onRerunResearch(.brief)
+            await onRerunResearch(.deep)
         }
     }
 
@@ -2840,7 +2851,7 @@ private struct WorkspaceBriefTabView: View {
             WorkspaceResearchProgressCard(
                 title: (snapshot.isEnrichingResearch || isStartingEnrich)
                     ? "Enriching with Web Research"
-                    : "Building Knowledge Brief",
+                    : "Running Deep Research",
                 stage: (snapshot.isEnrichingResearch || isStartingEnrich)
                     ? snapshot.enrichStage
                     : snapshot.researchStage,

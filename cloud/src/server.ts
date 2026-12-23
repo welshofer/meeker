@@ -6,7 +6,7 @@ import cors from "cors";
 import { z } from "zod";
 import { setLogLevel, LogLevel } from "@google/adk";
 import { MODEL, askAgent, askResearchAgent, audioTranscriber, memoryAnswerer, dailyBriefingSynthesizer } from "./agents/agents";
-import { runOrchestrator, type Stage } from "./agents/orchestrator";
+import { detectDeliverableMetadata, runOrchestrator, type Stage } from "./agents/orchestrator";
 import { runCaptureAssistant } from "./services/capture-assistant";
 import {
   emitDecisionTelemetry,
@@ -1335,6 +1335,7 @@ const StartWhitePaperSchema = z.object({
   style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
   editorialVoice: z.enum(["briefer", "operator", "analyst", "scholar", "narrator"]).optional(),
   query: z.string().min(1).max(MAX_QUERY_CHARS).optional(),
+  instructions: z.string().max(10_000).optional(),
 });
 
 api.post("/research/:itemId/whitepaper", aiRateLimit, asyncHandler(async (req, res) => {
@@ -1352,7 +1353,9 @@ api.post("/research/:itemId/whitepaper", aiRateLimit, asyncHandler(async (req, r
       sessionId: "whitepaper",
       kind: "searchQuery",
       title: data.query.trim(),
-      notes: "",
+      notes: data.instructions?.trim() || "",
+      deliverableInstructions: data.instructions?.trim() || undefined,
+      requestedArtifact: "whitepaper",
       status: "pending",
       uncertain: false,
       explicitCommand: true,
@@ -1376,6 +1379,7 @@ api.post("/research/:itemId/whitepaper", aiRateLimit, asyncHandler(async (req, r
       item,
       style: data.style,
       editorialVoice: data.editorialVoice,
+      instructions: data.instructions,
     });
     res.status(202).json({
       ok: true,
@@ -3400,10 +3404,15 @@ async function executeActionItemRecord(
     }
     if (item.kind === "searchQuery") {
       // Honor explicit AI Studio deliverables (Google Slides deck, Google Sheet, or White Paper)
-      // when approving or retrying a failed Capture-extracted deliverable item!
+      // when approving or retrying a failed Capture-extracted deliverable item, and also infer
+      // explicit "deep research" / "white paper" intent from manual research project titles/notes.
       const isRetry = item.status === "failed";
+      const inferredArtifact = !item.requestedArtifact
+        ? detectDeliverableMetadata(`${item.title}\n${item.notes || ""}`)?.artifact
+        : undefined;
       const effectiveArtifact = item.requestedArtifact
-        || (item.notes?.startsWith("Full illustrated White Paper") ? "whitepaper" : undefined);
+        || (item.notes?.startsWith("Full illustrated White Paper") ? "whitepaper" : undefined)
+        || inferredArtifact;
 
       if (effectiveArtifact === "slides" && (!item.googleSlidesUrl || isRetry)) {
         if (isSandbox) {
@@ -3634,6 +3643,7 @@ async function executeActionItemRecord(
           item,
           style: prefs?.reportStyle,
           editorialVoice: prefs?.editorialVoice,
+          instructions: item.deliverableInstructions || item.notes || undefined,
         });
         return started.item;
       }

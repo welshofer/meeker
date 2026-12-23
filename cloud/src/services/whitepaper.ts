@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 import { Background, GoogleGenAI, ImageTask, ThinkingLevel, type ImageConfig } from "@google/genai";
 import type {
   ActionItemRecord,
@@ -50,7 +51,57 @@ export const WHITEPAPER_CARBON_MODEL = process.env.GEMINI_DEEP_REASONING_MODEL |
 export const WHITEPAPER_IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || "gemini-nano-banana-3";
 export const WHITEPAPER_DIAGRAM_MODEL = process.env.GEMINI_DIAGRAM_MODEL || "gemini-nano-banana-3";
 export const WHITEPAPER_IMAGE_FALLBACK_MODEL = process.env.GEMINI_IMAGE_FALLBACK_MODEL || "gemini-nano-banana-2.1";
-export const DEEP_RESEARCH_AGENT = process.env.GEMINI_DEEP_RESEARCH_AGENT || "deep-research-preview-04-2026";
+export const DEEP_RESEARCH_AGENT = process.env.GEMINI_DEEP_RESEARCH_AGENT || "deep-research-max-preview-04-2026";
+
+const WHITEPAPER_AUTHOR_RESPONSE_JSON_SCHEMA = z.toJSONSchema(
+  z.object({
+    title: z.string(),
+    subtitle: z.string(),
+    abstract: z.string(),
+    keyMetrics: z.array(
+      z.object({
+        label: z.string(),
+        value: z.string(),
+        note: z.string().optional(),
+      }),
+    ),
+    figureSlots: z.array(
+      z.object({
+        id: z.string(),
+        sectionHeading: z.string(),
+        expectedTopic: z.string(),
+        recommendedKind: z.enum(["chart", "diagram", "infographic", "photo"]),
+      }),
+    ),
+    markdown: z.string(),
+  }),
+  { target: "draft-7" },
+);
+
+const WHITEPAPER_REVIEW_RESPONSE_JSON_SCHEMA = z.toJSONSchema(
+  z.object({
+    reviewScore: z.number(),
+    editorialSummary: z.string(),
+    abstract: z.string(),
+    markdown: z.string(),
+  }),
+  { target: "draft-7" },
+);
+
+export function extractUserResearchInstructions(
+  item: Pick<ActionItemRecord, "notes" | "deliverableInstructions">,
+  explicitInstructions?: string,
+): string | undefined {
+  const candidates = [explicitInstructions, item.deliverableInstructions, item.notes];
+  for (const raw of candidates) {
+    const cleaned = (raw || "").trim();
+    if (!cleaned) continue;
+    if (/^full illustrated white paper\b/i.test(cleaned)) continue;
+    if (/^manually added$/i.test(cleaned)) continue;
+    return cleaned.slice(0, 4000);
+  }
+  return undefined;
+}
 
 const activeJobs = new Map<string, Promise<void>>();
 
@@ -741,6 +792,7 @@ export async function tryGeminiDeepResearch(
   budgetMs: number,
   isAborted: () => Promise<boolean>,
   options?: {
+    instructions?: string;
     onProgress?: (stageLabel: string, elapsedMs: number) => Promise<void> | void;
     clientOverride?: any;
     pollIntervalMs?: number;
@@ -750,16 +802,20 @@ export async function tryGeminiDeepResearch(
   if (!client || !(client as any).interactions?.create) return null;
 
   const dateCtx = getCurrentDateContext();
+  const customInstructions = (options?.instructions || "").trim();
   const researchInput = [
     `CURRENT DATE: ${dateCtx.fullDate}.`,
     `Conduct an exhaustive, authoritative, publication-grade deep research investigation on: "${query}".`,
+    customInstructions ? `USER INSTRUCTIONS & SPECIFIC REQUIREMENTS:\n${customInstructions}` : "",
     `Focus strictly on current ${dateCtx.currentYear} developments, latest production models/releases/pricing/benchmarks as of ${dateCtx.monthYear}, and clearly distinguish legacy ${dateCtx.legacyYear}–early ${dateCtx.priorYear} systems as historical baselines rather than current state of the art.`,
     "Prioritize primary official documentation, vendor release notes, regulatory filings, peer-reviewed papers, and authoritative industry/academic benchmarks over generic blog posts or SEO listicles.",
     "Verify conflicting claims across multiple independent sources, explain methodological caveats, include concrete tables of hard metrics/specs/pricing/dates, cover real-world production case studies, risks/counterarguments, and deliver an actionable strategic roadmap.",
     "Format in thorough GitHub-Flavored Markdown with numbered ## sections, ### subsections, Markdown comparison tables, and inline Markdown source links [Source Title](https://...) throughout.",
-  ].join("\n");
+  ].filter(Boolean).join("\n");
 
-  const agentCandidates = Array.from(new Set([DEEP_RESEARCH_AGENT, "deep-research-preview-04-2026"]));
+  const agentCandidates = Array.from(
+    new Set([DEEP_RESEARCH_AGENT, "deep-research-max-preview-04-2026", "deep-research-preview-04-2026"]),
+  );
   let created: any = null;
   let usedAgent = DEEP_RESEARCH_AGENT;
 
@@ -870,11 +926,12 @@ export async function tryGeminiDeepResearch(
 
 // ---- Stage 2: Vertex AI Multi-Agent Research & Authoring Engine ------------
 
-async function planResearch(ai: GoogleGenAI, query: string): Promise<ResearchPlan> {
+async function planResearch(ai: GoogleGenAI, query: string, instructions?: string): Promise<ResearchPlan> {
   const dateCtx = getCurrentDateContext();
+  const customInstructions = (instructions || "").trim();
   const prompt = `You are a Chief Research Architect designing an authoritative, publication-grade white paper on:
 "${query}"
-
+${customInstructions ? `\nUSER RESEARCH INSTRUCTIONS & FOCUS:\n${customInstructions}\n` : ""}
 TODAY'S DATE: ${dateCtx.fullDate} (${dateCtx.monthYear}).
 CRITICAL FRESHNESS RULE: Design all 6 search tracks to gather the LATEST ${dateCtx.currentYear} (and late ${dateCtx.priorYear}) releases, official documentation, primary engineering benchmarks, current production pricing, and recent case studies. Explicitly ask for ${dateCtx.currentYear} flagship generations and avoid anchoring the research on deprecated ${dateCtx.legacyYear}/early-${dateCtx.priorYear} products or models unless framed purely as historical baselines.
 
@@ -1090,6 +1147,7 @@ async function authorWhitePaper(
   sources: GroundingSource[],
   deepResearchSeed?: string,
   editorialVoice: EditorialVoice = "briefer",
+  instructions?: string,
 ): Promise<AuthoredDraft> {
   const dateCtx = getCurrentDateContext();
   const voice = EDITORIAL_VOICES[normalizeEditorialVoice(editorialVoice)];
@@ -1120,13 +1178,17 @@ async function authorWhitePaper(
     ? `\nEXPECTED SOURCE DISAGREEMENTS & TENSIONS TO ADDRESS HONESTLY:\n${plan.expectedDisagreements.map((d, i) => `${i + 1}. ${d}`).join("\n")}\n`
     : "";
 
+  const customInstructionsBlock = (instructions || "").trim()
+    ? `\nUSER RESEARCH INSTRUCTIONS (HONOR STRICTLY):\n${instructions!.trim()}\n`
+    : "";
+
   const prompt = `You are a Principal Research Fellow and Executive Editor writing a flagship, publication-grade white paper.
 
 TODAY'S DATE: ${dateCtx.fullDate} (${dateCtx.monthYear}).
 TOPIC: "${query}"
 SUGGESTED TITLE: ${plan.title}
 SUGGESTED SUBTITLE: ${plan.subtitle}
-CENTRAL THESIS: ${plan.thesis || "Synthesize verified current-year evidence into an actionable publication."}
+CENTRAL THESIS: ${plan.thesis || "Synthesize verified current-year evidence into an actionable publication."}${customInstructionsBlock}
 
 COMMISSIONED EDITORIAL VOICE (${voice.name} / "${voice.id}") — FOLLOW STRICTLY THROUGHOUT:
 - Style Guidance: ${voice.styleGuidance}
@@ -1188,6 +1250,7 @@ REQUIREMENTS FOR "markdown":
       contents: prompt,
       config: {
         responseMimeType: "application/json",
+        responseJsonSchema: WHITEPAPER_AUTHOR_RESPONSE_JSON_SCHEMA,
         thinkingConfig: {
           thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH,
         },
@@ -1671,6 +1734,7 @@ Return ONLY valid JSON matching this schema:
           contents: prompt,
           config: {
             responseMimeType: "application/json",
+            responseJsonSchema: WHITEPAPER_REVIEW_RESPONSE_JSON_SCHEMA,
             thinkingConfig: {
               thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH,
             },
@@ -2567,11 +2631,13 @@ export async function startWhitePaperJob(opts: {
   item: ActionItemRecord;
   style?: ReportStyle;
   editorialVoice?: EditorialVoice;
+  instructions?: string;
 }): Promise<{ report: WhitePaperReport; item: ActionItemRecord }> {
   const { store, userId, item } = opts;
   const prefs = await store.getPreferences(userId);
   const style = normalizeReportStyle(opts.style || prefs.reportStyle);
   const editorialVoice = normalizeEditorialVoice(opts.editorialVoice || prefs.editorialVoice);
+  const instructions = extractUserResearchInstructions(item, opts.instructions);
   const reportId = whitePaperIdForItem(item.id);
   const now = new Date().toISOString();
 
@@ -2590,7 +2656,7 @@ export async function startWhitePaperJob(opts: {
     originKind: "web_research",
     engine: "pending",
     status: "queued",
-    stageLabel: "Queued white paper studio...",
+    stageLabel: "Queued Google Deep Research...",
     progressPercent: 4,
     wordCount: countWords(item.detailedAnswer || ""),
     estimatedReadMinutes: Math.max(1, Math.ceil(countWords(item.detailedAnswer || "") / 220)),
@@ -2626,7 +2692,7 @@ export async function startWhitePaperJob(opts: {
 
   const jobKey = `${userId}::${reportId}`;
   if (!activeJobs.has(jobKey)) {
-    const p = runWhitePaperPipeline({ store, userId, item: updatedItem, report: initialReport, style, editorialVoice })
+    const p = runWhitePaperPipeline({ store, userId, item: updatedItem, report: initialReport, style, editorialVoice, instructions })
       .catch(err => console.error("[whitepaper] Uncaught job failure:", err))
       .finally(() => activeJobs.delete(jobKey));
     activeJobs.set(jobKey, p);
@@ -2644,8 +2710,9 @@ async function runWhitePaperPipeline(opts: {
   report: WhitePaperReport;
   style: ReportStyle;
   editorialVoice: EditorialVoice;
+  instructions?: string;
 }): Promise<void> {
-  const { store, userId, item, style, editorialVoice } = opts;
+  const { store, userId, item, style, editorialVoice, instructions } = opts;
   let current = { ...opts.report, editorialVoice };
   const reg = registerStudioJob({
     kind: "whitepaper",
@@ -2726,6 +2793,7 @@ async function runWhitePaperPipeline(opts: {
     let deepResearchPct = 10;
     const deepResearchPromise = deepResearchConfigured
       ? tryGeminiDeepResearch(item.title, deepResearchBudgetMs, isAborted, {
+          instructions,
           onProgress: async (stageLabel, elapsedMs) => {
             // Smoothly climb 10% -> 44% across a multi-minute Deep Research run while keeping updatedAt fresh!
             const elapsedMin = elapsedMs / 60_000;
@@ -2735,7 +2803,7 @@ async function runWhitePaperPipeline(opts: {
         })
       : Promise.resolve(null);
 
-    const plan = await planResearch(ai, item.title);
+    const plan = await planResearch(ai, item.title, instructions);
     if (await isAborted()) return;
 
     let deepResearch: { markdown: string; sources: GroundingSource[]; engine: string } | null = null;
@@ -2826,7 +2894,16 @@ async function runWhitePaperPipeline(opts: {
 
     // 3. Lead Author synthesizes full publication white paper
     if (!(await checkpoint("writing", `Authoring full white paper (${sources.length} sources)...`, 50, { sources, engine, editorialVoice }))) return;
-    const authoredDraft = await authorWhitePaper(ai, item.title, plan, dossiers, sources, deepResearch?.markdown, editorialVoice);
+    const authoredDraft = await authorWhitePaper(
+      ai,
+      item.title,
+      plan,
+      dossiers,
+      sources,
+      deepResearch?.markdown,
+      editorialVoice,
+      instructions,
+    );
     if (await isAborted()) return;
 
     // 3.5 & 3.6. Mechanical contract check + Full-context coherence & 3-persona editorial review
@@ -5209,6 +5286,8 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     }
 
     const drProgressLabels: string[] = [];
+    const drAttemptedAgents: string[] = [];
+    let drCapturedInput = "";
     let drGetCount = 0;
     const longDrReport = "## 1. Deep Synthesis\n\n" + "Verified primary findings from 2026 DOE and IEA reports [1]. ".repeat(30) +
       "\n\n[DOE Report](https://energy.gov/2026-solid-state)\n\n[1]: https://iea.org/global-ev-2026 \"IEA Global EV 2026\"\nSee also https://nature.com/articles/s41560-026-0001.";
@@ -5217,6 +5296,11 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         async create(req: any) {
           assert.equal(req.background, true);
           assert.equal(req.agent_config?.type, "deep-research");
+          drAttemptedAgents.push(req.agent);
+          drCapturedInput = String(req.input || "");
+          if (drAttemptedAgents.length === 1 && req.agent === "deep-research-max-preview-04-2026") {
+            throw new Error("Simulated Max tier unavailable — should fall back to deep-research-preview-04-2026");
+          }
           return { id: "int_dr_test_1" };
         },
         async get(id: string) {
@@ -5253,18 +5337,24 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         async cancel() {},
       },
     };
+    assert.equal(DEEP_RESEARCH_AGENT, process.env.GEMINI_DEEP_RESEARCH_AGENT || "deep-research-max-preview-04-2026");
     const drResult = await tryGeminiDeepResearch(
       "Solid-state battery manufacturing bottlenecks",
       30_000,
       async () => false,
       {
+        instructions: "Compare sulfide vs oxide cell yield curves for 2026 gigafactories",
         clientOverride: fakeDrClient,
         pollIntervalMs: 50,
         onProgress: label => { drProgressLabels.push(label); },
       },
     );
-    assert.ok(drResult, "tryGeminiDeepResearch should survive transient poll error and complete");
-    assert.equal(drResult!.engine, DEEP_RESEARCH_AGENT);
+    assert.ok(drResult, "tryGeminiDeepResearch should survive agent fallback + transient poll error and complete");
+    assert.equal(drAttemptedAgents[0], DEEP_RESEARCH_AGENT);
+    assert.equal(drResult!.engine, "deep-research-preview-04-2026");
+    assert.ok(drCapturedInput.includes("Compare sulfide vs oxide cell yield curves"), "Should forward custom user instructions to Deep Research");
+    assert.equal(extractUserResearchInstructions({ notes: "Full illustrated White Paper" }), undefined);
+    assert.equal(extractUserResearchInstructions({ notes: "Focus on enterprise TCO" }), "Focus on enterprise TCO");
     assert.ok(drResult!.markdown.includes("Verified primary findings"));
     assert.ok(drProgressLabels.some(l => l.includes("sulfide electrolyte")), "Should emit live thinking summary progress");
     const drUris = drResult!.sources.map(s => s.uri);
