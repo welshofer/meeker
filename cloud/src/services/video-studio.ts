@@ -940,7 +940,7 @@ function embedChartIntoVideoSvg(opts: {
   const { spec, style, palette, x, y, width, height } = opts;
   const chartBrandKit: BrandKit = {
     enabled: true,
-    brandName: palette.brandName || palette.themeName,
+    brandName: palette.brandName || "",
     primaryHex: palette.accessibleAccentHex,
     secondaryHex: palette.accessibleSecondaryHex,
     canvasHex: palette.surfaceBgHex,
@@ -989,65 +989,51 @@ function embedChartIntoVideoSvg(opts: {
 function renderSlideHeaderChrome(opts: {
   width: number;
   kicker: string;
-  sceneIndex: number;
-  totalScenes: number;
   palette: VideoPalette;
-  brandLabel: string;
+  brandLabel?: string;
 }): string {
-  const { width, kicker, sceneIndex, totalScenes, palette, brandLabel } = opts;
+  const { width, kicker, palette, brandLabel } = opts;
   const innerRight = width - SAFE_MARGIN_X;
   const headerY = SAFE_MARGIN_TOP;
   const pillText = cleanSlideText(kicker || "INSIGHT", 32).toUpperCase();
   const pillW = Math.min(460, Math.max(150, pillText.length * 12.2 + 44));
-  const counterText = `${String(sceneIndex).padStart(2, "0")} / ${String(totalScenes).padStart(2, "0")}`;
+  const cleanBrand = brandLabel ? cleanSlideText(brandLabel, 28) : "";
 
-  return [
+  const elements: string[] = [
     // Subtle top accent bar spanning safe width
     `<rect x="${SAFE_MARGIN_X}" y="${headerY - 18}" width="104" height="5" rx="2.5" fill="${palette.accessibleAccentHex}"/>`,
     // Kicker pill
     `<rect x="${SAFE_MARGIN_X}" y="${headerY}" width="${pillW.toFixed(0)}" height="38" rx="19" fill="${palette.surfaceBgHex}" stroke="${palette.borderHex}" stroke-width="1.2"/>`,
     `<circle cx="${SAFE_MARGIN_X + 20}" cy="${headerY + 19}" r="5" fill="${palette.accessibleAccentHex}"/>`,
     `<text x="${SAFE_MARGIN_X + 34}" y="${headerY + 25}" font-family="${escXml(palette.monoFontCss)}" font-size="16" font-weight="700" letter-spacing="1.2" fill="${palette.accessibleAccentHex}">${escXml(pillText)}</text>`,
-    // Right-aligned brand label + scene counter
-    `<text x="${innerRight - 108}" y="${headerY + 25}" text-anchor="end" font-family="${escXml(palette.bodyFontCss)}" font-size="16" font-weight="600" fill="${palette.mutedInkHex}">${escXml(cleanSlideText(brandLabel, 28))}</text>`,
-    `<rect x="${innerRight - 94}" y="${headerY + 2}" width="94" height="34" rx="17" fill="${palette.accentHex}"/>`,
-    `<text x="${innerRight - 47}" y="${headerY + 24}" text-anchor="middle" font-family="${escXml(palette.monoFontCss)}" font-size="15.5" font-weight="700" fill="${palette.accentInkHex}">${escXml(counterText)}</text>`,
+  ];
+  // Only render an explicit user-configured Brand Kit name — NEVER visual style/theme names or scene/page numbers!
+  if (cleanBrand) {
+    elements.push(
+      `<text x="${innerRight}" y="${headerY + 25}" text-anchor="end" font-family="${escXml(palette.bodyFontCss)}" font-size="16" font-weight="600" fill="${palette.mutedInkHex}">${escXml(cleanBrand)}</text>`,
+    );
+  }
+  elements.push(
     // Crisp hairline divider
     `<line x1="${SAFE_MARGIN_X}" y1="${headerY + 58}" x2="${innerRight}" y2="${headerY + 58}" stroke="${palette.borderHex}" stroke-width="1.2"/>`,
-  ].join("\n");
+  );
+  return elements.join("\n");
 }
 
 function renderSlideFooterChrome(opts: {
   width: number;
   height: number;
-  sceneIndex: number;
-  totalScenes: number;
   palette: VideoPalette;
   footerSourceLine?: string;
 }): string {
-  const { width, height, sceneIndex, totalScenes, palette, footerSourceLine } = opts;
+  const { width, height, palette, footerSourceLine } = opts;
   const footerY = height - SAFE_MARGIN_BOTTOM - 8;
   const innerRight = width - SAFE_MARGIN_X;
-  const sourceText = cleanSlideText(footerSourceLine || "Meeker Research", width > 1200 ? 78 : 48);
-
-  const dots: string[] = [];
-  const dotSpacing = 22;
-  const dotsTotalW = (totalScenes - 1) * dotSpacing;
-  const dotStartX = innerRight - dotsTotalW - 6;
-  for (let i = 1; i <= totalScenes; i++) {
-    const cx = dotStartX + (i - 1) * dotSpacing;
-    const active = i === sceneIndex;
-    dots.push(
-      active
-        ? `<rect x="${(cx - 10).toFixed(1)}" y="${(footerY - 4).toFixed(1)}" width="20" height="8" rx="4" fill="${palette.accessibleAccentHex}"/>`
-        : `<circle cx="${cx.toFixed(1)}" cy="${footerY.toFixed(1)}" r="4" fill="${palette.borderHex}"/>`,
-    );
-  }
+  const sourceText = cleanSlideText(footerSourceLine || "Meeker Research", width > 1200 ? 96 : 56);
 
   return [
     `<line x1="${SAFE_MARGIN_X}" y1="${footerY - 22}" x2="${innerRight}" y2="${footerY - 22}" stroke="${palette.borderHex}" stroke-width="1"/>`,
     `<text x="${SAFE_MARGIN_X}" y="${footerY + 5}" font-family="${escXml(palette.bodyFontCss)}" font-size="16" fill="${palette.mutedInkHex}">${escXml(sourceText)}</text>`,
-    ...dots,
   ].join("\n");
 }
 
@@ -1067,11 +1053,11 @@ export function renderVideoSceneSvg(opts: {
   brandKit?: BrandKit;
   footerSourceLine?: string;
 }): string {
-  const { scene, totalScenes, aspectRatio, palette, style, footerSourceLine } = opts;
+  const { scene, aspectRatio, palette, style, footerSourceLine } = opts;
   const { width, height } = getVideoCanvasSize(aspectRatio);
   const isPortrait = aspectRatio === "portrait";
   const innerW = width - SAFE_MARGIN_X * 2;
-  const brandLabel = palette.brandName || palette.themeName;
+  const brandLabel = palette.brandName || "";
 
   const layers: string[] = [];
 
@@ -1103,16 +1089,12 @@ export function renderVideoSceneSvg(opts: {
   layers.push(renderSlideHeaderChrome({
     width,
     kicker: scene.kicker,
-    sceneIndex: scene.index,
-    totalScenes,
     palette,
     brandLabel,
   }));
   layers.push(renderSlideFooterChrome({
     width,
     height,
-    sceneIndex: scene.index,
-    totalScenes,
     palette,
     footerSourceLine,
   }));
@@ -1514,27 +1496,23 @@ export function renderCinematicDataPlateSvg(opts: {
   style: ReportStyle;
   footerSourceLine?: string;
 }): string {
-  const { segment, totalSegments, aspectRatio, palette, style, footerSourceLine } = opts;
+  const { segment, aspectRatio, palette, style, footerSourceLine } = opts;
   const { width, height } = getVideoCanvasSize(aspectRatio);
   const isPortrait = aspectRatio === "portrait";
   const innerW = width - SAFE_MARGIN_X * 2;
-  const brandLabel = palette.brandName || palette.themeName;
+  const brandLabel = palette.brandName || "";
 
   const layers: string[] = [
     `<rect x="0" y="0" width="${width}" height="${height}" fill="${palette.canvasBgHex}"/>`,
     renderSlideHeaderChrome({
       width,
       kicker: segment.kicker,
-      sceneIndex: segment.index,
-      totalScenes: totalSegments,
       palette,
       brandLabel,
     }),
     renderSlideFooterChrome({
       width,
       height,
-      sceneIndex: segment.index,
-      totalScenes: totalSegments,
       palette,
       footerSourceLine,
     }),
@@ -5014,7 +4992,7 @@ async function runVideoPipeline(opts: {
               subtitle: scene.subtitle || storyboard.subtitle,
               aspectRatio,
               palette,
-              brandLabel: palette.brandName || palette.themeName,
+              brandLabel: palette.brandName,
               inkTone: "light",
             });
             const coverOverlayPngPath = path.join(tmpDir, `${scene.id}_cover_title.png`);
@@ -6403,7 +6381,9 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.ok(artSvg.trim().endsWith("</svg>"));
       assert.ok(artSvg.includes(`fill-rule="evenodd"`), `${themeId}/${ar} artwork scene must punch transparent window cutout`);
       assert.ok(artSvg.includes(`x="${SAFE_MARGIN_X}"`), `${themeId}/${ar} must respect 88px left safe margin`);
-      assert.ok(artSvg.includes("178 GWh") && artSvg.includes("01 / 06"));
+      assert.ok(artSvg.includes("178 GWh"), `${themeId}/${ar} must include hero stat`);
+      assert.ok(!artSvg.includes("01 / 06"), `${themeId}/${ar} must NEVER stamp scene/page counters on video frames`);
+      assert.ok(!artSvg.includes(pal.themeName), `${themeId}/${ar} must NEVER stamp visual style/theme names on video frames`);
 
       const chartSvg = renderVideoSceneSvg({
         scene: chartScene,
@@ -6417,6 +6397,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.ok(chartSvg.trim().endsWith("</svg>"));
       assert.ok(chartSvg.includes(`viewBox="0 0 920 520"`), `${themeId}/${ar} must embed publication chart SVG`);
       assert.ok(chartSvg.includes("North America") && chartSvg.includes("82 GWh"));
+      assert.ok(!chartSvg.includes("02 / 06") && !chartSvg.includes(pal.themeName), `${themeId}/${ar} chart scene must NEVER render page counters or theme names`);
       if (pal.isDark) {
         assert.ok(chartSvg.includes(pal.canvasBgHex), `${themeId} dark chart slide must use dark canvas`);
         assert.ok(!chartSvg.includes(`fill="#F8FAFC"`), `${themeId} dark chart must remap light cardBg`);

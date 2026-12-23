@@ -2035,7 +2035,8 @@ struct MeekerCoreTests {
                 assetsByFileName: payloads,
                 style: style
             )
-            #expect(html.contains(style.badgeLabel))
+            #expect(html.contains("<div class=\"kicker\">Meeker Research White Paper</div>"))
+            #expect(!html.contains("· \(style.badgeLabel)"))
             #expect(html.contains("<div class=\"svg-frame\"><svg"))
             #expect(html.contains("data:image/png;base64,"))
             #expect(html.contains("<sup class=\"cite\">[1]</sup>"))

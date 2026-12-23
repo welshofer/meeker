@@ -365,7 +365,7 @@ public enum ResearchMarkdownHTMLConverter {
         }
 
         return buildDocumentPrintableHTML(
-            kicker: "Meeker Research White Paper · \(chosenStyle.badgeLabel)",
+            kicker: "Meeker Research White Paper",
             title: report.title,
             subtitle: report.subtitle?.isEmpty == false ? "\(report.subtitle!) — \(subtitleMeta)" : subtitleMeta,
             summaryCalloutLabel: "EXECUTIVE ABSTRACT",

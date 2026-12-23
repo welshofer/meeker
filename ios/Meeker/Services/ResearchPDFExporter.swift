@@ -54,7 +54,7 @@ enum ResearchPDFExporter {
             assetsByFileName: assetsByFileName,
             style: style
         )
-        let headerLabel = "MEEKER WHITE PAPER · \(style.badgeLabel)"
+        let headerLabel = "MEEKER WHITE PAPER"
         let pdfData: Data
         do {
             pdfData = try await renderWebKitHTMLToPDFData(

@@ -944,7 +944,7 @@ private struct WhitePaperReaderHeroCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Label("WHITE PAPER · \(style.badgeLabel)", systemImage: "doc.richtext.fill")
+                Label("WHITE PAPER", systemImage: "doc.richtext.fill")
                     .font(.caption2.weight(.bold))
                     .tracking(0.9)
                     .foregroundStyle(MeekerTheme.warmGold)
@@ -1024,24 +1024,9 @@ private struct WhitePaperHeroBadgesStrip: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                heroPill(style.shortName, systemImage: "paintbrush.pointed.fill", tint: MeekerTheme.warmGold)
-
                 if let voice {
                     heroPill(voice.shortName, systemImage: voice.iconName, tint: .white)
                 }
-
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(Color(meekerHex: theme.accentHex))
-                        .frame(width: 8, height: 8)
-                        .overlay(Circle().stroke(.white.opacity(0.65), lineWidth: 0.7))
-                    Text(theme.shortName)
-                        .font(.caption2.weight(.semibold))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.white.opacity(0.13), in: Capsule())
-                .foregroundStyle(.white)
 
                 if let lengthPreset {
                     heroPill(lengthPreset.displayName, systemImage: "text.alignleft", tint: .white.opacity(0.9))
@@ -1430,6 +1415,17 @@ private struct WhitePaperReaderSectionSliceView: View {
 private struct WhitePaperReaderSourcesCard: View {
     let sources: [GroundingSource]
     @State private var copiedSources = false
+    @State private var showAllSources = false
+
+    private static let collapsedLimit = 12
+
+    private var visibleSources: [(offset: Int, element: GroundingSource)] {
+        let all = Array(sources.enumerated())
+        if showAllSources || all.count <= Self.collapsedLimit {
+            return all
+        }
+        return Array(all.prefix(Self.collapsedLimit))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1457,7 +1453,7 @@ private struct WhitePaperReaderSourcesCard: View {
                 .buttonStyle(.plain)
             }
 
-            ForEach(Array(sources.enumerated()), id: \.element.id) { idx, src in
+            ForEach(visibleSources, id: \.element.id) { idx, src in
                 if let url = URL(string: src.uri.trimmingCharacters(in: .whitespacesAndNewlines)),
                    let scheme = url.scheme?.lowercased(),
                    scheme == "http" || scheme == "https" {
@@ -1466,8 +1462,8 @@ private struct WhitePaperReaderSourcesCard: View {
                             Text("\(idx + 1)")
                                 .font(.caption2.monospacedDigit().weight(.bold))
                                 .foregroundStyle(MeekerTheme.amber)
-                                .frame(width: 22, height: 22)
-                                .background(MeekerTheme.amber.opacity(0.14), in: Circle())
+                                .frame(width: 24, height: 22)
+                                .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(src.title.isEmpty ? src.uri : src.title)
@@ -1495,6 +1491,27 @@ private struct WhitePaperReaderSourcesCard: View {
                         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
+            }
+
+            if sources.count > Self.collapsedLimit {
+                Button {
+                    MeekerHaptics.lightTap()
+                    withAnimation(.snappy(duration: 0.22)) {
+                        showAllSources.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(showAllSources ? "Show fewer sources" : "Show all \(sources.count) sources")
+                            .font(.caption.weight(.bold))
+                        Image(systemName: showAllSources ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(MeekerTheme.amber)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(MeekerTheme.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(14)

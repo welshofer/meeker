@@ -239,7 +239,6 @@ export function renderShareableReaderHTML(opts: {
     const storyMeta = [
       sceneCount > 0 ? `${sceneCount} scene${sceneCount === 1 ? "" : "s"}` : "",
       planeCount > 0 ? `${planeCount} depth plane${planeCount === 1 ? "" : "s"}` : "",
-      activeParallaxStory.visualThemeName || "",
     ].filter(Boolean).join(" · ");
     const storyTitle = activeParallaxStory.title || report.parallaxStoryTitle || report.title;
     mediaBarParts.push(`
@@ -726,7 +725,7 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(html.includes("INTERACTIVE 2.5D PARALLAX STORY"), "2.5D Parallax Story card header should render");
   assert.ok(html.includes(`href="/r/${encodeURIComponent(link.token)}/story"`), "2.5D Parallax Story link should be wired");
   assert.ok(html.includes("Open 2.5D Story →"), "2.5D Parallax Story CTA label should render");
-  assert.ok(html.includes("4 scenes") && html.includes("11 depth planes") && html.includes("Editorial Magazine"), "2.5D Story metadata should render");
+  assert.ok(html.includes("4 scenes") && html.includes("11 depth planes") && !html.includes("Editorial Magazine"), "2.5D Story metadata should render cleanly without stamping visual theme names");
   assert.ok(html.includes("<video controls"), "Native HTML5 video player should render");
   assert.ok(html.includes(`/r/${link.token}/video`), "Video stream URL should be wired");
   assert.ok(html.includes(`/r/${link.token}/video/thumb`), "Video poster thumbnail URL should be wired");

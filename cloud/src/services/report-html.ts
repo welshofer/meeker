@@ -724,7 +724,6 @@ export function renderWhitePaperStandaloneHTML(
     : "";
 
   const mastheadName = bk?.brandName ? bk.brandName.toUpperCase() : "MEEKER RESEARCH WHITE PAPER";
-  const kickerSuffix = explicitTheme ? explicitTheme.docsStyleLabel.toUpperCase() : style.toUpperCase();
   const brandLogoHtml = bk?.logoDataUrl
     ? `<img class="brand-logo-hdr" src="${bk.logoDataUrl}" alt="${escapeHtml(bk.brandName)}" />`
     : "";
@@ -740,7 +739,7 @@ export function renderWhitePaperStandaloneHTML(
 <body>
   <header class="cover-band">
     ${brandLogoHtml}
-    <div class="kicker">${escapeHtml(mastheadName)} · ${escapeHtml(kickerSuffix)}</div>
+    <div class="kicker">${escapeHtml(mastheadName)}</div>
     <h1 class="doc-title">${escapeHtml(report.title)}</h1>
     ${report.subtitle ? `<p class="doc-subtitle">${escapeHtml(report.subtitle)}</p>` : ""}
     <div class="doc-meta">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} visual figures · ${report.sources.length} verified sources</div>
@@ -823,7 +822,7 @@ export function renderWhitePaperGoogleDocsHTML(
   const mastheadHtml =
     `<table style="width:100%;border-collapse:collapse;margin:0 0 14px 0;"><tr>` +
     `<td style="background:${bannerBg};color:${bannerInk};padding:16px 18px;border-bottom:4px solid ${accentOnBanner};border-top:none;border-left:none;border-right:none;">` +
-    `<p style="font-size:8.5pt;font-weight:bold;color:${kickerOnBanner};letter-spacing:1.2px;text-transform:uppercase;margin:0 0 6px 0;">MEEKER RESEARCH WHITE PAPER · ${escapeHtml(theme.docsStyleLabel.toUpperCase())}</p>` +
+    `<p style="font-size:8.5pt;font-weight:bold;color:${kickerOnBanner};letter-spacing:1.2px;text-transform:uppercase;margin:0 0 6px 0;">MEEKER RESEARCH WHITE PAPER</p>` +
     `<h1 style="font-size:21pt;color:${bannerInk};margin:0 0 6px 0;line-height:1.2;">${escapeHtml(report.title)}</h1>` +
     (report.subtitle ? `<p style="font-size:12pt;color:${bannerSubInk};margin:0 0 8px 0;"><em>${escapeHtml(report.subtitle)}</em></p>` : "") +
     `<p style="font-size:9pt;color:${bannerMetaInk};margin:0;">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} visual figures · ${report.sources.length} verified sources</p>` +
@@ -932,20 +931,21 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.ok(html.includes("border: none;") && html.includes("background: transparent;"), `${st} light canvas should render borderless subtractive figures`);
   }
 
-  // Standalone HTML with explicit visualThemeId (dark + light themes)
+  // Standalone HTML with explicit visualThemeId (dark + light themes) — visual styling applied without stamping theme names!
   const standaloneDark = renderWhitePaperStandaloneHTML(sample, [], "technical", undefined, "eclipse_dark");
   assert.ok(standaloneDark.includes("--wp-canvas-bg: #090A0D"), "dark standalone theme should apply obsidian canvas");
   assert.ok(standaloneDark.includes("--wp-header-bg: #010102"), "dark standalone theme should apply dark header bg");
-  assert.ok(standaloneDark.includes("ECLIPSE BRIEF"), "standalone theme should render theme docsStyleLabel kicker");
+  assert.ok(!standaloneDark.includes("ECLIPSE BRIEF") && !standaloneDark.includes("Eclipse Dark"), "standalone theme must NOT stamp theme/style names on the publication header");
   assert.ok(standaloneDark.includes("border: 1px solid rgba(255,255,255,0.14);"), "dark theme should retain clean surface framing around figures");
   const standaloneSwiss = renderWhitePaperStandaloneHTML(sample, [], "minimalist", undefined, "swiss_modernism");
   assert.ok(standaloneSwiss.includes("--wp-accent: #DC2626"), "swiss standalone theme should apply primary red accent");
-  assert.ok(standaloneSwiss.includes("SWISS GRID"));
+  assert.ok(!standaloneSwiss.includes("SWISS GRID") && !standaloneSwiss.includes("Swiss Modernism"), "swiss standalone theme must NOT stamp style/theme names");
 
   // Google Docs HTML backward compatibility (omitted visualThemeId -> resolves default theme for style)
   const docsDefault = renderWhitePaperGoogleDocsHTML(sample, []);
   assert.ok(docsDefault.includes("background: #FFFFFF;"), "Google Docs body must stay clean white");
-  assert.ok(docsDefault.includes("MEEKER RESEARCH WHITE PAPER · EXECUTIVE BRIEF"));
+  assert.ok(docsDefault.includes(">MEEKER RESEARCH WHITE PAPER</p>"));
+  assert.ok(!docsDefault.includes("EXECUTIVE BRIEF"), "Google Docs header must NOT stamp style labels");
   assert.ok(docsDefault.includes("background:#0F2942;color:#FFFFFF;padding:16px 18px;border-bottom:4px solid "));
 
   // Google Docs HTML across distinct curated themes (light + dark)
@@ -971,8 +971,8 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       `${themeId} must keep clean white Google Docs body even for dark themes`,
     );
     assert.ok(
-      html.includes(`MEEKER RESEARCH WHITE PAPER · ${theme.docsStyleLabel.toUpperCase()}`),
-      `${themeId} must render themed masthead kicker`,
+      html.includes(">MEEKER RESEARCH WHITE PAPER</p>") && !html.includes(theme.docsStyleLabel.toUpperCase()) && !html.includes(theme.name),
+      `${themeId} must render clean masthead without stamping theme/style names`,
     );
     assert.ok(
       html.includes(`background:${theme.darkBgHex};color:${pickContrastingInkHex(theme.darkBgHex)};padding:16px 18px;border-bottom:4px solid `),

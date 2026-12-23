@@ -1736,7 +1736,11 @@ Return ONLY valid JSON matching this schema:
             responseMimeType: "application/json",
             responseJsonSchema: WHITEPAPER_REVIEW_RESPONSE_JSON_SCHEMA,
             thinkingConfig: {
-              thinkingLevel: model === WHITEPAPER_FAST_MODEL ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH,
+              // Carbon 4 hits 504 DEADLINE_EXCEEDED at HIGH thinking on 4,500+ word Deep Research drafts;
+              // MEDIUM preserves full 3-persona editorial rigor while completing reliably inside gateway timeouts.
+              thinkingLevel: (model === WHITEPAPER_FAST_MODEL || model === WHITEPAPER_CARBON_MODEL)
+                ? ThinkingLevel.MEDIUM
+                : ThinkingLevel.HIGH,
             },
             maxOutputTokens: 65_536,
           },
@@ -2864,9 +2868,12 @@ async function runWhitePaperPipeline(opts: {
     if (await isAborted()) return;
     if (isDecisionsApiEnabled() && sources.length >= 2) {
       try {
+        const isDeepResearchRun = Boolean(deepResearch);
         const graded = await gradeResearchSourcesWithDecisions(item.title, sources, {
           currentYear: getCurrentDateContext().currentYear,
-          minKeep: 6,
+          minKeep: isDeepResearchRun ? Math.min(sources.length, 24) : Math.min(sources.length, 14),
+          maxSources: isDeepResearchRun ? 48 : 40,
+          preservePrimaryDeepResearch: isDeepResearchRun,
         });
         if (graded && graded.filtered.length > 0) {
           sources = graded.filtered;

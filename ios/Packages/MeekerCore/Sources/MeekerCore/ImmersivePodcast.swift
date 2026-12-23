@@ -117,7 +117,7 @@ public struct ImmersiveRecommendation: Hashable, Sendable, Identifiable {
     public static func suggestions(for report: borrowing WhitePaperReport) -> [Self] {
         // Give titles and the original question more weight than incidental mentions in the body.
         let attachments = report.userSources ?? []
-        let titles = attachments.prefix(12).map(\.title) + report.sources.prefix(20).map(\.title)
+        let titles = attachments.prefix(12).map(\.title) + report.sources.prefix(48).map(\.title)
             + [report.title, report.subtitle ?? "", report.query]
         var excerpts = [report.abstract, String(report.markdown.prefix(6_000))]
         for source in attachments.prefix(12) {

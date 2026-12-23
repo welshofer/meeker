@@ -361,9 +361,12 @@ function extractDomainAndYearBucket(source: GroundingSource, currentYear: number
 }
 
 /**
- * Scores up to 32 candidate white paper citations in a SINGLE `gemini-decision-2` forward pass
- * (~150-250 ms, 3 questions/source = max 96 parallel questions), ranking authoritative primary sources
- * ahead of SEO blogs and dropping thin/stale filler while preserving at least `minKeep` sources.
+ * Scores up to 60 candidate white paper citations via parallel `gemini-decision-2` batches
+ * (max 30 sources = 90 questions per call, ~200-350 ms total), ranking authoritative primary
+ * sources ahead of SEO blogs and dropping thin/stale filler while preserving at least `minKeep`
+ * sources. When `preservePrimaryDeepResearch` is true (Google Deep Research citations that were
+ * already verified during autonomous multi-step browsing), keeps all credible sources and only
+ * drops clear SEO spam or blatantly off-topic URLs so 24-48 verified citations are preserved.
  */
 export async function gradeResearchSourcesWithDecisions(
   query: string,
@@ -372,6 +375,7 @@ export async function gradeResearchSourcesWithDecisions(
     currentYear?: number;
     minKeep?: number;
     maxSources?: number;
+    preservePrimaryDeepResearch?: boolean;
     client?: DecisionsClientLike | null;
     apiKey?: string;
   } = {},
@@ -380,79 +384,107 @@ export async function gradeResearchSourcesWithDecisions(
   if (!client || sources.length === 0) return null;
 
   const currentYear = opts.currentYear ?? new Date().getFullYear();
-  const minKeep = Math.max(1, opts.minKeep ?? 6);
-  const candidates = sources.slice(0, Math.min(32, opts.maxSources ?? 28));
+  const preserveDeep = opts.preservePrimaryDeepResearch === true;
+  const maxAllowed = Math.max(1, Math.min(60, opts.maxSources ?? (preserveDeep ? 48 : 32)));
+  const minKeep = Math.max(1, opts.minKeep ?? (preserveDeep ? 24 : 6));
+  const candidates = sources.slice(0, maxAllowed);
   const enriched = candidates.map((s, idx) => {
     const { domain, yearBucket } = extractDomainAndYearBucket(s, currentYear);
     return { index: idx + 1, source: s, domain, yearBucket };
   });
 
-  const catalogBlock = enriched
-    .map(e => `[S${e.index}] domain=${e.domain} | freshness=${e.yearBucket} | title="${(e.source.title || "").slice(0, 140)}" | url=${e.source.uri.slice(0, 180)}`)
-    .join("\n");
-
-  const questions: Record<string, Record<string, unknown>> = {};
-  for (const e of enriched) {
-    questions[`s${e.index}_auth`] = {
-      type: "score",
-      instructions: `For candidate source [S${e.index}] (${e.domain}, "${(e.source.title || "").slice(0, 100)}"), rate its institutional authority for an executive white paper.`,
-      criteria: [
-        "Low-value SEO farm, generic listicle, forum spam, or promotional fluff.",
-        "Informal personal blog or derivative secondary summary.",
-        "Reputable trade publication, established tech journalism, or industry analyst.",
-        "Primary authoritative source: official vendor docs, standards body, peer-reviewed paper, government/academic report, or official benchmark.",
-      ],
-    };
-    questions[`s${e.index}_rel`] = {
-      type: "score",
-      instructions: `Rate how directly candidate source [S${e.index}] supports answering the research topic: "${query.slice(0, 140)}".`,
-      criteria: [
-        "Off-topic or unrelated to the research topic.",
-        "Tangential context only; weak evidence for the core topic.",
-        "Directly relevant supporting reference.",
-        "Core primary evidence directly answering the research question.",
-      ],
-    };
-    questions[`s${e.index}_fluff`] = {
-      type: "noul",
-      instructions: `Is candidate source [S${e.index}] stale historical noise (outdated relative to ${currentYear}) or thin SEO clickbait that should be excluded from a ${currentYear} white paper?`,
-      criteria: {
-        true_description: "Outdated legacy coverage presented as current, generic SEO roundup, affiliate listicle, or thin content.",
-        false_description: "Credible, substantive, and current or timeless primary reference suitable for citation.",
-      },
-    };
+  // Partition into parallel batches of <= 30 sources (90 questions/call) so >30 Deep Research
+  // sources are NEVER silently truncated before evaluation.
+  const BATCH_SIZE = 30;
+  const batches: Array<typeof enriched> = [];
+  for (let start = 0; start < enriched.length; start += BATCH_SIZE) {
+    batches.push(enriched.slice(start, start + BATCH_SIZE));
   }
 
   const t0 = Date.now();
-  const res = await client.decisions.create({
-    model: GEMINI_DECISION_MODEL,
-    input: [
-      {
-        type: "text",
-        text: `CURRENT YEAR: ${currentYear}\nRESEARCH TOPIC: ${query}\n\nCANDIDATE SOURCES:\n${catalogBlock}`,
-      },
-    ],
-    questions,
-  });
+  const batchResults = await Promise.all(
+    batches.map(async batch => {
+      const catalogBlock = batch
+        .map(e => `[S${e.index}] domain=${e.domain} | freshness=${e.yearBucket} | title="${(e.source.title || "").slice(0, 140)}" | url=${e.source.uri.slice(0, 180)}`)
+        .join("\n");
+
+      const questions: Record<string, Record<string, unknown>> = {};
+      for (const e of batch) {
+        questions[`s${e.index}_auth`] = {
+          type: "score",
+          instructions: `For candidate source [S${e.index}] (${e.domain}, "${(e.source.title || "").slice(0, 100)}"), rate its institutional authority for an executive white paper.`,
+          criteria: [
+            "Low-value SEO farm, generic listicle, forum spam, or promotional fluff.",
+            "Informal personal blog or derivative secondary summary.",
+            "Reputable trade publication, established tech journalism, or industry analyst.",
+            "Primary authoritative source: official vendor docs, standards body, peer-reviewed paper, government/academic report, or official benchmark.",
+          ],
+        };
+        questions[`s${e.index}_rel`] = {
+          type: "score",
+          instructions: `Rate how directly candidate source [S${e.index}] supports answering the research topic: "${query.slice(0, 140)}".`,
+          criteria: [
+            "Off-topic or unrelated to the research topic.",
+            "Tangential context only; weak evidence for the core topic.",
+            "Directly relevant supporting reference.",
+            "Core primary evidence directly answering the research question.",
+          ],
+        };
+        questions[`s${e.index}_fluff`] = {
+          type: "noul",
+          instructions: `Is candidate source [S${e.index}] stale historical noise (outdated relative to ${currentYear}) or thin SEO clickbait that should be excluded from a ${currentYear} white paper?`,
+          criteria: {
+            true_description: "Outdated legacy coverage presented as current, generic SEO roundup, affiliate listicle, or thin content.",
+            false_description: "Credible, substantive, and current or timeless primary reference suitable for citation.",
+          },
+        };
+      }
+
+      const res = await client.decisions.create({
+        model: GEMINI_DECISION_MODEL,
+        input: [
+          {
+            type: "text",
+            text: `CURRENT YEAR: ${currentYear}\nRESEARCH TOPIC: ${query}\n\nCANDIDATE SOURCES:\n${catalogBlock}`,
+          },
+        ],
+        questions,
+      });
+
+      const gradedBatch: GradedResearchSource[] = batch.map(e => {
+        const auth = readScore(res.answers, `s${e.index}_auth`, 1.5).score;
+        const rel = readScore(res.answers, `s${e.index}_rel`, 1.5).score;
+        const fluff = readNoul(res.answers, `s${e.index}_fluff`).prob;
+        const qualityScore = Math.round(((auth / 3) * 0.45 + (rel / 3) * 0.40 + (1 - fluff) * 0.15) * 100);
+        // Deep Research sources were already read in full by the research agent; URL/title-only
+        // grading should only drop obvious SEO spam or blatantly off-topic links.
+        const keep = preserveDeep
+          ? !(fluff >= 0.80 && auth < 1.3) && rel >= 0.55
+          : !(fluff >= 0.72 && auth < 1.6) && rel >= 0.85;
+        return {
+          ...e.source,
+          domain: e.domain,
+          detectedYearBucket: e.yearBucket,
+          authorityScore: Number(auth.toFixed(2)),
+          relevanceScore: Number(rel.toFixed(2)),
+          fluffProb: fluff,
+          qualityScore,
+          keep,
+        };
+      });
+
+      return {
+        gradedBatch,
+        inputTokens: res.usage?.total_input_tokens ?? 0,
+        outputTokens: res.usage?.total_output_tokens ?? 0,
+      };
+    }),
+  );
   const latencyMs = Date.now() - t0;
 
-  const ranked: GradedResearchSource[] = enriched.map(e => {
-    const auth = readScore(res.answers, `s${e.index}_auth`, 1.5).score;
-    const rel = readScore(res.answers, `s${e.index}_rel`, 1.5).score;
-    const fluff = readNoul(res.answers, `s${e.index}_fluff`).prob;
-    const qualityScore = Math.round(((auth / 3) * 0.45 + (rel / 3) * 0.40 + (1 - fluff) * 0.15) * 100);
-    const keep = !(fluff >= 0.72 && auth < 1.6) && rel >= 0.85;
-    return {
-      ...e.source,
-      domain: e.domain,
-      detectedYearBucket: e.yearBucket,
-      authorityScore: Number(auth.toFixed(2)),
-      relevanceScore: Number(rel.toFixed(2)),
-      fluffProb: fluff,
-      qualityScore,
-      keep,
-    };
-  });
+  const ranked: GradedResearchSource[] = batchResults.flatMap(b => b.gradedBatch);
+  const totalInputTokens = batchResults.reduce((sum, b) => sum + b.inputTokens, 0);
+  const totalOutputTokens = batchResults.reduce((sum, b) => sum + b.outputTokens, 0);
 
   ranked.sort((a, b) => b.qualityScore - a.qualityScore);
 
@@ -466,8 +498,8 @@ export async function gradeResearchSourcesWithDecisions(
     filtered: finalList.map(r => ({ uri: r.uri, title: r.title })),
     droppedCount: Math.max(0, ranked.length - finalList.length),
     latencyMs,
-    inputTokens: res.usage?.total_input_tokens ?? 0,
-    outputTokens: res.usage?.total_output_tokens ?? 0,
+    inputTokens: totalInputTokens,
+    outputTokens: totalOutputTokens,
   };
 }
 
@@ -816,6 +848,43 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(graded.droppedCount, 1);
     assert.equal(graded.filtered[0].uri, "https://cloud.google.com/architecture/ai-agents");
     assert.ok(graded.ranked[0].qualityScore > graded.ranked[1].qualityScore);
+
+    // 2b. Deep Research parallel batching (>30 sources never silently truncated at 28)
+    let batchCallCount = 0;
+    const mockLargeDeepClient: DecisionsClientLike = {
+      decisions: {
+        create: async body => {
+          batchCallCount++;
+          const answers: Record<string, any> = {};
+          for (const key of Object.keys(body.questions || {})) {
+            const idxMatch = /^s(\d+)_(auth|rel|fluff)$/.exec(key);
+            if (!idxMatch) continue;
+            const idx = Number(idxMatch[1]);
+            const kind = idxMatch[2];
+            const isSpam = idx >= 41; // last 5 of 45 are blatant SEO spam
+            if (kind === "auth") answers[key] = { type: "score", score: isSpam ? 0.4 : 2.3, confidence: 0.9 };
+            else if (kind === "rel") answers[key] = { type: "score", score: isSpam ? 0.5 : 0.75, confidence: 0.85 };
+            else answers[key] = { type: "noul", noul: isSpam ? 0.91 : 0.12, confidence: 0.9 };
+          }
+          return { answers, usage: { total_input_tokens: 450, total_output_tokens: 0 } };
+        },
+      },
+    };
+    const fortyFiveSources: GroundingSource[] = Array.from({ length: 45 }, (_, i) => ({
+      uri: `https://research-${i + 1}.org/report-2026`,
+      title: `Primary Study ${i + 1}`,
+    }));
+    const deepGraded = await gradeResearchSourcesWithDecisions(
+      "AGI Transition & Labor Economics 2026",
+      fortyFiveSources,
+      { currentYear: 2026, maxSources: 48, minKeep: 24, preservePrimaryDeepResearch: true, client: mockLargeDeepClient },
+    );
+    assert.ok(deepGraded);
+    assert.equal(batchCallCount, 2, "45 sources must run in 2 parallel batches (30 + 15) without truncating past 28");
+    assert.equal(deepGraded.ranked.length, 45, "all 45 sources must be graded");
+    assert.equal(deepGraded.filtered.length, 40, "all 40 credible Deep Research citations must be preserved while 5 spam sources are dropped");
+    assert.equal(deepGraded.droppedCount, 5);
+    assert.equal(deepGraded.inputTokens, 900);
 
     // 3. Autonomy Gate + Meeting Chunk Triage
     const mockAutonomyClient: DecisionsClientLike = {

@@ -2929,7 +2929,7 @@ async function materializeSlideImages(opts: {
   const chartBrandKit: BrandKit | undefined = activeVisualTheme
     ? {
         enabled: true,
-        brandName: activeVisualTheme.name,
+        brandName: brandKit?.enabled ? brandKit.brandName : "",
         primaryHex: theme.accentHex,
         secondaryHex: ensureAccessibleColorOnBg(activeVisualTheme.secondaryHex, theme.canvasBgHex, 3.8),
         canvasHex: theme.canvasBgHex,

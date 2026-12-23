@@ -608,7 +608,7 @@ export function buildInfographicRenderPrompt(
     "- ZERO walls of tiny illegible paragraph text, ZERO overlapping labels, ZERO clipped edges, ZERO gibberish or misspelled words.",
     "- Crisp editorial vector icons, subtle hairline dividers, clean alignment grid, and generous negative space and padding around every module.",
     "- Flat 2D editorial graphic poster filling the entire frame edge-to-edge (no 3D mockups, no tilted paper frames, no hands holding posters).",
-    "- Strictly NO stock watermarks, NO AI generator logos, NO internal software credits in the artwork or footer.",
+    `- Strictly NO stock watermarks, NO AI generator logos, NO internal software credits, NO visual style or theme preset names (NEVER print "${palette.styleName}" or any style/theme label as visible text), and NO slide/page numbers (e.g., "01 / 06") anywhere in the artwork or footer.`,
   ].join("\n");
 }
 
