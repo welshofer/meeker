@@ -160,7 +160,7 @@ struct ActionItemCard: View {
                 Label("Delete", systemImage: "trash")
             }
         }
-        .sheet(item: $localWorkspaceLaunch) { req in
+        .projectWorkspacePresentation(item: $localWorkspaceLaunch) { req in
             ResearchReportSheet(
                 item: item,
                 initialLaunch: req.launch,

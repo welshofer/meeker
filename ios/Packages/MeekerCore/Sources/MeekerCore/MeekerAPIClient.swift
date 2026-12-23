@@ -445,7 +445,7 @@ public struct MeekerAPIClient: Sendable {
     public func searchGrounded(query: String, depth: ResearchDepth = .brief) async throws -> SearchResponse {
         struct Req: Encodable { let query: String; let depth: String }
         let body = try JSONEncoder().encode(Req(query: query, depth: depth.rawValue))
-        let req = try makeRequest(path: "/api/search", method: "POST", body: body, timeout: 90)
+        let req = try makeRequest(path: "/api/search", method: "POST", body: body, timeout: depth == .deep ? 180 : 90)
         return try await perform(req, as: SearchResponse.self)
     }
 

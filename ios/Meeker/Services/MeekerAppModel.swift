@@ -299,6 +299,7 @@ final class MeekerAppModel {
     let isUITest = false
     #endif
     private let store: SharedStore
+    private let deviceAgendaStore: DeviceAgendaStore
     private(set) var storageUnavailable = true
     private(set) var storageCorrupt = false
     private let wpCache = WhitePaperAssetCache.shared
@@ -403,6 +404,7 @@ final class MeekerAppModel {
             let testID = ProcessInfo.processInfo.environment["MEEKER_TEST_WORKSPACE"].flatMap(UUID.init(uuidString:))
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent((testID ?? UUID()).uuidString)
             store = SharedStore(directoryURL: dir, tokenStore: InMemoryTokenBackend())
+            deviceAgendaStore = DeviceAgendaStore(directoryURL: dir)
             let target = dir.appendingPathComponent("meeker-state-v1.lock")
             if ProcessInfo.processInfo.arguments.contains("--unavailable-at-launch") {
                 try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
@@ -412,9 +414,11 @@ final class MeekerAppModel {
             }
         } else {
             store = .shared
+            deviceAgendaStore = .shared
         }
         #else
         store = .shared
+        deviceAgendaStore = .shared
         #endif
         if let storedRecent = UserDefaults.standard.stringArray(forKey: Self.recentOpenedArtifactIdsKey) {
             var seen = Set<String>()
@@ -619,6 +623,7 @@ final class MeekerAppModel {
                 try? await Task.sleep(for: .milliseconds(350))
                 guard !Task.isCancelled, let self else { return }
                 await self.refreshAppleReminders(promptIfNeeded: false, force: true)
+                await self.refreshWidgetCalendarSnapshot()
             }
         }
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -836,6 +841,7 @@ final class MeekerAppModel {
             refreshLocalConflicts()
             Task {
                 await refreshAppleReminders(promptIfNeeded: false)
+                await refreshWidgetCalendarSnapshot()
             }
             return
         }
@@ -875,6 +881,11 @@ final class MeekerAppModel {
     /// Widget, Control Center toggle, or Dynamic Island button wrote a newer `stateVersion`.
     func reloadExternalAppGroupUpdatesIfNeeded() {
         guard !storageUnavailable else { return }
+        if preferences.syncAppleReminders && EventKitBridge.hasRemindersAuthorization {
+            Task { [weak self] in
+                await self?.refreshAppleReminders(promptIfNeeded: false, force: true)
+            }
+        }
         let storeRef = store
         let bgAssertion = persistBackgroundAssertion
         bgAssertion.acquire()
@@ -933,6 +944,7 @@ final class MeekerAppModel {
         startLiveSyncStream()
         Task {
             await refreshAppleReminders(promptIfNeeded: false)
+            await refreshWidgetCalendarSnapshot()
         }
     }
 
@@ -2253,7 +2265,14 @@ final class MeekerAppModel {
                     selectedTab = .memory
                 }
             } else {
-                requestedTodayBucket = id.map { "item:\($0)" } ?? bucket ?? "today"
+                if let appleReminderId = value("appleReminderId"), !appleReminderId.isEmpty {
+                    requestedTodayBucket = "apple-reminder:\(appleReminderId)"
+                } else if let appleEventId = value("appleEventId"), !appleEventId.isEmpty {
+                    let eventStart = value("eventStart") ?? ""
+                    requestedTodayBucket = "apple-event:\(appleEventId)|\(eventStart)"
+                } else {
+                    requestedTodayBucket = id.map { "item:\($0)" } ?? bucket ?? "today"
+                }
                 selectedTab = .today
             }
         case "memory":
@@ -4943,7 +4962,7 @@ final class MeekerAppModel {
             replaceItem(updated)
             persistAndReloadWidgets()
             MeekerHaptics.actionApproved()
-            showToast("White Paper Studio started — crafting charts & visuals...")
+            showToast("Deep Research started — this can take several minutes; we'll notify you when ready.")
             startPollingWhitePaper(reportId: report.id, itemId: item.id)
         } catch {
             if let previousItem { replaceItem(previousItem) }
@@ -6118,7 +6137,7 @@ final class MeekerAppModel {
                     self.endManagedBackgroundTask(key: bgKey)
                 }
             }
-            let deadline = Date().addingTimeInterval(300)
+            let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
@@ -7723,7 +7742,7 @@ final class MeekerAppModel {
                     self.endManagedBackgroundTask(key: bgKey)
                 }
             }
-            let deadline = Date().addingTimeInterval(600)
+            let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -8164,7 +8183,7 @@ final class MeekerAppModel {
                     self.endManagedBackgroundTask(key: bgKey)
                 }
             }
-            let deadline = Date().addingTimeInterval(600)
+            let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token { return }
                 if let itemId, self.isDismissedOrUndoneLocally(id: itemId) { return }
@@ -9468,7 +9487,7 @@ final class MeekerAppModel {
                     self.endManagedBackgroundTask(key: bgKey)
                 }
             }
-            let deadline = Date().addingTimeInterval(300)
+            let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
@@ -9995,7 +10014,7 @@ final class MeekerAppModel {
                     self.endManagedBackgroundTask(key: bgKey)
                 }
             }
-            let deadline = Date().addingTimeInterval(300)
+            let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
@@ -10053,7 +10072,7 @@ final class MeekerAppModel {
                     self.endManagedBackgroundTask(key: bgKey)
                 }
             }
-            let deadline = Date().addingTimeInterval(300)
+            let deadline = Date().addingTimeInterval(1800)
             while Date() < deadline {
                 if Task.isCancelled || self.pollTokens[bgKey] != token || self.isDismissedOrUndoneLocally(id: itemId) { return }
                 try? await Task.sleep(for: self.adaptivePollInterval(fast: .seconds(2.5)))
@@ -11121,10 +11140,20 @@ final class MeekerAppModel {
     }
 
     func updatePreferences(_ mutatePrefs: (inout UserPreferences) -> Void) {
+        let previousCalendar = preferences.syncAppleCalendar
+        let previousReminders = preferences.syncAppleReminders
+        let previousShowInToday = preferences.showAppleRemindersInToday
         mutatePrefs(&preferences)
         preferences.updatedAt = DateFormatting.isoString()
         MeekerHaptics.isEnabled = preferences.enableHaptics
         persistAndReloadWidgets()
+        if preferences.syncAppleCalendar && !previousCalendar {
+            Task { await self.refreshWidgetCalendarSnapshot() }
+        }
+        if (preferences.syncAppleReminders && !previousReminders)
+            || (preferences.showAppleRemindersInToday && !previousShowInToday) {
+            Task { await self.refreshAppleReminders(promptIfNeeded: false, force: true) }
+        }
         if cloudReachable {
             let snapshot = preferences
             Task {
@@ -11869,10 +11898,16 @@ final class MeekerAppModel {
             if !appleReminders.isEmpty { appleReminders = [] }
             if !appleReminderLists.isEmpty { appleReminderLists = [] }
             lastAppleRemindersRefreshAt = Date()
+            if deviceAgendaStore.updateReminders(open: [], completedToday: [], completedLinkedIds: [], authorized: false) {
+                scheduleWidgetTimelineReload()
+            }
             return
         }
 
-        let snapshot = await EventKitBridge.shared.fetchAllReminders(includeCompleted: false, promptIfNeeded: false)
+        async let snapshotTask = EventKitBridge.shared.fetchAllReminders(includeCompleted: false, promptIfNeeded: false)
+        async let completedTodayTask = EventKitBridge.shared.fetchCompletedRemindersToday()
+        let snapshot = await snapshotTask
+        let completedToday = await completedTodayTask
         guard activeReminderRefresh == refresh else { return }
         if appleReminders != snapshot.reminders {
             appleReminders = snapshot.reminders
@@ -11883,20 +11918,50 @@ final class MeekerAppModel {
         lastAppleRemindersRefreshAt = Date()
 
         // Two-way sync: batch-check linked Apple Reminders off the main thread in one EventKit pass.
-        guard preferences.syncAppleReminders else { return }
-        let linkedOpenTasks = actionItems.filter {
-            $0.kind == .task && $0.status == .created && $0.appleEventId != nil
-        }
-        let linkedIds = linkedOpenTasks.compactMap(\.appleEventId)
-        guard !linkedIds.isEmpty else { return }
-        let completedAppleIds = await EventKitBridge.shared.completedLinkedReminderIds(identifiers: linkedIds)
-        for item in linkedOpenTasks {
-            guard activeReminderRefresh == refresh, preferences.syncAppleReminders else { return }
-            if let appleId = item.appleEventId, completedAppleIds.contains(appleId),
-               let current = actionItems.first(where: { $0.id == item.id && $0.appleEventId == appleId && $0.status == .created }) {
-                // Already completed in Apple Reminders — do not re-save EKReminder (avoids EKEventStoreChanged loop).
-                await toggleTaskCompleted(current, syncToEventKit: false)
+        var completedLinkedIds = Set<String>()
+        if preferences.syncAppleReminders {
+            let linkedOpenTasks = actionItems.filter {
+                $0.kind == .task && $0.status == .created && $0.appleEventId != nil
             }
+            let linkedIds = linkedOpenTasks.compactMap(\.appleEventId)
+            if !linkedIds.isEmpty {
+                let completedAppleIds = await EventKitBridge.shared.completedLinkedReminderIds(identifiers: linkedIds)
+                completedLinkedIds = completedAppleIds
+                for item in linkedOpenTasks {
+                    guard activeReminderRefresh == refresh, preferences.syncAppleReminders else { return }
+                    if let appleId = item.appleEventId, completedAppleIds.contains(appleId),
+                       let current = actionItems.first(where: { $0.id == item.id && $0.appleEventId == appleId && $0.status == .created }) {
+                        // Already completed in Apple Reminders — do not re-save EKReminder (avoids EKEventStoreChanged loop).
+                        await toggleTaskCompleted(current, syncToEventKit: false)
+                    }
+                }
+            }
+        }
+
+        if deviceAgendaStore.updateReminders(
+            open: snapshot.reminders,
+            completedToday: completedToday,
+            completedLinkedIds: completedLinkedIds,
+            authorized: true
+        ) {
+            scheduleWidgetTimelineReload()
+        }
+    }
+
+    /// Mirrors the upcoming Apple Calendar window into the device-local App Group cache
+    /// and reloads widgets only when the visible calendar occurrences changed.
+    func refreshWidgetCalendarSnapshot() async {
+        guard !isUITest else { return }
+        let authorized = EventKitBridge.hasCalendarAuthorization
+        guard authorized else {
+            if deviceAgendaStore.updateCalendar(events: [], authorized: false) {
+                scheduleWidgetTimelineReload()
+            }
+            return
+        }
+        let events = await EventKitBridge.shared.fetchCalendarSnapshotsForWidgets()
+        if deviceAgendaStore.updateCalendar(events: events, authorized: true) {
+            scheduleWidgetTimelineReload()
         }
     }
 
@@ -11919,6 +11984,9 @@ final class MeekerAppModel {
             MeekerHaptics.actionApproved()
         } else {
             MeekerHaptics.taskCompleted()
+        }
+        if deviceAgendaStore.recordReminderCompleted(id: reminder.id, completed: nextCompleted) {
+            scheduleWidgetTimelineReload()
         }
         do {
             _ = try await EventKitBridge.shared.updateNativeReminder(id: reminder.id, isCompleted: nextCompleted)

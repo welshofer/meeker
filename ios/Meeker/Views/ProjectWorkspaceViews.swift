@@ -1410,6 +1410,7 @@ struct ProjectWorkspaceSheet: View {
     @Environment(MeekerAppModel.self) private var appModel: MeekerAppModel?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let item: ActionItem
     let initialLaunch: ProjectWorkspaceInitialLaunch
@@ -1419,6 +1420,12 @@ struct ProjectWorkspaceSheet: View {
     @State private var confirmWeb = false
     @State private var showingChat = false
     @State private var startWithVoice = false
+    @State private var workspaceSize: CGSize = .zero
+    @State private var showChatInspector = true
+    @State private var focusSidePaneOnOpen = false
+    @State private var chatFocusTrigger = 0
+    @State private var chatVoiceTrigger = 0
+    @State private var isChatComposerFocused = false
     @State private var didApplyInitialLaunch = false
     @State private var pendingCreateKind: PeerArtifactKind?
     @State private var pendingOpenArtifact: UnifiedArtifactDescriptor?
@@ -1474,67 +1481,142 @@ struct ProjectWorkspaceSheet: View {
         return appModel.unifiedArtifacts(for: current)
     }
 
+    private var hasPresentedChildModal: Bool {
+        creatorPresentation != nil
+            || readerPresentation != nil
+            || videoRefinePresentation != nil
+            || audioPlayerPresentation != nil
+            || showImportSourceSheet
+            || showShareWebReaderSheet
+            || shareFileURL != nil
+            || videoPlayerPresentation != nil
+            || parallaxPresentation != nil
+            || infographicLightboxPresentation != nil
+            || pendingDeleteArtifact != nil
+            || confirmWeb
+    }
+
     var body: some View {
         let current = liveItem
         let _ = WorkspaceReportResolver.computeLiveFingerprint(for: current, in: appModel)
         let snapshot = WorkspaceReportResolver.buildSnapshot(for: current, in: appModel)
         let artifacts = resolveUnifiedArtifacts(for: current)
+        let canSplitChat = workspaceSize.width >= 900 && !dynamicTypeSize.isAccessibilitySize && appModel != nil
+        let showSplitChat = canSplitChat && showChatInspector
+        let isCompactChat = showingChat && !showSplitChat
+        let chatPaneWidth = min(420, max(340, floor(workspaceSize.width * 0.34)))
+        let primaryWidth = showSplitChat ? max(480, workspaceSize.width - chatPaneWidth - 1) : workspaceSize.width
 
         NavigationStack {
-            VStack(spacing: 0) {
-                if showingChat, let appModel {
+            HStack(spacing: 0) {
+                primaryWorkspaceColumn(
+                    current: current,
+                    snapshot: snapshot,
+                    artifacts: artifacts,
+                    availableWidth: primaryWidth,
+                    canSplitChat: canSplitChat,
+                    showSplitChat: showSplitChat,
+                    isCompactChat: isCompactChat
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if showSplitChat, let appModel {
+                    Divider()
                     ProjectConversationView(
                         session: appModel.projectChats.session(for: current.id, userID: appModel.cloudSettings.userId),
-                        model: appModel, item: current,
-                        title: snapshot.title, scope: snapshot.sourceSummary,
-                        userSources: snapshot.userSources, webSources: snapshot.webSources,
+                        model: appModel,
+                        item: current,
+                        title: snapshot.title,
+                        scope: snapshot.sourceSummary,
+                        userSources: snapshot.userSources,
+                        webSources: snapshot.webSources,
                         startWithVoice: startWithVoice,
+                        isSidePane: true,
+                        autoFocus: focusSidePaneOnOpen,
+                        focusTrigger: chatFocusTrigger,
+                        voiceTrigger: chatVoiceTrigger,
                         onAttach: { showImportSourceSheet = true },
                         onNavigate: { tab in
                             selectedTab = tab
                             selectedStudioFilter = nil
-                            showingChat = false
                         },
                         onCreate: { kind, prompt in
                             presentArtifactCreator(initialKind: kind, instructions: prompt)
-                        }
+                        },
+                        onCloseSidePane: {
+                            startWithVoice = false
+                            focusSidePaneOnOpen = false
+                            withAnimation(.snappy(duration: 0.22)) {
+                                showChatInspector = false
+                            }
+                        },
+                        onFocusChanged: { isChatComposerFocused = $0 }
                     )
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(snapshot.title).font(.title.bold()).lineLimit(2)
-                            .accessibilityAddTraits(.isHeader)
-                        Button { selectedTab = .sources } label: {
-                            Label(snapshot.sourceSummary, systemImage: snapshot.originKind == .userSources ? "lock" : "globe")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 12)
-                    WorkspaceSegmentedTabBar(selectedTab: $selectedTab, hasRunningJobs: !snapshot.runningJobs.isEmpty)
-                        .padding(.horizontal, 18).padding(.bottom, 6)
-                    workspaceTabBody(snapshot: snapshot, artifacts: artifacts)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    projectActions
+                    .frame(width: chatPaneWidth)
+                    .frame(maxHeight: .infinity)
+                    .background(MeekerTheme.canvas)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                if abs(newSize.width - workspaceSize.width) >= 1 || abs(newSize.height - workspaceSize.height) >= 1 {
+                    workspaceSize = newSize
+                }
+            }
+            .onChange(of: canSplitChat) { _, canSplit in
+                if canSplit && showingChat {
+                    showChatInspector = true
+                    showingChat = false
                 }
             }
             .background(MeekerTheme.groupedBackground)
+            .background {
+                if MeekerPlatform.isMac && !isChatComposerFocused && !hasPresentedChildModal {
+                    Button("") {
+                        if isCompactChat { showingChat = false } else { dismiss() }
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    .opacity(0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
             .tint(MeekerTheme.amber)
-            .navigationTitle(showingChat ? "Project chat" : "")
+            .navigationTitle(isCompactChat ? "Project chat" : "")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        if showingChat { showingChat = false } else { dismiss() }
+                        if isCompactChat { showingChat = false } else { dismiss() }
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "chevron.left").fontWeight(.semibold)
-                            Text(showingChat ? "Project" : "Projects")
+                            Text(isCompactChat ? "Project" : "Projects")
                         }
                     }
+                    .keyboardShortcut("[", modifiers: .command)
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if canSplitChat {
+                        Button {
+                            MeekerHaptics.lightTap()
+                            startWithVoice = false
+                            focusSidePaneOnOpen = false
+                            withAnimation(.snappy(duration: 0.22)) {
+                                showChatInspector.toggle()
+                            }
+                        } label: {
+                            Image(systemName: "sidebar.right")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(showChatInspector ? MeekerTheme.amber : Color.primary)
+                        }
+                        .accessibilityLabel(showChatInspector ? "Hide project chat" : "Show project chat")
+                        .keyboardShortcut("l", modifiers: [.command, .shift])
+                    }
+
                     Button {
                         MeekerHaptics.lightTap()
                         showShareWebReaderSheet = true
@@ -1648,15 +1730,134 @@ struct ProjectWorkspaceSheet: View {
         }
     }
 
-    private var projectActions: some View {
+    @ViewBuilder
+    private func primaryWorkspaceColumn(
+        current: ActionItem,
+        snapshot: WorkspaceProjectSnapshot,
+        artifacts: [UnifiedArtifactDescriptor],
+        availableWidth: CGFloat,
+        canSplitChat: Bool,
+        showSplitChat: Bool,
+        isCompactChat: Bool
+    ) -> some View {
+        let isWideHeader = (availableWidth >= 640 || showSplitChat) && !dynamicTypeSize.isAccessibilitySize
+        let showInlineStudioCTA = showSplitChat && selectedTab != .studio && availableWidth >= 660
+
+        VStack(spacing: 0) {
+            if isCompactChat, let appModel {
+                ProjectConversationView(
+                    session: appModel.projectChats.session(for: current.id, userID: appModel.cloudSettings.userId),
+                    model: appModel, item: current,
+                    title: snapshot.title, scope: snapshot.sourceSummary,
+                    userSources: snapshot.userSources, webSources: snapshot.webSources,
+                    startWithVoice: startWithVoice,
+                    onAttach: { showImportSourceSheet = true },
+                    onNavigate: { tab in
+                        selectedTab = tab
+                        selectedStudioFilter = nil
+                        showingChat = false
+                    },
+                    onCreate: { kind, prompt in
+                        presentArtifactCreator(initialKind: kind, instructions: prompt)
+                    },
+                    onFocusChanged: { isChatComposerFocused = $0 }
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(snapshot.title)
+                            .font(.title.bold())
+                            .lineLimit(isWideHeader ? 3 : 2)
+                            .accessibilityAddTraits(.isHeader)
+                        Button { selectedTab = .sources } label: {
+                            Label(snapshot.sourceSummary, systemImage: snapshot.originKind == .userSources ? "lock" : "globe")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, isWideHeader ? 28 : 20)
+                    .padding(.vertical, 12)
+
+                    if isWideHeader {
+                        HStack(spacing: 12) {
+                            WorkspaceSegmentedTabBar(selectedTab: $selectedTab, hasRunningJobs: !snapshot.runningJobs.isEmpty)
+                                .frame(maxWidth: showInlineStudioCTA ? 420 : 460)
+                            Spacer(minLength: 0)
+                            if showInlineStudioCTA {
+                                Button {
+                                    MeekerHaptics.lightTap()
+                                    withAnimation(.snappy(duration: 0.22)) {
+                                        selectedTab = .studio
+                                    }
+                                } label: {
+                                    Label("Create in Studio", systemImage: "plus")
+                                        .font(.subheadline.weight(.semibold))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .foregroundStyle(MeekerTheme.onAccent)
+                                        .background(MeekerTheme.amber, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Create in Studio")
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                        .padding(.bottom, 12)
+                    } else {
+                        WorkspaceSegmentedTabBar(selectedTab: $selectedTab, hasRunningJobs: !snapshot.runningJobs.isEmpty)
+                            .padding(.horizontal, 18).padding(.bottom, 6)
+                    }
+                }
+                .frame(maxWidth: isWideHeader ? 1180 : .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity)
+
+                if isWideHeader {
+                    Divider()
+                }
+
+                workspaceTabBody(snapshot: snapshot, artifacts: artifacts, availableWidth: availableWidth)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if !showSplitChat {
+                    projectActionsBar(canSplitChat: canSplitChat, isWide: isWideHeader)
+                }
+            }
+        }
+    }
+
+    private func projectActionsBar(canSplitChat: Bool, isWide: Bool) -> some View {
         HStack(spacing: 12) {
             HStack(spacing: 0) {
-                Button { startWithVoice = false; showingChat = true } label: {
+                Button {
+                    if canSplitChat {
+                        startWithVoice = false
+                        focusSidePaneOnOpen = true
+                        withAnimation(.snappy(duration: 0.22)) {
+                            showChatInspector = true
+                        }
+                        chatFocusTrigger += 1
+                    } else {
+                        startWithVoice = false
+                        showingChat = true
+                    }
+                } label: {
                     Text("Ask this project").foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                         .padding(.leading, 16)
                 }
-                Button { startWithVoice = true; showingChat = true } label: {
+                Button {
+                    if canSplitChat {
+                        startWithVoice = true
+                        focusSidePaneOnOpen = false
+                        withAnimation(.snappy(duration: 0.22)) {
+                            showChatInspector = true
+                        }
+                        chatVoiceTrigger += 1
+                    } else {
+                        startWithVoice = true
+                        showingChat = true
+                    }
+                } label: {
                     Image(systemName: "mic").frame(width: 44, height: 48)
                 }
                 .accessibilityLabel("Dictate a project question")
@@ -1677,7 +1878,9 @@ struct ProjectWorkspaceSheet: View {
                 .accessibilityLabel("Create in Studio")
             }
         }
-        .padding(.horizontal, 18)
+        .frame(maxWidth: isWide ? 720 : .infinity)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, isWide ? 28 : 18)
         .padding(.vertical, 10)
         .background(.bar)
     }
@@ -1685,7 +1888,8 @@ struct ProjectWorkspaceSheet: View {
     @ViewBuilder
     private func workspaceTabBody(
         snapshot: WorkspaceProjectSnapshot,
-        artifacts: [UnifiedArtifactDescriptor]
+        artifacts: [UnifiedArtifactDescriptor],
+        availableWidth: CGFloat
     ) -> some View {
         switch selectedTab {
         case .brief:
@@ -1695,6 +1899,7 @@ struct ProjectWorkspaceSheet: View {
                 firstWhitePaperArtifact: artifacts.first(where: { $0.kind == .whitePaper }),
                 isStartingEnrich: isStartingEnrich,
                 errorBanner: workspaceError,
+                availableWidth: availableWidth,
                 onOpenSources: { selectedTab = .sources },
                 onTapEnrichWebResearch: { confirmWeb = true },
                 onTapOpenWhitePaper: { wpArtifact in
@@ -1709,6 +1914,7 @@ struct ProjectWorkspaceSheet: View {
                 selectedFilter: $selectedStudioFilter,
                 loadingArtifactId: loadingArtifactId,
                 errorBanner: workspaceError,
+                availableWidth: availableWidth,
                 loadThumbnail: { artifact in
                     guard let appModel, let assetId = artifact.thumbnailAssetId else { return nil }
                     return await WorkspaceReportResolver.loadThumbnail(
@@ -1744,6 +1950,7 @@ struct ProjectWorkspaceSheet: View {
             WorkspaceStudioTabView(
                 snapshot: snapshot,
                 artifacts: artifacts,
+                availableWidth: availableWidth,
                 onCreateArtifact: { kind in
                     presentArtifactCreator(initialKind: kind)
                 },
@@ -1759,6 +1966,7 @@ struct ProjectWorkspaceSheet: View {
             WorkspaceSourcesTabView(
                 snapshot: snapshot,
                 isStartingEnrich: isStartingEnrich,
+                availableWidth: availableWidth,
                 onTapImportSource: {
                     MeekerHaptics.lightTap()
                     showImportSourceSheet = true
@@ -2155,6 +2363,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                     onDismiss: { creatorPresentation = nil }
                 )
                 .environment(appModel)
+                .macSpaciousSheetSizing()
             }
             .fullScreenCover(item: $readerPresentation) { presentation in
                 WhitePaperReaderSheet(
@@ -2187,6 +2396,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                     try await onPerformVideoRefinement(target, request)
                 }
                 .presentationDetents([.medium, .large])
+                .macSpaciousSheetSizing()
             }
             .sheet(item: $audioPlayerPresentation) { payload in
                 let currentItem = liveItem
@@ -2221,6 +2431,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                     let resolvedId = WorkspaceReportResolver.resolveWorkspaceReportId(for: liveItem, in: appModel)
                     if let resolvedId {
                         ImportSourceSheet(model: appModel, targetItem: liveItem, targetReportId: resolvedId)
+                            .macSpaciousSheetSizing()
                     } else {
                         ContentUnavailableView {
                             Label("No saved report yet", systemImage: "doc")
@@ -2278,6 +2489,7 @@ private struct WorkspacePrimaryModalsModifier: ViewModifier {
                     )
                     .environment(appModel)
                     .presentationDetents([.medium, .large])
+                    .macSpaciousSheetSizing()
                 }
             }
             .sheet(item: Binding(
@@ -2465,104 +2677,215 @@ private struct WorkspaceBriefTabView: View {
     let firstWhitePaperArtifact: UnifiedArtifactDescriptor?
     let isStartingEnrich: Bool
     let errorBanner: String?
+    var availableWidth: CGFloat = 0
     let onOpenSources: () -> Void
     let onTapEnrichWebResearch: () -> Void
     let onTapOpenWhitePaper: (UnifiedArtifactDescriptor) -> Void
 
+    private var isWide: Bool { availableWidth >= 640 }
+
+    private var hasRightRailContent: Bool {
+        !snapshot.keyMetrics.isEmpty
+            || !snapshot.takeaways.isEmpty
+            || firstWhitePaperArtifact != nil
+            || snapshot.totalSourcesCount > 0
+            || snapshot.originKind == .userSources
+    }
+
+    private var useTwoColumnSpread: Bool {
+        availableWidth >= 920 && hasRightRailContent
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                WorkspaceBriefHeroCard(
-                    itemId: itemId,
-                    snapshot: snapshot,
-                    paper: firstWhitePaperArtifact
-                )
+            if useTwoColumnSpread {
+                let railWidth = min(350, max(280, floor((availableWidth - 84) * 0.34)))
+                HStack(alignment: .top, spacing: 28) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        WorkspaceBriefHeroCard(
+                            itemId: itemId,
+                            snapshot: snapshot,
+                            paper: firstWhitePaperArtifact,
+                            coverHeight: 250
+                        )
+                        statusAndErrors
+                        takeawaysSection
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                if snapshot.isResearchRunning || snapshot.isEnrichingResearch || isStartingEnrich {
-                    WorkspaceResearchProgressCard(
-                        title: (snapshot.isEnrichingResearch || isStartingEnrich)
-                            ? "Enriching with Web Research"
-                            : "Building Knowledge Brief",
-                        stage: (snapshot.isEnrichingResearch || isStartingEnrich)
-                            ? snapshot.enrichStage
-                            : snapshot.researchStage,
-                        progress: (snapshot.isEnrichingResearch || isStartingEnrich)
-                            ? 35
-                            : snapshot.researchProgress,
-                        isIndeterminate: snapshot.isEnrichingResearch || isStartingEnrich
-                    )
-                }
+                    VStack(alignment: .leading, spacing: 14) {
+                        ProjectStudyButton(snapshot: snapshot)
 
-                if let errorBanner, !errorBanner.isEmpty {
-                    WorkspaceInlineErrorBanner(message: errorBanner)
-                }
-
-                if let enrichErr = snapshot.enrichError, !enrichErr.isEmpty, !snapshot.isEnrichingResearch {
-                    WorkspaceInlineErrorBanner(message: enrichErr)
-                }
-
-                ProjectStudyButton(snapshot: snapshot)
-
-                let hasMathTakeaways = snapshot.takeaways.contains {
-                    MathMLRenderer.containsRenderableMath($0.detail)
-                        || MathMLRenderer.containsRenderableMath($0.heading ?? "")
-                }
-                if hasMathTakeaways {
-                    let combinedTakeaways = snapshot.takeaways.map { point -> String in
-                        if let heading = point.heading?.trimmingCharacters(in: .whitespacesAndNewlines), !heading.isEmpty {
-                            return "### \(heading)\n\(point.detail)"
+                        if !snapshot.keyMetrics.isEmpty {
+                            WorkspaceKeyMetricsGrid(metrics: snapshot.keyMetrics, adaptiveWide: false)
                         }
-                        return point.detail
-                    }.joined(separator: "\n\n")
-                    Divider()
-                    MarkdownOutlineView(markdown: combinedTakeaways)
-                        .accessibilityIdentifier("project.brief.mathTakeaways")
-                } else {
-                    ForEach(snapshot.takeaways) { point in
-                        Divider()
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let heading = point.heading, !heading.isEmpty {
-                                Text(heading).font(.headline)
+
+                        VStack(alignment: .leading, spacing: 12) {
+                            if let paper = firstWhitePaperArtifact {
+                                Button { onTapOpenWhitePaper(paper) } label: {
+                                    HStack {
+                                        Label("Read white paper", systemImage: "doc.richtext")
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.footnote.bold())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .font(.headline)
+                                }
+                                Divider()
                             }
-                            Text(point.detail).lineSpacing(4).textSelection(.enabled)
+                            Button(action: onOpenSources) {
+                                HStack {
+                                    Label("Sources (\(snapshot.totalSourcesCount))", systemImage: "books.vertical")
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.footnote.bold())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .font(.headline)
+                            }
+                            if snapshot.originKind == .userSources {
+                                Divider()
+                                Text("This project uses only the sources you added. You can include web research at any time.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Button(action: onTapEnrichWebResearch) {
+                                    Label("Add web research", systemImage: "globe")
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(snapshot.isEnrichingResearch || isStartingEnrich)
+                            }
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
+                        )
+
+                        if !snapshot.updatedDateLabel.isEmpty {
+                            Text(snapshot.updatedDateLabel)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 4)
                         }
                     }
+                    .frame(width: railWidth, alignment: .leading)
                 }
+                .padding(.horizontal, 28)
+                .padding(.top, 18)
+                .padding(.bottom, 36)
+                .frame(maxWidth: 1180)
+                .frame(maxWidth: .infinity)
+            } else {
+                VStack(alignment: .leading, spacing: 14) {
+                    WorkspaceBriefHeroCard(
+                        itemId: itemId,
+                        snapshot: snapshot,
+                        paper: firstWhitePaperArtifact,
+                        coverHeight: isWide ? 225 : 155
+                    )
 
-                if !snapshot.keyMetrics.isEmpty {
-                    WorkspaceKeyMetricsGrid(metrics: snapshot.keyMetrics)
-                }
-                if let paper = firstWhitePaperArtifact {
-                    Button { onTapOpenWhitePaper(paper) } label: {
-                        Label("Read white paper", systemImage: "doc.richtext")
+                    statusAndErrors
+
+                    ProjectStudyButton(snapshot: snapshot)
+
+                    takeawaysSection
+
+                    if !snapshot.keyMetrics.isEmpty {
+                        WorkspaceKeyMetricsGrid(metrics: snapshot.keyMetrics, adaptiveWide: isWide)
                     }
-                    .font(.headline)
+                    if let paper = firstWhitePaperArtifact {
+                        Button { onTapOpenWhitePaper(paper) } label: {
+                            Label("Read white paper", systemImage: "doc.richtext")
+                        }
+                        .font(.headline)
+                    }
+                    Divider()
+                    Button(action: onOpenSources) {
+                        HStack {
+                            Label("Sources (\(snapshot.totalSourcesCount))", systemImage: "books.vertical")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                        }
+                        .font(.headline)
+                    }
+                    if snapshot.originKind == .userSources {
+                        Text("This project uses only the sources you added. You can include web research at any time.")
+                            .foregroundStyle(.secondary)
+                        Button(action: onTapEnrichWebResearch) {
+                            Label("Add web research", systemImage: "globe")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(snapshot.isEnrichingResearch || isStartingEnrich)
+                    }
+                    if !snapshot.updatedDateLabel.isEmpty {
+                        Text(snapshot.updatedDateLabel).font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
+                .padding(.horizontal, isWide ? 28 : 16)
+                .padding(.top, isWide ? 18 : 14)
+                .padding(.bottom, 32)
+                .frame(maxWidth: isWide ? 780 : .infinity, alignment: .leading)
+                .frame(maxWidth: isWide ? 1180 : .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusAndErrors: some View {
+        if snapshot.isResearchRunning || snapshot.isEnrichingResearch || isStartingEnrich {
+            WorkspaceResearchProgressCard(
+                title: (snapshot.isEnrichingResearch || isStartingEnrich)
+                    ? "Enriching with Web Research"
+                    : "Building Knowledge Brief",
+                stage: (snapshot.isEnrichingResearch || isStartingEnrich)
+                    ? snapshot.enrichStage
+                    : snapshot.researchStage,
+                progress: (snapshot.isEnrichingResearch || isStartingEnrich)
+                    ? 35
+                    : snapshot.researchProgress,
+                isIndeterminate: snapshot.isEnrichingResearch || isStartingEnrich
+            )
+        }
+
+        if let errorBanner, !errorBanner.isEmpty {
+            WorkspaceInlineErrorBanner(message: errorBanner)
+        }
+
+        if let enrichErr = snapshot.enrichError, !enrichErr.isEmpty, !snapshot.isEnrichingResearch {
+            WorkspaceInlineErrorBanner(message: enrichErr)
+        }
+    }
+
+    @ViewBuilder
+    private var takeawaysSection: some View {
+        let hasMathTakeaways = snapshot.takeaways.contains {
+            MathMLRenderer.containsRenderableMath($0.detail)
+                || MathMLRenderer.containsRenderableMath($0.heading ?? "")
+        }
+        if hasMathTakeaways {
+            let combinedTakeaways = snapshot.takeaways.map { point -> String in
+                if let heading = point.heading?.trimmingCharacters(in: .whitespacesAndNewlines), !heading.isEmpty {
+                    return "### \(heading)\n\(point.detail)"
+                }
+                return point.detail
+            }.joined(separator: "\n\n")
+            Divider()
+            MarkdownOutlineView(markdown: combinedTakeaways)
+                .accessibilityIdentifier("project.brief.mathTakeaways")
+        } else {
+            ForEach(snapshot.takeaways) { point in
                 Divider()
-                Button(action: onOpenSources) {
-                    HStack {
-                        Label("Sources (\(snapshot.totalSourcesCount))", systemImage: "books.vertical")
-                        Spacer()
-                        Image(systemName: "chevron.right")
+                VStack(alignment: .leading, spacing: 6) {
+                    if let heading = point.heading, !heading.isEmpty {
+                        Text(heading).font(.headline)
                     }
-                    .font(.headline)
-                }
-                if snapshot.originKind == .userSources {
-                    Text("This project uses only the sources you added. You can include web research at any time.")
-                        .foregroundStyle(.secondary)
-                    Button(action: onTapEnrichWebResearch) {
-                        Label("Add web research", systemImage: "globe")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(snapshot.isEnrichingResearch || isStartingEnrich)
-                }
-                if !snapshot.updatedDateLabel.isEmpty {
-                    Text(snapshot.updatedDateLabel).font(.footnote).foregroundStyle(.secondary)
+                    Text(point.detail).lineSpacing(4).textSelection(.enabled)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 32)
         }
     }
 }
@@ -2599,6 +2922,7 @@ private struct ProjectStudyButton: View {
             .accessibilityIdentifier("study.open")
             .sheet(item: $session) { round in
                 ProjectStudySheet(session: round)
+                    .macSpaciousSheetSizing()
             }
         }
     }
@@ -3075,6 +3399,7 @@ private struct WorkspaceBriefHeroCard: View {
     let snapshot: WorkspaceProjectSnapshot
 
     let paper: UnifiedArtifactDescriptor?
+    var coverHeight: CGFloat = 155
     @State private var image: UIImage?
 
     private var listenId: String { "research-\(itemId)" }
@@ -3087,9 +3412,9 @@ private struct WorkspaceBriefHeroCard: View {
 
         VStack(alignment: .leading, spacing: 11) {
             if let image {
-                Color.clear.frame(height: 155)
+                Color.clear.frame(height: coverHeight)
                     .overlay { Image(uiImage: image).resizable().scaledToFill() }
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .clipShape(RoundedRectangle(cornerRadius: coverHeight >= 200 ? 18 : 16, style: .continuous))
                     .accessibilityHidden(true)
             }
             HStack {
@@ -3203,11 +3528,17 @@ private struct WorkspaceResearchProgressCard: View {
 
 private struct WorkspaceKeyMetricsGrid: View {
     let metrics: [WhitePaperMetric]
+    var adaptiveWide: Bool = false
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 10),
-        GridItem(.flexible(), spacing: 10),
-    ]
+    private var columns: [GridItem] {
+        if adaptiveWide {
+            return [GridItem(.adaptive(minimum: 165, maximum: 260), spacing: 12)]
+        }
+        return [
+            GridItem(.flexible(), spacing: 10),
+            GridItem(.flexible(), spacing: 10),
+        ]
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -3261,6 +3592,7 @@ private struct WorkspaceArtifactsTabView: View {
     @Binding var selectedFilter: PeerArtifactKind?
     let loadingArtifactId: String?
     let errorBanner: String?
+    var availableWidth: CGFloat = 0
     let loadThumbnail: (UnifiedArtifactDescriptor) async -> UIImage?
     let onOpenArtifact: (UnifiedArtifactDescriptor) -> Void
     let onCreateArtifact: (PeerArtifactKind) -> Void
@@ -3269,10 +3601,17 @@ private struct WorkspaceArtifactsTabView: View {
     let onDeleteArtifact: (UnifiedArtifactDescriptor) -> Void
     let onOpenAudioPlayer: () -> Void
 
-    private let gridColumns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
-    ]
+    private var isWide: Bool { availableWidth >= 680 }
+
+    private var gridColumns: [GridItem] {
+        if isWide {
+            return [GridItem(.adaptive(minimum: 215, maximum: 290), spacing: 14)]
+        }
+        return [
+            GridItem(.flexible(), spacing: 12),
+            GridItem(.flexible(), spacing: 12),
+        ]
+    }
 
     private var presentKinds: [PeerArtifactKind] {
         let present = Set(artifacts.map(\.kind))
@@ -3339,13 +3678,14 @@ private struct WorkspaceArtifactsTabView: View {
                         selectedFilter: $selectedFilter
                     )
 
-                    LazyVGrid(columns: gridColumns, spacing: 12) {
+                    LazyVGrid(columns: gridColumns, spacing: isWide ? 14 : 12) {
                         ForEach(filteredArtifacts) { artifact in
                             StudioArtifactGridCard(
                                 artifact: artifact,
                                 isLoading: loadingArtifactId == artifact.id,
                                 isPlayingAudio: artifact.kind == .audio
                                     && AudioBriefPlayer.shared.isCurrentlyPlaying(id: "full-audio-\(artifact.reportId)"),
+                                thumbnailHeight: isWide ? 136 : 108,
                                 loadThumbnail: { await loadThumbnail(artifact) },
                                 onTap: { onOpenArtifact(artifact) },
                                 onCreateAnother: { onCreateArtifact(artifact.kind) },
@@ -3369,7 +3709,9 @@ private struct WorkspaceArtifactsTabView: View {
                     }
                 }
             }
-            .padding(18)
+            .padding(isWide ? 28 : 18)
+            .frame(maxWidth: isWide ? 1180 : .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
         .onChange(of: presentKinds) { _, newKinds in
             if let currentFilter = selectedFilter, !newKinds.contains(currentFilter) {
@@ -3384,13 +3726,21 @@ private struct WorkspaceArtifactsTabView: View {
 private struct WorkspaceStudioTabView: View {
     let snapshot: WorkspaceProjectSnapshot
     let artifacts: [UnifiedArtifactDescriptor]
+    var availableWidth: CGFloat = 0
     let onCreateArtifact: (PeerArtifactKind) -> Void
     let onOpenArtifacts: () -> Void
 
-    private let gridColumns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
-    ]
+    private var isWide: Bool { availableWidth >= 680 }
+
+    private var gridColumns: [GridItem] {
+        if isWide {
+            return [GridItem(.adaptive(minimum: 195, maximum: 265), spacing: 14)]
+        }
+        return [
+            GridItem(.flexible(), spacing: 12),
+            GridItem(.flexible(), spacing: 12),
+        ]
+    }
 
     private func existingCount(for kind: PeerArtifactKind) -> Int {
         artifacts.filter { $0.kind == kind }.count
@@ -3435,7 +3785,7 @@ private struct WorkspaceStudioTabView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
-                LazyVGrid(columns: gridColumns, spacing: 12) {
+                LazyVGrid(columns: gridColumns, spacing: isWide ? 14 : 12) {
                     ForEach(PeerArtifactPalette.orderedKinds) { kind in
                         let accent = PeerArtifactPalette.accent(for: kind)
                         let count = existingCount(for: kind)
@@ -3511,7 +3861,9 @@ private struct WorkspaceStudioTabView: View {
                     }
                 }
             }
-            .padding(18)
+            .padding(isWide ? 28 : 18)
+            .frame(maxWidth: isWide ? 1180 : .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
     }
 }
@@ -3664,6 +4016,7 @@ private struct StudioArtifactCardHeader: View {
     let thumbnail: UIImage?
     let isLoading: Bool
     let isPlayingAudio: Bool
+    var height: CGFloat = 108
 
     private var showDistinctBadge: Bool {
         let trimmed = badge.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3735,7 +4088,7 @@ private struct StudioArtifactCardHeader: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 108)
+        .frame(height: height)
         .clipped()
     }
 }
@@ -3747,6 +4100,7 @@ private struct StudioArtifactCardSurface: View {
     let thumbnail: UIImage?
     let isLoading: Bool
     let isPlayingAudio: Bool
+    var thumbnailHeight: CGFloat = 108
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -3757,7 +4111,8 @@ private struct StudioArtifactCardSurface: View {
                 gradientColors: gradientColors,
                 thumbnail: thumbnail,
                 isLoading: isLoading,
-                isPlayingAudio: isPlayingAudio
+                isPlayingAudio: isPlayingAudio,
+                height: thumbnailHeight
             )
 
             VStack(alignment: .leading, spacing: 3) {
@@ -3790,6 +4145,7 @@ private struct StudioArtifactGridCard: View {
     let artifact: UnifiedArtifactDescriptor
     let isLoading: Bool
     let isPlayingAudio: Bool
+    var thumbnailHeight: CGFloat = 108
     let loadThumbnail: () async -> UIImage?
     let onTap: () -> Void
     let onCreateAnother: () -> Void
@@ -3817,7 +4173,8 @@ private struct StudioArtifactGridCard: View {
                 gradientColors: gradientColors,
                 thumbnail: thumbnail,
                 isLoading: isLoading,
-                isPlayingAudio: isPlayingAudio
+                isPlayingAudio: isPlayingAudio,
+                thumbnailHeight: thumbnailHeight
             )
         }
         .buttonStyle(.plain)
@@ -3869,28 +4226,63 @@ private struct StudioArtifactGridCard: View {
 private struct WorkspaceSourcesTabView: View {
     let snapshot: WorkspaceProjectSnapshot
     let isStartingEnrich: Bool
+    var availableWidth: CGFloat = 0
     let onTapImportSource: () -> Void
     let onDeleteUserSource: (String) -> Void
     let onTapEnrichWebResearch: () -> Void
 
+    private var isWide: Bool { availableWidth >= 680 }
+    private var useSideBySide: Bool {
+        availableWidth >= 960 && !snapshot.userSources.isEmpty && !snapshot.webSources.isEmpty
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                WorkspaceUserSourcesSection(
-                    sources: snapshot.userSources,
-                    onTapImportSource: onTapImportSource,
-                    onDeleteSource: onDeleteUserSource
-                )
+            if useSideBySide {
+                let userColumnWidth = min(380, max(300, floor((availableWidth - 84) * 0.36)))
+                let citationsColumnWidth = availableWidth - userColumnWidth - 84
+                HStack(alignment: .top, spacing: 24) {
+                    WorkspaceUserSourcesSection(
+                        sources: snapshot.userSources,
+                        onTapImportSource: onTapImportSource,
+                        onDeleteSource: onDeleteUserSource
+                    )
+                    .frame(width: userColumnWidth, alignment: .leading)
 
-                WorkspaceWebCitationsSection(
-                    webSources: snapshot.webSources,
-                    isEnriching: snapshot.isEnrichingResearch || isStartingEnrich,
-                    onTapEnrichWebResearch: onTapEnrichWebResearch
-                )
+                    WorkspaceWebCitationsSection(
+                        webSources: snapshot.webSources,
+                        isEnriching: snapshot.isEnrichingResearch || isStartingEnrich,
+                        useMultiColumnGrid: citationsColumnWidth >= 560,
+                        onTapEnrichWebResearch: onTapEnrichWebResearch
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 28)
+                .padding(.top, 18)
+                .padding(.bottom, 36)
+                .frame(maxWidth: 1180)
+                .frame(maxWidth: .infinity)
+            } else {
+                VStack(alignment: .leading, spacing: 18) {
+                    WorkspaceUserSourcesSection(
+                        sources: snapshot.userSources,
+                        onTapImportSource: onTapImportSource,
+                        onDeleteSource: onDeleteUserSource
+                    )
+
+                    WorkspaceWebCitationsSection(
+                        webSources: snapshot.webSources,
+                        isEnriching: snapshot.isEnrichingResearch || isStartingEnrich,
+                        useMultiColumnGrid: isWide,
+                        onTapEnrichWebResearch: onTapEnrichWebResearch
+                    )
+                }
+                .padding(.horizontal, isWide ? 28 : 16)
+                .padding(.top, isWide ? 18 : 14)
+                .padding(.bottom, 32)
+                .frame(maxWidth: isWide ? 1180 : .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 32)
         }
     }
 }
@@ -4177,9 +4569,14 @@ private struct WorkspaceUserSourceRow: View {
 private struct WorkspaceWebCitationsSection: View {
     let webSources: [GroundingSource]
     let isEnriching: Bool
+    var useMultiColumnGrid: Bool = false
     let onTapEnrichWebResearch: () -> Void
 
     @State private var copiedCitations = false
+
+    private let gridColumns = [
+        GridItem(.adaptive(minimum: 270, maximum: 460), spacing: 10),
+    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -4248,22 +4645,33 @@ private struct WorkspaceWebCitationsSection: View {
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
                         .stroke(MeekerTheme.cobalt.opacity(0.24), lineWidth: 1)
                 )
+            } else if useMultiColumnGrid {
+                LazyVGrid(columns: gridColumns, spacing: 10) {
+                    ForEach(Array(webSources.enumerated()), id: \.element.id) { idx, source in
+                        citationLinkOrRow(index: idx + 1, source: source)
+                    }
+                }
             } else {
                 VStack(spacing: 8) {
                     ForEach(Array(webSources.enumerated()), id: \.element.id) { idx, source in
-                        if let url = URL(string: source.uri.trimmingCharacters(in: .whitespacesAndNewlines)),
-                           let scheme = url.scheme?.lowercased(),
-                           scheme == "http" || scheme == "https" {
-                            Link(destination: url) {
-                                citationRow(index: idx + 1, title: source.title, host: WorkspaceFormatters.cleanHost(for: source.uri))
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            citationRow(index: idx + 1, title: source.title, host: source.uri)
-                        }
+                        citationLinkOrRow(index: idx + 1, source: source)
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func citationLinkOrRow(index: Int, source: GroundingSource) -> some View {
+        if let url = URL(string: source.uri.trimmingCharacters(in: .whitespacesAndNewlines)),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            Link(destination: url) {
+                citationRow(index: index, title: source.title, host: WorkspaceFormatters.cleanHost(for: source.uri))
+            }
+            .buttonStyle(.plain)
+        } else {
+            citationRow(index: index, title: source.title, host: source.uri)
         }
     }
 
@@ -4295,7 +4703,7 @@ private struct WorkspaceWebCitationsSection: View {
                 .foregroundStyle(.tertiary)
         }
         .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 13, style: .continuous)

@@ -110,6 +110,9 @@ struct ToggleTaskCompletionIntent: AppIntent {
         }
         guard enqueued, let updated = toggledItem, let mut = queuedMut else { return .result() }
         let completed = updated.status == .completed
+        if let appleId = updated.appleEventId, !appleId.isEmpty {
+            _ = await WidgetEventKitBridge.shared.setReminderCompleted(identifier: appleId, completed: completed)
+        }
         notifyWidgetsAndApp()
 
         do {
@@ -306,6 +309,7 @@ struct SnoozeTaskIntent: AppIntent {
 
         let mut = PendingCloudMutation(itemId: itemId, kind: .update)
         var updatedDueDate: String?
+        var linkedAppleId: String?
         let now = Date()
         let cal = Calendar.current
         let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
@@ -318,10 +322,14 @@ struct SnoozeTaskIntent: AppIntent {
                 item.updatedAt = nowISO
                 state.actionItems[idx] = item
                 updatedDueDate = item.dueDate
+                linkedAppleId = item.appleEventId
                 SharedStore.pruneDailyBriefing(in: &state, referenceDate: now)
             }
             state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             state.lastLocalMutationAtISO = nowISO
+        }
+        if let appleId = linkedAppleId, !appleId.isEmpty {
+            _ = await WidgetEventKitBridge.shared.syncLinkedReminderDueDate(identifier: appleId, rawDueDate: updatedDueDate, at: now)
         }
         notifyWidgetsAndApp()
         guard enqueued, let dueDate = updatedDueDate else { return .result() }
@@ -340,6 +348,86 @@ struct SnoozeTaskIntent: AppIntent {
         } catch {
             // Leave queued in pendingMutations for next foreground sync.
         }
+        return .result()
+    }
+}
+
+struct ToggleAppleReminderCompletionIntent: AppIntent {
+    static let title: LocalizedStringResource = "Complete Reminder"
+    static let description = IntentDescription("Check off a synced reminder directly from your Meeker widget.")
+
+    @Parameter(title: "Reminder ID")
+    var reminderId: String
+
+    init() { self.reminderId = "" }
+    init(reminderId: String) { self.reminderId = reminderId }
+
+    func perform() async throws -> some IntentResult {
+        let trimmed = reminderId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .result() }
+        let saved = await WidgetEventKitBridge.shared.setReminderCompleted(identifier: trimmed, completed: true)
+        guard saved else { return .result() }
+
+        // Keep any linked Meeker task in lockstep if one exists for this EventKit ID.
+        let initialState = SharedStore.shared.load()
+        if !initialState.isReadOnlySnapshot,
+           let linked = initialState.actionItems.first(where: {
+               $0.kind == .task && $0.status == .created && $0.appleEventId == trimmed
+           }) {
+            let accountKey = AccountSession.key(for: initialState.cloudSettings)
+            let mut = PendingCloudMutation(itemId: linked.id, kind: .complete)
+            let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
+                guard let idx = state.actionItems.firstIndex(where: { $0.id == linked.id && $0.status == .created }) else { return }
+                let nowISO = DateFormatting.isoString()
+                state.actionItems[idx].status = .completed
+                state.actionItems[idx].updatedAt = nowISO
+                state.lastLocalMutationAtISO = nowISO
+                SharedStore.pruneDailyBriefing(in: &state, removedTitle: state.actionItems[idx].title)
+                state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
+            }
+            notifyWidgetsAndApp()
+            if enqueued {
+                let res = try? await runAuthedIntentCall(
+                    expectedAccountKey: accountKey,
+                    fallbackSettings: initialState.cloudSettings
+                ) { api in
+                    try await api.completeAction(id: linked.id, completed: true)
+                }
+                if let res {
+                    SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
+                        state.pendingMutations.removeAll { $0.id == mut.id }
+                        if let serverItem = res.item, let idx = state.actionItems.firstIndex(where: { $0.id == serverItem.id }) {
+                            state.actionItems[idx] = serverItem
+                        }
+                        state.lastLocalMutationAtISO = DateFormatting.isoString()
+                    }
+                }
+            }
+            return .result()
+        }
+
+        notifyWidgetsAndApp()
+        return .result()
+    }
+}
+
+struct SnoozeAppleReminderIntent: AppIntent {
+    static let title: LocalizedStringResource = "Snooze Reminder by 1 Day"
+    static let description = IntentDescription("Defer a synced reminder to tomorrow directly from your Meeker widget.")
+
+    @Parameter(title: "Reminder ID")
+    var reminderId: String
+
+    init() { self.reminderId = "" }
+    init(reminderId: String) { self.reminderId = reminderId }
+
+    func perform() async throws -> some IntentResult {
+        let trimmed = reminderId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .result() }
+        guard await WidgetEventKitBridge.shared.snoozeReminder(identifier: trimmed, byDays: 1) != nil else {
+            return .result()
+        }
+        notifyWidgetsAndApp()
         return .result()
     }
 }
@@ -577,7 +665,11 @@ struct TodayBriefingIntent: AppIntent {
             return .result(dialog: IntentDialog(stringLiteral: lines.joined(separator: " ")))
         }
 
-        let snap = WidgetAgenda(state).snapshot(at: Date())
+        let deviceAgenda = await WidgetEventKitBridge.shared.loadDeviceAgenda(
+            preferences: state.preferences,
+            actions: state.actionItems
+        )
+        let snap = WidgetAgenda(state, deviceAgenda: deviceAgenda).snapshot(at: Date())
         var parts: [String] = [snap.dailyHeadline + "."]
         if let nextEvt = snap.nextEvent {
             let when = nextEvt.formattedScheduleLabel.map { " at \($0)" } ?? ""
@@ -660,7 +752,7 @@ struct QuickAddTaskIntent: AppIntent {
 
 struct MeekerFocusFilterIntent: SetFocusFilterIntent {
     static let title: LocalizedStringResource = "Set Meeker Focus Filter"
-    static let description = IntentDescription("Filter Meeker tasks by tag or priority and quiet non-urgent alerts when an Apple Focus is active.")
+    static let description = IntentDescription("Filter Meeker tasks by tag or priority and quiet non-urgent alerts when a Focus mode is active.")
 
     @Parameter(title: "Focus Tag", description: "Only show tasks carrying this tag (for example, work or personal).")
     var tagFilter: String?
@@ -860,7 +952,7 @@ struct ExtendFocusTimerIntent: AppIntent {
 
 struct CompleteTaskEntityIntent: AppIntent {
     static let title: LocalizedStringResource = "Complete Meeker Task"
-    static let description = IntentDescription("Mark a specific Meeker task complete from Siri or Apple Shortcuts.")
+    static let description = IntentDescription("Mark a specific Meeker task complete.")
 
     @Parameter(title: "Task")
     var task: MeekerTaskEntity

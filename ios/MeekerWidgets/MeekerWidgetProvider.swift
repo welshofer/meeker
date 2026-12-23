@@ -13,21 +13,26 @@ struct MeekerWidgetEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetSnapshot
     let filter: WidgetFilterMode
-    let tasks: [ActionItem]
+    let agendaTasks: [WidgetAgenda.Task]
+    let visibleTaskCount: Int
     let schedule: [WidgetAgenda.Event]
     let suggestionCount: Int
     let focusBadge: String?
     let showCalendarBanner: Bool
+    let primaryLockScreenDestination: URL?
 
     init(agenda: WidgetAgenda, date: Date = Date(), showCalendarBanner: Bool = true) {
         self.date = date
         snapshot = agenda.snapshot(at: date)
         filter = agenda.filter
-        tasks = Array(agenda.visibleTasks(at: date).prefix(5))
+        let visible = agenda.visibleAgendaTasks(at: date)
+        visibleTaskCount = visible.count
+        agendaTasks = Array(visible.prefix(5))
         schedule = agenda.schedule(at: date)
         suggestionCount = agenda.suggestionCount
         focusBadge = agenda.activeFocusBadge
         self.showCalendarBanner = showCalendarBanner
+        primaryLockScreenDestination = agenda.primaryLockScreenDestination(at: date)
     }
 
     static var placeholder: MeekerWidgetEntry {
@@ -68,14 +73,34 @@ struct MeekerTimelineProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (MeekerWidgetEntry) -> Void) {
-        completion(context.isPreview ? .placeholder : MeekerWidgetEntry(agenda: WidgetAgenda(SharedStore.shared.seedStarterDataIfNeeded(), focusFilter: AppleFocusFilterConfig.load())))
+        if context.isPreview {
+            completion(.placeholder)
+            return
+        }
+        let state = SharedStore.shared.seedStarterDataIfNeeded()
+        let agenda = WidgetAgenda(
+            state,
+            focusFilter: AppleFocusFilterConfig.load(),
+            deviceAgenda: DeviceAgendaStore.shared.load()
+        )
+        completion(MeekerWidgetEntry(agenda: agenda))
     }
 
     func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<MeekerWidgetEntry>) -> Void) {
         Task {
             await Self.refreshFromCloudIfAvailable()
-            let agenda = WidgetAgenda(SharedStore.shared.seedStarterDataIfNeeded(), focusFilter: AppleFocusFilterConfig.load())
+            let state = SharedStore.shared.seedStarterDataIfNeeded()
             let now = Date()
+            let deviceAgenda = await WidgetEventKitBridge.shared.loadDeviceAgenda(
+                preferences: state.preferences,
+                actions: state.actionItems,
+                referenceDate: now
+            )
+            let agenda = WidgetAgenda(
+                state,
+                focusFilter: AppleFocusFilterConfig.load(),
+                deviceAgenda: deviceAgenda
+            )
             let window = agenda.timeline(from: now, through: now.addingTimeInterval(900))
             let entries = window.dates.map {
                 MeekerWidgetEntry(agenda: agenda, date: $0)
@@ -413,24 +438,42 @@ struct MeekerConfigurableTimelineProvider: AppIntentTimelineProvider {
 
     func snapshot(for configuration: TodayWidgetConfigurationIntent, in context: Context) async -> MeekerWidgetEntry {
         if context.isPreview { return .placeholder }
+        let state = SharedStore.shared.seedStarterDataIfNeeded()
+        let deviceAgenda: DeviceAgendaSnapshot
+        if let cached = DeviceAgendaStore.shared.load() {
+            deviceAgenda = cached
+        } else {
+            deviceAgenda = await WidgetEventKitBridge.shared.loadDeviceAgenda(
+                preferences: state.preferences,
+                actions: state.actionItems
+            )
+        }
         let agenda = WidgetAgenda(
-            SharedStore.shared.seedStarterDataIfNeeded(),
+            state,
             focusFilter: AppleFocusFilterConfig.load(),
             preset: configuration.scope.preset,
-            customTag: configuration.tagFilter
+            customTag: configuration.tagFilter,
+            deviceAgenda: deviceAgenda
         )
         return MeekerWidgetEntry(agenda: agenda, showCalendarBanner: configuration.showCalendar)
     }
 
     func timeline(for configuration: TodayWidgetConfigurationIntent, in context: Context) async -> Timeline<MeekerWidgetEntry> {
         await MeekerTimelineProvider.refreshFromCloudIfAvailable()
+        let state = SharedStore.shared.seedStarterDataIfNeeded()
+        let now = Date()
+        let deviceAgenda = await WidgetEventKitBridge.shared.loadDeviceAgenda(
+            preferences: state.preferences,
+            actions: state.actionItems,
+            referenceDate: now
+        )
         let agenda = WidgetAgenda(
-            SharedStore.shared.seedStarterDataIfNeeded(),
+            state,
             focusFilter: AppleFocusFilterConfig.load(),
             preset: configuration.scope.preset,
-            customTag: configuration.tagFilter
+            customTag: configuration.tagFilter,
+            deviceAgenda: deviceAgenda
         )
-        let now = Date()
         let window = agenda.timeline(from: now, through: now.addingTimeInterval(900))
         let entries = window.dates.map {
             MeekerWidgetEntry(agenda: agenda, date: $0, showCalendarBanner: configuration.showCalendar)
@@ -448,4 +491,28 @@ enum WidgetPalette {
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
+
+    static func color(hex: String) -> Color? {
+        let cleaned = hex
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "#", with: "")
+        guard let value = UInt64(cleaned, radix: 16) else { return nil }
+        switch cleaned.count {
+        case 6:
+            return Color(
+                red: Double((value >> 16) & 0xFF) / 255.0,
+                green: Double((value >> 8) & 0xFF) / 255.0,
+                blue: Double(value & 0xFF) / 255.0
+            )
+        case 8:
+            return Color(
+                red: Double((value >> 24) & 0xFF) / 255.0,
+                green: Double((value >> 16) & 0xFF) / 255.0,
+                blue: Double((value >> 8) & 0xFF) / 255.0,
+                opacity: Double(value & 0xFF) / 255.0
+            )
+        default:
+            return nil
+        }
+    }
 }

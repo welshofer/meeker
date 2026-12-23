@@ -41,7 +41,7 @@ private struct TodayActionHubView: View {
         appearance == .dark ? Color(red: 1, green: 0.57, blue: 0.49) : Color(red: 0.67, green: 0.13, blue: 0.10)
     }
 
-    private var displayedItems: [ActionItem] { entry.tasks }
+    private var displayedItems: [WidgetAgenda.Task] { entry.agendaTasks }
 
     private var bucketDeepLink: URL {
         if family == .systemSmall, let item = displayedItems.first { return item.todayWidgetLink }
@@ -158,16 +158,17 @@ private struct TodayActionHubView: View {
 
     private func eventLink(_ event: WidgetAgenda.Event, banner: Bool) -> some View {
         let active = event.start <= entry.date && event.item.allDay != true
-        return Link(destination: event.item.todayWidgetLink) {
+        let tint = event.colorHex.flatMap(WidgetPalette.color(hex:)) ?? WidgetPalette.cobalt
+        return Link(destination: event.todayWidgetLink) {
             HStack(spacing: 9) {
                 if banner {
                     Image(systemName: "calendar")
                         .font(.caption.bold())
                         .foregroundStyle(.white)
                         .frame(width: 26, height: 26)
-                        .background(WidgetPalette.cobalt, in: RoundedRectangle(cornerRadius: 7))
+                        .background(tint, in: RoundedRectangle(cornerRadius: 7))
                 } else {
-                    Capsule().fill(active ? positive : WidgetPalette.cobalt)
+                    Capsule().fill(active ? positive : tint)
                         .frame(width: 4, height: 36).widgetAccentable()
                 }
                 VStack(alignment: .leading, spacing: 1) {
@@ -203,7 +204,7 @@ private struct TodayActionHubView: View {
                 }
                 .privacySensitive()
                 Spacer(minLength: 0)
-                Button(intent: ToggleTaskCompletionIntent(itemId: first.id)) {
+                completeButton(for: first) {
                     Label("Complete", systemImage: "checkmark.circle")
                         .font(.caption2.weight(.semibold))
                         .lineLimit(1).minimumScaleFactor(0.8)
@@ -211,7 +212,6 @@ private struct TodayActionHubView: View {
                         .background(WidgetPalette.sage.opacity(0.15), in: Capsule())
                         .foregroundStyle(positive)
                 }
-                .buttonStyle(.plain)
                 .accessibilityLabel("Complete \(first.title)")
                 .privacySensitive()
             } else {
@@ -305,16 +305,19 @@ private struct TodayActionHubView: View {
     }
 
     private var progress: some View {
-        let count = entry.snapshot.openTasksCount
+        let count = entry.filter == .today ? entry.visibleTaskCount : entry.snapshot.openTasksCount
         let done = entry.snapshot.completedTodayCount
         let overdue = entry.snapshot.overdueTasksCount
+        let countLabel = (entry.filter == .today && entry.visibleTaskCount != entry.snapshot.openTasksCount)
+            ? "\(count) today"
+            : "\(count) open"
         return VStack(spacing: 4) {
             if count + done > 0 {
                 ProgressView(value: Double(done), total: Double(count + done))
                     .tint(count == 0 ? positive : ink)
             }
             HStack {
-                Text("\(count) open · \(done) done").foregroundStyle(detail)
+                Text("\(countLabel) · \(done) done").foregroundStyle(detail)
                 Spacer(minLength: 2)
                 if overdue > 0 {
                     Label("\(overdue) overdue", systemImage: "exclamationmark.circle.fill")
@@ -327,6 +330,34 @@ private struct TodayActionHubView: View {
         .privacySensitive()
     }
 
+    @ViewBuilder
+    private func completeButton<LabelView: View>(
+        for item: WidgetAgenda.Task,
+        @ViewBuilder label: () -> LabelView
+    ) -> some View {
+        if item.isNativeApple, let reminderId = item.appleReminderId {
+            Button(intent: ToggleAppleReminderCompletionIntent(reminderId: reminderId), label: label)
+                .buttonStyle(.plain)
+        } else {
+            Button(intent: ToggleTaskCompletionIntent(itemId: item.id), label: label)
+                .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private func snoozeButton<LabelView: View>(
+        for item: WidgetAgenda.Task,
+        @ViewBuilder label: () -> LabelView
+    ) -> some View {
+        if item.isNativeApple, let reminderId = item.appleReminderId {
+            Button(intent: SnoozeAppleReminderIntent(reminderId: reminderId), label: label)
+                .buttonStyle(.plain)
+        } else {
+            Button(intent: SnoozeTaskIntent(itemId: item.id), label: label)
+                .buttonStyle(.plain)
+        }
+    }
+
     private func tasks(limit: Int, compact: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: compact ? 5 : 6) {
             ForEach(displayedItems.prefix(limit)) { item in
@@ -336,14 +367,14 @@ private struct TodayActionHubView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func taskTitle(_ item: ActionItem, small: Bool = false) -> some View {
+    private func taskTitle(_ item: WidgetAgenda.Task, small: Bool = false) -> some View {
         HStack(spacing: 4) {
-            if item.effectivePriority == .urgent {
+            if item.priority == .urgent {
                 Image(systemName: "flame.fill").font(.caption2).foregroundStyle(warning)
-            } else if item.effectivePriority == .high {
+            } else if item.priority == .high {
                 Image(systemName: "exclamationmark").font(.caption2.bold()).foregroundStyle(ink)
             }
-            if item.pinned == true && (!small || typeSize <= .large) {
+            if item.pinned && (!small || typeSize <= .large) {
                 Image(systemName: "pin.fill").font(.caption2).foregroundStyle(ink)
             }
             Text(item.title)
@@ -365,16 +396,16 @@ private struct TodayActionHubView: View {
         .accessibilityLabel(due.overdue ? "Overdue, \(due.text)" : "Due \(due.text)")
     }
 
-    private func interactiveRow(_ item: ActionItem, compact: Bool) -> some View {
+    private func interactiveRow(_ item: WidgetAgenda.Task, compact: Bool) -> some View {
         let due = WidgetTiming.deadline(item.dueDate, at: entry.date)
+        let circleTint = item.listColorHex.flatMap(WidgetPalette.color(hex:)) ?? (due?.overdue == true ? warning : ink)
         return HStack(spacing: 6) {
-            Button(intent: ToggleTaskCompletionIntent(itemId: item.id)) {
+            completeButton(for: item) {
                 Image(systemName: "circle")
                     .font(.body)
                     .frame(width: 26, height: 30)
-                    .foregroundStyle(due?.overdue == true ? warning : ink)
+                    .foregroundStyle(circleTint)
             }
-            .buttonStyle(.plain)
             .accessibilityLabel("Complete \(item.title)")
 
             Link(destination: item.todayWidgetLink) {
@@ -386,8 +417,13 @@ private struct TodayActionHubView: View {
                             if item.recurrence != nil {
                                 Image(systemName: "repeat").font(.caption2).foregroundStyle(positive)
                             }
-                            if let tag = item.tags?.first, !tag.isEmpty {
+                            if let tag = item.tags.first, !tag.isEmpty {
                                 Text("#\(tag)").font(.caption2).foregroundStyle(detail).lineLimit(1)
+                            } else if let listName = item.listName, !listName.isEmpty {
+                                Text(due == nil ? listName : "· \(listName)")
+                                    .font(.caption2)
+                                    .foregroundStyle(detail)
+                                    .lineLimit(1)
                             }
                         }
                     }
@@ -397,22 +433,23 @@ private struct TodayActionHubView: View {
             .buttonStyle(.plain)
 
             if !compact {
-                Button(intent: SnoozeTaskIntent(itemId: item.id)) {
+                snoozeButton(for: item) {
                     Image(systemName: "clock.arrow.circlepath")
                         .foregroundStyle(detail)
                         .frame(width: 28, height: 28)
                         .background(Color.primary.opacity(0.06), in: Circle())
                 }
-                .buttonStyle(.plain)
                 .accessibilityLabel("Snooze \(item.title) by 1 day")
-                Button(intent: TogglePinActionIntent(itemId: item.id)) {
-                    Image(systemName: item.pinned == true ? "pin.fill" : "pin")
-                        .foregroundStyle(item.pinned == true ? ink : detail)
-                        .frame(width: 28, height: 28)
-                        .background(Color.primary.opacity(0.06), in: Circle())
+                if item.canPin {
+                    Button(intent: TogglePinActionIntent(itemId: item.id)) {
+                        Image(systemName: item.pinned ? "pin.fill" : "pin")
+                            .foregroundStyle(item.pinned ? ink : detail)
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.06), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.pinned ? "Unpin \(item.title)" : "Pin \(item.title)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.pinned == true ? "Unpin \(item.title)" : "Pin \(item.title)")
             }
         }
         .font(.caption.weight(.semibold))

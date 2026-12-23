@@ -243,6 +243,20 @@ final class EventKitBridge: @unchecked Sendable {
         }
     }
 
+    /// Snapshots Apple Calendar occurrences across `[yesterday .. +7 days]` for the
+    /// device-local widget cache without ever prompting for Calendar permission.
+    func fetchCalendarSnapshotsForWidgets(referenceDate: Date = Date()) async -> [DeviceCalendarEventSnapshot] {
+        guard Self.hasCalendarAuthorization, !Task.isCancelled else { return [] }
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: referenceDate)
+        let start = cal.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
+        let end = cal.date(byAdding: .day, value: 8, to: todayStart)
+            ?? todayStart.addingTimeInterval(8 * 86_400)
+        let events = await calendarEvents(in: DateInterval(start: start, end: end))
+        return events.compactMap(DeviceCalendarEventSnapshot.init(agendaEvent:))
+            .sorted { $0.start < $1.start }
+    }
+
     /// Deterministic local Apple Calendar conflict detector (off-MainActor).
     func detectLocalConflict(startISO: String?, endISO: String?, allDay: Bool?) async -> String? {
         guard allDay != true,
@@ -479,6 +493,37 @@ final class EventKitBridge: @unchecked Sendable {
                     }
                 }
                 continuation.resume(returning: completed)
+            }
+        }
+    }
+
+    /// Reads reminders completed today across all lists so widgets can reflect accurate
+    /// completed-today counts without ever prompting for Reminders permission.
+    func fetchCompletedRemindersToday(referenceDate: Date = Date()) async -> [DeviceCompletedReminder] {
+        guard Self.hasRemindersAuthorization else { return [] }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let store = self.storeOnQueue()
+                let calendars = store.calendars(for: .reminder)
+                let cal = Calendar.current
+                let dayStart = cal.startOfDay(for: referenceDate)
+                let dayEnd = cal.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400)
+                let predicate = store.predicateForCompletedReminders(
+                    withCompletionDateStarting: dayStart,
+                    ending: dayEnd,
+                    calendars: calendars.isEmpty ? nil : calendars
+                )
+                store.fetchReminders(matching: predicate) { ekReminders in
+                    nonisolated(unsafe) let transferred = ekReminders
+                    self.queue.async {
+                        let records = (transferred ?? []).compactMap { reminder -> DeviceCompletedReminder? in
+                            guard reminder.isCompleted else { return nil }
+                            let doneAt = reminder.completionDate ?? reminder.lastModifiedDate ?? referenceDate
+                            return DeviceCompletedReminder(id: reminder.calendarItemIdentifier, completionDate: doneAt)
+                        }.sorted { $0.id < $1.id }
+                        continuation.resume(returning: records)
+                    }
+                }
             }
         }
     }

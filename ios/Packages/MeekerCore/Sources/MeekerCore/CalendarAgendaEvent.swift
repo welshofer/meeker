@@ -5,6 +5,8 @@ public struct CalendarAgendaEvent: Identifiable, Hashable, Sendable {
     public private(set) var item: ActionItem
     public var id: String { item.id }
     public var isNative: Bool { eventIdentifier != nil }
+    public var nativeEventIdentifier: String? { eventIdentifier }
+    public var nativeOccurrenceDate: Date? { occurrenceDate }
     public let calendarName: String?
     public let colorHex: String?
     public let location: String?

@@ -124,9 +124,15 @@ struct ProjectConversationView: View {
     let userSources: [UserSourceAttachment]
     let webSources: [GroundingSource]
     let startWithVoice: Bool
+    var isSidePane: Bool = false
+    var autoFocus: Bool = true
+    var focusTrigger: Int = 0
+    var voiceTrigger: Int = 0
     let onAttach: () -> Void
     let onNavigate: (ProjectWorkspaceTab) -> Void
     let onCreate: (PeerArtifactKind, String) -> Void
+    var onCloseSidePane: (() -> Void)? = nil
+    var onFocusChanged: ((Bool) -> Void)? = nil
 
     @State private var editing: ProjectDeckDraft?
     @State private var speech = SpeechCaptureEngine()
@@ -138,15 +144,40 @@ struct ProjectConversationView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Button { onNavigate(.sources) } label: {
-                VStack(spacing: 4) {
-                    Text(title).font(.headline).lineLimit(2)
-                    Text(scope).font(.subheadline).foregroundStyle(.secondary)
+            if isSidePane {
+                HStack(spacing: 8) {
+                    Image(systemName: "bubble.left.and.text.bubble.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(MeekerTheme.amber)
+                        .accessibilityHidden(true)
+                    Text("Project chat")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer(minLength: 4)
+                    if let onCloseSidePane {
+                        Button(action: onCloseSidePane) {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28)
+                                .background(Color.primary.opacity(0.06), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Hide project chat")
+                    }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(12)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            } else {
+                Button { onNavigate(.sources) } label: {
+                    VStack(spacing: 4) {
+                        Text(title).font(.headline).lineLimit(2)
+                        Text(scope).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(12)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {
@@ -158,8 +189,9 @@ struct ProjectConversationView: View {
                             exchange(turn).id(turn.id)
                         }
                     }
-                    .padding(18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(isSidePane ? 16 : 18)
+                    .frame(maxWidth: isSidePane ? .infinity : 760, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: session.turns.count, initial: true) {
@@ -169,6 +201,8 @@ struct ProjectConversationView: View {
                 }
             }
             composer
+                .frame(maxWidth: isSidePane ? .infinity : 760)
+                .frame(maxWidth: .infinity)
         }
         .sheet(item: $editing) { draft in
             ProjectDeckEditor(title: title, draft: draft) { approved in
@@ -179,19 +213,30 @@ struct ProjectConversationView: View {
                 }) else { return }
                 submit(approved, for: turn.id)
             }
+            .macSpaciousSheetSizing()
         }
         .onAppear {
             active = true
             guard !started else { return }
             started = true
             if startWithVoice { beginDictation() }
-            else { focused = true }
+            else if autoFocus { focused = true }
+        }
+        .onChange(of: focusTrigger) { _, _ in
+            focused = true
+        }
+        .onChange(of: voiceTrigger) { _, _ in
+            beginDictation()
+        }
+        .onChange(of: focused) { _, isFocused in
+            onFocusChanged?(isFocused)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { stopDictation() }
         }
         .onDisappear {
             active = false
+            onFocusChanged?(false)
             stopDictation()
         }
     }
@@ -333,6 +378,7 @@ struct ProjectConversationView: View {
                     Button(action: send) {
                         Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 44, height: 46)
                     }
+                    .keyboardShortcut(.return, modifiers: .command)
                     .accessibilityLabel("Send")
                 }
             }

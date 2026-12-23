@@ -64,7 +64,11 @@ private struct LockScreenWidgetView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .privacySensitive()
-                } else if let task = entry.tasks.first ?? entry.snapshot.topTasks.first {
+                } else if let task = entry.agendaTasks.first {
+                    Text(task.title).privacySensitive()
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                } else if let task = entry.snapshot.topTasks.first {
                     Text(task.title).privacySensitive()
                         .font(.caption.weight(.semibold))
                         .lineLimit(2)
@@ -75,7 +79,7 @@ private struct LockScreenWidgetView: View {
             }
             .accessibilityElement(children: .combine)
             .privacySensitive()
-            .widgetURL((entry.schedule.first?.item ?? entry.tasks.first ?? entry.snapshot.topTasks.first)?.todayWidgetLink ?? URL(string: "meeker://capture?autostart=true"))
+            .widgetURL(entry.primaryLockScreenDestination ?? URL(string: "meeker://capture?autostart=true"))
 
         default:
             if entry.snapshot.overdueTasksCount > 0 {
@@ -87,7 +91,7 @@ private struct LockScreenWidgetView: View {
                 Label("\(event.item.title) · \(entry.snapshot.openTasksCount) tasks", systemImage: "sparkles")
                     .accessibilityLabel("Next event: \(event.item.title), \(entry.snapshot.openTasksCount) open tasks")
                     .privacySensitive()
-                    .widgetURL(event.item.todayWidgetLink)
+                    .widgetURL(event.todayWidgetLink)
             } else {
                 Label("Meeker · Tap to speak", systemImage: "mic.fill")
                     .accessibilityLabel("Start Meeker voice capture")

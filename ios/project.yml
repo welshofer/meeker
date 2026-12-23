@@ -28,7 +28,7 @@ settings:
     MEEKER_APP_GROUP_ID: "group.com.meeker.shared"
     "MEEKER_APP_GROUP_ID[sdk=macosx*]": "$(DEVELOPMENT_TEAM).group.com.meeker.shared"
     MARKETING_VERSION: "2.9.1"
-    CURRENT_PROJECT_VERSION: "38"
+    CURRENT_PROJECT_VERSION: "43"
 
 targets:
   Meeker:
@@ -152,6 +152,8 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         MEEKER_APP_GROUP_ID: $(MEEKER_APP_GROUP_ID)
+        NSCalendarsFullAccessUsageDescription: Meeker shows your calendar in Today and Widgets so your Home Screen stays in sync with your schedule.
+        NSRemindersFullAccessUsageDescription: Meeker reads and writes your Apple Reminders lists and syncs checkmarks across Meeker and Widgets.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:

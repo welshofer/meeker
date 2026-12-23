@@ -126,6 +126,53 @@ struct WorkspaceStyle: ViewModifier {
     }
 }
 
+enum MeekerPlatform {
+    /// True when this iOS/iPadOS binary runs natively on macOS ("Designed for iPad" or Mac Catalyst).
+    static let isMac: Bool = {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--simulate-mac") {
+            return true
+        }
+        #endif
+        return ProcessInfo.processInfo.isiOSAppOnMac || ProcessInfo.processInfo.isMacCatalystApp
+    }()
+}
+
+extension View {
+    /// Presents a Project workspace filling the full parent window on macOS,
+    /// and a page-sized sheet on iPadOS / standard modal sheet on iPhone.
+    @ViewBuilder
+    func projectWorkspacePresentation<Item: Identifiable, Content: View>(
+        item: Binding<Item?>,
+        onDismiss: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping (Item) -> Content
+    ) -> some View {
+        if MeekerPlatform.isMac {
+            fullScreenCover(item: item, onDismiss: onDismiss) { value in
+                content(value)
+                    .modifier(WorkspaceStyle())
+            }
+        } else {
+            sheet(item: item, onDismiss: onDismiss) { value in
+                content(value)
+                    .modifier(WorkspaceStyle())
+                    .presentationSizing(.page)
+            }
+        }
+    }
+
+    /// Gives secondary modal sheets launched from a Project generous page sizing on macOS
+    /// instead of tiny default form-sheet bounds.
+    @ViewBuilder
+    func macSpaciousSheetSizing() -> some View {
+        if MeekerPlatform.isMac {
+            presentationSizing(.page)
+        } else {
+            self
+        }
+    }
+}
+
 /// Render adjacent controls together, keeping their shapes separate at rest.
 struct ComposerControls: ViewModifier {
     func body(content: Content) -> some View {

@@ -22,6 +22,10 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>MEEKER_APP_GROUP_ID</key>
 	<string>$(MEEKER_APP_GROUP_ID)</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Meeker shows your calendar in Today and Widgets so your Home Screen stays in sync with your schedule.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Meeker reads and writes your Apple Reminders lists and syncs checkmarks across Meeker and Widgets.</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>

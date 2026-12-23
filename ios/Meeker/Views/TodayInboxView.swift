@@ -339,6 +339,50 @@ struct TodayInboxView: View {
     }
 
     private func navigate(_ link: String) {
+        if link.hasPrefix("apple-reminder:") {
+            let id = String(link.dropFirst("apple-reminder:".count))
+            path = [.reminders]
+            resetFilters()
+            if let found = model.appleReminders.first(where: { $0.id == id }) {
+                editingApple = found
+            } else {
+                Task {
+                    await model.refreshAppleReminders(promptIfNeeded: false, force: true)
+                    if let found = model.appleReminders.first(where: { $0.id == id }) {
+                        editingApple = found
+                    }
+                }
+            }
+            return
+        }
+        if link.hasPrefix("apple-event:") {
+            let payload = String(link.dropFirst("apple-event:".count))
+            let parts = payload.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+            let eventId = String(parts.first ?? "")
+            let targetDate: Date = parts.count > 1
+                ? (TimeInterval(parts[1]).map { Date(timeIntervalSince1970: $0) } ?? today)
+                : today
+            let dayStart = Calendar.current.startOfDay(for: targetDate)
+            scheduleDay = dayStart
+            showAllDates = false
+            scheduleSearch = ""
+            path = [.schedule]
+            if !eventId.isEmpty, model.preferences.syncAppleCalendar, EventKitBridge.hasCalendarAuthorization {
+                let interval = Calendar.current.dateInterval(of: .day, for: dayStart)
+                    ?? DateInterval(start: dayStart, duration: 86_400)
+                Task {
+                    let events = await EventKitBridge.shared.calendarEvents(in: interval)
+                    let candidates = events.filter { $0.nativeEventIdentifier == eventId }
+                    if let match = candidates.min(by: {
+                        abs(($0.start ?? .distantPast).timeIntervalSince(targetDate))
+                            < abs(($1.start ?? .distantPast).timeIntervalSince(targetDate))
+                    }) {
+                        selectedEvent = match
+                    }
+                }
+            }
+            return
+        }
         if link.hasPrefix("item:") {
             let id = String(link.dropFirst(5))
             guard let item = model.actionItems.first(where: { $0.id == id && $0.status != .dismissed }) else {
@@ -1862,6 +1906,7 @@ private enum ProjectScope: String, CaseIterable {
 
 struct ProjectsView: View {
     @Bindable var model: MeekerAppModel
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var query = ""
     @State private var scope = ProjectScope.all
     @State private var adding = false
@@ -1895,19 +1940,24 @@ struct ProjectsView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    PlanHeading("Projects") { adding = true }
-                    SearchBox(query: $query, hint: "Search projects")
-                    library
+            GeometryReader { proxy in
+                let layout = ProjectsLibraryLayout(
+                    containerWidth: Double(proxy.size.width),
+                    isAccessibilitySize: typeSize.isAccessibilitySize
+                )
+                ScrollView {
+                    VStack(alignment: .leading, spacing: layout.usesWideHeader ? 22 : 18) {
+                        library(layout: layout)
+                    }
+                    .padding(.horizontal, layout.horizontalPadding)
+                    .padding(.top, layout.usesWideHeader ? 16 : 10)
+                    .padding(.bottom, 32)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 28)
-                .frame(maxWidth: 780)
-                .frame(maxWidth: .infinity)
+                .scrollDismissesKeyboard(.interactively)
+                .background(MeekerTheme.groupedBackground)
+                .refreshable { await model.checkCloudHealthAndSync(forceIfInFlight: true) }
             }
-            .scrollDismissesKeyboard(.interactively)
-            .background(MeekerTheme.groupedBackground)
-            .refreshable { await model.checkCloudHealthAndSync(forceIfInFlight: true) }
             .toolbar(.hidden, for: .navigationBar)
         }
         .sheet(isPresented: $adding, onDismiss: {
@@ -1919,7 +1969,7 @@ struct ProjectsView: View {
         .sheet(isPresented: $importing, onDismiss: openPendingProject) {
             ImportSourceSheet(model: model, onImportedNewItem: { pendingProject = $0 })
         }
-        .sheet(item: $workspace) { request in
+        .projectWorkspacePresentation(item: $workspace) { request in
             ResearchReportSheet(item: request.item, initialLaunch: request.launch) { depth in
                 await model.rerunResearch(request.item, depth: depth)
             }.environment(model)
@@ -1948,33 +1998,104 @@ struct ProjectsView: View {
     }
 
     @ViewBuilder
-    private var library: some View {
+    private func scopeFilterMenu(wide: Bool) -> some View {
+        Menu {
+            Picker("Show", selection: $scope) {
+                ForEach(ProjectScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+        } label: {
+            if wide {
+                HStack(spacing: 6) {
+                    Image(systemName: "slider.horizontal.3")
+                    if scope != .all {
+                        Text(scope.rawValue).lineLimit(1)
+                    }
+                }
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, scope == .all ? 11 : 12)
+                .frame(height: 40)
+                .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                Image(systemName: "slider.horizontal.3").font(.title3).frame(width: 40, height: 44)
+            }
+        }
+        .tint(scope == .all ? .primary : MeekerTheme.amber)
+        .accessibilityLabel("Filter projects")
+    }
+
+    @ViewBuilder
+    private func libraryActionsMenu(visible: [ActionItem], wide: Bool) -> some View {
+        Menu {
+            Button("Import a source", systemImage: "square.and.arrow.down") { importing = true }
+            Button("Export projects as Markdown", systemImage: "square.and.arrow.up") { exportLibrary(visible) }
+                .disabled(visible.isEmpty)
+        } label: {
+            if wide {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 40, height: 40)
+                    .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                Image(systemName: "ellipsis").font(.title3).frame(width: 40, height: 44)
+            }
+        }
+        .tint(.primary)
+        .accessibilityLabel("Import and export")
+    }
+
+    @ViewBuilder
+    private func library(layout: ProjectsLibraryLayout) -> some View {
         let candidates = projects.filter(includes)
         let visible = ActionSyncMerger.filterActions(candidates, query: query)
         let showFeaturedRecent = query.isEmpty && scope == .all && !visible.isEmpty
         let featuredProject = showFeaturedRecent ? visible.first : nil
         let gridProjects = showFeaturedRecent ? Array(visible.dropFirst()) : visible
-        let gridColumns = [GridItem(.adaptive(minimum: 158, maximum: 240), spacing: 12)]
+        let gridColumns = Array(
+            repeating: GridItem(.flexible(), spacing: layout.cardSpacing, alignment: .top),
+            count: layout.columnCount
+        )
 
-        HStack {
-            Text(scope == .all ? (query.isEmpty ? "Recent" : "Projects") : scope.rawValue)
-                .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Spacer()
-            Menu {
-                Picker("Show", selection: $scope) {
-                    ForEach(ProjectScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        if layout.usesWideHeader {
+            HStack(spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Projects")
+                        .font(.largeTitle.bold())
+                        .accessibilityAddTraits(.isHeader)
+                    if !projects.isEmpty {
+                        Text("\(projects.count)")
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                 }
-            } label: {
-                Image(systemName: "slider.horizontal.3").font(.title3).frame(width: 40, height: 44)
-            }.tint(scope == .all ? .primary : MeekerTheme.amber).accessibilityLabel("Filter projects")
-            Menu {
-                Button("Import a source", systemImage: "square.and.arrow.down") { importing = true }
-                Button("Export projects as Markdown", systemImage: "square.and.arrow.up") { exportLibrary(visible) }
-                    .disabled(visible.isEmpty)
-            } label: {
-                Image(systemName: "ellipsis").font(.title3).frame(width: 40, height: 44)
-            }.tint(.primary).accessibilityLabel("Import and export")
+                Spacer(minLength: 12)
+                SearchBox(query: $query, hint: "Search projects")
+                    .frame(width: layout.searchFieldWidth)
+                scopeFilterMenu(wide: true)
+                libraryActionsMenu(visible: visible, wide: true)
+                Button { adding = true } label: {
+                    Label("New project", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 13)
+                        .frame(height: 40)
+                        .background(MeekerTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(MeekerTheme.onAccent)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New project")
+            }
+        } else {
+            PlanHeading("Projects") { adding = true }
+            SearchBox(query: $query, hint: "Search projects")
+            HStack {
+                Text(scope == .all ? (query.isEmpty ? "Recent" : "Projects") : scope.rawValue)
+                    .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                scopeFilterMenu(wide: false)
+                libraryActionsMenu(visible: visible, wide: false)
+            }
         }
+
         if visible.isEmpty {
             if query.isEmpty && scope == .all {
                 ContentUnavailableView {
@@ -1985,30 +2106,38 @@ struct ProjectsView: View {
                     Button("New project") { adding = true }.buttonStyle(.borderedProminent)
                     Button("Import a source") { importing = true }
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.top, layout.usesWideHeader ? 48 : 16)
             } else {
                 Button("No matches. Clear filters") { query = ""; scope = .all }
             }
         } else {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: layout.usesWideHeader ? 24 : 18) {
                 if let featuredProject {
-                    featuredProjectCard(featuredProject)
+                    if layout.usesWideHeader {
+                        Text("Recent")
+                            .font(.title3.bold())
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    featuredProjectCard(featuredProject, layout: layout)
                 }
                 if !gridProjects.isEmpty {
-                    if showFeaturedRecent {
+                    if showFeaturedRecent || (layout.usesWideHeader && (scope != .all || !query.isEmpty)) {
                         HStack {
-                            Text("All projects")
-                                .font(.title2.bold())
+                            Text(showFeaturedRecent ? "All projects" : (scope == .all ? "Matching projects" : scope.rawValue))
+                                .font(layout.usesWideHeader ? .title3.bold() : .title2.bold())
                                 .accessibilityAddTraits(.isHeader)
                             Spacer()
                             Text("\(gridProjects.count)")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.secondary)
+                                .monospacedDigit()
                         }
                         .padding(.top, 2)
                     }
-                    LazyVGrid(columns: gridColumns, spacing: 12) {
+                    LazyVGrid(columns: gridColumns, spacing: layout.cardSpacing) {
                         ForEach(gridProjects) { item in
-                            projectThumbnailCard(item)
+                            projectThumbnailCard(item, layout: layout)
                         }
                     }
                 }
@@ -2070,7 +2199,19 @@ struct ProjectsView: View {
         return sourceCount > 0 ? "\(src) · \(art)" : art
     }
 
-    private func featuredProjectCard(_ item: ActionItem) -> some View {
+    private func projectSummaryExcerpt(for item: ActionItem) -> String? {
+        let raw = model.whitePaperReport(for: item)?.abstract
+            ?? item.condensedAnswer
+            ?? (item.notes.isEmpty ? nil : item.notes)
+        guard let raw else { return nil }
+        let cleaned = MathMLRenderer.prettyPlainText(for: raw)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.caseInsensitiveCompare(item.title) != .orderedSame else { return nil }
+        return cleaned
+    }
+
+    private func featuredProjectCard(_ item: ActionItem, layout: ProjectsLibraryLayout) -> some View {
         let files = model.unifiedArtifacts(for: item)
         let cover = files.first { $0.thumbnailAssetId?.isEmpty == false }
         let gradient = projectGradientColors(for: item, files: files)
@@ -2078,72 +2219,181 @@ struct ProjectsView: View {
         let job = model.activeResearchJobBanner(for: item)
         let uniqueKinds = Array(NSOrderedSet(array: files.map(\.kind.rawValue)).compactMap { raw in
             files.first(where: { $0.kind.rawValue == raw as? String })?.kind
-        }.prefix(4))
+        }.prefix(5))
+        let summary = projectSummaryExcerpt(for: item)
 
-        return VStack(alignment: .leading, spacing: 0) {
-            Button { workspace = ProjectRequest(item: item) } label: {
-                ProjectCover(
-                    model: model,
-                    file: cover ?? files.first,
-                    gradientColors: gradient,
-                    height: 172,
-                    artifactCount: files.count,
-                    isRunning: job != nil,
-                    runningProgress: job?.progress,
-                    formatKinds: uniqueKinds
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityHidden(true)
+        return Group {
+            if layout.usesHorizontalHero {
+                HStack(spacing: 0) {
+                    Button { workspace = ProjectRequest(item: item) } label: {
+                        ProjectCover(
+                            model: model,
+                            file: cover ?? files.first,
+                            gradientColors: gradient,
+                            width: layout.heroCoverWidth,
+                            height: layout.heroCoverHeight,
+                            artifactCount: files.count,
+                            isRunning: job != nil,
+                            runningProgress: job?.progress,
+                            formatKinds: Array(uniqueKinds.prefix(4))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHidden(true)
 
-            HStack(alignment: .center, spacing: 12) {
-                Button { workspace = ProjectRequest(item: item) } label: {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(MathMLRenderer.prettyPlainText(for: item.title))
-                            .font(.title3.bold())
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        if let job {
-                            Text(job.stage)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            if let progress = job.progress {
-                                ProgressView(value: Double(progress), total: 100)
-                                    .tint(MeekerTheme.amber)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top, spacing: 12) {
+                            Button { workspace = ProjectRequest(item: item) } label: {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(MathMLRenderer.prettyPlainText(for: item.title))
+                                        .font(.title2.bold())
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+
+                                    if let summary {
+                                        Text(summary)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(3)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
-                        } else if item.status == .failed {
-                            Label("Needs attention", systemImage: "exclamationmark.circle")
-                                .font(.subheadline)
-                                .foregroundStyle(.orange)
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(item.title)
+
+                            if exporting == item.id {
+                                ProgressView()
+                            } else {
+                                Menu { projectMenu(item) } label: {
+                                    Image(systemName: "ellipsis")
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 34, height: 34)
+                                        .background(.primary.opacity(0.05), in: Circle())
+                                }
+                                .accessibilityLabel("Actions for \(item.title)")
+                            }
+                        }
+
+                        Spacer(minLength: 6)
+
+                        if let job {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(job.stage)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(MeekerTheme.amber)
+                                    .lineLimit(1)
+                                if let progress = job.progress {
+                                    ProgressView(value: Double(progress), total: 100)
+                                        .tint(MeekerTheme.amber)
+                                }
+                            }
                         } else {
-                            Text(projectMetadataSummary(sourceCount: sourceCount, artifactCount: files.count))
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            HStack(spacing: 10) {
+                                if item.status == .failed {
+                                    Label("Needs attention", systemImage: "exclamationmark.circle")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                } else {
+                                    Text(projectMetadataSummary(sourceCount: sourceCount, artifactCount: files.count))
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                if !uniqueKinds.isEmpty, (layout.innerWidth - layout.heroCoverWidth) >= 480 {
+                                    HStack(spacing: 6) {
+                                        ForEach(uniqueKinds.prefix(4)) { kind in
+                                            Label(kind.shortLabel, systemImage: kind.iconName)
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 4)
+                                                .background(.primary.opacity(0.055), in: Capsule())
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .frame(height: layout.heroCoverHeight, alignment: .topLeading)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.title)
-
-                if exporting == item.id {
-                    ProgressView()
-                } else {
-                    Menu { projectMenu(item) } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 36, height: 40)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    Button { workspace = ProjectRequest(item: item) } label: {
+                        ProjectCover(
+                            model: model,
+                            file: cover ?? files.first,
+                            gradientColors: gradient,
+                            height: layout.heroCoverHeight,
+                            artifactCount: files.count,
+                            isRunning: job != nil,
+                            runningProgress: job?.progress,
+                            formatKinds: Array(uniqueKinds.prefix(4))
+                        )
                     }
-                    .accessibilityLabel("Actions for \(item.title)")
+                    .buttonStyle(.plain)
+                    .accessibilityHidden(true)
+
+                    HStack(alignment: .center, spacing: 12) {
+                        Button { workspace = ProjectRequest(item: item) } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(MathMLRenderer.prettyPlainText(for: item.title))
+                                    .font(.title3.bold())
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                if let job {
+                                    Text(job.stage)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    if let progress = job.progress {
+                                        ProgressView(value: Double(progress), total: 100)
+                                            .tint(MeekerTheme.amber)
+                                    }
+                                } else if item.status == .failed {
+                                    Label("Needs attention", systemImage: "exclamationmark.circle")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.orange)
+                                } else {
+                                    Text(projectMetadataSummary(sourceCount: sourceCount, artifactCount: files.count))
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(item.title)
+
+                        if exporting == item.id {
+                            ProgressView()
+                        } else {
+                            Menu { projectMenu(item) } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 36, height: 40)
+                            }
+                            .accessibilityLabel("Actions for \(item.title)")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
         }
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
@@ -2154,7 +2404,7 @@ struct ProjectsView: View {
         .contextMenu { projectMenu(item) }
     }
 
-    private func projectThumbnailCard(_ item: ActionItem) -> some View {
+    private func projectThumbnailCard(_ item: ActionItem, layout: ProjectsLibraryLayout) -> some View {
         let files = model.unifiedArtifacts(for: item)
         let cover = files.first { $0.thumbnailAssetId?.isEmpty == false }
         let gradient = projectGradientColors(for: item, files: files)
@@ -2171,13 +2421,13 @@ struct ProjectsView: View {
                         model: model,
                         file: cover ?? files.first,
                         gradientColors: gradient,
-                        height: 112,
+                        height: layout.thumbnailHeight,
                         artifactCount: files.count,
                         isRunning: job != nil,
                         runningProgress: job?.progress,
                         formatKinds: uniqueKinds
                     )
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text(MathMLRenderer.prettyPlainText(for: item.title))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
@@ -2208,15 +2458,16 @@ struct ProjectsView: View {
                                 .lineLimit(1)
                         }
                     }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 72, alignment: .topLeading)
+                    .padding(.horizontal, layout.usesWideHeader ? 13 : 11)
+                    .padding(.vertical, layout.usesWideHeader ? 12 : 10)
+                    .frame(minHeight: layout.usesWideHeader ? 78 : 72, alignment: .topLeading)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(item.title)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(MeekerTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -2280,6 +2531,7 @@ private struct ProjectCover: View {
     let model: MeekerAppModel
     let file: UnifiedArtifactDescriptor?
     let gradientColors: [Color]
+    var width: CGFloat? = nil
     let height: CGFloat
     let artifactCount: Int
     let isRunning: Bool
@@ -2299,7 +2551,13 @@ private struct ProjectCover: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: height)
+                    .frame(
+                        minWidth: width,
+                        idealWidth: width,
+                        maxWidth: width ?? .infinity,
+                        minHeight: height,
+                        maxHeight: height
+                    )
                     .clipped()
                 LinearGradient(
                     colors: [.black.opacity(0.28), .clear, .black.opacity(0.42)],
@@ -2355,8 +2613,8 @@ private struct ProjectCover: View {
             }
             .padding(10)
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: height)
+        .frame(width: width, height: height)
+        .frame(maxWidth: width == nil ? .infinity : nil)
         .clipped()
         .accessibilityHidden(true)
         .task(id: file?.thumbnailAssetId) {

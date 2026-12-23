@@ -55,6 +55,9 @@ struct ScheduleWindow<Content: View>: View {
             guard !Task.isCancelled else { return }
             guard EventKitBridge.hasCalendarAuthorization else { reload(); return }
             snapshot = (request.interval, events)
+            if !allDates, request.interval.contains(Calendar.current.startOfDay(for: Date())) {
+                await model.refreshWidgetCalendarSnapshot()
+            }
         }
     }
 

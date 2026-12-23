@@ -144,12 +144,18 @@ final class ProjectsTests: XCTestCase {
     func testProjectQuestionAndStudio() {
         openKelpProject()
 
-        let ask = app.buttons["Ask this project"]
-        XCTAssertTrue(ask.waitForExistence(timeout: 5))
-        snapshot("Project brief")
-        ask.tap()
+        let hideChat = app.buttons["Hide project chat"].firstMatch
+        let ask = app.buttons["Ask this project"].firstMatch
+        let hasSplitChat = hideChat.waitForExistence(timeout: 3)
+        if !hasSplitChat {
+            XCTAssertTrue(ask.waitForExistence(timeout: 5))
+            snapshot("Project brief")
+            ask.tap()
+            XCTAssertTrue(app.navigationBars["Project chat"].waitForExistence(timeout: 5))
+        } else {
+            snapshot("Project brief split")
+        }
 
-        XCTAssertTrue(app.navigationBars["Project chat"].waitForExistence(timeout: 5))
         let composer = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
         composer.tap()
@@ -178,5 +184,52 @@ final class ProjectsTests: XCTestCase {
         let audio = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Audio")).firstMatch
         XCTAssertTrue(audio.waitForExistence(timeout: 5))
         snapshot("Studio formats")
+    }
+
+    func testMacWideProjectWorkspace() throws {
+        // Exercises the macOS full-window Project presentation and wide split layout on regular-width canvases.
+        guard UIDevice.current.userInterfaceIdiom == .pad else {
+            throw XCTSkip("Wide desktop Project layout requires a regular-width window.")
+        }
+        app.terminate()
+        app.launchArguments = ["--ui-testing", "--project-fixture", "--simulate-mac"]
+        app.launch()
+
+        openKelpProject()
+
+        let backButton = app.buttons["Projects"].firstMatch
+        XCTAssertTrue(backButton.waitForExistence(timeout: 5))
+
+        // On macOS full-window presentation (>= 900pt wide), Project chat opens side-by-side.
+        let hideChat = app.buttons["Hide project chat"].firstMatch
+        XCTAssertTrue(hideChat.waitForExistence(timeout: 5))
+        let projectWindow = app.windows.firstMatch.frame
+        let studioTab = app.buttons["Studio"].firstMatch
+        XCTAssertTrue(studioTab.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(projectWindow.width, 900)
+        snapshot("Mac Project Brief Split")
+
+        // Verify collapsing the chat inspector expands the workspace and shows the bottom Ask bar.
+        hideChat.tap()
+        let showChat = app.buttons["Show project chat"].firstMatch
+        XCTAssertTrue(showChat.waitForExistence(timeout: 5))
+        let ask = app.buttons["Ask this project"].firstMatch
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        snapshot("Mac Project Brief Expanded")
+
+        // Switch to Studio and capture wide multi-column Studio grid.
+        studioTab.tap()
+        let audio = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Audio")).firstMatch
+        XCTAssertTrue(audio.waitForExistence(timeout: 5))
+        snapshot("Mac Project Studio Wide")
+
+        // Re-open Project chat via the bottom Ask bar and verify side-pane returns.
+        ask.tap()
+        XCTAssertTrue(hideChat.waitForExistence(timeout: 5))
+        snapshot("Mac Project Studio Split")
+
+        // Dismiss back to Projects.
+        backButton.tap()
+        XCTAssertTrue(app.staticTexts["Projects"].waitForExistence(timeout: 5))
     }
 }
