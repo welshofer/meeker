@@ -1055,6 +1055,7 @@ final class MeekerAppModel {
                 merged.appleEventId = existing?.appleEventId
             }
             if existing == nil,
+               remoteItem.kind != .searchQuery,
                let provisionalIdx = actionItems.firstIndex(where: { local in
                    local.sessionId == remoteItem.sessionId
                        && local.kind == remoteItem.kind
@@ -2321,17 +2322,11 @@ final class MeekerAppModel {
         let activeMode = captureComposerMode
 
         // Explicit composer modes bypass chat heuristics and directly launch Research Projects or Tasks.
+        // Every research request ALWAYS creates a brand-new project with its own unique ID and sessionId
+        // (never re-attaching to an existing project by prompt text!).
         if activeMode == .research {
-            let lower = text.lowercased()
-            let isStudioDeliverable = lower.range(
-                of: #"\b(?:google\s+slides?|slide\s*deck|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b|white\s*paper|google\s+sheet|spreadsheet|infographic|video\s+overview|explainer\s+video|parallax\s+story)\b"#,
-                options: .regularExpression
-            ) != nil
-            if isStudioDeliverable {
-                await runPipelineNow(forcePlan: true)
-            } else {
-                await escalateCaptureTurnToProject(text)
-            }
+            let requested = Self.inferredDeliverableArtifact(from: text) ?? .whitepaper
+            await escalateCaptureTurnToProject(text, requestedArtifact: requested)
             return
         }
 
@@ -2343,6 +2338,19 @@ final class MeekerAppModel {
             if !addedAny {
                 await escalateCaptureTurnToTask(text, approveImmediately: false)
             }
+            return
+        }
+
+        // If the user explicitly re-submits the same research prompt word-for-word in Capture chat,
+        // create a brand-new project with a unique ID instead of matching the old project in mergePlanIntoActionItems.
+        let matchingExistingResearch = activeSessionItems.contains { item in
+            item.kind == .searchQuery
+                && (item.status != .pending || item.isAnyBackgroundJobActive)
+                && (PlanMerger.isSameishText(item.title, text) || PlanMerger.isSameishText(item.sourceText, text))
+        }
+        if matchingExistingResearch {
+            let requested = Self.inferredDeliverableArtifact(from: text) ?? .whitepaper
+            await escalateCaptureTurnToProject(text, requestedArtifact: requested)
             return
         }
 
@@ -2381,32 +2389,62 @@ final class MeekerAppModel {
         }
     }
 
-    /// Promotes any Capture chat message or explicit Research-mode prompt into a grounded Research Project
-    /// saved in the Projects tab and linked right inside the active Capture thread.
-    func escalateCaptureTurnToProject(_ exchangeText: String) async {
+    private static func inferredDeliverableArtifact(from text: String) -> RequestedArtifactKind? {
+        let lower = text.lowercased()
+        if lower.range(of: #"\b(?:google\s+slides?|slide\s*deck|make\s+(?:\d+\s+|six\s+|ten\s+)?slides\b)\b"#, options: .regularExpression) != nil {
+            return .slides
+        }
+        if lower.range(of: #"\b(?:infographic|visual\s+poster)\b"#, options: .regularExpression) != nil {
+            return .infographic
+        }
+        if lower.range(of: #"\b(?:video\s+overview|explainer\s+video|cinematic\s+video)\b"#, options: .regularExpression) != nil {
+            return .video
+        }
+        if lower.range(of: #"\b(?:google\s+sheet|spreadsheet)\b"#, options: .regularExpression) != nil {
+            return .sheet
+        }
+        if lower.range(of: #"\b(?:white\s*paper|deep\s+research)\b"#, options: .regularExpression) != nil {
+            return .whitepaper
+        }
+        return nil
+    }
+
+    /// Promotes any Capture chat message or explicit Research-mode prompt into a brand-new Research Project
+    /// with its own unique project ID and isolated session ID (never attaching to an older project by prompt text).
+    func escalateCaptureTurnToProject(
+        _ exchangeText: String,
+        requestedArtifact: RequestedArtifactKind = .whitepaper
+    ) async {
         let cleaned = exchangeText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
         let answerContext = captureAnswers[cleaned]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let notes: String? = (answerContext?.isEmpty == false)
             ? String(answerContext!.prefix(600))
             : nil
+        let isolatedProjectSessionId = "sess_proj_\(UUID().uuidString.lowercased())"
         if let created = await addManualAction(
             kind: .searchQuery,
-            title: String(cleaned.prefix(120)),
+            title: String(cleaned.prefix(240)),
             notes: notes,
             dueDate: nil,
             start: nil,
             end: nil,
             allDay: false,
             approveImmediately: true,
-            requestedArtifact: .whitepaper,
-            sessionId: activeSessionId,
+            requestedArtifact: requestedArtifact,
+            sessionId: isolatedProjectSessionId,
             sourceText: cleaned
         ) {
+            if let idx = sessions.firstIndex(where: { $0.id == activeSessionId }),
+               !sessions[idx].actionItemIds.contains(created.id) {
+                sessions[idx].actionItemIds.append(created.id)
+            }
             lastPlannedText = transcript
             checkpointActiveDraft()
             MeekerHaptics.actionApproved()
-            showToast("Started Deep Research for “\(created.title)”")
+            showToast(requestedArtifact == .whitepaper
+                ? "Started Deep Research for “\(created.title)”"
+                : "Started project “\(created.title)”")
         }
     }
 
@@ -3997,10 +4035,17 @@ final class MeekerAppModel {
 
     func duplicateAction(_ item: ActionItem) {
         let nowISO = ISO8601DateFormatter().string(from: Date())
+        let isProject = item.kind == .searchQuery
+        let copyId = isProject
+            ? "act_proj_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+            : "act_\(UUID().uuidString.prefix(12).lowercased())"
+        let copySessionId = isProject
+            ? "sess_proj_\(UUID().uuidString.lowercased())"
+            : item.sessionId
         let copy = ActionItem(
-            id: "act_\(UUID().uuidString.prefix(12).lowercased())",
+            id: copyId,
             userId: cloudSettings.userId,
-            sessionId: item.sessionId,
+            sessionId: copySessionId,
             kind: item.kind,
             title: item.title,
             notes: item.notes,
@@ -4012,7 +4057,7 @@ final class MeekerAppModel {
             dueDate: item.dueDate,
             uncertain: false,
             explicitCommand: true,
-            sourceText: item.sourceText,
+            sourceText: isProject ? nil : item.sourceText,
             speaker: item.speaker,
             assignee: item.assignee,
             requestedBy: item.requestedBy,
@@ -10571,10 +10616,15 @@ final class MeekerAppModel {
                 return p == .normal ? nil : p
             }())
             : priority
+        let uniqueHex = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
+        let itemId = kind == .searchQuery ? "act_proj_\(uniqueHex)" : "act_manual_\(UUID().uuidString.prefix(8))"
+        let resolvedSessionId = sessionId ?? (kind == .searchQuery
+            ? "sess_proj_\(UUID().uuidString.lowercased())"
+            : "sess_manual_\(UUID().uuidString.lowercased())")
         var item = ActionItem(
-            id: "act_manual_\(UUID().uuidString.prefix(8))",
+            id: itemId,
             userId: cloudSettings.userId,
-            sessionId: sessionId ?? "sess_manual_\(UUID().uuidString.lowercased())",
+            sessionId: resolvedSessionId,
             kind: kind,
             title: cleanedTitle,
             notes: cleanedNotes,

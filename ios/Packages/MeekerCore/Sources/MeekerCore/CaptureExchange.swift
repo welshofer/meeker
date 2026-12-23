@@ -13,8 +13,20 @@ public struct CaptureExchange: Identifiable, Sendable {
         var unmatched = previous
         var result: [ActionItem] = []
         for candidate in incoming {
-            let match = unmatched.firstIndex { $0.id == candidate.id }
-                ?? unmatched.firstIndex { PlanMerger.isSameItem($0, candidate) }
+            let match: Int?
+            if candidate.kind == .searchQuery {
+                match = unmatched.firstIndex { $0.id == candidate.id }
+                    ?? (editing ? unmatched.firstIndex {
+                        $0.kind == .searchQuery
+                            && $0.status == .pending
+                            && !$0.isAnyBackgroundJobActive
+                            && $0.whitePaperId == nil
+                            && PlanMerger.isSameItem($0, candidate)
+                    } : nil)
+            } else {
+                match = unmatched.firstIndex { $0.id == candidate.id }
+                    ?? unmatched.firstIndex { PlanMerger.isSameItem($0, candidate) }
+            }
             if let match {
                 let existing = unmatched.remove(at: match)
                 if editing && existing.status == .pending && !existing.isAnyBackgroundJobActive {
@@ -24,6 +36,10 @@ public struct CaptureExchange: Identifiable, Sendable {
                     result.append(revised)
                 } else {
                     result.append(existing)
+                }
+            } else if candidate.kind == .searchQuery {
+                if !result.contains(where: { $0.id == candidate.id }) {
+                    result.append(candidate)
                 }
             } else if !result.contains(where: { PlanMerger.isSameItem($0, candidate) }) {
                 result.append(candidate)

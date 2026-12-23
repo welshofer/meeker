@@ -109,4 +109,48 @@ struct CaptureExchangeTests {
         #expect(!CaptureIntent.isRecall("Research kelp recovery"))
         #expect(LocalFallbackParser.analyze(text: "What did we decide about the dive?", sessionId: "s").items.isEmpty)
     }
+
+    @Test func identicalResearchPromptsKeepDistinctUniqueProjects() {
+        let existing = ActionItem(
+            id: "act_proj_old_001",
+            sessionId: "sess_1",
+            kind: .searchQuery,
+            title: "The Class of 2030 beyond the AGI horizon",
+            status: .completed,
+            condensedAnswer: "Old implementation brief"
+        )
+        let rerun = ActionItem(
+            id: "act_proj_new_002",
+            sessionId: "sess_1",
+            kind: .searchQuery,
+            title: "The Class of 2030 beyond the AGI horizon",
+            status: .pending,
+            requestedArtifact: .whitepaper
+        )
+        let mergedCapture = CaptureExchange.merge(incoming: [rerun], previous: [existing], editing: false)
+        #expect(mergedCapture.map(\.id).contains("act_proj_old_001"))
+        #expect(mergedCapture.map(\.id).contains("act_proj_new_002"))
+        #expect(mergedCapture.count == 2)
+
+        // Dismissing an earlier project with the exact same prompt text must NEVER tombstone a brand-new project ID.
+        var dismissedOld = existing
+        dismissedOld.status = .dismissed
+        let mergedSync = ActionSyncMerger.mergeActions(
+            local: [dismissedOld],
+            remote: [rerun],
+            pendingMutations: [],
+            authoritativeRemote: true
+        )
+        let syncedNew = mergedSync.first { $0.id == "act_proj_new_002" }
+        #expect(syncedNew != nil)
+        #expect(syncedNew?.status == .pending)
+
+        // Reconciling a session must NOT merge a new research project onto a durable/completed project with the same title.
+        let rec = ActionSyncMerger.reconcileSyncedSessionItems(
+            serverItems: [rerun],
+            localSessionItems: [existing]
+        )
+        #expect(rec.merged.map(\.id).contains("act_proj_old_001"))
+        #expect(rec.merged.map(\.id).contains("act_proj_new_002"))
+    }
 }

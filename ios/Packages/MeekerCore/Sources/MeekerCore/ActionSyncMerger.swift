@@ -136,6 +136,11 @@ public enum ActionSyncMerger {
                     tomb.appleEventId = nil
                     byId[remoteItem.id] = tomb
                 } else if remoteItem.status != .dismissed,
+                          !(remoteItem.kind == .searchQuery && (
+                              remoteItem.id.hasPrefix("act_proj_")
+                              || remoteItem.id.hasPrefix("act_manual_")
+                              || remoteItem.id.hasPrefix("act_live_")
+                          )),
                           let sessionTombstones = localDismissedBySession[remoteItem.sessionId],
                           sessionTombstones.contains(where: { PlanMerger.isSameItem($0, remoteItem) }) {
                     // Semantic tombstone match within the same session: adopt the server ID as dismissed
@@ -320,9 +325,21 @@ public enum ActionSyncMerger {
         }
 
         // Pass 2: semantic identity matching via PlanMerger.isSameItem for provisional plan-frame items.
+        // Never collapse distinct research projects with identical prompt text onto an existing/settled/manual project.
         for (sIdx, serverItem) in serverItems.enumerated() where serverToLocalIndex[sIdx] == nil {
-            let candidates = localSessionItems.indices.filter {
-                !claimedLocalIndices.contains($0) && PlanMerger.isSameItem(localSessionItems[$0], serverItem)
+            let candidates = localSessionItems.indices.filter { idx in
+                guard !claimedLocalIndices.contains(idx) else { return false }
+                let local = localSessionItems[idx]
+                if serverItem.kind == .searchQuery || local.kind == .searchQuery {
+                    let isDurableProject = local.id.hasPrefix("act_manual_")
+                        || local.id.hasPrefix("act_proj_")
+                        || local.id.hasPrefix("act_live_")
+                        || local.whitePaperId != nil
+                        || local.isAnyBackgroundJobActive
+                        || local.status != .pending
+                    if isDurableProject { return false }
+                }
+                return PlanMerger.isSameItem(local, serverItem)
             }
             if let chosen = candidates.first(where: { localSessionItems[$0].status.isSettled }) ?? candidates.first {
                 serverToLocalIndex[sIdx] = chosen
@@ -427,7 +444,10 @@ public enum ActionSyncMerger {
                 continue
             case .dismissed, .undone:
                 // Keep as local tombstone without duplicating an item already reconciled.
-                if !mergedItems.contains(where: { $0.id == local.id || PlanMerger.isSameItem($0, local) }) {
+                let alreadyMerged = mergedItems.contains { existing in
+                    existing.id == local.id || (local.kind != .searchQuery && PlanMerger.isSameItem(existing, local))
+                }
+                if !alreadyMerged {
                     mergedItems.append(local)
                 }
             case .created, .scheduled, .completed:

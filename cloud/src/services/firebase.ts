@@ -351,7 +351,10 @@ function mergePlanIntoActionItems(
     if (match && refinable && didRefinableFieldsChange(match, record)) {
       refinedExternal.push(record);
     }
-    if (!out.some(o => o.kind === kind && isSameItem(listKey, o, record))) out.push(record);
+    const alreadyPresent = kind === "searchQuery"
+      ? out.some(o => o.id === record.id)
+      : out.some(o => o.kind === kind && isSameItem(listKey, o, record));
+    if (!alreadyPresent) out.push(record);
   };
 
   for (const evt of plan.calendarEvents || []) {
@@ -2795,6 +2798,19 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.equal(researchAfter.length, 1);
     assert.equal(researchAfter[0].id, resItem.id);
     assert.equal(researchAfter[0].status, "dismissed");
+
+    // Explicit repeated search queries in one plan must each receive their own unique project ID (never keyed/collapsed by prompt text)
+    const repeatedResearch = await store.syncPlanActionItems("u1", "sess-res-repeat", {
+      ideasSummary: "- Repeated research",
+      calendarEvents: [],
+      tasks: [],
+      searchQueries: [
+        { query: "Solid-state battery manufacturing yields", status: "pending", explicitCommand: true },
+        { query: "Solid-state battery manufacturing yields", status: "pending", explicitCommand: true },
+      ],
+    });
+    assert.equal(repeatedResearch.length, 2, "Identical research prompts must keep distinct project records");
+    assert.notEqual(repeatedResearch[0].id, repeatedResearch[1].id, "Identical research prompts must receive unique IDs");
 
     // Conversational turns keep decisions, jobs and unreviewed proposals, including
     // edits made after extraction. Only a transcript correction may revise open work.

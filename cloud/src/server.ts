@@ -3994,7 +3994,12 @@ const RequestedArtifactSchema = z.enum([
 // Manual entries and Siri Quick Add bypass the Capture pipeline. Give them a
 // separate memory so correcting its wording cannot mutate a task or calendar.
 async function syncManualMemory(item: ActionItemRecord, operation: "create" | "update" | "remove") {
-  if (item.sessionId !== "manual" && item.sessionId !== "siri_quick_task" && !item.sessionId.startsWith("sess_manual_")) return;
+  if (
+    item.sessionId !== "manual"
+    && item.sessionId !== "siri_quick_task"
+    && !item.sessionId.startsWith("sess_manual_")
+    && !item.sessionId.startsWith("sess_proj_")
+  ) return;
   const id = `manual_${crypto.createHash("sha256").update(item.id).digest("hex").slice(0, 32)}`;
   const userId = item.userId;
   if (operation === "remove") {
@@ -4121,9 +4126,10 @@ api.patch("/actions/:id", asyncHandler(async (req, res) => {
 
   await syncManualMemory(updated, isRemoving ? "remove" : "update");
   if (data.status === "dismissed") {
-    // Dismissing a duplicate suggestion must not cancel an independently saved action or running job.
+    // Dismissing a duplicate suggestion must not cancel an independently saved action or running job,
+    // and dismissing one research project must NEVER dismiss another project with the same prompt text.
     const removedIds = new Set<string>([updated.id]);
-    if (existing.sessionId) {
+    if (existing.sessionId && existing.kind !== "searchQuery") {
       const siblings = await store.listActionItems(userId, { sessionId: existing.sessionId }).catch(() => []);
       const normTitle = existing.title.trim().toLowerCase();
       for (const sib of siblings) {

@@ -563,7 +563,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         depth: {
           type: Type.STRING,
           description:
-            "Optional: brief (default), deepDive, compare, or whitepaper (use whitepaper whenever the user asks for a white paper, full research paper, or illustrated report).",
+            "Optional: brief (default), deepDive, compare, or whitepaper (use whitepaper whenever the user asks for Deep Research, a white paper, full research paper, or illustrated report).",
         },
         style: {
           type: Type.STRING,
@@ -1455,7 +1455,7 @@ export function buildLiveSystemInstruction(opts: {
     `- Use \`create_apple_reminders\` once with all requested items and the exact list name (for example, "Trader Joe's"). If no list is named, use "${opts.defaultReminderListName || "Today"}". Keep explicit dates. For an explicitly undated reminder, omit both list_name and due_date unless a physical list was requested.`,
     "- When calling a tool, acknowledge briefly if needed and let non-blocking tools run smoothly.",
     "- If schedule_event returns a conflict with a suggestedStartISO, tell the user clearly what overlaps and ask if they want the suggested free slot; once they say yes, call schedule_event again with that free slot (or resolve_conflict).",
-    "- RESEARCH ASSIGNMENTS (ALWAYS CALL run_research): Whenever the user asks you to research a topic, investigate something, compare options, kick off research, or write a white paper/report, you MUST call `run_research` immediately (set `depth: \"whitepaper\"` if they ask for a white paper, full paper, or illustrated report; `\"deepDive\"` for a deep dive; `\"compare\"` for a comparison; `\"brief\"` otherwise). NEVER answer a research assignment from memory or silent web search without calling `run_research`, because `run_research` creates the durable assignment in their Projects tab.",
+    "- RESEARCH ASSIGNMENTS (ALWAYS CALL run_research): Whenever the user asks you to research a topic, investigate something, compare options, kick off research, or write a white paper/report, you MUST call `run_research` immediately (set `depth: \"whitepaper\"` whenever they ask for Deep Research, a white paper, full paper, or illustrated report; `\"deepDive\"` for a deep dive; `\"compare\"` for a comparison; `\"brief\"` otherwise). NEVER answer a research assignment from memory or silent web search without calling `run_research`, because `run_research` creates the durable assignment in their Projects tab.",
     "- INSTANT RECEIPT CONFIRMATION: `run_research` queues the assignment in Firestore right away and returns `status: \"queued\"` immediately while running in the background. As soon as `run_research` returns, confirm receipt aloud in 1–2 crisp sentences: name the exact topic, tell them it's already saved in their Projects tab running in the background, and reassure them they can keep chatting, end the conversation, or even leave the app and Meeker will update their Projects tab and notify them when it's ready.",
     "- GOOGLE SLIDES STUDIO: Whenever the user asks to create a Google Slides deck or presentation — either from an existing research paper OR from scratch on a brand-new topic (including custom slide counts like 25 slides, target audience, tone, and speaker notes) — call `create_google_slides_deck` immediately with `topic_query`, `slide_count`, `audience`, and `instructions`. Confirm receipt aloud and reassure them it is saved in Projects and safe to leave the conversation.",
     "- GOOGLE SHEETS STUDIO: Whenever the user asks you to find data and create a Google Sheet / spreadsheet / comparison table (or turn an existing research report into a spreadsheet), call `create_google_sheet` immediately. As soon as it returns `status: \"queued\"`, confirm receipt aloud in 1–2 crisp sentences, tell them it is already saved in Projects and will file into 'Meeker Sheets' in Google Drive, and reassure them they can leave the conversation or close the app.",
@@ -1994,8 +1994,12 @@ export async function executeLiveToolCall(
       rawDepth === "whitepaper" ||
       rawDepth === "white_paper" ||
       rawDepth === "white-paper" ||
+      rawDepth === "deep_research" ||
+      rawDepth === "deep-research" ||
+      rawDepth === "deepresearch" ||
       rawDepth === "paper" ||
       rawDepth === "report" ||
+      /\bdeep\s+research\b/i.test(query) ||
       Boolean(args.white_paper) ||
       Boolean(args.whitePaper);
     const depth: ResearchDepth =
@@ -2708,23 +2712,28 @@ export async function executeLiveToolCall(
     const token = ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined;
 
     const wantLatest = /^(latest|recent|last|newest|most recent)(\s+(paper|white\s*paper|report|research|brief))?$/i.test(rawTopic);
-    const needle = rawTopic.toLowerCase();
-    const [reports, searchItems] = await Promise.all([
-      ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []),
-      ctx.store.listActionItems(ctx.userId, { kind: "searchQuery" }).catch(() => []),
-    ]);
-    const completedReports = reports
-      .filter(r => r.status === "completed" && (r.markdown || "").trim().length > 60)
-      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
-    const matchedReport = wantLatest
-      ? completedReports[0]
-      : completedReports.find(r => `${r.title} ${r.query}`.toLowerCase().includes(needle));
-    const activeResearch = searchItems
-      .filter(i => i.status !== "dismissed" && i.status !== "undone" && Boolean((i.detailedAnswer || i.condensedAnswer || "").trim()))
-      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
-    const matchedItem = !matchedReport
-      ? (wantLatest ? activeResearch[0] : activeResearch.find(i => i.title.toLowerCase().includes(needle)))
-      : undefined;
+    const wantExisting = Boolean(args.use_existing_research) || wantLatest;
+    let matchedReport: WhitePaperReport | undefined;
+    let matchedItem: ActionItemRecord | undefined;
+    if (wantExisting) {
+      const needle = rawTopic.toLowerCase();
+      const [reports, searchItems] = await Promise.all([
+        ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []),
+        ctx.store.listActionItems(ctx.userId, { kind: "searchQuery" }).catch(() => []),
+      ]);
+      const completedReports = reports
+        .filter(r => r.status === "completed" && (r.markdown || "").trim().length > 60)
+        .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      matchedReport = wantLatest
+        ? completedReports[0]
+        : completedReports.find(r => `${r.title} ${r.query}`.toLowerCase().includes(needle));
+      const activeResearch = searchItems
+        .filter(i => i.status !== "dismissed" && i.status !== "undone" && Boolean((i.detailedAnswer || i.condensedAnswer || "").trim()))
+        .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      matchedItem = !matchedReport
+        ? (wantLatest ? activeResearch[0] : activeResearch.find(i => i.title.toLowerCase().includes(needle)))
+        : undefined;
+    }
 
     if (matchedReport || matchedItem) {
       const runner = ctx.startInfographicJob || startWhitePaperInfographic;
@@ -2920,23 +2929,28 @@ export async function executeLiveToolCall(
     const token = ctx.googleAccessToken && ctx.googleAccessToken !== "sandbox" ? ctx.googleAccessToken : undefined;
 
     const wantLatest = /^(latest|recent|last|newest|most recent)(\s+(paper|white\s*paper|report|research|brief))?$/i.test(rawTopic);
-    const needle = rawTopic.toLowerCase();
-    const [reports, searchItems] = await Promise.all([
-      ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []),
-      ctx.store.listActionItems(ctx.userId, { kind: "searchQuery" }).catch(() => []),
-    ]);
-    const completedReports = reports
-      .filter(r => r.status === "completed" && (r.markdown || "").trim().length > 60)
-      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
-    const matchedReport = wantLatest
-      ? completedReports[0]
-      : completedReports.find(r => `${r.title} ${r.query}`.toLowerCase().includes(needle));
-    const activeResearch = searchItems
-      .filter(i => i.status !== "dismissed" && i.status !== "undone" && Boolean((i.detailedAnswer || i.condensedAnswer || "").trim()))
-      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
-    const matchedItem = !matchedReport
-      ? (wantLatest ? activeResearch[0] : activeResearch.find(i => i.title.toLowerCase().includes(needle)))
-      : undefined;
+    const wantExisting = Boolean(args.use_existing_research) || wantLatest;
+    let matchedReport: WhitePaperReport | undefined;
+    let matchedItem: ActionItemRecord | undefined;
+    if (wantExisting) {
+      const needle = rawTopic.toLowerCase();
+      const [reports, searchItems] = await Promise.all([
+        ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []),
+        ctx.store.listActionItems(ctx.userId, { kind: "searchQuery" }).catch(() => []),
+      ]);
+      const completedReports = reports
+        .filter(r => r.status === "completed" && (r.markdown || "").trim().length > 60)
+        .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      matchedReport = wantLatest
+        ? completedReports[0]
+        : completedReports.find(r => `${r.title} ${r.query}`.toLowerCase().includes(needle));
+      const activeResearch = searchItems
+        .filter(i => i.status !== "dismissed" && i.status !== "undone" && Boolean((i.detailedAnswer || i.condensedAnswer || "").trim()))
+        .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      matchedItem = !matchedReport
+        ? (wantLatest ? activeResearch[0] : activeResearch.find(i => i.title.toLowerCase().includes(needle)))
+        : undefined;
+    }
 
     const modeLabel = mode === "cinematic"
       ? "Cinematic Veo 3.1"
@@ -3129,7 +3143,8 @@ export async function executeLiveToolCall(
       !rawTopic
       || /^(latest|recent|last|newest|most recent)(\s+(paper|white\s*paper|report|research|brief|story))?$/i.test(rawTopic)
     );
-    if (!matchedReport) {
+    const wantExisting = Boolean(args.use_existing_research) || wantLatest;
+    if (!matchedReport && wantExisting) {
       const needle = rawTopic.toLowerCase();
       const [reports, searchItems] = await Promise.all([
         ctx.store.listWhitePaperReports(ctx.userId, 25).catch(() => []),
