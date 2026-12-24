@@ -19,6 +19,19 @@ struct AppleCommandRouteTests {
         #expect(AppleCommandRoute.parse(URL(string: "meeker://capture?autostart=true")!) == .openCapture)
     }
 
+    @Test func toggleFocusTimerPreservesPresentedContextWhileNavigationRoutesClearIt() {
+        #expect(AppleCommandRoute.toggleFocusTimer.clearsPresentedContext == false)
+        #expect(AppleCommandRoute.clearsPresentedContext(for: AppleCommandRoute.toggleFocusTimer.url) == false)
+
+        // Negative controls: all navigation/capture/settings routes and item deep links still clear presented context.
+        for route in AppleCommandRoute.allCases where route != .toggleFocusTimer {
+            #expect(route.clearsPresentedContext == true)
+            #expect(AppleCommandRoute.clearsPresentedContext(for: route.url) == true)
+        }
+        #expect(AppleCommandRoute.clearsPresentedContext(for: URL(string: "meeker://projects?id=proj_1")!) == true)
+        #expect(AppleCommandRoute.clearsPresentedContext(for: URL(string: "meeker://focus")!) == true)
+    }
+
     @Test func memorySessionURLRoundTripsAndRejectsEmptyIdentifiers() throws {
         let url = try #require(AppleCommandRoute.memorySessionURL(id: "sess_live_42"))
         #expect(url.absoluteString == "meeker://memory?id=sess_live_42")

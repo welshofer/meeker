@@ -100,6 +100,7 @@ final class SpotlightIndexer {
     private var syncTask: Task<Void, Never>?
     private var workerChain: Task<Void, Never>?
     private var generation: UInt64 = 0
+    private var purgeGate = SpotlightPurgeGate()
     private let worker = SpotlightIndexWorker()
 
     var isEnabled: Bool {
@@ -111,7 +112,9 @@ final class SpotlightIndexer {
         }
         set {
             UserDefaults.standard.set(newValue, forKey: Self.preferenceKey)
-            if !newValue {
+            if newValue {
+                purgeGate.noteEnabled()
+            } else {
                 purgeAll()
             }
         }
@@ -120,9 +123,12 @@ final class SpotlightIndexer {
     func scheduleSync(sessions: [MeekerSession], actionItems: [ActionItem]) {
         guard CSSearchableIndex.isIndexingAvailable() else { return }
         guard isEnabled else {
-            purgeAll()
+            if purgeGate.shouldPurgeOnDisabledSync() {
+                purgeAll()
+            }
             return
         }
+        purgeGate.noteEnabled()
 
         let worker = self.worker
         let syncGeneration = self.generation
@@ -151,6 +157,7 @@ final class SpotlightIndexer {
     }
 
     func purgeAll() {
+        purgeGate.notePurged()
         generation &+= 1
         let purgeGeneration = generation
         syncTask?.cancel()

@@ -47,6 +47,18 @@ public enum AppleCommandRoute: String, CaseIterable, Codable, Sendable, Equatabl
         }
     }
 
+    /// Whether invoking this command should dismiss presented context (Settings, deep-linked
+    /// project sheet, etc.). Toggling the Focus timer (`Cmd+Shift+F` / Control Center) is a
+    /// background state toggle and must preserve whatever screen the user is actively viewing.
+    public var clearsPresentedContext: Bool {
+        self != .toggleFocusTimer
+    }
+
+    /// Resolves whether a `meeker://` deep link URL should clear presented modals/project context.
+    public static func clearsPresentedContext(for url: URL) -> Bool {
+        parse(url)?.clearsPresentedContext ?? true
+    }
+
     public static func parse(_ url: URL) -> AppleCommandRoute? {
         guard url.scheme?.lowercased() == "meeker" else { return nil }
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []

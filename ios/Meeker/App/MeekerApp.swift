@@ -519,8 +519,15 @@ struct MeekerApp: App {
         case .projects: "Projects"
         case .memory: "Memory"
         }
-        let openTasks = model.actionItems.filter { $0.kind == .task && $0.status == .created }.count
-        let pending = model.actionItems.filter { $0.status == .pending }.count
+        var openTasks = 0
+        var pending = 0
+        for item in model.actionItems {
+            if item.status == .pending {
+                pending += 1
+            } else if item.kind == .task && item.status == .created {
+                openTasks += 1
+            }
+        }
         let focusRunning = model.activeFocusSession.map { !$0.isPaused && !$0.isFinished() } ?? false
         let focusPaused = model.activeFocusSession?.isPaused == true
         return WindowChromeState(
@@ -552,11 +559,23 @@ struct MeekerApp: App {
             }
 
         WindowGroup("Conversation", id: AppleWindowSceneID.memoryConversation, for: String.self) { $sessionId in
+            let validId = AppleWindowSceneID.validatedSessionID(sessionId)
+            let chromeTitle: String = {
+                if biometricLock.isLocked { return "Meeker — Locked" }
+                guard let validId,
+                      let title = model.sessions.first(where: { $0.id == validId })?.title
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !title.isEmpty else {
+                    return "Conversation"
+                }
+                return title
+            }()
+            let chromeSubtitle = biometricLock.isLocked ? "" : "Meeker"
             Group {
                 if biometricLock.isLocked {
                     BiometricLockShieldView(biometricLock: biometricLock)
                         .transition(.opacity)
-                } else if let validId = AppleWindowSceneID.validatedSessionID(sessionId) {
+                } else if let validId {
                     MemoryConversationWindowView(model: model, sessionId: validId)
                 } else {
                     ContentUnavailableView(
@@ -564,6 +583,11 @@ struct MeekerApp: App {
                         systemImage: "bubble.left"
                     )
                 }
+            }
+            .background {
+                WindowSceneChromeBridge(title: chromeTitle, subtitle: chromeSubtitle)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
             .environment(model)
             .modifier(WorkspaceStyle())

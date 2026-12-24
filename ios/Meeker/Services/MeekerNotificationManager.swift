@@ -520,13 +520,26 @@ extension MeekerNotificationManager: UNUserNotificationCenterDelegate {
                     return
                 }
                 var extendedFocus: FocusSessionState?
+                var clearedFocus = false
+                let reloadTarget: WidgetReloadTarget
                 switch command {
                 case .extendFocus(let minutes):
                     extendedFocus = SharedStore.shared.extendActiveFocusTimer(minutes: minutes)
+                    reloadTarget = .focusOnly
                 case .completeTask(let id):
-                    _ = SharedStore.shared.toggleTaskCompletion(itemId: id)
+                    let before = SharedStore.shared.load()
+                    let previousItem = before.actionItems.first(where: { $0.id == id })
+                    let affectedFocus = before.activeFocusSession?.itemId == id
+                    let updated = SharedStore.shared.toggleTaskCompletion(itemId: id)
+                    let affectsPending = previousItem?.status == .pending || updated?.status == .pending
+                    clearedFocus = affectedFocus && updated?.status == .completed
+                    reloadTarget = .forActionMutation(
+                        affectsPendingSuggestions: affectsPending,
+                        affectsFocusSession: clearedFocus
+                    )
                 case .snoozeTask(let id):
                     _ = SharedStore.shared.snoozeTask(itemId: id)
+                    reloadTarget = .actionsAndBriefing
                 }
                 if let extendedFocus {
                     await syncFocusLiveActivities(extendedFocus)
@@ -538,8 +551,20 @@ extension MeekerNotificationManager: UNUserNotificationCenterDelegate {
                     ControlCenter.shared.reloadControls(ofKind: FocusWidgetTimeline.controlKind)
                     #endif
                     _ = await alertTask.value
+                } else if clearedFocus {
+                    await syncFocusLiveActivities(nil)
+                    let alertTask = await MainActor.run { () -> Task<Bool, Never> in
+                        FocusLiveActivityManager.shared.reconcile(nil, allowStart: false)
+                        return MeekerNotificationManager.shared.syncFocusAlert(nil) { _ in }
+                    }
+                    #if !targetEnvironment(macCatalyst)
+                    ControlCenter.shared.reloadControls(ofKind: FocusWidgetTimeline.controlKind)
+                    #endif
+                    _ = await alertTask.value
                 }
-                WidgetCenter.shared.reloadAllTimelines()
+                for kind in reloadTarget.widgetKinds {
+                    WidgetCenter.shared.reloadTimelines(ofKind: kind)
+                }
                 AppleDarwinNotifier.postStateDidChange()
                 await MainActor.run { completionHandler() }
             }

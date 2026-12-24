@@ -1099,3 +1099,222 @@ public enum AudioPCMLevelMeter {
         return rms.isFinite ? min(1.0, max(noiseFloor, rms)) : noiseFloor
     }
 }
+
+/// Targeted WidgetKit timeline reload scopes so interactive intents and notifications only reload
+/// widgets affected by a given mutation (saving WidgetKit reload budget without leaving dynamic
+/// widgets such as `MeekerQuickCaptureWidget` or `MeekerFocusWidget` stale).
+public enum WidgetReloadTarget: Equatable, Sendable {
+    public static let todayHubKind = "MeekerTodayHubWidget"
+    public static let lockScreenKind = "MeekerLockScreenWidget"
+    public static let focusKind = FocusWidgetTimeline.kind
+    public static let quickCaptureKind = "MeekerQuickCaptureWidget"
+
+    case focusOnly
+    case todayFilterOnly
+    case quickCaptureOnly
+    case actionsAndBriefing
+    case actionsAndQuickCapture
+    case actionsAndFocus
+    case allDynamic
+
+    public var widgetKinds: [String] {
+        switch self {
+        case .focusOnly:
+            return [Self.focusKind]
+        case .todayFilterOnly:
+            return [Self.todayHubKind]
+        case .quickCaptureOnly:
+            return [Self.quickCaptureKind]
+        case .actionsAndBriefing:
+            return [Self.todayHubKind, Self.lockScreenKind]
+        case .actionsAndQuickCapture:
+            return [Self.todayHubKind, Self.lockScreenKind, Self.quickCaptureKind]
+        case .actionsAndFocus:
+            return [Self.todayHubKind, Self.lockScreenKind, Self.focusKind]
+        case .allDynamic:
+            return [Self.todayHubKind, Self.lockScreenKind, Self.focusKind, Self.quickCaptureKind]
+        }
+    }
+
+    /// Selects the minimal widget reload set for an action/task mutation based on whether
+    /// pending suggestion counts (`MeekerQuickCaptureWidget`) or the active Focus sprint
+    /// (`MeekerFocusWidget`) were affected.
+    public static func forActionMutation(
+        affectsPendingSuggestions: Bool,
+        affectsFocusSession: Bool
+    ) -> WidgetReloadTarget {
+        switch (affectsPendingSuggestions, affectsFocusSession) {
+        case (false, false): return .actionsAndBriefing
+        case (true, false): return .actionsAndQuickCapture
+        case (false, true): return .actionsAndFocus
+        case (true, true): return .allDynamic
+        }
+    }
+}
+
+/// Classifies an external App Group store update (Darwin notification from Widget, Siri,
+/// Control Center, or Notification quick action) so the main app skips expensive EventKit scans
+/// and redundant report cache warming when only unrelated state (e.g. Focus timer or widget filter)
+/// changed.
+public struct ExternalStoreChangeScope: Equatable, Sendable {
+    public let hasNewerVersion: Bool
+    public let affectsReminders: Bool
+    public let affectsResearchReports: Bool
+
+    public init(hasNewerVersion: Bool, affectsReminders: Bool, affectsResearchReports: Bool) {
+        self.hasNewerVersion = hasNewerVersion
+        self.affectsReminders = affectsReminders
+        self.affectsResearchReports = affectsResearchReports
+    }
+
+    private struct TaskSignature: Equatable {
+        let id: String
+        let status: ActionItemStatus
+        let title: String
+        let dueDate: String?
+        let appleEventId: String?
+        let notes: String
+        let priority: ActionPriority
+        let recurrence: RecurrenceRule?
+    }
+
+    private struct ResearchSignature: Equatable {
+        let id: String
+        let status: ActionItemStatus
+        let whitePaperId: String?
+        let whitePaperStatus: WhitePaperJobStatus?
+        let googleSlidesStatus: WhitePaperSlidesStatus?
+        let slidesVariantCount: Int?
+        let googleSheetStatus: WhitePaperSheetStatus?
+        let infographicStatus: WhitePaperInfographicStatus?
+        let infographicVariantCount: Int?
+        let videoStatus: WhitePaperVideoStatus?
+        let videoVariantCount: Int?
+        let googleDocVariantCount: Int?
+        let parallaxStoryStatus: String?
+        let parallaxStoryCount: Int?
+        let fullAudioStatus: WhitePaperAudioStatus?
+    }
+
+    private static func taskSignatures(_ items: [ActionItem]) -> [String: TaskSignature] {
+        var result: [String: TaskSignature] = [:]
+        for item in items where item.kind == .task {
+            result[item.id] = TaskSignature(
+                id: item.id,
+                status: item.status,
+                title: item.title,
+                dueDate: item.dueDate,
+                appleEventId: item.appleEventId,
+                notes: item.notes,
+                priority: item.effectivePriority,
+                recurrence: item.recurrence
+            )
+        }
+        return result
+    }
+
+    private static func researchSignatures(_ items: [ActionItem]) -> [String: ResearchSignature] {
+        var result: [String: ResearchSignature] = [:]
+        for item in items where item.kind == .searchQuery {
+            result[item.id] = ResearchSignature(
+                id: item.id,
+                status: item.status,
+                whitePaperId: item.whitePaperId,
+                whitePaperStatus: item.whitePaperStatus,
+                googleSlidesStatus: item.googleSlidesStatus,
+                slidesVariantCount: item.slidesVariantCount,
+                googleSheetStatus: item.googleSheetStatus,
+                infographicStatus: item.infographicStatus,
+                infographicVariantCount: item.infographicVariantCount,
+                videoStatus: item.videoStatus,
+                videoVariantCount: item.videoVariantCount,
+                googleDocVariantCount: item.googleDocVariantCount,
+                parallaxStoryStatus: item.parallaxStoryStatus,
+                parallaxStoryCount: item.parallaxStoryCount,
+                fullAudioStatus: item.fullAudioStatus
+            )
+        }
+        return result
+    }
+
+    public static func classify(
+        previousVersion: Int,
+        diskVersion: Int,
+        sameAccount: Bool,
+        previousActions: [ActionItem],
+        diskActions: [ActionItem],
+        previousSyncReminders: Bool,
+        diskSyncReminders: Bool
+    ) -> ExternalStoreChangeScope {
+        guard diskVersion > previousVersion else {
+            return ExternalStoreChangeScope(
+                hasNewerVersion: false,
+                affectsReminders: false,
+                affectsResearchReports: false
+            )
+        }
+        if !sameAccount {
+            return ExternalStoreChangeScope(
+                hasNewerVersion: true,
+                affectsReminders: diskSyncReminders,
+                affectsResearchReports: true
+            )
+        }
+        let remindersChanged = (previousSyncReminders != diskSyncReminders)
+            || (taskSignatures(previousActions) != taskSignatures(diskActions))
+        let reportsChanged = researchSignatures(previousActions) != researchSignatures(diskActions)
+        return ExternalStoreChangeScope(
+            hasNewerVersion: true,
+            affectsReminders: remindersChanged && diskSyncReminders,
+            affectsResearchReports: reportsChanged
+        )
+    }
+}
+
+/// Prevents disabled CoreSpotlight indexing from firing redundant `deleteAllSearchableItems()`
+/// IPCs on every persistence write while preserving immediate purge on disable and reset on re-enable.
+public struct SpotlightPurgeGate: Equatable, Sendable {
+    public private(set) var hasPurgedWhileDisabled: Bool
+
+    public init(hasPurgedWhileDisabled: Bool = false) {
+        self.hasPurgedWhileDisabled = hasPurgedWhileDisabled
+    }
+
+    /// Returns `true` once when Spotlight is disabled and hasn't been purged yet in this disabled span.
+    public mutating func shouldPurgeOnDisabledSync() -> Bool {
+        guard !hasPurgedWhileDisabled else { return false }
+        hasPurgedWhileDisabled = true
+        return true
+    }
+
+    public mutating func notePurged() {
+        hasPurgedWhileDisabled = true
+    }
+
+    public mutating func noteEnabled() {
+        hasPurgedWhileDisabled = false
+    }
+}
+
+/// Coalesces synchronous `LAContext.canEvaluatePolicy` biometry-type probes to once per
+/// foreground cycle (reset on background entry), avoiding back-to-back `coreauthd` IPC across
+/// `willEnterForeground` and `didBecomeActive` without ever caching an `LAContext` for auth prompts.
+public struct BiometryProbePolicy: Equatable, Sendable {
+    public private(set) var hasProbedInCurrentForegroundCycle: Bool
+
+    public init(hasProbedInCurrentForegroundCycle: Bool = false) {
+        self.hasProbedInCurrentForegroundCycle = hasProbedInCurrentForegroundCycle
+    }
+
+    public mutating func shouldProbe(force: Bool = false) -> Bool {
+        if force || !hasProbedInCurrentForegroundCycle {
+            hasProbedInCurrentForegroundCycle = true
+            return true
+        }
+        return false
+    }
+
+    public mutating func noteDidEnterBackground() {
+        hasProbedInCurrentForegroundCycle = false
+    }
+}

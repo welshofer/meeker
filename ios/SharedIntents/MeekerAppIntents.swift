@@ -6,8 +6,14 @@ import Foundation
 import MeekerCore
 import WidgetKit
 
-private func notifyWidgetsAndApp() {
-    WidgetCenter.shared.reloadAllTimelines()
+private func reloadWidgets(for target: WidgetReloadTarget) {
+    for kind in target.widgetKinds {
+        WidgetCenter.shared.reloadTimelines(ofKind: kind)
+    }
+}
+
+private func notifyWidgetsAndApp(target: WidgetReloadTarget = .actionsAndBriefing) {
+    reloadWidgets(for: target)
     AppleDarwinNotifier.postStateDidChange()
 }
 
@@ -44,7 +50,7 @@ func syncFocusLiveActivities(_ session: FocusSessionState?) async {
 
 private func syncAllFocusSurfaces(_ session: FocusSessionState?) async {
     await syncFocusLiveActivities(session)
-    notifyWidgetsAndApp()
+    notifyWidgetsAndApp(target: .focusOnly)
     reloadFocusControlCenter()
 }
 
@@ -121,14 +127,21 @@ struct ToggleTaskCompletionIntent: AppIntent {
 
         var toggledItem: ActionItem?
         var queuedMut: PendingCloudMutation?
+        var affectsPending = false
+        var affectedFocus = false
         let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
             guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
             var item = state.actionItems[idx]
+            let previousStatus = item.status
+            if state.activeFocusSession?.itemId == item.id {
+                affectedFocus = true
+            }
             if item.status == .completed {
                 item.status = item.externalId != nil ? .created : .pending
             } else {
                 item.status = .completed
             }
+            affectsPending = previousStatus == .pending || item.status == .pending
             let nowISO = DateFormatting.isoString()
             item.updatedAt = nowISO
             state.actionItems[idx] = item
@@ -144,7 +157,16 @@ struct ToggleTaskCompletionIntent: AppIntent {
         if let appleId = updated.appleEventId, !appleId.isEmpty {
             _ = await WidgetEventKitBridge.shared.setReminderCompleted(identifier: appleId, completed: completed)
         }
-        notifyWidgetsAndApp()
+        if affectedFocus {
+            await syncFocusLiveActivities(nil)
+            reloadFocusControlCenter()
+        }
+        notifyWidgetsAndApp(
+            target: .forActionMutation(
+                affectsPendingSuggestions: affectsPending,
+                affectsFocusSession: affectedFocus
+            )
+        )
 
         do {
             let res = try await runAuthedIntentCall(
@@ -204,7 +226,7 @@ struct ApproveActionIntent: AppIntent {
                         persisted.actionItems[idx] = serverItem
                     }
                 }
-                notifyWidgetsAndApp()
+                notifyWidgetsAndApp(target: .actionsAndQuickCapture)
                 return .result()
             }
         } catch is CancellationError {
@@ -231,7 +253,7 @@ struct ApproveActionIntent: AppIntent {
                         persisted.actionItems[idx].updatedAt = DateFormatting.isoString()
                     }
                 }
-                notifyWidgetsAndApp()
+                notifyWidgetsAndApp(target: .actionsAndQuickCapture)
                 return .result()
             } catch is CancellationError {
                 return .result()
@@ -261,7 +283,7 @@ struct ApproveActionIntent: AppIntent {
                 into: persisted.pendingMutations
             )
         }
-        notifyWidgetsAndApp()
+        notifyWidgetsAndApp(target: .actionsAndQuickCapture)
         return .result()
     }
 }
@@ -284,9 +306,15 @@ struct DismissActionIntent: AppIntent {
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
 
         let mut = PendingCloudMutation(itemId: itemId, kind: .dismiss)
+        var affectsPending = false
+        var affectedFocus = false
         let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
             let nowISO = DateFormatting.isoString()
+            if state.activeFocusSession?.itemId == itemId {
+                affectedFocus = true
+            }
             if let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) {
+                affectsPending = state.actionItems[idx].status == .pending
                 let removedTitle = state.actionItems[idx].title
                 state.actionItems[idx].status = .dismissed
                 state.actionItems[idx].externalId = nil
@@ -296,7 +324,16 @@ struct DismissActionIntent: AppIntent {
             state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             state.lastLocalMutationAtISO = nowISO
         }
-        notifyWidgetsAndApp()
+        if affectedFocus {
+            await syncFocusLiveActivities(nil)
+            reloadFocusControlCenter()
+        }
+        notifyWidgetsAndApp(
+            target: .forActionMutation(
+                affectsPendingSuggestions: affectsPending,
+                affectsFocusSession: affectedFocus
+            )
+        )
         guard enqueued else { return .result() }
 
         do {
@@ -412,8 +449,12 @@ struct ToggleAppleReminderCompletionIntent: AppIntent {
            }) {
             let accountKey = AccountSession.key(for: initialState.cloudSettings)
             let mut = PendingCloudMutation(itemId: linked.id, kind: .complete)
+            var affectedFocus = false
             let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
                 guard let idx = state.actionItems.firstIndex(where: { $0.id == linked.id && $0.status == .created }) else { return }
+                if state.activeFocusSession?.itemId == linked.id {
+                    affectedFocus = true
+                }
                 let nowISO = DateFormatting.isoString()
                 state.actionItems[idx].status = .completed
                 state.actionItems[idx].updatedAt = nowISO
@@ -421,7 +462,16 @@ struct ToggleAppleReminderCompletionIntent: AppIntent {
                 SharedStore.pruneDailyBriefing(in: &state, removedTitle: state.actionItems[idx].title)
                 state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             }
-            notifyWidgetsAndApp()
+            if affectedFocus {
+                await syncFocusLiveActivities(nil)
+                reloadFocusControlCenter()
+            }
+            notifyWidgetsAndApp(
+                target: .forActionMutation(
+                    affectsPendingSuggestions: false,
+                    affectsFocusSession: affectedFocus
+                )
+            )
             if enqueued {
                 let res = try? await runAuthedIntentCall(
                     expectedAccountKey: accountKey,
@@ -529,7 +579,7 @@ struct CycleAutonomyModeIntent: AppIntent {
             updatedPreferences = state.preferences
         }
         guard updated else { return .result() }
-        notifyWidgetsAndApp()
+        notifyWidgetsAndApp(target: .quickCaptureOnly)
         let preferencesToSync = updatedPreferences
         _ = try? await runAuthedIntentCall(
             expectedAccountKey: accountKey,
@@ -551,7 +601,7 @@ struct CycleWidgetFilterIntent: AppIntent {
         SharedStore.shared.mutate { state in
             state.widgetFilter = state.widgetFilter == .all ? .today : .all
         }
-        notifyWidgetsAndApp()
+        notifyWidgetsAndApp(target: .todayFilterOnly)
         return .result()
     }
 }
@@ -625,7 +675,10 @@ struct CaptureThoughtIntent: AppIntent {
             guard mirrored != nil else {
                 return .result(dialog: "Saved in the cloud. Open Meeker to sync this device.")
             }
-            notifyWidgetsAndApp()
+            let hasPending = cloud.actionItems.contains { $0.status == .pending }
+            notifyWidgetsAndApp(
+                target: .forActionMutation(affectsPendingSuggestions: hasPending, affectsFocusSession: false)
+            )
             return .result(dialog: IntentDialog(stringLiteral: cloud.spokenSummary))
         }
 
@@ -649,7 +702,10 @@ struct CaptureThoughtIntent: AppIntent {
         guard saved != nil else {
             return .result(dialog: "I couldn’t save that thought. Open Meeker and try again.")
         }
-        notifyWidgetsAndApp()
+        let hasPending = parsed.items.contains { $0.status == .pending }
+        notifyWidgetsAndApp(
+            target: .forActionMutation(affectsPendingSuggestions: hasPending, affectsFocusSession: false)
+        )
         let count = parsed.items.count
         let reply = count == 0
             ? "Saved your thought to Meeker."
@@ -799,7 +855,7 @@ struct QuickAddTaskIntent: AppIntent {
                     s.actionItems[index] = serverItem
                 }
             }
-            if synced != nil { WidgetCenter.shared.reloadAllTimelines() }
+            if synced != nil { reloadWidgets(for: .actionsAndBriefing) }
         }
 
         let prioNote = priority >= .high ? " as \(priority.displayName.lowercased()) priority" : ""

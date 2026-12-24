@@ -903,4 +903,226 @@ struct AppleDeviceIntelligenceTests {
         #expect(!ApplePlatformCopy.openSettingsTitle(isMac: true).contains("iOS"))
         #expect(!ApplePlatformCopy.openSettingsHint(isMac: true).contains("iOS"))
     }
+
+    @Test func widgetReloadTargetScopesDynamicWidgetsPrecisely() {
+        #expect(WidgetReloadTarget.focusOnly.widgetKinds == [FocusWidgetTimeline.kind])
+        #expect(WidgetReloadTarget.todayFilterOnly.widgetKinds == [WidgetReloadTarget.todayHubKind])
+        #expect(WidgetReloadTarget.quickCaptureOnly.widgetKinds == [WidgetReloadTarget.quickCaptureKind])
+        #expect(
+            WidgetReloadTarget.actionsAndBriefing.widgetKinds
+                == [WidgetReloadTarget.todayHubKind, WidgetReloadTarget.lockScreenKind]
+        )
+        #expect(
+            WidgetReloadTarget.actionsAndQuickCapture.widgetKinds
+                == [WidgetReloadTarget.todayHubKind, WidgetReloadTarget.lockScreenKind, WidgetReloadTarget.quickCaptureKind]
+        )
+        #expect(
+            WidgetReloadTarget.actionsAndFocus.widgetKinds
+                == [WidgetReloadTarget.todayHubKind, WidgetReloadTarget.lockScreenKind, FocusWidgetTimeline.kind]
+        )
+        #expect(
+            WidgetReloadTarget.allDynamic.widgetKinds
+                == [
+                    WidgetReloadTarget.todayHubKind,
+                    WidgetReloadTarget.lockScreenKind,
+                    FocusWidgetTimeline.kind,
+                    WidgetReloadTarget.quickCaptureKind,
+                ]
+        )
+
+        #expect(
+            WidgetReloadTarget.forActionMutation(affectsPendingSuggestions: false, affectsFocusSession: false)
+                == .actionsAndBriefing
+        )
+        #expect(
+            WidgetReloadTarget.forActionMutation(affectsPendingSuggestions: true, affectsFocusSession: false)
+                == .actionsAndQuickCapture
+        )
+        #expect(
+            WidgetReloadTarget.forActionMutation(affectsPendingSuggestions: false, affectsFocusSession: true)
+                == .actionsAndFocus
+        )
+        #expect(
+            WidgetReloadTarget.forActionMutation(affectsPendingSuggestions: true, affectsFocusSession: true)
+                == .allDynamic
+        )
+
+        // Negative controls: Focus/filter/plain-task mutations do not wake QuickCaptureWidget;
+        // autonomy-only mutations do not wake TodayHub, LockScreen, or Focus widgets.
+        for target in [WidgetReloadTarget.focusOnly, .todayFilterOnly, .actionsAndBriefing, .actionsAndFocus] {
+            #expect(!target.widgetKinds.contains(WidgetReloadTarget.quickCaptureKind))
+        }
+        #expect(!WidgetReloadTarget.quickCaptureOnly.widgetKinds.contains(WidgetReloadTarget.todayHubKind))
+        #expect(!WidgetReloadTarget.quickCaptureOnly.widgetKinds.contains(FocusWidgetTimeline.kind))
+    }
+
+    @Test func externalStoreChangeScopeGatesEventKitAndReportWarming() {
+        let baseTask = ActionItem(
+            id: "act_1",
+            sessionId: "s1",
+            kind: .task,
+            title: "Ship build",
+            status: .created
+        )
+        let completedTask = ActionItem(
+            id: "act_1",
+            sessionId: "s1",
+            kind: .task,
+            title: "Ship build",
+            status: .completed
+        )
+        var highPriorityTask = baseTask
+        highPriorityTask.priority = .urgent
+        var recurringTask = baseTask
+        recurringTask.recurrence = .weekly
+
+        var researchGenerating = ActionItem(
+            id: "act_r1",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Battery study",
+            status: .completed,
+            whitePaperId: "wp_1",
+            whitePaperStatus: .completed
+        )
+        researchGenerating.infographicStatus = .rendering
+        var researchCompleted = researchGenerating
+        researchCompleted.infographicStatus = .completed
+        var researchNewVariant = researchCompleted
+        researchNewVariant.infographicVariantCount = 2
+
+        let briefOnlyQuery = ActionItem(
+            id: "act_r2",
+            sessionId: "s1",
+            kind: .searchQuery,
+            title: "Quick brief query",
+            status: .completed
+        )
+
+        // Negative control: unchanged or stale diskVersion triggers neither reminders nor report warming.
+        let stale = ExternalStoreChangeScope.classify(
+            previousVersion: 5,
+            diskVersion: 5,
+            sameAccount: true,
+            previousActions: [baseTask],
+            diskActions: [completedTask],
+            previousSyncReminders: true,
+            diskSyncReminders: true
+        )
+        #expect(stale == ExternalStoreChangeScope(hasNewerVersion: false, affectsReminders: false, affectsResearchReports: false))
+
+        // Negative control: newer version with identical actions (e.g. Focus timer or widget filter change) skips both.
+        let focusOnly = ExternalStoreChangeScope.classify(
+            previousVersion: 5,
+            diskVersion: 6,
+            sameAccount: true,
+            previousActions: [baseTask, researchCompleted],
+            diskActions: [baseTask, researchCompleted],
+            previousSyncReminders: true,
+            diskSyncReminders: true
+        )
+        #expect(focusOnly == ExternalStoreChangeScope(hasNewerVersion: true, affectsReminders: false, affectsResearchReports: false))
+
+        // Positive control: task completion, priority change, or recurrence change affects reminders without report warming.
+        let taskMutated = ExternalStoreChangeScope.classify(
+            previousVersion: 5,
+            diskVersion: 6,
+            sameAccount: true,
+            previousActions: [baseTask, researchCompleted],
+            diskActions: [completedTask, researchCompleted],
+            previousSyncReminders: true,
+            diskSyncReminders: true
+        )
+        #expect(taskMutated == ExternalStoreChangeScope(hasNewerVersion: true, affectsReminders: true, affectsResearchReports: false))
+
+        let priorityMutated = ExternalStoreChangeScope.classify(
+            previousVersion: 5,
+            diskVersion: 6,
+            sameAccount: true,
+            previousActions: [baseTask],
+            diskActions: [highPriorityTask],
+            previousSyncReminders: true,
+            diskSyncReminders: true
+        )
+        #expect(priorityMutated == ExternalStoreChangeScope(hasNewerVersion: true, affectsReminders: true, affectsResearchReports: false))
+
+        let recurrenceMutated = ExternalStoreChangeScope.classify(
+            previousVersion: 5,
+            diskVersion: 6,
+            sameAccount: true,
+            previousActions: [baseTask],
+            diskActions: [recurringTask],
+            previousSyncReminders: true,
+            diskSyncReminders: true
+        )
+        #expect(recurrenceMutated == ExternalStoreChangeScope(hasNewerVersion: true, affectsReminders: true, affectsResearchReports: false))
+
+        // Negative control: task mutation while syncAppleReminders is disabled does not trigger EventKit scan.
+        let remindersDisabled = ExternalStoreChangeScope.classify(
+            previousVersion: 5,
+            diskVersion: 6,
+            sameAccount: true,
+            previousActions: [baseTask],
+            diskActions: [completedTask],
+            previousSyncReminders: false,
+            diskSyncReminders: false
+        )
+        #expect(remindersDisabled.affectsReminders == false)
+
+        // Positive control: infographic generating -> completed transition triggers report warming without EventKit scan.
+        let studioFinished = ExternalStoreChangeScope.classify(
+            previousVersion: 5,
+            diskVersion: 6,
+            sameAccount: true,
+            previousActions: [baseTask, researchGenerating],
+            diskActions: [baseTask, researchCompleted],
+            previousSyncReminders: true,
+            diskSyncReminders: true
+        )
+        #expect(studioFinished == ExternalStoreChangeScope(hasNewerVersion: true, affectsReminders: false, affectsResearchReports: true))
+
+        // Positive control: variant count increment triggers report warming.
+        let variantAdded = ExternalStoreChangeScope.classify(
+            previousVersion: 5,
+            diskVersion: 6,
+            sameAccount: true,
+            previousActions: [researchCompleted],
+            diskActions: [researchNewVariant],
+            previousSyncReminders: true,
+            diskSyncReminders: true
+        )
+        #expect(variantAdded.affectsResearchReports == true)
+
+        // Positive control: brief-only searchQuery (whitePaperId == nil) addition triggers report warming.
+        let briefAdded = ExternalStoreChangeScope.classify(
+            previousVersion: 5,
+            diskVersion: 6,
+            sameAccount: true,
+            previousActions: [baseTask],
+            diskActions: [baseTask, briefOnlyQuery],
+            previousSyncReminders: true,
+            diskSyncReminders: true
+        )
+        #expect(briefAdded == ExternalStoreChangeScope(hasNewerVersion: true, affectsReminders: false, affectsResearchReports: true))
+    }
+
+    @Test func spotlightPurgeGateAndBiometryProbePolicyCoalesceRepeatedWork() {
+        var spotlight = SpotlightPurgeGate()
+        #expect(spotlight.shouldPurgeOnDisabledSync() == true)
+        // Negative control: subsequent persists while disabled do not re-purge.
+        #expect(spotlight.shouldPurgeOnDisabledSync() == false)
+        #expect(spotlight.shouldPurgeOnDisabledSync() == false)
+        spotlight.noteEnabled()
+        #expect(spotlight.shouldPurgeOnDisabledSync() == true)
+
+        var biometry = BiometryProbePolicy()
+        #expect(biometry.shouldProbe() == true)
+        // Negative control: duplicate probe in same foreground cycle (e.g. didBecomeActive after willEnterForeground) skipped.
+        #expect(biometry.shouldProbe() == false)
+        // Force probe still runs when explicitly requested (e.g. after background return or manual check).
+        #expect(biometry.shouldProbe(force: true) == true)
+        biometry.noteDidEnterBackground()
+        #expect(biometry.shouldProbe() == true)
+        #expect(biometry.shouldProbe() == false)
+    }
 }
