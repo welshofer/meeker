@@ -771,4 +771,44 @@ struct AppleDeviceIntelligenceTests {
         let nanLevel = nanFloats.withUnsafeBufferPointer { AudioPCMLevelMeter.normalizedRMS(floatSamples: $0) }
         #expect(nanLevel == AudioPCMLevelMeter.noiseFloor)
     }
+
+    @Test func focusCompletionHapticLatchFiresOnceOnLiveFinishAndRearmsOnExtensionOrRestart() {
+        var latch = FocusCompletionHapticLatch()
+
+        // Opening while running seeds the latch without buzzing.
+        let initialRunning = latch.observe(sessionId: "f1", totalDurationSeconds: 1500, isFinished: false)
+        #expect(!initialRunning)
+        let stillRunning = latch.observe(sessionId: "f1", totalDurationSeconds: 1500, isFinished: false)
+        #expect(!stillRunning)
+
+        // Crossing 00:00 fires exactly once.
+        let firstFinish = latch.observe(sessionId: "f1", totalDurationSeconds: 1500, isFinished: true)
+        #expect(firstFinish)
+        let repeatedRedraw = latch.observe(sessionId: "f1", totalDurationSeconds: 1500, isFinished: true)
+        #expect(!repeatedRedraw)
+
+        // Extending by +5 min changes totalDurationSeconds -> re-arms without buzzing, then fires at new 00:00.
+        let extendedRunning = latch.observe(sessionId: "f1", totalDurationSeconds: 1800, isFinished: false)
+        #expect(!extendedRunning)
+        let extendedFinish = latch.observe(sessionId: "f1", totalDurationSeconds: 1800, isFinished: true)
+        #expect(extendedFinish)
+
+        // Restarting with a new sessionId re-arms cleanly.
+        let restartedRunning = latch.observe(sessionId: "f2", totalDurationSeconds: 900, isFinished: false)
+        #expect(!restartedRunning)
+        let restartedFinish = latch.observe(sessionId: "f2", totalDurationSeconds: 900, isFinished: true)
+        #expect(restartedFinish)
+
+        // Negative control: opening FocusSessionView on an already-finished session never emits a spurious buzz.
+        var freshLatch = FocusCompletionHapticLatch()
+        let openedAlreadyFinished = freshLatch.observe(sessionId: "f3", totalDurationSeconds: 600, isFinished: true)
+        #expect(!openedAlreadyFinished)
+        let stayedFinished = freshLatch.observe(sessionId: "f3", totalDurationSeconds: 600, isFinished: true)
+        #expect(!stayedFinished)
+
+        // Negative control: reset clears prior observation so next observation re-seeds safely.
+        latch.reset()
+        let postResetAlreadyFinished = latch.observe(sessionId: "f2", totalDurationSeconds: 900, isFinished: true)
+        #expect(!postResetAlreadyFinished)
+    }
 }

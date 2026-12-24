@@ -14,13 +14,14 @@ final class AppleHapticsEngine {
     private var engine: CHHapticEngine?
     private var supportsHaptics: Bool { CHHapticEngine.capabilitiesForHardware().supportsHaptics }
 
-    func play(_ signature: AppleHapticSignature) {
+    @discardableResult
+    func play(_ signature: AppleHapticSignature) -> Bool {
         guard AppleHapticSignature.shouldPlay(
             hapticsEnabled: MeekerHaptics.isEnabled,
             hardwareSupportsHaptics: supportsHaptics
         ) else {
             if !MeekerHaptics.isEnabled { stopEngine() }
-            return
+            return false
         }
         do {
             let hapticEngine = try prepareEngineIfNeeded()
@@ -37,8 +38,10 @@ final class AppleHapticsEngine {
             let pattern = try CHHapticPattern(events: events, parameters: [])
             let player = try hapticEngine.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
+            return true
         } catch {
             engine = nil
+            return false
         }
     }
 
@@ -77,7 +80,8 @@ final class AppleHapticsEngine {
         return created
     }
     #else
-    func play(_ signature: AppleHapticSignature) {}
+    @discardableResult
+    func play(_ signature: AppleHapticSignature) -> Bool { false }
     func stopEngine() {}
     #endif
 }

@@ -308,7 +308,7 @@ final class MeetingCaptureEngine {
             startTimer()
             LiveActivityManager.shared.start(sessionId: started.id, meeting: true)
             updateMeetingLiveActivity(audioLevel: 0.14)
-            MeekerHaptics.lightTap()
+            MeekerHaptics.recordingStarted()
         } catch {
             lastError = error.localizedDescription
             statusMessage = "Could not start meeting."
@@ -384,6 +384,7 @@ final class MeetingCaptureEngine {
         statusMessage = "Flushing final audio segment..."
         stopTimer()
 
+        let wasRecording = isRecording
         let finalChunk = tapWriter?.flushFinal()
         removeAudioSessionObservers()
         stopAudioInternal()
@@ -392,6 +393,9 @@ final class MeetingCaptureEngine {
         userRequestedPause = false
         isAudioInterrupted = false
         LiveActivityManager.shared.end()
+        if wasRecording {
+            MeekerHaptics.recordingStopped()
+        }
 
         if let finalChunk {
             enqueueChunkUpload(finalChunk, meetingId: mtgId, model: model)

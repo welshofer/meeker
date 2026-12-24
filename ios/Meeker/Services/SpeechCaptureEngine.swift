@@ -400,7 +400,7 @@ final class SpeechCaptureEngine {
             engine.prepare()
             try engine.start()
             isRecording = true
-            AppleHapticsEngine.shared.play(.voiceStart)
+            MeekerHaptics.recordingStarted()
             sampleRateHz = Int(inputFormat.sampleRate)
             recordingStartDate = Date()
             installAudioSessionObservers()
@@ -437,7 +437,7 @@ final class SpeechCaptureEngine {
         let wasRecording = isRecording
         let url = wasRecording ? stopRecordingInternal(deactivateSession: true, allowFinalDrain: allowFinalDrain) : nil
         if wasRecording && playHaptic {
-            AppleHapticsEngine.shared.play(.voiceStop)
+            MeekerHaptics.recordingStopped()
         }
         lastCapturedAudioURL = url
         return url
