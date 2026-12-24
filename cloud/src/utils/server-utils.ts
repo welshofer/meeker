@@ -910,6 +910,38 @@ export interface RateLimitResult {
   resetEpochSeconds: number;
 }
 
+export const DEFAULT_HTML_ASSET_HYDRATION_CONCURRENCY = 4;
+export const DEFAULT_HTML_ASSET_HYDRATION_MAX_BYTES = 32 * 1024 * 1024; // 32 MiB ceiling per HTML render
+
+/**
+ * Hydrate report asset blobs with bounded concurrency and a hard total-byte cap so public
+ * share links (`/r/:token`) and standalone HTML exports cannot trigger OOM or storage bursts.
+ */
+export async function hydrateReportAssetsBounded<TAsset, TBlob extends { data: Buffer }>(
+  assets: readonly TAsset[],
+  loadBlob: (asset: TAsset) => Promise<TBlob | null>,
+  opts?: { concurrency?: number; maxTotalBytes?: number },
+): Promise<TBlob[]> {
+  if (assets.length === 0) return [];
+  const concurrency = Math.max(1, Math.min(8, Math.floor(opts?.concurrency ?? DEFAULT_HTML_ASSET_HYDRATION_CONCURRENCY)));
+  const maxTotalBytes = Math.max(0, Math.floor(opts?.maxTotalBytes ?? DEFAULT_HTML_ASSET_HYDRATION_MAX_BYTES));
+  const kept: TBlob[] = [];
+  let totalBytes = 0;
+
+  for (let start = 0; start < assets.length && totalBytes < maxTotalBytes; start += concurrency) {
+    const batch = assets.slice(start, start + concurrency);
+    const batchBlobs = await Promise.all(batch.map(asset => loadBlob(asset).catch(() => null)));
+    for (const blob of batchBlobs) {
+      if (!blob) continue;
+      // Skip an individual blob that exceeds remaining budget without blocking smaller trailing figures.
+      if (totalBytes + blob.data.length > maxTotalBytes) continue;
+      totalBytes += blob.data.length;
+      kept.push(blob);
+    }
+  }
+  return kept;
+}
+
 export function createKeyedSingleflight<T>(): (key: string, fn: () => Promise<T>) => Promise<T> {
   const inFlight = new Map<string, Promise<T>>();
   return (key: string, fn: () => Promise<T>): Promise<T> => {
@@ -1586,6 +1618,31 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(shouldSkipDuplicateActionExecution({ kind: "task", status: "failed", externalId: undefined }), false);
   assert.equal(shouldSkipDuplicateActionExecution({ kind: "calendarEvent", status: "failed", externalId: undefined }), false);
   assert.equal(shouldSkipDuplicateActionExecution({ kind: "searchQuery", status: "completed", externalId: undefined }), false);
+
+  // REL-4: bounded-concurrency + byte-capped report asset hydration (deterministic index order + oversize skip)
+  let activeLoads = 0;
+  let maxObservedConcurrency = 0;
+  const hydrated = await hydrateReportAssetsBounded(
+    [
+      { id: "a0", size: 400, delayMs: 20 }, // slower than a1 — must still land first!
+      { id: "a1", size: 400, delayMs: 4 },
+      { id: "a_huge", size: 900, delayMs: 4 }, // exceeds remaining 200B budget -> skipped
+      { id: "a3", size: 150, delayMs: 4 }, // fits inside remaining 200B budget -> kept!
+      { id: "a4", size: 400, delayMs: 4 },
+    ],
+    async asset => {
+      activeLoads++;
+      maxObservedConcurrency = Math.max(maxObservedConcurrency, activeLoads);
+      await new Promise(r => setTimeout(r, asset.delayMs));
+      activeLoads--;
+      return { id: asset.id, data: Buffer.alloc(asset.size) };
+    },
+    { concurrency: 2, maxTotalBytes: 1000 },
+  );
+  assert.ok(maxObservedConcurrency <= 2, `Expected concurrency <= 2, got ${maxObservedConcurrency}`);
+  const hydratedTotalBytes = hydrated.reduce((sum, b) => sum + b.data.length, 0);
+  assert.ok(hydratedTotalBytes <= 1000, `Expected hydrated bytes <= 1000, got ${hydratedTotalBytes}`);
+  assert.deepEqual(hydrated.map(b => b.id), ["a0", "a1", "a3"], "Must preserve deterministic index order and keep small trailing asset after skipping oversized blob");
 
   console.log("server-utils self-check ✓");
   })().catch(err => {

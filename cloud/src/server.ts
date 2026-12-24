@@ -34,6 +34,7 @@ import {
   evaluateGzipCompression,
   formatQuickCaptureSpokenSummary,
   formatStructuredRequestLog,
+  hydrateReportAssetsBounded,
   isAllowedPatchOnAction,
   isAutoExecutable,
   isOriginAllowed,
@@ -579,11 +580,10 @@ app.get("/r/:token", shareReaderRateLimit, asyncHandler(async (req, res) => {
       return;
     }
 
-    const blobs = (
-      await Promise.all(
-        report.assets.map(a => store.getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, a.id).catch(() => null)),
-      )
-    ).filter((b): b is NonNullable<typeof b> => Boolean(b));
+    const blobs = await hydrateReportAssetsBounded(
+      report.assets,
+      a => store.getWhitePaperAssetBlob(shareLink.userId, shareLink.reportId, a.id).catch(() => null),
+    );
 
     const html = renderShareableReaderHTML({
       report,
@@ -1383,6 +1383,10 @@ api.post("/research/:itemId/whitepaper", aiRateLimit, asyncHandler(async (req, r
     res.status(400).json({ error: "White paper generation requires a research item" });
     return;
   }
+  if (isTerminalActionStatus(item.status)) {
+    res.status(409).json({ error: `Cannot start white paper generation on a ${item.status} action item.` });
+    return;
+  }
 
   try {
     const started = await startWhitePaperJob({
@@ -1488,11 +1492,13 @@ api.get("/research/reports/:reportId/html", asyncHandler(async (req, res) => {
   const visualTheme = normalizeVisualThemeId(
     typeof req.query.visualTheme === "string" ? req.query.visualTheme : report.googleDocThemeId,
   );
-  const [blobsRaw, prefs] = await Promise.all([
-    Promise.all(report.assets.map(a => store.getWhitePaperAssetBlob(userId, reportId, a.id).catch(() => null))),
+  const [blobs, prefs] = await Promise.all([
+    hydrateReportAssetsBounded(
+      report.assets,
+      a => store.getWhitePaperAssetBlob(userId, reportId, a.id).catch(() => null),
+    ),
     store.getPreferences(userId).catch(() => null),
   ]);
-  const blobs = blobsRaw.filter((b): b is NonNullable<typeof b> => Boolean(b));
   const html = renderWhitePaperStandaloneHTML(report, blobs, style, prefs?.brandKit, visualTheme);
   applyReportHtmlSecurityHeaders((k, v) => res.setHeader(k, v));
   res.setHeader("Content-Type", "text/html; charset=utf-8");

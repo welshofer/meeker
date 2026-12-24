@@ -40,6 +40,24 @@ function dosDateTime(date: Date): { time: number; date: number } {
   return { time: dosTime, date: dosDate };
 }
 
+export function sanitizeZipEntryName(rawName: string): string {
+  const normalized = String(rawName || "")
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/\\/g, "/");
+  const safeSegments: string[] = [];
+  for (const rawSeg of normalized.split("/")) {
+    let seg = rawSeg.trim();
+    if (!seg || seg === "." || seg === "..") continue;
+    // Strip Windows drive prefixes even after leading slashes, traversal segments, or spaces (e.g. "/C:/evil", "../C:\\evil").
+    if (safeSegments.length === 0) {
+      seg = seg.replace(/^[A-Za-z]:+/, "").trim();
+      if (!seg || seg === "." || seg === "..") continue;
+    }
+    safeSegments.push(seg);
+  }
+  return safeSegments.length > 0 ? safeSegments.join("/") : "file";
+}
+
 export function buildZipArchive(entries: ZipEntryInput[], now = new Date()): Buffer {
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];
@@ -47,7 +65,7 @@ export function buildZipArchive(entries: ZipEntryInput[], now = new Date()): Buf
   const dt = dosDateTime(now);
 
   for (const entry of entries) {
-    const cleanName = entry.name.replace(/^\/+/, "").replace(/\\/g, "/");
+    const cleanName = sanitizeZipEntryName(entry.name);
     const nameBuf = Buffer.from(cleanName, "utf8");
     const rawBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, "utf8");
     const crc = crc32(rawBuf);
@@ -122,5 +140,19 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(zip.readUInt32LE(0), 0x04034b50);
   assert.equal(zip.readUInt32LE(zip.length - 22), 0x06054b50);
   assert.equal(zip.readUInt16LE(zip.length - 12), 3);
+
+  // REL-4: Zip-slip traversal & drive-prefix sanitization checks
+  assert.equal(sanitizeZipEntryName("../../etc/passwd"), "etc/passwd");
+  assert.equal(sanitizeZipEntryName("/abs/path/./report.md"), "abs/path/report.md");
+  assert.equal(sanitizeZipEntryName("C:\\evil\\..\\assets\\fig-1.png"), "evil/assets/fig-1.png");
+  assert.equal(sanitizeZipEntryName("/C:/evil/fig.png"), "evil/fig.png");
+  assert.equal(sanitizeZipEntryName("../C:\\evil\\fig.png"), "evil/fig.png");
+  assert.equal(sanitizeZipEntryName(" C:\\evil\\fig.png"), "evil/fig.png");
+  assert.equal(sanitizeZipEntryName("assets\r\n/fig-1.png"), "assets/fig-1.png");
+  assert.equal(sanitizeZipEntryName("../../../"), "file");
+  assert.equal(sanitizeZipEntryName("assets/fig-1.svg"), "assets/fig-1.svg");
+  const traversalZip = buildZipArchive([{ name: "../../secret.txt", data: "safe" }]);
+  assert.ok(!traversalZip.toString("latin1").includes(".."), "ZIP headers must never contain '..' traversal segments");
+  assert.ok(traversalZip.toString("latin1").includes("secret.txt"));
   console.log("zip-builder self-check ✓");
 }
