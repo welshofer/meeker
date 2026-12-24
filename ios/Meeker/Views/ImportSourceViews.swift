@@ -2157,6 +2157,7 @@ private struct ImportSubmitButton: View {
 // MARK: - 2. Attached Sources Strip View (for ResearchReportSheet)
 
 struct AttachedSourcesStripView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let sources: [UserSourceAttachment]
     let canAddMore: Bool
     let onAddSource: () -> Void
@@ -2252,7 +2253,7 @@ struct AttachedSourcesStripView: View {
                     Button(action: onAddSource) {
                         HStack(spacing: 3.5) {
                             Image(systemName: "plus")
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.caption2.weight(.bold))
                             Text("Add Source")
                                 .font(.caption2.weight(.bold))
                         }
@@ -2260,8 +2261,10 @@ struct AttachedSourcesStripView: View {
                         .padding(.vertical, 5.5)
                         .background(MeekerTheme.amber.opacity(0.15), in: Capsule())
                         .foregroundStyle(MeekerTheme.amber)
+                        .higTouchTarget()
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                     .accessibilityLabel("Add another source to this report")
                 }
             }
@@ -2273,7 +2276,7 @@ struct AttachedSourcesStripView: View {
                         isExpanded: expandedSourceIds.contains(source.id),
                         onToggleExpand: {
                             MeekerHaptics.lightTap()
-                            withAnimation(.snappy(duration: 0.22)) {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                                 if expandedSourceIds.contains(source.id) {
                                     expandedSourceIds.remove(source.id)
                                 } else {
@@ -2369,18 +2372,20 @@ private struct AttachedSourceRowView: View {
                                 .lineLimit(1)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!hasDetails)
 
                 if let externalURL {
                     Link(destination: externalURL) {
                         Image(systemName: "arrow.up.right.square")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(MeekerTheme.cobalt)
-                            .padding(5)
+                            .higTouchTarget()
                     }
+                    .hoverEffect(.highlight)
                     .accessibilityLabel("Open \(source.title) link")
                 }
 
@@ -2389,9 +2394,10 @@ private struct AttachedSourceRowView: View {
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.secondary)
-                            .padding(5)
+                            .higTouchTarget()
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                     .accessibilityLabel(isExpanded ? "Hide source details" : "Show source summary and key points")
                 }
 
@@ -2399,9 +2405,10 @@ private struct AttachedSourceRowView: View {
                     Image(systemName: "trash")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(MeekerTheme.coral.opacity(0.85))
-                        .padding(5)
+                        .higTouchTarget()
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .accessibilityLabel("Remove \(source.title)")
             }
 
