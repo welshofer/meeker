@@ -47,8 +47,14 @@ public enum OfflineMutationQueue {
                 return next
             }
             next.removeAll { $0.itemId == mutation.itemId && $0.kind == .create }
-        case .undo, .dismiss:
-            // Undo or dismiss supersedes any prior queued mutations for the same item.
+        case .dismiss:
+            // Dismiss is a monotonic terminal tombstone and supersedes any prior queued mutations for the same item.
+            next.removeAll { $0.itemId == mutation.itemId }
+        case .undo:
+            // Never downgrade an already-queued dismiss tombstone; otherwise undo supersedes prior mutations.
+            if next.contains(where: { $0.itemId == mutation.itemId && $0.kind == .dismiss }) {
+                return next
+            }
             next.removeAll { $0.itemId == mutation.itemId }
         case .update:
             // Never supersede a pending dismiss; keep prior create/approve/undo order and deduplicate older updates.
@@ -57,11 +63,17 @@ public enum OfflineMutationQueue {
             }
             next.removeAll { $0.itemId == mutation.itemId && $0.kind == .update }
         case .complete, .uncomplete:
-            // Replace prior completion toggles for the same item, preserving an earlier create/approve if present.
-            next.removeAll { $0.itemId == mutation.itemId && ($0.kind == .complete || $0.kind == .uncomplete || $0.kind == .undo || $0.kind == .dismiss) }
+            // Never delete or override a queued dismiss/undo tombstone; replace prior completion toggles preserving create/approve.
+            if next.contains(where: { $0.itemId == mutation.itemId && ($0.kind == .dismiss || $0.kind == .undo) }) {
+                return next
+            }
+            next.removeAll { $0.itemId == mutation.itemId && ($0.kind == .complete || $0.kind == .uncomplete) }
         case .approve:
-            // Deduplicate repeated approve requests for the same item and supersede prior undo/dismiss, keeping .create if present.
-            next.removeAll { $0.itemId == mutation.itemId && ($0.kind == .approve || $0.kind == .undo || $0.kind == .dismiss) }
+            // Never delete or override a queued dismiss/undo tombstone; deduplicate repeated approve requests keeping .create.
+            if next.contains(where: { $0.itemId == mutation.itemId && ($0.kind == .dismiss || $0.kind == .undo) }) {
+                return next
+            }
+            next.removeAll { $0.itemId == mutation.itemId && $0.kind == .approve }
         }
         next.append(mutation)
         if next.count > maxQueueSize {
