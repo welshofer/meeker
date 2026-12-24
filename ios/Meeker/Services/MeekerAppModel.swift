@@ -266,7 +266,36 @@ final class MeekerAppModel {
     var adkEvents: [AdkEventSummary] = []
 
     // White Paper Studio state (reports & downloaded Nano Banana / SVG assets)
-    var whitePaperReports: [String: WhitePaperReport] = [:]
+    var whitePaperReports: [String: WhitePaperReport] = [:] {
+        didSet {
+            guard !isPruningWhitePaperReports else { return }
+            if whitePaperReports.isEmpty {
+                whitePaperReportOrder.removeAll()
+                return
+            }
+            var touched: Set<String> = []
+            for (key, value) in whitePaperReports {
+                if oldValue[key] != value {
+                    ByteBoundedLRUPolicy.touch(key, in: &whitePaperReportOrder)
+                    touched.insert(key)
+                }
+            }
+            whitePaperReportOrder.removeAll { whitePaperReports[$0] == nil }
+            if whitePaperReports.count > Self.maxWhitePaperReportMemoryEntries {
+                isPruningWhitePaperReports = true
+                defer { isPruningWhitePaperReports = false }
+                let protected = activeProtectedWhitePaperReportIds(including: touched)
+                ByteBoundedLRUPolicy.enforceBudget(
+                    storage: &whitePaperReports,
+                    order: &whitePaperReportOrder,
+                    protectedKeys: protected,
+                    maxEntries: Self.maxWhitePaperReportMemoryEntries,
+                    maxBytes: Int.max,
+                    byteCount: { _ in 0 }
+                )
+            }
+        }
+    }
     var whitePaperAssetPayloads: [String: WhitePaperAssetPayload] = [:]
     var whitePaperLoadingAssetKeys: Set<String> = []
     /// Observed cache of rendered Infographic Studio image bytes (PNG/JPEG),
@@ -364,11 +393,17 @@ final class MeekerAppModel {
     @ObservationIgnored private var liveSyncStreamGeneration: Int = 0
     @ObservationIgnored private var lastActionsETag: String?
     private static let maxInfographicMemoryEntries = 12
+    private static let maxInfographicMemoryBytes = 24 * 1024 * 1024
     private static let maxVideoThumbnailMemoryEntries = 20
+    private static let maxVideoThumbnailMemoryBytes = 12 * 1024 * 1024
     private static let maxWhitePaperAssetPayloadEntries = 36
+    private static let maxWhitePaperAssetPayloadBytes = 24 * 1024 * 1024
+    private static let maxWhitePaperReportMemoryEntries = 24
     @ObservationIgnored private var infographicImageCacheOrder: [String] = []
     @ObservationIgnored private var videoThumbnailCacheOrder: [String] = []
     @ObservationIgnored private var whitePaperAssetPayloadOrder: [String] = []
+    @ObservationIgnored private var whitePaperReportOrder: [String] = []
+    @ObservationIgnored private var isPruningWhitePaperReports = false
     @ObservationIgnored private let parallaxStoryThumbnailCache = BoundedDataCache(
         totalCostLimit: 24 * 1024 * 1024,
         countLimit: 32,
@@ -683,6 +718,49 @@ final class MeekerAppModel {
         Task { await checkCloudHealthAndSync() }
     }
 
+    private func touchWhitePaperReport(_ reportId: String) {
+        guard whitePaperReports[reportId] != nil else { return }
+        ByteBoundedLRUPolicy.touch(reportId, in: &whitePaperReportOrder)
+    }
+
+    private func activeProtectedWhitePaperReportIds(including extra: Set<String> = []) -> Set<String> {
+        var protected = extra
+        protected.formUnion(whitePaperPollTasks.keys)
+        protected.formUnion(whitePaperVariantPollTasks.keys)
+        protected.formUnion(enrichResearchPollTasks.keys)
+        protected.formUnion(fullAudioPollTasks.keys)
+        protected.formUnion(googleSlidesPollTasks.keys)
+        protected.formUnion(googleSheetPollTasks.keys)
+        protected.formUnion(infographicPollTasks.keys)
+        protected.formUnion(videoPollTasks.keys)
+        protected.formUnion(parallaxStoryPollTasks.keys)
+        if let visibleItemId = MeekerNotificationManager.shared.activeVisibleResearchItemId {
+            protected.insert(Self.briefSlidesReportId(for: visibleItemId))
+            protected.insert(Self.briefSheetReportId(for: visibleItemId))
+            protected.insert(Self.briefInfographicReportId(for: visibleItemId))
+            protected.insert(Self.briefVideoReportId(for: visibleItemId))
+            if let visibleItem = actionItems.first(where: { $0.id == visibleItemId }) {
+                protected.formUnion(candidateReportIds(for: visibleItem))
+            }
+            for (reportId, report) in whitePaperReports where report.actionItemId == visibleItemId {
+                protected.insert(reportId)
+            }
+        }
+        for (reportId, report) in whitePaperReports where
+            report.status.isInProgress
+            || report.isGeneratingFullAudio
+            || report.isGeneratingGoogleSlides
+            || report.isGeneratingGoogleSheet
+            || report.isGeneratingInfographic
+            || report.isGeneratingVideo
+            || report.isParallaxStoryRunning
+            || report.isWhitePaperVariantRunning
+            || report.isEnrichingResearch {
+            protected.insert(reportId)
+        }
+        return protected
+    }
+
     private func evictInMemoryMediaCaches() {
         infographicImageCache.removeAll()
         infographicImageCacheOrder.removeAll()
@@ -694,9 +772,18 @@ final class MeekerAppModel {
         projectChats.trimInactiveThreads()
         AudioBriefPlayer.shared.clearMemoryCache()
         DecodedImageCache.shared.removeAll()
-        if whitePaperReports.count > 20 {
-            let keepIds = Set(actionItems.compactMap(\.whitePaperId).prefix(12))
-            whitePaperReports = whitePaperReports.filter { keepIds.contains($0.key) }
+        if whitePaperReports.count > 12 {
+            isPruningWhitePaperReports = true
+            defer { isPruningWhitePaperReports = false }
+            let protected = activeProtectedWhitePaperReportIds()
+            ByteBoundedLRUPolicy.enforceBudget(
+                storage: &whitePaperReports,
+                order: &whitePaperReportOrder,
+                protectedKeys: protected,
+                maxEntries: 12,
+                maxBytes: Int.max,
+                byteCount: { _ in 0 }
+            )
         }
     }
 
@@ -4812,7 +4899,7 @@ final class MeekerAppModel {
             guard let self else { return }
             let loaded = await self.wpCache.warmReportsInBackground(reportIds: idsToWarm)
             guard !Task.isCancelled, !loaded.isEmpty else { return }
-            self.applyWarmedCachedReports(loaded)
+            self.applyWarmedCachedReports(loaded, orderedIds: idsToWarm)
         }
     }
 
@@ -4841,10 +4928,14 @@ final class MeekerAppModel {
     }
 
     @inline(never)
-    private func applyWarmedCachedReports(_ loaded: [String: WhitePaperReport]) {
+    private func applyWarmedCachedReports(_ loaded: [String: WhitePaperReport], orderedIds: [String]) {
         var infographicTargets: [(reportId: String, assetId: String?)] = []
         var videoThumbTargets: [(reportId: String, assetId: String?)] = []
-        for (id, report) in loaded where whitePaperReports.index(forKey: id) == nil {
+        var seen = Set<String>()
+        // Insert in reverse priority order so newest/top-of-list reports land at the MRU end
+        // and stay deterministically retained when total disk reports exceed the memory cap.
+        for id in orderedIds.reversed() where seen.insert(id).inserted {
+            guard let report = loaded[id], whitePaperReports.index(forKey: id) == nil else { continue }
             whitePaperReports[id] = report
             if report.hasCompletedInfographic {
                 infographicTargets.append((reportId: id, assetId: report.infographicAssetId))
@@ -5232,6 +5323,9 @@ final class MeekerAppModel {
         let shouldFetchBriefInfographic = item.isGeneratingInfographic || item.hasCompletedInfographic || item.requestedArtifact == .infographic
         let shouldFetchBriefVideo = item.isGeneratingVideo || item.hasCompletedVideo || item.requestedArtifact == .video
 
+        for candidateId in candidateReportIds(for: item) {
+            touchWhitePaperReport(candidateId)
+        }
         guard let reportId = item.whitePaperId else {
             if shouldFetchBriefSlides || shouldFetchBriefSheet || shouldFetchBriefInfographic || shouldFetchBriefVideo {
                 await ensureFirebaseAuthSession()
@@ -5292,6 +5386,7 @@ final class MeekerAppModel {
         }
         if let cached = wpCache.loadReport(reportId: reportId) {
             whitePaperReports[reportId] = cached
+            touchWhitePaperReport(reportId)
             for asset in cached.assets {
                 if let disk = wpCache.loadAsset(reportId: reportId, asset: asset) {
                     setWhitePaperAssetPayload(disk, forKey: "\(reportId)::\(asset.id)")
@@ -5447,22 +5542,15 @@ final class MeekerAppModel {
 
     private func setWhitePaperAssetPayload(_ payload: WhitePaperAssetPayload, forKey key: String) {
         whitePaperAssetPayloads[key] = payload
-        if let existingIdx = whitePaperAssetPayloadOrder.firstIndex(of: key) {
-            whitePaperAssetPayloadOrder.remove(at: existingIdx)
-        }
-        whitePaperAssetPayloadOrder.append(key)
-        while whitePaperAssetPayloads.count > Self.maxWhitePaperAssetPayloadEntries {
-            if !whitePaperAssetPayloadOrder.isEmpty {
-                let oldest = whitePaperAssetPayloadOrder.removeFirst()
-                if oldest != key {
-                    whitePaperAssetPayloads.removeValue(forKey: oldest)
-                }
-            } else if let victim = whitePaperAssetPayloads.keys.first(where: { $0 != key }) {
-                whitePaperAssetPayloads.removeValue(forKey: victim)
-            } else {
-                break
-            }
-        }
+        ByteBoundedLRUPolicy.touch(key, in: &whitePaperAssetPayloadOrder)
+        ByteBoundedLRUPolicy.enforceBudget(
+            storage: &whitePaperAssetPayloads,
+            order: &whitePaperAssetPayloadOrder,
+            protectedKeys: [key],
+            maxEntries: Self.maxWhitePaperAssetPayloadEntries,
+            maxBytes: Self.maxWhitePaperAssetPayloadBytes,
+            byteCount: { $0.data.count }
+        )
     }
 
     private func removeWhitePaperAssetPayload(forKey key: String) {
@@ -5473,7 +5561,10 @@ final class MeekerAppModel {
     func preloadWhitePaperAssets(for report: WhitePaperReport) async {
         for asset in report.assets {
             let key = "\(report.id)::\(asset.id)"
-            if whitePaperAssetPayloads[key] != nil { continue }
+            if whitePaperAssetPayloads[key] != nil {
+                ByteBoundedLRUPolicy.touch(key, in: &whitePaperAssetPayloadOrder)
+                continue
+            }
             if let disk = wpCache.loadAsset(reportId: report.id, asset: asset) {
                 setWhitePaperAssetPayload(disk, forKey: key)
                 continue
@@ -6102,7 +6193,7 @@ final class MeekerAppModel {
                !nextActiveAsset.isEmpty {
                 let nextKey = Self.infographicCacheKey(reportId: reportId, assetId: nextActiveAsset)
                 if let existingBytes = infographicImageCache[nextKey], !existingBytes.isEmpty {
-                    setInfographicCacheEntry(existingBytes, forKey: reportId)
+                    setInfographicCacheEntries(existingBytes, forKeys: [nextKey, reportId])
                 } else {
                     removeInfographicCacheEntry(forKey: reportId)
                 }
@@ -6192,24 +6283,20 @@ final class MeekerAppModel {
         return infographicImageDirectoryURL().appendingPathComponent(fileName)
     }
 
-    private func setInfographicCacheEntry(_ data: Data, forKey key: String) {
-        infographicImageCache[key] = data
-        if let existingIdx = infographicImageCacheOrder.firstIndex(of: key) {
-            infographicImageCacheOrder.remove(at: existingIdx)
+    private func setInfographicCacheEntries(_ data: Data, forKeys keys: [String]) {
+        guard !keys.isEmpty else { return }
+        for key in keys {
+            infographicImageCache[key] = data
+            ByteBoundedLRUPolicy.touch(key, in: &infographicImageCacheOrder)
         }
-        infographicImageCacheOrder.append(key)
-        while infographicImageCache.count > Self.maxInfographicMemoryEntries {
-            if !infographicImageCacheOrder.isEmpty {
-                let oldest = infographicImageCacheOrder.removeFirst()
-                if oldest != key {
-                    infographicImageCache.removeValue(forKey: oldest)
-                }
-            } else if let victim = infographicImageCache.keys.first(where: { $0 != key }) {
-                infographicImageCache.removeValue(forKey: victim)
-            } else {
-                break
-            }
-        }
+        ByteBoundedLRUPolicy.enforceBudget(
+            storage: &infographicImageCache,
+            order: &infographicImageCacheOrder,
+            protectedKeys: Set(keys),
+            maxEntries: Self.maxInfographicMemoryEntries,
+            maxBytes: Self.maxInfographicMemoryBytes,
+            byteCount: \.count
+        )
     }
 
     private func removeInfographicCacheEntry(forKey key: String) {
@@ -6221,18 +6308,18 @@ final class MeekerAppModel {
     private func storeCachedInfographicImageData(_ data: Data, reportId: String, assetId: String?) {
         let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
-        let key = Self.infographicCacheKey(reportId: reportId, assetId: effectiveAsset)
-        setInfographicCacheEntry(data, forKey: key)
+        var keys = [Self.infographicCacheKey(reportId: reportId, assetId: effectiveAsset)]
 
         let activeAsset = whitePaperReports[reportId]?.infographicAssetId?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if effectiveAsset == nil {
             if let activeAsset, !activeAsset.isEmpty {
-                setInfographicCacheEntry(data, forKey: Self.infographicCacheKey(reportId: reportId, assetId: activeAsset))
+                keys.append(Self.infographicCacheKey(reportId: reportId, assetId: activeAsset))
             }
         } else if effectiveAsset == activeAsset || (activeAsset == nil && effectiveAsset == "infographic-main") {
-            setInfographicCacheEntry(data, forKey: reportId)
+            keys.append(reportId)
         }
+        setInfographicCacheEntries(data, forKeys: keys)
     }
 
     /// Removes ONLY the specified infographic slot (never wipes other gallery variant entries).
@@ -6612,24 +6699,20 @@ final class MeekerAppModel {
         return nil
     }
 
-    private func setVideoThumbnailCacheEntry(_ data: Data, forKey key: String) {
-        videoThumbnailCache[key] = data
-        if let existingIdx = videoThumbnailCacheOrder.firstIndex(of: key) {
-            videoThumbnailCacheOrder.remove(at: existingIdx)
+    private func setVideoThumbnailCacheEntries(_ data: Data, forKeys keys: [String]) {
+        guard !keys.isEmpty else { return }
+        for key in keys {
+            videoThumbnailCache[key] = data
+            ByteBoundedLRUPolicy.touch(key, in: &videoThumbnailCacheOrder)
         }
-        videoThumbnailCacheOrder.append(key)
-        while videoThumbnailCache.count > Self.maxVideoThumbnailMemoryEntries {
-            if !videoThumbnailCacheOrder.isEmpty {
-                let oldest = videoThumbnailCacheOrder.removeFirst()
-                if oldest != key {
-                    videoThumbnailCache.removeValue(forKey: oldest)
-                }
-            } else if let victim = videoThumbnailCache.keys.first(where: { $0 != key }) {
-                videoThumbnailCache.removeValue(forKey: victim)
-            } else {
-                break
-            }
-        }
+        ByteBoundedLRUPolicy.enforceBudget(
+            storage: &videoThumbnailCache,
+            order: &videoThumbnailCacheOrder,
+            protectedKeys: Set(keys),
+            maxEntries: Self.maxVideoThumbnailMemoryEntries,
+            maxBytes: Self.maxVideoThumbnailMemoryBytes,
+            byteCount: \.count
+        )
     }
 
     private func removeVideoThumbnailCacheEntry(forKey key: String) {
@@ -6641,8 +6724,7 @@ final class MeekerAppModel {
     private func storeCachedVideoThumbnailData(_ data: Data, reportId: String, assetId: String?) {
         let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
-        let key = Self.videoCacheKey(reportId: reportId, assetId: effectiveAsset)
-        setVideoThumbnailCacheEntry(data, forKey: key)
+        var keys = [Self.videoCacheKey(reportId: reportId, assetId: effectiveAsset)]
 
         let report = whitePaperReports[reportId]
         let activeVideoAsset = report?.videoAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6652,25 +6734,26 @@ final class MeekerAppModel {
             if let matched = report?.resolvedVideoVariants.first(where: {
                 $0.assetId == effectiveAsset || $0.thumbnailAssetId == effectiveAsset || $0.id == effectiveAsset
             }) {
-                setVideoThumbnailCacheEntry(data, forKey: Self.videoCacheKey(reportId: reportId, assetId: matched.assetId))
+                keys.append(Self.videoCacheKey(reportId: reportId, assetId: matched.assetId))
                 if let thumbId = matched.thumbnailAssetId, !thumbId.isEmpty {
-                    setVideoThumbnailCacheEntry(data, forKey: Self.videoCacheKey(reportId: reportId, assetId: thumbId))
+                    keys.append(Self.videoCacheKey(reportId: reportId, assetId: thumbId))
                 }
             }
             let matchesActive = (activeThumbAsset == effectiveAsset)
                 || (activeVideoAsset == effectiveAsset)
                 || (activeVideoAsset == nil && activeThumbAsset == nil && effectiveAsset == "video-main")
             if matchesActive {
-                setVideoThumbnailCacheEntry(data, forKey: reportId)
+                keys.append(reportId)
             }
         } else {
             if let activeThumbAsset, !activeThumbAsset.isEmpty {
-                setVideoThumbnailCacheEntry(data, forKey: Self.videoCacheKey(reportId: reportId, assetId: activeThumbAsset))
+                keys.append(Self.videoCacheKey(reportId: reportId, assetId: activeThumbAsset))
             }
             if let activeVideoAsset, !activeVideoAsset.isEmpty {
-                setVideoThumbnailCacheEntry(data, forKey: Self.videoCacheKey(reportId: reportId, assetId: activeVideoAsset))
+                keys.append(Self.videoCacheKey(reportId: reportId, assetId: activeVideoAsset))
             }
         }
+        setVideoThumbnailCacheEntries(data, forKeys: keys)
     }
 
     /// Removes ONLY the specified video variant's cached `.mp4` and poster `.jpg` files and thumbnail memory entries.
@@ -7668,7 +7751,7 @@ final class MeekerAppModel {
             if let nextThumbKey, !nextThumbKey.isEmpty {
                 let cacheKey = Self.videoCacheKey(reportId: reportId, assetId: nextThumbKey)
                 if let existingBytes = videoThumbnailCache[cacheKey], !existingBytes.isEmpty {
-                    setVideoThumbnailCacheEntry(existingBytes, forKey: reportId)
+                    setVideoThumbnailCacheEntries(existingBytes, forKeys: [cacheKey, reportId])
                 } else {
                     removeVideoThumbnailCacheEntry(forKey: reportId)
                 }
@@ -8723,6 +8806,7 @@ final class MeekerAppModel {
     func recordArtifactOpened(_ artifact: UnifiedArtifactDescriptor) {
         let artifactId = artifact.id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !artifactId.isEmpty else { return }
+        touchWhitePaperReport(artifact.reportId)
         var updated = recentOpenedArtifactIds.filter { $0 != artifactId }
         updated.insert(artifactId, at: 0)
         if updated.count > Self.maxRecentOpenedArtifacts {
@@ -9296,6 +9380,7 @@ final class MeekerAppModel {
     func loadWhitePaperAssetPayloadAsync(reportId: String, asset: WhitePaperAsset) async -> WhitePaperAssetPayload? {
         let key = "\(reportId)::\(asset.id)"
         if let cached = whitePaperAssetPayloads[key] {
+            ByteBoundedLRUPolicy.touch(key, in: &whitePaperAssetPayloadOrder)
             return cached
         }
         let sessionGen = accountSession.generation
@@ -9354,6 +9439,7 @@ final class MeekerAppModel {
             let sessionGen = accountSession.generation
             let cacheKey = "\(reportId)::\(trimmedAssetId)"
             if let mem = whitePaperAssetPayloads[cacheKey], !mem.data.isEmpty {
+                ByteBoundedLRUPolicy.touch(cacheKey, in: &whitePaperAssetPayloadOrder)
                 return await DecodedImageCache.shared.image(
                     namespace: "wp-thumb",
                     id: cacheKey,
@@ -10546,6 +10632,7 @@ final class MeekerAppModel {
 
     private func applyBriefSlidesReport(_ report: WhitePaperReport, itemId: String) {
         whitePaperReports[report.id] = report
+        touchWhitePaperReport(report.id)
         wpCache.saveReport(report)
 
         guard var item = actionItems.first(where: { $0.id == itemId }),
@@ -10559,6 +10646,7 @@ final class MeekerAppModel {
 
     private func applyBriefSheetReport(_ report: WhitePaperReport, itemId: String) {
         whitePaperReports[report.id] = report
+        touchWhitePaperReport(report.id)
         wpCache.saveReport(report)
 
         guard var item = actionItems.first(where: { $0.id == itemId }),
@@ -10584,6 +10672,7 @@ final class MeekerAppModel {
 
     private func applyBriefInfographicReport(_ report: WhitePaperReport, itemId: String) {
         whitePaperReports[report.id] = report
+        touchWhitePaperReport(report.id)
         wpCache.saveReport(report)
 
         guard var item = actionItems.first(where: { $0.id == itemId }),
@@ -10618,6 +10707,7 @@ final class MeekerAppModel {
 
     private func applyBriefVideoReport(_ report: WhitePaperReport, itemId: String) {
         whitePaperReports[report.id] = report
+        touchWhitePaperReport(report.id)
         wpCache.saveReport(report)
 
         guard var item = actionItems.first(where: { $0.id == itemId }),
@@ -10652,6 +10742,7 @@ final class MeekerAppModel {
 
     private func applyFetchedWhitePaper(_ report: WhitePaperReport, itemId: String) {
         whitePaperReports[report.id] = report
+        touchWhitePaperReport(report.id)
         wpCache.saveReport(report)
 
         guard var item = actionItems.first(where: { $0.id == itemId }),
@@ -12588,6 +12679,7 @@ final class MeekerAppModel {
         let cacheKey = "sess_vis::\(sessionId)::\(trimmedAsset)"
         let maxPx = ThumbnailDecodePolicy.sessionVisualMaxPixelDimension
         if let cached = whitePaperAssetPayloads[cacheKey], !cached.data.isEmpty {
+            ByteBoundedLRUPolicy.touch(cacheKey, in: &whitePaperAssetPayloadOrder)
             return await DecodedImageCache.shared.image(
                 namespace: "session-visual",
                 id: cacheKey,

@@ -56,6 +56,8 @@ final class WhitePaperAssetCache {
     }
 
     private func handleMemoryWarning() {
+        memoryReports.removeAll()
+        reportAccessOrder.removeAll()
         payloadCache.removeAllObjects()
         payloadKeysByReportId.removeAll()
     }
