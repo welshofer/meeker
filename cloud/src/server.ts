@@ -29,6 +29,7 @@ import {
   computeCompaction,
   computeMemoryArchiveStats,
   computeShareReaderETag,
+  createKeyedSingleflight,
   deriveSessionTitle,
   evaluateGzipCompression,
   formatQuickCaptureSpokenSummary,
@@ -48,6 +49,7 @@ import {
   resolvePublicBaseUrl,
   resolveWorkspaceAction,
   safeSeg,
+  shouldSkipDuplicateActionExecution,
   splitTiers,
   stripSpeakerLabels,
   verifyTimingSafeSecret,
@@ -1548,18 +1550,36 @@ api.delete("/research/reports/:reportId/share", asyncHandler(async (req, res) =>
 
 // ---- Device Push Registration & Proactive Morning Briefing Test ------------
 
+const deviceRegisterLimiter = new SlidingWindowRateLimiter(30, 60_000);
+const deviceRegisterRateLimit: express.RequestHandler = (req, res, next) => {
+  const { userId } = getAuthContext(req);
+  const result = deviceRegisterLimiter.consume(userId);
+  res.setHeader("X-RateLimit-Limit", String(result.limit));
+  res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+  res.setHeader("X-RateLimit-Reset", String(result.resetEpochSeconds));
+  if (!result.allowed) {
+    res.setHeader("Retry-After", String(result.retryAfterSeconds));
+    res.status(429).json({
+      error: "Too many device registration requests. Please retry shortly.",
+      retryAfterSeconds: result.retryAfterSeconds,
+    });
+    return;
+  }
+  next();
+};
+
 const RegisterDeviceSchema = z.object({
   deviceId: z.string().min(4).max(128),
   apnsToken: z.string().min(32).max(256).optional(),
   fcmToken: z.string().min(20).max(512).optional(),
   environment: z.enum(["sandbox", "production"]).optional(),
-  timeZone: z.string().min(1).max(100).optional(),
+  timeZone: z.string().min(1).max(100).refine(isValidIanaTimeZone, "Invalid IANA timeZone").optional(),
   morningBriefingEnabled: z.boolean().optional(),
   morningBriefingHour: z.number().int().min(0).max(23).optional(),
   morningBriefingMinute: z.number().int().min(0).max(59).optional(),
 });
 
-api.post("/devices/register", asyncHandler(async (req, res) => {
+api.post("/devices/register", deviceRegisterRateLimit, asyncHandler(async (req, res) => {
   const data = parseOr400(RegisterDeviceSchema, req.body || {}, res);
   if (!data) return;
   const { userId } = getAuthContext(req);
@@ -2042,6 +2062,10 @@ api.post("/research/infographic", aiRateLimit, asyncHandler(async (req, res) => 
       ? safeSeg(data.actionItemId, `info_${crypto.randomUUID().slice(0, 12)}`)
       : `info_${crypto.randomUUID().slice(0, 12)}`;
     const existingItem = await store.getActionItem(userId, actionItemId).catch(() => null);
+    if (existingItem && isTerminalActionStatus(existingItem.status)) {
+      res.status(409).json({ error: `Cannot start infographic generation on a ${existingItem.status} action item.` });
+      return;
+    }
     const actionItem = existingItem
       ? (await store.updateActionItem(userId, actionItemId, {
           infographicStatus: "researching",
@@ -2262,6 +2286,10 @@ api.post("/research/video", aiRateLimit, asyncHandler(async (req, res) => {
       ? safeSeg(data.actionItemId, `vid_${crypto.randomUUID().slice(0, 12)}`)
       : `vid_${crypto.randomUUID().slice(0, 12)}`;
     const existingItem = await store.getActionItem(userId, actionItemId).catch(() => null);
+    if (existingItem && isTerminalActionStatus(existingItem.status)) {
+      res.status(409).json({ error: `Cannot start video generation on a ${existingItem.status} action item.` });
+      return;
+    }
     const actionItem = existingItem
       ? (await store.updateActionItem(userId, actionItemId, {
           videoStatus: "researching",
@@ -2947,6 +2975,10 @@ api.post("/research/google-sheet", aiRateLimit, asyncHandler(async (req, res) =>
     const existingItem = requestedItemId
       ? await store.getActionItem(userId, actionItemId).catch(() => null)
       : null;
+    if (existingItem && isTerminalActionStatus(existingItem.status)) {
+      res.status(409).json({ error: `Cannot start Google Sheet generation on a ${existingItem.status} action item.` });
+      return;
+    }
     const targetItem = existingItem
       ? (await store.updateActionItem(userId, actionItemId, {
           googleSheetStatus: "researching",
@@ -3258,7 +3290,7 @@ api.post("/widget/quick-capture", aiRateLimit, asyncHandler(async (req, res) => 
   const data = parseOr400(QuickCaptureSchema, req.body, res);
   if (!data) return;
   const { userId, googleAccessToken } = getAuthContext(req);
-  const sessionId = `quick_${Date.now()}`;
+  const sessionId = `quick_${crypto.randomUUID().slice(0, 12)}`;
 
   try {
     const prefs = await store.getPreferences(userId);
@@ -3361,7 +3393,24 @@ api.post("/widget/quick-capture", aiRateLimit, asyncHandler(async (req, res) => 
   }
 }));
 
+const actionExecutionSingleflight = createKeyedSingleflight<ActionItemRecord | null>();
+
 async function executeActionItemRecord(
+  initialItem: ActionItemRecord,
+  googleAccessToken?: string,
+  researchDepth: ResearchDepth = "brief",
+  publicBaseUrl?: string,
+): Promise<ActionItemRecord | null> {
+  return actionExecutionSingleflight(`${initialItem.userId}:${initialItem.id}`, async () => {
+    const latest = await store.getActionItem(initialItem.userId, initialItem.id);
+    if (shouldSkipDuplicateActionExecution(latest)) {
+      return latest;
+    }
+    return executeActionItemRecordImpl(latest!, googleAccessToken, researchDepth, publicBaseUrl);
+  });
+}
+
+async function executeActionItemRecordImpl(
   item: ActionItemRecord,
   googleAccessToken?: string,
   researchDepth: ResearchDepth = "brief",
@@ -4589,6 +4638,7 @@ function registerSseStream(
   userSet.add(res);
   activeSseResponses.add(res);
   req.setTimeout(0);
+  res.setTimeout(0);
 
   let closed = false;
   const close = () => {
@@ -4752,11 +4802,12 @@ const server = app.listen(PORT, "0.0.0.0", () => {
     }),
   );
 });
-// Match Google Frontend keep-alive (>60s) to prevent 502 races and disable Node's 300s requestTimeout
-// so long-lived SSE/WS connections stay alive cleanly up to Cloud Run's configured timeout.
+// Match Google Frontend keep-alive (>60s) to prevent 502 races and bound HTTP request ingestion
+// at 120s to mitigate Slowloris attacks (GET SSE routes finish request intake immediately and
+// disable socket timeouts via registerSseStream; WebSocket upgrades detach from HTTP timers).
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
-server.requestTimeout = 0;
+server.requestTimeout = 120_000;
 
 const liveWss = attachLiveCompanionWebSocket(server, store);
 
