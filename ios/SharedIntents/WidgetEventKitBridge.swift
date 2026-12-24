@@ -212,30 +212,16 @@ final class WidgetEventKitBridge: @unchecked Sendable {
                     return
                 }
                 let cal = Calendar.current
-                if let rawDueDate = rawDueDate?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !rawDueDate.isEmpty,
-                   let parsed = DateFormatting.parseISO(rawDueDate) {
-                    let ymd = DateFormatting.ymdString(parsed)
-                    let time: String? = if rawDueDate.contains("T") {
-                        String(format: "%02d:%02d", cal.component(.hour, from: parsed), cal.component(.minute, from: parsed))
-                    } else {
-                        nil
-                    }
-                    Self.applyDue(dueDate: ymd, dueTime: time, to: reminder, calendar: cal)
-                    do {
-                        try ekStore.save(reminder, commit: true)
-                        continuation.resume(returning: (ymd, time))
-                    } catch {
-                        continuation.resume(returning: nil)
-                    }
-                } else {
-                    Self.applyDue(dueDate: nil, dueTime: nil, to: reminder, calendar: cal)
-                    do {
-                        try ekStore.save(reminder, commit: true)
-                        continuation.resume(returning: (nil, nil))
-                    } catch {
-                        continuation.resume(returning: nil)
-                    }
+                guard let schedule = AppleReminderDueSchedule(dueDate: rawDueDate, dueTime: nil, calendar: cal) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                Self.applySchedule(schedule, to: reminder)
+                do {
+                    try ekStore.save(reminder, commit: true)
+                    continuation.resume(returning: (schedule.dueYMD, schedule.dueTimeString))
+                } catch {
+                    continuation.resume(returning: nil)
                 }
             }
         }
@@ -293,27 +279,17 @@ final class WidgetEventKitBridge: @unchecked Sendable {
         linkedOpenIds: [String],
         referenceDate: Date
     ) async -> RemindersFetchResult? {
-        final class ResumeOnce: @unchecked Sendable {
-            private let lock = NSLock()
-            private var resumed = false
-
-            func claim() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                guard !resumed else { return false }
-                resumed = true
-                return true
-            }
-        }
-
-        return await withCheckedContinuation { continuation in
-            let gate = ResumeOnce()
-            queue.asyncAfter(deadline: .now() + 1.5) {
+        await withCheckedContinuation { continuation in
+            let gate = OneShotGate()
+            // Schedule the 1.5s timeout on a separate global queue so a slow/blocked serial
+            // EventKit queue can never starve timeout resolution.
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.5) {
                 if gate.claim() {
                     continuation.resume(returning: nil)
                 }
             }
             queue.async {
+                guard !gate.isResolved else { return }
                 let ekStore = self.storeOnQueue()
                 let calendars = ekStore.calendars(for: .reminder)
                 let targetCalendars: [EKCalendar]? = calendars.isEmpty ? nil : calendars
@@ -331,6 +307,7 @@ final class WidgetEventKitBridge: @unchecked Sendable {
                 var completedLinked = Set<String>()
                 var linkedDoneRecords: [DeviceCompletedReminder] = []
                 for id in linkedOpenIds {
+                    guard !gate.isResolved else { return }
                     if let reminder = ekStore.calendarItem(withIdentifier: id) as? EKReminder, reminder.isCompleted {
                         completedLinked.insert(id)
                         if let doneDate = reminder.completionDate {
@@ -338,13 +315,17 @@ final class WidgetEventKitBridge: @unchecked Sendable {
                         }
                     }
                 }
+                guard !gate.isResolved else { return }
                 let immutableCompletedLinked = completedLinked
                 let immutableLinkedDone = linkedDoneRecords
 
                 ekStore.fetchReminders(matching: openPredicate) { ekOpen in
+                    guard !gate.isResolved else { return }
                     nonisolated(unsafe) let openBox = ekOpen
                     self.queue.async {
+                        guard !gate.isResolved else { return }
                         let openItems = (openBox ?? []).map(Self.mapReminder)
+                        guard !gate.isResolved else { return }
                         let storeForDone = self.storeOnQueue()
                         let doneCalendars = storeForDone.calendars(for: .reminder)
                         let completedPredicate = storeForDone.predicateForCompletedReminders(
@@ -353,8 +334,10 @@ final class WidgetEventKitBridge: @unchecked Sendable {
                             calendars: doneCalendars.isEmpty ? nil : doneCalendars
                         )
                         storeForDone.fetchReminders(matching: completedPredicate) { ekDone in
+                            guard !gate.isResolved else { return }
                             nonisolated(unsafe) let doneBox = ekDone
                             self.queue.async {
+                                guard !gate.isResolved else { return }
                                 var doneById: [String: Date] = [:]
                                 for rec in immutableLinkedDone {
                                     doneById[rec.id] = rec.completionDate
@@ -419,23 +402,27 @@ final class WidgetEventKitBridge: @unchecked Sendable {
         to reminder: EKReminder,
         calendar: Calendar
     ) {
-        guard let dueDate = dueDate?.trimmingCharacters(in: .whitespacesAndNewlines), !dueDate.isEmpty else {
-            reminder.dueDateComponents = nil
-            reminder.alarms = nil
+        guard let schedule = AppleReminderDueSchedule(dueDate: dueDate, dueTime: dueTime, calendar: calendar) else {
             return
         }
-        guard let parsed = DateFormatting.parseISO(dueDate) else { return }
-        var comps = calendar.dateComponents([.year, .month, .day], from: parsed)
-        if let dueTime = dueTime?.trimmingCharacters(in: .whitespacesAndNewlines), !dueTime.isEmpty {
-            let parts = dueTime.split(separator: ":").compactMap { Int($0) }
-            if parts.count >= 2, (0...23).contains(parts[0]), (0...59).contains(parts[1]) {
-                comps.hour = parts[0]
-                comps.minute = parts[1]
-            }
+        applySchedule(schedule, to: reminder)
+    }
+
+    private static func applySchedule(_ schedule: AppleReminderDueSchedule, to reminder: EKReminder) {
+        reminder.dueDateComponents = schedule.dueDateComponents
+        let existingAlarms = reminder.alarms ?? []
+        let descriptors = existingAlarms.map {
+            AppleReminderDueSchedule.AlarmDescriptor(
+                hasStructuredLocation: $0.structuredLocation != nil,
+                hasAbsoluteDate: $0.absoluteDate != nil
+            )
         }
-        reminder.dueDateComponents = comps
-        if comps.hour != nil, let fireDate = calendar.date(from: comps) {
-            reminder.alarms = [EKAlarm(absoluteDate: fireDate)]
+        let retainedIndices = Set(schedule.retainedExistingAlarmIndices(from: descriptors))
+        for (index, alarm) in existingAlarms.enumerated() where !retainedIndices.contains(index) {
+            reminder.removeAlarm(alarm)
+        }
+        if let fireDate = schedule.absoluteAlarmDate {
+            reminder.addAlarm(EKAlarm(absoluteDate: fireDate))
         }
     }
 

@@ -186,3 +186,188 @@ public struct AppleEventKitDateSpan: Equatable, Sendable {
         }
     }
 }
+
+/// Pure reminder due-date & alarm plan shared between `EventKitBridge` and `WidgetEventKitBridge`.
+/// Distinguishes cleared, date-only, and timed reminders; preserves location/geofence alarms
+/// (`structuredLocation != nil`) while stripping stale absolute-date alarms whenever a due time or
+/// due date is cleared or replaced. Returns `nil` for non-empty unparseable `dueDate` inputs so
+/// malformed strings never erase an existing reminder schedule.
+public struct AppleReminderDueSchedule: Equatable, Sendable {
+    public struct AlarmDescriptor: Equatable, Sendable {
+        public let hasStructuredLocation: Bool
+        public let hasAbsoluteDate: Bool
+
+        public init(hasStructuredLocation: Bool, hasAbsoluteDate: Bool) {
+            self.hasStructuredLocation = hasStructuredLocation
+            self.hasAbsoluteDate = hasAbsoluteDate
+        }
+    }
+
+    public let dueDateComponents: DateComponents?
+    public let absoluteAlarmDate: Date?
+
+    public var dueYMD: String? {
+        guard let comps = dueDateComponents, let y = comps.year, let m = comps.month, let d = comps.day else {
+            return nil
+        }
+        return String(format: "%04d-%02d-%02d", y, m, d)
+    }
+
+    public var dueTimeString: String? {
+        guard let comps = dueDateComponents, let h = comps.hour, let m = comps.minute else {
+            return nil
+        }
+        return String(format: "%02d:%02d", h, m)
+    }
+
+    public init?(
+        dueDate: String?,
+        dueTime: String?,
+        calendar: Calendar = .current
+    ) {
+        let trimmedDate = dueDate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedDate.isEmpty {
+            self.dueDateComponents = nil
+            self.absoluteAlarmDate = nil
+            return
+        }
+
+        var comps: DateComponents
+        var parsedEmbeddedTime: (hour: Int, minute: Int)?
+
+        if let tIndex = trimmedDate.firstIndex(where: { $0 == "T" || $0 == "t" }) {
+            let datePart = String(trimmedDate[..<tIndex])
+            let timePart = String(trimmedDate[trimmedDate.index(after: tIndex)...])
+            let hasExplicitTimeZone = timePart.contains("Z")
+                || timePart.contains("z")
+                || timePart.contains("+")
+                || timePart.contains("-")
+
+            if hasExplicitTimeZone {
+                guard let parsed = DateFormatting.parseISO(trimmedDate) else {
+                    return nil
+                }
+                comps = calendar.dateComponents([.year, .month, .day], from: parsed)
+                let tc = calendar.dateComponents([.hour, .minute], from: parsed)
+                if let h = tc.hour, let m = tc.minute {
+                    parsedEmbeddedTime = (h, m)
+                }
+            } else {
+                guard let validDay = Self.parseFloatingDateComponents(datePart, calendar: calendar),
+                      let validClock = Self.parseClock(timePart) else {
+                    return nil
+                }
+                comps = validDay
+                parsedEmbeddedTime = validClock
+            }
+        } else {
+            guard let validDay = Self.parseFloatingDateComponents(trimmedDate, calendar: calendar) else {
+                return nil
+            }
+            comps = validDay
+        }
+
+        if let rawTime = dueTime {
+            let trimmedTime = rawTime.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTime.isEmpty, let explicit = Self.parseClock(trimmedTime) {
+                comps.hour = explicit.hour
+                comps.minute = explicit.minute
+            }
+        } else if let embedded = parsedEmbeddedTime {
+            comps.hour = embedded.hour
+            comps.minute = embedded.minute
+        }
+
+        self.dueDateComponents = comps
+        if comps.hour != nil, let fireDate = calendar.date(from: comps) {
+            self.absoluteAlarmDate = fireDate
+        } else {
+            self.absoluteAlarmDate = nil
+        }
+    }
+
+    private static func parseFloatingDateComponents(_ raw: String, calendar: Calendar) -> DateComponents? {
+        let parts = raw.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              parts.allSatisfy({ $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }),
+              let year = Int(parts[0]),
+              let month = Int(parts[1]), (1...12).contains(month),
+              let day = Int(parts[2]), (1...31).contains(day) else {
+            return nil
+        }
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        // Round-trip against the target calendar to reject impossible dates (e.g. 2026-02-31)
+        // without depending on TimeZone.current.
+        guard let probe = calendar.date(from: comps) else { return nil }
+        let check = calendar.dateComponents([.year, .month, .day], from: probe)
+        guard check.year == year, check.month == month, check.day == day else { return nil }
+        return comps
+    }
+
+    private static func parseClock(_ raw: String) -> (hour: Int, minute: Int)? {
+        // Strip optional fractional seconds (e.g. "09:15:00.250")
+        let whole: Substring
+        if let dot = raw.firstIndex(of: ".") {
+            let frac = raw[raw.index(after: dot)...]
+            guard !frac.isEmpty, frac.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            whole = raw[..<dot]
+        } else {
+            whole = raw[...]
+        }
+        let parts = whole.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2 || parts.count == 3,
+              parts.allSatisfy({ $0.count == 2 && $0.allSatisfy({ $0.isASCII && $0.isNumber }) }),
+              let hour = Int(parts[0]), (0...23).contains(hour),
+              let minute = Int(parts[1]), (0...59).contains(minute) else {
+            return nil
+        }
+        if parts.count == 3 {
+            guard let second = Int(parts[2]), (0...59).contains(second) else { return nil }
+        }
+        return (hour, minute)
+    }
+
+    /// Returns the indices of existing alarms that should remain on the `EKReminder`.
+    /// - Geofence alarms (`hasStructuredLocation`) are always retained.
+    /// - Absolute-date alarms without a geofence are always stripped (stale if time/date cleared,
+    ///   replaced by `absoluteAlarmDate` if timed).
+    /// - Non-absolute, non-geofence alarms (e.g., relative offsets) are retained while a due date
+    ///   remains set, and stripped when `dueDateComponents == nil`.
+    public func retainedExistingAlarmIndices(from existing: [AlarmDescriptor]) -> [Int] {
+        existing.enumerated().compactMap { index, alarm in
+            if alarm.hasStructuredLocation {
+                return index
+            }
+            if alarm.hasAbsoluteDate {
+                return nil
+            }
+            return dueDateComponents != nil ? index : nil
+        }
+    }
+}
+
+/// Thread-safe one-shot completion gate for racing bounded EventKit callbacks against a timeout.
+public final class OneShotGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resolved = false
+
+    public init() {}
+
+    public var isResolved: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return resolved
+    }
+
+    public func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !resolved else { return false }
+        resolved = true
+        return true
+    }
+}
