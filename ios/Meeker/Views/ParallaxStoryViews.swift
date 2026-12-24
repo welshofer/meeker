@@ -1045,6 +1045,9 @@ struct ParallaxStoryPlayerSheet: View {
                         if !available && gyroEnabled {
                             gyroEnabled = false
                         }
+                    },
+                    onSecurityPolicyFailed: { message in
+                        bundleState = .failed(message)
                     }
                 )
                 .ignoresSafeArea()
@@ -1427,22 +1430,73 @@ private final class ParallaxMotionCoordinator: NSObject, WKNavigationDelegate {
     private var lastSentY: Double = 0
     private var lastJSTimestamp: CFTimeInterval = 0
     private var isEvaluatingJS = false
+    private var pendingBundleLoadTask: Task<Void, Never>?
+    private var onSecurityPolicyFailed: ((String) -> Void)?
+    private static var cachedOfflineRuleList: WKContentRuleList?
 
     var isMotionAvailable: Bool {
         sensor.isAvailable
     }
 
     deinit {
+        pendingBundleLoadTask?.cancel()
         sensor.stop()
     }
 
-    func loadBundleIfNeeded(indexURL: URL, bundleDir: URL, in webView: WKWebView) {
+    func loadBundleIfNeeded(
+        indexURL: URL,
+        bundleDir: URL,
+        in webView: WKWebView,
+        onSecurityPolicyFailed: @escaping (String) -> Void
+    ) {
         self.webView = webView
         self.allowedReadRoot = bundleDir
+        self.onSecurityPolicyFailed = onSecurityPolicyFailed
         guard loadedIndexURL != indexURL else { return }
         loadedIndexURL = indexURL
         isPageLoaded = false
-        webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
+        pendingBundleLoadTask?.cancel()
+        loadWithOfflineRules(indexURL: indexURL, bundleDir: bundleDir, in: webView)
+    }
+
+    private func loadWithOfflineRules(indexURL: URL, bundleDir: URL, in webView: WKWebView) {
+        if let cached = Self.cachedOfflineRuleList {
+            webView.configuration.userContentController.removeAllContentRuleLists()
+            webView.configuration.userContentController.add(cached)
+            webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
+            return
+        }
+        pendingBundleLoadTask = Task { @MainActor [weak self, weak webView] in
+            let ruleList = await Self.compileOfflineRuleList()
+            guard !Task.isCancelled,
+                  let self,
+                  let webView,
+                  self.loadedIndexURL == indexURL else { return }
+            guard let ruleList else {
+                // Fail closed: never execute untrusted offline story HTML/JS without egress rules.
+                self.loadedIndexURL = nil
+                self.onSecurityPolicyFailed?(
+                    "Could not initialize the offline security sandbox for this story. Tap Retry to try again."
+                )
+                return
+            }
+            Self.cachedOfflineRuleList = ruleList
+            webView.configuration.userContentController.removeAllContentRuleLists()
+            webView.configuration.userContentController.add(ruleList)
+            webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
+        }
+    }
+
+    private static func compileOfflineRuleList() async -> WKContentRuleList? {
+        guard let store = WKContentRuleListStore.default() else { return nil }
+        return await withCheckedContinuation { continuation in
+            store.compileContentRuleList(
+                forIdentifier: ParallaxStoryWebPolicy.offlineContentRuleListIdentifier,
+                encodedContentRuleList: ParallaxStoryWebPolicy.offlineContentRuleListJSON
+            ) { ruleList, _ in
+                continuation.resume(returning: ruleList)
+            }
+        }
     }
 
     func setGyroEnabled(_ enabled: Bool) {
@@ -1465,9 +1519,12 @@ private final class ParallaxMotionCoordinator: NSObject, WKNavigationDelegate {
     }
 
     func teardown(webView: WKWebView) {
+        pendingBundleLoadTask?.cancel()
+        pendingBundleLoadTask = nil
         gyroEnabled = false
         isPageLoaded = false
         sensor.stop()
+        webView.configuration.userContentController.removeAllContentRuleLists()
         webView.navigationDelegate = nil
         webView.stopLoading()
         self.webView = nil
@@ -1592,13 +1649,9 @@ private final class ParallaxMotionCoordinator: NSObject, WKNavigationDelegate {
             guard let rootURL = allowedReadRoot else {
                 return .cancel
             }
-            let rootPath = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
-            let urlPath = url.resolvingSymlinksInPath().standardizedFileURL.path
-            let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-            if urlPath == rootPath || urlPath.hasPrefix(rootPrefix) {
-                return .allow
-            }
-            return .cancel
+            return ParallaxStoryWebPolicy.isAllowedFileNavigation(url: url, bundleRoot: rootURL)
+                ? .allow
+                : .cancel
         }
         if navigationAction.navigationType == .linkActivated,
            let scheme = url.scheme?.lowercased(),
@@ -1612,7 +1665,8 @@ private final class ParallaxMotionCoordinator: NSObject, WKNavigationDelegate {
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard let indexURL = loadedIndexURL, let bundleDir = allowedReadRoot else { return }
         isPageLoaded = false
-        webView.loadFileURL(indexURL, allowingReadAccessTo: bundleDir)
+        pendingBundleLoadTask?.cancel()
+        loadWithOfflineRules(indexURL: indexURL, bundleDir: bundleDir, in: webView)
     }
 }
 
@@ -1622,6 +1676,7 @@ private struct ParallaxStoryWebView: UIViewRepresentable {
     let gyroEnabled: Bool
     let recenterNonce: Int
     let onMotionAvailabilityResolved: (Bool) -> Void
+    let onSecurityPolicyFailed: (String) -> Void
 
     func makeCoordinator() -> ParallaxMotionCoordinator {
         ParallaxMotionCoordinator()
@@ -1629,7 +1684,9 @@ private struct ParallaxStoryWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
         config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = .all
         config.defaultWebpagePreferences.allowsContentJavaScript = true
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -1647,7 +1704,12 @@ private struct ParallaxStoryWebView: UIViewRepresentable {
 
         let coordinator = context.coordinator
         coordinator.lastRecenterNonce = recenterNonce
-        coordinator.loadBundleIfNeeded(indexURL: indexURL, bundleDir: bundleDir, in: webView)
+        coordinator.loadBundleIfNeeded(
+            indexURL: indexURL,
+            bundleDir: bundleDir,
+            in: webView,
+            onSecurityPolicyFailed: onSecurityPolicyFailed
+        )
         coordinator.setGyroEnabled(gyroEnabled)
 
         let available = coordinator.isMotionAvailable
@@ -1659,7 +1721,12 @@ private struct ParallaxStoryWebView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         let coordinator = context.coordinator
-        coordinator.loadBundleIfNeeded(indexURL: indexURL, bundleDir: bundleDir, in: uiView)
+        coordinator.loadBundleIfNeeded(
+            indexURL: indexURL,
+            bundleDir: bundleDir,
+            in: uiView,
+            onSecurityPolicyFailed: onSecurityPolicyFailed
+        )
         coordinator.setGyroEnabled(gyroEnabled)
 
         if coordinator.lastRecenterNonce != recenterNonce {

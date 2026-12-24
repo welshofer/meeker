@@ -344,3 +344,50 @@ public final class ParallaxStoryCache: @unchecked Sendable {
         return safe
     }
 }
+
+/// Offline security policy for 2.5D Parallax Story `WKWebView` bundles.
+///
+/// Story bundles render local `index.html` and `layers/*` assets via `loadFileURL` with inline JS.
+/// This policy generates a WebKit Content Blocker rule list that blocks network subresource egress
+/// (`http`, `https`, `ws`, `wss`, `ftp`) while leaving top-level `document` navigations to
+/// `WKNavigationDelegate` so user-tapped external links can still open in Safari.
+public enum ParallaxStoryWebPolicy {
+    public static let offlineContentRuleListIdentifier = "com.meeker.parallax.offline-egress-v1"
+
+    /// Documented Apple WebKit content-blocker resource types for all non-document subresources.
+    public static let blockedSubresourceTypes: [String] = [
+        "image",
+        "style-sheet",
+        "script",
+        "font",
+        "raw",
+        "svg-document",
+        "media",
+        "popup",
+    ]
+
+    /// ASCII regex patterns without `|` alternation for strict WebKit content-blocker compatibility.
+    public static let blockedURLFilterPatterns: [String] = [
+        "^https?://",
+        "^wss?://",
+        "^ftp://",
+    ]
+
+    public static var offlineContentRuleListJSON: String {
+        let typesJSON = blockedSubresourceTypes.map { "\"\($0)\"" }.joined(separator: ",")
+        let rules = blockedURLFilterPatterns.map { pattern in
+            "{\"trigger\":{\"url-filter\":\"\(pattern)\",\"resource-type\":[\(typesJSON)]},\"action\":{\"type\":\"block\"}}"
+        }
+        return "[\(rules.joined(separator: ","))]"
+    }
+
+    /// Returns `true` only when `url` is a `file://` URL whose symlink-resolved standardized path
+    /// stays strictly within `bundleRoot`.
+    public static func isAllowedFileNavigation(url: URL, bundleRoot: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let rootPath = bundleRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        let urlPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        return urlPath == rootPath || urlPath.hasPrefix(rootPrefix)
+    }
+}
