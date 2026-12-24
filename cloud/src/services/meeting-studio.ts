@@ -26,11 +26,17 @@ export function meetingReportIdForMeeting(meetingId: string): string {
 
 export function applySpeakerNamesToText(text: string, speakerNames: Record<string, string>): string {
   let out = text;
-  for (const [rawId, displayName] of Object.entries(speakerNames)) {
+  // Longest keys first so "Speaker 10" is matched before "Speaker 1".
+  const entries = Object.entries(speakerNames).sort((a, b) => b[0].length - a[0].length);
+  for (const [rawId, displayName] of entries) {
+    const cleanKey = rawId.trim();
     const cleanName = displayName.trim();
-    if (!cleanName || cleanName === rawId) continue;
-    const escaped = rawId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    out = out.replace(new RegExp(`(^|\\n)${escaped}:`, "g"), `$1${cleanName}:`);
+    if (!cleanKey || !cleanName || cleanName === cleanKey) continue;
+    const escaped = cleanKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(
+      new RegExp(`(^|[^A-Za-z0-9_])${escaped}(?=$|[^A-Za-z0-9_])`, "g"),
+      (_match, lead: string) => `${lead}${cleanName}`,
+    );
   }
   return out;
 }
@@ -160,6 +166,13 @@ export async function startMeetingSession(opts: {
   return await opts.store.upsertMeetingSession(record);
 }
 
+interface ExtractedChunkTask {
+  title: string;
+  notes: string;
+  rawAssignee: string;
+  dueDate?: string;
+}
+
 export async function ingestMeetingChunk(opts: {
   store: DataStore;
   userId: string;
@@ -171,6 +184,11 @@ export async function ingestMeetingChunk(opts: {
   mimeType?: string;
   transcriptText?: string;
   maxSpeakers?: number;
+  extractChunk?: (dialogue: string) => Promise<{
+    decisions?: unknown[];
+    openQuestions?: unknown[];
+    tasks?: unknown[];
+  }>;
 }): Promise<{
   meeting: MeetingSessionRecord;
   newSegments: MeetingSegmentRecord[];
@@ -179,6 +197,9 @@ export async function ingestMeetingChunk(opts: {
   const { store, userId, meetingId, chunkIndex, startSeconds, durationSeconds } = opts;
   const meeting = await store.getMeetingSession(userId, meetingId);
   if (!meeting) throw new Error("Meeting session not found");
+  if (meeting.status === "finalized") {
+    return { meeting, newSegments: [], newActionItems: [] };
+  }
 
   let rawTranscript = String(opts.transcriptText || "").trim();
 
@@ -227,14 +248,14 @@ export async function ingestMeetingChunk(opts: {
     meeting.speakerNames,
   );
 
-  const newActionItems: ActionItemRecord[] = [];
   const extractedDecisions: string[] = [];
   const extractedQuestions: string[] = [];
+  const candidateTasks: ExtractedChunkTask[] = [];
 
   if (newSegments.length > 0) {
     const chunkDialogue = newSegments.map(s => `${s.speakerLabel}: ${s.text}`).join("\n");
     let shouldExtract = true;
-    if (isDecisionsApiEnabled()) {
+    if (!opts.extractChunk && isDecisionsApiEnabled()) {
       try {
         const triage = await triageMeetingChunkWithDecisions(chunkDialogue);
         if (triage) {
@@ -266,62 +287,48 @@ export async function ingestMeetingChunk(opts: {
     }
     if (shouldExtract) {
       try {
-        const extraction = await askAgent(
-          audioTranscriber,
-          [
-            "Extract concrete commitments, decisions, and open questions from this meeting excerpt.",
-            "Return ONLY valid JSON: { \"decisions\": [\"...\"], \"openQuestions\": [\"...\"], \"tasks\": [{\"title\":\"...\",\"assignee\":\"Speaker or name\",\"dueDate\":\"YYYY-MM-DD optional\",\"notes\":\"...\"}] }",
-            "Keep lists empty if none exist. Never invent items.",
-            "",
-            chunkDialogue,
-          ].join("\n"),
-          { userId },
-        );
-        const parsed = JSON.parse(cleanJsonString(extraction.text || "{}"));
-        if (Array.isArray(parsed.decisions)) {
+        const parsed = opts.extractChunk
+          ? await opts.extractChunk(chunkDialogue)
+          : JSON.parse(
+              cleanJsonString(
+                (
+                  await askAgent(
+                    audioTranscriber,
+                    [
+                      "Extract concrete commitments, decisions, and open questions from this meeting excerpt.",
+                      "Return ONLY valid JSON: { \"decisions\": [\"...\"], \"openQuestions\": [\"...\"], \"tasks\": [{\"title\":\"...\",\"assignee\":\"Speaker or name\",\"dueDate\":\"YYYY-MM-DD optional\",\"notes\":\"...\"}] }",
+                      "Keep lists empty if none exist. Never invent items.",
+                      "",
+                      chunkDialogue,
+                    ].join("\n"),
+                    { userId },
+                  )
+                ).text || "{}",
+              ),
+            );
+        if (Array.isArray(parsed?.decisions)) {
           for (const d of parsed.decisions.slice(0, 4)) {
             const clean = String(d || "").trim().slice(0, 220);
-            if (clean && !meeting.decisions.some(ex => isSameishText(ex, clean))) {
-              extractedDecisions.push(clean);
-            }
+            if (clean) extractedDecisions.push(clean);
           }
         }
-        if (Array.isArray(parsed.openQuestions)) {
+        if (Array.isArray(parsed?.openQuestions)) {
           for (const q of parsed.openQuestions.slice(0, 4)) {
             const clean = String(q || "").trim().slice(0, 220);
-            if (clean && !meeting.openQuestions.some(ex => isSameishText(ex, clean))) {
-              extractedQuestions.push(clean);
-            }
+            if (clean) extractedQuestions.push(clean);
           }
         }
-        if (Array.isArray(parsed.tasks)) {
-          const existingActions = await store.listActionItems(userId, { sessionId: meeting.id });
-          const now = new Date().toISOString();
-          for (const t of parsed.tasks.slice(0, 5)) {
+        if (Array.isArray(parsed?.tasks)) {
+          for (const rawTask of parsed.tasks.slice(0, 5)) {
+            const t = rawTask as Record<string, unknown> | null | undefined;
             const title = String(t?.title || "").trim().slice(0, 180);
             if (!title) continue;
-            if (existingActions.some(ex => isSameishText(ex.title, title))) continue;
-            const rawAssignee = String(t?.assignee || "").trim().slice(0, 64);
-            const resolvedAssignee = rawAssignee ? (meeting.speakerNames[rawAssignee] || rawAssignee) : undefined;
-            const record: ActionItemRecord = {
-              id: `act_mtg_${crypto.randomUUID().slice(0, 10)}`,
-              userId,
-              sessionId: meeting.id,
-              kind: "task",
+            candidateTasks.push({
               title,
               notes: String(t?.notes || "").trim().slice(0, 400),
-              status: "pending",
+              rawAssignee: String(t?.assignee || "").trim().slice(0, 64),
               dueDate: typeof t?.dueDate === "string" && /^\d{4}-\d{2}-\d{2}/.test(t.dueDate) ? t.dueDate.slice(0, 10) : undefined,
-              speaker: resolvedAssignee,
-              assignee: resolvedAssignee,
-              uncertain: false,
-              explicitCommand: true,
-              tags: ["meeting"],
-              createdAt: now,
-              updatedAt: now,
-            };
-            await store.upsertActionItem(record);
-            newActionItems.push(record);
+            });
           }
         }
       } catch {
@@ -331,42 +338,93 @@ export async function ingestMeetingChunk(opts: {
   }
 
   // Re-read the latest meeting record right before committing (serialized per-meeting to prevent
-  // concurrent chunk uploads or speaker renames from clobbering each other's segments/names).
+  // concurrent chunk uploads, speaker renames, or finalization from clobbering state or writing
+  // orphaned action items after finalization).
+  let skippedFinalized = false;
+  let committedSegments: MeetingSegmentRecord[] = [];
+  const committedActionItems: ActionItemRecord[] = [];
   const updated = await withMeetingWriteLock(`${userId}:${meetingId}`, async () => {
     const latest = (await store.getMeetingSession(userId, meetingId)) ?? meeting;
+    if (latest.status === "finalized") {
+      skippedFinalized = true;
+      return latest;
+    }
     // Relabel newly extracted segments using any concurrent speaker renames committed while STT/LLM ran.
     const syncedNewSegments = newSegments.map(seg => ({
       ...seg,
       speakerLabel: latest.speakerNames[seg.speakerId] || seg.speakerLabel,
     }));
+    committedSegments = syncedNewSegments;
+
+    // Deduplicate & persist candidate tasks under the per-meeting lock using the latest speakerNames.
+    if (candidateTasks.length > 0) {
+      const existingActions = await store.listActionItems(userId, { sessionId: latest.id });
+      const now = new Date().toISOString();
+      for (const task of candidateTasks) {
+        if (
+          existingActions.some(ex => isSameishText(ex.title, task.title)) ||
+          committedActionItems.some(ex => isSameishText(ex.title, task.title))
+        ) {
+          continue;
+        }
+        const resolvedAssignee = task.rawAssignee
+          ? (latest.speakerNames[task.rawAssignee] || task.rawAssignee)
+          : undefined;
+        const record: ActionItemRecord = {
+          id: `act_mtg_${crypto.randomUUID().slice(0, 10)}`,
+          userId,
+          sessionId: latest.id,
+          kind: "task",
+          title: task.title,
+          notes: task.notes,
+          status: "pending",
+          dueDate: task.dueDate,
+          speaker: resolvedAssignee,
+          assignee: resolvedAssignee,
+          uncertain: false,
+          explicitCommand: true,
+          tags: ["meeting"],
+          createdAt: now,
+          updatedAt: now,
+        };
+        await store.upsertActionItem(record);
+        committedActionItems.push(record);
+      }
+    }
+
     // Idempotent per chunkIndex: replace prior segments from this exact chunkIndex (handles retries cleanly)
     // and sort chronologically by (chunkIndex, startSeconds) so out-of-order arrivals never scramble transcripts.
     const existingOtherChunks = latest.segments.filter(s => s.chunkIndex !== chunkIndex);
     const mergedSegments = [...existingOtherChunks, ...syncedNewSegments]
       .sort((a, b) => (a.chunkIndex !== b.chunkIndex ? a.chunkIndex - b.chunkIndex : a.startSeconds - b.startSeconds))
       .slice(-600);
-    const existingDecisionSet = new Set(latest.decisions.map(d => d.toLowerCase()));
-    const mergedDecisions = [
-      ...latest.decisions,
-      ...extractedDecisions.filter(d => !existingDecisionSet.has(d.toLowerCase())),
-    ].slice(0, 40);
-    const existingQuestionSet = new Set(latest.openQuestions.map(q => q.toLowerCase()));
-    const mergedQuestions = [
-      ...latest.openQuestions,
-      ...extractedQuestions.filter(q => !existingQuestionSet.has(q.toLowerCase())),
-    ].slice(0, 30);
+    const mergedDecisions = [...latest.decisions];
+    for (const d of extractedDecisions) {
+      if (!mergedDecisions.some(ex => isSameishText(ex, d))) {
+        mergedDecisions.push(d);
+      }
+    }
+    const mergedQuestions = [...latest.openQuestions];
+    for (const q of extractedQuestions) {
+      if (!mergedQuestions.some(ex => isSameishText(ex, q))) {
+        mergedQuestions.push(q);
+      }
+    }
     const nextDuration = Math.max(latest.durationSeconds, Math.round(startSeconds + durationSeconds));
     return store.upsertMeetingSession({
       ...latest,
       segments: mergedSegments,
-      decisions: mergedDecisions,
-      openQuestions: mergedQuestions,
-      actionItemIds: [...new Set([...latest.actionItemIds, ...newActionItems.map(a => a.id)])],
+      decisions: mergedDecisions.slice(0, 40),
+      openQuestions: mergedQuestions.slice(0, 30),
+      actionItemIds: [...new Set([...latest.actionItemIds, ...committedActionItems.map(a => a.id)])],
       durationSeconds: nextDuration,
     });
   });
 
-  return { meeting: updated, newSegments, newActionItems };
+  if (skippedFinalized) {
+    return { meeting: updated, newSegments: [], newActionItems: [] };
+  }
+  return { meeting: updated, newSegments: committedSegments, newActionItems: committedActionItems };
 }
 
 const meetingWriteLocks = new Map<string, Promise<unknown>>();
@@ -434,33 +492,62 @@ export async function renameMeetingSpeakers(opts: {
   });
 }
 
+export interface FinalizeMeetingResult {
+  meeting: MeetingSessionRecord;
+  session: SessionRecord;
+  report: WhitePaperReport;
+  actionItems: ActionItemRecord[];
+}
+
+const finalizeInFlight = new Map<string, Promise<FinalizeMeetingResult>>();
+
 export async function finalizeMeetingSession(opts: {
   store: DataStore;
   userId: string;
   meetingId: string;
   title?: string;
-}): Promise<{
-  meeting: MeetingSessionRecord;
-  session: SessionRecord;
-  report: WhitePaperReport;
-  actionItems: ActionItemRecord[];
-}> {
+}): Promise<FinalizeMeetingResult> {
+  const lockKey = `${opts.userId}:${opts.meetingId}`;
+  const existingRun = finalizeInFlight.get(lockKey);
+  if (existingRun) {
+    return existingRun;
+  }
+
+  const run = finalizeMeetingSessionImpl(opts, lockKey);
+  finalizeInFlight.set(lockKey, run);
+  try {
+    return await run;
+  } finally {
+    if (finalizeInFlight.get(lockKey) === run) {
+      finalizeInFlight.delete(lockKey);
+    }
+  }
+}
+
+async function finalizeMeetingSessionImpl(
+  opts: {
+    store: DataStore;
+    userId: string;
+    meetingId: string;
+    title?: string;
+  },
+  lockKey: string,
+): Promise<FinalizeMeetingResult> {
   const { store, userId, meetingId } = opts;
   const meeting = await store.getMeetingSession(userId, meetingId);
   if (!meeting) throw new Error("Meeting session not found");
 
   const finalTitle = String(opts.title || "").trim().slice(0, 120) || meeting.title;
-  const actionItems = await store.listActionItems(userId, { sessionId: meeting.id });
   const prefs = await store.getPreferences(userId).catch(() => null);
 
-  const fullTranscript = meeting.segments
+  const initialTranscript = meeting.segments
     .map(s => `${meeting.speakerNames[s.speakerId] || s.speakerLabel}: ${s.text}`)
     .join("\n");
 
-  let executiveSummary = `${finalTitle} (${formatMeetingDurationLabel(meeting.durationSeconds)}) — ${meeting.decisions.length} decisions and ${actionItems.length} action items captured.`;
-  let minutesMarkdown = compileDeterministicMinutesMarkdown({ ...meeting, title: finalTitle }, actionItems);
+  let synthesizedAbstract: string | null = null;
+  let synthesizedMinutes: string | null = null;
 
-  if (fullTranscript.length >= 60) {
+  if (initialTranscript.length >= 60) {
     try {
       const synth = await askAgent(
         audioTranscriber,
@@ -474,92 +561,125 @@ export async function finalizeMeetingSession(opts: {
           "Return ONLY valid JSON: { \"abstract\": \"2-3 sentence executive summary\", \"minutesMarkdown\": \"Clean GFM with ## 1. Executive Summary, ## 2. Decisions Made, ## 3. Action Items by Owner (GFM table), ## 4. Key Discussion Themes, ## 5. Next Steps\" }",
           "",
           "TRANSCRIPT:",
-          fullTranscript.slice(0, 24_000),
+          initialTranscript.slice(0, 24_000),
         ].join("\n"),
         { userId },
       );
       const parsed = JSON.parse(cleanJsonString(synth.text || "{}"));
       if (typeof parsed.abstract === "string" && parsed.abstract.trim().length >= 20) {
-        executiveSummary = parsed.abstract.trim().slice(0, 600);
+        synthesizedAbstract = parsed.abstract.trim().slice(0, 600);
       }
       if (typeof parsed.minutesMarkdown === "string" && parsed.minutesMarkdown.trim().length >= 80) {
-        minutesMarkdown = parsed.minutesMarkdown.trim();
+        synthesizedMinutes = parsed.minutesMarkdown.trim();
       }
     } catch {
       // Fall back cleanly to deterministic minutes
     }
   }
 
-  const now = new Date().toISOString();
-  const wordCount = Math.max(1, fullTranscript.split(/\s+/).filter(Boolean).length);
+  // Commit finalized state inside the per-meeting write lock after re-reading the latest record,
+  // so concurrent chunk uploads, action edits, or speaker renames that landed during synthesis are never clobbered.
+  const committed = await withMeetingWriteLock(lockKey, async () => {
+    const latest = (await store.getMeetingSession(userId, meetingId)) ?? meeting;
+    const actionItems = await store.listActionItems(userId, { sessionId: latest.id });
 
-  // 1. Save as a first-class SessionRecord so it shows up in Memory & Search immediately
-  const session: SessionRecord = await store.upsertSession({
-    id: meeting.id,
-    userId,
-    title: finalTitle,
-    rawText: fullTranscript || `${finalTitle} (meeting minutes)`,
-    liveSummary: executiveSummary,
-    ideasSummary: meeting.decisions.length > 0
-      ? meeting.decisions.map(d => `- ${d}`).join("\n")
-      : `- ${executiveSummary}`,
-    actionItemIds: actionItems.map(a => a.id),
-    wordCount,
-    createdAt: meeting.createdAt,
-    updatedAt: now,
-  });
+    const effectiveRenames: Record<string, string> = { ...latest.speakerNames };
+    for (const [rawId, prevName] of Object.entries(meeting.speakerNames)) {
+      const nextName = latest.speakerNames[rawId];
+      if (prevName && nextName && prevName !== nextName) {
+        effectiveRenames[prevName] = nextName;
+      }
+    }
 
-  // 2. Save as a completed WhitePaperReport-compatible Meeting Recap so Google Docs & Slides Studio v2 work in one tap!
-  const reportId = meetingReportIdForMeeting(meeting.id);
-  const participantsCount = new Set(meeting.segments.map(s => s.speakerId)).size;
-  const report: WhitePaperReport = await store.upsertWhitePaperReport({
-    id: reportId,
-    userId,
-    actionItemId: meeting.id,
-    query: finalTitle,
-    title: finalTitle,
-    subtitle: `Executive Meeting Minutes · ${formatMeetingDurationLabel(meeting.durationSeconds)}`,
-    abstract: executiveSummary,
-    keyMetrics: [
-      { label: "Duration", value: formatMeetingDurationLabel(meeting.durationSeconds) },
-      { label: "Participants", value: String(Math.max(1, participantsCount)) },
-      { label: "Decisions", value: String(meeting.decisions.length) },
-      { label: "Action Items", value: String(actionItems.length) },
-    ],
-    markdown: minutesMarkdown,
-    sources: [],
-    assets: [],
-    style: prefs?.reportStyle || "consulting",
-    engine: "meeker-meeting-studio",
-    status: "completed",
-    stageLabel: "Complete",
-    progressPercent: 100,
-    wordCount: Math.max(1, minutesMarkdown.split(/\s+/).filter(Boolean).length),
-    estimatedReadMinutes: Math.max(1, Math.ceil(minutesMarkdown.split(/\s+/).length / 220)),
-    createdAt: meeting.createdAt,
-    updatedAt: now,
+    const fullTranscript = latest.segments
+      .map(s => `${latest.speakerNames[s.speakerId] || s.speakerLabel}: ${s.text}`)
+      .join("\n");
+
+    const executiveSummary = synthesizedAbstract
+      ? applySpeakerNamesToText(synthesizedAbstract, effectiveRenames)
+      : `${finalTitle} (${formatMeetingDurationLabel(latest.durationSeconds)}) — ${latest.decisions.length} decisions and ${actionItems.length} action items captured.`;
+    const minutesMarkdown = synthesizedMinutes
+      ? applySpeakerNamesToText(synthesizedMinutes, effectiveRenames)
+      : compileDeterministicMinutesMarkdown({ ...latest, title: finalTitle }, actionItems);
+
+    const now = new Date().toISOString();
+    const wordCount = Math.max(1, fullTranscript.split(/\s+/).filter(Boolean).length);
+
+    // 1. Save as a first-class SessionRecord so it shows up in Memory & Search immediately
+    const session: SessionRecord = await store.upsertSession({
+      id: latest.id,
+      userId,
+      title: finalTitle,
+      rawText: fullTranscript || `${finalTitle} (meeting minutes)`,
+      liveSummary: executiveSummary,
+      ideasSummary: latest.decisions.length > 0
+        ? latest.decisions.map(d => `- ${d}`).join("\n")
+        : `- ${executiveSummary}`,
+      actionItemIds: actionItems.map(a => a.id),
+      wordCount,
+      createdAt: latest.createdAt,
+      updatedAt: now,
+    });
+
+    // 2. Save as a completed WhitePaperReport-compatible Meeting Recap so Google Docs & Slides Studio v2 work in one tap!
+    const reportId = meetingReportIdForMeeting(latest.id);
+    const participantsCount = new Set(latest.segments.map(s => s.speakerId)).size;
+    const report: WhitePaperReport = await store.upsertWhitePaperReport({
+      id: reportId,
+      userId,
+      actionItemId: latest.id,
+      query: finalTitle,
+      title: finalTitle,
+      subtitle: `Executive Meeting Minutes · ${formatMeetingDurationLabel(latest.durationSeconds)}`,
+      abstract: executiveSummary,
+      keyMetrics: [
+        { label: "Duration", value: formatMeetingDurationLabel(latest.durationSeconds) },
+        { label: "Participants", value: String(Math.max(1, participantsCount)) },
+        { label: "Decisions", value: String(latest.decisions.length) },
+        { label: "Action Items", value: String(actionItems.length) },
+      ],
+      markdown: minutesMarkdown,
+      sources: [],
+      assets: [],
+      style: prefs?.reportStyle || "consulting",
+      engine: "meeker-meeting-studio",
+      status: "completed",
+      stageLabel: "Complete",
+      progressPercent: 100,
+      wordCount: Math.max(1, minutesMarkdown.split(/\s+/).filter(Boolean).length),
+      estimatedReadMinutes: Math.max(1, Math.ceil(minutesMarkdown.split(/\s+/).length / 220)),
+      createdAt: latest.createdAt,
+      updatedAt: now,
+    });
+
+    const finalized = await store.upsertMeetingSession({
+      ...latest,
+      title: finalTitle,
+      status: "finalized",
+      minutesMarkdown,
+      sessionId: session.id,
+      reportId: report.id,
+      updatedAt: now,
+    });
+
+    return { meeting: finalized, session, report, actionItems, now };
   });
 
   // 3. Send the full meeting to Vertex after saving the searchable archive.
   ingestTranscriptToMemoryBank({
-    text: session.rawText,
+    text: committed.session.rawText,
     mirror: false,
-    sessionId: meeting.id,
+    sessionId: committed.meeting.id,
     userId,
-    timestamp: now,
+    timestamp: committed.now,
   }).catch(() => {});
 
-  const finalized = await store.upsertMeetingSession({
-    ...meeting,
-    title: finalTitle,
-    status: "finalized",
-    minutesMarkdown,
-    sessionId: session.id,
-    reportId: report.id,
-    updatedAt: now,
-  });
-
-  return { meeting: finalized, session, report, actionItems };
+  return {
+    meeting: committed.meeting,
+    session: committed.session,
+    report: committed.report,
+    actionItems: committed.actionItems,
+  };
 }
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -574,6 +694,13 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(segs[0].speakerLabel, "Maya");
   assert.equal(segs[1].speakerLabel, "Speaker 2");
   assert.equal(applySpeakerNamesToText("Speaker 1: Hello\nSpeaker 2: Hi", { "Speaker 1": "Maya" }), "Maya: Hello\nSpeaker 2: Hi");
+  assert.equal(
+    applySpeakerNamesToText(
+      "Speaker 1 and Speaker 10 agreed.\n- **Speaker 1:** owns release\n| Speaker 1 | Ship |",
+      { "Speaker 1": "Maya", "Speaker 10": "Jordan" },
+    ),
+    "Maya and Jordan agreed.\n- **Maya:** owns release\n| Maya | Ship |",
+  );
 
   const sampleMeeting: MeetingSessionRecord = {
     id: "mtg_test",
@@ -610,5 +737,148 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.ok(md.includes("Maya, Alex"));
   assert.ok(md.includes("Ship v2.0.0 on Friday"));
   assert.ok(md.includes("| Alex | Upload TestFlight build |"));
-  console.log("meeting-studio self-check ✓");
+
+  // Verify finalizeMeetingSession write-lock preservation, concurrent-finalize coalescing, and finalized chunk guard
+  (async () => {
+    let storedMeeting: MeetingSessionRecord = {
+      id: "mtg_race",
+      userId: "u1",
+      title: "Race Check",
+      status: "recording",
+      speakerNames: {},
+      segments: [
+        {
+          id: "seg_0",
+          chunkIndex: 0,
+          speakerId: "Speaker 1",
+          speakerLabel: "Speaker 1",
+          startSeconds: 0,
+          endSeconds: 10,
+          text: "Short sync",
+          createdAt: "2026-12-13T00:00:00Z",
+        },
+      ],
+      decisions: [],
+      openQuestions: [],
+      actionItemIds: [],
+      durationSeconds: 10,
+      createdAt: "2026-12-13T00:00:00Z",
+      updatedAt: "2026-12-13T00:00:00Z",
+    };
+    let upsertReportCount = 0;
+    let upsertActionItemCount = 0;
+    let firstPrefsDelay = true;
+    const storedActions: ActionItemRecord[] = [];
+    const mockStore = {
+      getMeetingSession: async () => ({
+        ...storedMeeting,
+        speakerNames: { ...storedMeeting.speakerNames },
+        segments: storedMeeting.segments.map(s => ({ ...s })),
+      }),
+      upsertMeetingSession: async (m: MeetingSessionRecord) => {
+        storedMeeting = { ...m };
+        return storedMeeting;
+      },
+      listActionItems: async () => [...storedActions],
+      upsertActionItem: async (item: ActionItemRecord) => {
+        upsertActionItemCount++;
+        storedActions.push(item);
+        return item;
+      },
+      updateActionItem: async () => null,
+      getPreferences: async () => {
+        if (firstPrefsDelay) {
+          firstPrefsDelay = false;
+          await new Promise(r => setTimeout(r, 25));
+        }
+        return null;
+      },
+      upsertSession: async (s: SessionRecord) => s,
+      upsertWhitePaperReport: async (r: WhitePaperReport) => {
+        upsertReportCount++;
+        return r;
+      },
+    } as unknown as DataStore;
+
+    // 1. Verify finalizeInFlight cleans up on failure so a retry succeeds cleanly.
+    let shouldFailOnce = true;
+    const flakyStore = {
+      ...mockStore,
+      getMeetingSession: async () => {
+        if (shouldFailOnce) {
+          shouldFailOnce = false;
+          throw new Error("Transient store failure");
+        }
+        return mockStore.getMeetingSession("u1", "mtg_race");
+      },
+    } as unknown as DataStore;
+    await assert.rejects(
+      () => finalizeMeetingSession({ store: flakyStore, userId: "u1", meetingId: "mtg_race" }),
+      /Transient store failure/,
+    );
+
+    // 2. Launch an in-flight chunk whose extraction finishes AFTER finalize commits, alongside
+    //    two concurrent finalizations and a concurrent speaker rename.
+    let releaseExtraction!: () => void;
+    const extractionGate = new Promise<void>(resolve => { releaseExtraction = resolve; });
+    const inFlightLateChunk = ingestMeetingChunk({
+      store: mockStore,
+      userId: "u1",
+      meetingId: "mtg_race",
+      chunkIndex: 1,
+      startSeconds: 10,
+      durationSeconds: 10,
+      transcriptText: "Speaker 1: Let's ship a follow-up deck",
+      extractChunk: async () => {
+        await extractionGate;
+        return {
+          decisions: ["Ship deck"],
+          openQuestions: [],
+          tasks: [{ title: "Build follow-up deck", assignee: "Speaker 1", notes: "" }],
+        };
+      },
+    });
+
+    const f1 = finalizeMeetingSession({ store: mockStore, userId: "u1", meetingId: "mtg_race", title: "Final Sync" });
+    const f2 = finalizeMeetingSession({ store: mockStore, userId: "u1", meetingId: "mtg_race", title: "Final Sync" });
+    const rename = renameMeetingSpeakers({
+      store: mockStore,
+      userId: "u1",
+      meetingId: "mtg_race",
+      speakerNames: { "Speaker 1": "Elena" },
+    });
+
+    const [r1, r2] = await Promise.all([f1, f2, rename]);
+    // Now release the in-flight chunk extraction after finalization already committed.
+    releaseExtraction();
+    const lateInFlightResult = await inFlightLateChunk;
+
+    assert.equal(upsertReportCount, 1, "concurrent finalize calls must coalesce into one persistence run");
+    assert.equal(r1.meeting.status, "finalized");
+    assert.equal(r2.meeting.status, "finalized");
+    assert.equal(r1.meeting.speakerNames["Speaker 1"], "Elena", "finalize must preserve concurrent speaker rename");
+    assert.equal(r1.meeting.segments[0].speakerLabel, "Elena");
+    assert.ok(r1.session.rawText.includes("Elena: Short sync"));
+    assert.equal(upsertActionItemCount, 0, "in-flight chunk resolving after finalize must write zero orphaned action items");
+    assert.equal(lateInFlightResult.newActionItems.length, 0);
+    assert.equal(lateInFlightResult.newSegments.length, 0);
+
+    // 3. Negative control: late chunk ingestion started after finalization does not mutate segments or action items
+    const late = await ingestMeetingChunk({
+      store: mockStore,
+      userId: "u1",
+      meetingId: "mtg_race",
+      chunkIndex: 2,
+      startSeconds: 20,
+      durationSeconds: 10,
+      transcriptText: "Speaker 1: Late trailing line",
+    });
+    assert.equal(late.newSegments.length, 0);
+    assert.equal(late.meeting.segments.length, 1);
+    assert.equal(upsertActionItemCount, 0);
+    console.log("meeting-studio self-check ✓");
+  })().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
 }
