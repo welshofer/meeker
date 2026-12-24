@@ -580,13 +580,7 @@ final class EventKitBridge: @unchecked Sendable {
                     reminder.notes = item.notes.isEmpty ? nil : item.notes
                     reminder.isCompleted = item.status == .completed
                     reminder.priority = Self.ekPriority(from: item.effectivePriority)
-                    if let dueStr = item.dueDate, let dueDate = DateFormatting.parseISO(dueStr) {
-                        let components: Set<Calendar.Component> = dueStr.contains("T")
-                            ? [.year, .month, .day, .hour, .minute] : [.year, .month, .day]
-                        reminder.dueDateComponents = Calendar.current.dateComponents(components, from: dueDate)
-                    } else {
-                        reminder.dueDateComponents = nil
-                    }
+                    Self.applyDue(dueDate: item.dueDate, dueTime: nil, to: reminder)
                     if let deepLink = AppleEventKitLinks.deepLinkURL(forActionId: item.id) {
                         reminder.url = deepLink
                     }
@@ -1228,24 +1222,24 @@ final class EventKitBridge: @unchecked Sendable {
     }
 
     private static func applyDue(dueDate: String?, dueTime: String?, to reminder: EKReminder) {
-        guard let dueDate = dueDate?.trimmingCharacters(in: .whitespacesAndNewlines), !dueDate.isEmpty else {
-            reminder.dueDateComponents = nil
-            reminder.alarms = nil
+        let cal = Calendar.current
+        guard let schedule = AppleReminderDueSchedule(dueDate: dueDate, dueTime: dueTime, calendar: cal) else {
             return
         }
-        let cal = Calendar.current
-        guard let parsed = DateFormatting.parseISO(dueDate) else { return }
-        var comps = cal.dateComponents([.year, .month, .day], from: parsed)
-        if let dueTime = dueTime?.trimmingCharacters(in: .whitespacesAndNewlines), !dueTime.isEmpty {
-            let parts = dueTime.split(separator: ":").compactMap { Int($0) }
-            if parts.count >= 2, (0...23).contains(parts[0]), (0...59).contains(parts[1]) {
-                comps.hour = parts[0]
-                comps.minute = parts[1]
-            }
+        reminder.dueDateComponents = schedule.dueDateComponents
+        let existingAlarms = reminder.alarms ?? []
+        let descriptors = existingAlarms.map {
+            AppleReminderDueSchedule.AlarmDescriptor(
+                hasStructuredLocation: $0.structuredLocation != nil,
+                hasAbsoluteDate: $0.absoluteDate != nil
+            )
         }
-        reminder.dueDateComponents = comps
-        if comps.hour != nil, let fireDate = cal.date(from: comps) {
-            reminder.alarms = [EKAlarm(absoluteDate: fireDate)]
+        let retainedIndices = Set(schedule.retainedExistingAlarmIndices(from: descriptors))
+        for (index, alarm) in existingAlarms.enumerated() where !retainedIndices.contains(index) {
+            reminder.removeAlarm(alarm)
+        }
+        if let fireDate = schedule.absoluteAlarmDate {
+            reminder.addAlarm(EKAlarm(absoluteDate: fireDate))
         }
     }
 

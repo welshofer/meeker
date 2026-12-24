@@ -120,4 +120,86 @@ struct AppleEventKitTests {
         #expect(timed.timeZone?.identifier == "America/New_York")
         #expect(timed.endDate.timeIntervalSince(timed.startDate) == 2700)
     }
+
+    @Test func reminderDueSchedulePreservesGeofenceAlarmsStripsStaleAbsoluteAlarmsAndHandlesInvalidDates() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(identifier: "UTC"))
+
+        let existingAlarms: [AppleReminderDueSchedule.AlarmDescriptor] = [
+            .init(hasStructuredLocation: true, hasAbsoluteDate: false),  // 0: geofence
+            .init(hasStructuredLocation: false, hasAbsoluteDate: true),  // 1: stale absolute alarm
+            .init(hasStructuredLocation: false, hasAbsoluteDate: false), // 2: relative offset alarm
+            .init(hasStructuredLocation: true, hasAbsoluteDate: true),   // 3: geofence + date
+        ]
+
+        // 1. Clearing dueDate (nil or empty) clears dueDateComponents & strips date/relative alarms while preserving geofences.
+        let clearedNil = try #require(AppleReminderDueSchedule(dueDate: nil, dueTime: nil, calendar: cal))
+        #expect(clearedNil.dueDateComponents == nil)
+        #expect(clearedNil.absoluteAlarmDate == nil)
+        #expect(clearedNil.retainedExistingAlarmIndices(from: existingAlarms) == [0, 3])
+
+        let clearedEmpty = try #require(AppleReminderDueSchedule(dueDate: "   ", dueTime: "09:00", calendar: cal))
+        #expect(clearedEmpty.dueDateComponents == nil)
+        #expect(clearedEmpty.absoluteAlarmDate == nil)
+        #expect(clearedEmpty.retainedExistingAlarmIndices(from: existingAlarms) == [0, 3])
+
+        // 2. Date-only dueDate (or explicitly clearing dueTime with "") strips stale absolute alarms while keeping geofence & relative alarms.
+        let dateOnly = try #require(AppleReminderDueSchedule(dueDate: "2026-12-25", dueTime: nil, calendar: cal))
+        #expect(dateOnly.dueDateComponents?.year == 2026 && dateOnly.dueDateComponents?.day == 25)
+        #expect(dateOnly.dueDateComponents?.hour == nil)
+        #expect(dateOnly.absoluteAlarmDate == nil)
+        #expect(dateOnly.retainedExistingAlarmIndices(from: existingAlarms) == [0, 2, 3])
+
+        let clearedTimeOnTimestamp = try #require(AppleReminderDueSchedule(dueDate: "2026-12-25T14:30:00Z", dueTime: "", calendar: cal))
+        #expect(clearedTimeOnTimestamp.dueDateComponents?.hour == nil)
+        #expect(clearedTimeOnTimestamp.absoluteAlarmDate == nil)
+        #expect(clearedTimeOnTimestamp.retainedExistingAlarmIndices(from: existingAlarms) == [0, 2, 3])
+
+        // 3. Timed reminder (via dueTime OR ISO timestamp with nil dueTime) schedules new absolute alarm and strips old absolute alarm while keeping geofences.
+        let timed = try #require(AppleReminderDueSchedule(dueDate: "2026-12-25", dueTime: "09:45", calendar: cal))
+        #expect(timed.dueDateComponents?.hour == 9 && timed.dueDateComponents?.minute == 45)
+        #expect(timed.absoluteAlarmDate != nil)
+        #expect(timed.retainedExistingAlarmIndices(from: existingAlarms) == [0, 2, 3])
+
+        let timedISO = try #require(AppleReminderDueSchedule(dueDate: "2026-12-25T14:30:00Z", dueTime: nil, calendar: cal))
+        #expect(timedISO.dueDateComponents?.hour == 14 && timedISO.dueDateComponents?.minute == 30)
+        #expect(timedISO.absoluteAlarmDate != nil)
+
+        // 3b. Minute-precision floating task deadlines ("YYYY-MM-DDTHH:MM", 16 chars) parse cleanly without seconds.
+        let minutePrecision = try #require(AppleReminderDueSchedule(dueDate: "2026-12-25T09:15", dueTime: nil, calendar: cal))
+        #expect(minutePrecision.dueYMD == "2026-12-25")
+        #expect(minutePrecision.dueTimeString == "09:15")
+        #expect(minutePrecision.absoluteAlarmDate != nil)
+
+        // 3c. Floating dates & times stay anchored to the injected calendar across UTC-, UTC, and UTC+ timezones (no ±1 day host-TZ drift).
+        for tzId in ["America/Los_Angeles", "UTC", "Asia/Tokyo"] {
+            var tzCal = Calendar(identifier: .gregorian)
+            tzCal.timeZone = try #require(TimeZone(identifier: tzId))
+            let floatingDay = try #require(AppleReminderDueSchedule(dueDate: "2026-12-25", dueTime: nil, calendar: tzCal))
+            #expect(floatingDay.dueYMD == "2026-12-25")
+            #expect(floatingDay.dueTimeString == nil)
+
+            let floatingTimed = try #require(AppleReminderDueSchedule(dueDate: "2026-12-25T09:15", dueTime: nil, calendar: tzCal))
+            #expect(floatingTimed.dueYMD == "2026-12-25")
+            #expect(floatingTimed.dueTimeString == "09:15")
+            let fire = try #require(floatingTimed.absoluteAlarmDate)
+            let fireComps = tzCal.dateComponents([.year, .month, .day, .hour, .minute], from: fire)
+            #expect(fireComps.year == 2026 && fireComps.month == 12 && fireComps.day == 25)
+            #expect(fireComps.hour == 9 && fireComps.minute == 15)
+        }
+
+        // 4. Negative controls: unparseable dueDate, impossible calendar day (Feb 31), and invalid clock (09:81) all return nil.
+        #expect(AppleReminderDueSchedule(dueDate: "not-a-valid-date", dueTime: nil, calendar: cal) == nil)
+        #expect(AppleReminderDueSchedule(dueDate: "2026-02-31", dueTime: nil, calendar: cal) == nil)
+        #expect(AppleReminderDueSchedule(dueDate: "2026-12-25T09:81", dueTime: nil, calendar: cal) == nil)
+    }
+
+    @Test func oneShotGateClaimsOnceAndReportsResolvedState() {
+        let gate = OneShotGate()
+        #expect(!gate.isResolved)
+        #expect(gate.claim())
+        #expect(gate.isResolved)
+        #expect(!gate.claim())
+        #expect(gate.isResolved)
+    }
 }
