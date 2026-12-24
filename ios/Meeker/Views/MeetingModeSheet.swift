@@ -198,8 +198,7 @@ struct MeetingModeSheet: View {
                     .font(.headline).foregroundStyle(MeekerTheme.sage)
             } else {
                 HStack(spacing: 7) {
-                    Circle().fill(engine.isRecording && !engine.isPaused ? Color.red : MeekerTheme.amber)
-                        .frame(width: 10, height: 10)
+                    MeetingRecordingPulseDot(isLive: engine.isRecording && !engine.isPaused)
                     Text(meetingStatus).font(.subheadline).foregroundStyle(.secondary)
                     Spacer()
                     if engine.uploadingChunksCount > 0 {
@@ -217,9 +216,11 @@ struct MeetingModeSheet: View {
                 if engine.isRecording {
                     HStack(spacing: 4) {
                         ForEach(engine.waveformSamples.indices, id: \.self) { index in
+                            let barHeight = max(3, CGFloat(engine.waveformSamples[index]) * 20)
                             Capsule()
                                 .fill(engine.isPaused ? Color.secondary : MeekerTheme.sage)
-                                .frame(width: 5, height: max(3, CGFloat(engine.waveformSamples[index]) * 20))
+                                .frame(width: 5, height: barHeight)
+                                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: barHeight)
                         }
                     }
                     .frame(height: 20)
@@ -556,5 +557,37 @@ struct MeetingModeSheet: View {
                 exportError = error.localizedDescription
             }
         }
+    }
+}
+
+private struct MeetingRecordingPulseDot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isLive: Bool
+    @State private var pulsing = false
+
+    var body: some View {
+        ZStack {
+            if isLive && !reduceMotion {
+                Circle()
+                    .fill(Color.red.opacity(pulsing ? 0.0 : 0.45))
+                    .frame(width: 10, height: 10)
+                    .scaleEffect(pulsing ? 1.85 : 1.0)
+                    .onAppear {
+                        withAnimation(.easeOut(duration: 1.3).repeatForever(autoreverses: false)) {
+                            pulsing = true
+                        }
+                    }
+                    .onDisappear {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) { pulsing = false }
+                    }
+            }
+            Circle()
+                .fill(isLive ? Color.red : MeekerTheme.amber)
+                .frame(width: 10, height: 10)
+        }
+        .frame(width: 12, height: 12)
+        .accessibilityHidden(true)
     }
 }
