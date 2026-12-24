@@ -96,6 +96,55 @@ public struct PlanReminder: Identifiable, Sendable {
             return a.title.localizedStandardCompare(b.title) == .orderedAscending
         }
     }
+
+    public static func scopeCounts(in items: [Self], today: String) -> PlanReminderScopeCounts {
+        var todayCount = 0
+        var overdueCount = 0
+        var priorityCount = 0
+        var listCounts: [String: Int] = [:]
+        listCounts.reserveCapacity(8)
+        for item in items {
+            if item.isOverdue(on: today) {
+                overdueCount += 1
+                todayCount += 1
+            } else if item.dueDay == today {
+                todayCount += 1
+            }
+            if item.priority >= .high {
+                priorityCount += 1
+            }
+            if let listID = item.listID {
+                listCounts[listID, default: 0] += 1
+            }
+        }
+        return PlanReminderScopeCounts(
+            today: todayCount,
+            open: items.count,
+            overdue: overdueCount,
+            priority: priorityCount,
+            byListID: listCounts
+        )
+    }
+}
+
+public struct PlanReminderScopeCounts: Equatable, Sendable {
+    public let today: Int
+    public let open: Int
+    public let overdue: Int
+    public let priority: Int
+    public let byListID: [String: Int]
+
+    public init(today: Int, open: Int, overdue: Int, priority: Int, byListID: [String: Int]) {
+        self.today = today
+        self.open = open
+        self.overdue = overdue
+        self.priority = priority
+        self.byListID = byListID
+    }
+
+    public func count(forListID id: String) -> Int {
+        byListID[id] ?? 0
+    }
 }
 
 public enum ReminderMatchStrictness: Sendable, Equatable {

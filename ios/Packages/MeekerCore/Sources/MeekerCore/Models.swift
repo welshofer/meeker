@@ -5693,6 +5693,30 @@ public struct DailyBriefing: Codable, Hashable, Sendable {
         self.priorityTasks = priorityTasks
         self.pendingApprovalsCount = pendingApprovalsCount
     }
+
+    public func spokenScript() -> String {
+        var parts: [String] = []
+        parts.append("\(greeting).")
+        parts.append("\(headline).")
+        if !focusBullets.isEmpty {
+            parts.append("Here are your key focus points:")
+            for bullet in focusBullets.prefix(4) {
+                parts.append("\(bullet).")
+            }
+        }
+        if !conflicts.isEmpty {
+            for conflict in conflicts.prefix(2) {
+                parts.append("Heads up: \(conflict.proposedTitle) overlaps with \(conflict.conflictingTitle).")
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+
+    public func estimatedListeningMinutes(wordsPerMinute: Int = 145) -> Int {
+        let rate = wordsPerMinute > 0 ? wordsPerMinute : 145
+        let words = spokenScript().split(whereSeparator: \.isWhitespace).count
+        return max(1, Int(ceil(Double(words) / Double(rate))))
+    }
 }
 
 // MARK: - API Payloads
