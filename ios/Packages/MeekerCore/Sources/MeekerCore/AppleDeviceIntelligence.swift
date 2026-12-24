@@ -327,6 +327,92 @@ public enum AppleMotionPolicy {
     }
 }
 
+/// Platform-aware guide entries describing shipped WidgetKit, Control Center, Focus Filter,
+/// and Siri App Shortcuts integrations in Settings.
+public struct AppleSurfaceGuideEntry: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let icon: String
+    public let instructions: String
+
+    public init(id: String, title: String, icon: String, instructions: String) {
+        self.id = id
+        self.title = title
+        self.icon = icon
+        self.instructions = instructions
+    }
+}
+
+public enum AppleSurfaceGuideCatalog {
+    public static func entries(isMac: Bool) -> [AppleSurfaceGuideEntry] {
+        var result: [AppleSurfaceGuideEntry] = [
+            AppleSurfaceGuideEntry(
+                id: "today",
+                title: "Meeker Today",
+                icon: "square.grid.2x2",
+                instructions: isMac
+                    ? "Click the date and time in the menu bar to open Notification Center, then choose Edit Widgets. Add Meeker Today to your Desktop or Notification Center to check off tasks and filter by scope or tag."
+                    : "Touch and hold the Home Screen, choose Edit, then Add Widget. Search for Meeker Today to see upcoming events and check off tasks. Edit the widget to filter by scope or tag, or place it in a Smart Stack so it rises ahead of meetings."
+            ),
+            AppleSurfaceGuideEntry(
+                id: "focus",
+                title: "Meeker Focus",
+                icon: "timer",
+                instructions: isMac
+                    ? "Add the Meeker Focus widget to your Desktop or Notification Center to pause, resume, or jump into an active focus sprint."
+                    : "Add the Meeker Focus widget to your Home Screen or Lock Screen to pause, resume, or jump into an active focus sprint. Live Activities also track running timers on the Lock Screen and Dynamic Island."
+            ),
+            AppleSurfaceGuideEntry(
+                id: "quickCapture",
+                title: "Quick Capture",
+                icon: "bolt",
+                instructions: isMac
+                    ? "Add Meeker’s Quick Capture widget to your Desktop or Notification Center to start voice capture and switch automation between Manual, Consent, and Auto."
+                    : "Add Meeker’s Quick Capture widget to start voice recording from your Home Screen and switch automation between Manual, Consent, and Auto."
+            ),
+        ]
+
+        if !isMac {
+            result.append(
+                AppleSurfaceGuideEntry(
+                    id: "lockScreen",
+                    title: "Lock Screen",
+                    icon: "iphone",
+                    instructions: "Touch and hold your Lock Screen, tap Customize, and select Lock Screen. Add Meeker Lock Screen or Meeker Focus below the clock."
+                )
+            )
+            result.append(
+                AppleSurfaceGuideEntry(
+                    id: "controlCenter",
+                    title: "Control Center & Action Button",
+                    icon: "switch.2",
+                    instructions: "Open Control Center, touch and hold an empty area, and tap Add a Control. Search for Meeker and choose Speak in Meeker, Meeker Talk Live, or Meeker Focus Timer. You can also assign them to the Lock Screen bottom buttons or iPhone’s Action Button."
+                )
+            )
+        }
+
+        result.append(
+            AppleSurfaceGuideEntry(
+                id: "focusFilters",
+                title: "Focus Filters",
+                icon: "moon.fill",
+                instructions: isMac
+                    ? "Open System Settings → Focus, choose a Focus (such as Work), click Add Filter, and select Meeker to automatically filter Today and widgets by tag or high-priority tasks."
+                    : "Open Settings → Focus, choose a Focus (such as Work), tap Add Filter, and select Meeker to automatically filter Today and widgets by tag or high-priority tasks."
+            )
+        )
+        result.append(
+            AppleSurfaceGuideEntry(
+                id: "siri",
+                title: "Siri & Shortcuts",
+                icon: "command",
+                instructions: "Say “Capture a thought in Meeker”, “Ask Meeker memory”, “Read my Meeker schedule”, “Add a task in Meeker”, “Start a focus timer in Meeker”, “Pause my Meeker focus timer”, or “Talk live with Meeker”."
+            )
+        )
+        return result
+    }
+}
+
 /// Interactive `UNNotificationAction` identifiers handled from iPhone Lock Screen,
 /// Apple Watch wrist alerts, iPad, and macOS Notification Center.
 public enum AppleNotificationQuickAction: String, CaseIterable, Sendable, Equatable {

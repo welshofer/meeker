@@ -588,4 +588,31 @@ struct AppleDeviceIntelligenceTests {
         #expect(AppleMotionPolicy.effectiveDuration(.nan, reduceMotion: false) == 0)
         #expect(AppleMotionPolicy.effectiveDuration(.infinity, reduceMotion: false) == 0)
     }
+
+    @Test func surfaceGuideCatalogMatchesShippedAppleControlsAndAdaptsToMacCatalyst() throws {
+        let iosEntries = AppleSurfaceGuideCatalog.entries(isMac: false)
+        let macEntries = AppleSurfaceGuideCatalog.entries(isMac: true)
+
+        #expect(iosEntries.map(\.id) == ["today", "focus", "quickCapture", "lockScreen", "controlCenter", "focusFilters", "siri"])
+        #expect(macEntries.map(\.id) == ["today", "focus", "quickCapture", "focusFilters", "siri"])
+
+        let controlCenter = try #require(iosEntries.first { $0.id == "controlCenter" })
+        #expect(controlCenter.instructions.contains("Speak in Meeker"))
+        #expect(controlCenter.instructions.contains("Meeker Talk Live"))
+        #expect(controlCenter.instructions.contains("Meeker Focus Timer"))
+
+        let siri = try #require(iosEntries.first { $0.id == "siri" })
+        #expect(siri.instructions.contains("Start a focus timer in Meeker"))
+        #expect(siri.instructions.contains("Pause my Meeker focus timer"))
+        #expect(siri.instructions.contains("Talk live with Meeker"))
+
+        // Negative controls: stale 'Open Meeker' never appears, and Mac Catalyst omits iOS-only Lock Screen / Control Center guides.
+        let allText = (iosEntries + macEntries).map(\.instructions).joined(separator: "\n")
+        #expect(!allText.contains("Open Meeker"))
+        #expect(macEntries.first { $0.id == "lockScreen" } == nil)
+        #expect(macEntries.first { $0.id == "controlCenter" } == nil)
+        let macFocus = try #require(macEntries.first { $0.id == "focusFilters" })
+        #expect(macFocus.instructions.contains("System Settings"))
+        #expect(!macFocus.instructions.contains("iOS Settings"))
+    }
 }
