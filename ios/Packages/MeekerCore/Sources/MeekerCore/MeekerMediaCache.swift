@@ -1,4 +1,13 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
+#if canImport(ImageIO)
+import ImageIO
+#endif
 
 public enum ParallaxStoryCacheError: Error, LocalizedError, Equatable, Sendable {
     case emptyHTML
@@ -390,4 +399,75 @@ public enum ParallaxStoryWebPolicy {
         let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         return urlPath == rootPath || urlPath.hasPrefix(rootPrefix)
     }
+}
+
+/// Shared thumbnail sizing, content-fingerprinted cache keying, and non-upscaling `ImageIO`
+/// downsampling policy used across Projects, Studio, Parallax, and Memory visual loaders.
+public enum ThumbnailDecodePolicy {
+    public static let shelfCardMaxPixelDimension: Double = 600
+    public static let parallaxCardMaxPixelDimension: Double = 960
+    public static let sessionVisualMaxPixelDimension: Double = 1600
+
+    /// Produces a deterministic, content-fingerprinted cache key so identical bytes hit
+    /// `DecodedImageCache` in O(1) while regenerated assets with the same ID invalidate automatically.
+    public static func cacheKey(
+        namespace: String,
+        id: String,
+        maxPixelDimension: Double,
+        payload: Data
+    ) -> String {
+        let clamped = clampedPixelBound(maxPixelDimension)
+        let digestHex = fingerprintHex(for: payload)
+        return "\(namespace)::\(id)::px\(clamped)::\(payload.count)::\(digestHex)"
+    }
+
+    private static func clampedPixelBound(_ value: Double) -> Int {
+        guard value.isFinite, value > 0 else { return 1 }
+        return max(1, Int(min(value.rounded(.up), Double(Int32.max))))
+    }
+
+    private static func fingerprintHex(for data: Data) -> String {
+        #if canImport(CryptoKit)
+        let digest = SHA256.hash(data: data)
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        #else
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash = hash &* 1_099_511_628_211
+        }
+        return String(format: "%016llx", hash)
+        #endif
+    }
+
+    #if canImport(ImageIO) && canImport(CoreGraphics)
+    /// Decodes `data` into a `CGImage` bounded to `maxPixelDimension` via `ImageIO` thumbnailing
+    /// without decoding a full-resolution RGBA bitmap first and without upscaling smaller images.
+    public static func downsampledCGImage(data: Data, maxPixelDimension: Double) -> CGImage? {
+        guard !data.isEmpty, maxPixelDimension.isFinite, maxPixelDimension > 0 else {
+            return nil
+        }
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) else {
+            return nil
+        }
+        let requestedMaxPx = clampedPixelBound(maxPixelDimension)
+        var effectiveMaxPx = requestedMaxPx
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+           let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue {
+            let nativeMax = max(width, height)
+            if nativeMax > 0, nativeMax < Double(requestedMaxPx) {
+                effectiveMaxPx = clampedPixelBound(nativeMax)
+            }
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: effectiveMaxPx,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary)
+    }
+    #endif
 }

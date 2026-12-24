@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import MeekerCore
 import UIKit
 
 /// Thread-safe, byte-bounded `UIImage` cache with ImageIO downsampling and off-main-thread
@@ -9,6 +10,8 @@ final class DecodedImageCache: @unchecked Sendable {
     static let shared = DecodedImageCache()
 
     private let cache = NSCache<NSString, UIImage>()
+    private let generationLock = NSLock()
+    private var cacheGeneration: UInt64 = 0
     private var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
@@ -30,46 +33,70 @@ final class DecodedImageCache: @unchecked Sendable {
         }
     }
 
+    private func currentGeneration() -> UInt64 {
+        generationLock.withLock { cacheGeneration }
+    }
+
     func cachedImage(forKey key: String) -> UIImage? {
         cache.object(forKey: key as NSString)
     }
 
     func removeAll() {
-        cache.removeAllObjects()
+        generationLock.withLock {
+            cacheGeneration &+= 1
+            cache.removeAllObjects()
+        }
     }
 
     /// Synchronously decodes (and optionally downsamples) image bytes into a display-ready `UIImage`.
     /// Call from background tasks (`Task.detached`) — never from SwiftUI `View.body`.
     static func decodeAndPrepare(data: Data, maxPixelDimension: CGFloat? = nil) -> UIImage? {
         guard !data.isEmpty else { return nil }
-        if let maxPx = maxPixelDimension, maxPx > 0 {
-            let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
-            if let src = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) {
-                let thumbOpts: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceThumbnailMaxPixelSize: Int(maxPx.rounded(.up)),
-                ]
-                if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
-                    let img = UIImage(cgImage: cg)
-                    return img.preparingForDisplay() ?? img
-                }
-            }
+        if let maxPx = maxPixelDimension, maxPx > 0,
+           let cg = ThumbnailDecodePolicy.downsampledCGImage(data: data, maxPixelDimension: Double(maxPx)) {
+            let img = UIImage(cgImage: cg)
+            return img.preparingForDisplay() ?? img
         }
         guard let img = UIImage(data: data) else { return nil }
         return img.preparingForDisplay() ?? img
+    }
+
+    /// Hashes content-fingerprinted key and decodes/downsamples off `@MainActor`, preventing
+    /// main-thread SHA-256 stalls and post-sign-out cache repopulation.
+    func image(
+        namespace: String,
+        id: String,
+        data: Data,
+        maxPixelDimension: Double
+    ) async -> UIImage? {
+        guard !data.isEmpty else { return nil }
+        let generation = currentGeneration()
+        let key = ThumbnailDecodePolicy.cacheKey(
+            namespace: namespace,
+            id: id,
+            maxPixelDimension: maxPixelDimension,
+            payload: data
+        )
+        if let existing = cachedImage(forKey: key) {
+            return existing
+        }
+        let decoded = Self.decodeAndPrepare(data: data, maxPixelDimension: CGFloat(maxPixelDimension))
+        if let decoded {
+            store(decoded, forKey: key, expectedGeneration: generation)
+        }
+        return decoded
     }
 
     func image(forKey key: String, data: Data, maxPixelDimension: CGFloat? = nil) async -> UIImage? {
         if let existing = cachedImage(forKey: key) {
             return existing
         }
+        let generation = currentGeneration()
         let decoded = await Task.detached(priority: .userInitiated) {
             Self.decodeAndPrepare(data: data, maxPixelDimension: maxPixelDimension)
         }.value
         if let decoded {
-            store(decoded, forKey: key)
+            store(decoded, forKey: key, expectedGeneration: generation)
         }
         return decoded
     }
@@ -78,21 +105,25 @@ final class DecodedImageCache: @unchecked Sendable {
         if let existing = cachedImage(forKey: key) {
             return existing
         }
+        let generation = currentGeneration()
         let decoded = await Task.detached(priority: .userInitiated) {
             guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else { return nil as UIImage? }
             return Self.decodeAndPrepare(data: data, maxPixelDimension: maxPixelDimension)
         }.value
         if let decoded {
-            store(decoded, forKey: key)
+            store(decoded, forKey: key, expectedGeneration: generation)
         }
         return decoded
     }
 
-    private func store(_ image: UIImage, forKey key: String) {
+    private func store(_ image: UIImage, forKey key: String, expectedGeneration: UInt64) {
         let pixelWidth = image.cgImage?.width ?? Int(image.size.width * image.scale)
         let pixelHeight = image.cgImage?.height ?? Int(image.size.height * image.scale)
         let cost = max(1, pixelWidth * pixelHeight * 4)
-        cache.setObject(image, forKey: key as NSString, cost: cost)
+        generationLock.withLock {
+            guard cacheGeneration == expectedGeneration else { return }
+            cache.setObject(image, forKey: key as NSString, cost: cost)
+        }
     }
 }
 

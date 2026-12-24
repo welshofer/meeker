@@ -236,6 +236,33 @@ final class WhitePaperAssetCache {
         return payload
     }
 
+    /// Loads a cached white-paper asset from memory or off-main disk I/O (`ioQueue`) without blocking `@MainActor`.
+    func loadAssetAsync(reportId: String, asset: WhitePaperAsset) async -> WhitePaperAssetPayload? {
+        guard let resolved = Self.safeAssetFileURL(rootURL: rootURL, reportId: reportId, fileName: asset.fileName) else {
+            return nil
+        }
+        let key = cacheKey(reportId: reportId, fileName: asset.fileName)
+        if let cached = payloadCache.object(forKey: key as NSString) {
+            return cached.payload
+        }
+        let generation = cacheGeneration
+        let fileURL = resolved.fileURL
+        let diskData: Data? = await withCheckedContinuation { continuation in
+            ioQueue.async {
+                guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+                continuation.resume(returning: data)
+            }
+        }
+        guard generation == cacheGeneration, let diskData else { return nil }
+        let payload = WhitePaperAssetPayload(mimeType: asset.mimeType, data: diskData)
+        storePayload(payload, reportId: reportId, fileName: asset.fileName)
+        return payload
+    }
+
     func cachedPayloads(for report: WhitePaperReport) -> [String: WhitePaperAssetPayload] {
         var map: [String: WhitePaperAssetPayload] = [:]
         for asset in report.assets {
