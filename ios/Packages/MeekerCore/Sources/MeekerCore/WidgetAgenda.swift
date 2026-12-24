@@ -477,6 +477,63 @@ public struct WidgetAgenda: Sendable {
         return nil
     }
 
+    /// Computes Smart Stack relevance at `date`, prioritizing active/imminent timed calendar events
+    /// (when `includeCalendar` is true) alongside overdue, urgent/pinned, or open visible tasks.
+    /// Returns `.none` when the visible agenda has no timely events or open tasks.
+    public func smartStackRelevance(at date: Date, includeCalendar: Bool = true) -> WidgetRelevance {
+        var best = WidgetRelevance.none
+
+        if includeCalendar {
+            let upcomingHorizon = date.addingTimeInterval(3600)
+            for event in events {
+                if event.start > upcomingHorizon { break }
+                guard event.end > date else { continue }
+                let candidate: WidgetRelevance
+                if event.item.allDay == true {
+                    guard event.start <= date else { continue }
+                    candidate = WidgetRelevance(score: 25, duration: min(3600, event.end.timeIntervalSince(date)))
+                } else if event.start <= date {
+                    candidate = WidgetRelevance(score: 95, duration: min(3600, event.end.timeIntervalSince(date)))
+                } else {
+                    let untilStart = event.start.timeIntervalSince(date)
+                    if untilStart <= 1200 {
+                        candidate = WidgetRelevance(
+                            score: 90,
+                            duration: min(3600, max(untilStart, event.end.timeIntervalSince(date)))
+                        )
+                    } else {
+                        candidate = WidgetRelevance(score: 65, duration: min(1800, untilStart))
+                    }
+                }
+                if candidate.score > best.score || (candidate.score == best.score && candidate.duration > best.duration) {
+                    best = candidate
+                }
+            }
+        }
+
+        let visible = visibleAgendaTasks(at: date)
+        if !visible.isEmpty {
+            let todayYmd = DateFormatting.ymdString(date)
+            let hasOverdue = visible.contains { task in
+                guard let day = ReminderDay.dayKey(task.dueDate) else { return false }
+                return day < todayYmd
+            }
+            let taskSignal: WidgetRelevance
+            if hasOverdue {
+                taskSignal = WidgetRelevance(score: 75, duration: 1800)
+            } else if visible.contains(where: { $0.priority == .urgent || $0.pinned }) {
+                taskSignal = WidgetRelevance(score: 55, duration: 1800)
+            } else {
+                taskSignal = WidgetRelevance(score: 35, duration: 1800)
+            }
+            if taskSignal.score > best.score {
+                best = taskSignal
+            }
+        }
+
+        return best
+    }
+
     // MARK: - Helpers
 
     private static func combinedDueDate(for reminder: AppleReminderItem) -> String? {

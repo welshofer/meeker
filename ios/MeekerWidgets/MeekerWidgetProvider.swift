@@ -20,6 +20,7 @@ struct MeekerWidgetEntry: TimelineEntry {
     let focusBadge: String?
     let showCalendarBanner: Bool
     let primaryLockScreenDestination: URL?
+    let relevance: TimelineEntryRelevance?
 
     init(agenda: WidgetAgenda, date: Date = Date(), showCalendarBanner: Bool = true) {
         self.date = date
@@ -33,6 +34,10 @@ struct MeekerWidgetEntry: TimelineEntry {
         focusBadge = agenda.activeFocusBadge
         self.showCalendarBanner = showCalendarBanner
         primaryLockScreenDestination = agenda.primaryLockScreenDestination(at: date)
+        let smartRelevance = agenda.smartStackRelevance(at: date, includeCalendar: showCalendarBanner)
+        relevance = smartRelevance.score > 0
+            ? TimelineEntryRelevance(score: smartRelevance.score, duration: smartRelevance.duration)
+            : nil
     }
 
     static var placeholder: MeekerWidgetEntry {
