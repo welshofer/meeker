@@ -386,7 +386,7 @@ export async function dispatchProactiveMorningBriefings(
   store: DataStore,
   now = new Date(),
 ): Promise<{ checked: number; due: number; delivered: number; skippedNoToken: number }> {
-  const devices = await store.listEnabledBriefingDevices(500);
+  const devices = await store.listEnabledBriefingDevices();
   let dueCount = 0;
   let deliveredCount = 0;
   let skippedNoToken = 0;

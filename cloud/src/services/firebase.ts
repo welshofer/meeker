@@ -22,6 +22,16 @@ import { emitUserSyncEvent } from "./sync-events";
 import { indexedMemory, memoryTerms, rankMemory, sessionMemory } from "./memory-search";
 import { deriveSessionTitle, isSameItem, safeSeg } from "../utils/server-utils";
 
+export function briefingScheduleDocId(userId: string, deviceId: string): string {
+  const devId = safeSeg(deviceId, "dev");
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${userId}\0${devId}`)
+    .digest("hex")
+    .slice(0, 48);
+  return `sched_${digest}`;
+}
+
 export interface MemoryMirrorEntry {
   origin?: "session" | "standalone";
   editedAt?: string;
@@ -977,8 +987,9 @@ export class InMemoryStore implements DataStore {
     return [...this.devices.values()].filter(d => d.userId === userId);
   }
 
-  async listEnabledBriefingDevices(limit = 500): Promise<DevicePushRegistration[]> {
-    return [...this.devices.values()].filter(d => d.morningBriefingEnabled).slice(0, limit);
+  async listEnabledBriefingDevices(limit = 10_000): Promise<DevicePushRegistration[]> {
+    const cap = Math.max(1, Math.min(limit, 50_000));
+    return [...this.devices.values()].filter(d => d.morningBriefingEnabled).slice(0, cap);
   }
 
   async markDeviceBriefingSent(userId: string, deviceId: string, ymd: string): Promise<void> {
@@ -2131,7 +2142,36 @@ export class FirestoreStore implements DataStore {
   }
 
   private scheduleDocId(userId: string, deviceId: string): string {
+    return briefingScheduleDocId(userId, deviceId);
+  }
+
+  private legacyScheduleDocId(userId: string, deviceId: string): string {
     return `${safeSeg(userId, "u")}__${safeSeg(deviceId, "dev")}`.slice(0, 128);
+  }
+
+  private async deleteOwnedScheduleDoc(
+    ref: FirebaseFirestore.DocumentReference,
+    userId: string,
+  ): Promise<void> {
+    const snap = await ref.get().catch(() => null);
+    if (!snap?.exists) return;
+    const data = snap.data() as Partial<DevicePushRegistration> | undefined;
+    if (data?.userId === userId) {
+      await ref.delete().catch(() => {});
+    }
+  }
+
+  private async patchOwnedScheduleDoc(
+    ref: FirebaseFirestore.DocumentReference,
+    userId: string,
+    patch: Record<string, unknown>,
+  ): Promise<boolean> {
+    const snap = await ref.get().catch(() => null);
+    if (!snap?.exists) return false;
+    const data = snap.data() as Partial<DevicePushRegistration> | undefined;
+    if (data?.userId !== userId) return false;
+    await ref.set(patch, { merge: true }).catch(() => {});
+    return true;
   }
 
   async upsertDevicePushRegistration(reg: DevicePushRegistration): Promise<DevicePushRegistration> {
@@ -2143,10 +2183,15 @@ export class FirestoreStore implements DataStore {
     };
     await this.userRef(reg.userId).collection("devices").doc(devId).set(clean, { merge: true });
     const schedRef = this.db.collection("briefing_schedules").doc(this.scheduleDocId(reg.userId, devId));
+    const legacyRef = this.db.collection("briefing_schedules").doc(this.legacyScheduleDocId(reg.userId, devId));
     if (clean.morningBriefingEnabled) {
       await schedRef.set(clean, { merge: true });
+      await this.deleteOwnedScheduleDoc(legacyRef, reg.userId);
     } else {
-      await schedRef.delete().catch(() => {});
+      await Promise.all([
+        this.deleteOwnedScheduleDoc(schedRef, reg.userId),
+        this.deleteOwnedScheduleDoc(legacyRef, reg.userId),
+      ]);
     }
     return clean;
   }
@@ -2156,27 +2201,59 @@ export class FirestoreStore implements DataStore {
     return snap.docs.map(d => d.data() as DevicePushRegistration);
   }
 
-  async listEnabledBriefingDevices(limit = 500): Promise<DevicePushRegistration[]> {
-    const snap = await this.db.collection("briefing_schedules").limit(limit).get();
-    return snap.docs
-      .map(d => d.data() as DevicePushRegistration)
-      .filter(d => Boolean(d.morningBriefingEnabled));
+  async listEnabledBriefingDevices(limit = 10_000): Promise<DevicePushRegistration[]> {
+    const cap = Math.max(1, Math.min(limit, 50_000));
+    const pageSize = Math.min(250, cap);
+    const byDevice = new Map<string, DevicePushRegistration>();
+    let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | undefined;
+    while (byDevice.size < cap) {
+      let query: FirebaseFirestore.Query = this.db
+        .collection("briefing_schedules")
+        .orderBy(admin.firestore.FieldPath.documentId())
+        .limit(pageSize);
+      if (lastDoc) query = query.startAfter(lastDoc);
+      const snap = await query.get();
+      if (snap.empty) break;
+      for (const doc of snap.docs) {
+        const data = doc.data() as DevicePushRegistration;
+        if (!data || !data.morningBriefingEnabled) continue;
+        const key = `${data.userId}\0${safeSeg(data.deviceId, "dev")}`;
+        const prev = byDevice.get(key);
+        if (!prev || (data.updatedAt || "") >= (prev.updatedAt || "")) {
+          byDevice.set(key, data);
+        }
+        if (byDevice.size >= cap) break;
+      }
+      if (snap.docs.length < pageSize) break;
+      lastDoc = snap.docs[snap.docs.length - 1];
+    }
+    return [...byDevice.values()];
   }
 
   async markDeviceBriefingSent(userId: string, deviceId: string, ymd: string): Promise<void> {
     const devId = safeSeg(deviceId, "dev");
     const patch = { lastBriefingDateYmd: ymd, updatedAt: new Date().toISOString() };
+    const schedRef = this.db.collection("briefing_schedules").doc(this.scheduleDocId(userId, devId));
+    const legacyRef = this.db.collection("briefing_schedules").doc(this.legacyScheduleDocId(userId, devId));
     await Promise.all([
       this.userRef(userId).collection("devices").doc(devId).set(patch, { merge: true }).catch(() => {}),
-      this.db.collection("briefing_schedules").doc(this.scheduleDocId(userId, devId)).set(patch, { merge: true }).catch(() => {}),
+      (async () => {
+        const updated = await this.patchOwnedScheduleDoc(schedRef, userId, patch);
+        if (!updated) {
+          await this.patchOwnedScheduleDoc(legacyRef, userId, patch);
+        }
+      })(),
     ]);
   }
 
   async deleteDevicePushRegistration(userId: string, deviceId: string): Promise<void> {
     const devId = safeSeg(deviceId, "dev");
+    const schedRef = this.db.collection("briefing_schedules").doc(this.scheduleDocId(userId, devId));
+    const legacyRef = this.db.collection("briefing_schedules").doc(this.legacyScheduleDocId(userId, devId));
     await Promise.all([
       this.userRef(userId).collection("devices").doc(devId).delete().catch(() => {}),
-      this.db.collection("briefing_schedules").doc(this.scheduleDocId(userId, devId)).delete().catch(() => {}),
+      this.deleteOwnedScheduleDoc(schedRef, userId),
+      this.deleteOwnedScheduleDoc(legacyRef, userId),
     ]);
   }
 
@@ -3475,19 +3552,28 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       const makeQuery = (
         colPath: string,
         filters: Array<{ field: string; val: any }> = [],
-        order?: { field: string; dir: string },
+        order?: { field: any; dir: string },
         lim?: number,
+        afterDocId?: string,
       ): any => ({
         where: (field: string, _op: string, val: any) =>
-          makeQuery(colPath, [...filters, { field, val }], order, lim),
-        orderBy: (field: string, dir = "asc") =>
-          makeQuery(colPath, filters, { field, dir }, lim),
-        limit: (n: number) => makeQuery(colPath, filters, order, n),
+          makeQuery(colPath, [...filters, { field, val }], order, lim, afterDocId),
+        orderBy: (field: any, dir = "asc") =>
+          makeQuery(colPath, filters, { field, dir }, lim, afterDocId),
+        startAfter: (docSnap: any) =>
+          makeQuery(colPath, filters, order, lim, typeof docSnap === "string" ? docSnap : docSnap?.id),
+        limit: (n: number) => makeQuery(colPath, filters, order, n, afterDocId),
         get: async () => {
+          const isDocIdOrder =
+            order &&
+            (order.field === admin.firestore.FieldPath.documentId() ||
+              (typeof order.field === "object" && order.field !== null && typeof order.field.isEqual === "function" &&
+                order.field.isEqual(admin.firestore.FieldPath.documentId())) ||
+              String(order.field) === "__name__");
           if (order) {
             orderByCalls.push({
               path: colPath,
-              field: order.field,
+              field: isDocIdOrder ? "__name__" : String(order.field),
               dir: order.dir,
               filters: filters.map(f => f.field),
               limit: lim,
@@ -3496,22 +3582,26 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
           const prefix = `${colPath}/`;
           let rows = [...docs.entries()]
             .filter(([p]) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/"))
-            .map(([p, d]) => ({ path: p, data: d }));
+            .map(([p, d]) => ({ id: p.split("/").pop()!, path: p, data: d }));
           for (const f of filters) {
             rows = rows.filter(r => r.data[f.field] === f.val);
           }
           if (order) {
             rows.sort((a, b) => {
-              const av = String(a.data[order.field] || "");
-              const bv = String(b.data[order.field] || "");
+              const av = isDocIdOrder ? a.id : String(a.data[order.field] || "");
+              const bv = isDocIdOrder ? b.id : String(b.data[order.field] || "");
               return order.dir === "desc" ? bv.localeCompare(av) : av.localeCompare(bv);
             });
+          }
+          if (afterDocId !== undefined) {
+            const idx = rows.findIndex(r => r.id === afterDocId);
+            rows = idx >= 0 ? rows.slice(idx + 1) : rows.filter(r => r.id > afterDocId);
           }
           if (lim !== undefined) rows = rows.slice(0, lim);
           return {
             empty: rows.length === 0,
             docs: rows.map(r => ({
-              id: r.path.split("/").pop()!,
+              id: r.id,
               exists: true,
               ref: makeDocRef(r.path),
               data: () => clone(r.data),
@@ -3864,6 +3954,96 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         const failMerge = await failingFsStore.mergeAccountData("anon_fail", "google_fail");
         assert.equal(failMerge.assetsMerged, 0);
         assert.equal(docs.get("users/google_fail/researchReports/sess_vis_gcs_fail/assets/vis-fail-1"), undefined);
+
+        // 6. SEC-9: Collision-resistant briefingScheduleDocId, legacy ownership guard, and cursor pagination past 500
+        assert.notEqual(briefingScheduleDocId("a__b", "c"), briefingScheduleDocId("a", "b__c"));
+        assert.match(briefingScheduleDocId("a__b", "c"), /^sched_[0-9a-f]{48}$/);
+        assert.notEqual(
+          briefingScheduleDocId("u".repeat(130) + "1", "dev"),
+          briefingScheduleDocId("u".repeat(130) + "2", "dev"),
+        );
+
+        // Seed a legacy colliding doc owned by tenant "a__b" (legacy ID "a__b__c")
+        const legacyVictimPath = "briefing_schedules/a__b__c";
+        docs.set(legacyVictimPath, {
+          userId: "a__b",
+          deviceId: "c",
+          platform: "ios",
+          apnsToken: "victim-token",
+          environment: "production",
+          timeZone: "America/Los_Angeles",
+          morningBriefingEnabled: true,
+          morningBriefingHour: 7,
+          morningBriefingMinute: 30,
+          updatedAt: "2026-12-20T08:00:00.000Z",
+        });
+
+        // Tenant "a" with deviceId "b__c" maps to the same legacy ID "a__b__c" — must NOT overwrite, patch, or delete victim's doc
+        await fsStore.upsertDevicePushRegistration({
+          userId: "a",
+          deviceId: "b__c",
+          platform: "ios",
+          apnsToken: "attacker-token",
+          environment: "production",
+          timeZone: "UTC",
+          morningBriefingEnabled: true,
+          morningBriefingHour: 8,
+          morningBriefingMinute: 0,
+          updatedAt: "2026-12-20T09:00:00.000Z",
+        });
+        assert.equal(docs.get(legacyVictimPath)?.userId, "a__b");
+        assert.equal(docs.get(legacyVictimPath)?.apnsToken, "victim-token");
+
+        await fsStore.markDeviceBriefingSent("a", "b__c", "2026-12-24");
+        assert.equal(docs.get(legacyVictimPath)?.lastBriefingDateYmd, undefined);
+
+        await fsStore.deleteDevicePushRegistration("a", "b__c");
+        assert.equal(docs.get(legacyVictimPath)?.userId, "a__b", "Deleting tenant a must not delete tenant a__b's colliding legacy doc");
+
+        // Negative control: tenant "a__b" updating/deleting its OWN device cleans up its own legacy doc cleanly
+        await fsStore.markDeviceBriefingSent("a__b", "c", "2026-12-24");
+        assert.equal(docs.get(legacyVictimPath)?.lastBriefingDateYmd, "2026-12-24");
+        await fsStore.upsertDevicePushRegistration({
+          userId: "a__b",
+          deviceId: "c",
+          platform: "ios",
+          apnsToken: "victim-token-v2",
+          environment: "production",
+          timeZone: "America/Los_Angeles",
+          morningBriefingEnabled: true,
+          morningBriefingHour: 7,
+          morningBriefingMinute: 30,
+          updatedAt: "2026-12-24T08:00:00.000Z",
+        });
+        assert.equal(docs.get(legacyVictimPath), undefined, "Migrating own device should clean up own legacy schedule doc");
+        assert.equal(docs.get(`briefing_schedules/${briefingScheduleDocId("a__b", "c")}`)?.apnsToken, "victim-token-v2");
+        await fsStore.deleteDevicePushRegistration("a__b", "c");
+        assert.equal(docs.get(`briefing_schedules/${briefingScheduleDocId("a__b", "c")}`), undefined);
+
+        // Cursor pagination past 500 docs (530 enabled + 20 disabled = 550 docs across 3 pages of 250)
+        for (const key of [...docs.keys()]) {
+          if (key.startsWith("briefing_schedules/")) docs.delete(key);
+        }
+        for (let i = 0; i < 550; i++) {
+          const uid = `u_page_${String(i).padStart(4, "0")}`;
+          const did = `dev_${i}`;
+          docs.set(`briefing_schedules/${briefingScheduleDocId(uid, did)}`, {
+            userId: uid,
+            deviceId: did,
+            platform: "ios",
+            apnsToken: `tok_${i}`,
+            environment: "production",
+            timeZone: "UTC",
+            morningBriefingEnabled: i >= 20,
+            morningBriefingHour: 7,
+            morningBriefingMinute: 0,
+            updatedAt: "2026-12-24T07:00:00.000Z",
+          });
+        }
+        const paginated = await fsStore.listEnabledBriefingDevices();
+        assert.equal(paginated.length, 530, "Cursor pagination must return all 530 enabled devices past the old 500-doc cap");
+        const capped = await fsStore.listEnabledBriefingDevices(300);
+        assert.equal(capped.length, 300, "Explicit limit should still be respected across pages");
       }
     }
 

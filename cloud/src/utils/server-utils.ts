@@ -133,6 +133,32 @@ export function splitTiers(raw: string): { condensed: string; inDepth: string } 
 export const safeSeg = (s: unknown, fallback: string): string =>
   (typeof s === "string" ? s : "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || fallback;
 
+export function isTerminalActionStatus(status: unknown): boolean {
+  return status === "dismissed" || status === "undone";
+}
+
+// Enforce monotonic terminal tombstones ("dismissed" / "undone") while allowing idempotent
+// status-only offline retries (e.g. re-sending { status: "dismissed" } on a dismissed action).
+export function isAllowedPatchOnAction(
+  currentStatus: string | undefined,
+  patch: Record<string, unknown>,
+): boolean {
+  if (!isTerminalActionStatus(currentStatus)) return true;
+  const hasNonStatusField = Object.entries(patch).some(([k, v]) => k !== "status" && v !== undefined);
+  if (hasNonStatusField) return false;
+  if (currentStatus === "dismissed") return patch.status === "dismissed";
+  if (currentStatus === "undone") return patch.status === "undone" || patch.status === "dismissed";
+  return false;
+}
+
+// Guard dynamic workspace action lookups against Object.prototype properties (__proto__, toString, constructor).
+export function resolveWorkspaceAction<T>(
+  registry: Record<string, T>,
+  kind: string,
+): T | undefined {
+  return Object.hasOwn(registry, kind) ? registry[kind] : undefined;
+}
+
 const pad = (n: number) => String(n).padStart(2, "0");
 
 export function hourBucket(d: Date): string {
@@ -1290,6 +1316,36 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   wrappedSync({} as any, {} as any, (err?: unknown) => forwardedErrors.push(err));
   assert.equal(forwardedErrors.length, 2);
   assert.equal((forwardedErrors[1] as Error).message, "sync-boom");
+
+  // SEC-9: Monotonic terminal action status guards & Object.hasOwn workspace action lookup
+  assert.equal(isTerminalActionStatus("dismissed"), true);
+  assert.equal(isTerminalActionStatus("undone"), true);
+  assert.equal(isTerminalActionStatus("pending"), false);
+  assert.equal(isTerminalActionStatus("completed"), false);
+  assert.equal(isTerminalActionStatus(undefined), false);
+
+  assert.equal(isAllowedPatchOnAction("dismissed", { status: "pending" }), false);
+  assert.equal(isAllowedPatchOnAction("dismissed", { status: "completed" }), false);
+  assert.equal(isAllowedPatchOnAction("dismissed", { status: "undone" }), false);
+  assert.equal(isAllowedPatchOnAction("dismissed", { title: "Revived" }), false);
+  assert.equal(isAllowedPatchOnAction("dismissed", { status: "dismissed", title: "Mutated" }), false);
+  assert.equal(isAllowedPatchOnAction("dismissed", { status: "dismissed" }), true);
+  assert.equal(isAllowedPatchOnAction("undone", { status: "pending" }), false);
+  assert.equal(isAllowedPatchOnAction("undone", { notes: "Edited" }), false);
+  assert.equal(isAllowedPatchOnAction("undone", { status: "undone" }), true);
+  assert.equal(isAllowedPatchOnAction("undone", { status: "dismissed" }), true);
+  // Negative controls: active statuses allow normal edits and status transitions
+  assert.equal(isAllowedPatchOnAction("pending", { title: "Updated", status: "completed" }), true);
+  assert.equal(isAllowedPatchOnAction("created", { status: "pending" }), true);
+  assert.equal(isAllowedPatchOnAction("completed", { status: "pending" }), true);
+
+  const sampleActions = { create_task: { id: "task" } };
+  assert.equal(resolveWorkspaceAction(sampleActions, "__proto__"), undefined);
+  assert.equal(resolveWorkspaceAction(sampleActions, "constructor"), undefined);
+  assert.equal(resolveWorkspaceAction(sampleActions, "toString"), undefined);
+  assert.equal(resolveWorkspaceAction(sampleActions, "valueOf"), undefined);
+  assert.equal(resolveWorkspaceAction(sampleActions, "hasOwnProperty"), undefined);
+  assert.deepEqual(resolveWorkspaceAction(sampleActions, "create_task"), { id: "task" });
 
   console.log("server-utils self-check ✓");
   })().catch(err => {
