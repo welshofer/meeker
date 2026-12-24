@@ -299,6 +299,11 @@ final class MeekerAppModel {
             if oldValue != activeFocusSession {
                 FocusLiveActivityManager.shared.reconcile(activeFocusSession)
                 refreshFocusAlert()
+                if oldValue.map(FocusActivityState.init) != activeFocusSession.map(FocusActivityState.init) {
+                    #if !targetEnvironment(macCatalyst)
+                    ControlCenter.shared.reloadControls(ofKind: FocusWidgetTimeline.controlKind)
+                    #endif
+                }
             }
         }
     }
@@ -1460,7 +1465,11 @@ final class MeekerAppModel {
             // Finish queued snapshots before a synchronous commit.
             persistQueue.sync {}
             let effectiveExpected = versionTracker.latest(atLeast: expectedVersion)
-            let persisted = storeRef.persistAppSnapshot(expectedVersion: effectiveExpected, applySnapshot)
+            var priorFocusTiming: FocusActivityState?
+            let persisted = storeRef.persistAppSnapshot(expectedVersion: effectiveExpected) { state, hadExternal in
+                priorFocusTiming = state.activeFocusSession.map(FocusActivityState.init)
+                applySnapshot(&state, hadExternal)
+            }
             guard !persisted.isReadOnlySnapshot else {
                 showToast("Couldn’t save changes on this device. Please try again.")
                 completion?()
@@ -1468,6 +1477,11 @@ final class MeekerAppModel {
             }
             versionTracker.advance(to: persisted.stateVersion)
             lastAppliedStoreVersion = max(lastAppliedStoreVersion, persisted.stateVersion)
+            if priorFocusTiming != persisted.activeFocusSession.map(FocusActivityState.init) {
+                #if !targetEnvironment(macCatalyst)
+                ControlCenter.shared.reloadControls(ofKind: FocusWidgetTimeline.controlKind)
+                #endif
+            }
             completion?()
         } else {
             let bgAssertion = persistBackgroundAssertion
@@ -1475,15 +1489,22 @@ final class MeekerAppModel {
             persistQueue.async { [weak self] in
                 let persisted: SharedStore.PersistedState
                 var mergedExternal = false
+                var priorFocusTiming: FocusActivityState?
                 do {
                     defer { bgAssertion.release() }
                     let effectiveExpected = versionTracker.latest(atLeast: expectedVersion)
                     persisted = storeRef.persistAppSnapshot(expectedVersion: effectiveExpected) { state, hadExternal in
+                        priorFocusTiming = state.activeFocusSession.map(FocusActivityState.init)
                         mergedExternal = hadExternal
                         applySnapshot(&state, hadExternal)
                     }
                     if !persisted.isReadOnlySnapshot {
                         versionTracker.advance(to: persisted.stateVersion)
+                        if priorFocusTiming != persisted.activeFocusSession.map(FocusActivityState.init) {
+                            #if !targetEnvironment(macCatalyst)
+                            ControlCenter.shared.reloadControls(ofKind: FocusWidgetTimeline.controlKind)
+                            #endif
+                        }
                     }
                 }
                 let version = persisted.stateVersion

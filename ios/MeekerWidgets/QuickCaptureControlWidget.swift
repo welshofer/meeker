@@ -41,7 +41,7 @@ private struct FocusControlValueProvider: ControlValueProvider {
 
 /// iOS 18+ Control Center toggle for Meeker Focus timer without opening the app.
 struct FocusTimerControlWidget: ControlWidget {
-    static let kind = "com.meeker.control.focustimer"
+    static let kind = FocusWidgetTimeline.controlKind
 
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind, provider: FocusControlValueProvider()) { isRunning in
