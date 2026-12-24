@@ -718,4 +718,81 @@ struct ArchiveTests {
         reader.close()
         #expect(Archive.Entry.StatisticsCache.shared.cachedStatistics(for: entry) == nil)
     }
+
+    @Test func entryExportCapabilitiesChecklistAndStatusTones() {
+        let doneAction = Archive.Entry.Action(
+            id: 1,
+            title: "File taxes",
+            symbol: "checkmark.circle",
+            status: "Completed",
+            notes: "Confirmed receipt",
+            scheduleLabel: "Apr 15",
+            tags: ["finance"]
+        )
+        let pendingAction = Archive.Entry.Action(
+            id: 2,
+            title: "Book dentist",
+            symbol: "circle",
+            status: "Pending"
+        )
+        let scheduledAction = Archive.Entry.Action(
+            id: 3,
+            title: "Design sync",
+            symbol: "calendar",
+            status: "Scheduled"
+        )
+        let unknownAction = Archive.Entry.Action(
+            id: 4,
+            title: "Custom",
+            symbol: "circle",
+            status: "ArchivedCustom"
+        )
+
+        #expect(doneAction.statusTone == .completed)
+        #expect(pendingAction.statusTone == .pending)
+        #expect(scheduledAction.statusTone == .active)
+        #expect(unknownAction.statusTone == .neutral)
+
+        // Transcript-less entry with actions still supports Markdown export & checklist copy.
+        let actionsOnly = Archive.Entry(
+            id: 101,
+            title: "Other actions",
+            date: nil,
+            summary: "",
+            transcript: "   \n ",
+            actions: [doneAction, pendingAction]
+        )
+        #expect(!actionsOnly.canCopyTranscript)
+        #expect(actionsOnly.canExportMarkdown)
+        let checklist = actionsOnly.actionsChecklistMarkdown()
+        #expect(checklist.contains("- [x] File taxes (Apr 15 · #finance)"))
+        #expect(checklist.contains("  Confirmed receipt"))
+        #expect(checklist.contains("- [ ] Book dentist"))
+
+        let doneStatsNote = Archive.Entry(
+            id: 102,
+            title: "Done Status Stats",
+            date: nil,
+            transcript: "Wrap up",
+            actions: [
+                Archive.Entry.Action(id: 5, title: "Ship build", symbol: "checkmark", status: " Done "),
+                pendingAction,
+            ]
+        )
+        let doneStats = doneStatsNote.statistics()
+        #expect(doneStats.completedActionCount == 1)
+        #expect(doneStats.openActionCount == 1)
+
+        // Negative control: empty/whitespace-only entry disables both copy & markdown export.
+        let blankEntry = Archive.Entry(id: 102, title: "Empty", date: nil, summary: "  ", transcript: "\n", actions: [])
+        #expect(!blankEntry.canCopyTranscript)
+        #expect(!blankEntry.canExportMarkdown)
+        #expect(blankEntry.distinctSummary == nil)
+
+        // Negative control: summary matching transcript is deduplicated.
+        let same = Archive.Entry(id: 103, title: "Note", date: nil, summary: "Same line", transcript: " Same line ", actions: [])
+        #expect(same.distinctSummary == nil)
+        #expect(same.canCopyTranscript)
+        #expect(same.canExportMarkdown)
+    }
 }

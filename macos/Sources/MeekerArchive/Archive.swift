@@ -44,6 +44,26 @@ struct Archive: Sendable {
                 if let answer, !answer.isEmpty { fields.append(answer) }
                 return fields
             }
+
+            enum StatusTone: Equatable, Sendable {
+                case completed
+                case pending
+                case active
+                case neutral
+            }
+
+            var statusTone: StatusTone {
+                switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "completed", "done":
+                    return .completed
+                case "pending", "needs review", "proposed", "waiting":
+                    return .pending
+                case "scheduled", "open", "created", "in progress", "approved":
+                    return .active
+                default:
+                    return .neutral
+                }
+            }
         }
 
         let id: Int
@@ -141,7 +161,7 @@ struct Archive: Sendable {
             let langCode = AppleNaturalLanguageEngine.dominantLanguageCode(for: combined)
             let langName = langCode.flatMap { Locale.current.localizedString(forLanguageCode: $0)?.capitalized } ?? langCode
             let entities = AppleNaturalLanguageEngine.extractNamedEntities(from: combined, limit: 8)
-            let completed = actions.filter { $0.status.lowercased() == "completed" }.count
+            let completed = actions.filter { $0.statusTone == .completed }.count
             let open = actions.count - completed
             var tagSeen = Set<String>()
             var tags: [String] = []
@@ -167,6 +187,47 @@ struct Archive: Sendable {
             return terms.allSatisfy(containsTerm)
         }
 
+        /// Trimmed summary when non-empty and distinct from the trimmed transcript.
+        var distinctSummary: String? {
+            let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedSummary.isEmpty, trimmedSummary != trimmedTranscript else { return nil }
+            return trimmedSummary
+        }
+
+        var canCopyTranscript: Bool {
+            !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        var canExportMarkdown: Bool {
+            canCopyTranscript || distinctSummary != nil || !actions.isEmpty
+        }
+
+        /// Formats actions into clean Markdown checklist lines (shared by Markdown export and Copy All Actions).
+        func actionsChecklistMarkdown() -> String {
+            var lines: [String] = []
+            for action in actions {
+                let done = action.statusTone == .completed
+                var itemLine = "- [\(done ? "x" : " ")] \(action.title)"
+                var meta: [String] = []
+                if let schedule = action.scheduleLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !schedule.isEmpty {
+                    meta.append(schedule)
+                }
+                if !action.tags.isEmpty {
+                    meta.append(action.tags.map { "#\($0)" }.joined(separator: " "))
+                }
+                if !meta.isEmpty {
+                    itemLine += " (\(meta.joined(separator: " · ")))"
+                }
+                lines.append(itemLine)
+                let trimmedNotes = action.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedNotes.isEmpty {
+                    lines.append("  \(trimmedNotes)")
+                }
+            }
+            return lines.joined(separator: "\n")
+        }
+
         /// Formats the reviewed note and linked actions into clean Markdown (excluding any hidden drafts or metadata).
         func markdownExport() -> String {
             var lines: [String] = ["# \(title)"]
@@ -174,14 +235,13 @@ struct Archive: Sendable {
                 lines.append("")
                 lines.append("*\(date.formatted(date: .long, time: .shortened))*")
             }
-            let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedSummary.isEmpty && trimmedSummary != trimmedTranscript {
+            if let trimmedSummary = distinctSummary {
                 lines.append("")
                 lines.append("## Summary")
                 lines.append("")
                 lines.append(trimmedSummary)
             }
+            let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedTranscript.isEmpty {
                 lines.append("")
                 lines.append("## Transcript")
@@ -192,24 +252,7 @@ struct Archive: Sendable {
                 lines.append("")
                 lines.append("## Actions")
                 lines.append("")
-                for action in actions {
-                    let done = action.status.lowercased() == "completed"
-                    var itemLine = "- [\(done ? "x" : " ")] \(action.title)"
-                    var meta: [String] = []
-                    if let schedule = action.scheduleLabel, !schedule.isEmpty {
-                        meta.append(schedule)
-                    }
-                    if !action.tags.isEmpty {
-                        meta.append(action.tags.map { "#\($0)" }.joined(separator: " "))
-                    }
-                    if !meta.isEmpty {
-                        itemLine += " (\(meta.joined(separator: " · ")))"
-                    }
-                    lines.append(itemLine)
-                    if !action.notes.isEmpty {
-                        lines.append("  \(action.notes)")
-                    }
-                }
+                lines.append(actionsChecklistMarkdown())
             }
             return lines.joined(separator: "\n")
         }

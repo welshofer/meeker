@@ -114,6 +114,7 @@ struct ArchiveWindow: View {
     let reading: ReadingPreferences
     @Binding var showingInspector: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var targeted = false
     @FocusState private var searching: Bool
 
@@ -211,6 +212,27 @@ struct ArchiveWindow: View {
                 .foregroundStyle(colorScheme == .dark ? Color.white : Color.primary)
                 .padding(.vertical, 6)
                 .tag(entry.id)
+                .contextMenu {
+                    if entry.canExportMarkdown {
+                        Button("Copy Markdown", systemImage: "doc.plaintext") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(entry.markdownExport(), forType: .string)
+                        }
+                    }
+                    if entry.canCopyTranscript {
+                        Button("Copy Transcript", systemImage: "doc.on.doc") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(entry.transcript, forType: .string)
+                        }
+                    }
+                    if entry.canExportMarkdown || entry.canCopyTranscript {
+                        Divider()
+                    }
+                    Button("Print…", systemImage: "printer") {
+                        reader.narration.stop()
+                        ReadingCopy.printEntry(entry)
+                    }
+                }
             }
             .listStyle(.inset)
             .safeAreaInset(edge: .top, spacing: 0) {
@@ -222,7 +244,11 @@ struct ArchiveWindow: View {
                     } else {
                         Text(reader.hasQuery ? "Results" : "Archive").font(.headline)
                         Spacer()
-                        Text(rows.count, format: .number).monospacedDigit().foregroundStyle(.secondary)
+                        Text(rows.count, format: .number)
+                            .monospacedDigit()
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: rows.count)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
@@ -530,8 +556,31 @@ private struct TranscriptView: View {
     @State private var copyResetTask: Task<Void, Never>?
 
     private var hasDistinctSummary: Bool {
-        !entry.summary.isEmpty
-            && entry.summary != entry.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        entry.distinctSummary != nil
+    }
+
+    private func statusTint(for tone: Archive.Entry.Action.StatusTone) -> Color {
+        let darkSurface: Bool = switch reading.paper {
+        case .midnight: true
+        case .paper: false
+        case .system: colorScheme == .dark
+        }
+        switch tone {
+        case .completed:
+            return darkSurface
+                ? Color(red: 0.31, green: 0.85, blue: 0.56)
+                : Color(red: 0.04, green: 0.42, blue: 0.22)
+        case .pending:
+            return darkSurface
+                ? Color(red: 0.96, green: 0.71, blue: 0.23)
+                : Color(red: 0.55, green: 0.28, blue: 0.00)
+        case .active:
+            return darkSurface
+                ? Color(red: 0.42, green: 0.69, blue: 1.00)
+                : Color(red: 0.09, green: 0.33, blue: 0.66)
+        case .neutral:
+            return reading.paper.ink.opacity(0.78)
+        }
     }
 
     private var highlightBackground: Color {
@@ -599,7 +648,7 @@ private struct TranscriptView: View {
                             .strokeBorder(reading.paper.ink.opacity(0.12), lineWidth: 1)
                     }
                 }
-                if !entry.transcript.isEmpty {
+                if entry.canCopyTranscript {
                     SpokenTranscriptText(
                         transcript: entry.transcript,
                         searchQuery: searchQuery,
@@ -635,7 +684,13 @@ private struct TranscriptView: View {
                                     Image(systemName: action.symbol).foregroundStyle(reading.paper.ink.opacity(0.78))
                                 }
                                 Spacer(minLength: 20)
-                                Text(action.status).font(.callout.weight(.medium)).foregroundStyle(reading.paper.ink.opacity(0.78))
+                                let tint = statusTint(for: action.statusTone)
+                                Text(action.status)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(tint)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 3)
+                                    .background(tint.opacity(0.14), in: Capsule())
                                     .fixedSize()
                             }
                             if action.scheduleLabel != nil || !action.tags.isEmpty {
@@ -689,7 +744,7 @@ private struct TranscriptView: View {
         }
         .background(reading.paper.background)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !entry.transcript.isEmpty {
+            if entry.canCopyTranscript {
                 ReadAloudBar(narration: narration, toggle: toggleReading)
             }
         }
@@ -716,7 +771,7 @@ private struct TranscriptView: View {
             }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .help("Preview a PDF of this note and its actions (⇧⌘E)")
-            if !entry.transcript.isEmpty {
+            if entry.canCopyTranscript {
                 Button(
                     copiedTarget == .transcript ? "Copied" : "Copy Transcript",
                     systemImage: copiedTarget == .transcript ? "checkmark" : "doc.on.doc"
@@ -725,6 +780,8 @@ private struct TranscriptView: View {
                 }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
                 .help("Copy transcript (⇧⌘C)")
+            }
+            if entry.canExportMarkdown {
                 Button(
                     copiedTarget == .markdown ? "Copied" : "Copy Markdown",
                     systemImage: copiedTarget == .markdown ? "checkmark" : "doc.plaintext"
@@ -741,7 +798,10 @@ private struct TranscriptView: View {
 
 private struct NoteInspectorView: View {
     let entry: Archive.Entry?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var computedStats: (entry: Archive.Entry, stats: Archive.Entry.Statistics)?
+    @State private var copiedActions = false
+    @State private var copyActionsResetTask: Task<Void, Never>?
 
     private var displayedStats: Archive.Entry.Statistics? {
         guard let entry else { return nil }
@@ -757,8 +817,13 @@ private struct NoteInspectorView: View {
                 Form {
                     if let stats = displayedStats {
                         Section("Document") {
-                            LabeledContent("Words", value: stats.wordCount.formatted())
-                            LabeledContent("Reading time", value: stats.estimatedReadingMinutes == 0 ? "—" : "\(stats.estimatedReadingMinutes) min")
+                            LabeledContent("Words") {
+                                Text(stats.wordCount.formatted()).monospacedDigit()
+                            }
+                            LabeledContent("Reading time") {
+                                Text(stats.estimatedReadingMinutes == 0 ? "—" : "\(stats.estimatedReadingMinutes) min")
+                                    .monospacedDigit()
+                            }
                             if let lang = stats.detectedLanguageName {
                                 LabeledContent("Language", value: lang)
                             }
@@ -767,13 +832,30 @@ private struct NoteInspectorView: View {
                             }
                         }
                         Section("Actions") {
-                            LabeledContent("Open", value: "\(stats.openActionCount)")
-                            LabeledContent("Completed", value: "\(stats.completedActionCount)")
+                            LabeledContent("Open") {
+                                Text(stats.openActionCount.formatted()).monospacedDigit()
+                            }
+                            LabeledContent("Completed") {
+                                Text(stats.completedActionCount.formatted()).monospacedDigit()
+                            }
                             if !entry.actions.isEmpty {
-                                Button("Copy All Actions", systemImage: "checklist") {
-                                    let lines = entry.actions.map { "- [\($0.status.lowercased() == "completed" ? "x" : " ")] \($0.title)" }
+                                Button(
+                                    copiedActions ? "Copied Actions" : "Copy All Actions",
+                                    systemImage: copiedActions ? "checkmark" : "checklist"
+                                ) {
                                     NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+                                    NSPasteboard.general.setString(entry.actionsChecklistMarkdown(), forType: .string)
+                                    copyActionsResetTask?.cancel()
+                                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
+                                        copiedActions = true
+                                    }
+                                    copyActionsResetTask = Task {
+                                        try? await Task.sleep(for: .milliseconds(1_800))
+                                        guard !Task.isCancelled else { return }
+                                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                                            copiedActions = false
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -833,6 +915,16 @@ private struct NoteInspectorView: View {
             }.value
             guard !Task.isCancelled else { return }
             computedStats = (entry, resolved)
+        }
+        .onChange(of: entry) {
+            copyActionsResetTask?.cancel()
+            copyActionsResetTask = nil
+            copiedActions = false
+        }
+        .onDisappear {
+            copyActionsResetTask?.cancel()
+            copyActionsResetTask = nil
+            copiedActions = false
         }
     }
 }

@@ -118,4 +118,121 @@ struct ReadingCopyTests {
         #expect(ReadingCopy.sanitizedPrintJobTitle(for: "   \n\t ") == "Meeker note")
         #expect(ReadingCopy.sanitizedPrintJobTitle(for: String(repeating: "a", count: 120)).count == 80)
     }
+
+    @Test func pdfIncludesDistinctSummaryAndActionDetailsAndEnforcesSizeGuard() async throws {
+        let detailedAction = Archive.Entry.Action(
+            id: 7,
+            title: "Compare grid battery chemistry",
+            symbol: "magnifyingglass",
+            status: "Completed",
+            notes: "Focus on LFP cycle longevity.",
+            scheduleLabel: "Due May 12",
+            tags: ["energy", "research"],
+            answer: "LFP cells exceed 4,000 cycles at 80% depth of discharge."
+        )
+        let richNote = Archive.Entry(
+            id: 10,
+            title: "Storage Review",
+            date: nil,
+            summary: "Executive recap of stationary storage trade-offs.",
+            transcript: "We reviewed stationary storage options in today's meeting.",
+            actions: [detailedAction]
+        )
+        let copy = try await ReadingCopy.make(for: richNote)
+        let text = try #require(PDFDocument(data: copy.data)?.string)
+        for expected in [
+            "Summary",
+            "Executive recap of stationary storage trade-offs.",
+            "Compare grid battery chemistry",
+            "Due May 12",
+            "#energy #research",
+            "Focus on LFP cycle longevity.",
+            "LFP cells exceed 4,000 cycles at 80% depth of discharge."
+        ] {
+            #expect(text.contains(expected))
+        }
+
+        // Negative control: identical summary == transcript is deduplicated in PDF output.
+        let duplicate = Archive.Entry(
+            id: 11,
+            title: "Quick Note",
+            date: nil,
+            summary: "Pick up espresso beans",
+            transcript: "Pick up espresso beans",
+            actions: []
+        )
+        let dupCopy = try await ReadingCopy.make(for: duplicate)
+        let dupText = try #require(PDFDocument(data: dupCopy.data)?.string)
+        #expect(!dupText.contains("Summary"))
+        let occurrences = dupText.components(separatedBy: "Pick up espresso beans").count - 1
+        #expect(occurrences == 1)
+
+        // Negative control: oversized summary or action answer is caught by the 128 KiB byte-budget guard.
+        let hugeSummary = Archive.Entry(
+            id: 12,
+            title: "Huge Summary",
+            date: nil,
+            summary: String(repeating: "s", count: 131_073),
+            transcript: "",
+            actions: []
+        )
+        let hugeAnswerAction = Archive.Entry.Action(
+            id: 13,
+            title: "Big Answer",
+            symbol: "magnifyingglass",
+            status: "Completed",
+            answer: String(repeating: "a", count: 131_073)
+        )
+        let hugeAnswerNote = Archive.Entry(
+            id: 14,
+            title: "Huge Answer",
+            date: nil,
+            transcript: "",
+            actions: [hugeAnswerAction]
+        )
+        let hugeNotesNote = Archive.Entry(
+            id: 15,
+            title: "Huge Notes",
+            date: nil,
+            transcript: "",
+            actions: [Archive.Entry.Action(
+                id: 15,
+                title: "Big Notes",
+                symbol: "note.text",
+                status: "Pending",
+                notes: String(repeating: "n", count: 131_073)
+            )]
+        )
+        let hugeScheduleNote = Archive.Entry(
+            id: 16,
+            title: "Huge Schedule",
+            date: nil,
+            transcript: "",
+            actions: [Archive.Entry.Action(
+                id: 16,
+                title: "Big Schedule",
+                symbol: "calendar",
+                status: "Scheduled",
+                scheduleLabel: String(repeating: "d", count: 131_073)
+            )]
+        )
+        let hugeTagsNote = Archive.Entry(
+            id: 17,
+            title: "Huge Tags",
+            date: nil,
+            transcript: "",
+            actions: [Archive.Entry.Action(
+                id: 17,
+                title: "Big Tags",
+                symbol: "tag",
+                status: "Pending",
+                tags: Array(repeating: "x", count: 44_000) // "#x " = 3 bytes * 44k = 132 KiB > 128 KiB
+            )]
+        )
+        for oversized in [hugeSummary, hugeAnswerNote, hugeNotesNote, hugeScheduleNote, hugeTagsNote] {
+            await #expect(throws: ReadingCopy.Issue.tooLarge) {
+                try await ReadingCopy.make(for: oversized)
+            }
+        }
+    }
 }
