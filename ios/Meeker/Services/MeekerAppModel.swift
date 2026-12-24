@@ -1393,11 +1393,12 @@ final class MeekerAppModel {
     private func persistAndReloadWidgets(
         markLocalMutation: Bool = false,
         reloadWidgets: Bool = true,
+        indexSpotlight: Bool = true,
         synchronous: Bool = false,
         completion: (@MainActor () -> Void)? = nil
     ) {
         localWriteRevision += 1
-        if !storageUnavailable {
+        if indexSpotlight && !storageUnavailable {
             SpotlightIndexer.shared.scheduleSync(sessions: sessions, actionItems: actionItems)
         }
         if markLocalMutation {
@@ -2057,7 +2058,7 @@ final class MeekerAppModel {
                 cloudSettings.googleTokenExpiresAtISO = DateFormatting.isoString(
                     Date().addingTimeInterval(TimeInterval(max(300, refreshedGoogle.expiresIn - 60)))
                 )
-                persistAndReloadWidgets()
+                persistAndReloadWidgets(reloadWidgets: false, indexSpotlight: false)
             }
         }
 
@@ -2093,11 +2094,12 @@ final class MeekerAppModel {
                       cloudSettings.firebaseRefreshToken == refresh else { return }
                 let resolvedExpiry = CloudSettings.decodeJWTExpiration(refreshed.idToken)
                     ?? Date().addingTimeInterval(55 * 60)
+                let userChanged = cloudSettings.userId != refreshed.userId
                 cloudSettings.firebaseIdToken = refreshed.idToken
                 cloudSettings.firebaseRefreshToken = refreshed.refreshToken
                 cloudSettings.firebaseTokenExpiresAtISO = DateFormatting.isoString(resolvedExpiry)
                 cloudSettings.userId = refreshed.userId
-                persistAndReloadWidgets()
+                persistAndReloadWidgets(reloadWidgets: userChanged, indexSpotlight: userChanged)
                 mirrorCloudIdentityToICloudKeychainIfVerified()
                 return
             }
@@ -2110,11 +2112,12 @@ final class MeekerAppModel {
                 guard accountSession.accepts(request, in: cloudSettings) else { return }
                 let resolvedExpiry = CloudSettings.decodeJWTExpiration(anon.idToken)
                     ?? Date().addingTimeInterval(55 * 60)
+                let userChanged = cloudSettings.userId != anon.userId
                 cloudSettings.firebaseIdToken = anon.idToken
                 cloudSettings.firebaseRefreshToken = anon.refreshToken
                 cloudSettings.firebaseTokenExpiresAtISO = DateFormatting.isoString(resolvedExpiry)
                 cloudSettings.userId = anon.userId
-                persistAndReloadWidgets()
+                persistAndReloadWidgets(reloadWidgets: userChanged, indexSpotlight: userChanged)
             }
         }
     }
@@ -10442,9 +10445,11 @@ final class MeekerAppModel {
 
         guard var item = actionItems.first(where: { $0.id == itemId }),
               item.status != .dismissed, item.status != .undone else { return }
+        let previous = item
         item.applyArtifactMetadata(from: report, isStandaloneBrief: true)
         replaceItem(item)
-        persistAndReloadWidgets()
+        let surfaceChanged = SpotlightIndexBuilder.actionNeedsSurfaceRefresh(from: previous, to: item)
+        persistAndReloadWidgets(reloadWidgets: surfaceChanged, indexSpotlight: surfaceChanged)
     }
 
     private func applyBriefSheetReport(_ report: WhitePaperReport, itemId: String) {
@@ -10453,6 +10458,7 @@ final class MeekerAppModel {
 
         guard var item = actionItems.first(where: { $0.id == itemId }),
               item.status != .dismissed, item.status != .undone else { return }
+        let previous = item
         item.applyArtifactMetadata(from: report, isStandaloneBrief: true)
         if !report.abstract.isEmpty && (item.condensedAnswer?.isEmpty ?? true) {
             item.condensedAnswer = report.abstract
@@ -10467,7 +10473,8 @@ final class MeekerAppModel {
             item.status = .completed
         }
         replaceItem(item)
-        persistAndReloadWidgets()
+        let surfaceChanged = SpotlightIndexBuilder.actionNeedsSurfaceRefresh(from: previous, to: item)
+        persistAndReloadWidgets(reloadWidgets: surfaceChanged, indexSpotlight: surfaceChanged)
     }
 
     private func applyBriefInfographicReport(_ report: WhitePaperReport, itemId: String) {
@@ -10476,6 +10483,7 @@ final class MeekerAppModel {
 
         guard var item = actionItems.first(where: { $0.id == itemId }),
               item.status != .dismissed, item.status != .undone else { return }
+        let previous = item
         item.applyArtifactMetadata(from: report, isStandaloneBrief: true)
         if !report.abstract.isEmpty && (item.condensedAnswer?.isEmpty ?? true) {
             item.condensedAnswer = report.abstract
@@ -10499,7 +10507,8 @@ final class MeekerAppModel {
         }
         item.updatedAt = report.updatedAt
         replaceItem(item)
-        persistAndReloadWidgets()
+        let surfaceChanged = SpotlightIndexBuilder.actionNeedsSurfaceRefresh(from: previous, to: item)
+        persistAndReloadWidgets(reloadWidgets: surfaceChanged, indexSpotlight: surfaceChanged)
     }
 
     private func applyBriefVideoReport(_ report: WhitePaperReport, itemId: String) {
@@ -10508,6 +10517,7 @@ final class MeekerAppModel {
 
         guard var item = actionItems.first(where: { $0.id == itemId }),
               item.status != .dismissed, item.status != .undone else { return }
+        let previous = item
         item.applyArtifactMetadata(from: report, isStandaloneBrief: true)
         if !report.abstract.isEmpty && (item.condensedAnswer?.isEmpty ?? true) {
             item.condensedAnswer = report.abstract
@@ -10531,7 +10541,8 @@ final class MeekerAppModel {
         }
         item.updatedAt = report.updatedAt
         replaceItem(item)
-        persistAndReloadWidgets()
+        let surfaceChanged = SpotlightIndexBuilder.actionNeedsSurfaceRefresh(from: previous, to: item)
+        persistAndReloadWidgets(reloadWidgets: surfaceChanged, indexSpotlight: surfaceChanged)
     }
 
     private func applyFetchedWhitePaper(_ report: WhitePaperReport, itemId: String) {
@@ -10540,6 +10551,7 @@ final class MeekerAppModel {
 
         guard var item = actionItems.first(where: { $0.id == itemId }),
               item.status != .dismissed, item.status != .undone else { return }
+        let previous = item
         item.whitePaperId = report.id
         item.whitePaperStatus = report.status
         item.whitePaperStage = report.stageLabel
@@ -10561,7 +10573,8 @@ final class MeekerAppModel {
         }
         item.updatedAt = report.updatedAt
         replaceItem(item)
-        persistAndReloadWidgets()
+        let surfaceChanged = SpotlightIndexBuilder.actionNeedsSurfaceRefresh(from: previous, to: item)
+        persistAndReloadWidgets(reloadWidgets: surfaceChanged, indexSpotlight: surfaceChanged)
     }
 
     func refreshLocalConflicts() {
