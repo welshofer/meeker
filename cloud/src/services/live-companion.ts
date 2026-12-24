@@ -3943,6 +3943,84 @@ export async function synthesizeMathFromLiveTurn(opts: {
   return buildNormalizedMathExpression(parsed);
 }
 
+/**
+ * Validates an incoming JSON text frame on `/ws/live`. Rejects JSON primitives (`null`,
+ * numbers, strings, booleans), arrays, and objects lacking a non-empty string `type`
+ * so malformed payloads cannot throw an uncaught TypeError and terminate Cloud Run.
+ */
+export function parseLiveClientMessage(rawText: string): Record<string, any> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as Record<string, any>;
+  if (typeof record.type !== "string" || !record.type.trim()) {
+    return null;
+  }
+  return record;
+}
+
+/**
+ * Races an upstream connect promise against a setup timeout, ensuring any late-resolving
+ * session is immediately closed and late rejections are swallowed after timeout.
+ */
+export async function raceConnectWithTimeout<T extends { close?: () => void }>(
+  connectPromise: Promise<T>,
+  timeoutMs: number,
+  options?: {
+    errorMessage?: string;
+    onTimeout?: () => void;
+    registerCancelTimeout?: (cancel: () => void) => void;
+  },
+): Promise<T> {
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  options?.registerCancelTimeout?.(clearTimer);
+
+  const guardedConnect = connectPromise.then(
+    resolved => {
+      if (timedOut) {
+        try { resolved?.close?.(); } catch {}
+      }
+      return resolved;
+    },
+    err => {
+      if (timedOut) {
+        return undefined as unknown as T;
+      }
+      throw err;
+    },
+  );
+
+  try {
+    return await Promise.race([
+      guardedConnect,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          timer = undefined;
+          try { options?.onTimeout?.(); } catch {}
+          reject(new Error(options?.errorMessage ?? "Timed out connecting to Gemini Live."));
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimer();
+  }
+}
+
 export function attachLiveCompanionWebSocket(
   server: HttpServer,
   store: DataStore,
@@ -4446,7 +4524,8 @@ export function attachLiveCompanionWebSocket(
             };
 
             let session: Session | undefined;
-            let setupTimer: NodeJS.Timeout | undefined;
+            let cancelSetupTimeout: (() => void) | undefined;
+            let attemptAbandoned = false;
             try {
               const connectPromise = ai.live.connect({
                 model: activeLiveModel,
@@ -4476,7 +4555,7 @@ export function attachLiveCompanionWebSocket(
                 },
                 callbacks: {
                   onmessage: (msg: LiveServerMessage) => {
-                    if (isClosing) return;
+                    if (isClosing || attemptAbandoned) return;
                     if (stopping) {
                       // Accept late transcriptions, never more audio or tool requests after End.
                       if (msg.serverContent) transcript.receive(msg.serverContent);
@@ -4496,10 +4575,7 @@ export function attachLiveCompanionWebSocket(
                     }
 
                     if (msg.setupComplete && !setupDone) {
-                      if (setupTimer) {
-                        clearTimeout(setupTimer);
-                        setupTimer = undefined;
-                      }
+                      cancelSetupTimeout?.();
                       setupDone = true;
                       sentReady = true;
                       console.log(`[live-companion] session_ready user=${auth.userId} model=${activeLiveModel} vertex=${usingVertex} camera=${currentCameraEnabled}`);
@@ -4948,6 +5024,7 @@ export function attachLiveCompanionWebSocket(
                     }
                   },
                   onerror: (err: any) => {
+                    if (isClosing || attemptAbandoned) return;
                     console.warn(`[live-companion] Upstream ${activeLiveModel} error:`, err?.message || err);
                     if (!setupDone) {
                       setupCloseCode = 1006;
@@ -4958,7 +5035,7 @@ export function attachLiveCompanionWebSocket(
                   onclose: (evt: any) => {
                     const code = Number(evt?.code ?? 0);
                     const reason = String(evt?.reason || "");
-                    if (isClosing) return;
+                    if (isClosing || attemptAbandoned) return;
                     console.warn(`[live-companion] Upstream ${activeLiveModel} closed (code=${code}, reason=${reason.slice(0, 140)})`);
                     // The SDK also rejects connect() before setup completes. Only its rejection
                     // should trigger a retry or notify iOS, which disconnects on the first error.
@@ -4985,23 +5062,16 @@ export function attachLiveCompanionWebSocket(
                   },
                 },
               });
-              // Bound connect() + setup handshake to 20s so a hung Gemini Live endpoint never locks a user slot for 28 min.
-              session = await Promise.race([
-                connectPromise,
-                new Promise<never>((_, reject) => {
-                  setupTimer = setTimeout(() => reject(new Error("Timed out connecting to Gemini Live.")), 20_000);
-                  setupTimer.unref?.();
-                }),
-              ]);
-              if (setupTimer) {
-                clearTimeout(setupTimer);
-                setupTimer = undefined;
-              }
+              // Bound connect() + setup handshake to 20s so a hung Gemini Live endpoint never locks a user slot
+              // and any late-resolving upstream session is closed cleanly without leaking.
+              session = await raceConnectWithTimeout(connectPromise, 20_000, {
+                errorMessage: "Timed out connecting to Gemini Live.",
+                onTimeout: () => { attemptAbandoned = true; },
+                registerCancelTimeout: cancel => { cancelSetupTimeout = cancel; },
+              });
             } catch (err: unknown) {
-              if (setupTimer) {
-                clearTimeout(setupTimer);
-                setupTimer = undefined;
-              }
+              cancelSetupTimeout?.();
+              attemptAbandoned = true;
               if (canTryVertexFallback(setupCloseCode, String(err))) {
                 console.log(`[live-companion] Developer API ${activeLiveModel} unavailable. Trying Vertex AI.`);
                 liveSession = null;
@@ -5013,6 +5083,7 @@ export function attachLiveCompanionWebSocket(
 
             if (!session) return;
             if (isClosing || stopping || liveSession) {
+              attemptAbandoned = true;
               try { session.close(); } catch {}
               return;
             }
@@ -5044,10 +5115,8 @@ export function attachLiveCompanionWebSocket(
           return;
         }
 
-        let msg: any;
-        try {
-          msg = JSON.parse(raw.toString("utf8"));
-        } catch {
+        const msg = parseLiveClientMessage(raw.toString("utf8"));
+        if (!msg) {
           emitToClient({ type: "error", message: "Malformed JSON message" });
           return;
         }
@@ -6915,6 +6984,49 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.equal(dismissedSessWp?.status, "dismissed");
       assert.equal(dismissedSessWp?.whitePaperId, undefined);
       assert.equal(dismissedSessWp?.videoStatus, undefined);
+    }
+
+    // SEC-8: /ws/live JSON frame validation rejects primitives, arrays, and missing/non-string type cleanly.
+    {
+      for (const badFrame of ["null", "42", "\"hello\"", "true", "[]", "{}", "{\"type\":123}", "{\"type\":\"  \"}", "{invalid"]) {
+        assert.equal(parseLiveClientMessage(badFrame), null, `Expected null for malformed frame: ${badFrame}`);
+      }
+      // Negative control: valid command objects pass through intact.
+      const validStart = parseLiveClientMessage(JSON.stringify({ type: "start", voiceName: "Aoede" }));
+      assert.equal(validStart?.type, "start");
+      assert.equal(validStart?.voiceName, "Aoede");
+
+      // SEC-8: raceConnectWithTimeout closes late-resolving upstream sessions and swallows late rejections.
+      let lateClosed = false;
+      let onTimeoutFired = false;
+      let resolveLate!: (s: { close: () => void }) => void;
+      const latePromise = new Promise<{ close: () => void }>(resolve => { resolveLate = resolve; });
+      await assert.rejects(
+        () => raceConnectWithTimeout(latePromise, 15, { onTimeout: () => { onTimeoutFired = true; } }),
+        /Timed out connecting to Gemini Live/,
+      );
+      assert.equal(onTimeoutFired, true);
+      resolveLate({ close: () => { lateClosed = true; } });
+      await new Promise(r => setTimeout(r, 15));
+      assert.equal(lateClosed, true, "Late-resolving upstream session must be closed after timeout");
+
+      let rejectLate!: (err: Error) => void;
+      const lateRejectPromise = new Promise<{ close: () => void }>((_, reject) => { rejectLate = reject; });
+      await assert.rejects(
+        () => raceConnectWithTimeout(lateRejectPromise, 15),
+        /Timed out connecting to Gemini Live/,
+      );
+      rejectLate(new Error("late upstream failure"));
+      await new Promise(r => setTimeout(r, 15));
+
+      // Negative control: fast connect resolves without closing the session.
+      let fastClosed = false;
+      const fastSession = await raceConnectWithTimeout(
+        Promise.resolve({ id: "ok", close: () => { fastClosed = true; } }),
+        100,
+      );
+      assert.equal(fastSession.id, "ok");
+      assert.equal(fastClosed, false);
     }
 
     console.log("live-companion.ts: all checks passed!");

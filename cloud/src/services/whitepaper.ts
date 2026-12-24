@@ -330,8 +330,28 @@ export function synthesizeSourceTitle(resolvedUri: string, originalTitle?: strin
   }
 }
 
+/**
+ * Strictly validates that a grounding citation URI is a genuine Vertex AI Search
+ * grounding redirect over HTTPS on the canonical host without userinfo or custom port.
+ * Prevents SSRF bypasses that embed the redirect substring in paths, queries, or fragments.
+ */
+export function isTrustedVertexGroundingRedirectUrl(uri: string): boolean {
+  try {
+    const parsed = new URL(uri);
+    return parsed.protocol === "https:"
+      && parsed.hostname.toLowerCase() === "vertexaisearch.cloud.google.com"
+      && parsed.pathname.startsWith("/grounding-api-redirect/")
+      && parsed.pathname.length > "/grounding-api-redirect/".length
+      && !parsed.username
+      && !parsed.password
+      && !parsed.port;
+  } catch {
+    return false;
+  }
+}
+
 async function resolveSingleRedirectUrl(uri: string, perRequestTimeoutMs = 2_500): Promise<string> {
-  if (!/vertexaisearch\.cloud\.google\.com\/grounding-api-redirect/i.test(uri)) {
+  if (!isTrustedVertexGroundingRedirectUrl(uri)) {
     return cleanResolvedUrl(uri);
   }
   const timeoutMs = Math.max(500, Math.min(4_000, perRequestTimeoutMs));
@@ -5386,6 +5406,64 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
     assert.ok(drUris.includes("https://energy.gov/2026-solid-state"), "Should extract markdown links");
     assert.ok(drUris.includes("https://iea.org/global-ev-2026"), "Should extract reference-style footnote URLs");
     assert.ok(drUris.includes("https://nature.com/articles/s41560-026-0001"), "Should extract bare URLs");
+
+    // SEC-8: Strict Vertex grounding redirect allowlist blocks SSRF bypass shapes while resolving genuine redirects.
+    {
+      const ssrfCandidates = [
+        "http://169.254.169.254/latest/meta-data/?r=vertexaisearch.cloud.google.com/grounding-api-redirect/abc",
+        "http://127.0.0.1:8080/internal#vertexaisearch.cloud.google.com/grounding-api-redirect/abc",
+        "https://evil.example/vertexaisearch.cloud.google.com/grounding-api-redirect/abc",
+        "http://vertexaisearch.cloud.google.com/grounding-api-redirect/abc",
+        "https://user@vertexaisearch.cloud.google.com/grounding-api-redirect/abc",
+        "https://vertexaisearch.cloud.google.com:8443/grounding-api-redirect/abc",
+        "https://vertexaisearch.cloud.google.com/grounding-api-redirect-evil/abc",
+      ];
+      for (const bad of ssrfCandidates) {
+        assert.equal(isTrustedVertexGroundingRedirectUrl(bad), false, `SSRF URL must be rejected: ${bad}`);
+      }
+      const genuineRedirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQ12345";
+      assert.equal(isTrustedVertexGroundingRedirectUrl(genuineRedirect), true);
+
+      const originalFetch = globalThis.fetch;
+      const fetched: Array<{ url: string; method: string }> = [];
+      try {
+        globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method || "GET").toUpperCase();
+          fetched.push({ url, method });
+          if (method === "HEAD") {
+            return new Response(null, { status: 405 });
+          }
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://developer.apple.com/documentation/vision?utm_source=test" },
+          });
+        }) as typeof fetch;
+
+        const out = await resolveGroundingSources(
+          [
+            ...ssrfCandidates.map((uri, i) => ({ uri, title: `Bad ${i}` })),
+            { uri: genuineRedirect, title: "Apple Vision" },
+          ],
+          20,
+          3_000,
+        );
+        assert.equal(fetched.length, 2, "Only the genuine Vertex redirect should trigger HEAD + 405 GET fallback");
+        assert.deepEqual(
+          fetched,
+          [
+            { url: genuineRedirect, method: "HEAD" },
+            { url: genuineRedirect, method: "GET" },
+          ],
+        );
+        assert.ok(
+          out.some(s => s.uri === "https://developer.apple.com/documentation/vision"),
+          "Genuine Vertex redirect should resolve and clean Location URL",
+        );
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    }
 
     console.log("whitepaper self-check ✓");
   })().catch(err => {
