@@ -371,7 +371,13 @@ public enum ActionSyncMerger {
                     local.start != serverItem.start ||
                     local.end != serverItem.end ||
                     local.dueDate != serverItem.dueDate ||
-                    local.allDay != serverItem.allDay
+                    local.allDay != serverItem.allDay ||
+                    local.timeZone != serverItem.timeZone ||
+                    local.priority != serverItem.priority ||
+                    local.tags != serverItem.tags ||
+                    local.pinned != serverItem.pinned ||
+                    local.recurrence != serverItem.recurrence ||
+                    local.conflictWarning != serverItem.conflictWarning
 
                 if (local.status == .dismissed || local.status == .undone)
                     && serverItem.status != .dismissed
@@ -397,24 +403,12 @@ public enum ActionSyncMerger {
                     if isNewer(local.updatedAt, than: serverItem.updatedAt) {
                         merged.updatedAt = local.updatedAt
                         if localDiffers {
-                            merged.title = local.title
-                            merged.notes = local.notes
-                            merged.dueDate = local.dueDate
+                            applyLocalEditableFields(from: local, into: &merged)
                         }
                     }
                     mutationsToPush.append(merged)
                 } else if isNewer(local.updatedAt, than: serverItem.updatedAt) && localDiffers {
-                    merged.title = local.title
-                    merged.notes = local.notes
-                    merged.start = local.start
-                    merged.end = local.end
-                    merged.allDay = local.allDay
-                    merged.timeZone = local.timeZone
-                    merged.dueDate = local.dueDate
-                    merged.priority = local.priority
-                    merged.tags = local.tags
-                    merged.pinned = local.pinned
-                    merged.conflictWarning = local.conflictWarning
+                    applyLocalEditableFields(from: local, into: &merged)
                     merged.updatedAt = local.updatedAt
                     mutationsToPush.append(merged)
                 } else {
@@ -423,7 +417,10 @@ public enum ActionSyncMerger {
                         merged.notes != local.notes ||
                         merged.start != local.start ||
                         merged.end != local.end ||
-                        merged.dueDate != local.dueDate
+                        merged.dueDate != local.dueDate ||
+                        merged.allDay != local.allDay ||
+                        merged.timeZone != local.timeZone ||
+                        merged.recurrence != local.recurrence
                     if serverRefined,
                        merged.appleEventId != nil,
                        (merged.status == .scheduled || merged.status == .created) {
@@ -719,6 +716,21 @@ public enum ActionSyncMerger {
         if target.requestedInfographicOrientation == nil { target.requestedInfographicOrientation = fallback.requestedInfographicOrientation }
         if target.deliverableAudience == nil { target.deliverableAudience = fallback.deliverableAudience }
         if target.deliverableInstructions == nil { target.deliverableInstructions = fallback.deliverableInstructions }
+    }
+
+    private static func applyLocalEditableFields(from local: ActionItem, into merged: inout ActionItem) {
+        merged.title = local.title
+        merged.notes = local.notes
+        merged.start = local.start
+        merged.end = local.end
+        merged.allDay = local.allDay
+        merged.timeZone = local.timeZone
+        merged.dueDate = local.dueDate
+        merged.priority = local.priority
+        merged.tags = local.tags
+        merged.pinned = local.pinned
+        merged.recurrence = local.recurrence
+        merged.conflictWarning = local.conflictWarning
     }
 
     private static func isNewer(_ lhsISO: String, than rhsISO: String) -> Bool {
