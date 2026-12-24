@@ -11,6 +11,8 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
     private let writeQueue = DispatchQueue(label: "com.meeker.meeting.wavwriter", qos: .userInitiated)
     private var sampleRate: Double
     private var channels: UInt32
+    private var commonFormat: AVAudioCommonFormat = .pcmFormatFloat32
+    private var interleaved: Bool = false
     private var chunkMaxFrames: Int64
     private let chunkDurationSeconds: Double
     private var currentFile: AVAudioFile?
@@ -51,7 +53,12 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func openNextChunkOnWriteQueue(rate: Double, ch: UInt32) {
+    private func openNextChunkOnWriteQueue(
+        rate: Double,
+        ch: UInt32,
+        commonFormat fmt: AVAudioCommonFormat,
+        interleaved isInterleaved: Bool
+    ) {
         let idx = lock.withLock { chunkCounter }
         let startSec = lock.withLock { Int(totalSeconds.rounded(.down)) }
         let url = FileManager.default.temporaryDirectory
@@ -68,11 +75,13 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
         ]
         sampleRate = rate
         channels = ch
+        commonFormat = fmt
+        interleaved = isInterleaved
         chunkMaxFrames = Int64(chunkDurationSeconds * rate)
         currentURL = url
         currentFrames = 0
         chunkStartSeconds = startSec
-        currentFile = try? AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        currentFile = try? AVAudioFile(forWriting: url, settings: settings, commonFormat: fmt, interleaved: isInterleaved)
         if currentFile != nil {
             AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
         }
@@ -107,15 +116,19 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
             if lock.withLock({ isPaused }) { return }
             let bufRate = max(8_000, transferredCopy.format.sampleRate)
             let bufChannels = max(1, transferredCopy.format.channelCount)
+            let bufCommonFormat = transferredCopy.format.commonFormat
+            let bufInterleaved = transferredCopy.format.isInterleaved
 
-            // If hardware format changed mid-flight (e.g. Bluetooth HFP switch), cleanly seal current chunk first.
-            if currentFile != nil && (bufRate != sampleRate || bufChannels != channels) {
+            // If hardware format changed mid-flight (e.g. Bluetooth HFP switch or Int16/interleaved route),
+            // cleanly seal the current chunk before opening a matching AVAudioFile processingFormat.
+            if currentFile != nil
+                && (bufRate != sampleRate || bufChannels != channels || bufCommonFormat != commonFormat || bufInterleaved != interleaved) {
                 if let sealed = sealCurrentChunkOnWriteQueue() {
                     onChunkReady(sealed)
                 }
             }
             if currentFile == nil {
-                openNextChunkOnWriteQueue(rate: bufRate, ch: bufChannels)
+                openNextChunkOnWriteQueue(rate: bufRate, ch: bufChannels, commonFormat: bufCommonFormat, interleaved: bufInterleaved)
             }
             try? currentFile?.write(from: transferredCopy)
             let frames = Int64(transferredCopy.frameLength)
@@ -125,7 +138,7 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
             }
 
             if currentFrames >= chunkMaxFrames, let completed = sealCurrentChunkOnWriteQueue() {
-                openNextChunkOnWriteQueue(rate: bufRate, ch: bufChannels)
+                openNextChunkOnWriteQueue(rate: bufRate, ch: bufChannels, commonFormat: bufCommonFormat, interleaved: bufInterleaved)
                 onChunkReady(completed)
             }
         }
@@ -232,13 +245,18 @@ final class MeetingCaptureEngine {
     @ObservationIgnored nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var routeChangeObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var configChangeObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var mediaResetObserver: NSObjectProtocol?
     @ObservationIgnored private var routeRebuildTask: Task<Void, Never>?
+    @ObservationIgnored private var userRequestedPause = false
+    @ObservationIgnored private let audioSessionFence = AudioSessionGenerationFence.sharedSpokenCapture
+    private let audioSessionQueue = AudioSessionGenerationFence.spokenCaptureDeactivationQueue
 
     deinit {
         let nc = NotificationCenter.default
         if let obs = interruptionObserver { nc.removeObserver(obs) }
         if let obs = routeChangeObserver { nc.removeObserver(obs) }
         if let obs = configChangeObserver { nc.removeObserver(obs) }
+        if let obs = mediaResetObserver { nc.removeObserver(obs) }
     }
 
     private static let maxRetainedFailedChunks = 12
@@ -278,7 +296,9 @@ final class MeetingCaptureEngine {
             self.activeMeetingId = started.id
             self.nextChunkIndexSeed = 0
             self.totalCapturedSecondsSeed = 0
+            self.userRequestedPause = false
             self.clearFailedChunks()
+            await prepareForSessionActivation()
             try startAudioCapture(meetingId: started.id, model: model)
             installAudioSessionObservers()
             isRecording = true
@@ -299,10 +319,18 @@ final class MeetingCaptureEngine {
 
     func togglePause() {
         guard isRecording, !isAudioInterrupted else { return }
-        if isPaused && audioEngine?.isRunning != true {
-            guard restartMeetingAudio() else { return }
+        routeRebuildTask?.cancel()
+        routeRebuildTask = nil
+        if isPaused {
+            userRequestedPause = false
+            if audioEngine?.isRunning != true {
+                guard restartMeetingAudio() else { return }
+            }
+            isPaused = false
+        } else {
+            userRequestedPause = true
+            isPaused = true
         }
-        isPaused.toggle()
         tapWriter?.setPaused(isPaused)
         if isPaused, let progress = tapWriter?.snapshotProgress() { elapsedSeconds = Int(progress.totalSeconds) }
         statusMessage = isPaused
@@ -361,6 +389,7 @@ final class MeetingCaptureEngine {
         stopAudioInternal()
         isRecording = false
         isPaused = false
+        userRequestedPause = false
         isAudioInterrupted = false
         LiveActivityManager.shared.end()
 
@@ -427,6 +456,7 @@ final class MeetingCaptureEngine {
         LiveActivityManager.shared.end()
         isRecording = false
         isPaused = false
+        userRequestedPause = false
         isAudioInterrupted = false
         activeModel = nil
         activeMeetingId = nil
@@ -459,6 +489,7 @@ final class MeetingCaptureEngine {
         // Keep AVAudioSession active across internal route/config restarts to avoid spurious deactivation notifications.
         stopAudioInternal(deactivateSession: false)
         AudioBriefPlayer.shared.stop()
+        audioSessionFence.advance()
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord,
@@ -675,6 +706,7 @@ final class MeetingCaptureEngine {
                     let allowed = AVAudioSession.InterruptionOptions(rawValue: rawOpts ?? 0).contains(.shouldResume)
                     guard MeetingActivityClock.shouldResume(wasPaused: self.isPaused, systemAllows: allowed) else {
                         self.isPaused = true
+                        self.userRequestedPause = true
                         self.statusMessage = "Paused. Tap Resume when you’re ready."
                         return
                     }
@@ -704,6 +736,65 @@ final class MeetingCaptureEngine {
                 self.scheduleDebouncedRouteRebuild()
             }
         }
+
+        mediaResetObserver = nc.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRecording else { return }
+                self.routeRebuildTask?.cancel()
+                self.routeRebuildTask = nil
+                self.tapWriter?.setPaused(true)
+                if let flushed = self.tapWriter?.flushFinal(), let mtgId = self.activeMeetingId, let model = self.activeModel {
+                    self.enqueueChunkUpload(flushed, meetingId: mtgId, model: model)
+                }
+                if let progress = self.tapWriter?.snapshotProgress() {
+                    self.nextChunkIndexSeed = progress.nextChunkIndex
+                    self.totalCapturedSecondsSeed = progress.totalSeconds
+                }
+                self.stopAudioInternal(deactivateSession: false)
+                guard MeetingAudioPausePolicy.shouldResumeOnRouteRebuildRetry(
+                    isRecording: self.isRecording,
+                    isAudioInterrupted: self.isAudioInterrupted,
+                    userRequestedPause: self.userRequestedPause
+                ) else {
+                    self.updateMeetingLiveActivity(audioLevel: 0)
+                    return
+                }
+                self.routeRebuildTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.prepareForSessionActivation()
+                    guard !Task.isCancelled,
+                          MeetingAudioPausePolicy.shouldResumeOnRouteRebuildRetry(
+                              isRecording: self.isRecording,
+                              isAudioInterrupted: self.isAudioInterrupted,
+                              userRequestedPause: self.userRequestedPause
+                          ) else { return }
+                    self.isPaused = false
+                    if self.restartMeetingAudio() {
+                        self.statusMessage = "Audio system restarted — recording resumed."
+                    } else {
+                        // Hardware audio services may still be re-initializing; retry once after 250ms.
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        await self.prepareForSessionActivation()
+                        guard !Task.isCancelled,
+                              MeetingAudioPausePolicy.shouldResumeOnRouteRebuildRetry(
+                                  isRecording: self.isRecording,
+                                  isAudioInterrupted: self.isAudioInterrupted,
+                                  userRequestedPause: self.userRequestedPause
+                              ) else { return }
+                        self.isPaused = false
+                        if self.restartMeetingAudio() {
+                            self.statusMessage = "Audio system restarted — recording resumed."
+                        }
+                    }
+                    self.updateMeetingLiveActivity(audioLevel: 0)
+                }
+            }
+        }
     }
 
     private func scheduleDebouncedRouteRebuild() {
@@ -723,12 +814,20 @@ final class MeetingCaptureEngine {
                 self.nextChunkIndexSeed = progress.nextChunkIndex
                 self.totalCapturedSecondsSeed = progress.totalSeconds
             }
-            if self.isPaused {
+            if self.userRequestedPause || self.isPaused {
                 self.stopAudioInternal(deactivateSession: false)
             } else if !self.restartMeetingAudio() {
-                // Bluetooth HFP profile negotiation can occasionally take >150ms; retry once after 250ms.
+                // Bluetooth HFP profile negotiation can occasionally take >150ms; retry once after 250ms,
+                // never un-pausing if the user explicitly paused during the retry window.
                 try? await Task.sleep(for: .milliseconds(250))
-                guard !Task.isCancelled, self.isRecording, !self.isAudioInterrupted else { return }
+                guard !Task.isCancelled else { return }
+                await self.prepareForSessionActivation()
+                guard !Task.isCancelled,
+                      MeetingAudioPausePolicy.shouldResumeOnRouteRebuildRetry(
+                          isRecording: self.isRecording,
+                          isAudioInterrupted: self.isAudioInterrupted,
+                          userRequestedPause: self.userRequestedPause
+                      ) else { return }
                 self.isPaused = false
                 _ = self.restartMeetingAudio()
             }
@@ -743,9 +842,39 @@ final class MeetingCaptureEngine {
         if let obs = interruptionObserver { nc.removeObserver(obs) }
         if let obs = routeChangeObserver { nc.removeObserver(obs) }
         if let obs = configChangeObserver { nc.removeObserver(obs) }
+        if let obs = mediaResetObserver { nc.removeObserver(obs) }
         interruptionObserver = nil
         routeChangeObserver = nil
         configChangeObserver = nil
+        mediaResetObserver = nil
+    }
+
+    private func prepareForSessionActivation() async {
+        audioSessionFence.advance()
+        let queue = audioSessionQueue
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func scheduleOffMainSessionDeactivation() {
+        let token = audioSessionFence.advance()
+        let fence = audioSessionFence
+        let queue = audioSessionQueue
+        DispatchQueue.main.async {
+            guard fence.isCurrent(token) else { return }
+            let current = AVAudioSession.sharedInstance()
+            guard current.category == .playAndRecord, current.mode == .spokenAudio else { return }
+            queue.async {
+                guard fence.isCurrent(token) else { return }
+                let session = AVAudioSession.sharedInstance()
+                if session.category == .playAndRecord, session.mode == .spokenAudio {
+                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                }
+            }
+        }
     }
 
     private func stopAudioInternal(deactivateSession: Bool = true) {
@@ -764,7 +893,9 @@ final class MeetingCaptureEngine {
         audioEngine = nil
         tapWriter = nil
         if deactivateSession {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            scheduleOffMainSessionDeactivation()
+        } else {
+            audioSessionFence.advance()
         }
     }
 
@@ -778,12 +909,15 @@ final class MeetingCaptureEngine {
         // Pass format: nil so CoreAudio delivers the negotiated hardware bus format without NSException mismatches.
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { buffer, _ in
             let emitMeter = writer.enqueue(buffer, onChunkReady: onChunkReady)
-            if emitMeter, let data = buffer.floatChannelData?[0] {
-                let n = Int(buffer.frameLength)
-                var sum: Float = 0
-                for i in 0..<n { sum += data[i] * data[i] }
-                let rms = min(1.0, max(0.06, Double(sqrt(sum / Float(max(1, n))) * 9.0)))
-                onMeter(rms)
+            guard emitMeter else { return }
+            let n = Int(buffer.frameLength)
+            let step = max(1, buffer.stride)
+            if let data = buffer.floatChannelData?[0] {
+                let samples = UnsafeBufferPointer(start: data, count: n * step)
+                onMeter(AudioPCMLevelMeter.normalizedRMS(floatSamples: samples, stride: step))
+            } else if let data = buffer.int16ChannelData?[0] {
+                let samples = UnsafeBufferPointer(start: data, count: n * step)
+                onMeter(AudioPCMLevelMeter.normalizedRMS(int16Samples: samples, stride: step))
             }
         }
     }

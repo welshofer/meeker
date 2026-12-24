@@ -268,7 +268,7 @@ private final class LiveMicAudioTapBridge: @unchecked Sendable {
 
 /// Serializes off-main `AVAudioSession` deactivation with a generation counter so tearing down
 /// VoiceProcessingIO never stalls `@MainActor` AND a queued deactivation cannot clobber a
-/// newly started Live session.
+/// newly started Live session or a synchronous cross-engine `.playAndRecord` handoff.
 private final class LiveAudioSessionCoordinator: @unchecked Sendable {
     static let shared = LiveAudioSessionCoordinator()
     private let queue = DispatchQueue(label: "com.meeker.live.audiosession", qos: .userInitiated)
@@ -277,7 +277,17 @@ private final class LiveAudioSessionCoordinator: @unchecked Sendable {
 
     func willActivate() {
         lock.withLock { generation += 1 }
-        queue.sync {}
+    }
+
+    /// Non-blocking `@MainActor`-friendly barrier that invalidates queued deactivations
+    /// and suspends until any already-in-flight off-main `setActive(false)` completes.
+    func awaitIdleAndActivate() async {
+        lock.withLock { generation += 1 }
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume()
+            }
+        }
     }
 
     func deactivateOffMainIfCurrent() {
@@ -285,9 +295,17 @@ private final class LiveAudioSessionCoordinator: @unchecked Sendable {
             generation += 1
             return generation
         }
-        queue.async { [self] in
+        DispatchQueue.main.async { [self] in
             guard self.lock.withLock({ self.generation == targetGen }) else { return }
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            let current = AVAudioSession.sharedInstance()
+            guard current.category == .playAndRecord, current.mode == .voiceChat else { return }
+            self.queue.async { [self] in
+                guard self.lock.withLock({ self.generation == targetGen }) else { return }
+                let session = AVAudioSession.sharedInstance()
+                if session.category == .playAndRecord, session.mode == .voiceChat {
+                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                }
+            }
         }
     }
 }
@@ -394,6 +412,7 @@ final class LiveCompanionEngine {
     @ObservationIgnored nonisolated(unsafe) private var routeObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var configChangeObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var mediaResetObserver: NSObjectProtocol?
     @ObservationIgnored private var saveBackgroundTaskBox: LiveSaveBackgroundTaskBox?
     @ObservationIgnored private var configChangeDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var isAudioInterrupted = false
@@ -411,6 +430,7 @@ final class LiveCompanionEngine {
         if let obs = configChangeObserver { nc.removeObserver(obs) }
         if let obs = routeObserver { nc.removeObserver(obs) }
         if let obs = interruptionObserver { nc.removeObserver(obs) }
+        if let obs = mediaResetObserver { nc.removeObserver(obs) }
     }
 
     func start(
@@ -454,6 +474,8 @@ final class LiveCompanionEngine {
             return
         }
 
+        await LiveAudioSessionCoordinator.shared.awaitIdleAndActivate()
+        guard gen == connectionGeneration else { return }
         do {
             try startAudioPipeline()
         } catch {
@@ -687,6 +709,7 @@ final class LiveCompanionEngine {
         // during an active phone call never tears down `interruptionObserver` before `.ended(.shouldResume)`.
         let sessionActivated: Bool
         do {
+            LiveAudioSessionCoordinator.shared.willActivate()
             try session.setActive(true, options: .notifyOthersOnDeactivation)
             sessionActivated = true
         } catch {
@@ -815,7 +838,7 @@ final class LiveCompanionEngine {
     }
 
     private func startAudioPipeline() throws {
-        stopAudioPipeline()
+        stopAudioPipeline(deactivateSession: false)
 
         AudioBriefPlayer.shared.stop()
         LiveAudioSessionCoordinator.shared.willActivate()
@@ -949,6 +972,17 @@ final class LiveCompanionEngine {
 
         // Cleanly pause & recover audio engine if a phone call or Siri interrupts Live Companion.
         installInterruptionObserver(on: session)
+
+        // Rebuild VoiceProcessingIO cleanly if mediaserverd resets mid-session.
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMediaServicesReset()
+            }
+        }
     }
 
     private func installInterruptionObserver(on session: AVAudioSession) {
@@ -1013,11 +1047,21 @@ final class LiveCompanionEngine {
             self.tapBridge?.setSpeakerphoneRoute(updatedSpeaker)
 
             if !(self.audioEngine?.isRunning ?? false) {
+                await LiveAudioSessionCoordinator.shared.awaitIdleAndActivate()
+                guard !Task.isCancelled,
+                      self.connectionGeneration == gen,
+                      self.state.isActive,
+                      !self.isAudioInterrupted else { return }
                 do {
                     try self.startAudioPipeline()
                 } catch {
                     // Hardware routes (e.g., Bluetooth HFP profile negotiation) may still be settling; retry once.
                     try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled,
+                          self.connectionGeneration == gen,
+                          self.state.isActive,
+                          !self.isAudioInterrupted else { return }
+                    await LiveAudioSessionCoordinator.shared.awaitIdleAndActivate()
                     guard !Task.isCancelled,
                           self.connectionGeneration == gen,
                           self.state.isActive,
@@ -1032,6 +1076,39 @@ final class LiveCompanionEngine {
         }
     }
 
+    private func handleMediaServicesReset() {
+        guard state.isActive else { return }
+        let gen = connectionGeneration
+        let wasInterrupted = isAudioInterrupted
+        stopAudioPipeline(deactivateSession: false)
+        if wasInterrupted {
+            isAudioInterrupted = true
+            activeToolLabel = LiveAudioInterruptionPolicy.manualResumeBanner
+            installInterruptionObserver(on: AVAudioSession.sharedInstance())
+            return
+        }
+        configChangeDebounceTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await LiveAudioSessionCoordinator.shared.awaitIdleAndActivate()
+            guard !Task.isCancelled, self.connectionGeneration == gen, self.state.isActive else { return }
+            do {
+                try self.startAudioPipeline()
+            } catch {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, self.connectionGeneration == gen, self.state.isActive else { return }
+                await LiveAudioSessionCoordinator.shared.awaitIdleAndActivate()
+                guard !Task.isCancelled, self.connectionGeneration == gen, self.state.isActive else { return }
+                do {
+                    try self.startAudioPipeline()
+                } catch {
+                    self.isAudioInterrupted = true
+                    self.activeToolLabel = LiveAudioInterruptionPolicy.manualResumeBanner
+                    self.installInterruptionObserver(on: AVAudioSession.sharedInstance())
+                }
+            }
+        }
+    }
+
     private nonisolated static func installTapOffMain(
         on inputNode: AVAudioInputNode,
         bridge: LiveMicAudioTapBridge
@@ -1042,7 +1119,7 @@ final class LiveCompanionEngine {
         }
     }
 
-    private func stopAudioPipeline() {
+    private func stopAudioPipeline(deactivateSession: Bool = true) {
         configChangeDebounceTask?.cancel()
         configChangeDebounceTask = nil
         if let obs = configChangeObserver {
@@ -1056,6 +1133,10 @@ final class LiveCompanionEngine {
         if let obs = interruptionObserver {
             NotificationCenter.default.removeObserver(obs)
             interruptionObserver = nil
+        }
+        if let obs = mediaResetObserver {
+            NotificationCenter.default.removeObserver(obs)
+            mediaResetObserver = nil
         }
         tapBridge?.stop()
         tapBridge = nil
@@ -1081,7 +1162,7 @@ final class LiveCompanionEngine {
         if ownsActiveAudioSession {
             ownsActiveAudioSession = false
             Self.activeAudioEngineCount = max(0, Self.activeAudioEngineCount - 1)
-            if Self.activeAudioEngineCount == 0 {
+            if deactivateSession && Self.activeAudioEngineCount == 0 {
                 LiveAudioSessionCoordinator.shared.deactivateOffMainIfCurrent()
             }
         }
