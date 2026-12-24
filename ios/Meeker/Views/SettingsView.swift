@@ -878,11 +878,9 @@ private struct SettingsDetail: View {
     }
 
     @ViewBuilder private var widgets: some View {
-        widgetGuide("Today", "square.grid.2x2", "Touch and hold the Home Screen, choose Edit, then Add Widget. Search for Meeker and choose a Today widget to see tasks and mark them complete.")
-        widgetGuide("Quick Capture", "bolt", "Add Meeker’s Quick Capture widget to start recording from your Home Screen. The automation control switches between Manual, Consent and Auto.")
-        widgetGuide("Lock Screen", "iphone", "Touch and hold your Lock Screen, tap Customize and select Lock Screen. Add a Meeker widget below the clock.")
-        widgetGuide("Control Center", "switch.2", "Open Control Center, touch and hold an empty area and tap Add a Control. Choose Open Meeker. Tap the microphone in Capture to start recording.")
-        widgetGuide("Siri shortcuts", "command", "Say “Capture a thought in Meeker”, “Ask Meeker memory”, “Read my Meeker schedule” or “Add a task in Meeker”.")
+        ForEach(AppleSurfaceGuideCatalog.entries(isMac: MeekerPlatform.isMac)) { entry in
+            widgetGuide(entry.title, entry.icon, entry.instructions)
+        }
     }
 
     private func widgetGuide(_ title: String, _ icon: String, _ instructions: String) -> some View {
