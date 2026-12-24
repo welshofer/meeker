@@ -32,7 +32,7 @@ private final class BackgroundRefreshCompletionGuard: @unchecked Sendable {
 /// `@MainActor` isolation from `UIApplicationDelegate` into the launch handler
 /// invoked on `com.apple.BGTaskScheduler` (which otherwise traps via `_dispatch_assert_queue_fail`).
 private enum MorningBriefingBackgroundTask {
-    static let identifier = "com.meeker.morning-briefing"
+    static let identifier = MorningBriefingRefreshPolicy.taskIdentifier
 
     static func register() {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { task in
@@ -40,7 +40,6 @@ private enum MorningBriefingBackgroundTask {
                 task.setTaskCompleted(success: false)
                 return
             }
-            scheduleNext()
             let completion = BackgroundRefreshCompletionGuard(task: refreshTask)
             let work = Task.detached(priority: .utility) {
                 guard !Task.isCancelled else {
@@ -75,15 +74,29 @@ private enum MorningBriefingBackgroundTask {
 
     static func scheduleNext() {
         let req = BGAppRefreshTaskRequest(identifier: identifier)
-        req.earliestBeginDate = Date(timeIntervalSinceNow: 6 * 3600)
+        req.earliestBeginDate = Date(timeIntervalSinceNow: MorningBriefingRefreshPolicy.refreshInterval)
         try? BGTaskScheduler.shared.submit(req)
+    }
+
+    static func cancel() {
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
+    }
+
+    static func syncSchedule(enabled: Bool) {
+        if enabled {
+            scheduleNext()
+        } else {
+            cancel()
+        }
     }
 }
 #else
 private enum MorningBriefingBackgroundTask {
-    static let identifier = "com.meeker.morning-briefing"
+    static let identifier = MorningBriefingRefreshPolicy.taskIdentifier
     static func register() {}
     static func scheduleNext() {}
+    static func cancel() {}
+    static func syncSchedule(enabled: Bool) {}
 }
 #endif
 
@@ -151,7 +164,6 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
         }
         MeekerNotificationManager.shared.registerCategories()
         MorningBriefingBackgroundTask.register()
-        MorningBriefingBackgroundTask.scheduleNext()
         #if !targetEnvironment(macCatalyst)
         application.shortcutItems = AppleHomeQuickAction.allCases.map { action in
             UIApplicationShortcutItem(
@@ -171,9 +183,9 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
         configurationForConnecting connectingSceneSession: UISceneSession,
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {
-        if let item = options.shortcutItem {
-            _ = MeekerQuickActionRouter.shared.receive(shortcutType: item.type)
-        }
+        // Quick Action shortcutItem dispatch is handled solely in
+        // MeekerQuickActionSceneDelegate.scene(_:willConnectTo:options:) so
+        // creating a scene never fires the same Home Screen Quick Action twice.
         let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
         config.delegateClass = MeekerQuickActionSceneDelegate.self
         return config
@@ -234,8 +246,8 @@ final class MeekerAppDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
-    nonisolated static func scheduleNextMorningBriefingRefresh() {
-        MorningBriefingBackgroundTask.scheduleNext()
+    nonisolated static func syncMorningBriefingBackgroundRefresh(enabled: Bool) {
+        MorningBriefingBackgroundTask.syncSchedule(enabled: enabled)
     }
 }
 

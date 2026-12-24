@@ -17,9 +17,35 @@ public enum TodayWidgetPreset: String, CaseIterable, Codable, Sendable, Equatabl
     }
 }
 
+/// Minimal snapshot used by `QuickCaptureWidget` so WidgetKit refreshes read only local
+/// `SharedStore` state without triggering EventKit queries, Cloud Run calls, or periodic wakeups.
+public struct QuickCaptureWidgetSnapshot: Equatable, Sendable {
+    public let autonomyMode: AutonomyMode
+    public let suggestionCount: Int
+
+    public init(autonomyMode: AutonomyMode, suggestionCount: Int) {
+        self.autonomyMode = autonomyMode
+        self.suggestionCount = max(0, suggestionCount)
+    }
+
+    public init(state: SharedStore.PersistedState) {
+        self.autonomyMode = state.preferences.autonomyMode
+        self.suggestionCount = WidgetAgenda.pendingSuggestionCount(in: state.actionItems)
+    }
+
+    public static let placeholder = QuickCaptureWidgetSnapshot(
+        autonomyMode: .consent,
+        suggestionCount: 1
+    )
+}
+
 /// One read of the shared store (plus optional device-local EventKit snapshot) feeds
 /// Siri and all dated WidgetKit entries with the exact same schedule and reminders as Today.
 public struct WidgetAgenda: Sendable {
+    /// Counts actionable pending suggestions (excluding items with an active background job).
+    public static func pendingSuggestionCount(in actionItems: [ActionItem]) -> Int {
+        actionItems.lazy.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }.count
+    }
     public struct Event: Identifiable, Sendable, Equatable {
         public let item: ActionItem
         public let start: Date
@@ -209,7 +235,7 @@ public struct WidgetAgenda: Sendable {
         case .allOpen, .pinnedOnly, .highPriority:
             filter = .all
         }
-        suggestionCount = state.actionItems.lazy.filter { $0.status == .pending && !$0.isAnyBackgroundJobActive }.count
+        suggestionCount = Self.pendingSuggestionCount(in: state.actionItems)
         let activeFilter = (focusFilter?.isActive == true) ? focusFilter : nil
         let cleanTag = customTag?
             .trimmingCharacters(in: .whitespacesAndNewlines)

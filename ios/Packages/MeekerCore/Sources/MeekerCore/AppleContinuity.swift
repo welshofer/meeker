@@ -23,6 +23,15 @@ public enum AppleHandoffActivity: String, CaseIterable, Sendable, Equatable {
         }
     }
 
+    private static func deepLinkURL(host: String, targetId: String?) -> String {
+        guard let targetId else { return "meeker://\(host)" }
+        var comps = URLComponents()
+        comps.scheme = "meeker"
+        comps.host = host
+        comps.queryItems = [URLQueryItem(name: "id", value: targetId)]
+        return comps.url?.absoluteString ?? "meeker://\(host)"
+    }
+
     public func userInfo(targetId: String? = nil) -> [String: String] {
         let trimmed = targetId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let validId = (trimmed?.isEmpty == false) ? trimmed : nil
@@ -31,9 +40,9 @@ public enum AppleHandoffActivity: String, CaseIterable, Sendable, Equatable {
         case .capture:
             urlString = "meeker://capture"
         case .today:
-            urlString = validId.map { "meeker://today?id=\($0)" } ?? "meeker://today"
+            urlString = Self.deepLinkURL(host: "today", targetId: validId)
         case .project:
-            urlString = validId.map { "meeker://projects?id=\($0)" } ?? "meeker://projects"
+            urlString = Self.deepLinkURL(host: "projects", targetId: validId)
         case .memory:
             urlString = validId.flatMap(AppleCommandRoute.memorySessionURL)?.absoluteString ?? "meeker://memory"
         }
@@ -56,6 +65,21 @@ public enum AppleHandoffActivity: String, CaseIterable, Sendable, Equatable {
             return URL(string: fallback)
         }
         return nil
+    }
+}
+
+/// Pure scheduling policy for the iOS `BGAppRefreshTask` (`com.meeker.morning-briefing`)
+/// so background wakeups are submitted only when Morning Briefing is enabled and permitted.
+public enum MorningBriefingRefreshPolicy: Sendable {
+    public static let taskIdentifier = "com.meeker.morning-briefing"
+    public static let refreshInterval: TimeInterval = 6 * 3600
+
+    public static func shouldScheduleBackgroundRefresh(
+        morningBriefingEnabled: Bool,
+        isReadOnlySnapshot: Bool = false,
+        notificationsAuthorized: Bool = true
+    ) -> Bool {
+        morningBriefingEnabled && !isReadOnlySnapshot && notificationsAuthorized
     }
 }
 

@@ -42,10 +42,12 @@ final class MeekerNotificationManager: NSObject {
         let center = UNUserNotificationCenter.current()
         center.removeAllPendingNotificationRequests()
         center.removeAllDeliveredNotifications()
+        MeekerAppDelegate.syncMorningBriefingBackgroundRefresh(enabled: false)
         _ = briefingSchedule.replace(committed: true) {
             let currentCenter = UNUserNotificationCenter.current()
             currentCenter.removePendingNotificationRequests(withIdentifiers: ["meeker-morning-briefing-daily"])
             currentCenter.removeDeliveredNotifications(withIdentifiers: ["meeker-morning-briefing-daily"])
+            MeekerAppDelegate.syncMorningBriefingBackgroundRefresh(enabled: false)
             return true
         }
         _ = focusSchedule.replace(committed: true) {
@@ -146,12 +148,19 @@ final class MeekerNotificationManager: NSObject {
             let identifier = "meeker-morning-briefing-daily"
             guard enabled else {
                 center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                MeekerAppDelegate.syncMorningBriefingBackgroundRefresh(enabled: false)
                 return true
             }
             let status = await self.authorizationStatus()
             guard !Task.isCancelled else { return false }
-            guard status == .authorized || status == .provisional || status == .ephemeral else {
+            let authorized = status == .authorized || status == .provisional || status == .ephemeral
+            guard MorningBriefingRefreshPolicy.shouldScheduleBackgroundRefresh(
+                morningBriefingEnabled: enabled,
+                isReadOnlySnapshot: false,
+                notificationsAuthorized: authorized
+            ) else {
                 center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                MeekerAppDelegate.syncMorningBriefingBackgroundRefresh(enabled: false)
                 return true
             }
 
@@ -175,8 +184,13 @@ final class MeekerNotificationManager: NSObject {
             // Reuse the identifier so an update replaces the prior request.
             do {
                 try await center.add(req)
+                guard !Task.isCancelled else { return false }
+                MeekerAppDelegate.syncMorningBriefingBackgroundRefresh(enabled: true)
                 return true
             } catch {
+                if !Task.isCancelled {
+                    MeekerAppDelegate.syncMorningBriefingBackgroundRefresh(enabled: true)
+                }
                 return false
             }
         }
