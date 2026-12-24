@@ -510,6 +510,8 @@ extension MeekerNotificationManager: UNUserNotificationCenterDelegate {
         let content = response.notification.request.content
         let action = response.actionIdentifier
         let itemId = content.userInfo["itemId"] as? String
+        let notificationAccountKey = (content.userInfo["accountKey"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 }
         if let command = AppleNotificationQuickAction.backgroundCommand(actionIdentifier: action, itemId: itemId) {
             Task.detached(priority: .userInitiated) {
                 let allowed = await MainActor.run {
@@ -521,25 +523,48 @@ extension MeekerNotificationManager: UNUserNotificationCenterDelegate {
                 }
                 var extendedFocus: FocusSessionState?
                 var clearedFocus = false
-                let reloadTarget: WidgetReloadTarget
+                var reloadTarget: WidgetReloadTarget?
                 switch command {
                 case .extendFocus(let minutes):
                     extendedFocus = SharedStore.shared.extendActiveFocusTimer(minutes: minutes)
-                    reloadTarget = .focusOnly
+                    if extendedFocus != nil {
+                        reloadTarget = .focusOnly
+                    }
                 case .completeTask(let id):
-                    let before = SharedStore.shared.load()
-                    let previousItem = before.actionItems.first(where: { $0.id == id })
-                    let affectedFocus = before.activeFocusSession?.itemId == id
-                    let updated = SharedStore.shared.toggleTaskCompletion(itemId: id)
-                    let affectsPending = previousItem?.status == .pending || updated?.status == .pending
-                    clearedFocus = affectedFocus && updated?.status == .completed
-                    reloadTarget = .forActionMutation(
-                        affectsPendingSuggestions: affectsPending,
-                        affectsFocusSession: clearedFocus
-                    )
+                    if let outcome = SharedStore.shared.completeOrReopenTaskFromBackground(
+                        itemId: id,
+                        allowReopen: false,
+                        expectedAccountKey: notificationAccountKey
+                    ) {
+                        if let appleId = outcome.item.appleEventId, !appleId.isEmpty {
+                            _ = await WidgetEventKitBridge.shared.setReminderCompleted(
+                                identifier: appleId,
+                                completed: outcome.item.status == .completed
+                            )
+                        }
+                        let affectsPending = outcome.previousStatus == .pending || outcome.item.status == .pending
+                        clearedFocus = outcome.clearedFocus
+                        reloadTarget = .forActionMutation(
+                            affectsPendingSuggestions: affectsPending,
+                            affectsFocusSession: clearedFocus
+                        )
+                    }
                 case .snoozeTask(let id):
-                    _ = SharedStore.shared.snoozeTask(itemId: id)
-                    reloadTarget = .actionsAndBriefing
+                    let now = Date()
+                    if let outcome = SharedStore.shared.snoozeTaskFromBackground(
+                        itemId: id,
+                        referenceDate: now,
+                        expectedAccountKey: notificationAccountKey
+                    ) {
+                        if let appleId = outcome.item.appleEventId, !appleId.isEmpty {
+                            _ = await WidgetEventKitBridge.shared.syncLinkedReminderDueDate(
+                                identifier: appleId,
+                                rawDueDate: outcome.item.dueDate,
+                                at: now
+                            )
+                        }
+                        reloadTarget = .actionsAndBriefing
+                    }
                 }
                 if let extendedFocus {
                     await syncFocusLiveActivities(extendedFocus)
@@ -562,10 +587,12 @@ extension MeekerNotificationManager: UNUserNotificationCenterDelegate {
                     #endif
                     _ = await alertTask.value
                 }
-                for kind in reloadTarget.widgetKinds {
-                    WidgetCenter.shared.reloadTimelines(ofKind: kind)
+                if let reloadTarget {
+                    for kind in reloadTarget.widgetKinds {
+                        WidgetCenter.shared.reloadTimelines(ofKind: kind)
+                    }
+                    AppleDarwinNotifier.postStateDidChange()
                 }
-                AppleDarwinNotifier.postStateDidChange()
                 await MainActor.run { completionHandler() }
             }
             return

@@ -148,4 +148,143 @@ struct OfflineTombstoneAndSyncFidelityTests {
         #expect(recServerWins.mutationsToPush.isEmpty)
         #expect(recServerWins.appleItemsToUpdate.map(\.id) == ["act_meta_1"])
     }
+
+    @Test("OfflineMutationQueue.shouldDrop drops permanent 4xx while retaining 401, 408, 429, 2xx, and 5xx")
+    func httpDropPolicyRetainsTransientErrors() {
+        for permanent in [400, 403, 404, 409, 410, 422] {
+            #expect(OfflineMutationQueue.shouldDrop(httpStatusCode: permanent) == true)
+        }
+        // Negative controls: auth expiry, timeout, rate limit, success, and server errors must NOT be dropped.
+        for keep in [200, 204, 401, 408, 429, 500, 502, 503, 504] {
+            #expect(OfflineMutationQueue.shouldDrop(httpStatusCode: keep) == false)
+        }
+    }
+
+    @Test("SharedStore atomic background task actions enqueue mutations, clear focus, and ignore missing IDs or account mismatches")
+    func backgroundTaskActionsEnqueueAtomicallyAndRespectFences() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SharedStore(directoryURL: dir, tokenStore: InMemoryTokenBackend())
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let cal = Calendar.current
+        let todayYmd = DateFormatting.ymdString(t0)
+        let tomorrowYmd = DateFormatting.ymdString(cal.date(byAdding: .day, value: 1, to: t0)!)
+
+        let task = ActionItem(
+            id: "act_bg_1",
+            userId: "user_a",
+            sessionId: "s1",
+            kind: .task,
+            title: "File quarterly taxes",
+            status: .created,
+            dueDate: todayYmd,
+            appleEventId: "ek_rem_1"
+        )
+        let seeded = store.mutate { state in
+            state.cloudSettings.userId = "user_a"
+            state.actionItems = [task]
+            state.activeFocusSession = FocusSessionState(itemId: task.id, itemTitle: task.title, startedAt: t0)
+        }
+        let accountKey = AccountSession.key(for: seeded.cloudSettings)
+        let versionAfterSeed = seeded.stateVersion
+
+        // Negative control: missing ID does not mutate, enqueue, or bump stateVersion.
+        #expect(store.completeOrReopenTaskFromBackground(itemId: "nonexistent", expectedAccountKey: accountKey) == nil)
+        #expect(store.snoozeTaskFromBackground(itemId: "nonexistent", referenceDate: t0, expectedAccountKey: accountKey) == nil)
+        #expect(store.load().stateVersion == versionAfterSeed)
+        #expect(store.load().pendingMutations.isEmpty)
+
+        // Negative control: mismatched expectedAccountKey does not mutate or bump stateVersion.
+        #expect(store.completeOrReopenTaskFromBackground(itemId: task.id, expectedAccountKey: "wrong_account") == nil)
+        #expect(store.snoozeTaskFromBackground(itemId: task.id, referenceDate: t0, expectedAccountKey: "wrong_account") == nil)
+        #expect(store.load().stateVersion == versionAfterSeed)
+
+        // Positive control: snooze updates dueDate, sets lastLocalMutationAtISO, and enqueues .update.
+        let snoozed = try #require(
+            store.snoozeTaskFromBackground(itemId: task.id, byDays: 1, referenceDate: t0, expectedAccountKey: accountKey)
+        )
+        #expect(snoozed.item.dueDate == tomorrowYmd)
+        #expect(snoozed.mutation.kind == .update)
+        #expect(snoozed.clearedFocus == false)
+        let afterSnooze = store.load()
+        #expect(afterSnooze.pendingMutations.map(\.kind) == [.update])
+        #expect(afterSnooze.lastLocalMutationAtISO != nil)
+
+        // Positive control: completing focused task clears activeFocusSession, reports clearedFocus, and enqueues .complete.
+        let completed = try #require(
+            store.completeOrReopenTaskFromBackground(
+                itemId: task.id,
+                allowReopen: false,
+                expectedAccountKey: accountKey,
+                referenceDate: t0
+            )
+        )
+        #expect(completed.item.status == .completed)
+        #expect(completed.previousStatus == .created)
+        #expect(completed.clearedFocus == true)
+        #expect(completed.mutation.kind == .complete)
+        let afterComplete = store.load()
+        #expect(afterComplete.activeFocusSession == nil)
+        #expect(afterComplete.pendingMutations.map(\.kind) == [.update, .complete])
+
+        // Negative control: "Mark Complete" (allowReopen: false) is idempotent on already-completed tasks,
+        // and snoozing a completed task is a zero-version-bump no-op.
+        let versionAfterComplete = afterComplete.stateVersion
+        #expect(
+            store.completeOrReopenTaskFromBackground(
+                itemId: task.id,
+                allowReopen: false,
+                expectedAccountKey: accountKey,
+                referenceDate: t0
+            ) == nil
+        )
+        #expect(
+            store.snoozeTaskFromBackground(
+                itemId: task.id,
+                byDays: 1,
+                referenceDate: t0,
+                expectedAccountKey: accountKey
+            ) == nil
+        )
+        #expect(store.load().stateVersion == versionAfterComplete)
+        #expect(store.load().pendingMutations.map(\.kind) == [.update, .complete])
+
+        // Negative control: terminal (.dismissed / .undone) and non-task items cannot be completed or snoozed.
+        let dismissedTask = ActionItem(
+            id: "act_bg_dismissed",
+            userId: "user_a",
+            sessionId: "s1",
+            kind: .task,
+            title: "Dismissed task",
+            status: .dismissed
+        )
+        let undoneTask = ActionItem(
+            id: "act_bg_undone",
+            userId: "user_a",
+            sessionId: "s1",
+            kind: .task,
+            title: "Undone task",
+            status: .undone
+        )
+        let eventItem = ActionItem(
+            id: "act_bg_event",
+            userId: "user_a",
+            sessionId: "s1",
+            kind: .calendarEvent,
+            title: "Standup",
+            status: .scheduled
+        )
+        let seededTerminal = store.mutate { state in
+            state.actionItems.append(contentsOf: [dismissedTask, undoneTask, eventItem])
+        }
+        let terminalVersion = seededTerminal.stateVersion
+        let terminalMutationCount = seededTerminal.pendingMutations.count
+        for blockedId in [dismissedTask.id, undoneTask.id, eventItem.id] {
+            #expect(store.completeOrReopenTaskFromBackground(itemId: blockedId, expectedAccountKey: accountKey) == nil)
+            #expect(store.snoozeTaskFromBackground(itemId: blockedId, referenceDate: t0, expectedAccountKey: accountKey) == nil)
+        }
+        #expect(store.load().stateVersion == terminalVersion)
+        #expect(store.load().pendingMutations.count == terminalMutationCount)
+    }
 }

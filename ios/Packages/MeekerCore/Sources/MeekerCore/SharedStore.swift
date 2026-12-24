@@ -339,13 +339,13 @@ public final class SharedStore: @unchecked Sendable {
         }
     }
 
-    /// Mutates and persists state only if the store is writable and still belongs
-    /// to `expectedAccountKey` (`AccountSession.key(for:)`). Returns `false` without
-    /// writing if the snapshot is read-only or the active account changed mid-flight.
+    /// Mutates and persists state only if the store is writable, still belongs to
+    /// `expectedAccountKey`, and `transform` returns `true` (actually mutating state).
+    /// Returning `false` skips writing and leaves `stateVersion` unchanged.
     @discardableResult
-    public func mutateIfAccountMatches(
+    public func updateIfAccountMatches(
         expectedAccountKey: String,
-        _ transform: (inout PersistedState) -> Void
+        _ transform: (inout PersistedState) -> Bool
     ) -> Bool {
         guard !expectedAccountKey.isEmpty else { return false }
         var accepted = false
@@ -354,11 +354,25 @@ public final class SharedStore: @unchecked Sendable {
                   AccountSession.key(for: state.cloudSettings) == expectedAccountKey else {
                 return false
             }
-            transform(&state)
+            guard transform(&state) else { return false }
             accepted = true
             return true
         }
         return accepted && !result.isReadOnlySnapshot
+    }
+
+    /// Mutates and persists state only if the store is writable and still belongs
+    /// to `expectedAccountKey` (`AccountSession.key(for:)`). Returns `false` without
+    /// writing if the snapshot is read-only or the active account changed mid-flight.
+    @discardableResult
+    public func mutateIfAccountMatches(
+        expectedAccountKey: String,
+        _ transform: (inout PersistedState) -> Void
+    ) -> Bool {
+        updateIfAccountMatches(expectedAccountKey: expectedAccountKey) { state in
+            transform(&state)
+            return true
+        }
     }
 
     /// Offline captures can coexist with unrelated edits, but must still belong
@@ -530,6 +544,133 @@ public final class SharedStore: @unchecked Sendable {
     }
 
     // MARK: - Interactive Widget Mutations
+
+    /// Outcome of an atomic background task mutation (e.g. notification quick action) so callers
+    /// can mirror EventKit state, clear invalidated Focus Live Activities, and target widget reloads
+    /// without TOCTOU races across separate `load()`/`mutate()` calls.
+    public struct BackgroundTaskActionResult: Equatable, Sendable {
+        public let item: ActionItem
+        public let previousStatus: ActionItemStatus
+        public let clearedFocus: Bool
+        public let mutation: PendingCloudMutation
+    }
+
+    /// Atomically completes (or, when `allowReopen` is `true`, toggles) a task, enqueues a durable
+    /// `PendingCloudMutation`, prunes `dailyBriefing`, updates `lastLocalMutationAtISO`, and reports
+    /// whether an active Focus session on that task was cleared. Returns `nil` without bumping
+    /// `stateVersion` if the item is missing, not a `.task`, in a terminal state (`.dismissed`/`.undone`),
+    /// already `.completed` with `allowReopen == false`, the snapshot is read-only, or `expectedAccountKey`
+    /// does not match.
+    @discardableResult
+    public func completeOrReopenTaskFromBackground(
+        itemId: String,
+        allowReopen: Bool = true,
+        expectedAccountKey: String? = nil,
+        referenceDate: Date = Date()
+    ) -> BackgroundTaskActionResult? {
+        guard !itemId.isEmpty else { return nil }
+        var outcome: BackgroundTaskActionResult?
+        let persisted = update { state in
+            if let expectedAccountKey {
+                guard !expectedAccountKey.isEmpty,
+                      AccountSession.key(for: state.cloudSettings) == expectedAccountKey else {
+                    return false
+                }
+            }
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return false }
+            var item = state.actionItems[idx]
+            guard item.kind == .task,
+                  item.status != .dismissed,
+                  item.status != .undone else {
+                return false
+            }
+            if item.status == .completed && !allowReopen {
+                return false
+            }
+            let previousStatus = item.status
+            let hadFocus = state.activeFocusSession?.itemId == item.id
+            if item.status == .completed {
+                item.status = item.externalId != nil ? .created : .pending
+            } else {
+                item.status = .completed
+            }
+            let nowISO = DateFormatting.isoString(referenceDate)
+            item.updatedAt = nowISO
+            state.actionItems[idx] = item
+            state.lastLocalMutationAtISO = nowISO
+            let mut = PendingCloudMutation(
+                itemId: item.id,
+                kind: item.status == .completed ? .complete : .uncomplete,
+                queuedAt: nowISO
+            )
+            state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
+            Self.pruneDailyBriefing(
+                in: &state,
+                removedTitle: item.status == .completed ? item.title : nil,
+                referenceDate: referenceDate
+            )
+            outcome = BackgroundTaskActionResult(
+                item: item,
+                previousStatus: previousStatus,
+                clearedFocus: hadFocus && item.status == .completed,
+                mutation: mut
+            )
+            return true
+        }
+        return persisted.isReadOnlySnapshot ? nil : outcome
+    }
+
+    /// Atomically snoozes an open task by `days` (`>= 1`), enqueues a durable `.update`
+    /// `PendingCloudMutation`, prunes `dailyBriefing`, and updates `lastLocalMutationAtISO`.
+    /// Returns `nil` without bumping `stateVersion` if the item is missing, not an open `.task`
+    /// (`.completed`/`.dismissed`/`.undone` are ignored), the snapshot is read-only, or
+    /// `expectedAccountKey` mismatches.
+    @discardableResult
+    public func snoozeTaskFromBackground(
+        itemId: String,
+        byDays days: Int = 1,
+        referenceDate: Date = Date(),
+        expectedAccountKey: String? = nil
+    ) -> BackgroundTaskActionResult? {
+        guard !itemId.isEmpty else { return nil }
+        var outcome: BackgroundTaskActionResult?
+        let cal = Calendar.current
+        let persisted = update { state in
+            if let expectedAccountKey {
+                guard !expectedAccountKey.isEmpty,
+                      AccountSession.key(for: state.cloudSettings) == expectedAccountKey else {
+                    return false
+                }
+            }
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return false }
+            var item = state.actionItems[idx]
+            guard item.kind == .task,
+                  item.status != .completed,
+                  item.status != .dismissed,
+                  item.status != .undone else {
+                return false
+            }
+            let previousStatus = item.status
+            let due = ReminderDeadline(item.dueDate, referenceDate: referenceDate, calendar: cal)
+            let nextDate = cal.date(byAdding: .day, value: max(1, days), to: due.baseDay) ?? due.baseDay
+            let nowISO = DateFormatting.isoString(referenceDate)
+            item.dueDate = due.moved(to: nextDate)
+            item.updatedAt = nowISO
+            state.actionItems[idx] = item
+            state.lastLocalMutationAtISO = nowISO
+            let mut = PendingCloudMutation(itemId: item.id, kind: .update, queuedAt: nowISO)
+            state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
+            Self.pruneDailyBriefing(in: &state, referenceDate: referenceDate)
+            outcome = BackgroundTaskActionResult(
+                item: item,
+                previousStatus: previousStatus,
+                clearedFocus: false,
+                mutation: mut
+            )
+            return true
+        }
+        return persisted.isReadOnlySnapshot ? nil : outcome
+    }
 
     @discardableResult
     public func toggleTaskCompletion(itemId: String) -> ActionItem? {

@@ -131,9 +131,12 @@ private struct FocusWidgetTile: View {
     private func countdown(_ timing: FocusActivityState) -> some View {
         Group {
             if let seconds = timing.pausedSeconds {
-                Text(Duration.seconds(seconds), format: .time(pattern: .minuteSecond))
+                Text(
+                    Duration.seconds(max(0, seconds)),
+                    format: .time(pattern: timing.usesHours ? .hourMinuteSecond : .minuteSecond)
+                )
             } else {
-                Text(timerInterval: timing.interval, countsDown: true, showsHours: false)
+                Text(timerInterval: timing.interval, countsDown: true, showsHours: timing.usesHours)
                     .multilineTextAlignment(.leading)
             }
         }
@@ -142,8 +145,8 @@ private struct FocusWidgetTile: View {
         .frame(maxWidth: .infinity, alignment: .leading)
 
         Group {
-            if let seconds = timing.pausedSeconds {
-                ProgressView(value: Double(timing.duration - seconds), total: Double(timing.duration))
+            if timing.pausedSeconds != nil {
+                ProgressView(value: timing.clampedPausedProgress)
             } else {
                 ProgressView(timerInterval: timing.interval, countsDown: false)
             }

@@ -2,6 +2,9 @@ import Foundation
 
 /// Immutable, deterministic Pomodoro / focus sprint timer state for executing a Meeker task.
 public struct FocusSessionState: Equatable, Sendable, Identifiable {
+    /// Upper bound for any focus sprint (24 hours), safely below `FocusCheckpoint`'s `Int32.max` limit.
+    public static let maxDurationSeconds = 24 * 60 * 60
+
     public let id: UUID
     public let itemId: String
     public let itemTitle: String
@@ -19,12 +22,13 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
         id: UUID = UUID(),
         alertEnabled: Bool = false
     ) {
+        let clampedTotal = min(Self.maxDurationSeconds, max(60, durationSeconds))
         self.id = id
         self.itemId = itemId
         self.itemTitle = itemTitle
-        self.totalDurationSeconds = max(60, durationSeconds)
+        self.totalDurationSeconds = clampedTotal
         self.startedAt = startedAt
-        self.pausedRemainingSeconds = pausedRemainingSeconds
+        self.pausedRemainingSeconds = pausedRemainingSeconds.map { min(clampedTotal, max(0, $0)) }
         self.alertEnabled = alertEnabled
     }
 
@@ -53,6 +57,12 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
 
     public func formattedRemaining(at now: Date = Date()) -> String {
         let rem = remainingSeconds(at: now)
+        if rem >= 3600 {
+            let hours = rem / 3600
+            let minutes = (rem % 3600) / 60
+            let seconds = rem % 60
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
         return String(format: "%02d:%02d", rem / 60, rem % 60)
     }
 
@@ -89,20 +99,24 @@ public struct FocusSessionState: Equatable, Sendable, Identifiable {
     }
 
     public func extended(bySeconds extra: Int, at now: Date = Date()) -> FocusSessionState {
-        let clampedExtra = max(60, extra)
+        let remainingRoom = max(0, Self.maxDurationSeconds - totalDurationSeconds)
+        let appliedExtra = min(max(60, extra), remainingRoom)
+        guard appliedExtra > 0 else { return self }
+        let newTotal = totalDurationSeconds + appliedExtra
         if let paused = pausedRemainingSeconds {
+            let nextPaused = min(newTotal, max(0, paused) + appliedExtra)
             return FocusSessionState(
                 itemId: itemId,
                 itemTitle: itemTitle,
-                durationSeconds: totalDurationSeconds + clampedExtra,
+                durationSeconds: newTotal,
                 startedAt: startedAt,
-                pausedRemainingSeconds: paused + clampedExtra,
+                pausedRemainingSeconds: nextPaused,
                 id: id, alertEnabled: alertEnabled
             )
         }
         let rem = remainingSeconds(at: now)
-        let newTotal = totalDurationSeconds + clampedExtra
-        let elapsed = max(0, newTotal - (rem + clampedExtra))
+        let nextRemaining = min(newTotal, rem + appliedExtra)
+        let elapsed = max(0, newTotal - nextRemaining)
         return FocusSessionState(
             itemId: itemId,
             itemTitle: itemTitle,

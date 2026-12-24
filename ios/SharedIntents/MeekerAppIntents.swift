@@ -108,6 +108,30 @@ private func isAppBiometricLockEnabled() -> Bool {
     BiometricLockPreferenceStore.isEnabledInAppGroup()
 }
 
+private func fullEditablePatch(for item: ActionItem) -> ActionItemPatch {
+    ActionItemPatch(
+        title: item.title,
+        notes: item.notes,
+        start: item.start,
+        end: item.end,
+        allDay: item.allDay,
+        timeZone: item.timeZone,
+        dueDate: item.dueDate,
+        pinned: item.pinned,
+        conflictWarning: item.conflictWarning,
+        priority: item.priority,
+        tags: item.tags
+    )
+}
+
+private func mergeServerActionPreservingAppleId(_ serverItem: ActionItem, over existing: ActionItem) -> ActionItem {
+    var merged = serverItem
+    if merged.appleEventId == nil {
+        merged.appleEventId = existing.appleEventId
+    }
+    return merged
+}
+
 struct ToggleTaskCompletionIntent: AppIntent {
     static let title: LocalizedStringResource = "Toggle Task Completion"
     static let description = IntentDescription("Check off or reopen a Meeker task right from your Home Screen widget.")
@@ -129,13 +153,20 @@ struct ToggleTaskCompletionIntent: AppIntent {
         var queuedMut: PendingCloudMutation?
         var affectsPending = false
         var affectedFocus = false
-        let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
-            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return }
+        var hasPendingCreate = false
+        let enqueued = SharedStore.shared.updateIfAccountMatches(expectedAccountKey: accountKey) { state in
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return false }
             var item = state.actionItems[idx]
+            guard item.kind == .task,
+                  item.status != .dismissed,
+                  item.status != .undone else {
+                return false
+            }
             let previousStatus = item.status
             if state.activeFocusSession?.itemId == item.id {
                 affectedFocus = true
             }
+            hasPendingCreate = state.pendingMutations.contains { $0.itemId == item.id && $0.kind == .create }
             if item.status == .completed {
                 item.status = item.externalId != nil ? .created : .pending
             } else {
@@ -151,6 +182,7 @@ struct ToggleTaskCompletionIntent: AppIntent {
             state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             toggledItem = item
             queuedMut = mut
+            return true
         }
         guard enqueued, let updated = toggledItem, let mut = queuedMut else { return .result() }
         let completed = updated.status == .completed
@@ -167,6 +199,7 @@ struct ToggleTaskCompletionIntent: AppIntent {
                 affectsFocusSession: affectedFocus
             )
         )
+        guard !hasPendingCreate else { return .result() }
 
         do {
             let res = try await runAuthedIntentCall(
@@ -178,13 +211,16 @@ struct ToggleTaskCompletionIntent: AppIntent {
             SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
                 state.pendingMutations.removeAll { $0.id == mut.id }
                 if let serverItem = res.item, let idx = state.actionItems.firstIndex(where: { $0.id == serverItem.id }) {
-                    state.actionItems[idx] = serverItem
+                    state.actionItems[idx] = mergeServerActionPreservingAppleId(serverItem, over: state.actionItems[idx])
                 }
                 state.lastLocalMutationAtISO = DateFormatting.isoString()
             }
         } catch let apiErr as MeekerAPIError {
-            if case .httpError(let code, _) = apiErr, (400..<500).contains(code), code != 401, code != 429 {
+            if case .httpError(let code, _) = apiErr, OfflineMutationQueue.shouldDrop(httpStatusCode: code) {
                 SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
+                    if code == 404, state.pendingMutations.contains(where: { $0.itemId == updated.id && $0.kind == .create }) {
+                        return
+                    }
                     state.pendingMutations.removeAll { $0.id == mut.id }
                 }
             }
@@ -211,31 +247,55 @@ struct ApproveActionIntent: AppIntent {
         let initialState = SharedStore.shared.load()
         guard !initialState.isReadOnlySnapshot else { return .result() }
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
-        let localItem = initialState.actionItems.first(where: { $0.id == itemId })
-
-        do {
-            let res = try await runAuthedIntentCall(
-                expectedAccountKey: accountKey,
-                fallbackSettings: initialState.cloudSettings
-            ) { api in
-                try await api.approveAction(id: itemId)
-            }
-            if let serverItem = res.item {
-                SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
-                    if let idx = persisted.actionItems.firstIndex(where: { $0.id == serverItem.id }) {
-                        persisted.actionItems[idx] = serverItem
-                    }
-                }
-                notifyWidgetsAndApp(target: .actionsAndQuickCapture)
-                return .result()
-            }
-        } catch is CancellationError {
+        guard let localItem = initialState.actionItems.first(where: { $0.id == itemId }),
+              localItem.status != .dismissed,
+              localItem.status != .undone else {
             return .result()
-        } catch {
-            // Fall through to grounded search fallback or offline queue below.
+        }
+        let hasPendingCreate = initialState.pendingMutations.contains { $0.itemId == itemId && $0.kind == .create }
+        var permanentlyRejected = false
+
+        if !hasPendingCreate || localItem.kind == .searchQuery {
+            do {
+                let res = try await runAuthedIntentCall(
+                    expectedAccountKey: accountKey,
+                    fallbackSettings: initialState.cloudSettings
+                ) { api in
+                    try await api.approveAction(id: itemId)
+                }
+                if let serverItem = res.item {
+                    SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
+                        if let idx = persisted.actionItems.firstIndex(where: { $0.id == serverItem.id }),
+                           persisted.actionItems[idx].status != .dismissed,
+                           persisted.actionItems[idx].status != .undone {
+                            persisted.actionItems[idx] = mergeServerActionPreservingAppleId(
+                                serverItem,
+                                over: persisted.actionItems[idx]
+                            )
+                        }
+                        persisted.lastLocalMutationAtISO = DateFormatting.isoString()
+                    }
+                    notifyWidgetsAndApp(target: .actionsAndQuickCapture)
+                    return .result()
+                }
+            } catch is CancellationError {
+                return .result()
+            } catch let apiErr as MeekerAPIError {
+                if case .httpError(let code, _) = apiErr,
+                   OfflineMutationQueue.shouldDrop(httpStatusCode: code),
+                   !(code == 404 && localItem.kind == .searchQuery) {
+                    permanentlyRejected = true
+                }
+            } catch {
+                // Fall through to grounded search fallback or offline queue below.
+            }
         }
 
-        if let localItem, localItem.kind == .searchQuery {
+        if permanentlyRejected {
+            return .result()
+        }
+
+        if localItem.kind == .searchQuery {
             do {
                 let searchRes = try await runAuthedIntentCall(
                     expectedAccountKey: accountKey,
@@ -243,47 +303,66 @@ struct ApproveActionIntent: AppIntent {
                 ) { api in
                     try await api.searchGrounded(query: localItem.title)
                 }
-                SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
-                    if let idx = persisted.actionItems.firstIndex(where: { $0.id == itemId }) {
-                        persisted.actionItems[idx].status = .completed
-                        persisted.actionItems[idx].condensedAnswer = searchRes.condensed
-                        persisted.actionItems[idx].detailedAnswer = searchRes.inDepth
-                        persisted.actionItems[idx].sources = searchRes.sources
-                        persisted.actionItems[idx].error = nil
-                        persisted.actionItems[idx].updatedAt = DateFormatting.isoString()
+                let applied = SharedStore.shared.updateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
+                    guard let idx = persisted.actionItems.firstIndex(where: { $0.id == itemId }),
+                          persisted.actionItems[idx].status != .dismissed,
+                          persisted.actionItems[idx].status != .undone else {
+                        return false
                     }
+                    let nowISO = DateFormatting.isoString()
+                    persisted.actionItems[idx].status = .completed
+                    persisted.actionItems[idx].condensedAnswer = searchRes.condensed
+                    persisted.actionItems[idx].detailedAnswer = searchRes.inDepth
+                    persisted.actionItems[idx].sources = searchRes.sources
+                    persisted.actionItems[idx].error = nil
+                    persisted.actionItems[idx].updatedAt = nowISO
+                    persisted.lastLocalMutationAtISO = nowISO
+                    return true
                 }
-                notifyWidgetsAndApp(target: .actionsAndQuickCapture)
+                if applied {
+                    notifyWidgetsAndApp(target: .actionsAndQuickCapture)
+                }
                 return .result()
             } catch is CancellationError {
                 return .result()
+            } catch let apiErr as MeekerAPIError {
+                if case .httpError(let code, _) = apiErr, OfflineMutationQueue.shouldDrop(httpStatusCode: code) {
+                    return .result()
+                }
             } catch {
                 // Fall through to offline queue below.
             }
         }
 
-        SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
-            if localItem?.kind != .searchQuery,
-               let idx = persisted.actionItems.firstIndex(where: { $0.id == itemId }) {
+        let enqueued = SharedStore.shared.updateIfAccountMatches(expectedAccountKey: accountKey) { persisted in
+            guard let idx = persisted.actionItems.firstIndex(where: { $0.id == itemId }),
+                  persisted.actionItems[idx].status != .dismissed,
+                  persisted.actionItems[idx].status != .undone else {
+                return false
+            }
+            let nowISO = DateFormatting.isoString()
+            if persisted.actionItems[idx].kind != .searchQuery {
                 var item = persisted.actionItems[idx]
                 switch item.kind {
                 case .calendarEvent: item.status = .scheduled
                 case .task: item.status = .created
                 case .searchQuery: item.status = .completed
                 }
-                let nowISO = DateFormatting.isoString()
                 item.error = nil
                 item.updatedAt = nowISO
                 persisted.actionItems[idx] = item
-                persisted.lastLocalMutationAtISO = nowISO
                 SharedStore.pruneDailyBriefing(in: &persisted)
             }
+            persisted.lastLocalMutationAtISO = nowISO
             persisted.pendingMutations = OfflineMutationQueue.enqueue(
                 PendingCloudMutation(itemId: itemId, kind: .approve),
                 into: persisted.pendingMutations
             )
+            return true
         }
-        notifyWidgetsAndApp(target: .actionsAndQuickCapture)
+        if enqueued {
+            notifyWidgetsAndApp(target: .actionsAndQuickCapture)
+        }
         return .result()
     }
 }
@@ -308,22 +387,26 @@ struct DismissActionIntent: AppIntent {
         let mut = PendingCloudMutation(itemId: itemId, kind: .dismiss)
         var affectsPending = false
         var affectedFocus = false
-        let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
+        let enqueued = SharedStore.shared.updateIfAccountMatches(expectedAccountKey: accountKey) { state in
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }),
+                  state.actionItems[idx].status != .dismissed else {
+                return false
+            }
             let nowISO = DateFormatting.isoString()
             if state.activeFocusSession?.itemId == itemId {
                 affectedFocus = true
             }
-            if let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) {
-                affectsPending = state.actionItems[idx].status == .pending
-                let removedTitle = state.actionItems[idx].title
-                state.actionItems[idx].status = .dismissed
-                state.actionItems[idx].externalId = nil
-                state.actionItems[idx].updatedAt = nowISO
-                SharedStore.pruneDailyBriefing(in: &state, removedTitle: removedTitle)
-            }
+            affectsPending = state.actionItems[idx].status == .pending
+            let removedTitle = state.actionItems[idx].title
+            state.actionItems[idx].status = .dismissed
+            state.actionItems[idx].externalId = nil
+            state.actionItems[idx].updatedAt = nowISO
+            SharedStore.pruneDailyBriefing(in: &state, removedTitle: removedTitle)
             state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             state.lastLocalMutationAtISO = nowISO
+            return true
         }
+        guard enqueued else { return .result() }
         if affectedFocus {
             await syncFocusLiveActivities(nil)
             reloadFocusControlCenter()
@@ -334,7 +417,6 @@ struct DismissActionIntent: AppIntent {
                 affectsFocusSession: affectedFocus
             )
         )
-        guard enqueued else { return .result() }
 
         do {
             _ = try await runAuthedIntentCall(
@@ -348,7 +430,7 @@ struct DismissActionIntent: AppIntent {
                 state.lastLocalMutationAtISO = DateFormatting.isoString()
             }
         } catch let apiErr as MeekerAPIError {
-            if case .httpError(let code, _) = apiErr, (400..<500).contains(code), code != 401, code != 429 {
+            if case .httpError(let code, _) = apiErr, OfflineMutationQueue.shouldDrop(httpStatusCode: code) {
                 SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
                     state.pendingMutations.removeAll { $0.id == mut.id }
                     state.actionItems.removeAll { $0.id == itemId }
@@ -379,42 +461,58 @@ struct SnoozeTaskIntent: AppIntent {
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
 
         let mut = PendingCloudMutation(itemId: itemId, kind: .update)
-        var updatedDueDate: String?
-        var linkedAppleId: String?
+        var snoozedItem: ActionItem?
+        var hasPendingCreate = false
         let now = Date()
         let cal = Calendar.current
-        let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
-            let nowISO = DateFormatting.isoString(now)
-            if let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) {
-                var item = state.actionItems[idx]
-                let due = ReminderDeadline(item.dueDate, referenceDate: now, calendar: cal)
-                let nextDate = cal.date(byAdding: .day, value: 1, to: due.baseDay) ?? due.baseDay
-                item.dueDate = due.moved(to: nextDate)
-                item.updatedAt = nowISO
-                state.actionItems[idx] = item
-                updatedDueDate = item.dueDate
-                linkedAppleId = item.appleEventId
-                SharedStore.pruneDailyBriefing(in: &state, referenceDate: now)
+        let enqueued = SharedStore.shared.updateIfAccountMatches(expectedAccountKey: accountKey) { state in
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }) else { return false }
+            var item = state.actionItems[idx]
+            guard item.kind == .task,
+                  item.status != .completed,
+                  item.status != .dismissed,
+                  item.status != .undone else {
+                return false
             }
+            hasPendingCreate = state.pendingMutations.contains { $0.itemId == item.id && $0.kind == .create }
+            let nowISO = DateFormatting.isoString(now)
+            let due = ReminderDeadline(item.dueDate, referenceDate: now, calendar: cal)
+            let nextDate = cal.date(byAdding: .day, value: 1, to: due.baseDay) ?? due.baseDay
+            item.dueDate = due.moved(to: nextDate)
+            item.updatedAt = nowISO
+            state.actionItems[idx] = item
+            snoozedItem = item
+            SharedStore.pruneDailyBriefing(in: &state, referenceDate: now)
             state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
             state.lastLocalMutationAtISO = nowISO
+            return true
         }
-        if let appleId = linkedAppleId, !appleId.isEmpty {
-            _ = await WidgetEventKitBridge.shared.syncLinkedReminderDueDate(identifier: appleId, rawDueDate: updatedDueDate, at: now)
+        guard enqueued, let updatedItem = snoozedItem, let dueDate = updatedItem.dueDate else { return .result() }
+        if let appleId = updatedItem.appleEventId, !appleId.isEmpty {
+            _ = await WidgetEventKitBridge.shared.syncLinkedReminderDueDate(identifier: appleId, rawDueDate: dueDate, at: now)
         }
         notifyWidgetsAndApp()
-        guard enqueued, let dueDate = updatedDueDate else { return .result() }
+        guard !hasPendingCreate else { return .result() }
 
         do {
             _ = try await runAuthedIntentCall(
                 expectedAccountKey: accountKey,
                 fallbackSettings: initialState.cloudSettings
             ) { api in
-                try await api.patchAction(id: itemId, patch: ActionItemPatch(dueDate: dueDate))
+                try await api.patchAction(id: itemId, patch: fullEditablePatch(for: updatedItem))
             }
             SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
                 state.pendingMutations.removeAll { $0.id == mut.id }
                 state.lastLocalMutationAtISO = DateFormatting.isoString()
+            }
+        } catch let apiErr as MeekerAPIError {
+            if case .httpError(let code, _) = apiErr, OfflineMutationQueue.shouldDrop(httpStatusCode: code) {
+                SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
+                    if code == 404, state.pendingMutations.contains(where: { $0.itemId == itemId && $0.kind == .create }) {
+                        return
+                    }
+                    state.pendingMutations.removeAll { $0.id == mut.id }
+                }
             }
         } catch {
             // Leave queued in pendingMutations for next foreground sync.
@@ -450,8 +548,10 @@ struct ToggleAppleReminderCompletionIntent: AppIntent {
             let accountKey = AccountSession.key(for: initialState.cloudSettings)
             let mut = PendingCloudMutation(itemId: linked.id, kind: .complete)
             var affectedFocus = false
-            let enqueued = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
-                guard let idx = state.actionItems.firstIndex(where: { $0.id == linked.id && $0.status == .created }) else { return }
+            var hasPendingCreate = false
+            let enqueued = SharedStore.shared.updateIfAccountMatches(expectedAccountKey: accountKey) { state in
+                guard let idx = state.actionItems.firstIndex(where: { $0.id == linked.id && $0.status == .created }) else { return false }
+                hasPendingCreate = state.pendingMutations.contains { $0.itemId == linked.id && $0.kind == .create }
                 if state.activeFocusSession?.itemId == linked.id {
                     affectedFocus = true
                 }
@@ -461,6 +561,7 @@ struct ToggleAppleReminderCompletionIntent: AppIntent {
                 state.lastLocalMutationAtISO = nowISO
                 SharedStore.pruneDailyBriefing(in: &state, removedTitle: state.actionItems[idx].title)
                 state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
+                return true
             }
             if affectedFocus {
                 await syncFocusLiveActivities(nil)
@@ -472,21 +573,32 @@ struct ToggleAppleReminderCompletionIntent: AppIntent {
                     affectsFocusSession: affectedFocus
                 )
             )
-            if enqueued {
-                let res = try? await runAuthedIntentCall(
-                    expectedAccountKey: accountKey,
-                    fallbackSettings: initialState.cloudSettings
-                ) { api in
-                    try await api.completeAction(id: linked.id, completed: true)
-                }
-                if let res {
+            if enqueued && !hasPendingCreate {
+                do {
+                    let res = try await runAuthedIntentCall(
+                        expectedAccountKey: accountKey,
+                        fallbackSettings: initialState.cloudSettings
+                    ) { api in
+                        try await api.completeAction(id: linked.id, completed: true)
+                    }
                     SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
                         state.pendingMutations.removeAll { $0.id == mut.id }
                         if let serverItem = res.item, let idx = state.actionItems.firstIndex(where: { $0.id == serverItem.id }) {
-                            state.actionItems[idx] = serverItem
+                            state.actionItems[idx] = mergeServerActionPreservingAppleId(serverItem, over: state.actionItems[idx])
                         }
                         state.lastLocalMutationAtISO = DateFormatting.isoString()
                     }
+                } catch let apiErr as MeekerAPIError {
+                    if case .httpError(let code, _) = apiErr, OfflineMutationQueue.shouldDrop(httpStatusCode: code) {
+                        SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
+                            if code == 404, state.pendingMutations.contains(where: { $0.itemId == linked.id && $0.kind == .create }) {
+                                return
+                            }
+                            state.pendingMutations.removeAll { $0.id == mut.id }
+                        }
+                    }
+                } catch {
+                    // Leave queued in pendingMutations for next foreground sync.
                 }
             }
             return .result()
@@ -537,26 +649,50 @@ struct TogglePinActionIntent: AppIntent {
         guard !initialState.isReadOnlySnapshot else { return .result() }
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
 
-        let updated = SharedStore.shared.togglePin(itemId: itemId)
+        var updatedItem: ActionItem?
+        var hasPendingCreate = false
+        let mut = PendingCloudMutation(itemId: itemId, kind: .update)
+        let enqueued = SharedStore.shared.updateIfAccountMatches(expectedAccountKey: accountKey) { state in
+            guard let idx = state.actionItems.firstIndex(where: { $0.id == itemId }),
+                  state.actionItems[idx].status != .dismissed,
+                  state.actionItems[idx].status != .undone else {
+                return false
+            }
+            hasPendingCreate = state.pendingMutations.contains { $0.itemId == itemId && $0.kind == .create }
+            let nowISO = DateFormatting.isoString()
+            let nextPinned = !(state.actionItems[idx].pinned ?? false)
+            state.actionItems[idx].pinned = nextPinned
+            state.actionItems[idx].updatedAt = nowISO
+            state.lastLocalMutationAtISO = nowISO
+            state.pendingMutations = OfflineMutationQueue.enqueue(mut, into: state.pendingMutations)
+            updatedItem = state.actionItems[idx]
+            return true
+        }
+        guard enqueued, let item = updatedItem else { return .result() }
         notifyWidgetsAndApp()
-        if let pinned = updated?.pinned {
-            do {
-                _ = try await runAuthedIntentCall(
-                    expectedAccountKey: accountKey,
-                    fallbackSettings: initialState.cloudSettings
-                ) { api in
-                    try await api.patchAction(id: itemId, patch: ActionItemPatch(pinned: pinned))
-                }
-            } catch is CancellationError {
-                return .result()
-            } catch {
+        guard !hasPendingCreate else { return .result() }
+        do {
+            _ = try await runAuthedIntentCall(
+                expectedAccountKey: accountKey,
+                fallbackSettings: initialState.cloudSettings
+            ) { api in
+                try await api.patchAction(id: itemId, patch: fullEditablePatch(for: item))
+            }
+            SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
+                state.pendingMutations.removeAll { $0.id == mut.id }
+                state.lastLocalMutationAtISO = DateFormatting.isoString()
+            }
+        } catch let apiErr as MeekerAPIError {
+            if case .httpError(let code, _) = apiErr, OfflineMutationQueue.shouldDrop(httpStatusCode: code) {
                 SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
-                    state.pendingMutations = OfflineMutationQueue.enqueue(
-                        PendingCloudMutation(itemId: itemId, kind: .update),
-                        into: state.pendingMutations
-                    )
+                    if code == 404, state.pendingMutations.contains(where: { $0.itemId == itemId && $0.kind == .create }) {
+                        return
+                    }
+                    state.pendingMutations.removeAll { $0.id == mut.id }
                 }
             }
+        } catch {
+            // Leave queued in pendingMutations for next foreground sync.
         }
         return .result()
     }
@@ -574,8 +710,10 @@ struct CycleAutonomyModeIntent: AppIntent {
         let accountKey = AccountSession.key(for: initialState.cloudSettings)
         var updatedPreferences = initialState.preferences
         let updated = SharedStore.shared.mutateIfAccountMatches(expectedAccountKey: accountKey) { state in
+            let nowISO = DateFormatting.isoString()
             state.preferences.autonomyMode = state.preferences.autonomyMode.next
-            state.preferences.updatedAt = DateFormatting.isoString()
+            state.preferences.updatedAt = nowISO
+            state.lastLocalMutationAtISO = nowISO
             updatedPreferences = state.preferences
         }
         guard updated else { return .result() }
