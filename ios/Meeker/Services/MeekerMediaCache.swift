@@ -253,6 +253,9 @@ final class MeekerMediaCache {
             directory: MeekerBackupCodec.backupsRootDirectory,
             maxBytes: Self.maxTemporaryBackupsDiskBytes
         )
+        ioQueue.async {
+            _ = AccountBoundaryCleanup.purgeTransientAudioFiles(olderThanSeconds: 86_400)
+        }
     }
 
     private func enqueueDiskPruneNow(directory: URL, key: String, maxBytes: Int64) {

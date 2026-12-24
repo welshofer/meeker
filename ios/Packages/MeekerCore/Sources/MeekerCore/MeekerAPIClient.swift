@@ -1170,6 +1170,7 @@ public struct MeekerAPIClient: Sendable {
         guard fm.createFile(atPath: tempURL.path, contents: nil) else {
             throw MeekerAPIError.httpError(500, "Could not create temporary video file")
         }
+        AppleDataProtection.applyProtection(to: tempURL, excludeFromBackup: true)
         let handle = try FileHandle(forWritingTo: tempURL)
         var handleClosed = false
         defer {
@@ -1290,6 +1291,7 @@ public struct MeekerAPIClient: Sendable {
         } else {
             try fm.moveItem(at: tempURL, to: destinationURL)
         }
+        AppleDataProtection.applyProtection(to: destinationURL, excludeFromBackup: true)
     }
 
     private static func headerValue(_ name: String, in response: HTTPURLResponse) -> String? {

@@ -6880,12 +6880,17 @@ final class MeekerAppModel {
             return cachedURL
         }
 
+        let accountGen = accountSession.generation
+        let diskGen = mediaDiskGeneration.current()
         let targetURL = videoMediaDiskURL(for: reportId, assetId: resolvedAssetForDisk)
         let stagingURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("meeker-video-stage-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: stagingURL) }
 
         await ensureFirebaseAuthSession()
+        guard accountSession.generation == accountGen, mediaDiskGeneration.current() == diskGen else {
+            throw CancellationError()
+        }
         _ = try await performAuthedCloudCall {
             try await self.api.downloadWhitePaperVideoToFile(
                 reportId: reportId,
@@ -6893,14 +6898,36 @@ final class MeekerAppModel {
                 destinationURL: stagingURL
             )
         }
+        try Task.checkCancellation()
+        guard accountSession.generation == accountGen, mediaDiskGeneration.current() == diskGen else {
+            throw CancellationError()
+        }
 
-        let fm = FileManager.default
         let dir = targetURL.deletingLastPathComponent()
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        if fm.fileExists(atPath: targetURL.path) {
-            _ = try fm.replaceItemAt(targetURL, withItemAt: stagingURL)
-        } else {
-            try fm.moveItem(at: stagingURL, to: targetURL)
+        let genBox = mediaDiskGeneration
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            mediaDiskQueue.async {
+                guard genBox.current() == diskGen else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                do {
+                    let fm = FileManager.default
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: targetURL.path) {
+                        _ = try fm.replaceItemAt(targetURL, withItemAt: stagingURL)
+                    } else {
+                        try fm.moveItem(at: stagingURL, to: targetURL)
+                    }
+                    AppleDataProtection.applyProtection(to: targetURL, excludeFromBackup: true)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+        guard accountSession.generation == accountGen, mediaDiskGeneration.current() == diskGen else {
+            throw CancellationError()
         }
         MeekerMediaCache.shared.scheduleDiskPrune(
             directory: videoMediaDirectoryURL(),
@@ -10219,22 +10246,71 @@ final class MeekerAppModel {
 
     /// Downloads (or returns cached) full white paper M4A/WAV file ready for offline playback or saving to Files.
     func downloadFullWhitePaperAudioFile(report: WhitePaperReport) async throws -> URL {
+        let accountGen = accountSession.generation
+        let diskGen = mediaDiskGeneration.current()
+        let genBox = mediaDiskGeneration
         let localURL = fullAudioDiskURL(for: report)
-        if report.fullAudioFileName != nil, FileManager.default.fileExists(atPath: localURL.path),
-           let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path),
-           let size = attrs[.size] as? Int, size > 512, report.fullAudioByteSize.map({ $0 == size }) ?? true {
-            return localURL
+        if report.fullAudioFileName != nil {
+            let expectedByteSize = report.fullAudioByteSize
+            let cachedHit: Bool = await withCheckedContinuation { continuation in
+                mediaDiskQueue.async {
+                    guard genBox.current() == diskGen else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    let fm = FileManager.default
+                    guard fm.fileExists(atPath: localURL.path),
+                          let attrs = try? fm.attributesOfItem(atPath: localURL.path),
+                          let size = attrs[.size] as? Int,
+                          size > 512,
+                          expectedByteSize.map({ $0 == size }) ?? true else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    continuation.resume(returning: true)
+                }
+            }
+            guard accountSession.generation == accountGen, mediaDiskGeneration.current() == diskGen else {
+                throw CancellationError()
+            }
+            if cachedHit {
+                return localURL
+            }
         }
         await ensureFirebaseAuthSession()
+        guard accountSession.generation == accountGen, mediaDiskGeneration.current() == diskGen else {
+            throw CancellationError()
+        }
         let downloaded = try await performAuthedCloudCall {
             try await self.api.downloadWhitePaperFullAudio(reportId: report.id)
         }
         try Task.checkCancellation()
-        let dir = localURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard accountSession.generation == accountGen, mediaDiskGeneration.current() == diskGen else {
+            throw CancellationError()
+        }
         // Summary-only reports don't know the rendered filename or the actual codec yet.
         let finalURL = fullAudioDiskURL(for: report, responseName: downloaded.fileName)
-        try downloaded.data.write(to: finalURL, options: .atomic)
+        let dir = finalURL.deletingLastPathComponent()
+        let audioData = downloaded.data
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            mediaDiskQueue.async {
+                guard genBox.current() == diskGen else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                do {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try audioData.write(to: finalURL, options: AppleDataProtection.cacheWriteOptions)
+                    AppleDataProtection.applyProtection(to: finalURL, excludeFromBackup: true)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+        guard accountSession.generation == accountGen, mediaDiskGeneration.current() == diskGen else {
+            throw CancellationError()
+        }
         MeekerMediaCache.shared.scheduleDiskPrune(
             directory: fullAudioRootDirectoryURL(),
             maxBytes: MeekerMediaCache.maxAudioDiskBytes
@@ -10277,7 +10353,9 @@ final class MeekerAppModel {
         let dir = caches
             .appendingPathComponent("MeekerFullAudio", isDirectory: true)
             .appendingPathComponent(safeId, isDirectory: true)
-        try? FileManager.default.removeItem(at: dir)
+        mediaDiskQueue.async {
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
 
     private func beginManagedBackgroundTask(key: String) {

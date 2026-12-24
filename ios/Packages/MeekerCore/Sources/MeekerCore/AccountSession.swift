@@ -50,15 +50,30 @@ public enum AccountBoundaryCleanup {
     }
 
     /// Removes orphaned capture and meeting audio WAV files created by Meeker inside `directory`
-    /// while leaving unrelated files and directories untouched.
+    /// while leaving unrelated files, symlinks, and directories untouched.
+    ///
+    /// When `olderThanSeconds` is provided, only files modified strictly before `now - olderThanSeconds`
+    /// are removed (failing safe when modification timestamps are unavailable so active recordings
+    /// are never touched). Pass `nil` at sign-out/account-switch boundaries to purge immediately.
     @discardableResult
     public static func purgeTransientAudioFiles(
         in directory: URL = FileManager.default.temporaryDirectory,
+        olderThanSeconds: TimeInterval? = nil,
+        now: Date = Date(),
         fileManager: FileManager = .default
     ) -> Int {
+        let cutoffDate: Date?
+        if let olderThanSeconds {
+            guard olderThanSeconds.isFinite, olderThanSeconds >= 0 else { return 0 }
+            cutoffDate = now.addingTimeInterval(-olderThanSeconds)
+        } else {
+            cutoffDate = nil
+        }
+
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
         guard let entries = try? fileManager.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            includingPropertiesForKeys: keys,
             options: [.skipsSubdirectoryDescendants]
         ) else {
             return 0
@@ -70,8 +85,13 @@ public enum AccountBoundaryCleanup {
                   transientAudioPrefixes.contains(where: { name.hasPrefix($0) }) else {
                 continue
             }
-            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            let values = try? url.resourceValues(forKeys: Set(keys))
             guard values?.isRegularFile == true, values?.isSymbolicLink != true else { continue }
+            if let cutoffDate {
+                guard let modified = values?.contentModificationDate, modified < cutoffDate else {
+                    continue
+                }
+            }
             if (try? fileManager.removeItem(at: url)) != nil {
                 removed += 1
             }

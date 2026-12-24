@@ -73,6 +73,9 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
         currentFrames = 0
         chunkStartSeconds = startSec
         currentFile = try? AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        if currentFile != nil {
+            AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
+        }
     }
 
     struct CompletedChunk: Sendable {
@@ -138,6 +141,7 @@ private final class MeetingRollingTapWriter: @unchecked Sendable {
             currentFrames = 0
             return nil
         }
+        AppleDataProtection.applyProtection(to: url, excludeFromBackup: true)
         let dur = max(1, Int((Double(currentFrames) / sampleRate).rounded()))
         let idx = lock.withLock { () -> Int in
             let current = chunkCounter
@@ -247,6 +251,9 @@ final class MeetingCaptureEngine {
 
     func startMeeting(title: String, model: MeekerAppModel) async {
         guard !isRecording, !isStarting else { return }
+        DispatchQueue.global(qos: .utility).async {
+            _ = AccountBoundaryCleanup.purgeTransientAudioFiles(olderThanSeconds: 86_400)
+        }
         isStarting = true
         lastError = nil
         microphoneError = nil

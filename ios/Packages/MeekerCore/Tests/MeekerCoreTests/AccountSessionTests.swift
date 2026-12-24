@@ -129,4 +129,50 @@ struct AccountSessionTests {
         #expect(fm.fileExists(atPath: nestedDir.path))
         #expect(fm.fileExists(atPath: symlinkWav.path))
     }
+
+    @Test func orphanAudioPruningRemovesOnlyStaleMeekerWavsAndPreservesActiveOrUnrelatedFiles() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("meeker-audio-orphan-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let now = Date(timeIntervalSince1970: 1_800_100_000)
+        let staleDate = now.addingTimeInterval(-90_000) // 25h old (> 24h)
+        let freshDate = now.addingTimeInterval(-300)    // 5m old (< 24h)
+
+        let staleMeeting = dir.appendingPathComponent("meeker_mtg_chunk_old.wav")
+        let staleCapture = dir.appendingPathComponent("meeker_capture_old.wav")
+        let freshMeeting = dir.appendingPathComponent("meeker_mtg_chunk_active.wav")
+        let staleUnrelated = dir.appendingPathComponent("user_recording.wav")
+        let staleSymlink = dir.appendingPathComponent("meeker_mtg_chunk_link.wav")
+
+        for url in [staleMeeting, staleCapture, freshMeeting, staleUnrelated] {
+            try Data("pcm".utf8).write(to: url)
+        }
+        try fm.createSymbolicLink(at: staleSymlink, withDestinationURL: staleUnrelated)
+
+        try fm.setAttributes([.modificationDate: staleDate], ofItemAtPath: staleMeeting.path)
+        try fm.setAttributes([.modificationDate: staleDate], ofItemAtPath: staleCapture.path)
+        try fm.setAttributes([.modificationDate: freshDate], ofItemAtPath: freshMeeting.path)
+        try fm.setAttributes([.modificationDate: staleDate], ofItemAtPath: staleUnrelated.path)
+
+        // Negative control: invalid/non-finite age thresholds must never delete anything.
+        #expect(AccountBoundaryCleanup.purgeTransientAudioFiles(in: dir, olderThanSeconds: .nan, now: now, fileManager: fm) == 0)
+        #expect(AccountBoundaryCleanup.purgeTransientAudioFiles(in: dir, olderThanSeconds: -10, now: now, fileManager: fm) == 0)
+
+        let pruned = AccountBoundaryCleanup.purgeTransientAudioFiles(
+            in: dir,
+            olderThanSeconds: 86_400,
+            now: now,
+            fileManager: fm
+        )
+        #expect(pruned == 2)
+        #expect(!fm.fileExists(atPath: staleMeeting.path))
+        #expect(!fm.fileExists(atPath: staleCapture.path))
+
+        // Negative controls: active <24h chunk, stale unrelated WAV, and symlink remain intact.
+        #expect(fm.fileExists(atPath: freshMeeting.path))
+        #expect(fm.fileExists(atPath: staleUnrelated.path))
+        #expect(fm.fileExists(atPath: staleSymlink.path))
+    }
 }
