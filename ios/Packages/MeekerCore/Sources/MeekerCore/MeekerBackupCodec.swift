@@ -15,7 +15,7 @@ public struct MeekerBackupDocument: Codable, Equatable, Sendable {
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
-        exportedAt: String = ISO8601DateFormatter().string(from: Date()),
+        exportedAt: String = DateFormatting.isoString(),
         app: String = "Meeker",
         sessions: [MeekerSession],
         actionItems: [ActionItem],
@@ -53,7 +53,7 @@ public enum MeekerBackupCodec {
     ) throws -> Data {
         let doc = MeekerBackupDocument(
             schemaVersion: MeekerBackupDocument.currentSchemaVersion,
-            exportedAt: ISO8601DateFormatter().string(from: exportedAt),
+            exportedAt: DateFormatting.isoString(exportedAt),
             app: "Meeker",
             // Drafts and cached answers belong to local session storage only.
             sessions: sessions.map { session in

@@ -2299,7 +2299,7 @@ final class MeekerAppModel {
             return false
         }
 
-        let fbExpiryISO = ISO8601DateFormatter().string(from: Date().addingTimeInterval(55 * 60))
+        let fbExpiryISO = DateFormatting.isoString(Date().addingTimeInterval(55 * 60))
         cloudSettings.firebaseIdToken = refreshed.idToken
         cloudSettings.firebaseRefreshToken = refreshed.refreshToken
         cloudSettings.firebaseTokenExpiresAtISO = fbExpiryISO
@@ -2332,8 +2332,8 @@ final class MeekerAppModel {
                 guard accountSession.accepts(restored, in: cloudSettings),
                       cloudSettings.googleRefreshToken == gRefresh else { return false }
                 cloudSettings.googleAccessToken = refreshedGoogle.accessToken
-                cloudSettings.googleTokenExpiresAtISO = ISO8601DateFormatter().string(
-                    from: Date().addingTimeInterval(TimeInterval(max(300, refreshedGoogle.expiresIn - 60)))
+                cloudSettings.googleTokenExpiresAtISO = DateFormatting.isoString(
+                    Date().addingTimeInterval(TimeInterval(max(300, refreshedGoogle.expiresIn - 60)))
                 )
             }
         }
@@ -3089,7 +3089,7 @@ final class MeekerAppModel {
             lastPlannedText = ""
             lastSyncedTranscript = ""
 
-            let nowISO = ISO8601DateFormatter().string(from: Date())
+            let nowISO = DateFormatting.isoString()
             var prunedIds: [String] = []
             var queuedMutations: [PendingCloudMutation] = []
             for idx in actionItems.indices {
@@ -3793,7 +3793,7 @@ final class MeekerAppModel {
             updated.status = .failed
             updated.error = hasCloudURL ? "Sync the edited proposal and retry research." : "Connect Meeker in Settings to start research."
         }
-        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+        updated.updatedAt = DateFormatting.isoString()
         replaceItem(updated)
         if (hasUnsyncedEdit || !cloudReachable) && item.kind != .searchQuery {
             queueOfflineMutation(itemId: item.id, kind: .approve)
@@ -3882,7 +3882,7 @@ final class MeekerAppModel {
         updated.status = .undone
         updated.externalId = nil
         updated.appleEventId = nil
-        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+        updated.updatedAt = DateFormatting.isoString()
         replaceItem(updated)
         let mutation = PendingCloudMutation(itemId: item.id, kind: .undo)
         pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
@@ -4093,7 +4093,7 @@ final class MeekerAppModel {
         pruneRecentOpenedArtifactIds(forReportIds: dismissedReportIds)
         updated.clearResearchArtifacts()
         updated.error = nil
-        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+        updated.updatedAt = DateFormatting.isoString()
         replaceItem(updated)
         let mutation = PendingCloudMutation(itemId: item.id, kind: .dismiss)
         pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
@@ -4156,7 +4156,7 @@ final class MeekerAppModel {
     func togglePinAction(_ item: ActionItem) {
         var updated = item
         updated.pinned = !(item.pinned ?? false)
-        updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+        updated.updatedAt = DateFormatting.isoString()
         replaceItem(updated)
         let mutation = PendingCloudMutation(itemId: item.id, kind: .update)
         pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
@@ -4251,7 +4251,7 @@ final class MeekerAppModel {
     }
 
     func duplicateAction(_ item: ActionItem) {
-        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let nowISO = DateFormatting.isoString()
         let isProject = item.kind == .searchQuery
         let copyId = isProject
             ? "act_proj_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
@@ -4324,7 +4324,7 @@ final class MeekerAppModel {
         let oldKind = item.kind
         let oldAppleId = item.appleEventId
         let now = Date()
-        let nowISO = ISO8601DateFormatter().string(from: now)
+        let nowISO = DateFormatting.isoString(now)
         let cal = Calendar.current
 
         var converted = item
@@ -4429,7 +4429,7 @@ final class MeekerAppModel {
 
     func saveEditedAction(_ edited: ActionItem) {
         var next = edited
-        next.updatedAt = ISO8601DateFormatter().string(from: Date())
+        next.updatedAt = DateFormatting.isoString()
         replaceItem(next)
         let mutation = PendingCloudMutation(itemId: next.id, kind: .update)
         pendingMutations = OfflineMutationQueue.enqueue(mutation, into: pendingMutations)
@@ -5252,7 +5252,7 @@ final class MeekerAppModel {
                 updated.googleSlidesProgress = nil
                 updated.googleSlidesCount = nil
             }
-            updated.updatedAt = ISO8601DateFormatter().string(from: Date())
+            updated.updatedAt = DateFormatting.isoString()
             replaceItem(updated)
             persistAndReloadWidgets()
             MeekerHaptics.actionApproved()
@@ -5951,7 +5951,7 @@ final class MeekerAppModel {
         let trimmedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveInstructions = (trimmedInstructions?.isEmpty == false) ? trimmedInstructions : nil
 
-        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let nowISO = DateFormatting.isoString()
         let itemId = "act_info_\(UUID().uuidString.prefix(10).lowercased())"
         let optimisticItem = ActionItem(
             id: itemId,
@@ -11066,7 +11066,7 @@ final class MeekerAppModel {
         let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedTitle.isEmpty else { return nil }
         let cleanedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let nowISO = DateFormatting.isoString()
         let inferredPriority: ActionPriority? = kind == .task
             ? (priority ?? {
                 let p = ActionPriority.infer(from: cleanedTitle)
@@ -11436,13 +11436,13 @@ final class MeekerAppModel {
             let existingRefresh = cloudSettings.userId == tokens.userId ? cloudSettings.googleRefreshToken : nil
             cloudSettings.googleAccessToken = tokens.googleAccessToken
             cloudSettings.googleRefreshToken = tokens.googleRefreshToken ?? existingRefresh
-            cloudSettings.googleTokenExpiresAtISO = ISO8601DateFormatter().string(
-                from: Date().addingTimeInterval(TimeInterval(max(300, tokens.googleExpiresInSeconds - 60)))
+            cloudSettings.googleTokenExpiresAtISO = DateFormatting.isoString(
+                Date().addingTimeInterval(TimeInterval(max(300, tokens.googleExpiresInSeconds - 60)))
             )
             if let fbToken = tokens.firebaseIdToken, !fbToken.isEmpty {
                 cloudSettings.firebaseIdToken = fbToken
                 cloudSettings.firebaseRefreshToken = tokens.firebaseRefreshToken
-                cloudSettings.firebaseTokenExpiresAtISO = ISO8601DateFormatter().string(from: Date().addingTimeInterval(55 * 60))
+                cloudSettings.firebaseTokenExpiresAtISO = DateFormatting.isoString(Date().addingTimeInterval(55 * 60))
                 cloudSettings.userId = tokens.userId
             } else {
                 // Only reached when Firebase Web API Key is intentionally unconfigured (local sandbox mode).
@@ -11887,7 +11887,7 @@ final class MeekerAppModel {
         guard !trimmed.isEmpty, trimmed != session.title else { return }
         guard let idx = sessions.firstIndex(where: { $0.id == session.id }) else { return }
         sessions[idx].title = String(trimmed.prefix(120))
-        sessions[idx].updatedAt = ISO8601DateFormatter().string(from: Date())
+        sessions[idx].updatedAt = DateFormatting.isoString()
         let finalTitle = sessions[idx].title
         persistAndReloadWidgets()
         MeekerHaptics.actionApproved()
@@ -11904,7 +11904,7 @@ final class MeekerAppModel {
         SpotlightIndexer.shared.removeItem(domain: .session, rawId: session.id)
         invalidateRecall(for: session.id)
         let linkedIdSet = Set(session.actionItemIds)
-        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let nowISO = DateFormatting.isoString()
         var appleToRemove: [(kind: ActionItemKind, appleId: String)] = []
         var cascadedActionIds: [String] = []
 
@@ -12814,7 +12814,7 @@ final class MeekerAppModel {
         let existing = sessions.first(where: { $0.id == activeSessionId })
         let hasStructuredCaptureArchive = (existing?.mathExpressions?.isEmpty == false) || (existing?.visuals?.isEmpty == false)
         let validCorrected = (proofResult?.corrected == rawText) ? proofResult?.corrected : (hasStructuredCaptureArchive ? existing?.correctedText : nil)
-        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let nowISO = DateFormatting.isoString()
         var record = MeekerSession(
             id: activeSessionId,
             userId: cloudSettings.userId,

@@ -113,4 +113,101 @@ struct DateParsingAndMergeOrderTests {
         #expect(mergedActions.count == 500)
         #expect(elapsed < 1.0, "Merging 500 sessions + 500 actions took \(elapsed)s")
     }
+
+    @Test func rfc3339StringMatchesFoundationAcrossUTCAndOffsetTimeZones() throws {
+        let sample = try #require(DateFormatting.parseISO("2026-12-19T09:15:25Z"))
+        let zones: [TimeZone] = [
+            try #require(TimeZone(secondsFromGMT: 0)),
+            try #require(TimeZone(secondsFromGMT: -8 * 3600)),
+            try #require(TimeZone(secondsFromGMT: 5 * 3600 + 1800)),
+        ]
+
+        for tz in zones {
+            let ref = ISO8601DateFormatter()
+            ref.formatOptions = [.withInternetDateTime]
+            ref.timeZone = tz
+            let expected = ref.string(from: sample)
+            let actual = DateFormatting.rfc3339String(sample, timeZone: tz)
+            #expect(actual == expected)
+            #expect(DateFormatting.parseISO(actual) == sample)
+        }
+        #expect(DateFormatting.isoString(sample) == "2026-12-19T09:15:25Z")
+    }
+
+    @Test func icsExporterFormatsConcurrentlyAndRejectsImpossibleAllDayDates() async throws {
+        let generatedAt = try #require(DateFormatting.parseISO("2026-12-24T12:00:00Z"))
+        let validTimed = ActionItem(
+            id: "evt/unsafe id:1",
+            sessionId: "s1",
+            kind: .calendarEvent,
+            title: "Design Review",
+            status: .scheduled,
+            start: "2026-12-25T15:30:00Z",
+            end: "2026-12-25T16:15:00Z",
+            allDay: false
+        )
+        let validAllDay = ActionItem(
+            id: "evt_allday",
+            sessionId: "s1",
+            kind: .calendarEvent,
+            title: "Offsite",
+            status: .scheduled,
+            start: "2026-12-26",
+            end: "2026-12-28",
+            allDay: true
+        )
+        // Negative control: impossible calendar date (Feb 30) must be skipped rather than normalized to March 2.
+        let impossibleAllDay = ActionItem(
+            id: "evt_bad_date",
+            sessionId: "s1",
+            kind: .calendarEvent,
+            title: "Impossible Day",
+            status: .scheduled,
+            start: "2026-02-30",
+            end: "2026-03-01",
+            allDay: true
+        )
+
+        let events = [validTimed, validAllDay, impossibleAllDay]
+        let expected = ICSExporter.exportCalendar(events: events, generatedAt: generatedAt)
+        #expect(expected.contains("UID:evt-unsafe-id-1@meeker.app"))
+        #expect(expected.contains("DTSTART:20261225T153000Z"))
+        #expect(expected.contains("DTEND:20261225T161500Z"))
+        #expect(expected.contains("DTSTART;VALUE=DATE:20261226"))
+        #expect(expected.contains("DTEND;VALUE=DATE:20261228"))
+        #expect(!expected.contains("Impossible Day"))
+
+        let results = await withTaskGroup(of: String.self) { group in
+            for _ in 0..<16 {
+                group.addTask {
+                    ICSExporter.exportCalendar(events: events, generatedAt: generatedAt)
+                }
+            }
+            var collected: [String] = []
+            for await output in group {
+                collected.append(output)
+            }
+            return collected
+        }
+        #expect(results.count == 16)
+        for output in results {
+            #expect(output == expected)
+        }
+    }
+
+    @Test func wholeWordSearchMatcherMatchesWholeWordsAndEscapesSpecialCharacters() throws {
+        // Negative controls: empty/whitespace terms produce nil matcher.
+        #expect(WholeWordSearchMatcher(term: "") == nil)
+        #expect(WholeWordSearchMatcher(term: "   \n\t ") == nil)
+
+        // Whole-word case-insensitive match without hitting substrings ("Jo" must not match "Jordan").
+        let jo = try #require(WholeWordSearchMatcher(term: " Jo "))
+        #expect(jo.matchCount(in: ["Jo met Jordan and JO at noon", "Jodie"]) == 2)
+        #expect(jo.replacingMatches(in: "Jo met Jordan and JO", with: "Joseph") == "Joseph met Jordan and Joseph")
+
+        // Escapes regex metacharacters in search term and `$` / `\` in replacement template.
+        let version = try #require(WholeWordSearchMatcher(term: "v1.0"))
+        #expect(version.matchCount(in: ["Ship v1.0 now, not v1x0"]) == 1)
+        #expect(version.replacingMatches(in: "Ship v1.0 now, not v1x0", with: "$1\\2") == "Ship $1\\2 now, not v1x0")
+    }
 }

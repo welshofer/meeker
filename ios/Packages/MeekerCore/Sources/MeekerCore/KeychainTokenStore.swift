@@ -278,7 +278,7 @@ public struct CloudIdentitySyncRecord: Codable, Equatable, Sendable {
         firebaseRefreshToken: String,
         googleRefreshToken: String? = nil,
         serverURL: String? = nil,
-        updatedAtISO: String = ISO8601DateFormatter().string(from: Date())
+        updatedAtISO: String = DateFormatting.isoString()
     ) {
         self.userId = userId
         self.userEmail = userEmail

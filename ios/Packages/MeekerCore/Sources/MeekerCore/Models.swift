@@ -1837,7 +1837,7 @@ public struct WhitePaperAsset: Codable, Hashable, Sendable, Identifiable {
         prompt: String? = nil,
         model: String? = nil,
         byteSize: Int? = nil,
-        createdAt: String = ISO8601DateFormatter().string(from: Date())
+        createdAt: String = DateFormatting.isoString()
     ) {
         self.id = id
         self.kind = kind
@@ -2683,8 +2683,8 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
         enrichStage: String? = nil,
         enrichError: String? = nil,
         error: String? = nil,
-        createdAt: String = ISO8601DateFormatter().string(from: Date()),
-        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+        createdAt: String = DateFormatting.isoString(),
+        updatedAt: String = DateFormatting.isoString()
     ) {
         self.id = id
         self.userId = userId
@@ -3730,7 +3730,7 @@ public enum RecurrenceRule: String, Codable, CaseIterable, Sendable, Identifiabl
     ) -> ActionItem? {
         guard item.kind == .task, let rule = item.recurrence else { return nil }
         let nextDue = rule.nextDueDate(after: item.dueDate, referenceDate: referenceDate, calendar: calendar)
-        let nowISO = ISO8601DateFormatter().string(from: referenceDate)
+        let nowISO = DateFormatting.isoString(referenceDate)
         return ActionItem(
             id: "act_rec_\(UUID().uuidString.prefix(10).lowercased())",
             userId: item.userId,
@@ -3905,8 +3905,8 @@ public struct ActionItem: Codable, Hashable, Sendable, Identifiable {
         priority: ActionPriority? = nil,
         tags: [String]? = nil,
         recurrence: RecurrenceRule? = nil,
-        createdAt: String = ISO8601DateFormatter().string(from: Date()),
-        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+        createdAt: String = DateFormatting.isoString(),
+        updatedAt: String = DateFormatting.isoString()
     ) {
         self.id = id
         self.userId = userId
@@ -4873,8 +4873,8 @@ public struct MeekerSession: Codable, Hashable, Sendable, Identifiable {
         visuals: [SessionSavedVisual]? = nil,
         compactionRatio: Double? = nil,
         wordCount: Int = 0,
-        createdAt: String = ISO8601DateFormatter().string(from: Date()),
-        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+        createdAt: String = DateFormatting.isoString(),
+        updatedAt: String = DateFormatting.isoString()
     ) {
         self.id = id
         self.userId = userId
@@ -5108,7 +5108,7 @@ public struct MeetingSegment: Codable, Hashable, Sendable, Identifiable {
         startSeconds: Int,
         endSeconds: Int,
         text: String,
-        createdAt: String = ISO8601DateFormatter().string(from: Date())
+        createdAt: String = DateFormatting.isoString()
     ) {
         self.id = id
         self.chunkIndex = chunkIndex
@@ -5158,8 +5158,8 @@ public struct MeetingSession: Codable, Hashable, Sendable, Identifiable {
         sessionId: String? = nil,
         reportId: String? = nil,
         durationSeconds: Int = 0,
-        createdAt: String = ISO8601DateFormatter().string(from: Date()),
-        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+        createdAt: String = DateFormatting.isoString(),
+        updatedAt: String = DateFormatting.isoString()
     ) {
         self.id = id
         self.userId = userId
@@ -5248,7 +5248,7 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         defaultVideoAspectRatio: VideoAspectRatio? = nil,
         defaultVideoBurnCaptions: Bool? = nil,
         timeZone: String = TimeZone.current.identifier,
-        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+        updatedAt: String = DateFormatting.isoString()
     ) {
         self.autonomyMode = autonomyMode
         self.allowUncertain = allowUncertain
@@ -5313,7 +5313,7 @@ public struct UserPreferences: Codable, Hashable, Sendable {
         self.defaultVideoAspectRatio = try? c.decodeIfPresent(VideoAspectRatio.self, forKey: .defaultVideoAspectRatio)
         self.defaultVideoBurnCaptions = try c.decodeIfPresent(Bool.self, forKey: .defaultVideoBurnCaptions)
         self.timeZone = try c.decodeIfPresent(String.self, forKey: .timeZone) ?? TimeZone.current.identifier
-        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ISO8601DateFormatter().string(from: Date())
+        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? DateFormatting.isoString()
     }
 }
 
@@ -5365,7 +5365,7 @@ public struct AppleReminderItem: Codable, Hashable, Sendable, Identifiable {
         dueDate: String? = nil,
         dueTime: String? = nil,
         priority: ActionPriority = .normal,
-        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+        updatedAt: String = DateFormatting.isoString()
     ) {
         self.id = id
         self.title = title
@@ -5601,7 +5601,7 @@ public struct WidgetSnapshot: Codable, Hashable, Sendable {
     public var recentSessionTitle: String?
 
     public init(
-        generatedAt: String = ISO8601DateFormatter().string(from: Date()),
+        generatedAt: String = DateFormatting.isoString(),
         autonomyMode: AutonomyMode = .manual,
         allowUncertain: Bool = false,
         pendingApprovalsCount: Int = 0,
@@ -5636,7 +5636,7 @@ public struct WidgetSnapshot: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ISO8601DateFormatter().string(from: Date())
+        self.generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? DateFormatting.isoString()
         self.autonomyMode = try c.decodeIfPresent(AutonomyMode.self, forKey: .autonomyMode) ?? .consent
         self.allowUncertain = try c.decodeIfPresent(Bool.self, forKey: .allowUncertain) ?? false
         self.pendingApprovalsCount = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalsCount) ?? 0
@@ -5675,7 +5675,7 @@ public struct DailyBriefing: Codable, Hashable, Sendable {
     public var pendingApprovalsCount: Int
 
     public init(
-        generatedAt: String = ISO8601DateFormatter().string(from: Date()),
+        generatedAt: String = DateFormatting.isoString(),
         greeting: String = "Hello",
         headline: String = "Ready to organize your day",
         focusBullets: [String] = [],
@@ -5925,6 +5925,12 @@ public enum DateFormatting {
             return f
         }()
 
+        let localRFC3339: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime]
+            return f
+        }()
+
         let localISO: DateFormatter = {
             let f = DateFormatter()
             f.locale = Locale(identifier: "en_US_POSIX")
@@ -5964,6 +5970,18 @@ public enum DateFormatting {
         cache.lock.lock()
         defer { cache.lock.unlock() }
         return cache.standardISO.string(from: date)
+    }
+
+    /// Formats `date` as RFC 3339 (`YYYY-MM-DDTHH:mm:ss±HH:MM` or `Z` for UTC) in the requested time zone
+    /// using a lock-protected cached `ISO8601DateFormatter`.
+    public static func rfc3339String(_ date: Date = Date(), timeZone: TimeZone = .current) -> String {
+        let cache = FormatterCache.shared
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        if cache.localRFC3339.timeZone != timeZone {
+            cache.localRFC3339.timeZone = timeZone
+        }
+        return cache.localRFC3339.string(from: date)
     }
 
     public static func parseISO(_ iso: String) -> Date? {
@@ -6150,5 +6168,37 @@ public enum DateFormatting {
         defer { cache.lock.unlock() }
         cache.syncTimeZone(cache.ymd, timeZone: tz)
         return cache.ymd.string(from: date)
+    }
+}
+
+/// Reusable case-insensitive whole-word regex matcher and replacer that escapes regex
+/// metacharacters in search terms and template metacharacters (`$`, `\`) in replacements.
+public struct WholeWordSearchMatcher: @unchecked Sendable {
+    public let term: String
+    private let regex: NSRegularExpression
+
+    public init?(term rawTerm: String) {
+        let trimmed = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let pattern = #"(?<![\p{L}\p{M}\p{N}_])\#(NSRegularExpression.escapedPattern(for: trimmed))(?![\p{L}\p{M}\p{N}_])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        self.term = trimmed
+        self.regex = regex
+    }
+
+    public func matchCount(in texts: [String]) -> Int {
+        texts.reduce(0) { sum, text in
+            sum + regex.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
+        }
+    }
+
+    public func replacingMatches(in text: String, with replacement: String) -> String {
+        regex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..., in: text),
+            withTemplate: NSRegularExpression.escapedTemplate(for: replacement)
+        )
     }
 }
