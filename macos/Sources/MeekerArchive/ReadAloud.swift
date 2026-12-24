@@ -75,7 +75,7 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
             self.traits = traits
         }
 
-        init(_ voice: AVSpeechSynthesisVoice) {
+        nonisolated init(_ voice: AVSpeechSynthesisVoice) {
             identifier = voice.identifier
             language = voice.language
             quality = voice.quality
@@ -83,7 +83,7 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
         }
     }
 
-    static func isEligibleVoice(_ voice: VoiceDescriptor) -> Bool {
+    nonisolated static func isEligibleVoice(_ voice: VoiceDescriptor) -> Bool {
         let id = voice.identifier.lowercased()
         return id.hasPrefix("com.apple.")
             && !id.hasPrefix("com.apple.eloquence.")
@@ -91,7 +91,7 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
             && !voice.traits.contains(.isNoveltyVoice)
     }
 
-    static func qualityRank(_ quality: AVSpeechSynthesisVoiceQuality) -> Int {
+    nonisolated static func qualityRank(_ quality: AVSpeechSynthesisVoiceQuality) -> Int {
         switch quality {
         case .premium: 3
         case .enhanced: 2
@@ -146,7 +146,21 @@ final class MacReadingEngine: NSObject, ReadingEngine, AVSpeechSynthesizerDelega
         let qualityLabel: String?
     }
 
-    static func installedEligibleVoices() -> [VoiceOption] {
+    private nonisolated static let voiceCacheLock = NSLock()
+    private nonisolated(unsafe) static var cachedVoices: [VoiceOption]?
+
+    /// Returns cached eligible macOS speech voices off `@MainActor` without re-enumerating
+    /// `AVSpeechSynthesisVoice.speechVoices()` inside SwiftUI `View.body`.
+    nonisolated static func cachedInstalledEligibleVoices(forceRefresh: Bool = false) -> [VoiceOption] {
+        if !forceRefresh, let existing = voiceCacheLock.withLock({ cachedVoices }) {
+            return existing
+        }
+        let loaded = installedEligibleVoices()
+        voiceCacheLock.withLock { cachedVoices = loaded }
+        return loaded
+    }
+
+    nonisolated static func installedEligibleVoices() -> [VoiceOption] {
         let voices = AVSpeechSynthesisVoice.speechVoices()
             .filter { isEligibleVoice(VoiceDescriptor($0)) }
             .sorted { lhs, rhs in
@@ -365,6 +379,7 @@ struct ReadAloudBar: View {
     let toggle: () -> Void
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @State private var eligibleVoices: [MacReadingEngine.VoiceOption] = []
 
     private var label: String {
         switch narration.phase {
@@ -397,11 +412,10 @@ struct ReadAloudBar: View {
                     .help("\(label) (⌥⌘R)")
                 if narration.phase == .idle {
                     Spacer(minLength: 0)
-                    let voices = MacReadingEngine.installedEligibleVoices()
-                    if !voices.isEmpty {
+                    if !eligibleVoices.isEmpty {
                         Picker("Voice", selection: $narration.preferredVoiceIdentifier) {
                             Text("Automatic Voice").tag("")
-                            ForEach(voices) { voice in
+                            ForEach(eligibleVoices) { voice in
                                 Text(voice.displayName).tag(voice.id)
                             }
                         }
@@ -435,6 +449,13 @@ struct ReadAloudBar: View {
             reduceTransparency: reduceTransparency,
             highContrast: colorSchemeContrast == .increased
         ))
+        .task {
+            let loaded = await Task.detached(priority: .utility) {
+                MacReadingEngine.cachedInstalledEligibleVoices()
+            }.value
+            guard !Task.isCancelled else { return }
+            eligibleVoices = loaded
+        }
     }
 }
 

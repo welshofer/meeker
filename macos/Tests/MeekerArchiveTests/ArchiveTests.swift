@@ -637,4 +637,85 @@ struct ArchiveTests {
         #expect(reader.selectAdjacentEntry(offset: 1) == nextID)
         #expect(reader.selectAdjacentEntry(offset: -1) == first.id)
     }
+
+    @Test func statisticsCacheReusesResultsInvalidatesOnEditAndEnforcesLRUCap() {
+        let cache = Archive.Entry.StatisticsCache(maxEntries: 2)
+        let entry1 = Archive.Entry(id: 1, title: "Alpha", date: nil, transcript: "One two three", actions: [])
+        let entry2 = Archive.Entry(id: 2, title: "Beta", date: nil, transcript: "Four five", actions: [])
+        let entry3 = Archive.Entry(id: 3, title: "Gamma", date: nil, transcript: "Six", actions: [])
+        let entry1Edited = Archive.Entry(id: 1, title: "Alpha", date: nil, transcript: "One two three four", actions: [])
+
+        var computeCount = 0
+        func compute(_ e: Archive.Entry) -> Archive.Entry.Statistics {
+            computeCount += 1
+            return e.statistics()
+        }
+
+        let s1a = cache.statistics(for: entry1, compute: compute)
+        let s1b = cache.statistics(for: entry1, compute: compute)
+        #expect(s1a == s1b)
+        #expect(computeCount == 1)
+
+        // Content edit invalidates cache and recomputes accurately.
+        let s1Edited = cache.statistics(for: entry1Edited, compute: compute)
+        #expect(s1Edited.wordCount == s1a.wordCount + 1)
+        #expect(computeCount == 2)
+
+        // LRU cap of 2 evicts least-recently-used entry when a 3rd distinct entry is inserted.
+        _ = cache.statistics(for: entry2, compute: compute)
+        #expect(cache.cachedStatistics(for: entry1) == nil)
+        #expect(cache.cachedStatistics(for: entry1Edited) != nil)
+        #expect(cache.cachedStatistics(for: entry2) != nil)
+
+        // Touch entry1Edited so entry2 becomes LRU, then insert entry3 -> entry2 evicted.
+        _ = cache.cachedStatistics(for: entry1Edited)
+        _ = cache.statistics(for: entry3, compute: compute)
+        #expect(cache.cachedStatistics(for: entry2) == nil)
+        #expect(cache.cachedStatistics(for: entry1Edited) != nil)
+        #expect(cache.cachedStatistics(for: entry3) != nil)
+    }
+
+    @Test func spokenHighlightOverlayPreservesSearchHighlightsAndIgnoresInvalidRanges() {
+        let content = "Discuss Cupertino roadmap with Tim"
+        let base = TranscriptHighlighting.searchHighlighted(content, query: "roadmap", highlightColor: .yellow)
+
+        // Negative controls: nil, empty, negative location, NSNotFound, and out-of-bounds ranges leave base unchanged.
+        #expect(TranscriptHighlighting.applyingSpokenRange(nil, to: base, in: content, spokenColor: .blue) == base)
+        #expect(TranscriptHighlighting.applyingSpokenRange(NSRange(location: 0, length: 0), to: base, in: content, spokenColor: .blue) == base)
+        #expect(TranscriptHighlighting.applyingSpokenRange(NSRange(location: -1, length: 4), to: base, in: content, spokenColor: .blue) == base)
+        #expect(TranscriptHighlighting.applyingSpokenRange(NSRange(location: NSNotFound, length: 4), to: base, in: content, spokenColor: .blue) == base)
+        #expect(TranscriptHighlighting.applyingSpokenRange(NSRange(location: 0, length: 999), to: base, in: content, spokenColor: .blue) == base)
+
+        // Negative control: stale/mismatched base attributed string must never be highlighted using indices from another transcript.
+        let staleBase = TranscriptHighlighting.searchHighlighted("Old note with different words here", query: "", highlightColor: .yellow)
+        #expect(TranscriptHighlighting.applyingSpokenRange(NSRange(location: 0, length: 7), to: staleBase, in: content, spokenColor: .blue) == staleBase)
+
+        // Negative control: split UTF-16 surrogate pair leaves base unchanged.
+        let emojiContent = "Launch 🚀 plan"
+        let emojiBase = TranscriptHighlighting.searchHighlighted(emojiContent, query: "plan", highlightColor: .yellow)
+        #expect(TranscriptHighlighting.applyingSpokenRange(NSRange(location: 7, length: 1), to: emojiBase, in: emojiContent, spokenColor: .blue) == emojiBase)
+
+        // Valid spoken word overlays without losing search highlights elsewhere in the transcript.
+        let spoken = NSRange(location: 8, length: 9) // "Cupertino"
+        let combined = TranscriptHighlighting.applyingSpokenRange(spoken, to: base, in: content, spokenColor: .blue)
+        #expect(combined != base)
+        let direct = TranscriptHighlighting.attributed(
+            content,
+            query: "roadmap",
+            highlightColor: .yellow,
+            spokenRange: spoken,
+            spokenColor: .blue
+        )
+        #expect(combined == direct)
+    }
+
+    @Test @MainActor func archiveReaderCloseClearsSharedStatisticsCache() {
+        let entry = Archive.Entry(id: 99, title: "Close Test", date: nil, transcript: "Release cached memory on close", actions: [])
+        _ = Archive.Entry.StatisticsCache.shared.statistics(for: entry)
+        #expect(Archive.Entry.StatisticsCache.shared.cachedStatistics(for: entry) != nil)
+
+        let reader = ArchiveReader()
+        reader.close()
+        #expect(Archive.Entry.StatisticsCache.shared.cachedStatistics(for: entry) == nil)
+    }
 }

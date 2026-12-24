@@ -338,12 +338,10 @@ struct ArchiveWindow: View {
 }
 
 enum TranscriptHighlighting {
-    static func attributed(
+    static func searchHighlighted(
         _ content: String,
         query: String,
-        highlightColor: Color,
-        spokenRange: NSRange? = nil,
-        spokenColor: Color? = nil
+        highlightColor: Color
     ) -> AttributedString {
         var attributed = AttributedString(content)
         let ranges = Archive.highlightRanges(in: content, query: query)
@@ -352,13 +350,121 @@ enum TranscriptHighlighting {
                   let upper = AttributedString.Index(range.upperBound, within: attributed) else { continue }
             attributed[lower..<upper].backgroundColor = highlightColor
         }
-        if let spokenRange, spokenRange.length > 0, let spokenColor,
-           let swiftRange = Range(spokenRange, in: content),
-           let lower = AttributedString.Index(swiftRange.lowerBound, within: attributed),
-           let upper = AttributedString.Index(swiftRange.upperBound, within: attributed) {
-            attributed[lower..<upper].backgroundColor = spokenColor
-        }
         return attributed
+    }
+
+    static func applyingSpokenRange(
+        _ spokenRange: NSRange?,
+        to base: AttributedString,
+        in content: String,
+        spokenColor: Color
+    ) -> AttributedString {
+        guard let spokenRange,
+              spokenRange.location != NSNotFound,
+              spokenRange.location >= 0,
+              spokenRange.length > 0,
+              let swiftRange = Range(spokenRange, in: content),
+              base.unicodeScalars.elementsEqual(content.unicodeScalars) else {
+            return base
+        }
+        var attributed = base
+        guard let lower = AttributedString.Index(swiftRange.lowerBound, within: attributed),
+              let upper = AttributedString.Index(swiftRange.upperBound, within: attributed) else {
+            return base
+        }
+        attributed[lower..<upper].backgroundColor = spokenColor
+        return attributed
+    }
+
+    static func attributed(
+        _ content: String,
+        query: String,
+        highlightColor: Color,
+        spokenRange: NSRange? = nil,
+        spokenColor: Color? = nil
+    ) -> AttributedString {
+        let base = searchHighlighted(content, query: query, highlightColor: highlightColor)
+        guard let spokenColor else { return base }
+        return applyingSpokenRange(spokenRange, to: base, in: content, spokenColor: spokenColor)
+    }
+}
+
+/// Isolates high-frequency `ReadAloud.spokenRange` word ticks to the transcript body alone
+/// and reuses cached search-highlighted `AttributedString` so title, summary, actions, and
+/// inspector never rebuild or rescan search ranges on every spoken word.
+private struct SpokenTranscriptText: View {
+    private struct BaseKey: Equatable {
+        let transcript: String
+        let searchQuery: String
+        let paper: ReadingPreferences.Paper
+        let colorScheme: ColorScheme
+        let highlightColor: Color
+    }
+
+    @MainActor
+    private final class BaseCache {
+        var entry: (key: BaseKey, attributed: AttributedString)?
+    }
+
+    let transcript: String
+    let searchQuery: String
+    let paper: ReadingPreferences.Paper
+    let colorScheme: ColorScheme
+    let highlightColor: Color
+    let bodyFont: Font
+    let leading: CGFloat
+    let ink: Color
+    let narration: ReadAloud
+
+    @State private var baseCache = BaseCache()
+
+    private var currentBaseKey: BaseKey {
+        BaseKey(
+            transcript: transcript,
+            searchQuery: searchQuery,
+            paper: paper,
+            colorScheme: colorScheme,
+            highlightColor: highlightColor
+        )
+    }
+
+    private var renderedTranscript: Text {
+        let spoken = narration.spokenRange
+        let hasQuery = !Archive.searchTerms(in: searchQuery).isEmpty
+        if !hasQuery && spoken == nil {
+            baseCache.entry = nil
+            return Text(transcript)
+        }
+        let key = currentBaseKey
+        let base: AttributedString
+        if let cached = baseCache.entry, cached.key == key {
+            base = cached.attributed
+        } else {
+            let built = hasQuery
+                ? TranscriptHighlighting.searchHighlighted(
+                    transcript,
+                    query: searchQuery,
+                    highlightColor: highlightColor
+                )
+                : AttributedString(transcript)
+            baseCache.entry = (key, built)
+            base = built
+        }
+        let finalAttributed = TranscriptHighlighting.applyingSpokenRange(
+            spoken,
+            to: base,
+            in: transcript,
+            spokenColor: Color.accentColor.opacity(0.32)
+        )
+        return Text(finalAttributed)
+    }
+
+    var body: some View {
+        renderedTranscript
+            .font(bodyFont).lineSpacing(leading)
+            .foregroundStyle(ink)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -407,6 +513,11 @@ private struct MetadataFlow: Layout {
 }
 
 private struct TranscriptView: View {
+    private enum CopyFeedbackTarget: Equatable {
+        case transcript
+        case markdown
+    }
+
     let entry: Archive.Entry
     let reading: ReadingPreferences
     let narration: ReadAloud
@@ -414,7 +525,7 @@ private struct TranscriptView: View {
     let toggleReading: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @State private var previewingPDF = false
-    @State private var copied = false
+    @State private var copiedTarget: CopyFeedbackTarget?
     @State private var copyResetTask: Task<Void, Never>?
 
     private var hasDistinctSummary: Bool {
@@ -433,18 +544,27 @@ private struct TranscriptView: View {
         }
     }
 
-    private func renderedText(_ content: String, includeSpokenWord: Bool = false) -> Text {
-        let activeSpoken = includeSpokenWord ? narration.spokenRange : nil
-        guard !Archive.searchTerms(in: searchQuery).isEmpty || activeSpoken != nil else {
+    private func renderedText(_ content: String) -> Text {
+        guard !Archive.searchTerms(in: searchQuery).isEmpty else {
             return Text(content)
         }
-        return Text(TranscriptHighlighting.attributed(
+        return Text(TranscriptHighlighting.searchHighlighted(
             content,
             query: searchQuery,
-            highlightColor: highlightBackground,
-            spokenRange: activeSpoken,
-            spokenColor: Color.accentColor.opacity(0.32)
+            highlightColor: highlightBackground
         ))
+    }
+
+    private func copyToPasteboard(_ text: String, target: CopyFeedbackTarget) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copyResetTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.15)) { copiedTarget = target }
+        copyResetTask = Task {
+            try? await Task.sleep(for: .milliseconds(1_800))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.2)) { copiedTarget = nil }
+        }
     }
 
     var body: some View {
@@ -479,10 +599,17 @@ private struct TranscriptView: View {
                     }
                 }
                 if !entry.transcript.isEmpty {
-                    renderedText(entry.transcript, includeSpokenWord: true)
-                        .font(reading.bodyFont).lineSpacing(reading.leading)
-                        .foregroundStyle(reading.paper.ink)
-                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    SpokenTranscriptText(
+                        transcript: entry.transcript,
+                        searchQuery: searchQuery,
+                        paper: reading.paper,
+                        colorScheme: colorScheme,
+                        highlightColor: highlightBackground,
+                        bodyFont: reading.bodyFont,
+                        leading: reading.leading,
+                        ink: reading.paper.ink,
+                        narration: narration
+                    )
                     Label("Drag transcript", systemImage: "hand.draw")
                         .font(.callout.weight(.medium)).foregroundStyle(reading.paper.ink.opacity(0.78))
                         .padding(.horizontal, 12).padding(.vertical, 7)
@@ -566,7 +693,16 @@ private struct TranscriptView: View {
             }
         }
         .sheet(isPresented: $previewingPDF) { ReadingCopySheet(entry: entry) }
-        .onDisappear { copyResetTask?.cancel() }
+        .onChange(of: entry.id) {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+            copiedTarget = nil
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+            copiedTarget = nil
+        }
         .toolbar {
             Button("Print", systemImage: "printer") {
                 narration.stop()
@@ -580,29 +716,19 @@ private struct TranscriptView: View {
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .help("Preview a PDF of this note and its actions (⇧⌘E)")
             if !entry.transcript.isEmpty {
-                Button(copied ? "Copied" : "Copy Transcript", systemImage: copied ? "checkmark" : "doc.on.doc") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(entry.transcript, forType: .string)
-                    copyResetTask?.cancel()
-                    withAnimation(.easeInOut(duration: 0.15)) { copied = true }
-                    copyResetTask = Task {
-                        try? await Task.sleep(for: .milliseconds(1_800))
-                        guard !Task.isCancelled else { return }
-                        withAnimation(.easeInOut(duration: 0.2)) { copied = false }
-                    }
+                Button(
+                    copiedTarget == .transcript ? "Copied" : "Copy Transcript",
+                    systemImage: copiedTarget == .transcript ? "checkmark" : "doc.on.doc"
+                ) {
+                    copyToPasteboard(entry.transcript, target: .transcript)
                 }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
                 .help("Copy transcript (⇧⌘C)")
-                Button("Copy Markdown", systemImage: "doc.plaintext") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(entry.markdownExport(), forType: .string)
-                    copyResetTask?.cancel()
-                    withAnimation(.easeInOut(duration: 0.15)) { copied = true }
-                    copyResetTask = Task {
-                        try? await Task.sleep(for: .milliseconds(1_800))
-                        guard !Task.isCancelled else { return }
-                        withAnimation(.easeInOut(duration: 0.2)) { copied = false }
-                    }
+                Button(
+                    copiedTarget == .markdown ? "Copied" : "Copy Markdown",
+                    systemImage: copiedTarget == .markdown ? "checkmark" : "doc.plaintext"
+                ) {
+                    copyToPasteboard(entry.markdownExport(), target: .markdown)
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .help("Copy note and actions as Markdown (⇧⌘M)")
@@ -614,63 +740,98 @@ private struct TranscriptView: View {
 
 private struct NoteInspectorView: View {
     let entry: Archive.Entry?
+    @State private var computedStats: (entry: Archive.Entry, stats: Archive.Entry.Statistics)?
+
+    private var displayedStats: Archive.Entry.Statistics? {
+        guard let entry else { return nil }
+        if let cached = computedStats, cached.entry == entry {
+            return cached.stats
+        }
+        return Archive.Entry.StatisticsCache.shared.cachedStatistics(for: entry)
+    }
 
     var body: some View {
-        if let entry {
-            let stats = entry.statistics()
-            Form {
-                Section("Document") {
-                    LabeledContent("Words", value: stats.wordCount.formatted())
-                    LabeledContent("Reading time", value: stats.estimatedReadingMinutes == 0 ? "—" : "\(stats.estimatedReadingMinutes) min")
-                    if let lang = stats.detectedLanguageName {
-                        LabeledContent("Language", value: lang)
-                    }
-                    if let date = entry.date {
-                        LabeledContent("Updated", value: date.formatted(date: .abbreviated, time: .shortened))
-                    }
-                }
-                Section("Actions") {
-                    LabeledContent("Open", value: "\(stats.openActionCount)")
-                    LabeledContent("Completed", value: "\(stats.completedActionCount)")
-                    if !entry.actions.isEmpty {
-                        Button("Copy All Actions", systemImage: "checklist") {
-                            let lines = entry.actions.map { "- [\($0.status.lowercased() == "completed" ? "x" : " ")] \($0.title)" }
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        Group {
+            if let entry {
+                Form {
+                    if let stats = displayedStats {
+                        Section("Document") {
+                            LabeledContent("Words", value: stats.wordCount.formatted())
+                            LabeledContent("Reading time", value: stats.estimatedReadingMinutes == 0 ? "—" : "\(stats.estimatedReadingMinutes) min")
+                            if let lang = stats.detectedLanguageName {
+                                LabeledContent("Language", value: lang)
+                            }
+                            if let date = entry.date {
+                                LabeledContent("Updated", value: date.formatted(date: .abbreviated, time: .shortened))
+                            }
                         }
-                    }
-                }
-                if !stats.detectedEntities.isEmpty {
-                    Section("Detected Topics & Names") {
-                        MetadataFlow {
-                            ForEach(stats.detectedEntities, id: \.self) { entity in
-                                Text(entity)
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(.quaternary, in: Capsule())
+                        Section("Actions") {
+                            LabeledContent("Open", value: "\(stats.openActionCount)")
+                            LabeledContent("Completed", value: "\(stats.completedActionCount)")
+                            if !entry.actions.isEmpty {
+                                Button("Copy All Actions", systemImage: "checklist") {
+                                    let lines = entry.actions.map { "- [\($0.status.lowercased() == "completed" ? "x" : " ")] \($0.title)" }
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+                                }
+                            }
+                        }
+                        if !stats.detectedEntities.isEmpty {
+                            Section("Detected Topics & Names") {
+                                MetadataFlow {
+                                    ForEach(stats.detectedEntities, id: \.self) { entity in
+                                        Text(entity)
+                                            .font(.caption.weight(.medium))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(.quaternary, in: Capsule())
+                                    }
+                                }
+                            }
+                        }
+                        if !stats.uniqueTags.isEmpty {
+                            Section("Tags") {
+                                MetadataFlow {
+                                    ForEach(stats.uniqueTags, id: \.self) { tag in
+                                        Text("#\(tag)")
+                                            .font(.caption.weight(.medium))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Section("Document") {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Analyzing note…")
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
                 }
-                if !stats.uniqueTags.isEmpty {
-                    Section("Tags") {
-                        MetadataFlow {
-                            ForEach(stats.uniqueTags, id: \.self) { tag in
-                                Text("#\(tag)")
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                            }
-                        }
-                    }
-                }
+                .formStyle(.grouped)
+            } else {
+                ContentUnavailableView("No Selection", systemImage: "sidebar.right",
+                                       description: Text("Choose a conversation to inspect its details."))
             }
-            .formStyle(.grouped)
-        } else {
-            ContentUnavailableView("No Selection", systemImage: "sidebar.right",
-                                   description: Text("Choose a conversation to inspect its details."))
+        }
+        .task(id: entry) {
+            guard let entry else {
+                computedStats = nil
+                return
+            }
+            if let hit = Archive.Entry.StatisticsCache.shared.cachedStatistics(for: entry) {
+                computedStats = (entry, hit)
+                return
+            }
+            let resolved = await Task.detached(priority: .userInitiated) {
+                Archive.Entry.StatisticsCache.shared.statistics(for: entry)
+            }.value
+            guard !Task.isCancelled else { return }
+            computedStats = (entry, resolved)
         }
     }
 }
