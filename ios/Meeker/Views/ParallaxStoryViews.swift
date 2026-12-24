@@ -992,9 +992,15 @@ struct ParallaxStoryPlayerSheet: View {
     @State private var bundleState: ParallaxStoryBundleState = .loading
     @State private var reloadNonce: Int = 0
     @State private var gyroEnabled: Bool = true
+    @State private var hasInitializedGyro: Bool = false
     @State private var recenterNonce: Int = 0
     @State private var isMotionAvailable: Bool = false
     @State private var statusFeedback: String?
+    @State private var statusFeedbackTask: Task<Void, Never>?
+
+    private var effectiveGyroEnabled: Bool {
+        AppleMotionPolicy.effectiveParallaxGyroEnabled(userEnabled: gyroEnabled, reduceMotion: reduceMotion)
+    }
 
     init(
         reportId: String,
@@ -1042,7 +1048,7 @@ struct ParallaxStoryPlayerSheet: View {
                 ParallaxStoryWebView(
                     indexURL: indexURL,
                     bundleDir: bundleDir,
-                    gyroEnabled: gyroEnabled && scenePhase == .active,
+                    gyroEnabled: effectiveGyroEnabled && scenePhase == .active,
                     recenterNonce: recenterNonce,
                     onMotionAvailabilityResolved: { available in
                         isMotionAvailable = available
@@ -1059,7 +1065,7 @@ struct ParallaxStoryPlayerSheet: View {
 
             ParallaxStoryPlayerChromeOverlay(
                 isReady: isBundleReady,
-                gyroEnabled: gyroEnabled,
+                gyroEnabled: effectiveGyroEnabled,
                 isMotionAvailable: isMotionAvailable,
                 statusFeedback: statusFeedback,
                 onToggleGyro: toggleGyro,
@@ -1072,6 +1078,22 @@ struct ParallaxStoryPlayerSheet: View {
             )
         }
         .preferredColorScheme(.dark)
+        .onAppear {
+            if !hasInitializedGyro {
+                hasInitializedGyro = true
+                gyroEnabled = AppleMotionPolicy.initialParallaxGyroEnabled(reduceMotion: reduceMotion)
+            }
+        }
+        .onChange(of: reduceMotion) { _, isReduced in
+            if isReduced {
+                gyroEnabled = false
+                recenterNonce += 1
+            }
+        }
+        .onDisappear {
+            statusFeedbackTask?.cancel()
+            statusFeedbackTask = nil
+        }
         .task(id: loadTaskKey) {
             await loadStoryBundle()
         }
@@ -1092,11 +1114,20 @@ struct ParallaxStoryPlayerSheet: View {
 
     private func toggleGyro() {
         MeekerHaptics.lightTap()
+        if reduceMotion {
+            gyroEnabled = false
+            recenterNonce += 1
+            showTransientFeedback("Tilt off while Reduce Motion is on")
+            return
+        }
         guard isMotionAvailable else {
             showTransientFeedback("Gyroscope unavailable on this device")
             return
         }
         gyroEnabled.toggle()
+        if !gyroEnabled {
+            recenterNonce += 1
+        }
         showTransientFeedback(gyroEnabled ? "Gyro Tilt On" : "Gyro Tilt Off")
     }
 
@@ -1107,11 +1138,13 @@ struct ParallaxStoryPlayerSheet: View {
     }
 
     private func showTransientFeedback(_ text: String) {
+        statusFeedbackTask?.cancel()
         withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
             statusFeedback = text
         }
-        Task {
+        statusFeedbackTask = Task {
             try? await Task.sleep(for: .seconds(1.4))
+            guard !Task.isCancelled else { return }
             if statusFeedback == text {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
                     statusFeedback = nil
@@ -1247,7 +1280,7 @@ private struct ParallaxStoryPlayerChromeOverlay: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 Spacer(minLength: 16)
 
                 if isReady && gyroEnabled && isMotionAvailable {
@@ -1261,8 +1294,10 @@ private struct ParallaxStoryPlayerChromeOverlay: View {
                                 Circle()
                                     .stroke(Color.white.opacity(0.24), lineWidth: 0.9)
                             )
+                            .higTouchTarget()
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                     .accessibilityLabel("Recenter Tilt")
                     .accessibilityHint("Calibrates current holding angle as center")
                 }
@@ -1293,9 +1328,13 @@ private struct ParallaxStoryPlayerChromeOverlay: View {
                                 )
                         )
                         .foregroundStyle(.white)
+                        .higTouchTarget()
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(gyroEnabled ? "Disable gyroscope tilt" : "Enable gyroscope tilt")
+                    .hoverEffect(.highlight)
+                    .accessibilityLabel("Gyroscope tilt")
+                    .accessibilityValue(gyroEnabled ? "On" : "Off")
+                    .accessibilityAddTraits(gyroEnabled ? .isSelected : [])
                 }
 
                 if let onShare {
@@ -1312,8 +1351,10 @@ private struct ParallaxStoryPlayerChromeOverlay: View {
                                 Circle()
                                     .stroke(Color.white.opacity(0.24), lineWidth: 0.9)
                             )
+                            .higTouchTarget()
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
                     .accessibilityLabel("Share 2.5D Story")
                 }
 
@@ -1327,8 +1368,11 @@ private struct ParallaxStoryPlayerChromeOverlay: View {
                             Circle()
                                 .stroke(Color.white.opacity(0.28), lineWidth: 0.9)
                         )
+                        .higTouchTarget()
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .keyboardShortcut(.cancelAction)
                 .accessibilityLabel("Close 2.5D Story")
             }
 

@@ -1125,4 +1125,73 @@ struct AppleDeviceIntelligenceTests {
         #expect(biometry.shouldProbe() == true)
         #expect(biometry.shouldProbe() == false)
     }
+
+    @Test func parallaxMotionPolicyAndLightboxZoomGeometryClampSafely() {
+        // Reduce Motion gates 60Hz parallax gyroscope both initially and at runtime.
+        #expect(AppleMotionPolicy.initialParallaxGyroEnabled(reduceMotion: false) == true)
+        #expect(AppleMotionPolicy.initialParallaxGyroEnabled(reduceMotion: true) == false)
+        #expect(AppleMotionPolicy.effectiveParallaxGyroEnabled(userEnabled: true, reduceMotion: false) == true)
+        // Negative controls: Reduce Motion or user-disabled forces gyro off.
+        #expect(AppleMotionPolicy.effectiveParallaxGyroEnabled(userEnabled: true, reduceMotion: true) == false)
+        #expect(AppleMotionPolicy.effectiveParallaxGyroEnabled(userEnabled: false, reduceMotion: false) == false)
+
+        // Scale clamping & stepping (including NaN/infinity/negative negative controls).
+        #expect(LightboxZoomGeometry.clampedScale(2.5) == 2.5)
+        #expect(LightboxZoomGeometry.clampedScale(0.2) == 1.0)
+        #expect(LightboxZoomGeometry.clampedScale(9.0) == 4.0)
+        #expect(LightboxZoomGeometry.clampedScale(.nan) == 1.0)
+        #expect(LightboxZoomGeometry.clampedScale(.infinity) == 1.0)
+        #expect(LightboxZoomGeometry.clampedScale(-3.0) == 1.0)
+        #expect(LightboxZoomGeometry.nextZoomInScale(from: 1.0) == 1.75)
+        #expect(LightboxZoomGeometry.nextZoomInScale(from: 3.8) == 4.0)
+        #expect(LightboxZoomGeometry.nextZoomOutScale(from: 2.5) == 1.75)
+        #expect(LightboxZoomGeometry.nextZoomOutScale(from: 1.5) == 1.0)
+
+        // Portrait poster (aspect 0.5) inside landscape iPad viewport (1000x800) fits at 400x800:
+        // At 2.0x zoom -> scaled 800x1600 -> horizontal overflow = 0 (stays centered!), vertical overflow = 400pt.
+        let portraitAt2x = LightboxZoomGeometry.clampedOffset(
+            width: 300,
+            height: 900,
+            scale: 2.0,
+            containerWidth: 1000,
+            containerHeight: 800,
+            imageAspectRatio: 0.5
+        )
+        #expect(portraitAt2x.width == 0)
+        #expect(portraitAt2x.height == 400)
+
+        // At 3.0x zoom -> scaled 1200x2400 -> horizontal overflow = 100pt, vertical overflow = 800pt.
+        let portraitAt3x = LightboxZoomGeometry.clampedOffset(
+            width: -250,
+            height: -950,
+            scale: 3.0,
+            containerWidth: 1000,
+            containerHeight: 800,
+            imageAspectRatio: 0.5
+        )
+        #expect(portraitAt3x.width == -100)
+        #expect(portraitAt3x.height == -800)
+
+        // Negative controls: 1x zoom, zero container, or non-finite values always return (0, 0).
+        let atOneX = LightboxZoomGeometry.clampedOffset(
+            width: 120, height: 120, scale: 1.0, containerWidth: 800, containerHeight: 600, imageAspectRatio: 1.0
+        )
+        #expect(atOneX.width == 0 && atOneX.height == 0)
+        let zeroBox = LightboxZoomGeometry.clampedOffset(
+            width: 120, height: 120, scale: 3.0, containerWidth: 0, containerHeight: 600, imageAspectRatio: 1.0
+        )
+        #expect(zeroBox.width == 0 && zeroBox.height == 0)
+        let nanOffset = LightboxZoomGeometry.clampedOffset(
+            width: .nan, height: .infinity, scale: 3.0, containerWidth: 800, containerHeight: 600, imageAspectRatio: 1.0
+        )
+        #expect(nanOffset.width == 0 && nanOffset.height == 0)
+
+        // Variant keyboard stepping & boundary negative controls.
+        #expect(LightboxZoomGeometry.stepVariantIndex(current: 0, delta: 1, count: 3) == 1)
+        #expect(LightboxZoomGeometry.stepVariantIndex(current: 2, delta: -1, count: 3) == 1)
+        #expect(LightboxZoomGeometry.stepVariantIndex(current: 0, delta: -1, count: 3) == nil)
+        #expect(LightboxZoomGeometry.stepVariantIndex(current: 2, delta: 1, count: 3) == nil)
+        #expect(LightboxZoomGeometry.stepVariantIndex(current: 0, delta: 1, count: 1) == nil)
+        #expect(LightboxZoomGeometry.stepVariantIndex(current: 1, delta: 0, count: 3) == nil)
+    }
 }
