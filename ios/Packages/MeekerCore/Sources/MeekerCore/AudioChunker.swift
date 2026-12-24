@@ -16,6 +16,17 @@ public enum AudioChunker {
         public let dataSize: Int
     }
 
+    public struct WAVFileChunkPlan: Equatable, Sendable {
+        public let fileSize: UInt64
+        public let metadata: WAVMetadata?
+        public let alignedMaxPayload: Int
+        public let chunkCount: Int
+        public let usesStreamingChunks: Bool
+    }
+
+    private static let maxSupportedFormatChunkBytes = 64 * 1024
+    private static let maxHeaderChunkIterations = 256
+
     /// Parses standard RIFF/WAVE chunks (`fmt ` and `data`) while skipping optional metadata chunks (`LIST`, `FLLR`, `JUNK`).
     public static func parseWAVMetadata(_ wav: Data) -> WAVMetadata? {
         guard wav.count >= 44 else { return nil }
@@ -61,6 +72,199 @@ public enum AudioChunker {
         return WAVMetadata(formatChunkData: fmt, blockAlign: blockAlign, byteRate: byteRate, dataOffset: dOff, dataSize: dSize)
     }
 
+    /// Inspects RIFF/WAVE headers directly from disk via `FileHandle` without loading PCM audio into RAM.
+    public static func parseWAVMetadata(at fileURL: URL) -> WAVMetadata? {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        defer { try? handle.close() }
+
+        guard let fileSize = try? handle.seekToEnd(),
+              fileSize >= 44,
+              fileSize <= UInt64(Int.max) else {
+            return nil
+        }
+
+        do {
+            try handle.seek(toOffset: 0)
+        } catch {
+            return nil
+        }
+
+        guard let riffHeader = readExact(from: handle, count: 12),
+              String(data: riffHeader.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
+              String(data: riffHeader.subdata(in: 8..<12), encoding: .ascii) == "WAVE" else {
+            return nil
+        }
+
+        var offset: UInt64 = 12
+        var iterations = 0
+        var fmtData: Data?
+        var blockAlign = 2
+        var byteRate = 0
+        var dataOffset: Int?
+        var dataSize: Int?
+
+        while offset + 8 <= fileSize, iterations < maxHeaderChunkIterations {
+            iterations += 1
+            do {
+                try handle.seek(toOffset: offset)
+            } catch {
+                return nil
+            }
+            guard let chunkHeader = readExact(from: handle, count: 8) else { break }
+            let chunkID = String(data: chunkHeader.subdata(in: 0..<4), encoding: .ascii) ?? ""
+            let rawSize = UInt64(readUInt32LE(chunkHeader, at: 4))
+            let payloadStart = offset + 8
+            let availableAfterStart = fileSize - payloadStart
+            let boundedSize = min(rawSize, availableAfterStart)
+
+            if chunkID == "fmt " {
+                guard boundedSize >= 16, boundedSize <= UInt64(maxSupportedFormatChunkBytes) else {
+                    return nil
+                }
+                guard let fmt = readExact(from: handle, count: Int(boundedSize)) else {
+                    return nil
+                }
+                fmtData = fmt
+                byteRate = Int(readUInt32LE(fmt, at: 8))
+                let align = Int(readUInt16LE(fmt, at: 12))
+                blockAlign = max(1, align)
+            } else if chunkID == "data" {
+                dataOffset = Int(payloadStart)
+                dataSize = Int(boundedSize)
+                break
+            }
+
+            // RIFF chunks are word-aligned (padded to even byte boundary) with overflow protection.
+            let (paddedSize, padOverflow) = rawSize.addingReportingOverflow(rawSize & 1)
+            if padOverflow { break }
+            let (next, nextOverflow) = payloadStart.addingReportingOverflow(paddedSize)
+            if nextOverflow || next <= offset || next > fileSize { break }
+            offset = next
+        }
+
+        guard let fmt = fmtData, let dOff = dataOffset, let dSize = dataSize, dSize > 0 else {
+            return nil
+        }
+        return WAVMetadata(formatChunkData: fmt, blockAlign: blockAlign, byteRate: byteRate, dataOffset: dOff, dataSize: dSize)
+    }
+
+    /// Plans sequential on-disk WAV chunk reads so long recordings stream ~6 MB at a time instead of
+    /// double-buffering the whole WAV file in RAM.
+    public static func planWAVFileChunks(
+        at fileURL: URL,
+        maxChunkBytes: Int = defaultMaxChunkBytes,
+        maxDurationSeconds: Double? = defaultMaxChunkDurationSeconds
+    ) -> WAVFileChunkPlan? {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        let fileSize: UInt64
+        do {
+            fileSize = try handle.seekToEnd()
+            try? handle.close()
+        } catch {
+            try? handle.close()
+            return nil
+        }
+        guard fileSize > 0 else { return nil }
+
+        if maxChunkBytes > 128,
+           let meta = parseWAVMetadata(at: fileURL),
+           let alignedMaxPayload = computeAlignedMaxPayload(
+               meta: meta,
+               maxChunkBytes: maxChunkBytes,
+               maxDurationSeconds: maxDurationSeconds
+           ),
+           fileSize > UInt64(maxChunkBytes) || meta.dataSize > alignedMaxPayload {
+            let chunkCount = (meta.dataSize + alignedMaxPayload - 1) / alignedMaxPayload
+            return WAVFileChunkPlan(
+                fileSize: fileSize,
+                metadata: meta,
+                alignedMaxPayload: alignedMaxPayload,
+                chunkCount: chunkCount,
+                usesStreamingChunks: true
+            )
+        }
+
+        let passthroughLimit = maxChunkBytes > 128 ? maxChunkBytes : Int(clamping: fileSize)
+        return WAVFileChunkPlan(
+            fileSize: fileSize,
+            metadata: nil,
+            alignedMaxPayload: passthroughLimit,
+            chunkCount: 1,
+            usesStreamingChunks: false
+        )
+    }
+
+    /// Reads and wraps a single standalone RIFF/WAVE chunk for `index` directly from disk.
+    /// Returns `nil` only when `index` is out of bounds; throws `CocoaError` on I/O errors,
+    /// unexpected truncation/short reads, or oversized non-streamable passthrough files.
+    public static func readWAVChunk(
+        at fileURL: URL,
+        plan: WAVFileChunkPlan,
+        index: Int
+    ) throws -> Data? {
+        guard index >= 0 && index < plan.chunkCount else { return nil }
+        guard plan.usesStreamingChunks else {
+            if plan.alignedMaxPayload > 0 && plan.fileSize > UInt64(plan.alignedMaxPayload) {
+                throw CocoaError(.fileReadTooLarge)
+            }
+            return try Data(contentsOf: fileURL)
+        }
+        guard let meta = plan.metadata else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let cursor = index * plan.alignedMaxPayload
+        guard cursor < meta.dataSize else { return nil }
+        let take = min(plan.alignedMaxPayload, meta.dataSize - cursor)
+        guard take > 0 else { return nil }
+
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(meta.dataOffset + cursor))
+        let slice = try readExactThrowing(from: handle, count: take)
+        return buildWAV(fmtChunkData: meta.formatChunkData, pcmPayload: slice)
+    }
+
+    private static func computeAlignedMaxPayload(
+        meta: WAVMetadata,
+        maxChunkBytes: Int,
+        maxDurationSeconds: Double?
+    ) -> Int? {
+        // Header size for each synthesized WAV chunk: "RIFF" (4) + size (4) + "WAVE" (4)
+        // + "fmt " (4) + fmtSize (4) + fmtData (+pad) + "data" (4) + dataSize (4)
+        let fmtPad = meta.formatChunkData.count % 2
+        let headerSize = 12 + 8 + meta.formatChunkData.count + fmtPad + 8
+        var rawMaxPayload = maxChunkBytes - headerSize
+        if let maxDurationSeconds, maxDurationSeconds > 0, meta.byteRate > 0 {
+            let rawLimit = Double(meta.byteRate) * maxDurationSeconds
+            if rawLimit.isFinite && rawLimit < Double(rawMaxPayload) {
+                let durationByteLimit = Int(rawLimit)
+                if durationByteLimit >= meta.blockAlign {
+                    rawMaxPayload = min(rawMaxPayload, durationByteLimit)
+                }
+            }
+        }
+        let alignedMaxPayload = (rawMaxPayload / meta.blockAlign) * meta.blockAlign
+        guard alignedMaxPayload >= meta.blockAlign else { return nil }
+        return alignedMaxPayload
+    }
+
+    private static func readExact(from handle: FileHandle, count: Int) -> Data? {
+        try? readExactThrowing(from: handle, count: count)
+    }
+
+    private static func readExactThrowing(from handle: FileHandle, count: Int) throws -> Data {
+        guard count > 0 else { return Data() }
+        var buffer = Data()
+        buffer.reserveCapacity(count)
+        while buffer.count < count {
+            guard let part = try handle.read(upToCount: count - buffer.count), !part.isEmpty else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            buffer.append(part)
+        }
+        return buffer
+    }
+
     /// Splits an oversized PCM WAV buffer into valid standalone RIFF/WAVE chunks each <= `maxChunkBytes`
     /// and (when `byteRate > 0`) <= `maxDurationSeconds`.
     /// Returns `[wav]` untouched when already within limits or when format is non-WAV.
@@ -71,20 +275,13 @@ public enum AudioChunker {
     ) -> [Data] {
         guard maxChunkBytes > 128 else { return [wav] }
         guard let meta = parseWAVMetadata(wav) else { return [wav] }
-
-        // Header size for each synthesized WAV chunk: "RIFF" (4) + size (4) + "WAVE" (4)
-        // + "fmt " (4) + fmtSize (4) + fmtData (+pad) + "data" (4) + dataSize (4)
-        let fmtPad = meta.formatChunkData.count % 2
-        let headerSize = 12 + 8 + meta.formatChunkData.count + fmtPad + 8
-        var rawMaxPayload = maxChunkBytes - headerSize
-        if let maxDurationSeconds, maxDurationSeconds > 0, meta.byteRate > 0 {
-            let durationByteLimit = Int(Double(meta.byteRate) * maxDurationSeconds)
-            if durationByteLimit >= meta.blockAlign {
-                rawMaxPayload = min(rawMaxPayload, durationByteLimit)
-            }
+        guard let alignedMaxPayload = computeAlignedMaxPayload(
+            meta: meta,
+            maxChunkBytes: maxChunkBytes,
+            maxDurationSeconds: maxDurationSeconds
+        ) else {
+            return [wav]
         }
-        let alignedMaxPayload = (rawMaxPayload / meta.blockAlign) * meta.blockAlign
-        guard alignedMaxPayload >= meta.blockAlign else { return [wav] }
         guard wav.count > maxChunkBytes || meta.dataSize > alignedMaxPayload else { return [wav] }
 
         var chunks: [Data] = []

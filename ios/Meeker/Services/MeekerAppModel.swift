@@ -2834,11 +2834,13 @@ final class MeekerAppModel {
         speech.statusMessage = "Transcribing audio with Gemini..."
         defer { busyTranscribingAudio = false }
 
-        let chunks: [Data]? = await Task.detached(priority: .userInitiated) {
-            guard let data = try? Data(contentsOf: fileURL), data.count > 2000 else {
+        let plan: AudioChunker.WAVFileChunkPlan? = await Task.detached(priority: .userInitiated) {
+            guard let planned = AudioChunker.planWAVFileChunks(at: fileURL),
+                  planned.fileSize > 2000,
+                  planned.chunkCount > 0 else {
                 return nil
             }
-            return AudioChunker.splitWAV(data)
+            return planned
         }.value
 
         guard accountSession.generation == sessionGen, !Task.isCancelled else {
@@ -2846,7 +2848,7 @@ final class MeekerAppModel {
             return
         }
 
-        guard let chunks, !chunks.isEmpty else {
+        guard let plan else {
             speech.statusMessage = priorStatus
             try? FileManager.default.removeItem(at: fileURL)
             pendingRetryAudioURL = nil
@@ -2860,13 +2862,23 @@ final class MeekerAppModel {
         }
         do {
             var parts: [String] = []
-            for (idx, chunk) in chunks.enumerated() {
+            for idx in 0..<plan.chunkCount {
                 guard accountSession.generation == sessionGen, !Task.isCancelled else {
                     try? FileManager.default.removeItem(at: fileURL)
                     return
                 }
-                if chunks.count > 1 {
-                    speech.statusMessage = "Transcribing chunk \(idx + 1) of \(chunks.count)..."
+                if plan.chunkCount > 1 {
+                    speech.statusMessage = "Transcribing chunk \(idx + 1) of \(plan.chunkCount)..."
+                }
+                let chunk: Data? = try await Task.detached(priority: .userInitiated) {
+                    try AudioChunker.readWAVChunk(at: fileURL, plan: plan, index: idx)
+                }.value
+                guard accountSession.generation == sessionGen, !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: fileURL)
+                    return
+                }
+                guard let chunk, !chunk.isEmpty else {
+                    throw CocoaError(.fileReadCorruptFile)
                 }
                 let text = try await api.transcribeAudio(
                     audioData: chunk,
