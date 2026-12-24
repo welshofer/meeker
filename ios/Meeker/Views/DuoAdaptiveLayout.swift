@@ -1,3 +1,4 @@
+import MeekerCore
 import SwiftUI
 import UIKit
 
@@ -236,7 +237,7 @@ struct DuoAudioSignalMeter: View {
                         .fill(isRecording ? MeekerTheme.coral : isBusyTranscribing ? MeekerTheme.amber : MeekerTheme.sage.opacity(0.7))
                         .frame(width: 7, height: 7)
                     Text(isRecording ? "LIVE SIGNAL" : isBusyTranscribing ? "TRANSCRIBING" : "AUDIO MONITOR")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .tracking(1.0)
                         .foregroundStyle(isRecording ? MeekerTheme.coral : .secondary)
                 }
@@ -246,8 +247,10 @@ struct DuoAudioSignalMeter: View {
                 if isRecording, let start = recordingStartDate {
                     TimelineView(.periodic(from: start, by: 1)) { ctx in
                         let elapsed = max(0, Int(ctx.date.timeIntervalSince(start)))
-                        Text(String(format: "%02d:%02d", elapsed / 60, elapsed % 60))
+                        let label = MediaDurationFormatter.clockString(wholeSeconds: elapsed)
+                        Text(label)
                             .font(.caption.monospacedDigit().weight(.bold))
+                            .numericTransition(value: label, reduceMotion: reduceMotion)
                             .foregroundStyle(MeekerTheme.coral)
                     }
                 } else {

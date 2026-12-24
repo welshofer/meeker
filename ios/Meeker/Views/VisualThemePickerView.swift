@@ -129,12 +129,12 @@ struct VisualThemeSwatchChip: View {
 
                 if theme.isDark || !compact {
                     Image(systemName: theme.isDark ? "moon.fill" : "sun.max.fill")
-                        .font(.system(size: compact ? 8.5 : 9.5, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
 
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: compact ? 8.5 : 9.5, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, compact ? 9 : 11)
@@ -428,13 +428,13 @@ private struct VisualThemeCard: View {
                             dotSize: 10
                         )
                         Text(theme.category.displayName)
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 0)
                         if isSelected {
                             Text("Selected")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.caption2.weight(.bold))
                                 .foregroundStyle(selectionBorderColor)
                         }
                     }
@@ -467,9 +467,9 @@ private struct VisualThemeCard: View {
     private var modeBadge: some View {
         HStack(spacing: 2.5) {
             Image(systemName: theme.isDark ? "moon.fill" : "sun.max.fill")
-                .font(.system(size: 7.5, weight: .bold))
+                .font(.caption2.weight(.bold))
             Text(theme.isDark ? "Dark" : "Light")
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.caption2.weight(.bold))
         }
         .padding(.horizontal, 5.5)
         .padding(.vertical, 2)

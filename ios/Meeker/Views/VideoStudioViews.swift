@@ -1570,7 +1570,7 @@ private struct VideoVariantModeThumbBadge: View {
         if mode == .parallax {
             HStack(spacing: 2.5) {
                 Image(systemName: mode.iconName)
-                    .font(.system(size: 7.5, weight: .bold))
+                    .font(.caption2.weight(.bold))
                 Text(mode.filmstripBadgeLabel)
                     .font(.caption2.weight(.bold))
             }

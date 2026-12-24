@@ -397,7 +397,7 @@ struct InfographicVariantGalleryView: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 Label("STYLED VARIANTS (\(variants.count))", systemImage: "square.stack.3d.forward.dottedline.fill")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .tracking(0.8)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -458,7 +458,7 @@ struct InfographicVariantGalleryView: View {
                         .font(.title3)
                         .foregroundStyle(accent)
                     Text("Another\nStyle")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(accent)
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
@@ -468,11 +468,11 @@ struct InfographicVariantGalleryView: View {
             .frame(width: 72, height: 92)
 
             Text("+ Render")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(accent)
                 .lineLimit(1)
             Text("20 styles")
-                .font(.system(size: 9, weight: .medium))
+                .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
@@ -491,12 +491,12 @@ struct InfographicVariantGalleryView: View {
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
                 Text("STYLE & RE-RENDER")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .tracking(0.8)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text("Adds new variant")
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(accent.opacity(0.12), in: Capsule())
@@ -656,7 +656,7 @@ private struct InfographicActivePreviewCanvas: View {
                             HStack(spacing: 4) {
                                 ThemeTriSwatch(theme: theme, dotSize: 7.5)
                                 Text(theme.shortName)
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.caption2.weight(.bold))
                                     .lineLimit(1)
                             }
                             .padding(.horizontal, 8)
@@ -665,9 +665,9 @@ private struct InfographicActivePreviewCanvas: View {
 
                             HStack(spacing: 3) {
                                 Image(systemName: variant.orientation.iconName)
-                                    .font(.system(size: 8.5, weight: .bold))
+                                    .font(.caption2.weight(.bold))
                                 Text(variant.orientation.badgeText)
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.caption2.weight(.bold))
                             }
                             .padding(.horizontal, 7.5)
                             .padding(.vertical, 4.5)
@@ -680,10 +680,10 @@ private struct InfographicActivePreviewCanvas: View {
                         HStack(spacing: 4) {
                             if totalCount > 1 {
                                 Text("\(variantIndex + 1)/\(totalCount)")
-                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .font(.caption2.weight(.bold).monospacedDigit())
                             }
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.caption2.weight(.bold))
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
@@ -855,14 +855,14 @@ private struct InfographicVariantThumb: View {
             HStack(spacing: 3.5) {
                 ThemePaletteDot(theme: theme, size: 8)
                 Text(theme.shortName)
-                    .font(.system(size: 10, weight: isSelected ? .bold : .semibold))
+                    .font(.caption2.weight(isSelected ? .bold : .semibold))
                     .foregroundStyle(isSelected ? .primary : .secondary)
                     .lineLimit(1)
             }
             .frame(maxWidth: thumbSize.width + 6)
 
             Text(variant.orientation.ratioText)
-                .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                .font(.caption2.weight(.semibold).monospacedDigit())
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1.5)
                 .background(
@@ -1109,7 +1109,7 @@ struct MultiVariantInfographicLightbox: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Text("Pinch or double-tap to zoom")
-                        .font(.system(size: 10))
+                        .font(.caption2)
                         .foregroundStyle(.white.opacity(0.5))
                 }
             }
@@ -1498,12 +1498,12 @@ struct SlidesThemeAndVariantsBar: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Label("RENDERED DECKS (\(variants.count))", systemImage: "rectangle.stack.fill")
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .tracking(0.8)
                             .foregroundStyle(.secondary)
                         Spacer()
                         Text("Tap to open")
-                            .font(.system(size: 9.5))
+                            .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
 
@@ -1545,7 +1545,7 @@ struct SlidesThemeAndVariantsBar: View {
                     .accessibilityLabel("Re-render a new styled Google Slides deck in \(selectedTheme.name)")
 
                     Text("Creates a new styled deck alongside your \(variants.count == 1 ? "current deck" : "\(variants.count) decks") · Refine & Critique edit in place.")
-                        .font(.system(size: 10))
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1564,14 +1564,14 @@ struct SlidesThemeAndVariantsBar: View {
                 .lineLimit(1)
             if let count = variant.slideCount, count > 0 {
                 Text("\(count)s")
-                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                    .font(.caption2.weight(.semibold).monospacedDigit())
                     .padding(.horizontal, 4.5)
                     .padding(.vertical, 1.5)
                     .background(Color.primary.opacity(0.07), in: Capsule())
                     .foregroundStyle(.secondary)
             }
             Image(systemName: "arrow.up.right")
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .foregroundStyle(accent)
         }
         .padding(.horizontal, 9)
@@ -1619,12 +1619,12 @@ struct GoogleDocsThemeAndVariantsSection: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Label("STYLED DOCS (\(variants.count))", systemImage: "doc.on.doc.fill")
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .tracking(0.8)
                             .foregroundStyle(.secondary)
                         Spacer()
                         Text("Tap to open")
-                            .font(.system(size: 9.5))
+                            .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
 
@@ -1727,7 +1727,7 @@ struct GoogleDocsThemeAndVariantsSection: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
             Image(systemName: "arrow.up.right")
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .foregroundStyle(accent)
         }
         .padding(.horizontal, 9)
