@@ -707,7 +707,7 @@ struct WhitePaperReaderSheet: View {
         if let model {
             await model.preloadWhitePaperAssets(for: exportReport)
         }
-        let assets = model?.cachedAssetMap(for: exportReport) ?? [:]
+        let assets = await model?.cachedAssetMapAsync(for: exportReport) ?? [:]
         return try await ResearchPDFExporter.exportWhitePaperPDF(
             report: exportReport,
             assetsByFileName: assets,

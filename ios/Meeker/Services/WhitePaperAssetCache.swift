@@ -21,15 +21,21 @@ final class WhitePaperAssetCache {
     static let shared = WhitePaperAssetCache()
 
     private static let maxMemoryReports = 40
-    private static let maxPayloadMemoryBytes = 48 * 1024 * 1024
-    private static let maxPayloadMemoryCount = 80
+    private static let maxPayloadMemoryBytes = WhitePaperMemoryBudget.diskCachePayloadBytes
+    private static let maxPayloadMemoryCount = WhitePaperMemoryBudget.diskCachePayloadEntries
 
     private var memoryReports: [String: WhitePaperReport] = [:]
     private var reportAccessOrder: [String] = []
-    private var missingReportIds: Set<String> = []
+    private var missingReportIds = BoundedNegativeLookupCache<String>(
+        maxEntries: WhitePaperMemoryBudget.maxMissingReportLookupEntries
+    )
     private let payloadCache = NSCache<NSString, CachedPayloadBox>()
     private var payloadKeysByReportId: [String: Set<String>] = [:]
     private var cacheGeneration: Int = 0
+    private var nextMutationEpoch: Int = 0
+    private var reportMutationEpoch: [String: Int] = [:]
+    private var reportRemovalEpoch: [String: Int] = [:]
+    private var assetMutationEpoch: [String: Int] = [:]
     private var memoryWarningObserver: NSObjectProtocol?
 
     private let ioQueue = DispatchQueue(label: "com.meeker.wpcache", qos: .utility)
@@ -55,20 +61,38 @@ final class WhitePaperAssetCache {
         }
     }
 
+    private func bumpReportMutationEpoch(for reportId: String) {
+        nextMutationEpoch &+= 1
+        reportMutationEpoch[reportId] = nextMutationEpoch
+    }
+
+    private func bumpReportRemovalEpoch(for reportId: String) {
+        nextMutationEpoch &+= 1
+        reportMutationEpoch[reportId] = nextMutationEpoch
+        reportRemovalEpoch[reportId] = nextMutationEpoch
+    }
+
+    private func bumpAssetMutationEpoch(forKey key: String) {
+        nextMutationEpoch &+= 1
+        assetMutationEpoch[key] = nextMutationEpoch
+    }
+
     private func handleMemoryWarning() {
+        cacheGeneration &+= 1
         memoryReports.removeAll()
         reportAccessOrder.removeAll()
+        missingReportIds.removeAll()
         payloadCache.removeAllObjects()
         payloadKeysByReportId.removeAll()
+        reportMutationEpoch.removeAll()
+        reportRemovalEpoch.removeAll()
+        assetMutationEpoch.removeAll()
     }
 
     private func storeMemoryReport(_ report: WhitePaperReport) {
         memoryReports[report.id] = report
         missingReportIds.remove(report.id)
-        if let existingIdx = reportAccessOrder.firstIndex(of: report.id) {
-            reportAccessOrder.remove(at: existingIdx)
-        }
-        reportAccessOrder.append(report.id)
+        ByteBoundedLRUPolicy.touch(report.id, in: &reportAccessOrder)
         while memoryReports.count > Self.maxMemoryReports, !reportAccessOrder.isEmpty {
             let oldestId = reportAccessOrder.removeFirst()
             memoryReports.removeValue(forKey: oldestId)
@@ -129,12 +153,22 @@ final class WhitePaperAssetCache {
         "\(reportId)::\(fileName)"
     }
 
-    /// Pure in-memory lookup safe for SwiftUI `View.body` — never performs filesystem I/O.
+    /// Pure in-memory lookup safe for SwiftUI `View.body` — promotes LRU recency and never touches the filesystem.
     func memoryReport(reportId: String) -> WhitePaperReport? {
-        memoryReports[reportId]
+        guard let report = memoryReports[reportId] else { return nil }
+        ByteBoundedLRUPolicy.touch(reportId, in: &reportAccessOrder)
+        return report
+    }
+
+    /// Pure in-memory asset payload lookup safe for SwiftUI `View.body` — never performs filesystem I/O.
+    func memoryPayload(reportId: String, fileName: String) -> WhitePaperAssetPayload? {
+        guard let safeName = Self.safeAssetFileName(fileName) else { return nil }
+        let key = cacheKey(reportId: reportId, fileName: safeName)
+        return payloadCache.object(forKey: key as NSString)?.payload
     }
 
     func saveReport(_ report: WhitePaperReport) {
+        bumpReportMutationEpoch(for: report.id)
         storeMemoryReport(report)
         let root = rootURL
         ioQueue.async {
@@ -149,7 +183,7 @@ final class WhitePaperAssetCache {
     }
 
     func loadReport(reportId: String) -> WhitePaperReport? {
-        if let cached = memoryReports[reportId] { return cached }
+        if let cached = memoryReport(reportId: reportId) { return cached }
         if missingReportIds.contains(reportId) { return nil }
         let url = reportDirectory(reportId: reportId).appendingPathComponent("report.json")
         guard let data = try? Data(contentsOf: url),
@@ -161,11 +195,51 @@ final class WhitePaperAssetCache {
         return decoded
     }
 
+    /// Loads a cached report from memory or off-main disk I/O (`ioQueue`) without blocking `@MainActor`.
+    func loadReportAsync(reportId: String) async -> WhitePaperReport? {
+        if let cached = memoryReport(reportId: reportId) { return cached }
+        if missingReportIds.contains(reportId) { return nil }
+        let generation = cacheGeneration
+        let startEpoch = reportMutationEpoch[reportId] ?? 0
+        let root = rootURL
+        let decoded: WhitePaperReport? = await withCheckedContinuation { continuation in
+            ioQueue.async {
+                let url = Self.reportDirectory(rootURL: root, reportId: reportId)
+                    .appendingPathComponent("report.json")
+                guard let data = try? Data(contentsOf: url),
+                      let report = try? JSONDecoder().decode(WhitePaperReport.self, from: data) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: report)
+            }
+        }
+        guard generation == cacheGeneration else { return nil }
+        // If saveReport or removeReport mutated this report while suspended, never resurrect or overwrite.
+        if (reportMutationEpoch[reportId] ?? 0) != startEpoch {
+            return memoryReport(reportId: reportId)
+        }
+        guard let decoded else {
+            if memoryReports[reportId] == nil {
+                missingReportIds.insert(reportId)
+            }
+            return nil
+        }
+        storeMemoryReport(decoded)
+        return decoded
+    }
+
     /// Warms uncached reports from disk off the main thread in one single batch.
     func warmReportsInBackground(reportIds: [String]) async -> [String: WhitePaperReport] {
-        let toLoad = reportIds.filter { memoryReports[$0] == nil && !missingReportIds.contains($0) }
+        var seen = Set<String>()
+        let toLoad = reportIds.filter {
+            seen.insert($0).inserted && memoryReports[$0] == nil && !missingReportIds.contains($0)
+        }
         guard !toLoad.isEmpty else { return [:] }
         let generation = cacheGeneration
+        let startEpochs = toLoad.reduce(into: [String: Int]()) { acc, id in
+            acc[id] = reportMutationEpoch[id] ?? 0
+        }
         let root = rootURL
         let result: (loaded: [String: WhitePaperReport], missing: [String]) = await withCheckedContinuation { continuation in
             ioQueue.async {
@@ -185,20 +259,24 @@ final class WhitePaperAssetCache {
             }
         }
         guard generation == cacheGeneration else { return [:] }
+        var committed: [String: WhitePaperReport] = [:]
         // Store in reverse input order so newest/top-of-list reports remain retained if count exceeds cap.
         for id in toLoad.reversed() {
+            guard (reportMutationEpoch[id] ?? 0) == startEpochs[id] else { continue }
             if let report = result.loaded[id] {
                 storeMemoryReport(report)
+                committed[id] = report
             }
         }
-        for id in result.missing where memoryReports[id] == nil {
+        for id in result.missing where memoryReports[id] == nil && (reportMutationEpoch[id] ?? 0) == startEpochs[id] {
             missingReportIds.insert(id)
         }
-        return result.loaded
+        return committed
     }
 
     func saveAsset(reportId: String, asset: WhitePaperAsset, data: Data, mimeType: String) {
         guard let safeName = Self.safeAssetFileName(asset.fileName) else { return }
+        bumpAssetMutationEpoch(forKey: cacheKey(reportId: reportId, fileName: safeName))
         let payload = WhitePaperAssetPayload(mimeType: mimeType, data: data)
         storePayload(payload, reportId: reportId, fileName: safeName)
 
@@ -250,6 +328,8 @@ final class WhitePaperAssetCache {
             return cached.payload
         }
         let generation = cacheGeneration
+        let startRemovalEpoch = reportRemovalEpoch[reportId] ?? 0
+        let startAssetEpoch = assetMutationEpoch[key] ?? 0
         let fileURL = resolved.fileURL
         let diskData: Data? = await withCheckedContinuation { continuation in
             ioQueue.async {
@@ -261,7 +341,14 @@ final class WhitePaperAssetCache {
                 continuation.resume(returning: data)
             }
         }
-        guard generation == cacheGeneration, let diskData else { return nil }
+        guard generation == cacheGeneration else { return nil }
+        if (reportRemovalEpoch[reportId] ?? 0) != startRemovalEpoch {
+            return nil
+        }
+        if (assetMutationEpoch[key] ?? 0) != startAssetEpoch {
+            return memoryPayload(reportId: reportId, fileName: asset.fileName)
+        }
+        guard let diskData else { return nil }
         let payload = WhitePaperAssetPayload(mimeType: asset.mimeType, data: diskData)
         storePayload(payload, reportId: reportId, fileName: asset.fileName)
         return payload
@@ -278,14 +365,31 @@ final class WhitePaperAssetCache {
         return map
     }
 
+    /// Loads all locally cached visual assets for `report` asynchronously off `@MainActor`.
+    func cachedPayloadsAsync(for report: WhitePaperReport) async -> [String: WhitePaperAssetPayload] {
+        var map: [String: WhitePaperAssetPayload] = [:]
+        for asset in report.assets {
+            if let payload = await loadAssetAsync(reportId: report.id, asset: asset) {
+                map[asset.fileName] = payload
+                map[asset.id] = payload
+            }
+        }
+        return map
+    }
+
     func invalidateAsset(reportId: String, asset: WhitePaperAsset) {
         let fileKey = cacheKey(reportId: reportId, fileName: asset.fileName)
+        bumpAssetMutationEpoch(forKey: fileKey)
         payloadCache.removeObject(forKey: fileKey as NSString)
         payloadKeysByReportId[reportId]?.remove(fileKey)
         let idKey = cacheKey(reportId: reportId, fileName: asset.id)
         if idKey != fileKey {
+            bumpAssetMutationEpoch(forKey: idKey)
             payloadCache.removeObject(forKey: idKey as NSString)
             payloadKeysByReportId[reportId]?.remove(idKey)
+        }
+        if payloadKeysByReportId[reportId]?.isEmpty == true {
+            payloadKeysByReportId.removeValue(forKey: reportId)
         }
         let root = rootURL
         let fileName = asset.fileName
@@ -298,6 +402,7 @@ final class WhitePaperAssetCache {
     }
 
     func removeReport(reportId: String) {
+        bumpReportRemovalEpoch(for: reportId)
         memoryReports.removeValue(forKey: reportId)
         reportAccessOrder.removeAll { $0 == reportId }
         missingReportIds.insert(reportId)
@@ -316,12 +421,15 @@ final class WhitePaperAssetCache {
     /// Runs disk removal asynchronously on `ioQueue` (after bumping `cacheGeneration`) so `@MainActor`
     /// never blocks with QoS priority inversion.
     func clearAll() {
-        cacheGeneration += 1
+        cacheGeneration &+= 1
         memoryReports.removeAll()
         reportAccessOrder.removeAll()
         missingReportIds.removeAll()
         payloadCache.removeAllObjects()
         payloadKeysByReportId.removeAll()
+        reportMutationEpoch.removeAll()
+        reportRemovalEpoch.removeAll()
+        assetMutationEpoch.removeAll()
         let root = rootURL
         ioQueue.async {
             try? FileManager.default.removeItem(at: root)

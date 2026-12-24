@@ -98,4 +98,52 @@ struct ByteBoundedLRUPolicyTests {
         #expect(evicted == ["orphan"])
         #expect(Set(storage.keys) == ["aliasA", "aliasB"])
     }
+
+    @Test("BoundedNegativeLookupCache caps missing-lookup keys and refreshes LRU order")
+    func boundedNegativeLookupCacheEvictionAndRecency() {
+        var cache = BoundedNegativeLookupCache<String>(maxEntries: 3)
+        cache.insert("r1")
+        cache.insert("r2")
+        cache.insert("r3")
+        // Re-inserting r1 refreshes its recency so r2 becomes the eviction victim.
+        cache.insert("r1")
+        cache.insert("r4")
+
+        #expect(cache.count == 3)
+        #expect(cache.contains("r1"))
+        #expect(!cache.contains("r2"))
+        #expect(cache.contains("r3"))
+        #expect(cache.contains("r4"))
+
+        cache.remove("r3")
+        #expect(cache.count == 2)
+        #expect(!cache.contains("r3"))
+
+        cache.removeAll()
+        #expect(cache.isEmpty)
+    }
+
+    @Test("Negative control: BoundedNegativeLookupCache clamps maxEntries <= 0 and 300-entry stress caps at 256; WhitePaperMemoryBudget totals 48 MiB")
+    func boundedNegativeLookupCacheNegativeControlsAndBudget() {
+        var disabled = BoundedNegativeLookupCache<String>(maxEntries: -5)
+        disabled.insert("missing-1")
+        #expect(disabled.isEmpty)
+        #expect(!disabled.contains("missing-1"))
+
+        var defaultCache = BoundedNegativeLookupCache<String>()
+        for i in 0..<300 {
+            defaultCache.insert("wp_\(i)")
+        }
+        #expect(defaultCache.count == WhitePaperMemoryBudget.maxMissingReportLookupEntries)
+        #expect(!defaultCache.contains("wp_0"))
+        #expect(!defaultCache.contains("wp_43"))
+        #expect(defaultCache.contains("wp_44"))
+        #expect(defaultCache.contains("wp_299"))
+
+        #expect(WhitePaperMemoryBudget.combinedPeakPayloadBytes == 48 * 1024 * 1024)
+        #expect(
+            WhitePaperMemoryBudget.appModelPayloadBytes + WhitePaperMemoryBudget.diskCachePayloadBytes
+                == WhitePaperMemoryBudget.combinedPeakPayloadBytes
+        )
+    }
 }

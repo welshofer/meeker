@@ -396,8 +396,8 @@ final class MeekerAppModel {
     private static let maxInfographicMemoryBytes = 24 * 1024 * 1024
     private static let maxVideoThumbnailMemoryEntries = 20
     private static let maxVideoThumbnailMemoryBytes = 12 * 1024 * 1024
-    private static let maxWhitePaperAssetPayloadEntries = 36
-    private static let maxWhitePaperAssetPayloadBytes = 24 * 1024 * 1024
+    private static let maxWhitePaperAssetPayloadEntries = WhitePaperMemoryBudget.appModelPayloadEntries
+    private static let maxWhitePaperAssetPayloadBytes = WhitePaperMemoryBudget.appModelPayloadBytes
     private static let maxWhitePaperReportMemoryEntries = 24
     @ObservationIgnored private var infographicImageCacheOrder: [String] = []
     @ObservationIgnored private var videoThumbnailCacheOrder: [String] = []
@@ -5143,17 +5143,27 @@ final class MeekerAppModel {
         return memoryReportLookup(id: reportId)
     }
 
+    /// Pure memory-only asset lookup safe for SwiftUI `View.body` — never performs filesystem I/O on `@MainActor`.
     func whitePaperAssetPayload(reportId: String, asset: WhitePaperAsset) -> WhitePaperAssetPayload? {
         let key = "\(reportId)::\(asset.id)"
         if let mem = whitePaperAssetPayloads[key] { return mem }
-        if let disk = wpCache.loadAsset(reportId: reportId, asset: asset) {
-            return disk
-        }
-        return nil
+        return wpCache.memoryPayload(reportId: reportId, fileName: asset.fileName)
     }
 
     func cachedAssetMap(for report: WhitePaperReport) -> [String: WhitePaperAssetPayload] {
         var map = wpCache.cachedPayloads(for: report)
+        for asset in report.assets {
+            if let mem = whitePaperAssetPayloads["\(report.id)::\(asset.id)"] {
+                map[asset.fileName] = mem
+                map[asset.id] = mem
+            }
+        }
+        return map
+    }
+
+    /// Asynchronously gathers all locally cached visual assets for `report` off `@MainActor` (for PDF export).
+    func cachedAssetMapAsync(for report: WhitePaperReport) async -> [String: WhitePaperAssetPayload] {
+        var map = await wpCache.cachedPayloadsAsync(for: report)
         for asset in report.assets {
             if let mem = whitePaperAssetPayloads["\(report.id)::\(asset.id)"] {
                 map[asset.fileName] = mem
@@ -5280,26 +5290,34 @@ final class MeekerAppModel {
     }
 
     func loadWhitePaperReport(for item: ActionItem) async {
-        guard !isDismissedOrUndoneLocally(id: item.id) else { return }
+        let sessionGen = accountSession.generation
+        guard !Task.isCancelled, !isDismissedOrUndoneLocally(id: item.id) else { return }
         let briefSlidesId = Self.briefSlidesReportId(for: item.id)
         let briefSheetId = Self.briefSheetReportId(for: item.id)
         let briefInfoId = Self.briefInfographicReportId(for: item.id)
         let briefVideoId = Self.briefVideoReportId(for: item.id)
 
-        // Hydrate any locally cached standalone Slides / Sheet / Infographic / Video reports into memory (outside View.body).
-        if whitePaperReports[briefSlidesId] == nil, let cachedSlides = wpCache.loadReport(reportId: briefSlidesId) {
+        // Hydrate any locally cached standalone Slides / Sheet / Infographic / Video reports off `@MainActor` in one batch.
+        let briefIdsToWarm = [briefSlidesId, briefSheetId, briefInfoId, briefVideoId].filter {
+            whitePaperReports[$0] == nil && wpCache.memoryReport(reportId: $0) == nil
+        }
+        if !briefIdsToWarm.isEmpty {
+            _ = await wpCache.warmReportsInBackground(reportIds: briefIdsToWarm)
+            guard accountSession.generation == sessionGen, !Task.isCancelled, !isDismissedOrUndoneLocally(id: item.id) else { return }
+        }
+        if whitePaperReports[briefSlidesId] == nil, let cachedSlides = wpCache.memoryReport(reportId: briefSlidesId) {
             applyBriefSlidesReport(cachedSlides, itemId: item.id)
             if cachedSlides.isGeneratingGoogleSlides {
                 startPollingGoogleSlides(reportId: briefSlidesId, itemId: item.id, isStandaloneBrief: true)
             }
         }
-        if whitePaperReports[briefSheetId] == nil, let cachedSheet = wpCache.loadReport(reportId: briefSheetId) {
+        if whitePaperReports[briefSheetId] == nil, let cachedSheet = wpCache.memoryReport(reportId: briefSheetId) {
             applyBriefSheetReport(cachedSheet, itemId: item.id)
             if cachedSheet.isGeneratingGoogleSheet {
                 startPollingGoogleSheet(reportId: briefSheetId, itemId: item.id, isStandaloneBrief: true)
             }
         }
-        if whitePaperReports[briefInfoId] == nil, let cachedInfo = wpCache.loadReport(reportId: briefInfoId) {
+        if whitePaperReports[briefInfoId] == nil, let cachedInfo = wpCache.memoryReport(reportId: briefInfoId) {
             applyBriefInfographicReport(cachedInfo, itemId: item.id)
             if cachedInfo.isGeneratingInfographic {
                 startPollingInfographic(reportId: briefInfoId, itemId: item.id, isStandaloneBrief: true)
@@ -5311,7 +5329,7 @@ final class MeekerAppModel {
                 }
             }
         }
-        if whitePaperReports[briefVideoId] == nil, let cachedVideo = wpCache.loadReport(reportId: briefVideoId) {
+        if whitePaperReports[briefVideoId] == nil, let cachedVideo = wpCache.memoryReport(reportId: briefVideoId) {
             applyBriefVideoReport(cachedVideo, itemId: item.id)
             if cachedVideo.isGeneratingVideo {
                 startPollingVideo(reportId: briefVideoId, itemId: item.id, isStandaloneBrief: true)
@@ -5393,12 +5411,20 @@ final class MeekerAppModel {
             }
             return
         }
-        if let cached = wpCache.loadReport(reportId: reportId) {
-            whitePaperReports[reportId] = cached
+        if let cached = await wpCache.loadReportAsync(reportId: reportId) {
+            guard accountSession.generation == sessionGen, !Task.isCancelled, !isDismissedOrUndoneLocally(id: item.id) else { return }
+            if whitePaperReports[reportId] == nil {
+                whitePaperReports[reportId] = cached
+            }
             touchWhitePaperReport(reportId)
-            for asset in cached.assets {
-                if let disk = wpCache.loadAsset(reportId: reportId, asset: asset) {
-                    setWhitePaperAssetPayload(disk, forKey: "\(reportId)::\(asset.id)")
+            let activeReport = whitePaperReports[reportId] ?? cached
+            for asset in activeReport.assets {
+                guard accountSession.generation == sessionGen, !Task.isCancelled, !isDismissedOrUndoneLocally(id: item.id) else { return }
+                let key = "\(reportId)::\(asset.id)"
+                if whitePaperAssetPayloads[key] != nil { continue }
+                if let disk = await wpCache.loadAssetAsync(reportId: reportId, asset: asset) {
+                    guard accountSession.generation == sessionGen, !Task.isCancelled, !isDismissedOrUndoneLocally(id: item.id) else { return }
+                    setWhitePaperAssetPayload(disk, forKey: key)
                 }
             }
         }
@@ -5568,16 +5594,20 @@ final class MeekerAppModel {
     }
 
     func preloadWhitePaperAssets(for report: WhitePaperReport) async {
+        let sessionGen = accountSession.generation
         for asset in report.assets {
+            guard !Task.isCancelled, accountSession.generation == sessionGen else { return }
             let key = "\(report.id)::\(asset.id)"
             if whitePaperAssetPayloads[key] != nil {
                 ByteBoundedLRUPolicy.touch(key, in: &whitePaperAssetPayloadOrder)
                 continue
             }
-            if let disk = wpCache.loadAsset(reportId: report.id, asset: asset) {
+            if let disk = await wpCache.loadAssetAsync(reportId: report.id, asset: asset) {
+                guard !Task.isCancelled, accountSession.generation == sessionGen else { return }
                 setWhitePaperAssetPayload(disk, forKey: key)
                 continue
             }
+            guard !Task.isCancelled, accountSession.generation == sessionGen else { return }
             if whitePaperLoadingAssetKeys.contains(key) { continue }
             whitePaperLoadingAssetKeys.insert(key)
             defer { whitePaperLoadingAssetKeys.remove(key) }
@@ -5585,10 +5615,12 @@ final class MeekerAppModel {
                 let fetched = try await performAuthedCloudCall {
                     try await self.api.fetchWhitePaperAssetData(reportId: report.id, assetId: asset.id)
                 }
+                guard !Task.isCancelled, accountSession.generation == sessionGen else { return }
                 let payload = WhitePaperAssetPayload(mimeType: fetched.contentType, data: fetched.data)
                 setWhitePaperAssetPayload(payload, forKey: key)
                 wpCache.saveAsset(reportId: report.id, asset: asset, data: fetched.data, mimeType: fetched.contentType)
             } catch {
+                if error is CancellationError || Task.isCancelled { return }
                 // Individual asset load failure shouldn't block remaining visuals
             }
         }
@@ -9520,7 +9552,7 @@ final class MeekerAppModel {
         let wp = await ensureWhitePaperHydratedForExport(for: item)
         prefetchResearchAudio(for: item, whitePaper: wp)
         if let wp {
-            let assets = cachedAssetMap(for: wp)
+            let assets = await cachedAssetMapAsync(for: wp)
             return try? await ResearchPDFExporter.exportWhitePaperPDF(
                 report: wp,
                 assetsByFileName: assets,
