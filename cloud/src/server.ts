@@ -20,6 +20,7 @@ import {
   MAX_TRANSCRIPT_CHARS,
   type ResearchDepth,
   SlidingWindowRateLimiter,
+  applyReportHtmlSecurityHeaders,
   applySecurityHeaders,
   applyShareReaderSecurityHeaders,
   asyncHandler,
@@ -29,12 +30,14 @@ import {
   computeMemoryArchiveStats,
   computeShareReaderETag,
   deriveSessionTitle,
+  evaluateGzipCompression,
   formatQuickCaptureSpokenSummary,
   formatStructuredRequestLog,
   isAllowedPatchOnAction,
   isAutoExecutable,
   isOriginAllowed,
   isTerminalActionStatus,
+  isValidIanaTimeZone,
   localGreetingForTimeZone,
   matchesIfNoneMatch,
   normalizeAudioMimeType,
@@ -248,12 +251,8 @@ app.use((req, res, next) => {
 });
 
 // Zero-dependency async native gzip response compression for JSON/HTML/text/SVG >= 1 KB (70–85% cellular bandwidth savings).
+// Always emits Vary: Accept-Encoding on non-partial compressible responses and skips HTTP 206/304/Content-Range per RFC 9110 §14.4.
 app.use((req, res, next) => {
-  const acceptEncoding = String(req.headers["accept-encoding"] || "");
-  if (!/\bgzip\b/i.test(acceptEncoding)) {
-    next();
-    return;
-  }
   const origSend = res.send.bind(res);
   let sendInFlight = false;
   res.send = ((body?: any) => {
@@ -261,38 +260,46 @@ app.use((req, res, next) => {
       return res;
     }
     try {
-      const ct = String(res.getHeader("Content-Type") || "");
-      const alreadyEncoded = Boolean(res.getHeader("Content-Encoding"));
-      const compressible = /application\/json|text\/html|text\/plain|image\/svg\+xml|application\/xml/i.test(ct);
-      if (!alreadyEncoded && compressible && body !== undefined && body !== null) {
-        const buf = Buffer.isBuffer(body)
-          ? body
-          : typeof body === "string"
-            ? Buffer.from(body, "utf8")
-            : null;
-        if (buf && buf.length >= 1024) {
-          sendInFlight = true;
-          zlib.gzip(buf, { level: 6 }, (err, gz) => {
-            if (res.headersSent || res.writableEnded || res.destroyed) return;
-            try {
-              if (!err && gz && gz.length < buf.length) {
-                res.setHeader("Content-Encoding", "gzip");
-                res.vary("Accept-Encoding");
-                res.setHeader("Content-Length", String(gz.length));
-                origSend(gz);
-                return;
-              }
-            } catch {
-              // Fall back cleanly to uncompressed response
+      const buf =
+        body !== undefined && body !== null
+          ? Buffer.isBuffer(body)
+            ? body
+            : typeof body === "string"
+              ? Buffer.from(body, "utf8")
+              : null
+          : null;
+      const decision = evaluateGzipCompression({
+        acceptEncoding: req.headers["accept-encoding"],
+        contentType: String(res.getHeader("Content-Type") || ""),
+        contentEncoding: res.getHeader("Content-Encoding") ? String(res.getHeader("Content-Encoding")) : undefined,
+        contentRange: res.getHeader("Content-Range") ? String(res.getHeader("Content-Range")) : undefined,
+        statusCode: res.statusCode,
+        byteLength: buf ? buf.length : 0,
+      });
+      if (decision.varyAcceptEncoding) {
+        res.vary("Accept-Encoding");
+      }
+      if (decision.shouldCompress && buf) {
+        sendInFlight = true;
+        zlib.gzip(buf, { level: 6 }, (err, gz) => {
+          if (res.headersSent || res.writableEnded || res.destroyed) return;
+          try {
+            if (!err && gz && gz.length < buf.length) {
+              res.setHeader("Content-Encoding", "gzip");
+              res.setHeader("Content-Length", String(gz.length));
+              origSend(gz);
+              return;
             }
-            try {
-              if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-                origSend(body);
-              }
-            } catch {}
-          });
-          return res;
-        }
+          } catch {
+            // Fall back cleanly to uncompressed response
+          }
+          try {
+            if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+              origSend(body);
+            }
+          } catch {}
+        });
+        return res;
       }
     } catch {
       // Fall back cleanly to uncompressed response
@@ -1485,6 +1492,7 @@ api.get("/research/reports/:reportId/html", asyncHandler(async (req, res) => {
   ]);
   const blobs = blobsRaw.filter((b): b is NonNullable<typeof b> => Boolean(b));
   const html = renderWhitePaperStandaloneHTML(report, blobs, style, prefs?.brandKit, visualTheme);
+  applyReportHtmlSecurityHeaders((k, v) => res.setHeader(k, v));
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.status(200).send(html);
 }));
@@ -4503,7 +4511,12 @@ const PreferencesPatchSchema = z.object({
   defaultVideoMode: z.enum(["explainer", "parallax", "cinematic"]).optional(),
   defaultVideoAspectRatio: z.enum(["landscape", "portrait"]).optional(),
   defaultVideoBurnCaptions: z.boolean().optional(),
-  timeZone: z.string().optional(),
+  timeZone: z
+    .string()
+    .min(1)
+    .max(64)
+    .refine(isValidIanaTimeZone, { message: "Invalid IANA timeZone" })
+    .optional(),
 });
 
 api.put("/preferences", asyncHandler(async (req, res) => {
