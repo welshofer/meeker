@@ -41,7 +41,7 @@ import type {
   WhitePaperVideoStatus,
 } from "../types";
 import { buildResearchPrompt, cleanJsonString, safeSeg, splitTiers, usesOnlyProjectSources } from "../utils/server-utils";
-import { registerStudioJob, STUDIO_RENDER_SEMAPHORE, withRetry } from "../utils/resilience";
+import { isTransientError, registerStudioJob, STUDIO_RENDER_SEMAPHORE, withRetry } from "../utils/resilience";
 import { createEvent, createEventActions, emitAdkEvent } from "./adk-events";
 import {
   BRAND_FONT_PRESETS,
@@ -3117,6 +3117,128 @@ function createVeoVertexClient(): GoogleGenAI {
   });
 }
 
+export const MAX_GENERATED_CLIP_BYTES = 64 * 1024 * 1024; // 64 MiB hard cap per generated video clip
+
+/**
+ * Validate that a model-returned video download URL points exclusively to a trusted Google
+ * HTTPS media host with no embedded credentials or non-default port (prevents SSRF).
+ */
+export function isTrustedGeneratedMediaUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port !== "" && parsed.port !== "443") return false;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host.endsWith(".") || host.includes("..") || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/.test(host)) {
+    return false;
+  }
+  if (
+    host === "storage.googleapis.com" ||
+    host === "generativelanguage.googleapis.com" ||
+    host === "aiplatform.googleapis.com" ||
+    /^[a-z0-9-]+-aiplatform\.googleapis\.com$/.test(host) ||
+    (host.endsWith(".aiplatform.googleapis.com") && host.length > ".aiplatform.googleapis.com".length) ||
+    (host.endsWith(".googleusercontent.com") && host.length > ".googleusercontent.com".length)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Download a generated video clip from a trusted Google media URL with redirects disabled
+ * (`redirect: "manual"`) and streaming byte-cap enforcement to prevent SSRF and memory OOM.
+ */
+export async function fetchTrustedGeneratedMediaBuffer(
+  rawUrl: string,
+  opts?: {
+    timeoutMs?: number;
+    maxBytes?: number;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<Buffer> {
+  const trimmedUrl = String(rawUrl || "").trim();
+  if (!isTrustedGeneratedMediaUrl(trimmedUrl)) {
+    throw Object.assign(new Error("Untrusted generated media URL rejected"), { status: 400, nonRetryable: true });
+  }
+  const timeoutMs = opts?.timeoutMs ?? 45_000;
+  const maxBytes = opts?.maxBytes ?? MAX_GENERATED_CLIP_BYTES;
+  const fetchFn = opts?.fetchImpl ?? fetch;
+
+  const res = await fetchFn(trimmedUrl, {
+    redirect: "manual",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {});
+    throw Object.assign(new Error(`Generated media redirect HTTP ${res.status} rejected`), {
+      status: res.status,
+      nonRetryable: true,
+    });
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
+    throw Object.assign(new Error(`Generated media download HTTP ${res.status}`), {
+      status: res.status,
+      nonRetryable: !retryable,
+    });
+  }
+
+  const contentLengthRaw = res.headers.get("content-length");
+  if (contentLengthRaw) {
+    const declared = Number(contentLengthRaw);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw Object.assign(new Error(`Generated media Content-Length ${declared} exceeds ${maxBytes} byte limit`), {
+        status: 413,
+        nonRetryable: true,
+      });
+    }
+  }
+
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw Object.assign(new Error(`Generated media payload ${buf.length} exceeds ${maxBytes} byte limit`), {
+        status: 413,
+        nonRetryable: true,
+      });
+    }
+    return buf;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw Object.assign(new Error(`Generated media stream exceeded ${maxBytes} byte limit`), {
+          status: 413,
+          nonRetryable: true,
+        });
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+
 /**
  * Generates a 1080p living-motion clip.
  * Primary (when GEMINI_API_KEY is configured): Gemini Omni 1.2 Flash (`gemini-omni-1.2-flash`)
@@ -3178,13 +3300,10 @@ async function generateVeoLivingClip(opts: {
         }
       }
       const videoUri = interaction?.output_video?.uri;
-      if (typeof videoUri === "string" && /^https?:\/\//i.test(videoUri)) {
-        const res = await fetch(videoUri, { signal: AbortSignal.timeout(45_000) });
-        if (res.ok) {
-          const buf = Buffer.from(await res.arrayBuffer());
-          if (buf.length > 10_000) {
-            return { mp4: buf, model: OMNI_VIDEO_MODEL };
-          }
+      if (typeof videoUri === "string" && videoUri.trim()) {
+        const buf = await fetchTrustedGeneratedMediaBuffer(videoUri, { timeoutMs: 45_000 });
+        if (buf.length > 10_000) {
+          return { mp4: buf, model: OMNI_VIDEO_MODEL };
         }
       }
       throw new Error(`Gemini Omni (${OMNI_VIDEO_MODEL}) returned no video bytes for ${segmentId}`);
@@ -3249,17 +3368,16 @@ async function generateVeoLivingClip(opts: {
           return { mp4: buf, model };
         }
       }
-      if (generated?.uri && /^https?:\/\//i.test(generated.uri)) {
+      if (typeof generated?.uri === "string" && generated.uri.trim()) {
         const uri = generated.uri;
         const buf = await withRetry(
-          async () => {
-            const res = await fetch(uri, { signal: AbortSignal.timeout(45_000) });
-            if (!res.ok) {
-              throw Object.assign(new Error(`Veo media download HTTP ${res.status}`), { status: res.status });
-            }
-            return Buffer.from(await res.arrayBuffer());
+          () => fetchTrustedGeneratedMediaBuffer(uri, { timeoutMs: 45_000 }),
+          {
+            maxAttempts: 3,
+            baseDelayMs: 700,
+            label: `video-studio:veo-download:${segmentId}`,
+            shouldRetry: (err: any) => !err?.nonRetryable && isTransientError(err),
           },
-          { maxAttempts: 3, baseDelayMs: 700, label: `video-studio:veo-download:${segmentId}` },
         );
         if (buf.length > 10_000) {
           return { mp4: buf, model };
@@ -6825,8 +6943,125 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       await fs.rm(stitchTmp, { recursive: true, force: true }).catch(() => {});
     }
 
+    // 8. Remote generated media URL SSRF, redirect, and bounded streaming checks
+    for (const validUrl of [
+      "https://storage.googleapis.com/meeker-veo/clip.mp4",
+      "https://generativelanguage.googleapis.com/v1beta/files/abc:download",
+      "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/media/clip.mp4",
+      "https://lh3.googleusercontent.com/meeker-clip",
+      "https://storage.googleapis.com:443/bucket/clip.mp4",
+    ]) {
+      assert.equal(isTrustedGeneratedMediaUrl(validUrl), true, `Expected trusted Google media URL: ${validUrl}`);
+    }
+    let unexpectedFetchCalls = 0;
+    const countingFetch = (async () => {
+      unexpectedFetchCalls++;
+      return new Response(new Uint8Array(16), { status: 200 });
+    }) as unknown as typeof fetch;
+    for (const blockedUrl of [
+      "http://storage.googleapis.com/bucket/clip.mp4",
+      "https://169.254.169.254/computeMetadata/v1/",
+      "https://metadata.google.internal/computeMetadata/v1/",
+      "https://storage.googleapis.com@evil.example/clip.mp4",
+      "https://storage.googleapis.com.evil.example/clip.mp4",
+      "https://storage.googleapis.com:8443/bucket/clip.mp4",
+      "https://evil-aiplatform.googleapis.com.attacker.test/clip.mp4",
+      "https://storage.googleapis.com./bucket/clip.mp4",
+    ]) {
+      assert.equal(isTrustedGeneratedMediaUrl(blockedUrl), false, `Expected blocked URL: ${blockedUrl}`);
+      await assert.rejects(
+        () => fetchTrustedGeneratedMediaBuffer(blockedUrl, { fetchImpl: countingFetch }),
+        /Untrusted generated media URL/i,
+      );
+    }
+    assert.equal(unexpectedFetchCalls, 0, "Blocked URLs must never invoke fetch");
+
+    // Redirect rejection (redirect: 'manual' + 302 rejected)
+    let sawManualRedirect = false;
+    await assert.rejects(
+      () =>
+        fetchTrustedGeneratedMediaBuffer("https://storage.googleapis.com/bucket/redir.mp4", {
+          fetchImpl: (async (_u: any, init?: RequestInit) => {
+            sawManualRedirect = init?.redirect === "manual";
+            return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/" } });
+          }) as unknown as typeof fetch,
+        }),
+      /redirect HTTP 302/i,
+    );
+    assert.equal(sawManualRedirect, true, "fetchTrustedGeneratedMediaBuffer must pass redirect: 'manual'");
+
+    // Content-Length upfront oversize rejection
+    let clBodyCancelled = false;
+    await assert.rejects(
+      () =>
+        fetchTrustedGeneratedMediaBuffer("https://storage.googleapis.com/bucket/huge-cl.mp4", {
+          maxBytes: 1024,
+          fetchImpl: (async () => {
+            const stream = new ReadableStream<Uint8Array>({
+              cancel() { clBodyCancelled = true; },
+            });
+            return new Response(stream, { status: 200, headers: { "content-length": "999999" } });
+          }) as unknown as typeof fetch,
+        }),
+      /Content-Length 999999 exceeds 1024 byte limit/i,
+    );
+    assert.equal(clBodyCancelled, true, "Oversized Content-Length response body must be cancelled");
+
+    // Streaming overflow cancellation (without relying on Content-Length)
+    let streamCancelled = false;
+    await assert.rejects(
+      () =>
+        fetchTrustedGeneratedMediaBuffer("https://storage.googleapis.com/bucket/huge.mp4", {
+          maxBytes: 1024,
+          fetchImpl: (async () => {
+            let emitted = 0;
+            const stream = new ReadableStream<Uint8Array>({
+              pull(controller) {
+                emitted++;
+                controller.enqueue(new Uint8Array(600));
+                if (emitted >= 10) controller.close();
+              },
+              cancel() {
+                streamCancelled = true;
+              },
+            });
+            return new Response(stream, { status: 200 });
+          }) as unknown as typeof fetch,
+        }),
+      /exceeded 1024 byte limit/i,
+    );
+    assert.equal(streamCancelled, true, "Oversized generated media stream must cancel the reader immediately");
+
+    // Positive bounded download check (including trimmed URL passthrough) + non-retryable 302 retry-count guard
+    let receivedUrl = "";
+    const okMedia = await fetchTrustedGeneratedMediaBuffer("  https://storage.googleapis.com/bucket/ok.mp4  ", {
+      maxBytes: 1024,
+      fetchImpl: (async (u: any) => {
+        receivedUrl = String(u);
+        return new Response(Buffer.from("mp4-ok-payload"), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(receivedUrl, "https://storage.googleapis.com/bucket/ok.mp4");
+    assert.equal(okMedia.toString("utf8"), "mp4-ok-payload");
+
+    let nonRetryAttempts = 0;
+    await assert.rejects(
+      () =>
+        withRetry(
+          async () => {
+            nonRetryAttempts++;
+            return fetchTrustedGeneratedMediaBuffer("https://storage.googleapis.com/bucket/redir.mp4", {
+              fetchImpl: (async () => new Response(null, { status: 302, headers: { location: "https://evil.example/" } })) as unknown as typeof fetch,
+            });
+          },
+          { maxAttempts: 3, baseDelayMs: 1, shouldRetry: (err: any) => !err?.nonRetryable && isTransientError(err) },
+        ),
+      /redirect HTTP 302/i,
+    );
+    assert.equal(nonRetryAttempts, 1, "Non-retryable 302 redirect must not be retried by withRetry");
+
     console.log(
-      `video-studio self-check ✓ (normalization + parallax aliases, clause-aware captions, SRT & WebVTT, 6-clip chunked mixed-SAR xfade stitch, light/dark 16:9 & 9:16 scene/chart/plate/parallax-cover SVGs, 2.5D cover & window FFmpeg filter graphs, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant & refineWhitePaperVideo guards verified)`,
+      `video-studio self-check ✓ (normalization + parallax aliases, clause-aware captions, SRT & WebVTT, 6-clip chunked mixed-SAR xfade stitch, light/dark 16:9 & 9:16 scene/chart/plate/parallax-cover SVGs, 2.5D cover & window FFmpeg filter graphs, 6-variant rolling cap + VTT blob eviction, deleteVideoVariant, refineWhitePaperVideo & SSRF/bounded-stream media fetch guards verified)`,
     );
   })().catch(err => {
     console.error("[video-studio] self-check FAILED:", err);

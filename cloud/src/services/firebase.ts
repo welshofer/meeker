@@ -271,6 +271,10 @@ function mergePlanIntoActionItems(
     for (const item of existingForSession) {
       if (!shouldReconcileEdits || !isOpenProposal(item)) preservedIds.add(item.id);
     }
+  } else {
+    for (const item of existingForSession) {
+      if (item.status === "pending" && !isOpenProposal(item)) preservedIds.add(item.id);
+    }
   }
 
   const upsertFrom = (
@@ -326,8 +330,8 @@ function mergePlanIntoActionItems(
           updatedAt: now,
         }
       : {
-          // A model-supplied ID must never overwrite an item here or in another conversation.
-          id: (!conversation && candidate.id) || `act_${crypto.randomUUID().slice(0, 12)}`,
+          // Always mint a server-generated ID so model-supplied IDs can never overwrite existing items.
+          id: `act_${crypto.randomUUID().slice(0, 12)}`,
           userId,
           sessionId,
           kind,
@@ -410,7 +414,7 @@ function mergePlanIntoActionItems(
       if (preservedIds.has(ex.id)) out.push(ex);
       continue;
     }
-    if (ex.status === "pending") continue;
+    if (isOpenProposal(ex)) continue;
     if (
       shouldReconcileEdits &&
       (ex.status === "created" || ex.status === "scheduled") &&
@@ -427,7 +431,7 @@ function mergePlanIntoActionItems(
     }
     out.push(ex);
   }
-  return { items: out, prunedExternal, refinedExternal, ...(conversation ? { preservedIds } : {}) };
+  return { items: out, prunedExternal, refinedExternal, ...(conversation || preservedIds.size > 0 ? { preservedIds } : {}) };
 }
 
 export function localIsoMinuteForTimeZone(date: Date, timeZone?: string): string {
@@ -456,12 +460,19 @@ function localYmdForTimeZone(date: Date, timeZone?: string): string {
   return localIsoMinuteForTimeZone(date, timeZone).slice(0, 10);
 }
 
-function assembleWidgetSnapshot(
+export function isTimestampOnLocalDate(iso: string | undefined, targetYmd: string, timeZone?: string): boolean {
+  if (!iso) return false;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return false;
+  return localYmdForTimeZone(parsed, timeZone) === targetYmd;
+}
+
+export function assembleWidgetSnapshot(
   prefs: UserPreferences,
   items: ActionItemRecord[],
   sessions: SessionRecord[],
+  now = new Date(),
 ): WidgetSnapshot {
-  const now = new Date();
   const todayYmd = localYmdForTimeZone(now, prefs.timeZone);
 
   const active = items.filter(i => i.status !== "dismissed" && i.status !== "undone");
@@ -487,7 +498,7 @@ function assembleWidgetSnapshot(
   ).length;
 
   const completedTodayCount = items.filter(
-    i => i.kind === "task" && i.status === "completed" && i.updatedAt.startsWith(todayYmd),
+    i => i.kind === "task" && i.status === "completed" && isTimestampOnLocalDate(i.updatedAt, todayYmd, prefs.timeZone),
   ).length;
 
   const nowLocalMinute = localIsoMinuteForTimeZone(now, prefs.timeZone);
@@ -769,9 +780,11 @@ export class InMemoryStore implements DataStore {
     const result = mergePlanIntoActionItems(userId, sessionId, plan, existing, options);
     const keepIds = new Set(result.items.map(m => m.id));
     for (const ex of existing) {
-      if (!keepIds.has(ex.id) && ex.status === "pending") this.actions.delete(this.sk(userId, ex.id));
+      if (!keepIds.has(ex.id) && isOpenProposal(ex)) this.actions.delete(this.sk(userId, ex.id));
     }
-    for (const item of result.items) this.actions.set(this.sk(userId, item.id), item);
+    for (const item of result.items) {
+      if (!result.preservedIds?.has(item.id)) this.actions.set(this.sk(userId, item.id), item);
+    }
     return result;
   }
 
@@ -1530,10 +1543,10 @@ export class FirestoreStore implements DataStore {
         const result = mergePlanIntoActionItems(userId, sessionId, plan, existing, options);
         const keepIds = new Set(result.items.map(item => item.id));
         for (const item of existing) {
-          if (!keepIds.has(item.id) && isOpenProposal(item)) transaction.delete(col.doc(item.id));
+          if (!keepIds.has(item.id) && isOpenProposal(item)) transaction.delete(col.doc(safeSeg(item.id, "item")));
         }
         for (const item of result.items) {
-          if (!result.preservedIds?.has(item.id)) transaction.set(col.doc(item.id), item);
+          if (!result.preservedIds?.has(item.id)) transaction.set(col.doc(safeSeg(item.id, "item")), item);
         }
         return result;
       });
@@ -1545,13 +1558,14 @@ export class FirestoreStore implements DataStore {
     const keepIds = new Set(result.items.map(m => m.id));
     const ops: Array<(batch: FirebaseFirestore.WriteBatch) => void> = [];
     for (const ex of existing) {
-      if (!keepIds.has(ex.id) && ex.status === "pending") {
-        ops.push(b => b.delete(col.doc(ex.id)));
+      if (!keepIds.has(ex.id) && isOpenProposal(ex)) {
+        ops.push(b => b.delete(col.doc(safeSeg(ex.id, "item"))));
       }
     }
     for (const item of result.items) {
+      if (result.preservedIds?.has(item.id)) continue;
       // Full document write guarantees cleared optional fields like externalId are removed.
-      ops.push(b => b.set(col.doc(item.id), item));
+      ops.push(b => b.set(col.doc(safeSeg(item.id, "item")), item));
     }
     // Chunk commits under Firestore's 500-op WriteBatch hard limit.
     const CHUNK_SIZE = 400;
@@ -2137,7 +2151,7 @@ export class FirestoreStore implements DataStore {
     await this.db
       .collection("shareLinks")
       .doc(cleanToken)
-      .set({ viewCount: admin.firestore.FieldValue.increment(1) }, { merge: true })
+      .update({ viewCount: admin.firestore.FieldValue.increment(1) })
       .catch(() => {});
   }
 
@@ -3544,6 +3558,19 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
             docs.set(docPath, cleaned);
           }
         },
+        update: async (patch: Record<string, any>) => {
+          const cur = docs.get(docPath);
+          if (!cur) throw new Error(`NOT_FOUND: ${docPath}`);
+          const next = { ...cur };
+          for (const [k, v] of Object.entries(patch)) {
+            if (v && typeof v === "object" && "operand" in v && typeof (v as any).operand === "number") {
+              next[k] = (Number(next[k]) || 0) + (v as any).operand;
+            } else if (v !== undefined) {
+              next[k] = clone(v);
+            }
+          }
+          docs.set(docPath, next);
+        },
         delete: async () => {
           docs.delete(docPath);
         },
@@ -4044,6 +4071,155 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         assert.equal(paginated.length, 530, "Cursor pagination must return all 530 enabled devices past the old 500-doc cap");
         const capped = await fsStore.listEnabledBriefingDevices(300);
         assert.equal(capped.length, 300, "Explicit limit should still be respected across pages");
+
+        // SEC-12: mergePlanIntoActionItems must NEVER accept model-supplied candidate.id even when !conversation
+        await fsStore.upsertActionItem({
+          id: "act_victim_other_session",
+          userId: "u_sec12",
+          sessionId: "sess_other",
+          kind: "task",
+          title: "Protected Task",
+          notes: "Do not overwrite",
+          status: "created",
+          uncertain: false,
+          explicitCommand: true,
+          createdAt: "2026-12-24T00:00:00.000Z",
+          updatedAt: "2026-12-24T00:00:00.000Z",
+        });
+        const forgedItems = await fsStore.syncPlanActionItems("u_sec12", "sess_new", {
+          ideasSummary: "",
+          calendarEvents: [],
+          tasks: [
+            {
+              id: "act_victim_other_session",
+              title: "Attacker Overwrite",
+              notes: "forged",
+              status: "pending",
+              explicitCommand: true,
+            },
+          ],
+          searchQueries: [],
+        });
+        assert.equal(forgedItems.length, 1);
+        assert.notEqual(forgedItems[0].id, "act_victim_other_session", "Model candidate.id must never be adopted");
+        assert.ok(forgedItems[0].id.startsWith("act_"));
+        const victimAfter = await fsStore.getActionItem("u_sec12", "act_victim_other_session");
+        assert.equal(victimAfter?.title, "Protected Task", "Victim item in another session must stay untouched");
+
+        // SEC-12: syncPlanActionItemsDetailed protects active-job pending proposals via isOpenProposal
+        // (preserving them in BOTH returned items and storage without overwriting them) while deleting ordinary open proposals.
+        const activeProposal: ActionItemRecord = {
+          id: "act_running_wp",
+          userId: "u_sec12",
+          sessionId: "sess_job",
+          kind: "searchQuery",
+          title: "Deep Grid Analysis",
+          notes: "",
+          status: "pending",
+          whitePaperStatus: "researching",
+          uncertain: false,
+          explicitCommand: true,
+          createdAt: "2026-12-24T00:00:00.000Z",
+          updatedAt: "2026-12-24T00:00:00.000Z",
+        };
+        const ordinaryOpenProposal: ActionItemRecord = {
+          id: "act_open_pending",
+          userId: "u_sec12",
+          sessionId: "sess_job",
+          kind: "task",
+          title: "Stale unapproved task",
+          notes: "",
+          status: "pending",
+          uncertain: false,
+          explicitCommand: false,
+          createdAt: "2026-12-24T00:00:00.000Z",
+          updatedAt: "2026-12-24T00:00:00.000Z",
+        };
+        await store.upsertActionItem(activeProposal);
+        await store.upsertActionItem(ordinaryOpenProposal);
+        const memSynced = await store.syncPlanActionItems("u_sec12", "sess_job", {
+          ideasSummary: "",
+          calendarEvents: [],
+          tasks: [],
+          searchQueries: [],
+        });
+        assert.deepEqual(memSynced.map(i => i.id), ["act_running_wp"], "InMemoryStore must return preserved active proposal and omit dropped open proposal");
+        assert.ok(await store.getActionItem("u_sec12", "act_running_wp"), "InMemoryStore must preserve active pending proposal");
+        assert.equal(await store.getActionItem("u_sec12", "act_open_pending"), null, "InMemoryStore must delete ordinary open pending proposal");
+
+        await fsStore.upsertActionItem(activeProposal);
+        await fsStore.upsertActionItem(ordinaryOpenProposal);
+        const setCallsBeforeSync = setCalls.length;
+        const fsSynced = await fsStore.syncPlanActionItems("u_sec12", "sess_job", {
+          ideasSummary: "",
+          calendarEvents: [],
+          tasks: [],
+          searchQueries: [],
+        });
+        assert.deepEqual(fsSynced.map(i => i.id), ["act_running_wp"], "FirestoreStore must return preserved active proposal and omit dropped open proposal");
+        assert.ok(await fsStore.getActionItem("u_sec12", "act_running_wp"), "FirestoreStore must preserve active pending proposal");
+        assert.equal(await fsStore.getActionItem("u_sec12", "act_open_pending"), null, "FirestoreStore must delete ordinary open pending proposal");
+        assert.equal(
+          setCalls.slice(setCallsBeforeSync).some(c => c.path.endsWith("/act_running_wp")),
+          false,
+          "FirestoreStore must not overwrite preserved active-job proposal via batch set",
+        );
+
+        // SEC-12: incrementShareLinkViewCount updates existing docs and NEVER creates zombies for missing tokens
+        const liveShareToken = "tok_live_share_1234567890abcdef";
+        await fsStore.saveReportShareLink({
+          token: liveShareToken,
+          userId: "u_sec12",
+          reportId: "wp_1",
+          createdAt: "2026-12-24T00:00:00.000Z",
+          expiresAt: "2027-12-24T00:00:00.000Z",
+          revoked: false,
+          viewCount: 0,
+          includeSlidesLink: false,
+          includeAudio: false,
+        });
+        await fsStore.incrementShareLinkViewCount(liveShareToken);
+        assert.equal((docs.get(`shareLinks/${liveShareToken}`) as any)?.viewCount, 1);
+        const missingShareToken = "tok_deleted_zombie_000000000000";
+        await fsStore.incrementShareLinkViewCount(missingShareToken);
+        assert.equal(docs.has(`shareLinks/${missingShareToken}`), false, "Missing share link token must never create a zombie doc");
+
+        // SEC-12: completedTodayCount uses prefs.timeZone local date rather than UTC prefix
+        const tzNow = new Date("2026-12-15T01:45:00.000Z"); // 2026-12-14 17:45 PST
+        const tzSnapshot = assembleWidgetSnapshot(
+          { ...defaultPreferences(), timeZone: "America/Los_Angeles" },
+          [
+            {
+              id: "t_local_today_evening",
+              userId: "u_sec12",
+              sessionId: "s1",
+              kind: "task",
+              title: "Evening PST completion",
+              notes: "",
+              status: "completed",
+              uncertain: false,
+              explicitCommand: true,
+              createdAt: "2026-12-14T16:00:00.000Z",
+              updatedAt: "2026-12-15T01:30:00.000Z", // 2026-12-14 17:30 PST (UTC next day!)
+            },
+            {
+              id: "t_local_yesterday_night",
+              userId: "u_sec12",
+              sessionId: "s1",
+              kind: "task",
+              title: "Previous night PST completion",
+              notes: "",
+              status: "completed",
+              uncertain: false,
+              explicitCommand: true,
+              createdAt: "2026-12-14T05:00:00.000Z",
+              updatedAt: "2026-12-14T06:00:00.000Z", // 2026-12-13 22:00 PST (UTC today, local yesterday!)
+            },
+          ],
+          [],
+          tzNow,
+        );
+        assert.equal(tzSnapshot.completedTodayCount, 1, "completedTodayCount must evaluate updatedAt in prefs.timeZone");
       }
     }
 
