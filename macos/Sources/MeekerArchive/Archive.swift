@@ -5,8 +5,8 @@ import Observation
 /// Keep only the fields the reader displays. In particular, never index drafts,
 /// cached answers or raw text superseded by a correction.
 struct Archive: Sendable {
-    struct Entry: Identifiable, Sendable {
-        struct Action: Identifiable, Sendable {
+    struct Entry: Identifiable, Equatable, Hashable, Sendable {
+        struct Action: Identifiable, Equatable, Hashable, Sendable {
             let id: Int
             let title: String
             let symbol: String
@@ -77,6 +77,59 @@ struct Archive: Sendable {
             let completedActionCount: Int
             let openActionCount: Int
             let uniqueTags: [String]
+        }
+
+        /// Thread-safe bounded LRU cache for `Entry.statistics()` so SwiftUI inspector updates
+        /// and note switching avoid repeating `NLTagger`/`NLLanguageRecognizer` work on `@MainActor`.
+        final class StatisticsCache: @unchecked Sendable {
+            static let shared = StatisticsCache()
+
+            private let lock = NSLock()
+            private let maxEntries: Int
+            private var storage: [Entry: Statistics] = [:]
+            private var order: [Entry] = []
+
+            init(maxEntries: Int = 64) {
+                self.maxEntries = max(1, maxEntries)
+            }
+
+            func cachedStatistics(for entry: Entry) -> Statistics? {
+                lock.withLock {
+                    guard let hit = storage[entry] else { return nil }
+                    ByteBoundedLRUPolicy.touch(entry, in: &order)
+                    return hit
+                }
+            }
+
+            func statistics(
+                for entry: Entry,
+                compute: (Entry) -> Statistics = { $0.statistics() }
+            ) -> Statistics {
+                if let hit = cachedStatistics(for: entry) {
+                    return hit
+                }
+                let computed = compute(entry)
+                lock.withLock {
+                    storage[entry] = computed
+                    ByteBoundedLRUPolicy.touch(entry, in: &order)
+                    ByteBoundedLRUPolicy.enforceBudget(
+                        storage: &storage,
+                        order: &order,
+                        protectedKeys: [entry],
+                        maxEntries: maxEntries,
+                        maxBytes: Int.max,
+                        byteCount: { _ in 0 }
+                    )
+                }
+                return computed
+            }
+
+            func removeAll() {
+                lock.withLock {
+                    storage.removeAll()
+                    order.removeAll()
+                }
+            }
         }
 
         func statistics() -> Statistics {
@@ -822,6 +875,7 @@ final class ArchiveReader {
             switch result {
             case .success(let document):
                 self.narration.stop()
+                Archive.Entry.StatisticsCache.shared.removeAll()
                 self.archive = document
                 self.currentURL = url
                 self.recentBackups = self.recentStore.record(url)
@@ -837,6 +891,7 @@ final class ArchiveReader {
 
     func close() {
         narration.stop()
+        Archive.Entry.StatisticsCache.shared.removeAll()
         request = UUID()
         worker?.cancel()
         worker = nil
