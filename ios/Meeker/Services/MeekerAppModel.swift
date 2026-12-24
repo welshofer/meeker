@@ -3,6 +3,7 @@ import Foundation
 import MeekerCore
 import Observation
 import UIKit
+import WebKit
 import WidgetKit
 
 /// Thread-safe one-shot box for a `UIBackgroundTaskIdentifier` so the UIKit
@@ -11196,6 +11197,10 @@ final class MeekerAppModel {
         try? fm.removeItem(at: fullAudioRootDirectoryURL())
         try? fm.removeItem(at: infographicImageDirectoryURL())
         try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent("meeker-exports", isDirectory: true))
+        WKWebsiteDataStore.default().removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: .distantPast
+        ) {}
     }
 
     func signOutGoogle(clearICloudSync: Bool = false) -> Bool {
