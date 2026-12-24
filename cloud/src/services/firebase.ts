@@ -20,7 +20,7 @@ import type {
 } from "../types";
 import { emitUserSyncEvent } from "./sync-events";
 import { indexedMemory, memoryTerms, rankMemory, sessionMemory } from "./memory-search";
-import { deriveSessionTitle, isSameItem, safeSeg } from "../utils/server-utils";
+import { createKeyedSingleflight, deriveSessionTitle, isSameItem, safeSeg } from "../utils/server-utils";
 
 export const MAX_DEVICES_PER_USER = 10;
 
@@ -1464,11 +1464,42 @@ export class FirestoreStore implements DataStore {
   readonly backend = "firestore" as const;
   readonly firestoreDb: FirebaseFirestore.Firestore;
   private readonly copyGcsObject: (bucketName: string, srcPath: string, dstPath: string) => Promise<void>;
+  private readonly saveGcsObject: (
+    bucketName: string,
+    gcsPath: string,
+    data: Buffer,
+    meta: { contentType: string; cacheControl: string },
+  ) => Promise<void>;
+  private readonly buildGcsStreamDescriptor: (
+    bucketName: string,
+    gcsPath: string,
+    assetId: string,
+    fileName: string,
+    mimeType: string,
+    byteSize: number,
+  ) => Promise<WhitePaperAssetStreamDescriptor>;
+  private readonly autoPromoteThresholdBytes: number;
+  private readonly autoPromoteSingleflight = createKeyedSingleflight<WhitePaperAssetStreamDescriptor | null>();
 
   constructor(
     private readonly db: FirebaseFirestore.Firestore,
     opts?: {
       copyGcsObject?: (bucketName: string, srcPath: string, dstPath: string) => Promise<void>;
+      saveGcsObject?: (
+        bucketName: string,
+        gcsPath: string,
+        data: Buffer,
+        meta: { contentType: string; cacheControl: string },
+      ) => Promise<void>;
+      buildGcsStreamDescriptor?: (
+        bucketName: string,
+        gcsPath: string,
+        assetId: string,
+        fileName: string,
+        mimeType: string,
+        byteSize: number,
+      ) => Promise<WhitePaperAssetStreamDescriptor>;
+      autoPromoteThresholdBytes?: number;
     },
   ) {
     this.firestoreDb = db;
@@ -1476,6 +1507,57 @@ export class FirestoreStore implements DataStore {
       const bucket = admin.storage().bucket(bucketName);
       await bucket.file(srcPath).copy(bucket.file(dstPath));
     });
+    this.saveGcsObject = opts?.saveGcsObject ?? (async (bucketName, gcsPath, data, meta) => {
+      const file = admin.storage().bucket(bucketName).file(gcsPath);
+      await file.save(data, {
+        resumable: data.length > 5 * 1024 * 1024,
+        metadata: {
+          contentType: meta.contentType,
+          cacheControl: meta.cacheControl,
+        },
+      });
+    });
+    this.buildGcsStreamDescriptor = opts?.buildGcsStreamDescriptor ?? (async (bucketName, gcsPath, assetId, fileName, mimeType, initialByteSize) => {
+      const file = admin.storage().bucket(bucketName).file(gcsPath);
+      let byteSize = initialByteSize;
+      if (!Number.isFinite(byteSize) || byteSize <= 0) {
+        const [fmeta] = await file.getMetadata();
+        byteSize = Number(fmeta?.size || 0);
+      }
+      return {
+        assetId,
+        fileName,
+        mimeType,
+        byteSize,
+        storageBackend: "gcs",
+        createReadStream: (range?: { start?: number; end?: number }) => {
+          if (!range) return file.createReadStream();
+          const rangeOpts: { start?: number; end?: number } = {};
+          if (range.start !== undefined) rangeOpts.start = range.start;
+          if (range.end !== undefined) rangeOpts.end = range.end;
+          return file.createReadStream(rangeOpts);
+        },
+        getSignedUrl: async (urlOpts?: { expiresSeconds?: number; responseDisposition?: string }) => {
+          const ttlSec = Math.max(60, Math.min(3600, urlOpts?.expiresSeconds ?? 900));
+          const [url] = await file.getSignedUrl({
+            version: "v4",
+            action: "read",
+            expires: Date.now() + ttlSec * 1000,
+            responseType: mimeType,
+            ...(urlOpts?.responseDisposition ? { responseDisposition: urlOpts.responseDisposition } : {}),
+          });
+          return url;
+        },
+      };
+    });
+    this.autoPromoteThresholdBytes = opts?.autoPromoteThresholdBytes ?? 20 * 1024 * 1024;
+  }
+
+  private async deleteAssetChunks(assetDocRef: FirebaseFirestore.DocumentReference): Promise<void> {
+    const chunksSnap = await assetDocRef.collection("chunks").get().catch(() => null);
+    if (chunksSnap && !chunksSnap.empty) {
+      await this.deleteDocRefsInBatches(chunksSnap.docs.map(d => d.ref));
+    }
   }
 
   private userRef(userId: string) {
@@ -1800,13 +1882,9 @@ export class FirestoreStore implements DataStore {
         const objectName = assetId === "audio-full" ? assetId
           : `${assetId}-${blob.fileName.replace(/[^A-Za-z0-9._-]/g, "_")}`;
         const gcsPath = `users/${safeSeg(userId, "u")}/reports/${safeSeg(reportId, "wp")}/${objectName}`;
-        const file = admin.storage().bucket(bucketName).file(gcsPath);
-        await file.save(blob.data, {
-          resumable: blob.data.length > 5 * 1024 * 1024,
-          metadata: {
-            contentType: blob.mimeType,
-            cacheControl: assetId === "audio-full" ? "private, no-store" : "private, max-age=86400",
-          },
+        await this.saveGcsObject(bucketName, gcsPath, blob.data, {
+          contentType: blob.mimeType,
+          cacheControl: assetId === "audio-full" ? "private, no-store" : "private, max-age=86400",
         });
         await assetDocRef.set({
           assetId,
@@ -1818,6 +1896,8 @@ export class FirestoreStore implements DataStore {
           byteSize: blob.data.length,
           updatedAt: new Date().toISOString(),
         });
+        // Remove any previously orphaned chunks/ subcollection left by an earlier chunked Firestore write.
+        await this.deleteAssetChunks(assetDocRef).catch(() => {});
         return;
       } catch (err: any) {
         console.warn("[firebase] GCS upload fallback to chunked Firestore:", err?.message || err);
@@ -1839,6 +1919,7 @@ export class FirestoreStore implements DataStore {
         data: blob.data,
         updatedAt: new Date().toISOString(),
       });
+      await this.deleteAssetChunks(assetDocRef).catch(() => {});
       return;
     }
 
@@ -1951,89 +2032,102 @@ export class FirestoreStore implements DataStore {
     const meta = doc.data() as Record<string, any>;
 
     if (meta.storageBackend === "gcs" && meta.gcsBucket && meta.gcsPath) {
-      const file = admin.storage().bucket(String(meta.gcsBucket)).file(String(meta.gcsPath));
-      let byteSize = Number(meta.byteSize || 0);
-      if (!Number.isFinite(byteSize) || byteSize <= 0) {
-        const [fmeta] = await file.getMetadata();
-        byteSize = Number(fmeta?.size || 0);
-      }
       const fileName = String(meta.fileName || `${cleanAssetId}.bin`);
       const mimeType = String(meta.mimeType || "application/octet-stream");
-      return {
-        assetId: cleanAssetId,
+      return this.buildGcsStreamDescriptor(
+        String(meta.gcsBucket),
+        String(meta.gcsPath),
+        cleanAssetId,
         fileName,
         mimeType,
-        byteSize,
-        storageBackend: "gcs",
-        createReadStream: (range?: { start?: number; end?: number }) => {
-          if (!range) return file.createReadStream();
-          const opts: { start?: number; end?: number } = {};
-          if (range.start !== undefined) opts.start = range.start;
-          if (range.end !== undefined) opts.end = range.end;
-          return file.createReadStream(opts);
-        },
-        getSignedUrl: async (opts?: { expiresSeconds?: number; responseDisposition?: string }) => {
-          const ttlSec = Math.max(60, Math.min(3600, opts?.expiresSeconds ?? 900));
-          const [url] = await file.getSignedUrl({
-            version: "v4",
-            action: "read",
-            expires: Date.now() + ttlSec * 1000,
-            responseType: mimeType,
-            ...(opts?.responseDisposition ? { responseDisposition: opts.responseDisposition } : {}),
-          });
-          return url;
-        },
+        Number(meta.byteSize || 0),
+      );
+    }
+
+    // Fast path: inline Firestore asset already includes raw data — return directly with zero extra reads.
+    if (meta.storageBackend !== "firestore_chunked" && meta.data) {
+      const dataBuf = Buffer.isBuffer(meta.data) ? meta.data : Buffer.from(meta.data);
+      return {
+        assetId: cleanAssetId,
+        fileName: String(meta.fileName || `${cleanAssetId}.bin`),
+        mimeType: String(meta.mimeType || "application/octet-stream"),
+        byteSize: dataBuf.length,
+        storageBackend: "buffer",
+        data: dataBuf,
       };
     }
 
-    const blob = await this.getWhitePaperAssetBlob(userId, reportId, cleanAssetId);
-    if (!blob) return null;
-
-    // Auto-promote legacy large (>20 MiB) chunked Firestore blobs into GCS on first access when
-    // RESEARCH_STORAGE_BUCKET is configured so they immediately benefit from direct GCS Signed URLs
-    // and never trip Cloud Run's 32 MiB HTTP/1.1 non-chunked response limit.
     const bucketName = (process.env.RESEARCH_STORAGE_BUCKET || "").trim();
-    if (bucketName && blob.data.length > 20 * 1024 * 1024) {
-      try {
-        await this.saveWhitePaperAssetBlob(userId, reportId, blob);
-        const promotedDoc = await assetDocRef.get();
-        const promotedMeta = promotedDoc.data() as Record<string, any> | undefined;
-        if (promotedMeta?.storageBackend === "gcs" && promotedMeta.gcsBucket && promotedMeta.gcsPath) {
-          const file = admin.storage().bucket(String(promotedMeta.gcsBucket)).file(String(promotedMeta.gcsPath));
-          return {
-            assetId: cleanAssetId,
-            fileName: blob.fileName,
-            mimeType: blob.mimeType,
-            byteSize: blob.data.length,
-            storageBackend: "gcs",
-            createReadStream: (range?: { start?: number; end?: number }) =>
-              range ? file.createReadStream(range) : file.createReadStream(),
-            getSignedUrl: async (opts?: { expiresSeconds?: number; responseDisposition?: string }) => {
-              const ttlSec = Math.max(60, Math.min(3600, opts?.expiresSeconds ?? 900));
-              const [url] = await file.getSignedUrl({
-                version: "v4",
-                action: "read",
-                expires: Date.now() + ttlSec * 1000,
-                responseType: blob.mimeType,
-                ...(opts?.responseDisposition ? { responseDisposition: opts.responseDisposition } : {}),
-              });
-              return url;
-            },
-          };
-        }
-      } catch (err: any) {
-        console.warn("[firebase] Auto-promote large blob to GCS failed; falling back to buffer:", err?.message || err);
-      }
+    const declaredBytes = Number(meta.byteSize || 0);
+    const maybeAutoPromote = Boolean(
+      bucketName &&
+      (declaredBytes > this.autoPromoteThresholdBytes || meta.storageBackend === "firestore_chunked"),
+    );
+
+    if (!maybeAutoPromote) {
+      const blob = await this.getWhitePaperAssetBlob(userId, reportId, cleanAssetId);
+      if (!blob) return null;
+      return {
+        assetId: blob.assetId,
+        fileName: blob.fileName,
+        mimeType: blob.mimeType,
+        byteSize: blob.data.length,
+        storageBackend: "buffer",
+        data: blob.data,
+      };
     }
 
-    return {
-      assetId: blob.assetId,
-      fileName: blob.fileName,
-      mimeType: blob.mimeType,
-      byteSize: blob.data.length,
-      storageBackend: "buffer",
-      data: blob.data,
-    };
+    return this.autoPromoteSingleflight(assetDocRef.path, async () => {
+      // Re-check metadata inside singleflight so waiting callers use GCS immediately once promotion finishes.
+      const freshDoc = await assetDocRef.get();
+      if (!freshDoc.exists) return null;
+      const freshMeta = freshDoc.data() as Record<string, any>;
+      if (freshMeta.storageBackend === "gcs" && freshMeta.gcsBucket && freshMeta.gcsPath) {
+        return this.buildGcsStreamDescriptor(
+          String(freshMeta.gcsBucket),
+          String(freshMeta.gcsPath),
+          cleanAssetId,
+          String(freshMeta.fileName || `${cleanAssetId}.bin`),
+          String(freshMeta.mimeType || "application/octet-stream"),
+          Number(freshMeta.byteSize || 0),
+        );
+      }
+
+      const blob = await this.getWhitePaperAssetBlob(userId, reportId, cleanAssetId);
+      if (!blob) return null;
+
+      // Auto-promote legacy large chunked Firestore blobs into GCS on first access when
+      // RESEARCH_STORAGE_BUCKET is configured so they immediately benefit from direct GCS Signed URLs
+      // and never trip Cloud Run's 32 MiB HTTP/1.1 non-chunked response limit.
+      if (bucketName && blob.data.length > this.autoPromoteThresholdBytes) {
+        try {
+          await this.saveWhitePaperAssetBlob(userId, reportId, blob);
+          const promotedDoc = await assetDocRef.get();
+          const promotedMeta = promotedDoc.data() as Record<string, any> | undefined;
+          if (promotedMeta?.storageBackend === "gcs" && promotedMeta.gcsBucket && promotedMeta.gcsPath) {
+            return this.buildGcsStreamDescriptor(
+              String(promotedMeta.gcsBucket),
+              String(promotedMeta.gcsPath),
+              cleanAssetId,
+              blob.fileName,
+              blob.mimeType,
+              blob.data.length,
+            );
+          }
+        } catch (err: any) {
+          console.warn("[firebase] Auto-promote large blob to GCS failed; falling back to buffer:", err?.message || err);
+        }
+      }
+
+      return {
+        assetId: blob.assetId,
+        fileName: blob.fileName,
+        mimeType: blob.mimeType,
+        byteSize: blob.data.length,
+        storageBackend: "buffer",
+        data: blob.data,
+      };
+    });
   }
 
   async deleteWhitePaperAssetBlob(userId: string, reportId: string, assetId: string): Promise<void> {
@@ -4279,6 +4373,69 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
         assert.equal(docs.has(`briefing_schedules/${briefingScheduleDocId("u_devcap", "dev_cap_00")}`), false, "Evicted oldest device must be removed from briefing_schedules");
         assert.equal(docs.has(`briefing_schedules/${briefingScheduleDocId("u_devcap", "dev_cap_01")}`), false, "Evicted second-oldest device must be removed from briefing_schedules");
         assert.equal(docs.has(`briefing_schedules/${briefingScheduleDocId("u_devcap", "dev_cap_11")}`), true, "Newest device must remain in briefing_schedules");
+
+        // REL-4: Orphaned chunks/ cleanup on inline & GCS overwrite + singleflight auto-promote preventing thundering-herd OOM
+        const prevBucket = process.env.RESEARCH_STORAGE_BUCKET;
+        try {
+          let gcsSaves = 0;
+          const rel4Store = new FirestoreStore(mockDb as unknown as FirebaseFirestore.Firestore, {
+            saveGcsObject: async () => {
+              gcsSaves++;
+              await new Promise(r => setTimeout(r, 20));
+            },
+            buildGcsStreamDescriptor: async (_bucket, _path, assetId, fileName, mimeType, byteSize) => ({
+              assetId,
+              fileName,
+              mimeType,
+              byteSize,
+              storageBackend: "gcs",
+              createReadStream: () => { throw new Error("not used in self-check"); },
+              getSignedUrl: async () => `https://storage.googleapis.com/signed/${assetId}`,
+            }),
+            autoPromoteThresholdBytes: 400_000,
+          });
+
+          // 1. Write chunked asset (>350KB) without GCS bucket, then overwrite with small inline blob -> chunks/ must be deleted
+          delete process.env.RESEARCH_STORAGE_BUCKET;
+          await rel4Store.saveWhitePaperAssetBlob("u_rel4", "wp_rel4", {
+            assetId: "audio-inline-test",
+            fileName: "audio.m4a",
+            mimeType: "audio/mp4",
+            data: Buffer.alloc(450_000, 0x41),
+          });
+          assert.equal(docs.has("users/u_rel4/researchReports/wp_rel4/assets/audio-inline-test/chunks/0000"), true);
+          assert.equal(docs.has("users/u_rel4/researchReports/wp_rel4/assets/audio-inline-test/chunks/0001"), true);
+          await rel4Store.saveWhitePaperAssetBlob("u_rel4", "wp_rel4", {
+            assetId: "audio-inline-test",
+            fileName: "audio.m4a",
+            mimeType: "audio/mp4",
+            data: Buffer.from("tiny-inline"),
+          });
+          assert.equal(docs.has("users/u_rel4/researchReports/wp_rel4/assets/audio-inline-test/chunks/0000"), false, "Overwriting chunked asset with inline blob must delete orphaned chunks/");
+          assert.equal(docs.has("users/u_rel4/researchReports/wp_rel4/assets/audio-inline-test/chunks/0001"), false);
+
+          // 2. Write chunked asset (>400KB threshold), enable GCS bucket, fire 5 concurrent openWhitePaperAssetStream -> single GCS promote + chunks/ cleaned up
+          await rel4Store.saveWhitePaperAssetBlob("u_rel4", "wp_rel4", {
+            assetId: "audio-promote-test",
+            fileName: "audio.m4a",
+            mimeType: "audio/mp4",
+            data: Buffer.alloc(460_000, 0x42),
+          });
+          assert.equal(docs.has("users/u_rel4/researchReports/wp_rel4/assets/audio-promote-test/chunks/0000"), true);
+          process.env.RESEARCH_STORAGE_BUCKET = "meeker-test-bucket";
+          const promotedStreams = await Promise.all(
+            Array.from({ length: 5 }, () => rel4Store.openWhitePaperAssetStream("u_rel4", "wp_rel4", "audio-promote-test")),
+          );
+          assert.equal(gcsSaves, 1, "5 concurrent stream opens must coalesce into exactly 1 GCS auto-promote");
+          for (const desc of promotedStreams) {
+            assert.equal(desc?.storageBackend, "gcs");
+          }
+          assert.equal(docs.has("users/u_rel4/researchReports/wp_rel4/assets/audio-promote-test/chunks/0000"), false, "GCS promotion must delete orphaned chunks/");
+          assert.equal(docs.has("users/u_rel4/researchReports/wp_rel4/assets/audio-promote-test/chunks/0001"), false);
+        } finally {
+          if (prevBucket === undefined) delete process.env.RESEARCH_STORAGE_BUCKET;
+          else process.env.RESEARCH_STORAGE_BUCKET = prevBucket;
+        }
       }
     }
 
