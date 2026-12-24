@@ -519,6 +519,8 @@ export function styleArtDirection(style: ReportStyle): string {
       return `Modern systems engineering whitepaper aesthetic: cobalt blue (#1D4ED8) focal accent, crisp technical linework, high-precision blueprint clarity. ${subtractiveCore}`;
     case "minimalist":
       return `Swiss modernist gallery aesthetic: stark charcoal (#111111) with one restrained cobalt or vermilion focal accent, disciplined whitespace, geometric balance. ${subtractiveCore}`;
+    case "tufte":
+      return `Authentic Edward Tufte archival Graphics Press aesthetic: crisp charcoal ink (#111111), muted warm stone grays (#555555) for context and hairline annotations, and restrained vermilion-crimson (#A62C2B) plus muted slate-blue (#355C7D) strictly for focal data series; classical serif direct labeling right beside plotted marks, zero legend boxes, zero chart boxes, zero grid clutter, zero decorative icons, zero drop shadows, zero figure numbers. ${subtractiveCore}`;
     case "editorial":
     default:
       return `High-end editorial magazine aesthetic (The Economist / Financial Times Weekend): charcoal ink, burnished amber (#B45309) focal accent, clean editorial restraint and crisp studio lighting. ${subtractiveCore}`;
@@ -1148,6 +1150,7 @@ async function authorWhitePaper(
   deepResearchSeed?: string,
   editorialVoice: EditorialVoice = "briefer",
   instructions?: string,
+  style?: ReportStyle,
 ): Promise<AuthoredDraft> {
   const dateCtx = getCurrentDateContext();
   const voice = EDITORIAL_VOICES[normalizeEditorialVoice(editorialVoice)];
@@ -1241,7 +1244,9 @@ REQUIREMENTS FOR "markdown":
    - {{FIGURE:fig-2}}
    - {{FIGURE:fig-3}}
    - {{FIGURE:fig-4}}
-   Reference each figure accurately in surrounding prose (e.g., "As illustrated in Figure 1, ...") and ensure every entry in "figureSlots" matches what the prose says that figure depicts!
+   ${style === "tufte"
+     ? "NEVER refer to visuals by figure number (NEVER write \"Figure 1\", \"as shown in Figure 3\", or \"Table 1\") — place each {{FIGURE:fig-N}} anchor directly adjacent to the paragraph discussing its subject and refer directly to the data itself, while ensuring every entry in \"figureSlots\" matches what the surrounding prose depicts!"
+     : "Reference each figure accurately in surrounding prose (e.g., \"As illustrated in Figure 1, ...\") and ensure every entry in \"figureSlots\" matches what the prose says that figure depicts!"}
 6. End with a concrete, numbered Strategic Roadmap / Actionable Playbook section (avoid mixing nested unordered bullets inside top-level numbered steps; use crisp bold lead-ins per numbered item). Do NOT include a References section in markdown (it is appended automatically from the verified catalog).`;
 
   const tryAuthor = async (model: string) => {
@@ -2592,15 +2597,20 @@ export async function materializeVisualAsset(
   }
 }
 
-export function injectFiguresIntoMarkdown(markdown: string, assets: WhitePaperAsset[]): string {
+export function injectFiguresIntoMarkdown(
+  markdown: string,
+  assets: WhitePaperAsset[],
+  style?: ReportStyle,
+): string {
   let out = markdown.trim();
+  const omitFigureNumbers = style === "tufte";
   const figureAssets = assets.filter(a => a.kind !== "cover");
   const unplaced: WhitePaperAsset[] = [];
 
   for (const fig of figureAssets) {
-    const label = fig.figureNumber ? `Figure ${fig.figureNumber}: ${fig.title}` : fig.title;
+    const label = !omitFigureNumbers && fig.figureNumber ? `Figure ${fig.figureNumber}: ${fig.title}` : fig.title;
     const cleanCap = cleanFigureCaption(fig.caption, fig.sourceNote) || fig.title;
-    const captionLine = fig.figureNumber
+    const captionLine = !omitFigureNumbers && fig.figureNumber
       ? `*Figure ${fig.figureNumber}: ${cleanCap}*`
       : `*${cleanCap}*`;
     const block = `\n\n![${label}](assets/${fig.fileName})\n${captionLine}\n\n`;
@@ -2617,8 +2627,8 @@ export function injectFiguresIntoMarkdown(markdown: string, assets: WhitePaperAs
 
   if (unplaced.length > 0) {
     const appendix = unplaced.map(fig => {
-      const label = fig.figureNumber ? `Figure ${fig.figureNumber}: ${fig.title}` : fig.title;
-      const cap = fig.figureNumber ? `*Figure ${fig.figureNumber}: ${fig.caption}*` : `*${fig.caption}*`;
+      const label = !omitFigureNumbers && fig.figureNumber ? `Figure ${fig.figureNumber}: ${fig.title}` : fig.title;
+      const cap = !omitFigureNumbers && fig.figureNumber ? `*Figure ${fig.figureNumber}: ${fig.caption}*` : `*${fig.caption}*`;
       return `![${label}](assets/${fig.fileName})\n${cap}`;
     }).join("\n\n");
     out = `${out}\n\n## Visual Exhibits\n\n${appendix}`;
@@ -2910,6 +2920,7 @@ async function runWhitePaperPipeline(opts: {
       deepResearch?.markdown,
       editorialVoice,
       instructions,
+      style,
     );
     if (await isAborted()) return;
 
@@ -2978,7 +2989,7 @@ async function runWhitePaperPipeline(opts: {
 
     // 6. Final Assembly & Sync back to ActionItem
     if (!(await checkpoint("packaging", "Assembling white paper, citations & asset bundle...", 96))) return;
-    const finalMarkdown = injectFiguresIntoMarkdown(draft.markdown, assets);
+    const finalMarkdown = injectFiguresIntoMarkdown(draft.markdown, assets, style);
     const wordCount = countWords(finalMarkdown);
     const estimatedReadMinutes = Math.max(1, Math.ceil(wordCount / 220));
     const figureCount = assets.filter(a => a.kind !== "cover").length;
@@ -3680,6 +3691,8 @@ function styleAuthoringGuidance(style: ReportStyle): string {
       return "Principal Systems Engineering White Paper: concrete architectural mechanics, quantitative performance/latency/cost benchmarks, failure modes and operational trade-offs, and an actionable implementation blueprint.";
     case "minimalist":
       return "Swiss Modernist Executive Monograph: high-density signal-only clarity, crisp short paragraphs, scannable comparative tables, and zero throat-clearing or filler.";
+    case "tufte":
+      return "Edward Tufte Evidence Monograph (Graphics Press / Beautiful Evidence): high information density with micro/macro analytical clarity, radical spatial proximity (NEVER write 'Figure 1', 'Table 2', or 'see below' — discuss each adjacent visual directly where it sits), crisp comparative tables with exact tabular numbers and units, inline cited evidence [n] ready for right-margin sidenotes, and zero fluff, sloganizing, or decorative filler.";
     case "editorial":
     default:
       return "Flagship Editorial Magazine Feature (The Economist / Financial Times Weekend): compelling analytical narrative arc, authoritative thesis-driven prose, provocative pull-quote blockquotes, sharp comparative tables, and unmistakable strategic stakes.";
@@ -3815,7 +3828,10 @@ export async function generateWhitePaperVariantForReport(opts: {
   const prefs = await store.getPreferences(userId).catch(() => null);
   const explicitTheme = getVisualThemeById(opts.visualThemeId);
   const style = normalizeReportStyle(opts.style || explicitTheme?.baseStyle || report.style || prefs?.reportStyle);
-  const theme = resolveVisualTheme(opts.visualThemeId, style);
+  const theme =
+    style === "tufte" && explicitTheme && explicitTheme.baseStyle !== "tufte"
+      ? resolveVisualTheme("tufte_evidence", "tufte")
+      : resolveVisualTheme(opts.visualThemeId, style);
   const editorialVoice = normalizeEditorialVoice(opts.editorialVoice || report.editorialVoice || prefs?.editorialVoice);
   const lengthPreset = normalizeLengthPreset(opts.lengthPreset);
   const cleanInstructions = (opts.instructions || "").trim().slice(0, 1500);
@@ -3878,11 +3894,12 @@ export async function generateWhitePaperVariantForReport(opts: {
   // 3. Snapshot legacy wpv_primary BEFORE overwriting anything so prior White Paper text is never lost
   const preservedVariants = await snapshotLegacyPrimaryVariantIfNeeded(store, userId, report);
 
-  // 4. Persist immediate queued status and return non-blocking response
+  // 4. Persist immediate queued status and return non-blocking response (re-read latest to avoid clobbering concurrent studio updates)
+  const latestForQueue = (await store.getWhitePaperReport(userId, reportId)) || report;
   const lengthLabel = lengthPreset === "brief" ? "Executive Brief" : "Comprehensive Edition";
   const now = new Date().toISOString();
   const queued = await store.upsertWhitePaperReport({
-    ...report,
+    ...latestForQueue,
     ...(preservedVariants.length > 0 ? { whitePaperVariants: preservedVariants } : {}),
     whitePaperVariantStatus: "queued",
     whitePaperVariantProgress: 8,

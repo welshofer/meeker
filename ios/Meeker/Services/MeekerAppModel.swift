@@ -738,6 +738,16 @@ final class MeekerAppModel {
         return result
     }
 
+    private func fetchSyncSlice<T: Sendable>(_ op: () async throws -> T) async -> (value: T?, unauthorized: Bool) {
+        do {
+            return (try await op(), false)
+        } catch let apiErr as MeekerAPIError where apiErr.isUnauthorized {
+            return (nil, true)
+        } catch {
+            return (nil, false)
+        }
+    }
+
     private func isClientDropError(_ error: Error) -> Bool {
         guard let apiErr = error as? MeekerAPIError else { return false }
         if case .httpError(let code, _) = apiErr {
@@ -1751,16 +1761,37 @@ final class MeekerAppModel {
                 actionsResult = nil
             }
             guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
-            async let remoteSessionsTask = try? api.fetchSessions(limit: 100)
-            async let remoteStatsTask = try? api.fetchMemoryStats()
-            async let remoteReportsTask = try? api.fetchWhitePaperReports(limit: 50)
-            async let remotePrefsTask = try? api.fetchPreferences()
-            let (remoteSessions, remoteStats, remoteReports, remotePrefs) = await (
+            async let remoteSessionsTask = fetchSyncSlice { try await self.api.fetchSessions(limit: 100) }
+            async let remoteStatsTask = fetchSyncSlice { try await self.api.fetchMemoryStats() }
+            async let remoteReportsTask = fetchSyncSlice { try await self.api.fetchWhitePaperReports(limit: 50) }
+            async let remotePrefsTask = fetchSyncSlice { try await self.api.fetchPreferences() }
+            var (sessionsRes, statsRes, reportsRes, prefsRes) = await (
                 remoteSessionsTask,
                 remoteStatsTask,
                 remoteReportsTask,
                 remotePrefsTask
             )
+            if sessionsRes.unauthorized || statsRes.unauthorized || reportsRes.unauthorized || prefsRes.unauthorized {
+                guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
+                await ensureFirebaseAuthSession(forceRefresh: true)
+                guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
+                if sessionsRes.unauthorized {
+                    sessionsRes = await fetchSyncSlice { try await self.api.fetchSessions(limit: 100) }
+                }
+                if statsRes.unauthorized {
+                    statsRes = await fetchSyncSlice { try await self.api.fetchMemoryStats() }
+                }
+                if reportsRes.unauthorized {
+                    reportsRes = await fetchSyncSlice { try await self.api.fetchWhitePaperReports(limit: 50) }
+                }
+                if prefsRes.unauthorized {
+                    prefsRes = await fetchSyncSlice { try await self.api.fetchPreferences() }
+                }
+            }
+            let remoteSessions = sessionsRes.value
+            let remoteStats = statsRes.value
+            let remoteReports = reportsRes.value
+            let remotePrefs = prefsRes.value
 
             guard accountSession.accepts(syncRequest, in: cloudSettings) else { return }
             if userMutationRevision != preFetchUserRevision {
@@ -8548,7 +8579,9 @@ final class MeekerAppModel {
             }
         }
 
-        // Cold-boot fallback from ActionItem metadata only for artifact kinds not yet hydrated in whitePaperReports.
+        // Cold-boot fallback from ActionItem metadata only for artifact kinds whose backing report
+        // is not yet hydrated in whitePaperReports. Uses `item.createdAt` so cold-boot placeholders
+        // never outrank freshly completed variants from hydrated reports.
         let primaryId = reportIds.first ?? "wp_\(item.id)"
         let primaryReportHydrated = whitePaperReports.index(forKey: primaryId) != nil
         if !presentKinds.contains(.whitePaper)
@@ -8568,7 +8601,7 @@ final class MeekerAppModel {
                 title: item.title,
                 subtitle: PeerArtifactKind.whitePaper.displayName,
                 badge: badge,
-                createdAt: item.updatedAt
+                createdAt: item.createdAt
             )
             if seenIds.insert(descriptor.id).inserted {
                 collected.append(descriptor)
@@ -8576,43 +8609,47 @@ final class MeekerAppModel {
         }
         if !presentKinds.contains(.video) && item.hasCompletedVideo {
             let vidReportId = item.whitePaperId ?? Self.briefVideoReportId(for: item.id)
-            let badge = item.formattedVideoDuration ?? item.videoMode?.shortName ?? PeerArtifactKind.video.shortLabel
-            let descriptor = UnifiedArtifactDescriptor(
-                id: UnifiedArtifactDescriptor.makeId(reportId: vidReportId, kind: .video, variantId: "video-main"),
-                reportId: vidReportId,
-                actionItemId: item.id,
-                projectTitle: item.title,
-                kind: .video,
-                variantId: "video-main",
-                title: item.title,
-                subtitle: item.videoMode?.displayName ?? PeerArtifactKind.video.displayName,
-                badge: badge,
-                externalURL: item.videoDriveUrl,
-                createdAt: item.updatedAt
-            )
-            if seenIds.insert(descriptor.id).inserted {
-                collected.append(descriptor)
+            if whitePaperReports.index(forKey: vidReportId) == nil {
+                let badge = item.formattedVideoDuration ?? item.videoMode?.shortName ?? PeerArtifactKind.video.shortLabel
+                let descriptor = UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: vidReportId, kind: .video, variantId: "video-main"),
+                    reportId: vidReportId,
+                    actionItemId: item.id,
+                    projectTitle: item.title,
+                    kind: .video,
+                    variantId: "video-main",
+                    title: item.title,
+                    subtitle: item.videoMode?.displayName ?? PeerArtifactKind.video.displayName,
+                    badge: badge,
+                    externalURL: item.videoDriveUrl,
+                    createdAt: item.createdAt
+                )
+                if seenIds.insert(descriptor.id).inserted {
+                    collected.append(descriptor)
+                }
             }
         }
         if !presentKinds.contains(.parallaxStory) && item.hasCompletedParallaxStory {
             let storyReportId = item.whitePaperId ?? Self.briefVideoReportId(for: item.id)
-            let descriptor = UnifiedArtifactDescriptor(
-                id: UnifiedArtifactDescriptor.makeId(reportId: storyReportId, kind: .parallaxStory, variantId: "story-main"),
-                reportId: storyReportId,
-                actionItemId: item.id,
-                projectTitle: item.title,
-                kind: .parallaxStory,
-                variantId: "story-main",
-                title: item.title,
-                subtitle: PeerArtifactKind.parallaxStory.displayName,
-                badge: "2.5D",
-                createdAt: item.updatedAt
-            )
-            if seenIds.insert(descriptor.id).inserted {
-                collected.append(descriptor)
+            if whitePaperReports.index(forKey: storyReportId) == nil {
+                let descriptor = UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: storyReportId, kind: .parallaxStory, variantId: "story-main"),
+                    reportId: storyReportId,
+                    actionItemId: item.id,
+                    projectTitle: item.title,
+                    kind: .parallaxStory,
+                    variantId: "story-main",
+                    title: item.title,
+                    subtitle: PeerArtifactKind.parallaxStory.displayName,
+                    badge: "2.5D",
+                    createdAt: item.createdAt
+                )
+                if seenIds.insert(descriptor.id).inserted {
+                    collected.append(descriptor)
+                }
             }
         }
-        if !presentKinds.contains(.audio) && item.hasCompletedFullAudio {
+        if !presentKinds.contains(.audio) && !primaryReportHydrated && item.hasCompletedFullAudio {
             let format = item.fullAudioFormat ?? .audiobook
             let badge = item.formattedFullAudioDuration ?? format.shortName
             let descriptor = UnifiedArtifactDescriptor(
@@ -8625,7 +8662,7 @@ final class MeekerAppModel {
                 title: item.title,
                 subtitle: format.displayName,
                 badge: badge,
-                createdAt: item.updatedAt
+                createdAt: item.createdAt
             )
             if seenIds.insert(descriptor.id).inserted {
                 collected.append(descriptor)
@@ -8633,47 +8670,51 @@ final class MeekerAppModel {
         }
         if !presentKinds.contains(.infographic) && item.hasCompletedInfographic {
             let infoReportId = item.whitePaperId ?? Self.briefInfographicReportId(for: item.id)
-            let orient = item.infographicOrientation ?? item.requestedInfographicOrientation ?? .portrait
-            let descriptor = UnifiedArtifactDescriptor(
-                id: UnifiedArtifactDescriptor.makeId(reportId: infoReportId, kind: .infographic, variantId: "info-main"),
-                reportId: infoReportId,
-                actionItemId: item.id,
-                projectTitle: item.title,
-                kind: .infographic,
-                variantId: "info-main",
-                title: item.title,
-                subtitle: orient.displayName,
-                badge: orient.shortName,
-                externalURL: item.infographicDriveUrl,
-                createdAt: item.updatedAt
-            )
-            if seenIds.insert(descriptor.id).inserted {
-                collected.append(descriptor)
+            if whitePaperReports.index(forKey: infoReportId) == nil {
+                let orient = item.infographicOrientation ?? item.requestedInfographicOrientation ?? .portrait
+                let descriptor = UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: infoReportId, kind: .infographic, variantId: "info-main"),
+                    reportId: infoReportId,
+                    actionItemId: item.id,
+                    projectTitle: item.title,
+                    kind: .infographic,
+                    variantId: "info-main",
+                    title: item.title,
+                    subtitle: orient.displayName,
+                    badge: orient.shortName,
+                    externalURL: item.infographicDriveUrl,
+                    createdAt: item.createdAt
+                )
+                if seenIds.insert(descriptor.id).inserted {
+                    collected.append(descriptor)
+                }
             }
         }
         if !presentKinds.contains(.slides) && item.hasCompletedGoogleSlides,
            let slidesUrl = item.googleSlidesUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
            !slidesUrl.isEmpty {
             let slidesReportId = item.whitePaperId ?? Self.briefSlidesReportId(for: item.id)
-            let badge = item.googleSlidesCount.map { "\($0) sl" } ?? PeerArtifactKind.slides.shortLabel
-            let descriptor = UnifiedArtifactDescriptor(
-                id: UnifiedArtifactDescriptor.makeId(reportId: slidesReportId, kind: .slides, variantId: "slides-main"),
-                reportId: slidesReportId,
-                actionItemId: item.id,
-                projectTitle: item.title,
-                kind: .slides,
-                variantId: "slides-main",
-                title: item.title,
-                subtitle: "Google Slides",
-                badge: badge,
-                externalURL: slidesUrl,
-                createdAt: item.updatedAt
-            )
-            if seenIds.insert(descriptor.id).inserted {
-                collected.append(descriptor)
+            if whitePaperReports.index(forKey: slidesReportId) == nil {
+                let badge = item.googleSlidesCount.map { "\($0) sl" } ?? PeerArtifactKind.slides.shortLabel
+                let descriptor = UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: slidesReportId, kind: .slides, variantId: "slides-main"),
+                    reportId: slidesReportId,
+                    actionItemId: item.id,
+                    projectTitle: item.title,
+                    kind: .slides,
+                    variantId: "slides-main",
+                    title: item.title,
+                    subtitle: "Google Slides",
+                    badge: badge,
+                    externalURL: slidesUrl,
+                    createdAt: item.createdAt
+                )
+                if seenIds.insert(descriptor.id).inserted {
+                    collected.append(descriptor)
+                }
             }
         }
-        if !presentKinds.contains(.googleDoc),
+        if !presentKinds.contains(.googleDoc) && !primaryReportHydrated,
            let docUrl = item.googleDocUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
            !docUrl.isEmpty {
             let descriptor = UnifiedArtifactDescriptor(
@@ -8687,7 +8728,7 @@ final class MeekerAppModel {
                 subtitle: "Google Docs",
                 badge: PeerArtifactKind.googleDoc.shortLabel,
                 externalURL: docUrl,
-                createdAt: item.updatedAt
+                createdAt: item.createdAt
             )
             if seenIds.insert(descriptor.id).inserted {
                 collected.append(descriptor)
@@ -8697,22 +8738,24 @@ final class MeekerAppModel {
            let sheetUrl = item.googleSheetUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
            !sheetUrl.isEmpty {
             let sheetReportId = item.whitePaperId ?? Self.briefSheetReportId(for: item.id)
-            let badge = item.googleSheetTabCount.map { $0 == 1 ? "1 tab" : "\($0) tabs" } ?? PeerArtifactKind.googleSheet.shortLabel
-            let descriptor = UnifiedArtifactDescriptor(
-                id: UnifiedArtifactDescriptor.makeId(reportId: sheetReportId, kind: .googleSheet, variantId: "sheet-main"),
-                reportId: sheetReportId,
-                actionItemId: item.id,
-                projectTitle: item.title,
-                kind: .googleSheet,
-                variantId: "sheet-main",
-                title: item.title,
-                subtitle: "Google Sheets",
-                badge: badge,
-                externalURL: sheetUrl,
-                createdAt: item.updatedAt
-            )
-            if seenIds.insert(descriptor.id).inserted {
-                collected.append(descriptor)
+            if whitePaperReports.index(forKey: sheetReportId) == nil {
+                let badge = item.googleSheetTabCount.map { $0 == 1 ? "1 tab" : "\($0) tabs" } ?? PeerArtifactKind.googleSheet.shortLabel
+                let descriptor = UnifiedArtifactDescriptor(
+                    id: UnifiedArtifactDescriptor.makeId(reportId: sheetReportId, kind: .googleSheet, variantId: "sheet-main"),
+                    reportId: sheetReportId,
+                    actionItemId: item.id,
+                    projectTitle: item.title,
+                    kind: .googleSheet,
+                    variantId: "sheet-main",
+                    title: item.title,
+                    subtitle: "Google Sheets",
+                    badge: badge,
+                    externalURL: sheetUrl,
+                    createdAt: item.createdAt
+                )
+                if seenIds.insert(descriptor.id).inserted {
+                    collected.append(descriptor)
+                }
             }
         }
 

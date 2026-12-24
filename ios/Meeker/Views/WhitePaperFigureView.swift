@@ -206,6 +206,7 @@ struct WhitePaperFigureView: View {
     let asset: WhitePaperAsset
     let payload: WhitePaperAssetPayload?
     var captionOverride: String? = nil
+    var omitFigureNumber: Bool = false
     var isLoading: Bool = false
     var onTap: (() -> Void)? = nil
 
@@ -214,7 +215,7 @@ struct WhitePaperFigureView: View {
     @State private var decodeFailed = false
 
     private var figureTag: String {
-        if let num = asset.figureNumber {
+        if !omitFigureNumber, let num = asset.figureNumber {
             return "FIGURE \(num) · \(asset.kind.displayName.uppercased())"
         }
         return asset.kind.displayName.uppercased()

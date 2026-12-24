@@ -1332,7 +1332,7 @@ api.post("/search", aiRateLimit, asyncHandler(async (req, res) => {
 // ---- Publication White Paper Studio (Deep Research + Nano Banana Visuals + Exact SVG Charts) ----
 
 const StartWhitePaperSchema = z.object({
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   editorialVoice: z.enum(["briefer", "operator", "analyst", "scholar", "narrator"]).optional(),
   query: z.string().min(1).max(MAX_QUERY_CHARS).optional(),
   instructions: z.string().max(10_000).optional(),
@@ -1738,7 +1738,7 @@ api.get("/research/reports/:reportId/bundle.zip", asyncHandler(async (req, res) 
 }));
 
 const ExportGoogleDocSchema = z.object({
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   accessToken: z.string().min(10).optional(),
 });
@@ -1801,7 +1801,7 @@ const FallbackWhitePaperSchema = z.object({
     uri: z.string().max(1_000),
     title: z.string().max(400),
   })).max(60).optional(),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   wordCount: z.number().int().min(1).max(200_000).optional(),
   estimatedReadMinutes: z.number().int().min(1).max(600).optional(),
 });
@@ -1824,7 +1824,7 @@ const FullAudioSchema = z.object({
 });
 
 const GoogleSlidesSchema = z.object({
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   createNewVariant: z.boolean().optional(),
   deckMode: z.enum(["executive", "strategy", "keynote", "technical"]).optional(),
@@ -1881,7 +1881,7 @@ api.post("/research/reports/:reportId/google-slides", aiRateLimit, asyncHandler(
 
 const RefineSlidesSchema = z.object({
   instructions: z.string().min(3).max(1500),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   createNewVariant: z.boolean().optional(),
   deckMode: z.enum(["executive", "strategy", "keynote", "technical"]).optional(),
@@ -1955,7 +1955,7 @@ api.post("/research/reports/:reportId/google-slides/critique", aiRateLimit, asyn
 
 const InfographicJobSchema = z.object({
   orientation: z.enum(["portrait", "landscape"]).optional(),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   createNewVariant: z.boolean().optional(),
   instructions: z.string().max(1500).optional(),
@@ -1967,7 +1967,7 @@ const InfographicJobSchema = z.object({
 const StandaloneInfographicSchema = z.object({
   query: z.string().min(2).max(MAX_QUERY_CHARS),
   orientation: z.enum(["portrait", "landscape"]).optional(),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   actionItemId: z.string().max(120).optional(),
   instructions: z.string().max(1500).optional(),
@@ -1977,7 +1977,7 @@ const StandaloneInfographicSchema = z.object({
 const RefineInfographicSchema = z.object({
   instructions: z.string().min(3).max(1500),
   orientation: z.enum(["portrait", "landscape"]).optional(),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   sourceVariantId: z.string().max(64).optional(),
   createNewVariant: z.boolean().optional(),
@@ -2169,7 +2169,7 @@ const VideoJobSchema = z.object({
   aspectRatio: z.enum(["landscape", "portrait"]).optional(),
   narrationFormat: z.enum(["two_host", "narrator"]).optional(),
   burnCaptions: z.boolean().optional(),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   createNewVariant: z.boolean().optional(),
   instructions: z.string().max(1500).optional(),
@@ -2184,7 +2184,7 @@ const StandaloneVideoSchema = z.object({
   aspectRatio: z.enum(["landscape", "portrait"]).optional(),
   narrationFormat: z.enum(["two_host", "narrator"]).optional(),
   burnCaptions: z.boolean().optional(),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   actionItemId: z.string().max(120).optional(),
   instructions: z.string().max(1500).optional(),
@@ -2396,7 +2396,7 @@ const RefineVideoSchema = z.object({
   aspectRatio: z.enum(["landscape", "portrait"]).optional(),
   narrationFormat: z.enum(["two_host", "narrator"]).optional(),
   burnCaptions: z.boolean().optional(),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualTheme: z.string().max(64).optional(),
   sourceVariantId: z.string().max(64).optional(),
   createNewVariant: z.boolean().optional(),
@@ -2440,7 +2440,7 @@ api.post("/research/reports/:reportId/video/refine", aiRateLimit, asyncHandler(a
 // ---- 2.5D Parallax & Native Alpha Studio -----------------------------------
 
 const ParallaxStoryJobSchema = z.object({
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   visualThemeId: z.string().max(64).optional(),
   visualTheme: z.string().max(64).optional(),
   forceRegenerate: z.boolean().optional(),
@@ -2684,7 +2684,7 @@ api.delete("/research/reports/:reportId/sources/:sourceId", asyncHandler(async (
 
 const RefineSheetSchema = z.object({
   instructions: z.string().min(3).max(1500),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   accessToken: z.string().min(10).optional(),
 });
 
@@ -2720,7 +2720,7 @@ api.post("/research/reports/:reportId/google-sheet/refine", aiRateLimit, asyncHa
 
 const RefineWhitePaperSchema = z.object({
   instructions: z.string().min(3).max(1500),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
 });
 
 api.post("/research/reports/:reportId/refine", aiRateLimit, asyncHandler(async (req, res) => {
@@ -2747,7 +2747,7 @@ api.post("/research/reports/:reportId/refine", aiRateLimit, asyncHandler(async (
 // ---- Multi-Variant White Paper Studio & Web Research Enrichment (v2.8.0) ---
 
 const WhitePaperVariantSchema = z.object({
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   editorialVoice: z.enum(["briefer", "operator", "analyst", "scholar", "narrator"]).optional(),
   visualThemeId: z.string().max(64).optional(),
   visualTheme: z.string().max(64).optional(),
@@ -2856,7 +2856,7 @@ const OptionalMarkdownFallbackSchema = FallbackWhitePaperSchema.extend({
 });
 
 const GoogleSheetSchema = z.object({
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   freshDataQuery: z.string().max(MAX_QUERY_CHARS).optional(),
   accessToken: z.string().min(10).optional(),
   force: z.boolean().optional(),
@@ -2865,7 +2865,7 @@ const GoogleSheetSchema = z.object({
 
 const StandaloneGoogleSheetSchema = z.object({
   query: z.string().min(2).max(MAX_QUERY_CHARS),
-  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  style: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   actionItemId: z.string().max(120).optional(),
   accessToken: z.string().min(10).optional(),
 });
@@ -4459,7 +4459,7 @@ const PreferencesPatchSchema = z.object({
   brandKit: BrandKitSchema.nullable().optional(),
   voiceName: z.string().min(2).max(64).optional(),
   liveThinkingLevel: z.enum(["MINIMAL", "LOW", "MEDIUM", "HIGH"]).optional(),
-  reportStyle: z.enum(["editorial", "consulting", "academic", "technical", "minimalist"]).optional(),
+  reportStyle: z.enum(["editorial", "consulting", "academic", "technical", "minimalist", "tufte"]).optional(),
   editorialVoice: z.enum(["briefer", "operator", "analyst", "scholar", "narrator"]).optional(),
   defaultInfographicOrientation: z.enum(["portrait", "landscape"]).optional(),
   defaultInfographicThemeId: z.string().max(64).nullable().optional(),

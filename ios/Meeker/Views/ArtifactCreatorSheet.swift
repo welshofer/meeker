@@ -21,17 +21,17 @@ private extension PeerArtifactKind {
     var themePickerSubtitle: String {
         switch self {
         case .whitePaper:
-            return "Choose from 20 curated editorial palettes & typography directions for this White Paper variant."
+            return "Choose from 21 curated editorial palettes & typography directions for this White Paper variant."
         case .video:
-            return "Choose from 20 curated art directions for your narrated video overview."
+            return "Choose from 21 curated art directions for your narrated video overview."
         case .parallaxStory:
             return "Sets the palette, atmospheric depth, and typography across every 2.5D parallax chapter."
         case .infographic:
-            return "Choose from 20 curated art directions for your 4K infographic poster."
+            return "Choose from 21 curated art directions for your 4K infographic poster."
         case .slides:
-            return "Choose from 20 curated palettes & art directions for your Google Slides deck."
+            return "Choose from 21 curated palettes & art directions for your Google Slides deck."
         case .googleDoc:
-            return "Choose from 20 curated color & typography themes for your native Google Doc."
+            return "Choose from 21 curated color & typography themes for your native Google Doc."
         case .audio, .googleSheet:
             return "Choose a curated visual theme."
         }
@@ -315,14 +315,14 @@ struct ArtifactCreatorSheet: View {
                         } else if startsFirstPaper {
                             Text("This starts web research for your first white paper. You can choose the length, theme and other directions for later editions.")
                                 .font(.subheadline).foregroundStyle(.secondary)
-                            CreatorReportStyleStrip(title: "Publication style", selectedStyle: $selectedReportStyle, accent: MeekerTheme.amber)
+                            CreatorReportStyleStrip(title: "Publication style", selectedStyle: syncedReportStyleBinding, accent: MeekerTheme.amber)
                             CreatorEditorialVoiceStrip(selectedVoice: $selectedEditorialVoice, accent: MeekerTheme.amber)
                         } else {
                             CreatorOptionsRouterView(
                                 selectedKind: selectedKind,
                                 activeTheme: activeTheme,
                                 hostVoiceName: activeVoiceName,
-                                selectedReportStyle: $selectedReportStyle,
+                                selectedReportStyle: syncedReportStyleBinding,
                                 selectedEditorialVoice: $selectedEditorialVoice,
                                 selectedLength: $selectedLength,
                                 selectedVideoMode: $selectedVideoMode,
@@ -418,12 +418,28 @@ struct ArtifactCreatorSheet: View {
                     selectedThemeId: activeTheme.id
                 ) { chosen in
                     selectedThemeByKind[selectedKind] = chosen.id
+                    if selectedKind == .whitePaper || selectedKind == .googleDoc {
+                        selectedReportStyle = chosen.baseStyle
+                    }
                 }
             }
             .onAppear {
                 bootstrapDefaultsIfNeeded(from: snapshot)
             }
         }
+    }
+
+    private var syncedReportStyleBinding: Binding<ReportStyle> {
+        Binding(
+            get: { selectedReportStyle },
+            set: { newStyle in
+                selectedReportStyle = newStyle
+                let defaultThemeId = VisualThemePreset.defaultTheme(for: newStyle).id
+                if selectedKind == .whitePaper || selectedKind == .googleDoc {
+                    selectedThemeByKind[selectedKind] = defaultThemeId
+                }
+            }
+        )
     }
 
     private var existingWorkNotice: String {

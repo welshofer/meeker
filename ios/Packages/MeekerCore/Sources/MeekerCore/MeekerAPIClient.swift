@@ -482,11 +482,19 @@ public struct MeekerAPIClient: Sendable {
         return try await perform(req, as: WhitePaperStartResponse.self)
     }
 
+    private struct LossyDecodableElement<Element: Decodable>: Decodable {
+        let value: Element?
+
+        init(from decoder: Decoder) {
+            self.value = try? Element(from: decoder)
+        }
+    }
+
     public func fetchWhitePaperReports(limit: Int = 50) async throws -> [WhitePaperReport] {
-        struct Res: Decodable { let reports: [WhitePaperReport] }
+        struct Res: Decodable { let reports: [LossyDecodableElement<WhitePaperReport>] }
         let clamped = max(1, min(100, limit))
         let req = try makeRequest(path: "/api/research/reports?limit=\(clamped)", timeout: 25)
-        return try await perform(req, as: Res.self).reports
+        return try await perform(req, as: Res.self).reports.compactMap(\.value)
     }
 
     public func fetchWhitePaperReport(reportId: String) async throws -> WhitePaperReport {

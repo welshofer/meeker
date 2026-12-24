@@ -25,10 +25,13 @@ export const VALID_REPORT_STYLES: readonly ReportStyle[] = [
   "academic",
   "technical",
   "minimalist",
+  "tufte",
 ] as const;
 
 export function normalizeReportStyle(raw?: string): ReportStyle {
-  return VALID_REPORT_STYLES.includes(raw as ReportStyle) ? (raw as ReportStyle) : "editorial";
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "crispy") return "tufte";
+  return VALID_REPORT_STYLES.includes(clean as ReportStyle) ? (clean as ReportStyle) : "editorial";
 }
 
 function escapeHtml(s: string): string {
@@ -46,7 +49,10 @@ function sanitizeHref(raw: string): string | null {
   return null;
 }
 
-function renderInline(raw: string): string {
+function renderInline(
+  raw: string,
+  sidenoteCtx?: { sources: WhitePaperReport["sources"]; emitted: Set<number> },
+): string {
   const codes: string[] = [];
   let s = raw.replace(/`([^`]+)`/g, (_m, inner) => {
     const tok = `@@CODE${codes.length}@@`;
@@ -64,8 +70,25 @@ function renderInline(raw: string): string {
   s = s.replace(/__(.+?)__/g, "<strong>$1</strong>");
   s = s.replace(/(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)/g, "<em>$1</em>");
   s = s.replace(/~~(.+?)~~/g, "<del>$1</del>");
-  // Styled superscript citations like [1] or [2][4]
-  s = s.replace(/\[(\d{1,2})\]/g, `<sup class="cite">[$1]</sup>`);
+  // Styled superscript citations like [1] or [2][4] (with aligned Tufte sidenotes on first reference)
+  s = s.replace(/\[(\d{1,2})\]/g, (_m, numStr) => {
+    const idx = Number(numStr);
+    if (sidenoteCtx && idx >= 1 && idx <= sidenoteCtx.sources.length) {
+      if (!sidenoteCtx.emitted.has(idx)) {
+        sidenoteCtx.emitted.add(idx);
+        const src = sidenoteCtx.sources[idx - 1];
+        const safe = sanitizeHref(src.uri);
+        const host = formatSourceDisplayUrl(src.uri);
+        const titleHtml = safe
+          ? `<a href="${escapeHtml(safe)}">${escapeHtml(src.title)}</a>`
+          : escapeHtml(src.title);
+        const urlHtml = host ? `<span class="sn-url">${escapeHtml(host)}</span>` : "";
+        return `<sup class="cite">${idx}</sup><span class="tufte-sidenote"><sup class="sn-num">${idx}</sup> ${titleHtml}${urlHtml}</span>`;
+      }
+      return `<sup class="cite">${idx}</sup>`;
+    }
+    return `<sup class="cite">[${numStr}]</sup>`;
+  });
   codes.forEach((c, idx) => {
     s = s.replace(`@@CODE${idx}@@`, c);
   });
@@ -106,8 +129,13 @@ function renderMarkdownWithAssets(
   markdown: string,
   report: WhitePaperReport,
   assetDataUris: Map<string, { uri: string; svgMarkup?: string }>,
-  googleDocsMode = false,
+  opts: { googleDocsMode?: boolean; omitFigureNumbers?: boolean; tufteSidenotes?: boolean } = {},
 ): string {
+  const googleDocsMode = Boolean(opts.googleDocsMode);
+  const omitFigureNumbers = Boolean(opts.omitFigureNumbers);
+  const sidenoteCtx = opts.tufteSidenotes && report.sources.length > 0
+    ? { sources: report.sources, emitted: new Set<number>() }
+    : undefined;
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const out: string[] = [];
   let i = 0;
@@ -156,12 +184,13 @@ function renderMarkdownWithAssets(
       }
       captionText = sanitizeCaptionText(captionText, sourceNote) || meta?.title || alt;
 
-      const figPrefix = meta?.figureNumber ? `Figure ${meta.figureNumber}` : "Figure";
+      const figPrefix = omitFigureNumbers ? "" : (meta?.figureNumber ? `Figure ${meta.figureNumber}` : "Figure");
       if (googleDocsMode) {
         const imgTag = blob?.uri && !blob.uri.startsWith("data:image/svg")
           ? `<p style="margin:14px 0 6px 0;"><img src="${blob.uri}" alt="${escapeHtml(alt)}" width="620" style="max-width:100%;height:auto;" /></p>`
           : "";
-        const capHtml = `<p style="margin:0 0 14px 0;font-size:9.5pt;color:#475569;"><strong>${escapeHtml(figPrefix)}:</strong> ${renderInline(captionText)}${sourceNote ? `<br/><span style="font-size:8.5pt;color:#64748b;">${escapeHtml(sourceNote)}</span>` : ""}</p>`;
+        const capLabel = figPrefix ? `<strong>${escapeHtml(figPrefix)}:</strong> ` : "";
+        const capHtml = `<p style="margin:0 0 14px 0;font-size:9.5pt;color:#475569;${omitFigureNumbers ? "font-style:italic;" : ""}">${capLabel}${renderInline(captionText)}${sourceNote ? `<br/><span style="font-size:8.5pt;color:#64748b;">${escapeHtml(sourceNote)}</span>` : ""}</p>`;
         if (imgTag) out.push(imgTag + "\n" + capHtml);
         i++;
         continue;
@@ -177,7 +206,7 @@ function renderMarkdownWithAssets(
         <figure class="wp-figure">
           ${visualHtml}
           <figcaption>
-            <span class="fig-tag">${escapeHtml(figPrefix)}</span>
+            ${figPrefix ? `<span class="fig-tag">${escapeHtml(figPrefix)}</span>` : ""}
             <span class="fig-cap">${renderInline(captionText)}</span>
             ${sourceNote ? `<div class="fig-src">${escapeHtml(sourceNote)}</div>` : ""}
           </figcaption>
@@ -299,7 +328,7 @@ function renderMarkdownWithAssets(
       para.push(lines[i].trim());
       i++;
     }
-    if (para.length) out.push(`<p>${renderInline(para.join(" "))}</p>`);
+    if (para.length) out.push(`<p>${renderInline(para.join(" "), sidenoteCtx)}</p>`);
     else i++;
   }
 
@@ -368,11 +397,20 @@ function cssForStyle(
       tableHeaderBg: "#111111", tableHeaderInk: "#FFFFFF",
       coverAlign: "left", h2Border: "1px solid #111111",
     },
+    tufte: {
+      accent: "#A62C2B", accentSoft: "#F7F7F5", accentBorder: "#E2E0DA", ink: "#111111", muted: "#555555",
+      headingFont: "'ET Book', 'EB Garamond', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif",
+      bodyFont: "'ET Book', 'EB Garamond', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif",
+      headerBg: "#FFFFFF", headerInk: "#111111",
+      tableHeaderBg: "transparent", tableHeaderInk: "#111111",
+      coverAlign: "left", h2Border: "none",
+    },
   };
   const baseP = palettes[style];
   const bk = brandKit?.enabled ? sanitizeBrandKit(brandKit) : undefined;
   const fontOverride = bk?.fontPreset ? BRAND_FONT_PRESETS[bk.fontPreset] : undefined;
-  const isLightHeader = !visualTheme && (style === "academic" || style === "minimalist");
+  const isTufte = style === "tufte" || visualTheme?.id === "tufte_evidence";
+  const isLightHeader = isTufte || (!visualTheme && (style === "academic" || style === "minimalist"));
 
   const styledP = bk && isValidHexColor(bk.primaryHex)
     ? {
@@ -392,18 +430,18 @@ function cssForStyle(
     ...styledP,
     canvasBg: "#FFFFFF",
     kickerInk: isLightHeader ? styledP.accent : "rgba(255,255,255,0.75)",
-    headerBorderBottom: isLightHeader ? `2.5px solid ${styledP.accent}` : "none",
-    cellBorder: "#E5E7EB",
-    tableRowAltBg: "#FAFAFA",
+    headerBorderBottom: isTufte ? "1px solid #D6D3C8" : (isLightHeader ? `2.5px solid ${styledP.accent}` : "none"),
+    cellBorder: isTufte ? "#D6D3C8" : "#E5E7EB",
+    tableRowAltBg: isTufte ? "transparent" : "#FAFAFA",
     figureBg: "#FFFFFF",
-    codeBg: "#F1F5F9",
-    preBg: "#F8FAFC",
-    preBorder: "#E2E8F0",
-    monoFont: "'SF Mono', Menlo, monospace",
-    sourceUrlInk: "#94A3B8",
+    codeBg: isTufte ? "#F7F7F5" : "#F1F5F9",
+    preBg: isTufte ? "#F7F7F5" : "#F8FAFC",
+    preBorder: isTufte ? "#E2E0DA" : "#E2E8F0",
+    monoFont: "'IBM Plex Mono', 'SF Mono', Menlo, monospace",
+    sourceUrlInk: isTufte ? "#666666" : "#94A3B8",
   };
 
-  if (visualTheme) {
+  if (visualTheme && !isTufte) {
     const canvasBg = visualTheme.canvasBgHex;
     const accessibleAccent = ensureAccessibleColorOnBg(visualTheme.accentHex, canvasBg, 4.5);
     const bannerBg = visualTheme.darkBgHex;
@@ -669,6 +707,213 @@ function cssForStyle(
     .sources ol { padding-left: 20px; font-size: 9pt; color: var(--wp-muted); }
     .sources li { margin-bottom: 6px; break-inside: avoid; page-break-inside: avoid; overflow-wrap: anywhere; }
     .source-url { display: block; font-size: 7.8pt; color: ${p.sourceUrlInk}; margin-top: 1px; }
+    ${isTufte ? `
+    /* Edward Tufte Homage Layout (Crispy): clean pure white paper, Bembo/Garamond serif, asymmetric sidenote margin, booktabs tables, zero chartjunk */
+    body.tufte-mode {
+      max-width: 1040px;
+      padding: 36px 40px 56px 40px;
+      font-size: 11.5pt;
+      line-height: 1.68;
+      background: #FFFFFF;
+      color: #111111;
+    }
+    body.tufte-mode .cover-band {
+      background: transparent;
+      color: #111111;
+      padding: 8px 0 18px 0;
+      border-radius: 0;
+      border-bottom: 0.75pt solid #D6D3C8;
+      margin-bottom: 24px;
+    }
+    body.tufte-mode .kicker {
+      font-size: 8pt;
+      font-weight: 400;
+      letter-spacing: 0.16em;
+      color: #555555;
+      margin-bottom: 6px;
+    }
+    body.tufte-mode .doc-title {
+      font-size: 25pt;
+      font-weight: 400;
+      line-height: 1.16;
+      letter-spacing: -0.01em;
+      color: #111111;
+    }
+    body.tufte-mode .doc-subtitle {
+      font-style: italic;
+      font-size: 12.5pt;
+      color: #444444;
+      opacity: 1;
+      margin: 4px 0 12px 0;
+    }
+    body.tufte-mode .doc-meta {
+      font-size: 8.8pt;
+      color: #666666;
+      opacity: 1;
+    }
+    body.tufte-mode .cover-hero {
+      border: none;
+      border-radius: 0;
+      margin: 0 0 24px 0;
+    }
+    body.tufte-mode .metrics-grid {
+      border-top: 1.2px solid #111111;
+      border-bottom: 1.2px solid #111111;
+      padding: 12px 0;
+      gap: 18px;
+      margin: 0 0 24px 0;
+    }
+    body.tufte-mode .metric-card {
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      padding: 0;
+    }
+    body.tufte-mode .metric-val {
+      font-size: 16pt;
+      font-weight: 400;
+      color: #A62C2B;
+    }
+    body.tufte-mode .metric-label {
+      font-size: 9pt;
+      font-weight: 600;
+      color: #111111;
+    }
+    body.tufte-mode .abstract-box {
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      padding: 4px 0 8px 0;
+      margin: 0 0 24px 0;
+      font-style: italic;
+      color: #2B2B2B;
+    }
+    body.tufte-mode .abstract-label {
+      font-style: normal;
+      font-size: 8.5pt;
+      font-weight: 400;
+      font-variant: small-caps;
+      text-transform: none;
+      letter-spacing: 0.08em;
+      color: #555555;
+      margin-bottom: 4px;
+    }
+    body.tufte-mode h2 {
+      font-size: 15pt;
+      font-weight: 400;
+      font-style: italic;
+      color: #111111;
+      border-bottom: none;
+      padding-bottom: 0;
+      margin: 30px 0 10px 0;
+    }
+    body.tufte-mode h3 {
+      font-size: 12pt;
+      font-weight: 400;
+      font-style: italic;
+      color: #222222;
+      margin: 20px 0 6px 0;
+    }
+    body.tufte-mode blockquote {
+      background: transparent;
+      border-left: 1.5px solid #D6D3C8;
+      border-radius: 0;
+      padding: 4px 0 4px 16px;
+      font-style: italic;
+      color: #333333;
+    }
+    body.tufte-mode table {
+      border-top: 1.25px solid #111111;
+      border-bottom: 1.25px solid #111111;
+      margin: 18px 0 22px 0;
+      font-size: 9.8pt;
+    }
+    body.tufte-mode th {
+      background: transparent;
+      color: #111111;
+      font-weight: 600;
+      border: none;
+      border-bottom: 0.75px solid #111111;
+      padding: 7px 10px 6px 2px;
+    }
+    body.tufte-mode td {
+      border: none;
+      border-bottom: 0.4px solid #E5E1D4;
+      padding: 6px 10px 6px 2px;
+    }
+    body.tufte-mode tbody tr:last-child td { border-bottom: none; }
+    body.tufte-mode tbody tr:nth-child(even) { background: transparent; }
+    body.tufte-mode .wp-figure {
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      padding: 0;
+      margin: 26px 0 28px 0;
+    }
+    body.tufte-mode .wp-figure img,
+    body.tufte-mode .wp-figure .svg-frame svg {
+      border-radius: 0;
+    }
+    body.tufte-mode .wp-figure figcaption {
+      font-style: italic;
+      font-size: 9.2pt;
+      color: #555555;
+      margin-top: 8px;
+    }
+    body.tufte-mode sup.cite {
+      color: #A62C2B;
+      font-weight: 400;
+      font-size: 7.5pt;
+      margin-left: 1px;
+    }
+    body.tufte-mode .tufte-sidenote {
+      display: block;
+      font-size: 8.6pt;
+      line-height: 1.42;
+      color: #555555;
+      margin: 6px 0 10px 14px;
+      padding-left: 10px;
+      border-left: 1px solid #D6D3C8;
+    }
+    body.tufte-mode .tufte-sidenote .sn-num {
+      color: #A62C2B;
+      font-size: 7.2pt;
+      margin-right: 3px;
+    }
+    body.tufte-mode .tufte-sidenote .sn-url {
+      display: block;
+      font-size: 7.6pt;
+      color: #777777;
+      margin-top: 1px;
+      overflow-wrap: anywhere;
+    }
+    @media (min-width: 820px), print {
+      body.tufte-mode main > p,
+      body.tufte-mode main > ul,
+      body.tufte-mode main > ol,
+      body.tufte-mode main > blockquote,
+      body.tufte-mode main > table,
+      body.tufte-mode main > pre,
+      body.tufte-mode main > h2,
+      body.tufte-mode main > h3,
+      body.tufte-mode main > h4,
+      body.tufte-mode .abstract-box,
+      body.tufte-mode .metrics-grid,
+      body.tufte-mode .sources {
+        max-width: 62%;
+      }
+      body.tufte-mode .tufte-sidenote {
+        float: right;
+        clear: right;
+        width: 52%;
+        margin: 0.15rem -59% 0.85rem 0;
+        padding-left: 0;
+        border-left: none;
+        vertical-align: baseline;
+        position: relative;
+      }
+    }
+    ` : ""}
   `;
 }
 
@@ -682,6 +927,7 @@ export function renderWhitePaperStandaloneHTML(
   const style = normalizeReportStyle(styleOverride || report.style);
   const bk = brandKit?.enabled ? sanitizeBrandKit(brandKit) : undefined;
   const explicitTheme = visualThemeId ? getVisualThemeById(visualThemeId) : undefined;
+  const isTufte = style === "tufte" || explicitTheme?.id === "tufte_evidence";
   const blobMap = new Map<string, { uri: string; svgMarkup?: string }>();
 
   for (const b of blobs) {
@@ -712,7 +958,11 @@ export function renderWhitePaperStandaloneHTML(
         </div>`).join("")}</section>`
     : "";
 
-  const bodyHtml = renderMarkdownWithAssets(report.markdown, report, blobMap);
+  const bodyHtml = renderMarkdownWithAssets(report.markdown, report, blobMap, {
+    googleDocsMode: false,
+    omitFigureNumbers: isTufte,
+    tufteSidenotes: isTufte,
+  });
   const dateLabel = (report.updatedAt || report.createdAt).slice(0, 10);
   const figCount = report.assets.filter(a => a.kind !== "cover").length;
   const sourcesHtml = report.sources.length > 0
@@ -736,13 +986,13 @@ export function renderWhitePaperStandaloneHTML(
   <title>${escapeHtml(report.title)}</title>
   <style>${cssForStyle(style, bk, explicitTheme)}</style>
 </head>
-<body>
+<body${isTufte ? ` class="tufte-mode"` : ""}>
   <header class="cover-band">
     ${brandLogoHtml}
     <div class="kicker">${escapeHtml(mastheadName)}</div>
     <h1 class="doc-title">${escapeHtml(report.title)}</h1>
     ${report.subtitle ? `<p class="doc-subtitle">${escapeHtml(report.subtitle)}</p>` : ""}
-    <div class="doc-meta">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} visual figures · ${report.sources.length} verified sources</div>
+    <div class="doc-meta">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} ${isTufte ? "visuals" : "visual figures"} · ${report.sources.length} verified sources</div>
   </header>
   ${coverHtml}
   ${metricsHtml}
@@ -769,6 +1019,7 @@ export function renderWhitePaperGoogleDocsHTML(
   const style = normalizeReportStyle(styleOverride || report.style);
   const explicitTheme = visualThemeId ? getVisualThemeById(visualThemeId) : undefined;
   const theme: VisualThemeDefinition = explicitTheme || resolveVisualTheme(undefined, style);
+  const isTufte = style === "tufte" || theme.id === "tufte_evidence";
 
   const accessibleAccent = ensureAccessibleColorOnBg(theme.accentHex, "#FFFFFF", 4.5);
   const softSurface = mixWithWhiteHex(accessibleAccent, 0.08);
@@ -816,17 +1067,26 @@ export function renderWhitePaperGoogleDocsHTML(
       `<p style="margin:0;font-size:10.5pt;color:#1E293B;">${renderInline(report.abstract)}</p></td></tr></table>`
     : "";
 
-  const bodyHtml = renderMarkdownWithAssets(report.markdown, report, blobMap, true);
+  const bodyHtml = renderMarkdownWithAssets(report.markdown, report, blobMap, {
+    googleDocsMode: true,
+    omitFigureNumbers: isTufte,
+  });
   const dateLabel = (report.updatedAt || report.createdAt).slice(0, 10);
   const figCount = report.assets.filter(a => a.kind !== "cover").length;
-  const mastheadHtml =
-    `<table style="width:100%;border-collapse:collapse;margin:0 0 14px 0;"><tr>` +
-    `<td style="background:${bannerBg};color:${bannerInk};padding:16px 18px;border-bottom:4px solid ${accentOnBanner};border-top:none;border-left:none;border-right:none;">` +
-    `<p style="font-size:8.5pt;font-weight:bold;color:${kickerOnBanner};letter-spacing:1.2px;text-transform:uppercase;margin:0 0 6px 0;">MEEKER RESEARCH WHITE PAPER</p>` +
-    `<h1 style="font-size:21pt;color:${bannerInk};margin:0 0 6px 0;line-height:1.2;">${escapeHtml(report.title)}</h1>` +
-    (report.subtitle ? `<p style="font-size:12pt;color:${bannerSubInk};margin:0 0 8px 0;"><em>${escapeHtml(report.subtitle)}</em></p>` : "") +
-    `<p style="font-size:9pt;color:${bannerMetaInk};margin:0;">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} visual figures · ${report.sources.length} verified sources</p>` +
-    `</td></tr></table>`;
+  const mastheadHtml = isTufte
+    ? `<div style="margin:0 0 16px 0;padding:4px 0 12px 0;border-bottom:1px solid #D6D3C8;">` +
+      `<p style="font-size:8.5pt;color:#555555;letter-spacing:1.4px;text-transform:uppercase;margin:0 0 6px 0;">MEEKER RESEARCH WHITE PAPER</p>` +
+      `<h1 style="font-size:23pt;font-weight:normal;color:#111111;margin:0 0 6px 0;line-height:1.18;">${escapeHtml(report.title)}</h1>` +
+      (report.subtitle ? `<p style="font-size:12pt;color:#444444;margin:0 0 8px 0;"><em>${escapeHtml(report.subtitle)}</em></p>` : "") +
+      `<p style="font-size:9pt;color:#666666;margin:0;">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} visuals · ${report.sources.length} verified sources</p>` +
+      `</div>`
+    : `<table style="width:100%;border-collapse:collapse;margin:0 0 14px 0;"><tr>` +
+      `<td style="background:${bannerBg};color:${bannerInk};padding:16px 18px;border-bottom:4px solid ${accentOnBanner};border-top:none;border-left:none;border-right:none;">` +
+      `<p style="font-size:8.5pt;font-weight:bold;color:${kickerOnBanner};letter-spacing:1.2px;text-transform:uppercase;margin:0 0 6px 0;">MEEKER RESEARCH WHITE PAPER</p>` +
+      `<h1 style="font-size:21pt;color:${bannerInk};margin:0 0 6px 0;line-height:1.2;">${escapeHtml(report.title)}</h1>` +
+      (report.subtitle ? `<p style="font-size:12pt;color:${bannerSubInk};margin:0 0 8px 0;"><em>${escapeHtml(report.subtitle)}</em></p>` : "") +
+      `<p style="font-size:9pt;color:${bannerMetaInk};margin:0;">${escapeHtml(dateLabel)} · ${report.wordCount} words · ${report.estimatedReadMinutes} min read · ${figCount} visual figures · ${report.sources.length} verified sources</p>` +
+      `</td></tr></table>`;
 
   const sourcesHtml = report.sources.length > 0
     ? `<h2 style="color:${accessibleAccent};border-bottom:2px solid ${accessibleAccent};padding-bottom:4px;margin-top:24px;">References &amp; Grounded Sources</h2><ol>${report.sources.map(s => {
@@ -994,7 +1254,18 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   // Ensure every tested theme yields distinct masthead/styling output
   assert.equal(new Set(renderedDocs.values()).size, docThemes.length, "each theme must emit distinct Google Docs HTML");
 
+  // Verify Tufte (Crispy) standalone & Google Docs output: crisp white paper, sidenotes, zero figure numbers, no dark masthead banner
+  const standaloneTufte = renderWhitePaperStandaloneHTML(sample, [], "tufte");
+  assert.ok(standaloneTufte.includes(`class="tufte-mode"`), "tufte standalone HTML should activate tufte-mode");
+  assert.ok(standaloneTufte.includes("background: #FFFFFF;"), "tufte standalone HTML should use clean pure white canvas");
+  assert.ok(!standaloneTufte.includes("#FFFFF8"), "tufte standalone HTML must NOT use tinted cream background behind text");
+  assert.ok(standaloneTufte.includes(`class="tufte-sidenote"`), "tufte standalone HTML should emit right-margin sidenotes for citations");
+  assert.ok(!standaloneTufte.includes(`class="fig-tag"`), "tufte standalone HTML must omit Figure N tags");
+  const docsTufte = renderWhitePaperGoogleDocsHTML(sample, [], "tufte", "tufte_evidence");
+  assert.ok(!docsTufte.includes("<strong>Figure 1:</strong>"), "tufte Google Docs HTML must omit Figure N labels");
+  assert.ok(docsTufte.includes("border-bottom:1px solid #D6D3C8;"), "tufte Google Docs HTML should render clean archival masthead without dark banner");
+
   const md = buildWhitePaperExportMarkdown(sample);
   assert.ok(md.includes("## References & Grounded Sources") && md.includes("assets/fig-1.svg"));
-  console.log("report-html self-check ✓ (5 base styles + 4 curated Google Docs/HTML themes verified)");
+  console.log("report-html self-check ✓ (6 base styles + curated Google Docs/HTML themes verified)");
 }

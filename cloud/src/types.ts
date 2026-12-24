@@ -2,7 +2,7 @@
 
 export type AutonomyMode = "manual" | "consent" | "auto";
 export type LiveThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
-export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist";
+export type ReportStyle = "editorial" | "consulting" | "academic" | "technical" | "minimalist" | "tufte";
 export type EditorialVoice = "briefer" | "operator" | "analyst" | "scholar" | "narrator";
 export type SlideDeckMode = "executive" | "strategy" | "keynote" | "technical";
 export type RequestedArtifactKind = "research" | "whitepaper" | "slides" | "sheet" | "infographic" | "video" | "parallax_story";

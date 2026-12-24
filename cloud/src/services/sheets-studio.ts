@@ -105,6 +105,8 @@ function resolveSheetPalette(style: ReportStyle, brandKit?: BrandKit): {
       return { headerBgHex: "#111827", headerFgHex: "#FFFFFF", accentHex: "#0284C7", stripeHex: "#F3F4F6" };
     case "minimalist":
       return { headerBgHex: "#18181B", headerFgHex: "#FFFFFF", accentHex: "#52525B", stripeHex: "#FAFAFA" };
+    case "tufte":
+      return { headerBgHex: "#F7F7F5", headerFgHex: "#111111", accentHex: "#A62C2B", stripeHex: "#FFFFFF" };
     case "editorial":
     default:
       return { headerBgHex: "#292524", headerFgHex: "#FFFFFF", accentHex: "#B45309", stripeHex: "#FAF7F2" };

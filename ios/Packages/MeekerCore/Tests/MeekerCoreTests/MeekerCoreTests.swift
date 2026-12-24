@@ -3444,12 +3444,12 @@ struct MeekerCoreTests {
         #expect(runningWhitePaper.isAnyBackgroundJobActive)
     }
 
-    @Test("v2.4.0 VisualThemePreset catalog exposes all 20 curated themes across 5 categories with alias resolution")
+    @Test("v2.4.0 VisualThemePreset catalog exposes all 21 curated themes across 5 categories with alias resolution")
     func v240VisualThemeCatalogAndResolution() {
-        #expect(VisualThemePreset.all.count == 20)
-        #expect(Set(VisualThemePreset.all.map(\.id)).count == 20)
+        #expect(VisualThemePreset.all.count == 21)
+        #expect(Set(VisualThemePreset.all.map(\.id)).count == 21)
 
-        // All 5 categories represented with exact display names & 4 themes each
+        // All 5 categories represented with exact display names (5 in editorial incl. Tufte Evidence, 4 in others)
         #expect(VisualThemeCategory.allCases.count == 5)
         #expect(VisualThemeCategory.executive.displayName == "Executive")
         #expect(VisualThemeCategory.editorial.displayName == "Editorial")
@@ -3459,7 +3459,7 @@ struct MeekerCoreTests {
 
         for category in VisualThemeCategory.allCases {
             let group = VisualThemePreset.themes(in: category)
-            #expect(group.count == 4)
+            #expect(group.count == (category == .editorial ? 5 : 4))
         }
 
         // Every preset has valid #RRGGBB hexes and non-empty metadata
@@ -3484,6 +3484,11 @@ struct MeekerCoreTests {
         #expect(VisualThemePreset.find("riso")?.id == "risograph_print")
         #expect(VisualThemePreset.find("xsf-collective-blueprint")?.id == "xsf_blueprint")
         #expect(VisualThemePreset.find("stripe")?.id == "aurora_indigo")
+        #expect(VisualThemePreset.find("tufte")?.id == "tufte_evidence")
+        #expect(VisualThemePreset.find("crispy")?.id == "tufte_evidence")
+        #expect(VisualThemePreset.find("Crispy")?.id == "tufte_evidence")
+        #expect(VisualThemePreset.find("Edward Tufte")?.id == "tufte_evidence")
+        #expect(VisualThemePreset.find("tufte-evidence")?.id == "tufte_evidence")
         #expect(VisualThemePreset.find("unknown_nonsense") == nil)
         #expect(VisualThemePreset.find("   ") == nil)
         #expect(VisualThemePreset.find(nil) == nil)
@@ -3494,6 +3499,7 @@ struct MeekerCoreTests {
         #expect(VisualThemePreset.defaultTheme(for: .academic).id == "mathematical_zen")
         #expect(VisualThemePreset.defaultTheme(for: .technical).id == "data_dashboard")
         #expect(VisualThemePreset.defaultTheme(for: .minimalist).id == "swiss_modernism")
+        #expect(VisualThemePreset.defaultTheme(for: .tufte).id == "tufte_evidence")
 
         // resolve(_:fallbackStyle:)
         #expect(VisualThemePreset.resolve(nil, fallbackStyle: .consulting).id == "executive_summary")
@@ -7168,5 +7174,90 @@ struct MeekerCoreTests {
             layers: [("scene_03.png", Data([0x89, 0x50, 0x4E, 0x47]))]
         )
         #expect(FileManager.default.fileExists(atPath: recreated.path))
+    }
+
+    @Test("Tufte Evidence style renders warm ivory HTML, omits figure numbers, and resolves across styles/themes")
+    func tufteEvidenceStyleRendering() {
+        #expect(ReportStyle.allCases.contains(.tufte))
+        #expect(ReportStyle.tufte.displayName == "Crispy")
+        #expect(ReportStyle.tufte.shortName == "Crispy")
+        #expect(ReportStyle.tufte.badgeLabel == "CRISPY")
+        #expect(ReportStyle.tufte.accentHex == "#A62C2B")
+
+        let asset = WhitePaperAsset(
+            id: "fig-1",
+            kind: .chart,
+            figureNumber: 1,
+            title: "Battery Cost Curve",
+            caption: "Pack cost decline, 2015–2025.",
+            fileName: "fig-1.svg",
+            mimeType: "image/svg+xml"
+        )
+        let payload = WhitePaperAssetPayload(
+            mimeType: "image/svg+xml",
+            data: Data("<svg viewBox=\"0 0 100 50\"><line x1=\"0\" y1=\"40\" x2=\"100\" y2=\"10\"/></svg>".utf8)
+        )
+        let report = WhitePaperReport(
+            id: "wp_tufte_1",
+            actionItemId: "act_1",
+            query: "Grid storage",
+            title: "Grid-Scale Storage & Dispatch Economics",
+            subtitle: "An empirical analysis, 2014–2025",
+            abstract: "Battery storage fell 82%.",
+            markdown: "## Dispatch\n\nCosts fell rapidly [1].\n\n![Battery Cost Curve](assets/fig-1.svg)\n*Figure 1: Pack cost decline, 2015–2025.*",
+            sources: [GroundingSource(uri: "https://nrel.gov/atb", title: "NREL ATB 2025")],
+            assets: [asset],
+            style: .tufte
+        )
+        let html = ResearchMarkdownHTMLConverter.buildWhitePaperPrintableHTML(
+            report: report,
+            assetsByFileName: ["fig-1.svg": payload],
+            style: .tufte
+        )
+        #expect(html.contains("class=\"tufte-mode\""))
+        #expect(html.contains("background: #ffffff;"))
+        #expect(!html.contains("#fffff8"))
+        #expect(!html.contains("class=\"fig-tag\""))
+        #expect(html.contains("Pack cost decline, 2015–2025."))
+        #expect(html.contains("1 visual · 1 verified sources"))
+    }
+
+    @Test("ReportStyle decodes Crispy aliases and unknown future styles safely, and Crispy variants display as Crispy")
+    func reportStyleForwardCompatAndCrispyVariantSubtitle() throws {
+        let decoder = JSONDecoder()
+        #expect(try decoder.decode(ReportStyle.self, from: Data("\"tufte\"".utf8)) == .tufte)
+        #expect(try decoder.decode(ReportStyle.self, from: Data("\"crispy\"".utf8)) == .tufte)
+        #expect(try decoder.decode(ReportStyle.self, from: Data("\"tufte_evidence\"".utf8)) == .tufte)
+        #expect(try decoder.decode(ReportStyle.self, from: Data("\"future_unknown_style\"".utf8)) == .editorial)
+
+        let mismatchedVariant = WhitePaperVariant(
+            id: "wpv_crispy_legacy",
+            title: "The Class of 2030",
+            abstract: "Summary",
+            style: "tufte",
+            visualThemeId: "editorial_magazine",
+            visualThemeName: "Editorial Magazine",
+            lengthPreset: "comprehensive",
+            wordCount: 4400,
+            estimatedReadMinutes: 20,
+            createdAt: "2026-12-23T23:27:41.156Z"
+        )
+        let report = WhitePaperReport(
+            id: "wp_test_crispy",
+            actionItemId: "act_test_crispy",
+            query: "Class of 2030",
+            title: "The Class of 2030",
+            abstract: "Summary",
+            markdown: "## Intro\n\nBody text.",
+            sources: [],
+            assets: [],
+            style: .tufte,
+            whitePaperVariants: [mismatchedVariant],
+            whitePaperActiveVariantId: "wpv_crispy_legacy"
+        )
+        let artifacts = report.unifiedArtifacts()
+        #expect(artifacts.count == 1)
+        #expect(artifacts[0].kind == .whitePaper)
+        #expect(artifacts[0].subtitle == "Crispy · 20 min read")
     }
 }

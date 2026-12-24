@@ -72,6 +72,21 @@ public enum ReportStyle: String, Codable, CaseIterable, Sendable, Identifiable {
     case academic
     case technical
     case minimalist
+    case tufte
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        if let exact = ReportStyle(rawValue: raw) {
+            self = exact
+        } else if raw == "crispy" || raw == "tufte_evidence" {
+            self = .tufte
+        } else {
+            self = .editorial
+        }
+    }
 
     public var id: String { rawValue }
 
@@ -82,6 +97,7 @@ public enum ReportStyle: String, Codable, CaseIterable, Sendable, Identifiable {
         case .academic: return "Academic Paper"
         case .technical: return "Technical Spec"
         case .minimalist: return "Swiss Minimalist"
+        case .tufte: return "Crispy"
         }
     }
 
@@ -92,6 +108,7 @@ public enum ReportStyle: String, Codable, CaseIterable, Sendable, Identifiable {
         case .academic: return "Academic"
         case .technical: return "Technical"
         case .minimalist: return "Minimalist"
+        case .tufte: return "Crispy"
         }
     }
 
@@ -102,6 +119,7 @@ public enum ReportStyle: String, Codable, CaseIterable, Sendable, Identifiable {
         case .academic: return "Classic journal serif, centered abstract & crisp rules"
         case .technical: return "Cobalt accents, monospace spec metadata & clean tables"
         case .minimalist: return "Stark monochrome Swiss grid with generous whitespace"
+        case .tufte: return "Crisp white paper, refined serif typography, dense charts & zero figure numbers"
         }
     }
 
@@ -112,6 +130,7 @@ public enum ReportStyle: String, Codable, CaseIterable, Sendable, Identifiable {
         case .academic: return "#1E3A5F"
         case .technical: return "#1D4ED8"
         case .minimalist: return "#111111"
+        case .tufte: return "#A62C2B"
         }
     }
 
@@ -122,6 +141,7 @@ public enum ReportStyle: String, Codable, CaseIterable, Sendable, Identifiable {
         case .academic: return "JOURNAL"
         case .technical: return "RFC / SPEC"
         case .minimalist: return "SWISS"
+        case .tufte: return "CRISPY"
         }
     }
 }
@@ -326,6 +346,21 @@ public struct VisualThemePreset: Codable, Hashable, Sendable, Identifiable {
             accentHex: "#3F6212",
             secondaryHex: "#78716C",
             iconName: "circle.grid.cross"
+        ),
+        VisualThemePreset(
+            id: "tufte_evidence",
+            name: "Crispy",
+            shortName: "Crispy",
+            category: .editorial,
+            tagline: "Crisp white paper, refined serif typography, dense data visuals & zero chartjunk.",
+            isDark: false,
+            baseStyle: .tufte,
+            canvasBgHex: "#FFFFFF",
+            surfaceBgHex: "#F7F7F5",
+            darkBgHex: "#262320",
+            accentHex: "#A62C2B",
+            secondaryHex: "#355C7D",
+            iconName: "text.book.closed.fill"
         ),
 
         // 3. Data, Systems & Technical
@@ -538,6 +573,14 @@ public struct VisualThemePreset: Codable, Hashable, Sendable, Identifiable {
         "illustrated": "illustrated_editorial",
         "mathematical-zen": "mathematical_zen",
         "zen": "mathematical_zen",
+        "tufte": "tufte_evidence",
+        "tufte-evidence": "tufte_evidence",
+        "edward-tufte": "tufte_evidence",
+        "tufte-monograph": "tufte_evidence",
+        "evidence-broadsheet": "tufte_evidence",
+        "crispy": "tufte_evidence",
+        "crispy-evidence": "tufte_evidence",
+        "crispy-monograph": "tufte_evidence",
         "data-dashboard": "data_dashboard",
         "dashboard": "data_dashboard",
         "vintage-blueprint": "vintage_blueprint",
@@ -610,6 +653,7 @@ public struct VisualThemePreset: Codable, Hashable, Sendable, Identifiable {
         case .academic: targetId = "mathematical_zen"
         case .technical: targetId = "data_dashboard"
         case .minimalist: targetId = "swiss_modernism"
+        case .tufte: targetId = "tufte_evidence"
         }
         return byId[targetId] ?? all[0]
     }
@@ -3105,7 +3149,11 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
                 badge = PeerArtifactKind.whitePaper.shortLabel
             }
             var subtitleParts: [String] = []
-            let themeName = v.visualThemeName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawThemeName = v.visualThemeName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isTufteStyle = v.style.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == ReportStyle.tufte.rawValue
+            let themeName = (isTufteStyle && rawThemeName.caseInsensitiveCompare(ReportStyle.tufte.displayName) != .orderedSame)
+                ? ReportStyle.tufte.displayName
+                : rawThemeName
             if !themeName.isEmpty {
                 subtitleParts.append(themeName)
             }
@@ -3189,7 +3237,11 @@ public struct WhitePaperReport: Codable, Hashable, Sendable, Identifiable {
             let sceneLabel = v.sceneCount == 1 ? "1 scene" : "\(v.sceneCount) scenes"
             let badge = v.sceneCount > 0 ? sceneLabel : PeerArtifactKind.parallaxStory.shortLabel
             var subtitleParts: [String] = []
-            let themeName = v.visualThemeName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawThemeName = v.visualThemeName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isTufteStyle = v.style.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == ReportStyle.tufte.rawValue
+            let themeName = (isTufteStyle && rawThemeName.caseInsensitiveCompare(ReportStyle.tufte.displayName) != .orderedSame)
+                ? ReportStyle.tufte.displayName
+                : rawThemeName
             if !themeName.isEmpty {
                 subtitleParts.append(themeName)
             }

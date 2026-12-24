@@ -15,6 +15,7 @@ struct ReportStyleThumbnail: View {
         case .academic: return Color(red: 0.12, green: 0.23, blue: 0.37)
         case .technical: return Color(red: 0.11, green: 0.31, blue: 0.85)
         case .minimalist: return Color(red: 0.09, green: 0.09, blue: 0.09)
+        case .tufte: return Color(red: 0.65, green: 0.17, blue: 0.17)
         }
     }
 
@@ -25,6 +26,7 @@ struct ReportStyleThumbnail: View {
         case .academic: return Color(red: 0.96, green: 0.96, blue: 0.97)
         case .technical: return Color(red: 0.93, green: 0.95, blue: 1.0)
         case .minimalist: return Color(red: 0.95, green: 0.95, blue: 0.95)
+        case .tufte: return Color(red: 0.97, green: 0.97, blue: 0.96)
         }
     }
 
@@ -128,6 +130,20 @@ struct ReportStyleThumbnail: View {
                 Rectangle()
                     .fill(Color.black)
                     .frame(height: 1.5)
+            }
+
+        case .tufte:
+            VStack(alignment: .leading, spacing: 1.8) {
+                RoundedRectangle(cornerRadius: 0.5)
+                    .fill(Color(red: 0.07, green: 0.07, blue: 0.07))
+                    .frame(width: size.width * 0.68, height: 2.6)
+                RoundedRectangle(cornerRadius: 0.5)
+                    .fill(Color.black.opacity(0.35))
+                    .frame(width: size.width * 0.52, height: 1.4)
+                Rectangle()
+                    .fill(Color(red: 0.84, green: 0.83, blue: 0.78))
+                    .frame(height: 0.6)
+                    .padding(.top, 1)
             }
         }
     }
@@ -252,6 +268,50 @@ struct ReportStyleThumbnail: View {
                 textLine(width: 0.90, opacity: 0.35)
                 textLine(width: 0.60, opacity: 0.35)
             }
+
+        case .tufte:
+            // Asymmetric 62/34 Tufte layout: prose + inline crimson sparkline dot on left, sidenote & mini plot on right
+            HStack(alignment: .top, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
+                    textLine(width: 0.95, opacity: 0.55)
+                    HStack(spacing: 1.5) {
+                        RoundedRectangle(cornerRadius: 0.5)
+                            .fill(Color.black.opacity(0.40))
+                            .frame(width: size.width * 0.24, height: 1.6)
+                        Circle()
+                            .fill(accentColor)
+                            .frame(width: 2.2, height: 2.2)
+                    }
+                    textLine(width: 0.85, opacity: 0.35)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    RoundedRectangle(cornerRadius: 0.5)
+                        .fill(Color.black.opacity(0.28))
+                        .frame(width: size.width * 0.22, height: 1.3)
+                    RoundedRectangle(cornerRadius: 0.5)
+                        .fill(Color.black.opacity(0.22))
+                        .frame(width: size.width * 0.18, height: 1.3)
+                    HStack(alignment: .bottom, spacing: 1) {
+                        Rectangle().fill(Color.black.opacity(0.45)).frame(width: 2, height: 4)
+                        Rectangle().fill(Color(red: 0.21, green: 0.36, blue: 0.49)).frame(width: 2, height: 6)
+                        Rectangle().fill(accentColor).frame(width: 2, height: 8)
+                    }
+                    .padding(.top, 1.5)
+                }
+                .frame(width: size.width * 0.28, alignment: .leading)
+            }
+
+            // Booktabs 3-rule miniature table
+            VStack(spacing: 1.6) {
+                Rectangle().fill(Color.black.opacity(0.75)).frame(height: 0.7)
+                textLine(width: 0.92, opacity: 0.42)
+                Rectangle().fill(Color.black.opacity(0.35)).frame(height: 0.4)
+                textLine(width: 0.88, opacity: 0.28)
+                Rectangle().fill(Color.black.opacity(0.75)).frame(height: 0.7)
+            }
+            .padding(.top, 2)
         }
     }
 

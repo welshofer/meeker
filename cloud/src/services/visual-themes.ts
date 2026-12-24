@@ -251,6 +251,32 @@ export const VISUAL_THEMES: readonly VisualThemeDefinition[] = [
       "Serene fine-art watercolor wash and delicate graphite geometry on warm rice paper (#F8F6F1), soft olive-moss (#3F6212) and warm stone tones, sparse museum-catalogue negative space.",
     docsStyleLabel: "Zen Monograph",
   },
+  {
+    id: "tufte_evidence",
+    name: "Crispy",
+    shortName: "Crispy",
+    category: "editorial",
+    tagline: "Crisp white paper, refined serif typography, dense data visuals & zero chartjunk.",
+    isDark: false,
+    baseStyle: "tufte",
+    canvasBgHex: "#FFFFFF",
+    surfaceBgHex: "#F7F7F5",
+    darkBgHex: "#262320",
+    accentHex: "#A62C2B",
+    secondaryHex: "#355C7D",
+    inkHex: "#111111",
+    mutedInkHex: "#555555",
+    displayFont: "EB Garamond",
+    bodyFont: "EB Garamond",
+    monoFont: "IBM Plex Mono",
+    docsFontFamily: "Georgia, 'Palatino Linotype', Palatino, serif",
+    iconName: "text.book.closed.fill",
+    infographicDirection:
+      "Authentic Edward Tufte / Charles Minard archival broadsheet infographic: crisp pure white paper (#FFFFFF), classical Bembo/EB Garamond serif typography, charcoal ink (#111111), restrained vermilion-crimson (#A62C2B) focal trajectories and muted slate-blue (#355C7D) comparisons, dense micro/macro layering with direct inline labels, small multiples, slopegraphs, sparklines, and borderless booktabs tables; ZERO dark header banners, ZERO boxed cards, ZERO tinted paper boxes, ZERO decorative icons, ZERO figure numbers, ZERO chartjunk.",
+    slidesArtDirection:
+      "Museum-grade Edward Tufte analytical illustration and fine technical ink engraving on pure flat white (#FFFFFF), crisp charcoal linework (#111111), delicate direct hairline annotations, and a single disciplined vermilion-crimson (#A62C2B) or slate-blue (#355C7D) data highlight; zero boxes, zero cream tint, zero drop shadows, zero chartjunk.",
+    docsStyleLabel: "Crispy Monograph",
+  },
 
   // ---- 3. Data, Systems & Technical ----------------------------------------
   {
@@ -581,6 +607,7 @@ const STYLE_DEFAULT_THEME: Record<ReportStyle, string> = {
   academic: "mathematical_zen",
   technical: "data_dashboard",
   minimalist: "swiss_modernism",
+  tufte: "tufte_evidence",
 };
 
 const ALIAS_MAP: Record<string, string> = {
@@ -603,6 +630,14 @@ const ALIAS_MAP: Record<string, string> = {
   "illustrated": "illustrated_editorial",
   "mathematical-zen": "mathematical_zen",
   "zen": "mathematical_zen",
+  "tufte": "tufte_evidence",
+  "tufte-evidence": "tufte_evidence",
+  "edward-tufte": "tufte_evidence",
+  "tufte-monograph": "tufte_evidence",
+  "evidence-broadsheet": "tufte_evidence",
+  "crispy": "tufte_evidence",
+  "crispy-evidence": "tufte_evidence",
+  "crispy-monograph": "tufte_evidence",
   "data-dashboard": "data_dashboard",
   "dashboard": "data_dashboard",
   "vintage-blueprint": "vintage_blueprint",
@@ -702,9 +737,14 @@ export function listVisualThemeSummaries() {
 }
 
 if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
-  assert.equal(VISUAL_THEMES.length, 20);
-  assert.equal(new Set(VISUAL_THEMES.map(t => t.id)).size, 20);
+  assert.equal(VISUAL_THEMES.length, 21);
+  assert.equal(new Set(VISUAL_THEMES.map(t => t.id)).size, 21);
   assert.equal(normalizeVisualThemeId("swiss-modernism"), "swiss_modernism");
+  assert.equal(normalizeVisualThemeId("tufte"), "tufte_evidence");
+  assert.equal(normalizeVisualThemeId("crispy"), "tufte_evidence");
+  assert.equal(normalizeVisualThemeId("Crispy"), "tufte_evidence");
+  assert.equal(normalizeVisualThemeId("Edward Tufte"), "tufte_evidence");
+  assert.equal(resolveVisualTheme(undefined, "tufte").id, "tufte_evidence");
   assert.equal(normalizeVisualThemeId("Isometric 3D"), "isometric_3d");
   assert.equal(normalizeVisualThemeId("vintage blueprint"), "vintage_blueprint");
   assert.equal(normalizeVisualThemeId("eclipse"), "eclipse_dark");
@@ -712,6 +752,6 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(normalizeVisualThemeId("unknown_nonsense"), undefined);
   assert.equal(resolveVisualTheme(undefined, "consulting").id, "executive_summary");
   assert.equal(resolveVisualTheme("cyber-galactic", "editorial").isDark, true);
-  assert.equal(listVisualThemeSummaries().length, 20);
+  assert.equal(listVisualThemeSummaries().length, 21);
   console.log(`visual-themes self-check ✓ (${VISUAL_THEMES.length} curated themes across 5 categories)`);
 }

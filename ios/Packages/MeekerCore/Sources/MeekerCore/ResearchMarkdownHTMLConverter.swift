@@ -335,7 +335,10 @@ public enum ResearchMarkdownHTMLConverter {
         let chosenStyle = style ?? report.style
         let dateLabel = String((report.updatedAt.isEmpty ? report.createdAt : report.updatedAt).prefix(10))
         let figureCount = report.figureAssets.count
-        let subtitleMeta = "\(dateLabel) · \(report.wordCount) words · \(report.estimatedReadMinutes) min read · \(figureCount) visual figure\(figureCount == 1 ? "" : "s") · \(report.sources.count) verified sources"
+        let figureLabel = chosenStyle == .tufte
+            ? "\(figureCount) visual\(figureCount == 1 ? "" : "s")"
+            : "\(figureCount) visual figure\(figureCount == 1 ? "" : "s")"
+        let subtitleMeta = "\(dateLabel) · \(report.wordCount) words · \(report.estimatedReadMinutes) min read · \(figureLabel) · \(report.sources.count) verified sources"
 
         var coverHTML = ""
         if let cover = report.coverAsset,
@@ -410,7 +413,13 @@ public enum ResearchMarkdownHTMLConverter {
             """
         }
 
-        let bodyHTML = renderMarkdownBlocks(markdownBody, assets: whitePaperAssets, assetsByFileName: assetsByFileName)
+        let isTufte = style == .tufte
+        let bodyHTML = renderMarkdownBlocks(
+            markdownBody,
+            assets: whitePaperAssets,
+            assetsByFileName: assetsByFileName,
+            omitFigureNumbers: isTufte
+        )
 
         var sourcesBlock = ""
         if let sources, !sources.isEmpty {
@@ -460,7 +469,7 @@ public enum ResearchMarkdownHTMLConverter {
             \(styleSheet(for: style))
           </style>
         </head>
-        <body>
+        <body\(isTufte ? " class=\"tufte-mode\"" : "")>
           <header class="doc-header">
             <div class="kicker">\(escapedKicker)</div>
             <h1 class="doc-title">\(escapedTitle)</h1>
@@ -587,6 +596,24 @@ public enum ResearchMarkdownHTMLConverter {
             headerRadius = "0"
             headerAlign = "left"
             headerBorder = "2.5px solid #111111"
+            paragraphAlign = "left"
+        case .tufte:
+            accent = "#a62c2b"
+            accentSoft = "#f7f7f5"
+            accentBorder = "#e2e0da"
+            ink = "#111111"
+            muted = "#555555"
+            headingFont = "'ET Book', 'EB Garamond', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif"
+            bodyFont = "'ET Book', 'EB Garamond', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif"
+            headerBg = "#ffffff"
+            headerInk = "#111111"
+            headerKicker = "#555555"
+            tableHeaderBg = "transparent"
+            tableHeaderInk = "#111111"
+            headerPadding = "4px 0 14px 0"
+            headerRadius = "0"
+            headerAlign = "left"
+            headerBorder = "0.75pt solid #d6d3c8"
             paragraphAlign = "left"
         }
 
@@ -876,6 +903,121 @@ public enum ResearchMarkdownHTMLConverter {
         }
         .src-meta a { font-weight: 600; text-decoration: none; color: \(accent); }
         .src-host { font-size: 8pt; color: \(muted); }
+        \(style == .tufte ? """
+        body.tufte-mode {
+          background: #ffffff;
+          color: #111111;
+          font-size: 11pt;
+          line-height: 1.66;
+        }
+        body.tufte-mode .kicker {
+          font-weight: 400;
+          letter-spacing: 0.16em;
+          color: #555555;
+        }
+        body.tufte-mode .doc-title {
+          font-size: 23pt;
+          font-weight: 400;
+          line-height: 1.16;
+          color: #111111;
+        }
+        body.tufte-mode .doc-meta {
+          font-style: italic;
+          color: #555555;
+          opacity: 1;
+        }
+        body.tufte-mode .cover-hero {
+          border: none;
+          border-radius: 0;
+        }
+        body.tufte-mode .metrics-grid {
+          border-top: 1.1pt solid #111111;
+          border-bottom: 1.1pt solid #111111;
+          padding: 10px 0;
+          gap: 16px;
+        }
+        body.tufte-mode .metric-card {
+          background: transparent;
+          border: none;
+          border-radius: 0;
+          padding: 0;
+        }
+        body.tufte-mode .metric-val {
+          font-weight: 400;
+          font-variant-numeric: tabular-nums;
+          color: #a62c2b;
+        }
+        body.tufte-mode .summary-callout {
+          background: transparent;
+          border: none;
+          border-radius: 0;
+          padding: 2px 0 6px 0;
+          font-style: italic;
+        }
+        body.tufte-mode .summary-label {
+          font-style: normal;
+          font-weight: 400;
+          font-variant: small-caps;
+          letter-spacing: 0.08em;
+          color: #555555;
+        }
+        body.tufte-mode h2 {
+          font-weight: 400;
+          font-style: italic;
+          color: #111111;
+          border-bottom: none;
+          padding-bottom: 0;
+        }
+        body.tufte-mode h3 {
+          font-weight: 400;
+          font-style: italic;
+          color: #222222;
+        }
+        body.tufte-mode blockquote {
+          background: transparent;
+          border-left: 1.5px solid #d6d3c8;
+          border-radius: 0;
+          font-style: italic;
+        }
+        body.tufte-mode table {
+          border-top: 1.15pt solid #111111;
+          border-bottom: 1.15pt solid #111111;
+          font-variant-numeric: tabular-nums;
+        }
+        body.tufte-mode th {
+          background: transparent;
+          color: #111111;
+          font-weight: 600;
+          border: none;
+          border-bottom: 0.65pt solid #111111;
+          padding: 6px 9px 5px 2px;
+        }
+        body.tufte-mode td {
+          border: none;
+          border-bottom: 0.4pt solid #e5e1d4;
+          padding: 5.5px 9px 5.5px 2px;
+        }
+        body.tufte-mode tbody tr:last-child td { border-bottom: none; }
+        body.tufte-mode tbody tr:nth-child(even) { background: transparent; }
+        body.tufte-mode .wp-figure {
+          background: transparent;
+          border: none;
+          border-radius: 0;
+          padding: 0;
+        }
+        body.tufte-mode .wp-figure img,
+        body.tufte-mode .wp-figure .svg-frame svg {
+          border-radius: 0;
+        }
+        body.tufte-mode .wp-figure figcaption {
+          font-style: italic;
+          color: #555555;
+        }
+        body.tufte-mode sup.cite {
+          font-weight: 400;
+          color: #a62c2b;
+        }
+        """ : "")
         """
     }
 
@@ -884,7 +1026,8 @@ public enum ResearchMarkdownHTMLConverter {
     public static func renderMarkdownBlocks(
         _ markdown: String,
         assets: [WhitePaperAsset] = [],
-        assetsByFileName: [String: WhitePaperAssetPayload] = [:]
+        assetsByFileName: [String: WhitePaperAssetPayload] = [:],
+        omitFigureNumbers: Bool = false
     ) -> String {
         let lines = markdown
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -941,7 +1084,8 @@ public enum ResearchMarkdownHTMLConverter {
                     captionText = cleanedCaption
                 }
 
-                let figTag = meta?.figureNumber.map { "Figure \($0)" } ?? "Figure"
+                let figTag = omitFigureNumbers ? "" : (meta?.figureNumber.map { "Figure \($0)" } ?? "Figure")
+                let figTagHTML = figTag.isEmpty ? "" : "<span class=\"fig-tag\">\(escapeHTML(figTag))</span>"
                 let srcNoteHTML = (meta?.sourceNote?.isEmpty == false)
                     ? "<div class=\"fig-src\">\(escapeHTML(meta!.sourceNote!))</div>"
                     : ""
@@ -972,7 +1116,7 @@ public enum ResearchMarkdownHTMLConverter {
                     <figure class="wp-figure">
                       \(visualHTML)
                       <figcaption>
-                        <span class="fig-tag">\(escapeHTML(figTag))</span>
+                        \(figTagHTML)
                         <span>\(renderInline(captionText))</span>
                         \(srcNoteHTML)
                       </figcaption>

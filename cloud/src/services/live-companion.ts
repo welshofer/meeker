@@ -567,7 +567,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         style: {
           type: Type.STRING,
-          description: "Optional visual style for whitepaper mode: editorial, consulting, academic, technical, or minimalist.",
+          description: "Optional visual style for whitepaper mode: editorial, consulting, academic, technical, minimalist, or tufte (Crispy).",
         },
       },
       required: ["query"],
@@ -689,12 +689,12 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         style: {
           type: Type.STRING,
-          description: "Optional base layout style: editorial, consulting, academic, technical, or minimalist (defaults to the user's preferred style).",
+          description: "Optional base layout style: editorial, consulting, academic, technical, minimalist, or tufte (Crispy) (defaults to the user's preferred style).",
         },
         visual_theme: {
           type: Type.STRING,
           description:
-            "Optional curated visual theme ID (20 options), e.g. 'executive_summary', 'swiss_modernism', 'editorial_magazine', 'illustrated_editorial', 'mathematical_zen', 'data_dashboard', 'vintage_blueprint', 'isometric_3d', 'compilers_canvas', 'risograph_print', 'cypress_gouache', 'cut_paper_collage', 'terracotta_linocut', 'eclipse_dark', 'cyber_galactic', 'noir_monochrome', 'vesper_luxe', 'aurora_indigo', 'carbon_mono', or 'xsf_blueprint'.",
+            "Optional curated visual theme ID (21 options), e.g. 'executive_summary', 'swiss_modernism', 'editorial_magazine', 'illustrated_editorial', 'mathematical_zen', 'tufte_evidence' (Crispy), 'data_dashboard', 'vintage_blueprint', 'isometric_3d', 'compilers_canvas', 'risograph_print', 'cypress_gouache', 'cut_paper_collage', 'terracotta_linocut', 'eclipse_dark', 'cyber_galactic', 'noir_monochrome', 'vesper_luxe', 'aurora_indigo', 'carbon_mono', or 'xsf_blueprint'.",
         },
         create_new_variant: {
           type: Type.BOOLEAN,
@@ -725,7 +725,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         style: {
           type: Type.STRING,
-          description: "Optional header palette theme: editorial, consulting, academic, technical, or minimalist.",
+          description: "Optional header palette theme: editorial, consulting, academic, technical, minimalist, or tufte (Crispy).",
         },
       },
       required: ["topic_or_query"],
@@ -821,7 +821,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         style: {
           type: Type.STRING,
-          description: "Optional base style: editorial, consulting, academic, technical, or minimalist.",
+          description: "Optional base style: editorial, consulting, academic, technical, minimalist, or tufte (Crispy).",
         },
         visual_theme: {
           type: Type.STRING,
@@ -862,7 +862,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         style: {
           type: Type.STRING,
-          description: "Optional base style override: editorial, consulting, academic, technical, or minimalist.",
+          description: "Optional base style override: editorial, consulting, academic, technical, minimalist, or tufte (Crispy).",
         },
         visual_theme: {
           type: Type.STRING,
@@ -903,7 +903,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         visual_theme: {
           type: Type.STRING,
           description:
-            "Optional curated visual theme ID (20 options), e.g. 'editorial_magazine', 'eclipse_dark', 'swiss_modernism', 'cyber_galactic', 'vesper_luxe', 'vintage_blueprint', 'risograph_print', 'data_dashboard'.",
+            "Optional curated visual theme ID (21 options), e.g. 'editorial_magazine', 'eclipse_dark', 'swiss_modernism', 'cyber_galactic', 'vesper_luxe', 'vintage_blueprint', 'risograph_print', 'data_dashboard'.",
         },
         burn_captions: {
           type: Type.BOOLEAN,
@@ -988,7 +988,7 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         style: {
           type: Type.STRING,
-          description: "Optional base editorial style: editorial, consulting, academic, technical, or minimalist.",
+          description: "Optional base editorial style: editorial, consulting, academic, technical, minimalist, or tufte (Crispy).",
         },
       },
     },

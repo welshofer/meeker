@@ -203,7 +203,11 @@ private struct WhitePaperReaderDisplayModel: Sendable {
 
         let resolvedTheme: VisualThemePreset = {
             if let variant {
-                return variant.visualTheme
+                let theme = variant.visualTheme
+                if resolvedStyle == .tufte && theme.baseStyle != .tufte {
+                    return VisualThemePreset.defaultTheme(for: .tufte)
+                }
+                return theme
             }
             return VisualThemePreset.defaultTheme(for: resolvedStyle)
         }()
@@ -430,6 +434,7 @@ struct WhitePaperReaderSheet: View {
                                 blocksBySectionId: activeBlocksBySectionId,
                                 isLoadingVariant: display.isLoadingVariant || isParsingNewMarkdown,
                                 loadingStyleName: display.style.displayName,
+                                omitFigureNumbers: display.style == .tufte,
                                 payloadForAsset: { asset in
                                     model?.whitePaperAssetPayload(reportId: snapshot.reportId, asset: asset)
                                 },
@@ -1329,6 +1334,7 @@ private struct WhitePaperReaderBodySection: View {
     let blocksBySectionId: [String: [WhitePaperContentBlock]]
     let isLoadingVariant: Bool
     let loadingStyleName: String
+    let omitFigureNumbers: Bool
     let payloadForAsset: (WhitePaperAsset) -> WhitePaperAssetPayload?
     let isAssetLoading: (WhitePaperAsset) -> Bool
     let onTapFigure: (WhitePaperAsset) -> Void
@@ -1363,6 +1369,7 @@ private struct WhitePaperReaderBodySection: View {
                 ForEach(sections) { slice in
                     WhitePaperReaderSectionSliceView(
                         blocks: blocksBySectionId[slice.id] ?? [],
+                        omitFigureNumbers: omitFigureNumbers,
                         payloadForAsset: payloadForAsset,
                         isAssetLoading: isAssetLoading,
                         onTapFigure: onTapFigure
@@ -1379,6 +1386,7 @@ private struct WhitePaperReaderBodySection: View {
 
 private struct WhitePaperReaderSectionSliceView: View {
     let blocks: [WhitePaperContentBlock]
+    let omitFigureNumbers: Bool
     let payloadForAsset: (WhitePaperAsset) -> WhitePaperAssetPayload?
     let isAssetLoading: (WhitePaperAsset) -> Bool
     let onTapFigure: (WhitePaperAsset) -> Void
@@ -1400,6 +1408,7 @@ private struct WhitePaperReaderSectionSliceView: View {
                         asset: asset,
                         payload: payloadForAsset(asset),
                         captionOverride: captionOverride,
+                        omitFigureNumber: omitFigureNumbers,
                         isLoading: isAssetLoading(asset),
                         onTap: { onTapFigure(asset) }
                     )
