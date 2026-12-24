@@ -72,7 +72,7 @@ private struct ReminderLabel: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Text(row.title).font(.body.weight(.medium))
-                if row.pinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(MeekerTheme.amber) }
+                if row.pinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(MeekerTheme.amber).accessibilityLabel("Pinned") }
                 if row.priority >= .high { Image(systemName: "exclamationmark.2").font(.caption.bold()).foregroundStyle(.red).accessibilityLabel("High priority") }
             }
             if !compact && !row.notes.isEmpty { Text(row.notes).font(.subheadline).lineLimit(2).foregroundStyle(.secondary) }
@@ -836,11 +836,13 @@ struct TodayInboxView: View {
                     }
                     if !compact {
                         if case .meeker(let item) = row.source {
-                            Button { startFocus(item) } label: { Image(systemName: "timer").frame(width: 36, height: 44) }
-                                .accessibilityLabel("Focus on \(row.title)")
+                            Button { startFocus(item) } label: {
+                                Image(systemName: "timer").frame(width: 44, height: 44).contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("Focus on \(row.title)")
                         }
                         Menu { reminderActions(row) } label: {
-                            Image(systemName: "ellipsis").frame(width: 36, height: 44)
+                            Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
                         }.accessibilityLabel("More actions for \(row.title)")
                     }
                 }
@@ -1209,8 +1211,10 @@ struct TodayInboxView: View {
         HStack(spacing: 8) {
             Button { openEvent(event) } label: { AgendaLabel(event: event, day: day, compact: compact) }
             if !compact && !event.isNative {
-                Menu { itemActions(event.item, calendarFileItem: event.calendarFileItem) } label: { Image(systemName: "ellipsis").foregroundStyle(.secondary).frame(width: 36, height: 44) }
-                    .accessibilityLabel("More actions for \(event.item.title)")
+                Menu { itemActions(event.item, calendarFileItem: event.calendarFileItem) } label: {
+                    Image(systemName: "ellipsis").foregroundStyle(.secondary).frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("More actions for \(event.item.title)")
             }
         }
         .buttonStyle(.plain)
@@ -2075,8 +2079,10 @@ struct ProjectsView: View {
                 .padding(.horizontal, scope == .all ? 11 : 12)
                 .frame(height: 40)
                 .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             } else {
-                Image(systemName: "slider.horizontal.3").font(.title3).frame(width: 40, height: 44)
+                Image(systemName: "slider.horizontal.3").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
             }
         }
         .tint(scope == .all ? .primary : MeekerTheme.amber)
@@ -2095,8 +2101,10 @@ struct ProjectsView: View {
                     .font(.subheadline.weight(.semibold))
                     .frame(width: 40, height: 40)
                     .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             } else {
-                Image(systemName: "ellipsis").font(.title3).frame(width: 40, height: 44)
+                Image(systemName: "ellipsis").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
             }
         }
         .tint(.primary)
@@ -2334,6 +2342,8 @@ struct ProjectsView: View {
                                         .foregroundStyle(.secondary)
                                         .frame(width: 34, height: 34)
                                         .background(.primary.opacity(0.05), in: Circle())
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .accessibilityLabel("Actions for \(item.title)")
                             }
@@ -2445,7 +2455,8 @@ struct ProjectsView: View {
                                 Image(systemName: "ellipsis")
                                     .font(.body.weight(.semibold))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 36, height: 40)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
                             .accessibilityLabel("Actions for \(item.title)")
                         }
@@ -2545,7 +2556,8 @@ struct ProjectsView: View {
                         .foregroundStyle(.white)
                         .frame(width: 28, height: 28)
                         .background(.black.opacity(0.36), in: Circle())
-                        .padding(8)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Actions for \(item.title)")
             }

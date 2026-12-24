@@ -196,12 +196,15 @@ private struct TodayActionHubView: View {
                 microphone
             }
             if let first = displayedItems.first {
+                let due = WidgetTiming.deadline(first.dueDate, at: entry.date)
                 VStack(alignment: .leading, spacing: 2) {
                     taskTitle(first, small: true)
-                    if let due = WidgetTiming.deadline(first.dueDate, at: entry.date) {
+                    if let due {
                         dueLabel(due)
                     }
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(first.accessibilitySummary(due: due, includeMetadata: false))
                 .privacySensitive()
                 Spacer(minLength: 0)
                 completeButton(for: first) {
@@ -370,12 +373,21 @@ private struct TodayActionHubView: View {
     private func taskTitle(_ item: WidgetAgenda.Task, small: Bool = false) -> some View {
         HStack(spacing: 4) {
             if item.priority == .urgent {
-                Image(systemName: "flame.fill").font(.caption2).foregroundStyle(warning)
+                Image(systemName: "flame.fill")
+                    .font(.caption2)
+                    .foregroundStyle(warning)
+                    .accessibilityLabel("Urgent priority")
             } else if item.priority == .high {
-                Image(systemName: "exclamationmark").font(.caption2.bold()).foregroundStyle(ink)
+                Image(systemName: "exclamationmark")
+                    .font(.caption2.bold())
+                    .foregroundStyle(ink)
+                    .accessibilityLabel("High priority")
             }
             if item.pinned && (!small || typeSize <= .large) {
-                Image(systemName: "pin.fill").font(.caption2).foregroundStyle(ink)
+                Image(systemName: "pin.fill")
+                    .font(.caption2)
+                    .foregroundStyle(ink)
+                    .accessibilityLabel("Pinned")
             }
             Text(item.title)
                 .font(small ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
@@ -415,7 +427,10 @@ private struct TodayActionHubView: View {
                         HStack(spacing: 5) {
                             if let due { dueLabel(due).layoutPriority(1) }
                             if item.recurrence != nil {
-                                Image(systemName: "repeat").font(.caption2).foregroundStyle(positive)
+                                Image(systemName: "repeat")
+                                    .font(.caption2)
+                                    .foregroundStyle(positive)
+                                    .accessibilityLabel("Repeating")
                             }
                             if let tag = item.tags.first, !tag.isEmpty {
                                 Text("#\(tag)").font(.caption2).foregroundStyle(detail).lineLimit(1)
@@ -429,8 +444,11 @@ private struct TodayActionHubView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .ignore)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(item.accessibilitySummary(due: due, includeMetadata: !compact))
 
             if !compact {
                 snoozeButton(for: item) {

@@ -379,9 +379,12 @@ struct ActionItemCard: View {
                 Image(systemName: item.status == .completed ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
                     .foregroundStyle(item.status == .completed ? MeekerTheme.sage : accentColor)
+                    .padding(.top, 9)
+                    .frame(width: 44, height: 44, alignment: .top)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .padding(.top, 1)
+            .padding(-8)
             .accessibilityLabel(item.status == .completed ? "Mark \(item.title) incomplete" : "Complete \(item.title)")
         } else {
             Image(systemName: item.kind.iconName)
@@ -624,9 +627,11 @@ struct ActionItemCard: View {
             Button(action: onEdit) {
                 Image(systemName: "pencil")
                     .font(.caption.weight(.semibold))
-                    .padding(7)
+                    .frame(width: 30, height: 30)
                     .background(Color.primary.opacity(0.06), in: Circle())
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Edit \(item.title)")
@@ -732,9 +737,11 @@ struct ActionItemCard: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.caption.weight(.bold))
-                    .padding(7)
+                    .frame(width: 30, height: 30)
                     .background(Color.primary.opacity(0.06), in: Circle())
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("More actions for \(item.title)")
         }
