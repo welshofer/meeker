@@ -81,12 +81,16 @@ private actor NoteTypesetter {
     private let muted = CGColor(srgbRed: 0.30, green: 0.37, blue: 0.42, alpha: 1)
 
     private func text(_ value: String, _ font: String, _ size: CGFloat, _ color: CGColor,
-                      before: CGFloat = 0, leading: CGFloat = 0, action: Bool = false) -> NSAttributedString {
+                      before: CGFloat = 0, leading: CGFloat = 0, action: Bool = false,
+                      actionDetail: Bool = false) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = leading
         style.paragraphSpacingBefore = before
         if action {
             style.tabStops = [NSTextTab(textAlignment: .left, location: 84, options: [:])]
+            style.headIndent = 84
+        } else if actionDetail {
+            style.firstLineHeadIndent = 84
             style.headIndent = 84
         }
         return NSAttributedString(string: value, attributes: [
@@ -128,9 +132,44 @@ private actor NoteTypesetter {
     func render(_ entry: Archive.Entry) throws -> ReadingCopy {
         try Task.checkCancellation()
         guard entry.actions.count <= 500 else { throw ReadingCopy.Issue.tooLarge }
-        var bytes = entry.title.utf8.count + entry.transcript.utf8.count
-        for action in entry.actions {
-            bytes += action.title.utf8.count + action.status.utf8.count
+        let distinctSummary = entry.distinctSummary
+        let hasTranscript = entry.canCopyTranscript
+        let formattedActions: [(action: Archive.Entry.Action, meta: String?, notes: String?, answer: String?)] =
+            entry.actions.map { action in
+                var metaParts: [String] = []
+                if let schedule = action.scheduleLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !schedule.isEmpty {
+                    metaParts.append(schedule)
+                }
+                if !action.tags.isEmpty {
+                    metaParts.append(action.tags.map { "#\($0)" }.joined(separator: " "))
+                }
+                let meta = metaParts.isEmpty ? nil : metaParts.joined(separator: " · ")
+                let trimmedNotes = action.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                let notes = trimmedNotes.isEmpty ? nil : trimmedNotes
+                let trimmedAnswer = action.answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let answer = trimmedAnswer.isEmpty ? nil : trimmedAnswer
+                return (action, meta, notes, answer)
+            }
+
+        var bytes = entry.title.utf8.count
+        if hasTranscript {
+            bytes += entry.transcript.utf8.count
+        }
+        if let distinctSummary {
+            bytes += distinctSummary.utf8.count
+        }
+        for item in formattedActions {
+            bytes += item.action.title.utf8.count + item.action.status.utf8.count
+            if let meta = item.meta {
+                bytes += meta.utf8.count
+            }
+            if let notes = item.notes {
+                bytes += notes.utf8.count
+            }
+            if let answer = item.answer {
+                bytes += answer.utf8.count
+            }
         }
         guard bytes <= 128 * 1024 else { throw ReadingCopy.Issue.tooLarge }
 
@@ -140,21 +179,45 @@ private actor NoteTypesetter {
             body.append(text(stamp + "\n", "HelveticaNeue-Medium", 11, muted))
         }
         body.append(text(entry.title, "Georgia-Bold", 26, ink, before: 10, leading: 3))
-        if !entry.transcript.isEmpty {
-            body.append(text("\n", "Georgia-Bold", 26, ink))
-            body.append(text(entry.transcript, "Georgia", 14, ink, before: 5, leading: 4))
+        var terminatorFontName = "Georgia-Bold"
+        var terminatorFontSize: CGFloat = 26
+        if let distinctSummary {
+            body.append(text("\n", terminatorFontName, terminatorFontSize, ink))
+            body.append(text("Summary\n", "HelveticaNeue-Bold", 12, teal, before: 14))
+            body.append(text(distinctSummary, "Georgia", 13, muted, before: 3, leading: 3.5))
+            terminatorFontName = "Georgia"
+            terminatorFontSize = 13
+        }
+        if hasTranscript {
+            body.append(text("\n", terminatorFontName, terminatorFontSize, ink))
+            body.append(text(entry.transcript, "Georgia", 14, ink, before: 8, leading: 4))
+            terminatorFontName = "Georgia"
+            terminatorFontSize = 14
         }
         var heading: Range<Int>?
-        if !entry.actions.isEmpty {
-            body.append(text("\n", "Georgia", 14, ink))
+        if !formattedActions.isEmpty {
+            body.append(text("\n", terminatorFontName, terminatorFontSize, ink))
             let start = body.length
             body.append(text("Actions\n", "HelveticaNeue-Bold", 16, teal, before: 22))
             heading = start..<body.length
-            for (index, action) in entry.actions.enumerated() {
+            for (index, item) in formattedActions.enumerated() {
                 let prefix = index == 0 ? "" : "\n"
-                body.append(text(prefix + action.status + "\t", "HelveticaNeue-Bold", 11, teal,
+                body.append(text(prefix + item.action.status + "\t", "HelveticaNeue-Bold", 11, teal,
                                  before: 11, action: true))
-                body.append(text(action.title, "HelveticaNeue", 13, ink, leading: 3, action: true))
+                body.append(text(item.action.title, "HelveticaNeue", 13, ink, leading: 3, action: true))
+
+                if let meta = item.meta {
+                    body.append(text("\n" + meta, "HelveticaNeue-Medium", 10.5, muted,
+                                     before: 3, leading: 2, actionDetail: true))
+                }
+                if let notes = item.notes {
+                    body.append(text("\n" + notes, "HelveticaNeue", 11.5, muted,
+                                     before: 3, leading: 2.5, actionDetail: true))
+                }
+                if let answer = item.answer {
+                    body.append(text("\n" + answer, "Georgia", 12, ink,
+                                     before: 4, leading: 3, actionDetail: true))
+                }
             }
         }
         try Task.checkCancellation()
