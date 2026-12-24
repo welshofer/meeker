@@ -131,16 +131,21 @@ struct EditActionSheet: View {
 
                             HStack(spacing: 8) {
                                 ForEach([15, 30, 60, 90], id: \.self) { mins in
-                                    Button("\(mins)m") {
+                                    Button {
                                         MeekerHaptics.lightTap()
                                         endDate = startDate.addingTimeInterval(Double(mins) * 60)
+                                    } label: {
+                                        Text("\(mins)m")
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(MeekerTheme.cobalt.opacity(0.12), in: Capsule())
+                                            .foregroundStyle(MeekerTheme.cobalt)
+                                            .higTouchTarget()
                                     }
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(MeekerTheme.cobalt.opacity(0.12), in: Capsule())
-                                    .foregroundStyle(MeekerTheme.cobalt)
                                     .buttonStyle(.plain)
+                                    .hoverEffect(.highlight)
+                                    .accessibilityLabel("\(mins) minutes")
                                 }
                             }
                         }
@@ -248,18 +253,22 @@ struct EditActionSheet: View {
     }
 
     private func quickDueChip(_ label: String, date: Date) -> some View {
-        Button(label) {
+        Button {
             MeekerHaptics.lightTap()
             hasDueDate = true
             let time = Calendar.current.dateComponents([.hour, .minute], from: dueDate)
             dueDate = Calendar.current.date(bySettingHour: time.hour ?? 9, minute: time.minute ?? 0, second: 0, of: date) ?? date
+        } label: {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
+                .foregroundStyle(MeekerTheme.amber)
+                .higTouchTarget()
         }
-        .font(.caption.weight(.semibold))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
-        .foregroundStyle(MeekerTheme.amber)
         .buttonStyle(.plain)
+        .hoverEffect(.highlight)
     }
 
     private static func nextMonday(from reference: Date = Date()) -> Date {

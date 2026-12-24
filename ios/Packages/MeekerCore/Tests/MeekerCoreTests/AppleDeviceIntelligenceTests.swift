@@ -811,4 +811,21 @@ struct AppleDeviceIntelligenceTests {
         let postResetAlreadyFinished = latch.observe(sessionId: "f2", totalDurationSeconds: 900, isFinished: true)
         #expect(!postResetAlreadyFinished)
     }
+
+    @Test func appleHIGMetricsEnforces44PtTouchTargetFloor() {
+        #expect(AppleHIGMetrics.minimumTouchTargetPt == 44.0)
+        #expect(AppleHIGMetrics.resolvedTargetDimension(44.0) == 44.0)
+        #expect(AppleHIGMetrics.resolvedTargetDimension(52.0) == 52.0)
+        #expect(AppleHIGMetrics.resolvedTargetDimension(48.0, minimum: 48.0) == 48.0)
+
+        // Negative controls: sub-44, zero, negative, and non-finite dimensions clamp cleanly to 44.0.
+        #expect(AppleHIGMetrics.resolvedTargetDimension(24.0) == 44.0)
+        #expect(AppleHIGMetrics.resolvedTargetDimension(36.0) == 44.0)
+        #expect(AppleHIGMetrics.resolvedTargetDimension(0.0) == 44.0)
+        #expect(AppleHIGMetrics.resolvedTargetDimension(-12.0) == 44.0)
+        #expect(AppleHIGMetrics.resolvedTargetDimension(.nan) == 44.0)
+        #expect(AppleHIGMetrics.resolvedTargetDimension(.infinity) == 44.0)
+        #expect(AppleHIGMetrics.resolvedTargetDimension(20.0, minimum: .nan) == 44.0)
+        #expect(AppleHIGMetrics.resolvedTargetDimension(20.0, minimum: -10.0) == 44.0)
+    }
 }
