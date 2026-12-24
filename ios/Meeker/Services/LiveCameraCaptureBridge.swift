@@ -34,6 +34,10 @@ private final class LiveCameraFrameDelegate: NSObject, AVCaptureVideoDataOutputS
         lock.withLock { orientation = (angle, mirrored) }
     }
 
+    func clearOrientation() {
+        lock.withLock { orientation = nil }
+    }
+
     func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
@@ -87,6 +91,7 @@ final class LiveCameraCaptureBridge {
     var statusError: String?
     var framesSent = 0
     @ObservationIgnored private var captureSession: AVCaptureSession?
+    @ObservationIgnored private var videoDataOutput: AVCaptureVideoDataOutput?
     @ObservationIgnored private(set) lazy var preview = LiveCameraPreview()
     var onJPEGFrame: (@MainActor (Data) -> Void)?
 
@@ -96,9 +101,12 @@ final class LiveCameraCaptureBridge {
     private var frameDelegate: LiveCameraFrameDelegate?
     @ObservationIgnored nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
     private var startAttemptId = 0
-    private var runtimeErrorRetryCount = 0
-    private var lastRuntimeErrorAt: TimeInterval = 0
-    private static let maxConsecutiveRuntimeErrorRetries = 3
+    private var isFlipping = false
+    private var recoveryPolicy = LiveCameraRecoveryPolicy(
+        maxConsecutiveRetries: 3,
+        resetWindowSeconds: 15,
+        baseBackoffMilliseconds: 250
+    )
 
     deinit {
         for token in notificationTokens {
@@ -122,6 +130,7 @@ final class LiveCameraCaptureBridge {
     func start() async -> Bool {
         if isRunning { return true }
         guard !isStarting else { return false }
+        _ = recoveryPolicy.consumeForegroundRecovery()
         isStarting = true
         isInterrupted = false
         statusError = nil
@@ -150,7 +159,7 @@ final class LiveCameraCaptureBridge {
         let session = sessionForCapture()
         let outQ = outputQueue
 
-        let result: (device: AVCaptureDevice?, error: String?) = await withCheckedContinuation { continuation in
+        let result: (device: AVCaptureDevice?, output: AVCaptureVideoDataOutput?, error: String?) = await withCheckedContinuation { continuation in
             Self.sharedSessionQueue.async {
                 session.beginConfiguration()
                 session.sessionPreset = .vga640x480
@@ -160,7 +169,7 @@ final class LiveCameraCaptureBridge {
                 guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: targetPosition)
                         ?? AVCaptureDevice.default(for: .video) else {
                     session.commitConfiguration()
-                    continuation.resume(returning: (nil, "No camera available on this device."))
+                    continuation.resume(returning: (nil, nil, "No camera available on this device."))
                     return
                 }
 
@@ -168,43 +177,40 @@ final class LiveCameraCaptureBridge {
                     let input = try AVCaptureDeviceInput(device: device)
                     guard session.canAddInput(input) else {
                         session.commitConfiguration()
-                        continuation.resume(returning: (nil, "Could not attach camera input."))
+                        continuation.resume(returning: (nil, nil, "Could not attach camera input."))
                         return
                     }
                     session.addInput(input)
 
                     let output = AVCaptureVideoDataOutput()
                     output.alwaysDiscardsLateVideoFrames = true
-                    output.videoSettings = [
-                        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelBufferPixelFormatType_32BGRA_Safe,
-                    ]
                     output.setSampleBufferDelegate(delegate, queue: outQ)
                     guard session.canAddOutput(output) else {
                         session.commitConfiguration()
-                        continuation.resume(returning: (nil, "Could not attach video frame output."))
+                        continuation.resume(returning: (nil, nil, "Could not attach video frame output."))
                         return
                     }
                     session.addOutput(output)
+
+                    // Query availableVideoPixelFormatTypes AFTER connecting input + output to the session
+                    // (AVCaptureVideoDataOutput.h / TN3121) so the format matches the active device format.
+                    Self.applyPreferredPixelFormat(on: output)
+
                     // Changing a data output's rotation while running rebuilds the capture
                     // pipeline. Keep its buffers in native sensor orientation for the call.
-                    guard let conn = output.connection(with: .video), conn.isVideoRotationAngleSupported(0) else {
+                    guard Self.pinNativeOrientation(on: output) else {
                         session.commitConfiguration()
-                        continuation.resume(returning: (nil, "Could not configure camera orientation."))
+                        continuation.resume(returning: (nil, nil, "Could not configure camera orientation."))
                         return
-                    }
-                    conn.videoRotationAngle = 0
-                    if conn.isVideoMirroringSupported {
-                        conn.automaticallyAdjustsVideoMirroring = false
-                        conn.isVideoMirrored = false
                     }
                     session.commitConfiguration()
                     if !session.isRunning {
                         session.startRunning()
                     }
-                    continuation.resume(returning: (device, nil))
+                    continuation.resume(returning: (device, output, nil))
                 } catch {
                     session.commitConfiguration()
-                    continuation.resume(returning: (nil, "Camera failed: \(error.localizedDescription)"))
+                    continuation.resume(returning: (nil, nil, "Camera failed: \(error.localizedDescription)"))
                 }
             }
         }
@@ -217,20 +223,63 @@ final class LiveCameraCaptureBridge {
             return false
         }
 
+        if device.position == .front || device.position == .back {
+            position = device.position
+        }
+        videoDataOutput = result.output
         preview.observeRotation(of: device, delegate: delegate)
         isRunning = true
         isInterrupted = false
         return true
     }
 
+    private nonisolated static func applyPreferredPixelFormat(on output: AVCaptureVideoDataOutput) {
+        let available = output.availableVideoPixelFormatTypes
+        guard !available.isEmpty else {
+            if !(output.videoSettings?.isEmpty ?? true) {
+                output.videoSettings = [:]
+            }
+            return
+        }
+        let preferred = LiveCameraCapturePolicy.preferredPixelFormat(from: available)
+        let current = output.videoSettings?[kCVPixelBufferPixelFormatTypeKey as String] as? OSType
+        if current != preferred {
+            output.videoSettings = [
+                kCVPixelBufferPixelFormatTypeKey as String: preferred,
+            ]
+        }
+    }
+
+    @discardableResult
+    private nonisolated static func pinNativeOrientation(on output: AVCaptureVideoDataOutput) -> Bool {
+        guard let conn = output.connection(with: .video), conn.isVideoRotationAngleSupported(0) else {
+            return false
+        }
+        conn.videoRotationAngle = 0
+        if conn.isVideoMirroringSupported {
+            conn.automaticallyAdjustsVideoMirroring = false
+            conn.isVideoMirrored = false
+        }
+        return true
+    }
+
     func stop() {
+        stop(preserveForegroundRecovery: false)
+    }
+
+    private func stop(preserveForegroundRecovery: Bool) {
         startAttemptId += 1
+        if !preserveForegroundRecovery {
+            recoveryPolicy.reset()
+            isInterrupted = false
+        }
         guard isRunning || isStarting else { return }
         isRunning = false
         isStarting = false
-        isInterrupted = false
+        isInterrupted = preserveForegroundRecovery
         preview.stopObservingRotation()
         frameDelegate = nil
+        videoDataOutput = nil
 
         guard let session = captureSession else { return }
         Self.sharedSessionQueue.async {
@@ -244,11 +293,95 @@ final class LiveCameraCaptureBridge {
         }
     }
 
+    /// Atomically swaps camera inputs inside a single configuration transaction, retaining the
+    /// live `AVCaptureVideoDataOutput`, `LiveCameraFrameDelegate`, and Metal `CIContext` without
+    /// blacking out the viewfinder or mutating `position` when no alternate camera is available.
     func flipCamera() async {
-        guard isRunning, !isStarting else { return }
-        position = (position == .back) ? .front : .back
-        stop()
-        _ = await start()
+        guard isRunning, !isStarting, !isFlipping,
+              let session = captureSession,
+              let delegate = frameDelegate else { return }
+        isFlipping = true
+        defer { isFlipping = false }
+
+        let attempt = startAttemptId
+        let targetPosition: AVCaptureDevice.Position = (position == .back) ? .front : .back
+        let retainedOutput = videoDataOutput
+
+        let result: (device: AVCaptureDevice?, error: String?, rolledBack: Bool) = await withCheckedContinuation { continuation in
+            Self.sharedSessionQueue.async {
+                guard session.isRunning else {
+                    continuation.resume(returning: (nil, nil, false))
+                    return
+                }
+                guard let nextDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: targetPosition) else {
+                    // Single-camera hardware (e.g. Mac webcam): keep active feed and position unchanged.
+                    continuation.resume(returning: (nil, nil, false))
+                    return
+                }
+                if session.inputs.contains(where: { ($0 as? AVCaptureDeviceInput)?.device.uniqueID == nextDevice.uniqueID }) {
+                    // Already running on this exact physical camera — skip redundant swap.
+                    continuation.resume(returning: (nil, nil, false))
+                    return
+                }
+
+                let newInput: AVCaptureDeviceInput
+                do {
+                    newInput = try AVCaptureDeviceInput(device: nextDevice)
+                } catch {
+                    continuation.resume(returning: (nil, "Could not switch camera: \(error.localizedDescription)", false))
+                    return
+                }
+
+                session.beginConfiguration()
+                let previousInputs = session.inputs
+                for existing in previousInputs {
+                    session.removeInput(existing)
+                }
+
+                let activeOutput = retainedOutput ?? session.outputs.compactMap({ $0 as? AVCaptureVideoDataOutput }).first
+
+                guard session.canAddInput(newInput) else {
+                    for existing in previousInputs where session.canAddInput(existing) {
+                        session.addInput(existing)
+                    }
+                    // Re-adding previous inputs creates brand-new AVCaptureConnections with default
+                    // portrait rotation & auto-mirroring; re-pin native orientation before commit.
+                    if let activeOutput {
+                        Self.applyPreferredPixelFormat(on: activeOutput)
+                        Self.pinNativeOrientation(on: activeOutput)
+                    }
+                    session.commitConfiguration()
+                    continuation.resume(returning: (nil, "Could not attach switched camera input.", true))
+                    return
+                }
+
+                session.addInput(newInput)
+                if let activeOutput {
+                    Self.applyPreferredPixelFormat(on: activeOutput)
+                    Self.pinNativeOrientation(on: activeOutput)
+                }
+                // Pause frame encoding across the brief window until @MainActor observeRotation
+                // installs the new camera's horizon angle & mirroring flag.
+                delegate.clearOrientation()
+                session.commitConfiguration()
+                continuation.resume(returning: (nextDevice, nil, false))
+            }
+        }
+
+        guard attempt == startAttemptId, isRunning else { return }
+        guard let switchedDevice = result.device else {
+            if result.rolledBack {
+                preview.refreshPreviewAngle()
+            }
+            if let error = result.error {
+                statusError = error
+            }
+            return
+        }
+
+        statusError = nil
+        position = targetPosition
+        preview.observeRotation(of: switchedDevice, delegate: delegate)
     }
 
     func tearDownObservers() {
@@ -293,21 +426,39 @@ final class LiveCameraCaptureBridge {
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning else { return }
                     let now = ProcessInfo.processInfo.systemUptime
-                    if now - self.lastRuntimeErrorAt > 15 {
-                        self.runtimeErrorRetryCount = 0
-                    }
-                    self.lastRuntimeErrorAt = now
-                    self.runtimeErrorRetryCount += 1
-                    self.stop()
-                    guard self.runtimeErrorRetryCount <= Self.maxConsecutiveRuntimeErrorRetries else {
+                    let isForeground = UIApplication.shared.applicationState == .active
+                    let decision = self.recoveryPolicy.recordRuntimeError(
+                        at: now,
+                        isForegroundActive: isForeground
+                    )
+                    switch decision {
+                    case .deferUntilForeground:
+                        // Do not burn hardware retries while backgrounded/inactive; resume when foregrounded.
+                        self.stop(preserveForegroundRecovery: true)
+                    case .exhausted:
+                        self.stop(preserveForegroundRecovery: false)
                         self.statusError = "Camera paused after repeated hardware errors — tap Camera to retry."
-                        return
+                    case .retryAfterMilliseconds(let delayMs):
+                        // Recover cleanly from Duo fold/unfold camera hardware handoff glitches with exponential backoff.
+                        self.stop(preserveForegroundRecovery: true)
+                        let attempt = self.startAttemptId
+                        try? await Task.sleep(for: .milliseconds(delayMs))
+                        guard self.startAttemptId == attempt else { return }
+                        guard UIApplication.shared.applicationState == .active else {
+                            self.recoveryPolicy.deferRecoveryUntilForeground()
+                            return
+                        }
+                        _ = await self.start()
                     }
-                    // Recover cleanly from Duo fold/unfold camera hardware handoff glitches with exponential backoff.
-                    let delayMs = 250 * (1 << (self.runtimeErrorRetryCount - 1))
-                    let attempt = self.startAttemptId
-                    try? await Task.sleep(for: .milliseconds(delayMs))
-                    guard self.startAttemptId == attempt else { return }
+                }
+            }
+        )
+
+        notificationTokens.append(
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isRunning, !self.isStarting else { return }
+                    guard self.recoveryPolicy.consumeForegroundRecovery() else { return }
                     _ = await self.start()
                 }
             }
@@ -327,8 +478,6 @@ final class LiveCameraCaptureBridge {
         }
     }
 }
-
-private let kCVPixelBufferPixelFormatType_32BGRA_Safe: OSType = kCVPixelFormatType_32BGRA
 
 /// The session owns one viewfinder across portrait, landscape and fold transitions.
 /// UIKit sizes its backing layer. Layout never reconfigures the camera.

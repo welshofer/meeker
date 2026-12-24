@@ -1,4 +1,5 @@
 import CoreImage
+import CoreVideo
 import Foundation
 import MeekerCore
 import Testing
@@ -35,5 +36,99 @@ struct LiveCameraFrameTests {
             let alpha = stride(from: 3, to: pixels.count, by: 4).map { pixels[$0] }
             #expect(alpha == expected.map { $0 * 32 }, "angle \(angle), mirrored \(mirrored)")
         }
+    }
+
+    @Test func preferredPixelFormatPrioritizesBiPlanarYUV420fAndRendersNativeYUVBuffer() throws {
+        // Positive priority: 420f > 420v > 32BGRA
+        #expect(
+            LiveCameraCapturePolicy.preferredPixelFormat(from: [
+                kCVPixelFormatType_32BGRA,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            ]) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        )
+        #expect(
+            LiveCameraCapturePolicy.preferredPixelFormat(from: [
+                kCVPixelFormatType_32BGRA,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            ]) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        )
+        #expect(
+            LiveCameraCapturePolicy.preferredPixelFormat(from: []) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        )
+        // Negative controls: falls back to 32BGRA when bi-planar YUV is unavailable
+        #expect(
+            LiveCameraCapturePolicy.preferredPixelFormat(from: [kCVPixelFormatType_32BGRA]) == kCVPixelFormatType_32BGRA
+        )
+
+        // End-to-end CoreVideo 420f bi-planar pixel buffer renders cleanly through LiveCameraFrame.oriented
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            16,
+            8,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            nil,
+            &pixelBuffer
+        )
+        #expect(status == kCVReturnSuccess)
+        let buffer = try #require(pixelBuffer)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) {
+            memset(yBase, 200, CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) * CVPixelBufferGetHeightOfPlane(buffer, 0))
+        }
+        if let uvBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) {
+            memset(uvBase, 128, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) * CVPixelBufferGetHeightOfPlane(buffer, 1))
+        }
+
+        let oriented = LiveCameraFrame.oriented(CIImage(cvPixelBuffer: buffer), rotationAngle: 90, mirrored: true)
+        #expect(oriented.extent.width == 8 && oriented.extent.height == 16)
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        let cgImage = context.createCGImage(oriented, from: oriented.extent)
+        #expect(cgImage != nil)
+        #expect(cgImage?.width == 8 && cgImage?.height == 16)
+    }
+
+    @Test func recoveryPolicyDefersBackgroundErrorsAppliesExponentialBackoffAndResetsAfterWindow() {
+        var policy = LiveCameraRecoveryPolicy(
+            maxConsecutiveRetries: 3,
+            resetWindowSeconds: 15,
+            baseBackoffMilliseconds: 250
+        )
+
+        // Background errors never burn retries and mark foreground recovery pending.
+        let bg1 = policy.recordRuntimeError(at: 100, isForegroundActive: false)
+        let bg2 = policy.recordRuntimeError(at: 101, isForegroundActive: false)
+        #expect(bg1 == .deferUntilForeground)
+        #expect(bg2 == .deferUntilForeground)
+        #expect(policy.consecutiveRetries == 0)
+        #expect(policy.pendingForegroundRecovery)
+        let consumed1 = policy.consumeForegroundRecovery()
+        let consumed2 = policy.consumeForegroundRecovery()
+        #expect(consumed1)
+        #expect(!consumed2)
+
+        // Foreground errors apply bounded exponential backoff (250, 500, 1000ms), then exhaust.
+        let fg1 = policy.recordRuntimeError(at: 200, isForegroundActive: true)
+        let fg2 = policy.recordRuntimeError(at: 202, isForegroundActive: true)
+        let fg3 = policy.recordRuntimeError(at: 205, isForegroundActive: true)
+        let fg4 = policy.recordRuntimeError(at: 208, isForegroundActive: true)
+        #expect(fg1 == .retryAfterMilliseconds(250))
+        #expect(fg2 == .retryAfterMilliseconds(500))
+        #expect(fg3 == .retryAfterMilliseconds(1000))
+        #expect(fg4 == .exhausted)
+
+        // Negative control: after >15s of stability, retry counter resets cleanly.
+        let afterWindow = policy.recordRuntimeError(at: 230, isForegroundActive: true)
+        #expect(afterWindow == .retryAfterMilliseconds(250))
+        #expect(policy.consecutiveRetries == 1)
+
+        // Explicit manual reset clears pending recovery & retry count.
+        policy.deferRecoveryUntilForeground()
+        policy.reset()
+        #expect(policy.consecutiveRetries == 0)
+        let consumedAfterReset = policy.consumeForegroundRecovery()
+        #expect(!consumedAfterReset)
     }
 }
