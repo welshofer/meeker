@@ -113,12 +113,45 @@ function truncateCleanly(text: string, maxChars: number): string {
   return `${slice}…`;
 }
 
+function consumeMarkdownFenceState(
+  trimmedLine: string,
+  fence: { char: string; len: number } | null,
+): { char: string; len: number } | null {
+  const match = trimmedLine.match(/^(`{3,}|~{3,})/);
+  if (!match) return fence;
+  const ch = match[1][0];
+  const len = match[1].length;
+  if (!fence) {
+    // CommonMark §4.5: backtick fence info strings cannot contain backticks (prevents ```foo``` inline spans opening a fence).
+    if (ch === "`" && trimmedLine.slice(len).includes("`")) return null;
+    return { char: ch, len };
+  }
+  if (fence.char === ch && len >= fence.len && trimmedLine.slice(len).trim() === "") {
+    return null;
+  }
+  return fence;
+}
+
 function demoteMarkdownHeadings(markdown: string): string {
-  // Demote # and ## headings inside embedded source bodies so top-level report sections stay unambiguous.
-  return (markdown || "").replace(/^(#{1,2})(\s+)/gm, (_m, hashes: string, sp: string) => {
-    const nextLevel = Math.min(4, hashes.length + 2);
-    return `${"#".repeat(nextLevel)}${sp}`;
-  });
+  // Demote # and ## headings inside embedded source bodies (outside fenced code blocks)
+  // so top-level report sections stay unambiguous without corrupting fenced code samples.
+  const lines = (markdown || "").replace(/\r\n?/g, "\n").split("\n");
+  let fence: { char: string; len: number } | null = null;
+  return lines
+    .map(line => {
+      const trimmed = line.trim();
+      const nextFence = consumeMarkdownFenceState(trimmed, fence);
+      if (nextFence !== fence) {
+        fence = nextFence;
+        return line;
+      }
+      if (fence) return line;
+      return line.replace(/^(#{1,2})(\s+)/, (_m, hashes: string, sp: string) => {
+        const nextLevel = Math.min(4, hashes.length + 2);
+        return `${"#".repeat(nextLevel)}${sp}`;
+      });
+    })
+    .join("\n");
 }
 
 function formatSourceKindLabel(kind: UserSourceKind): string {
@@ -1917,9 +1950,16 @@ function buildPrimarySourceMarkdown(source: UserSourceAttachment, instructions?:
   return lines.join("\n").trim();
 }
 
+function attachedSourceMarker(sourceId: string): string | null {
+  const cleanId = sourceId.replace(/[^A-Za-z0-9_-]/g, "");
+  return cleanId ? `<!-- meeker-source:${cleanId} -->` : null;
+}
+
 function buildAttachedSourceMarkdownSection(source: UserSourceAttachment): string {
+  const marker = attachedSourceMarker(source.id);
   const lines: string[] = [
     `## Attached Source: ${source.title}`,
+    ...(marker ? [marker] : []),
     "",
   ];
 
@@ -1952,15 +1992,62 @@ function buildAttachedSourceMarkdownSection(source: UserSourceAttachment): strin
   return lines.join("\n").trim();
 }
 
-function removeAttachedSourceSectionFromMarkdown(markdown: string, sourceTitle: string): string {
-  const heading = `## Attached Source: ${sourceTitle}`;
+function removeAttachedSourceSectionFromMarkdown(
+  markdown: string,
+  sourceTitle: string,
+  sourceId?: string,
+): string {
   const lines = (markdown || "").replace(/\r\n?/g, "\n").split("\n");
-  const startIdx = lines.findIndex(line => line.trim() === heading);
+  const marker = sourceId ? attachedSourceMarker(sourceId) : null;
+  let startIdx = -1;
+
+  if (marker) {
+    let fence: { char: string; len: number } | null = null;
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      const nextFence = consumeMarkdownFenceState(trimmed, fence);
+      if (nextFence !== fence) {
+        fence = nextFence;
+        continue;
+      }
+      if (!fence && trimmed === marker) {
+        let prevIdx = i - 1;
+        while (prevIdx >= 0 && lines[prevIdx].trim() === "") prevIdx--;
+        startIdx = prevIdx >= 0 && lines[prevIdx].trim().startsWith("## Attached Source:") ? prevIdx : i;
+        break;
+      }
+    }
+  }
+
+  if (startIdx === -1) {
+    const heading = `## Attached Source: ${sourceTitle}`;
+    let fence: { char: string; len: number } | null = null;
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      const nextFence = consumeMarkdownFenceState(trimmed, fence);
+      if (nextFence !== fence) {
+        fence = nextFence;
+        continue;
+      }
+      if (!fence && trimmed === heading) {
+        startIdx = i;
+        break;
+      }
+    }
+  }
+
   if (startIdx === -1) return markdown;
 
   let endIdx = lines.length;
+  let fence: { char: string; len: number } | null = null;
   for (let i = startIdx + 1; i < lines.length; i++) {
-    if (/^##\s+/.test(lines[i].trim())) {
+    const trimmed = lines[i].trim();
+    const nextFence = consumeMarkdownFenceState(trimmed, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+      continue;
+    }
+    if (!fence && /^##\s+/.test(trimmed)) {
       endIdx = i;
       break;
     }
@@ -1978,6 +2065,18 @@ function mergeGroundingSources(existing: GroundingSource[], source: UserSourceAt
   if (!normalizedUrl) return existing;
   if (existing.some(s => s.uri.trim() === normalizedUrl)) return existing;
   return [...existing, { uri: normalizedUrl, title: source.title }];
+}
+
+function pruneDeletedSourceFromGroundingSources(
+  existing: GroundingSource[],
+  remainingUserSources: UserSourceAttachment[],
+  deletedSource: UserSourceAttachment,
+): GroundingSource[] {
+  const deletedUrl = deletedSource.url?.trim();
+  if (!deletedUrl) return existing;
+  const stillReferenced = remainingUserSources.some(s => s.url?.trim() === deletedUrl);
+  if (stillReferenced) return existing;
+  return existing.filter(s => s.uri.trim() !== deletedUrl);
 }
 
 function buildSourceSubtitle(source: UserSourceAttachment): string {
@@ -2221,6 +2320,34 @@ export async function ingestUserSourceToNewResearch(opts: {
   return { item, report, source };
 }
 
+// Per-report async FIFO lock to prevent concurrent attach/delete read-modify-write lost updates
+// and MAX_SOURCES_PER_REPORT cap bypasses while allowing slow extraction work to run in parallel.
+const reportSourceMutationLocks = new Map<string, Promise<void>>();
+
+async function withReportSourceMutationLock<T>(
+  userId: string,
+  reportId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = `${userId}\0${reportId}`;
+  const prev = reportSourceMutationLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next);
+  reportSourceMutationLocks.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (reportSourceMutationLocks.get(key) === chained) {
+      reportSourceMutationLocks.delete(key);
+    }
+  }
+}
+
 export async function attachUserSourceToReport(opts: {
   store: DataStore;
   userId: string;
@@ -2229,59 +2356,78 @@ export async function attachUserSourceToReport(opts: {
   extractOverride?: (input: IngestSourceInput) => Promise<UserSourceAttachment>;
 }): Promise<{ report: WhitePaperReport; source: UserSourceAttachment }> {
   const { store, userId, reportId, input, extractOverride } = opts;
-  const existing = await store.getWhitePaperReport(userId, reportId);
-  if (!existing) {
+
+  // Fast-fail preflight outside the lock so we don't waste extraction work on missing/full reports.
+  const preflight = await store.getWhitePaperReport(userId, reportId);
+  if (!preflight) {
     throw new SourceIngestionError("Research report not found", 404);
   }
-
-  const currentSources = Array.isArray(existing.userSources) ? existing.userSources : [];
-  if (currentSources.length >= MAX_SOURCES_PER_REPORT) {
+  const preflightSources = Array.isArray(preflight.userSources) ? preflight.userSources : [];
+  if (preflightSources.length >= MAX_SOURCES_PER_REPORT) {
     throw new SourceIngestionError(
       `Maximum of ${MAX_SOURCES_PER_REPORT} attached sources per report reached`,
       400,
     );
   }
 
+  // Run extraction outside the lock so multi-source uploads extract concurrently.
   const rawSource = extractOverride ? await extractOverride(input) : await extractUserSource(input);
   const source = normalizeSourceAttachment(rawSource);
 
-  const attachedSection = buildAttachedSourceMarkdownSection(source);
-  const baseMarkdown = (existing.markdown || "").trimEnd();
-  const nextMarkdown = baseMarkdown ? `${baseMarkdown}\n\n${attachedSection}` : attachedSection;
-  const nextWordCount = Math.max(1, countWords(nextMarkdown));
-  const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
-  const nextUserSources = [...currentSources, source];
-  const nextGroundingSources = mergeGroundingSources(existing.sources || [], source);
-  const existingIsUserSourcesOnly =
-    existing.originKind === "user_sources"
-    || (!existing.originKind && (existing.engine === "source-ingestion" || existing.engine === "byos-source-ingest"));
-  const nextOriginKind: ProjectOriginKind = existingIsUserSourcesOnly
-    ? "user_sources"
-    : (existing.originKind === "web_research" || existing.originKind === "hybrid" || (existing.sources?.length ?? 0) > 0)
-      ? "hybrid"
-      : "user_sources";
-  const now = new Date().toISOString();
+  const { updatedReport, updatedItem } = await withReportSourceMutationLock(userId, reportId, async () => {
+    const existing = await store.getWhitePaperReport(userId, reportId);
+    if (!existing) {
+      throw new SourceIngestionError("Research report not found", 404);
+    }
 
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...existing,
-    originKind: nextOriginKind,
-    markdown: nextMarkdown,
-    sources: nextGroundingSources,
-    userSources: nextUserSources,
-    wordCount: nextWordCount,
-    estimatedReadMinutes: nextReadMinutes,
-    updatedAt: now,
-  });
+    const currentSources = Array.isArray(existing.userSources) ? existing.userSources : [];
+    if (currentSources.length >= MAX_SOURCES_PER_REPORT) {
+      throw new SourceIngestionError(
+        `Maximum of ${MAX_SOURCES_PER_REPORT} attached sources per report reached`,
+        400,
+      );
+    }
 
-  let updatedItem: ActionItemRecord | null = null;
-  if (existing.actionItemId) {
-    updatedItem = await store.updateActionItem(userId, existing.actionItemId, {
-      userSourceCount: nextUserSources.length,
-      whitePaperWordCount: nextWordCount,
-      detailedAnswer: nextMarkdown,
+    const attachedSection = buildAttachedSourceMarkdownSection(source);
+    const baseMarkdown = (existing.markdown || "").trimEnd();
+    const nextMarkdown = baseMarkdown ? `${baseMarkdown}\n\n${attachedSection}` : attachedSection;
+    const nextWordCount = Math.max(1, countWords(nextMarkdown));
+    const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
+    const nextUserSources = [...currentSources, source];
+    const nextGroundingSources = mergeGroundingSources(existing.sources || [], source);
+    const existingIsUserSourcesOnly =
+      existing.originKind === "user_sources"
+      || (!existing.originKind && (existing.engine === "source-ingestion" || existing.engine === "byos-source-ingest"));
+    const nextOriginKind: ProjectOriginKind = existingIsUserSourcesOnly
+      ? "user_sources"
+      : (existing.originKind === "web_research" || existing.originKind === "hybrid" || (existing.sources?.length ?? 0) > 0)
+        ? "hybrid"
+        : "user_sources";
+    const now = new Date().toISOString();
+
+    const persistedReport = await store.upsertWhitePaperReport({
+      ...existing,
+      originKind: nextOriginKind,
+      markdown: nextMarkdown,
       sources: nextGroundingSources,
+      userSources: nextUserSources,
+      wordCount: nextWordCount,
+      estimatedReadMinutes: nextReadMinutes,
+      updatedAt: now,
     });
-  }
+
+    let persistedItem: ActionItemRecord | null = null;
+    if (existing.actionItemId) {
+      persistedItem = await store.updateActionItem(userId, existing.actionItemId, {
+        userSourceCount: nextUserSources.length,
+        whitePaperWordCount: nextWordCount,
+        detailedAnswer: nextMarkdown,
+        sources: nextGroundingSources,
+      });
+    }
+
+    return { updatedReport: persistedReport, updatedItem: persistedItem };
+  });
 
   emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
   if (updatedItem) {
@@ -2299,47 +2445,75 @@ export async function deleteUserSourceFromReport(opts: {
   sourceId: string;
 }): Promise<WhitePaperReport> {
   const { store, userId, reportId, sourceId } = opts;
-  const existing = await store.getWhitePaperReport(userId, reportId);
-  if (!existing) {
-    throw new SourceIngestionError("Research report not found", 404);
+
+  const { updatedReport, updatedItem, deletedSessionId } = await withReportSourceMutationLock(
+    userId,
+    reportId,
+    async () => {
+      const existing = await store.getWhitePaperReport(userId, reportId);
+      if (!existing) {
+        throw new SourceIngestionError("Research report not found", 404);
+      }
+
+      const currentSources = Array.isArray(existing.userSources) ? existing.userSources : [];
+      const target = currentSources.find(s => s.id === sourceId);
+      if (!target) {
+        throw new SourceIngestionError("Attached source not found", 404);
+      }
+
+      // Clear recall before dropping the reference needed to retry a failed delete.
+      let sessionToNotify: string | null = null;
+      if (target.id.startsWith("src_")) {
+        await store.deleteSession(userId, target.id);
+        sessionToNotify = target.id;
+      }
+
+      const nextUserSources = currentSources.filter(s => s.id !== sourceId);
+      const nextMarkdown = removeAttachedSourceSectionFromMarkdown(
+        existing.markdown || "",
+        target.title,
+        target.id,
+      );
+      const nextGroundingSources = pruneDeletedSourceFromGroundingSources(
+        existing.sources || [],
+        nextUserSources,
+        target,
+      );
+      const nextWordCount = Math.max(1, countWords(nextMarkdown));
+      const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
+      const now = new Date().toISOString();
+
+      const persistedReport = await store.upsertWhitePaperReport({
+        ...existing,
+        markdown: nextMarkdown,
+        sources: nextGroundingSources,
+        userSources: nextUserSources,
+        wordCount: nextWordCount,
+        estimatedReadMinutes: nextReadMinutes,
+        updatedAt: now,
+      });
+
+      let persistedItem: ActionItemRecord | null = null;
+      if (existing.actionItemId) {
+        persistedItem = await store.updateActionItem(userId, existing.actionItemId, {
+          userSourceCount: nextUserSources.length,
+          whitePaperWordCount: nextWordCount,
+          detailedAnswer: nextMarkdown,
+          sources: nextGroundingSources,
+        });
+      }
+
+      return {
+        updatedReport: persistedReport,
+        updatedItem: persistedItem,
+        deletedSessionId: sessionToNotify,
+      };
+    },
+  );
+
+  if (deletedSessionId) {
+    emitUserSyncEvent(userId, { type: "session_delete", sessionId: deletedSessionId });
   }
-
-  const currentSources = Array.isArray(existing.userSources) ? existing.userSources : [];
-  const target = currentSources.find(s => s.id === sourceId);
-  if (!target) {
-    throw new SourceIngestionError("Attached source not found", 404);
-  }
-
-  // Clear recall before dropping the reference needed to retry a failed delete.
-  if (target.id.startsWith("src_")) {
-    await store.deleteSession(userId, target.id);
-    emitUserSyncEvent(userId, { type: "session_delete", sessionId: target.id });
-  }
-
-  const nextUserSources = currentSources.filter(s => s.id !== sourceId);
-  const nextMarkdown = removeAttachedSourceSectionFromMarkdown(existing.markdown || "", target.title);
-  const nextWordCount = Math.max(1, countWords(nextMarkdown));
-  const nextReadMinutes = Math.max(1, Math.ceil(nextWordCount / 220));
-  const now = new Date().toISOString();
-
-  const updatedReport = await store.upsertWhitePaperReport({
-    ...existing,
-    markdown: nextMarkdown,
-    userSources: nextUserSources,
-    wordCount: nextWordCount,
-    estimatedReadMinutes: nextReadMinutes,
-    updatedAt: now,
-  });
-
-  let updatedItem: ActionItemRecord | null = null;
-  if (existing.actionItemId) {
-    updatedItem = await store.updateActionItem(userId, existing.actionItemId, {
-      userSourceCount: nextUserSources.length,
-      whitePaperWordCount: nextWordCount,
-      detailedAnswer: nextMarkdown,
-    });
-  }
-
   emitUserSyncEvent(userId, { type: "report_update", report: updatedReport });
   if (updatedItem) {
     emitUserSyncEvent(userId, { type: "action_upsert", item: updatedItem });
@@ -3102,6 +3276,220 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
       assert.equal(wpLaunchCalls[0].style, autoWp.report.style);
       assert.equal(wpLaunchCalls[0].visualThemeId, "executive_summary");
       assert.equal(wpLaunchCalls[0].instructions, "Highlight margin drivers");
+
+      // REL-2: Concurrent attach serialization, MAX_SOURCES_PER_REPORT enforcement under races,
+      // deterministic source-ID markdown deletion (duplicate titles + legacy fallback), and URL citation cleanup
+      {
+        const concReportId = "wp_rel2_conc";
+        const concItemId = "act_rel2_conc";
+        await store.upsertActionItem({
+          id: concItemId,
+          userId,
+          sessionId: "sess_rel2",
+          kind: "searchQuery",
+          title: "Concurrency Study",
+          notes: "",
+          status: "created",
+          uncertain: false,
+          explicitCommand: true,
+          sources: [{ uri: "https://example.com/shared-url", title: "Shared Ref" }],
+          createdAt: "2026-12-24T00:00:00.000Z",
+          updatedAt: "2026-12-24T00:00:00.000Z",
+        });
+        await store.upsertWhitePaperReport({
+          id: concReportId,
+          userId,
+          actionItemId: concItemId,
+          query: "Concurrency Study",
+          title: "Concurrency Study",
+          abstract: "Base report",
+          markdown: "## Overview\nBase overview text.\n\n## Attached Source: Legacy Notes\n\nLegacy content without marker.",
+          sources: [{ uri: "https://example.com/shared-url", title: "Shared Ref" }],
+          userSources: [
+            {
+              id: "src_legacy_0",
+              kind: "text",
+              title: "Legacy Notes",
+              summary: "Legacy summary",
+              extractedExcerpt: "Legacy content without marker.",
+              wordCount: 4,
+              addedAt: "2026-12-24T00:00:00.000Z",
+            },
+          ],
+          assets: [],
+          style: "editorial",
+          engine: "source-ingestion",
+          originKind: "user_sources",
+          status: "completed",
+          stageLabel: "Complete",
+          progressPercent: 100,
+          wordCount: 12,
+          estimatedReadMinutes: 1,
+          createdAt: "2026-12-24T00:00:00.000Z",
+          updatedAt: "2026-12-24T00:00:00.000Z",
+        });
+
+        // 1. Two concurrent attaches with the EXACT SAME title ("Meeting Notes") must BOTH persist without lost updates
+        const [dupA, dupB] = await Promise.all([
+          attachUserSourceToReport({
+            store,
+            userId,
+            reportId: concReportId,
+            input: { kind: "url", url: "https://example.com/unique-a" },
+            extractOverride: async () => {
+              await new Promise(r => setTimeout(r, 25));
+              return {
+                id: "src_dup_a",
+                kind: "url",
+                title: "Meeting Notes",
+                url: "https://example.com/unique-a",
+                summary: "Alpha body content",
+                extractedExcerpt: "```inline``` span does not open a fence.\nAlpha unique excerpt payload.",
+                wordCount: 9,
+                addedAt: "2026-12-24T00:01:00.000Z",
+              };
+            },
+          }),
+          attachUserSourceToReport({
+            store,
+            userId,
+            reportId: concReportId,
+            input: { kind: "url", url: "https://example.com/unique-b" },
+            extractOverride: async () => {
+              await new Promise(r => setTimeout(r, 10));
+              return {
+                id: "src_dup_b",
+                kind: "url",
+                title: "Meeting Notes",
+                url: "https://example.com/unique-b",
+                summary: "Beta body content",
+                extractedExcerpt: "```md\n## Fake Heading Inside Fence\n```\nBeta unique excerpt payload.",
+                wordCount: 8,
+                addedAt: "2026-12-24T00:01:01.000Z",
+              };
+            },
+          }),
+        ]);
+        assert.ok(dupA.source.id === "src_dup_a" && dupB.source.id === "src_dup_b");
+        const afterConc = (await store.getWhitePaperReport(userId, concReportId))!;
+        assert.equal(afterConc.userSources?.length, 3, "Concurrent attaches must not lose updates");
+        assert.ok(afterConc.markdown.includes("<!-- meeker-source:src_dup_a -->"));
+        assert.ok(afterConc.markdown.includes("<!-- meeker-source:src_dup_b -->"));
+        assert.ok(
+          afterConc.markdown.includes("\n## Fake Heading Inside Fence\n"),
+          "demoteMarkdownHeadings must preserve literal ## headings inside fenced code blocks",
+        );
+        assert.ok(afterConc.markdown.includes("Alpha unique excerpt payload."));
+        assert.ok(afterConc.markdown.includes("Beta unique excerpt payload."));
+
+        // Blank-line-separated marker removes preceding ## Attached Source heading cleanly
+        const blankSeparated = removeAttachedSourceSectionFromMarkdown(
+          "## Overview\nKeep me.\n\n## Attached Source: Blank Gap\n\n<!-- meeker-source:src_blank_gap -->\n\nDrop me.\n\n## Next\nStill here.",
+          "Blank Gap",
+          "src_blank_gap",
+        );
+        assert.ok(!blankSeparated.includes("## Attached Source: Blank Gap"));
+        assert.ok(!blankSeparated.includes("Drop me."));
+        assert.ok(blankSeparated.includes("Keep me.") && blankSeparated.includes("## Next\nStill here."));
+
+        // 2. Deleting src_dup_b (duplicate title + fenced `## ` heading inside excerpt) removes ONLY src_dup_b and prunes its exclusive URL
+        const afterDeleteB = await deleteUserSourceFromReport({
+          store,
+          userId,
+          reportId: concReportId,
+          sourceId: "src_dup_b",
+        });
+        assert.ok(afterDeleteB.markdown.includes("<!-- meeker-source:src_dup_a -->"), "First duplicate-titled source must stay intact");
+        assert.ok(afterDeleteB.markdown.includes("Alpha unique excerpt payload."));
+        assert.ok(!afterDeleteB.markdown.includes("<!-- meeker-source:src_dup_b -->"));
+        assert.ok(!afterDeleteB.markdown.includes("Beta unique excerpt payload."), "Fenced ## inside excerpt must not truncate deletion");
+        assert.ok(!afterDeleteB.sources.some(s => s.uri === "https://example.com/unique-b"), "Exclusive deleted URL must be pruned from report.sources");
+        assert.ok(afterDeleteB.sources.some(s => s.uri === "https://example.com/unique-a"), "Remaining source URL must stay in report.sources");
+        const itemAfterDeleteB = (await store.getActionItem(userId, concItemId))!;
+        assert.ok(!(itemAfterDeleteB.sources || []).some(s => s.uri === "https://example.com/unique-b"), "ActionItem sources must also prune deleted URL");
+
+        // 3. Negative control: deleting one of two sources sharing the same URL retains that URL in report.sources
+        await attachUserSourceToReport({
+          store,
+          userId,
+          reportId: concReportId,
+          input: { kind: "url", url: "https://example.com/shared-two" },
+          extractOverride: async () => ({
+            id: "src_shared_1",
+            kind: "url",
+            title: "Shared Link One",
+            url: "https://example.com/shared-two",
+            summary: "Shared 1",
+            extractedExcerpt: "Shared 1 text",
+            wordCount: 3,
+            addedAt: "2026-12-24T00:02:00.000Z",
+          }),
+        });
+        await attachUserSourceToReport({
+          store,
+          userId,
+          reportId: concReportId,
+          input: { kind: "url", url: "https://example.com/shared-two" },
+          extractOverride: async () => ({
+            id: "src_shared_2",
+            kind: "url",
+            title: "Shared Link Two",
+            url: "https://example.com/shared-two",
+            summary: "Shared 2",
+            extractedExcerpt: "Shared 2 text",
+            wordCount: 3,
+            addedAt: "2026-12-24T00:02:01.000Z",
+          }),
+        });
+        const afterSharedDel = await deleteUserSourceFromReport({
+          store,
+          userId,
+          reportId: concReportId,
+          sourceId: "src_shared_1",
+        });
+        assert.ok(afterSharedDel.sources.some(s => s.uri === "https://example.com/shared-two"), "URL still referenced by another userSource must be retained");
+
+        // 4. Legacy unmarked section still deletes cleanly via heading fallback
+        const afterLegacyDel = await deleteUserSourceFromReport({
+          store,
+          userId,
+          reportId: concReportId,
+          sourceId: "src_legacy_0",
+        });
+        assert.ok(!afterLegacyDel.markdown.includes("Legacy content without marker."));
+        assert.ok(afterLegacyDel.markdown.includes("Base overview text."));
+
+        // 5. Concurrent cap race: report currently has 2 userSources (src_dup_a, src_shared_2); firing 12 concurrent attaches must cap at MAX_SOURCES_PER_REPORT (10)
+        const raceResults = await Promise.allSettled(
+          Array.from({ length: 12 }, (_, idx) =>
+            attachUserSourceToReport({
+              store,
+              userId,
+              reportId: concReportId,
+              input: { kind: "text", text: `Concurrent note ${idx}` },
+              extractOverride: async () => {
+                await new Promise(r => setTimeout(r, 5 + (idx % 4) * 5));
+                return {
+                  id: `src_race_${idx}`,
+                  kind: "text",
+                  title: `Race Source ${idx}`,
+                  summary: `Race ${idx}`,
+                  extractedExcerpt: `Race excerpt ${idx}`,
+                  wordCount: 3,
+                  addedAt: "2026-12-24T00:03:00.000Z",
+                };
+              },
+            }),
+          ),
+        );
+        const fulfilled = raceResults.filter(r => r.status === "fulfilled");
+        const rejected = raceResults.filter(r => r.status === "rejected");
+        assert.equal(fulfilled.length, MAX_SOURCES_PER_REPORT - 2, "Exactly remaining slots up to MAX_SOURCES_PER_REPORT should succeed");
+        assert.equal(rejected.length, 4, "Overflow concurrent attaches must fail with 400 cap error");
+        const finalConc = (await store.getWhitePaperReport(userId, concReportId))!;
+        assert.equal(finalConc.userSources?.length, MAX_SOURCES_PER_REPORT);
+        assert.equal(reportSourceMutationLocks.size, 0, "Per-report lock map must drain cleanly after settlement");
+      }
     } finally {
       unsub();
     }

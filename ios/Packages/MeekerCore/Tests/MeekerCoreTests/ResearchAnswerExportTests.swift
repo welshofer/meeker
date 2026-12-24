@@ -135,4 +135,41 @@ struct ResearchAnswerExportTests {
         #expect(prepared.3.documentTitle.contains("2026-12-24"))
         #expect(ResearchPDFDocumentBuilder.suggestedBundleZipFilename(for: "Q4 Platform Strategy").hasSuffix("-whitepaper.zip"))
     }
+
+    @Test("Standalone HTML comment source markers stay hidden across HTML and section splitters without dropping prose or fenced comments")
+    func hidesStandaloneHTMLCommentMarkersInPDFHTML() {
+        let md = """
+        ## Attached Source: Architecture Notes
+        <!-- meeker-source:src_hidden_pdf_1 -->
+
+        Visible source paragraph with real evidence.
+
+        <!-- a --> Preserved inline prose <!-- b -->
+
+        ```html
+        <!-- preserved-fenced-comment -->
+        ```
+        """
+        let html = ResearchMarkdownHTMLConverter.renderMarkdownBlocks(md)
+        #expect(html.contains("Visible source paragraph with real evidence."))
+        #expect(!html.contains("meeker-source:src_hidden_pdf_1"))
+        #expect(html.contains("Preserved inline prose"))
+        #expect(html.contains("preserved-fenced-comment"))
+
+        let sections = ResearchMarkdownHTMLConverter.splitSections(md)
+        #expect(sections.count == 1)
+        let sectionMd = sections[0].markdown
+        #expect(!sectionMd.contains("meeker-source:src_hidden_pdf_1"))
+        #expect(sectionMd.contains("Preserved inline prose"))
+        #expect(sectionMd.contains("preserved-fenced-comment"))
+
+        let blocks = ResearchMarkdownHTMLConverter.splitSectionContentBlocks(md, assets: [], sectionId: "sec-0")
+        let combinedBlocks = blocks.compactMap { block -> String? in
+            if case .markdown(_, let text) = block { return text }
+            return nil
+        }.joined(separator: "\n")
+        #expect(!combinedBlocks.contains("meeker-source:src_hidden_pdf_1"))
+        #expect(combinedBlocks.contains("Preserved inline prose"))
+        #expect(combinedBlocks.contains("preserved-fenced-comment"))
+    }
 }

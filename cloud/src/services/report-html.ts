@@ -216,6 +216,13 @@ function renderMarkdownWithAssets(
       continue;
     }
 
+    // Standalone single HTML comment marker (e.g. <!-- meeker-source:src_123 -->);
+    // rejects lines with visible prose between two comments like `<!-- a --> text <!-- b -->`.
+    if (/^<!--(?:(?!-->)[\s\S])*-->$/.test(trimmed)) {
+      i++;
+      continue;
+    }
+
     // Horizontal rule
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
       out.push("<hr />");
@@ -319,6 +326,7 @@ function renderMarkdownWithAssets(
       && lines[i].trim()
       && !lines[i].trim().startsWith("```")
       && !lines[i].trim().startsWith(">")
+      && !/^<!--(?:(?!-->)[\s\S])*-->$/.test(lines[i].trim())
       && !/^!\[/.test(lines[i].trim())
       && !/^#{1,4}\s+/.test(lines[i].trim())
       && !/^[-*•]\s+/.test(lines[i].trim())
@@ -1267,5 +1275,33 @@ if (import.meta.url && process.argv[1] === fileURLToPath(import.meta.url)) {
 
   const md = buildWhitePaperExportMarkdown(sample);
   assert.ok(md.includes("## References & Grounded Sources") && md.includes("assets/fig-1.svg"));
+
+  // REL-2: Standalone HTML comment markers stay hidden while fenced comments and multi-comment prose lines stay intact
+  const withSourceMarker: WhitePaperReport = {
+    ...sample,
+    markdown: [
+      "## Attached Source: Notes",
+      "<!-- meeker-source:src_hidden_1 -->",
+      "",
+      "Visible attached content.",
+      "",
+      "<!-- a --> Preserved inline prose <!-- b -->",
+      "",
+      "```html",
+      "<!-- preserved-fenced-comment -->",
+      "```",
+    ].join("\n"),
+  };
+  const markedStandalone = renderWhitePaperStandaloneHTML(withSourceMarker, [], "editorial");
+  assert.ok(markedStandalone.includes("Visible attached content."));
+  assert.ok(!markedStandalone.includes("meeker-source:src_hidden_1"), "Standalone source markers must not render in HTML");
+  assert.ok(markedStandalone.includes("Preserved inline prose"), "Prose between two inline comments must not be dropped");
+  assert.ok(markedStandalone.includes("preserved-fenced-comment"), "Comments inside fenced code blocks must be preserved");
+  const markedDocs = renderWhitePaperGoogleDocsHTML(withSourceMarker, [], "editorial");
+  assert.ok(markedDocs.includes("Visible attached content."));
+  assert.ok(!markedDocs.includes("meeker-source:src_hidden_1"), "Standalone source markers must not render in Google Docs HTML");
+  assert.ok(markedDocs.includes("Preserved inline prose"));
+  assert.ok(markedDocs.includes("preserved-fenced-comment"));
+
   console.log("report-html self-check ✓ (6 base styles + curated Google Docs/HTML themes verified)");
 }

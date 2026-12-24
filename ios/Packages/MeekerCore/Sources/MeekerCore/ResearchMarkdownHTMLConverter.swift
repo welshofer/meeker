@@ -134,6 +134,16 @@ public enum ResearchMarkdownHTMLConverter {
         "image/gif",
     ]
 
+    /// Matches a single standalone HTML comment line (`<!-- ... -->`) while rejecting
+    /// lines containing visible prose between two comments (`<!-- a --> text <!-- b -->`).
+    private static func isStandaloneHTMLCommentLine(_ trimmed: String) -> Bool {
+        guard trimmed.hasPrefix("<!--"), trimmed.hasSuffix("-->"), trimmed.count >= 7 else {
+            return false
+        }
+        let inner = trimmed.dropFirst(4).dropLast(3)
+        return !inner.contains("-->")
+    }
+
     /// Splits a Markdown brief into ordered sections at top-level `## ` headings (ignoring fenced code blocks).
     public static func splitSections(_ markdown: String) -> [MarkdownSectionSlice] {
         let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -147,7 +157,11 @@ public enum ResearchMarkdownHTMLConverter {
 
         for line in lines {
             let stripped = line.trimmingCharacters(in: .whitespaces)
-            if !fence.consume(stripped) && stripped.hasPrefix("## ") {
+            let insideFence = fence.consume(stripped)
+            if !insideFence && isStandaloneHTMLCommentLine(stripped) {
+                continue
+            }
+            if !insideFence && stripped.hasPrefix("## ") {
                 if !currentLines.isEmpty {
                     sections.append((currentHeading, currentLines))
                 }
@@ -177,11 +191,6 @@ public enum ResearchMarkdownHTMLConverter {
         assets: [WhitePaperAsset],
         sectionId: String
     ) -> [WhitePaperContentBlock] {
-        guard !assets.isEmpty else {
-            let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? [] : [.markdown(id: "\(sectionId)-md-0", text: trimmed)]
-        }
-
         let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var blocks: [WhitePaperContentBlock] = []
         var buffer: [String] = []
@@ -198,7 +207,12 @@ public enum ResearchMarkdownHTMLConverter {
         var fence = BacktickFence()
         while i < lines.count {
             let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
-            if !fence.consume(trimmed), let img = parseStandaloneImageLine(trimmed) {
+            let insideFence = fence.consume(trimmed)
+            if !insideFence && isStandaloneHTMLCommentLine(trimmed) {
+                i += 1
+                continue
+            }
+            if !assets.isEmpty, !insideFence, let img = parseStandaloneImageLine(trimmed) {
                 let cleanFile = img.src.replacingOccurrences(of: "assets/", with: "")
                 if let asset = assets.first(where: { $0.fileName == cleanFile || $0.id == cleanFile }) {
                     flushBuffer()
@@ -1158,6 +1172,12 @@ public enum ResearchMarkdownHTMLConverter {
                 continue
             }
 
+            // 1b. Standalone single HTML comment marker (e.g. <!-- meeker-source:src_123 -->)
+            if isStandaloneHTMLCommentLine(trimmed) {
+                i += 1
+                continue
+            }
+
             // 2. Horizontal rule
             if matchesRegex(trimmed, regex: horizontalRuleRegex) {
                 html.append("<hr />")
@@ -1280,6 +1300,7 @@ public enum ResearchMarkdownHTMLConverter {
                 let pTrim = lines[i].trimmingCharacters(in: .whitespaces)
                 var fenceProbe = BacktickFence()
                 if pTrim.isEmpty || fenceProbe.consume(pTrim) || pTrim.hasPrefix(">")
+                    || isStandaloneHTMLCommentLine(pTrim)
                     || parseStandaloneImageLine(pTrim) != nil
                     || parseHeading(pTrim) != nil || isUnorderedListItem(pTrim) || isOrderedListItem(pTrim) {
                     break
