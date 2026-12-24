@@ -407,14 +407,15 @@ final class SpeechCaptureEngine {
 
     /// Stops recording and returns the captured WAV file URL (if audio buffers were captured).
     @discardableResult
-    func stopRecording(allowFinalDrain: Bool = true) -> URL? {
+    func stopRecording(allowFinalDrain: Bool = true, playHaptic: Bool = true) -> URL? {
         // Text-only conversations also call stop. Leave the shared audio session
         // available for other playback when this recorder is idle.
         if !allowFinalDrain {
             finishDrainingFinalTranscript()
         }
-        let url = isRecording ? stopRecordingInternal(deactivateSession: true, allowFinalDrain: allowFinalDrain) : nil
-        if url != nil {
+        let wasRecording = isRecording
+        let url = wasRecording ? stopRecordingInternal(deactivateSession: true, allowFinalDrain: allowFinalDrain) : nil
+        if wasRecording && playHaptic {
             AppleHapticsEngine.shared.play(.voiceStop)
         }
         lastCapturedAudioURL = url

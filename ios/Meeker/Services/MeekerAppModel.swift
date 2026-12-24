@@ -1359,7 +1359,9 @@ final class MeekerAppModel {
             next.morningBriefingEnabled = remotePrefs.morningBriefingEnabled
             next.morningBriefingHour = remotePrefs.morningBriefingHour
             next.morningBriefingMinute = remotePrefs.morningBriefingMinute
+            next.enableHaptics = remotePrefs.enableHaptics
             preferences = next
+            applyHapticsPreference(next.enableHaptics)
             persistAndReloadWidgets()
         }
     }
@@ -1391,8 +1393,15 @@ final class MeekerAppModel {
         self.lastActionsETag = nil
         self.lastAppliedStoreVersion = max(self.lastAppliedStoreVersion, state.stateVersion)
         self.persistVersionTracker.advance(to: state.stateVersion)
-        MeekerHaptics.isEnabled = state.preferences.enableHaptics
+        applyHapticsPreference(state.preferences.enableHaptics)
         warmCachedReportsForResearchItems()
+    }
+
+    private func applyHapticsPreference(_ enabled: Bool) {
+        MeekerHaptics.isEnabled = enabled
+        if !enabled {
+            AppleHapticsEngine.shared.stopEngine()
+        }
     }
 
     private func persistAndReloadWidgets(
@@ -2289,7 +2298,7 @@ final class MeekerAppModel {
         preferences.defaultVideoAspectRatio = remote.defaultVideoAspectRatio
         preferences.defaultVideoBurnCaptions = remote.defaultVideoBurnCaptions
         preferences.updatedAt = remote.updatedAt
-        MeekerHaptics.isEnabled = preferences.enableHaptics
+        applyHapticsPreference(preferences.enableHaptics)
     }
 
     // MARK: - Deep Linking (from Interactive Widgets, Lock Screen, Control Center)
@@ -2768,7 +2777,6 @@ final class MeekerAppModel {
         speech.finishDrainingFinalTranscript()
         LiveActivityManager.shared.end()
         transcript = transcriptAtRecordingStart
-        MeekerHaptics.recordingStopped()
     }
 
     func scheduleConflict(for item: ActionItem) async -> ConflictAssessment? {
@@ -2783,12 +2791,10 @@ final class MeekerAppModel {
 
     func toggleRecording() async {
         if speech.isRecording {
-            MeekerHaptics.recordingStopped()
             let recordedWavURL = speech.stopRecording()
             LiveActivityManager.shared.end()
             await finishStoppedRecording(recordedWavURL: recordedWavURL)
         } else {
-            MeekerHaptics.recordingStarted()
             dismissUndoClearBanner()
             discardPendingRetryAudio()
             transcriptAtRecordingStart = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -11524,7 +11530,7 @@ final class MeekerAppModel {
         let previousShowInToday = preferences.showAppleRemindersInToday
         mutatePrefs(&preferences)
         preferences.updatedAt = DateFormatting.isoString()
-        MeekerHaptics.isEnabled = preferences.enableHaptics
+        applyHapticsPreference(preferences.enableHaptics)
         persistAndReloadWidgets()
         if preferences.syncAppleCalendar && !previousCalendar {
             Task { await self.refreshWidgetCalendarSnapshot() }
@@ -11552,7 +11558,9 @@ final class MeekerAppModel {
             proofResult: proofResult,
             compaction: compaction
         )
-        if speech.isRecording { speech.stopRecording(allowFinalDrain: false) }
+        if speech.isRecording, let url = speech.stopRecording(allowFinalDrain: false, playHaptic: false) {
+            try? FileManager.default.removeItem(at: url)
+        }
         speech.finishDrainingFinalTranscript()
         LiveActivityManager.shared.end()
         debounceTask?.cancel()
@@ -11644,7 +11652,9 @@ final class MeekerAppModel {
         captureDraft = ""
         resetCaptureConversationState()
         dismissUndoClearBanner()
-        speech.stopRecording()
+        if let url = speech.stopRecording(allowFinalDrain: false, playHaptic: false) {
+            try? FileManager.default.removeItem(at: url)
+        }
         LiveActivityManager.shared.end()
         debounceTask?.cancel()
         activePipelineTask?.cancel()
@@ -11749,7 +11759,9 @@ final class MeekerAppModel {
         if activeSessionId == session.id {
             captureDraft = ""
             resetCaptureConversationState()
-            speech.stopRecording()
+            if let url = speech.stopRecording(allowFinalDrain: false, playHaptic: false) {
+                try? FileManager.default.removeItem(at: url)
+            }
             LiveActivityManager.shared.end()
             debounceTask?.cancel()
             activePipelineTask?.cancel()
@@ -11821,7 +11833,9 @@ final class MeekerAppModel {
             captureAnswers = session.captureAnswers ?? [:]
         }
         dismissUndoClearBanner()
-        speech.stopRecording()
+        if let url = speech.stopRecording(allowFinalDrain: false, playHaptic: false) {
+            try? FileManager.default.removeItem(at: url)
+        }
         LiveActivityManager.shared.end()
         debounceTask?.cancel()
         activePipelineTask?.cancel()

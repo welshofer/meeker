@@ -306,6 +306,11 @@ public enum AppleHapticSignature: String, CaseIterable, Sendable, Equatable {
             ]
         }
     }
+
+    /// Gate CoreHaptics playback on both the user's Haptics preference and hardware Taptic capability.
+    public static func shouldPlay(hapticsEnabled: Bool, hardwareSupportsHaptics: Bool) -> Bool {
+        hapticsEnabled && hardwareSupportsHaptics
+    }
 }
 
 /// Interactive `UNNotificationAction` identifiers handled from iPhone Lock Screen,

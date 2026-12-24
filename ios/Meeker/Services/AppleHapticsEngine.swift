@@ -15,7 +15,13 @@ final class AppleHapticsEngine {
     private var supportsHaptics: Bool { CHHapticEngine.capabilitiesForHardware().supportsHaptics }
 
     func play(_ signature: AppleHapticSignature) {
-        guard supportsHaptics else { return }
+        guard AppleHapticSignature.shouldPlay(
+            hapticsEnabled: MeekerHaptics.isEnabled,
+            hardwareSupportsHaptics: supportsHaptics
+        ) else {
+            if !MeekerHaptics.isEnabled { stopEngine() }
+            return
+        }
         do {
             let hapticEngine = try prepareEngineIfNeeded()
             let events = signature.pulses.map { pulse in
@@ -36,6 +42,11 @@ final class AppleHapticsEngine {
         }
     }
 
+    func stopEngine() {
+        engine?.stop(completionHandler: nil)
+        engine = nil
+    }
+
     private func prepareEngineIfNeeded() throws -> CHHapticEngine {
         if let existing = engine {
             try? existing.start()
@@ -45,7 +56,15 @@ final class AppleHapticsEngine {
         created.isAutoShutdownEnabled = true
         created.resetHandler = { [weak self] in
             Task { @MainActor [weak self] in
-                try? self?.engine?.start()
+                guard let self else { return }
+                guard AppleHapticSignature.shouldPlay(
+                    hapticsEnabled: MeekerHaptics.isEnabled,
+                    hardwareSupportsHaptics: self.supportsHaptics
+                ) else {
+                    self.stopEngine()
+                    return
+                }
+                try? self.engine?.start()
             }
         }
         created.stoppedHandler = { [weak self] _ in
@@ -59,5 +78,6 @@ final class AppleHapticsEngine {
     }
     #else
     func play(_ signature: AppleHapticSignature) {}
+    func stopEngine() {}
     #endif
 }
