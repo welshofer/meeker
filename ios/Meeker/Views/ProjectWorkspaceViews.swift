@@ -1355,14 +1355,19 @@ private enum WorkspaceReportResolver {
         reportId: String,
         assetId: String,
         in model: MeekerAppModel
-    ) -> UIImage? {
-        guard let r = model.whitePaperReports[reportId] else { return nil }
-        if let asset = r.assets.first(where: { $0.id == assetId }) ?? r.coverAsset,
-           let payload = model.whitePaperAssetPayload(reportId: reportId, asset: asset),
-           let image = UIImage(data: payload.data) {
-            return image
+    ) async -> UIImage? {
+        guard let r = model.whitePaperReports[reportId],
+              let asset = r.assets.first(where: { $0.id == assetId }) ?? r.coverAsset,
+              let payload = await model.loadWhitePaperAssetPayloadAsync(reportId: reportId, asset: asset),
+              !payload.data.isEmpty else {
+            return nil
         }
-        return nil
+        return await DecodedImageCache.shared.image(
+            namespace: "wp-cover",
+            id: "\(reportId)::\(asset.id)",
+            data: payload.data,
+            maxPixelDimension: ThumbnailDecodePolicy.shelfCardMaxPixelDimension
+        )
     }
 
     static func loadThumbnail(
@@ -1373,31 +1378,41 @@ private enum WorkspaceReportResolver {
     ) async -> UIImage? {
         let trimmedAsset = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAsset.isEmpty else { return nil }
+        let maxPx = ThumbnailDecodePolicy.shelfCardMaxPixelDimension
         switch kind {
         case .video:
-            if let data = model.cachedVideoThumbnailData(reportId: reportId, assetId: trimmedAsset),
-               let img = UIImage(data: data) {
-                return img
+            let data: Data?
+            if let cached = model.cachedVideoThumbnailData(reportId: reportId, assetId: trimmedAsset) {
+                data = cached
+            } else {
+                data = try? await model.loadVideoThumbnailData(reportId: reportId, assetId: trimmedAsset, forceRefresh: false)
             }
-            if let data = try? await model.loadVideoThumbnailData(reportId: reportId, assetId: trimmedAsset, forceRefresh: false),
-               let img = UIImage(data: data) {
-                return img
-            }
-            return nil
+            guard let data, !data.isEmpty else { return nil }
+            return await DecodedImageCache.shared.image(
+                namespace: "video-thumb",
+                id: "\(reportId)::\(trimmedAsset)",
+                data: data,
+                maxPixelDimension: maxPx
+            )
         case .parallaxStory:
             return await model.loadParallaxStoryThumbnail(reportId: reportId, assetId: trimmedAsset)
         case .infographic:
             let cacheKey = MeekerAppModel.infographicCacheKey(reportId: reportId, assetId: trimmedAsset)
-            if let data = model.infographicImageCache[cacheKey], let img = UIImage(data: data) {
-                return img
+            let data: Data?
+            if let cached = model.infographicImageCache[cacheKey] {
+                data = cached
+            } else {
+                data = try? await model.loadInfographicImageData(reportId: reportId, assetId: trimmedAsset, forceRefresh: false)
             }
-            if let data = try? await model.loadInfographicImageData(reportId: reportId, assetId: trimmedAsset, forceRefresh: false),
-               let img = UIImage(data: data) {
-                return img
-            }
-            return nil
+            guard let data, !data.isEmpty else { return nil }
+            return await DecodedImageCache.shared.image(
+                namespace: "infographic-thumb",
+                id: cacheKey,
+                data: data,
+                maxPixelDimension: maxPx
+            )
         case .whitePaper:
-            return loadWhitePaperCoverImage(reportId: reportId, assetId: trimmedAsset, in: model)
+            return await loadWhitePaperCoverImage(reportId: reportId, assetId: trimmedAsset, in: model)
         case .audio, .slides, .googleDoc, .googleSheet:
             return nil
         }

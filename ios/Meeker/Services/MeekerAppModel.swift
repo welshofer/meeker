@@ -6,6 +6,23 @@ import UIKit
 import WebKit
 import WidgetKit
 
+private final class MediaDiskGenerationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    func current() -> UInt64 {
+        lock.withLock { generation }
+    }
+
+    @discardableResult
+    func advance() -> UInt64 {
+        lock.withLock {
+            generation &+= 1
+            return generation
+        }
+    }
+}
+
 /// Thread-safe one-shot box for a `UIBackgroundTaskIdentifier` so the UIKit
 /// expiration handler can call `UIApplication.shared.endBackgroundTask`
 /// synchronously before returning without double-ending or colliding with a
@@ -377,6 +394,8 @@ final class MeekerAppModel {
     @ObservationIgnored private var activeReminderRefresh: UUID?
     @ObservationIgnored private var lastAppleRemindersRefreshAt: Date?
     @ObservationIgnored private var accountSession = AccountSession()
+    @ObservationIgnored private let mediaDiskQueue = DispatchQueue(label: "com.meeker.media.disk", qos: .utility)
+    @ObservationIgnored private let mediaDiskGeneration = MediaDiskGenerationBox()
     /// Observable token rotated whenever `clearAccountScopedCachesAndTasks()` runs so active sheets
     /// (such as MeetingModeSheet) can cancel ongoing capture and dismiss across account boundaries.
     private(set) var accountBoundaryToken = UUID()
@@ -6193,21 +6212,27 @@ final class MeekerAppModel {
         let activeAsset = whitePaperReports[reportId]?.infographicAssetId?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
+        var urlsToRemove: [URL] = []
         if let effectiveAsset {
             let key = Self.infographicCacheKey(reportId: reportId, assetId: effectiveAsset)
             removeInfographicCacheEntry(forKey: key)
-            try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: effectiveAsset))
+            urlsToRemove.append(infographicImageDiskURL(for: reportId, assetId: effectiveAsset))
             if effectiveAsset == activeAsset || (activeAsset == nil && effectiveAsset == "infographic-main") {
                 removeInfographicCacheEntry(forKey: reportId)
-                try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: nil))
+                urlsToRemove.append(infographicImageDiskURL(for: reportId, assetId: nil))
             }
         } else {
             removeInfographicCacheEntry(forKey: reportId)
-            try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: nil))
+            urlsToRemove.append(infographicImageDiskURL(for: reportId, assetId: nil))
             if let activeAsset, !activeAsset.isEmpty {
                 let activeKey = Self.infographicCacheKey(reportId: reportId, assetId: activeAsset)
                 removeInfographicCacheEntry(forKey: activeKey)
-                try? FileManager.default.removeItem(at: infographicImageDiskURL(for: reportId, assetId: activeAsset))
+                urlsToRemove.append(infographicImageDiskURL(for: reportId, assetId: activeAsset))
+            }
+        }
+        mediaDiskQueue.async {
+            for url in urlsToRemove {
+                try? FileManager.default.removeItem(at: url)
             }
         }
     }
@@ -6221,13 +6246,15 @@ final class MeekerAppModel {
         }
         let safeReport = Self.sanitizeInfographicFileToken(reportId, fallback: "infographic")
         let dir = infographicImageDirectoryURL()
-        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-            for file in files {
-                let name = file.lastPathComponent
-                if name == "infographic-\(safeReport).bin"
-                    || name.hasPrefix("infographic-\(safeReport)-")
-                    || name == "\(safeReport).img" {
-                    try? FileManager.default.removeItem(at: file)
+        mediaDiskQueue.async {
+            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for file in files {
+                    let name = file.lastPathComponent
+                    if name == "infographic-\(safeReport).bin"
+                        || name.hasPrefix("infographic-\(safeReport)-")
+                        || name == "\(safeReport).img" {
+                        try? FileManager.default.removeItem(at: file)
+                    }
                 }
             }
         }
@@ -6240,6 +6267,8 @@ final class MeekerAppModel {
         assetId: String? = nil,
         forceRefresh: Bool = false
     ) async throws -> Data {
+        let sessionGen = accountSession.generation
+        let diskGen = mediaDiskGeneration.current()
         let cleanAsset = assetId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveAsset = (cleanAsset?.isEmpty == false) ? cleanAsset : nil
         let cacheKey = Self.infographicCacheKey(reportId: reportId, assetId: effectiveAsset)
@@ -6249,29 +6278,57 @@ final class MeekerAppModel {
             return cached
         }
         let diskURL = infographicImageDiskURL(for: reportId, assetId: effectiveAsset)
-        if !forceRefresh,
-           let diskData = try? Data(contentsOf: diskURL),
-           diskData.count > 256 {
-            storeCachedInfographicImageData(diskData, reportId: reportId, assetId: effectiveAsset)
-            return diskData
+        if !forceRefresh {
+            let diskQueue = mediaDiskQueue
+            let diskData: Data? = await withCheckedContinuation { continuation in
+                diskQueue.async {
+                    guard let data = try? Data(contentsOf: diskURL), data.count > 256 else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: data)
+                }
+            }
+            guard accountSession.generation == sessionGen else { throw CancellationError() }
+            if let diskData {
+                storeCachedInfographicImageData(diskData, reportId: reportId, assetId: effectiveAsset)
+                return diskData
+            }
         }
         await ensureFirebaseAuthSession()
+        guard accountSession.generation == sessionGen else { throw CancellationError() }
         let fetched = try await performAuthedCloudCall {
             try await self.api.fetchWhitePaperInfographicImage(reportId: reportId, assetId: effectiveAsset)
         }
-        let dir = diskURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? fetched.data.write(to: diskURL, options: [.atomic])
-        if effectiveAsset == nil,
-           let activeAsset = whitePaperReports[reportId]?.infographicAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !activeAsset.isEmpty {
-            let activeURL = infographicImageDiskURL(for: reportId, assetId: activeAsset)
-            try? fetched.data.write(to: activeURL, options: [.atomic])
+        guard accountSession.generation == sessionGen else { throw CancellationError() }
+        let activeURL: URL? = {
+            guard effectiveAsset == nil,
+                  let activeAsset = whitePaperReports[reportId]?.infographicAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !activeAsset.isEmpty else {
+                return nil
+            }
+            return infographicImageDiskURL(for: reportId, assetId: activeAsset)
+        }()
+        let fetchedData = fetched.data
+        let pruneDir = infographicImageDirectoryURL()
+        let genBox = mediaDiskGeneration
+        mediaDiskQueue.async {
+            guard genBox.current() == diskGen else { return }
+            let dir = diskURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? fetchedData.write(to: diskURL, options: AppleDataProtection.cacheWriteOptions)
+            AppleDataProtection.applyProtection(to: diskURL, excludeFromBackup: true)
+            if let activeURL {
+                try? fetchedData.write(to: activeURL, options: AppleDataProtection.cacheWriteOptions)
+                AppleDataProtection.applyProtection(to: activeURL, excludeFromBackup: true)
+            }
+            Task { @MainActor in
+                MeekerMediaCache.shared.scheduleDiskPrune(
+                    directory: pruneDir,
+                    maxBytes: MeekerMediaCache.maxInfographicDiskBytes
+                )
+            }
         }
-        MeekerMediaCache.shared.scheduleDiskPrune(
-            directory: infographicImageDirectoryURL(),
-            maxBytes: MeekerMediaCache.maxInfographicDiskBytes
-        )
         storeCachedInfographicImageData(fetched.data, reportId: reportId, assetId: effectiveAsset)
         return fetched.data
     }
@@ -6600,14 +6657,15 @@ final class MeekerAppModel {
         let activeAsset = report?.videoAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeThumb = report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        var urlsToRemove: [URL] = []
         if let effectiveAsset {
             removeVideoThumbnailCacheEntry(forKey: Self.videoCacheKey(reportId: reportId, assetId: effectiveAsset))
-            try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: effectiveAsset))
-            try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: effectiveAsset))
+            urlsToRemove.append(videoMediaDiskURL(for: reportId, assetId: effectiveAsset))
+            urlsToRemove.append(videoThumbnailDiskURL(for: reportId, assetId: effectiveAsset))
         }
         if let effectiveThumb {
             removeVideoThumbnailCacheEntry(forKey: Self.videoCacheKey(reportId: reportId, assetId: effectiveThumb))
-            try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: effectiveThumb))
+            urlsToRemove.append(videoThumbnailDiskURL(for: reportId, assetId: effectiveThumb))
         }
         let matchesActive = effectiveAsset == nil
             || effectiveAsset == activeAsset
@@ -6615,18 +6673,23 @@ final class MeekerAppModel {
             || (activeAsset == nil && effectiveAsset == "video-main")
         if matchesActive {
             removeVideoThumbnailCacheEntry(forKey: reportId)
-            try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: nil))
-            try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: nil))
+            urlsToRemove.append(videoMediaDiskURL(for: reportId, assetId: nil))
+            urlsToRemove.append(videoThumbnailDiskURL(for: reportId, assetId: nil))
             if effectiveAsset == nil {
                 if let activeAsset, !activeAsset.isEmpty {
                     removeVideoThumbnailCacheEntry(forKey: Self.videoCacheKey(reportId: reportId, assetId: activeAsset))
-                    try? FileManager.default.removeItem(at: videoMediaDiskURL(for: reportId, assetId: activeAsset))
-                    try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: activeAsset))
+                    urlsToRemove.append(videoMediaDiskURL(for: reportId, assetId: activeAsset))
+                    urlsToRemove.append(videoThumbnailDiskURL(for: reportId, assetId: activeAsset))
                 }
                 if let activeThumb, !activeThumb.isEmpty {
                     removeVideoThumbnailCacheEntry(forKey: Self.videoCacheKey(reportId: reportId, assetId: activeThumb))
-                    try? FileManager.default.removeItem(at: videoThumbnailDiskURL(for: reportId, assetId: activeThumb))
+                    urlsToRemove.append(videoThumbnailDiskURL(for: reportId, assetId: activeThumb))
                 }
+            }
+        }
+        mediaDiskQueue.async {
+            for url in urlsToRemove {
+                try? FileManager.default.removeItem(at: url)
             }
         }
     }
@@ -6639,20 +6702,24 @@ final class MeekerAppModel {
             removeVideoThumbnailCacheEntry(forKey: key)
         }
         let safeReport = Self.sanitizeVideoFileToken(reportId, fallback: "video")
-        let fm = FileManager.default
-        if let mediaFiles = try? fm.contentsOfDirectory(at: videoMediaDirectoryURL(), includingPropertiesForKeys: nil) {
-            for file in mediaFiles {
-                let name = file.lastPathComponent
-                if name == "video-\(safeReport).mp4" || name.hasPrefix("video-\(safeReport)-") {
-                    try? fm.removeItem(at: file)
+        let mediaDir = videoMediaDirectoryURL()
+        let thumbDir = videoThumbnailDirectoryURL()
+        mediaDiskQueue.async {
+            let fm = FileManager.default
+            if let mediaFiles = try? fm.contentsOfDirectory(at: mediaDir, includingPropertiesForKeys: nil) {
+                for file in mediaFiles {
+                    let name = file.lastPathComponent
+                    if name == "video-\(safeReport).mp4" || name.hasPrefix("video-\(safeReport)-") {
+                        try? fm.removeItem(at: file)
+                    }
                 }
             }
-        }
-        if let thumbFiles = try? fm.contentsOfDirectory(at: videoThumbnailDirectoryURL(), includingPropertiesForKeys: nil) {
-            for file in thumbFiles {
-                let name = file.lastPathComponent
-                if name == "thumb-\(safeReport).jpg" || name.hasPrefix("thumb-\(safeReport)-") {
-                    try? fm.removeItem(at: file)
+            if let thumbFiles = try? fm.contentsOfDirectory(at: thumbDir, includingPropertiesForKeys: nil) {
+                for file in thumbFiles {
+                    let name = file.lastPathComponent
+                    if name == "thumb-\(safeReport).jpg" || name.hasPrefix("thumb-\(safeReport)-") {
+                        try? fm.removeItem(at: file)
+                    }
                 }
             }
         }
@@ -6697,44 +6764,69 @@ final class MeekerAppModel {
             return cached
         }
 
+        let sessionGen = accountSession.generation
+        let diskGen = mediaDiskGeneration.current()
         let diskAsset = apiThumbAssetId ?? effectiveAsset
         let diskURL = videoThumbnailDiskURL(for: reportId, assetId: diskAsset)
-        if !forceRefresh,
-           let diskData = try? Data(contentsOf: diskURL),
-           diskData.count > 256 {
-            storeCachedVideoThumbnailData(diskData, reportId: reportId, assetId: effectiveAsset ?? diskAsset)
-            return diskData
-        }
-
-        if !forceRefresh, diskAsset == nil {
-            let activeThumb = report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let activeThumb, !activeThumb.isEmpty {
-                let activeDiskURL = videoThumbnailDiskURL(for: reportId, assetId: activeThumb)
-                if let diskData = try? Data(contentsOf: activeDiskURL), diskData.count > 256 {
-                    storeCachedVideoThumbnailData(diskData, reportId: reportId, assetId: activeThumb)
-                    return diskData
+        let activeThumbForDisk: (assetId: String, url: URL)? = {
+            guard diskAsset == nil,
+                  let activeThumb = report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !activeThumb.isEmpty else {
+                return nil
+            }
+            return (activeThumb, videoThumbnailDiskURL(for: reportId, assetId: activeThumb))
+        }()
+        if !forceRefresh {
+            let diskQueue = mediaDiskQueue
+            let diskHit: (data: Data, matchedAsset: String?)? = await withCheckedContinuation { continuation in
+                diskQueue.async {
+                    if let diskData = try? Data(contentsOf: diskURL), diskData.count > 256 {
+                        continuation.resume(returning: (diskData, effectiveAsset ?? diskAsset))
+                        return
+                    }
+                    if let activeThumbForDisk,
+                       let diskData = try? Data(contentsOf: activeThumbForDisk.url),
+                       diskData.count > 256 {
+                        continuation.resume(returning: (diskData, activeThumbForDisk.assetId))
+                        return
+                    }
+                    continuation.resume(returning: nil)
                 }
+            }
+            guard accountSession.generation == sessionGen else { throw CancellationError() }
+            if let diskHit {
+                storeCachedVideoThumbnailData(diskHit.data, reportId: reportId, assetId: diskHit.matchedAsset)
+                return diskHit.data
             }
         }
 
         await ensureFirebaseAuthSession()
+        guard accountSession.generation == sessionGen else { throw CancellationError() }
         let data = try await performAuthedCloudCall {
             try await self.api.fetchWhitePaperVideoThumbnail(reportId: reportId, assetId: apiThumbAssetId)
         }
+        guard accountSession.generation == sessionGen else { throw CancellationError() }
 
-        let dir = diskURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: diskURL, options: [.atomic])
-        if diskAsset == nil,
-           let activeThumb = report?.videoThumbnailAssetId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !activeThumb.isEmpty {
-            let activeURL = videoThumbnailDiskURL(for: reportId, assetId: activeThumb)
-            try? data.write(to: activeURL, options: [.atomic])
+        let activeURL = activeThumbForDisk?.url
+        let pruneDir = videoThumbnailDirectoryURL()
+        let genBox = mediaDiskGeneration
+        mediaDiskQueue.async {
+            guard genBox.current() == diskGen else { return }
+            let dir = diskURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: diskURL, options: AppleDataProtection.cacheWriteOptions)
+            AppleDataProtection.applyProtection(to: diskURL, excludeFromBackup: true)
+            if let activeURL {
+                try? data.write(to: activeURL, options: AppleDataProtection.cacheWriteOptions)
+                AppleDataProtection.applyProtection(to: activeURL, excludeFromBackup: true)
+            }
+            Task { @MainActor in
+                MeekerMediaCache.shared.scheduleDiskPrune(
+                    directory: pruneDir,
+                    maxBytes: MeekerMediaCache.maxVideoThumbDiskBytes
+                )
+            }
         }
-        MeekerMediaCache.shared.scheduleDiskPrune(
-            directory: videoThumbnailDirectoryURL(),
-            maxBytes: MeekerMediaCache.maxVideoThumbDiskBytes
-        )
         storeCachedVideoThumbnailData(data, reportId: reportId, assetId: effectiveAsset)
         if apiThumbAssetId != effectiveAsset {
             storeCachedVideoThumbnailData(data, reportId: reportId, assetId: apiThumbAssetId)
@@ -7940,21 +8032,36 @@ final class MeekerAppModel {
         }
     }
 
-    /// Loads and caches a 2.5D Parallax Story layer thumbnail as a `UIImage`.
+    /// Loads and caches a 2.5D Parallax Story layer thumbnail as a downsampled `UIImage` via `DecodedImageCache`.
     func loadParallaxStoryThumbnail(reportId: String, assetId: String) async -> UIImage? {
         let trimmedAssetId = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAssetId.isEmpty else { return nil }
+        let sessionGen = accountSession.generation
         let cacheKey = "\(reportId)::\(trimmedAssetId)"
-        if let cached = parallaxStoryThumbnailCache.data(forKey: cacheKey),
-           let image = UIImage(data: cached) {
-            return image
+        let maxPx = ThumbnailDecodePolicy.parallaxCardMaxPixelDimension
+        if let cached = parallaxStoryThumbnailCache.data(forKey: cacheKey), !cached.isEmpty {
+            return await DecodedImageCache.shared.image(
+                namespace: "parallax-thumb",
+                id: cacheKey,
+                data: cached,
+                maxPixelDimension: maxPx
+            )
         }
         await ensureFirebaseAuthSession()
         do {
             let data = try await performAuthedCloudCall {
                 try await self.api.downloadParallaxStoryLayer(reportId: reportId, assetId: trimmedAssetId)
             }
-            guard !data.isEmpty, let image = UIImage(data: data) else { return nil }
+            guard !data.isEmpty, accountSession.generation == sessionGen else { return nil }
+            guard let image = await DecodedImageCache.shared.image(
+                namespace: "parallax-thumb",
+                id: cacheKey,
+                data: data,
+                maxPixelDimension: maxPx
+            ) else {
+                return nil
+            }
+            guard accountSession.generation == sessionGen else { return nil }
             parallaxStoryThumbnailCache.setData(data, forKey: cacheKey)
             return image
         } catch {
@@ -9128,7 +9235,22 @@ final class MeekerAppModel {
         return .video
     }
 
-    /// Loads a thumbnail `UIImage` for any peer artifact kind, routing cleanly to existing image/layer caches.
+    /// Loads a white-paper asset payload from memory or off-main disk cache without blocking `@MainActor`.
+    func loadWhitePaperAssetPayloadAsync(reportId: String, asset: WhitePaperAsset) async -> WhitePaperAssetPayload? {
+        let key = "\(reportId)::\(asset.id)"
+        if let cached = whitePaperAssetPayloads[key] {
+            return cached
+        }
+        let sessionGen = accountSession.generation
+        guard let disk = await wpCache.loadAssetAsync(reportId: reportId, asset: asset),
+              accountSession.generation == sessionGen else {
+            return nil
+        }
+        setWhitePaperAssetPayload(disk, forKey: key)
+        return disk
+    }
+
+    /// Loads a downsampled thumbnail `UIImage` for any peer artifact kind via `DecodedImageCache`.
     @inline(never)
     func loadUnifiedArtifactThumbnail(
         reportId: String,
@@ -9136,6 +9258,7 @@ final class MeekerAppModel {
         kind: PeerArtifactKind
     ) async -> UIImage? {
         let trimmedAssetId = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let maxPx = ThumbnailDecodePolicy.shelfCardMaxPixelDimension
         switch kind {
         case .parallaxStory:
             guard !trimmedAssetId.isEmpty else { return nil }
@@ -9148,7 +9271,12 @@ final class MeekerAppModel {
             ) else {
                 return nil
             }
-            return UIImage(data: data)
+            return await DecodedImageCache.shared.image(
+                namespace: "video-thumb",
+                id: "\(reportId)::\(trimmedAssetId)",
+                data: data,
+                maxPixelDimension: maxPx
+            )
 
         case .infographic:
             guard let data = try? await loadInfographicImageData(
@@ -9157,27 +9285,54 @@ final class MeekerAppModel {
             ) else {
                 return nil
             }
-            return UIImage(data: data)
+            return await DecodedImageCache.shared.image(
+                namespace: "infographic-thumb",
+                id: "\(reportId)::\(trimmedAssetId)",
+                data: data,
+                maxPixelDimension: maxPx
+            )
 
         case .whitePaper:
             guard !trimmedAssetId.isEmpty else { return nil }
+            let sessionGen = accountSession.generation
             let cacheKey = "\(reportId)::\(trimmedAssetId)"
-            if let mem = whitePaperAssetPayloads[cacheKey], let image = UIImage(data: mem.data) {
-                return image
+            if let mem = whitePaperAssetPayloads[cacheKey], !mem.data.isEmpty {
+                return await DecodedImageCache.shared.image(
+                    namespace: "wp-thumb",
+                    id: cacheKey,
+                    data: mem.data,
+                    maxPixelDimension: maxPx
+                )
             }
             let assetMeta = singleReportAsset(reportId: reportId, assetId: trimmedAssetId)
             if let assetMeta,
-               let disk = wpCache.loadAsset(reportId: reportId, asset: assetMeta),
-               let image = UIImage(data: disk.data) {
+               let disk = await wpCache.loadAssetAsync(reportId: reportId, asset: assetMeta),
+               !disk.data.isEmpty {
+                guard accountSession.generation == sessionGen else { return nil }
                 setWhitePaperAssetPayload(disk, forKey: cacheKey)
-                return image
+                return await DecodedImageCache.shared.image(
+                    namespace: "wp-thumb",
+                    id: cacheKey,
+                    data: disk.data,
+                    maxPixelDimension: maxPx
+                )
             }
             await ensureFirebaseAuthSession()
+            guard accountSession.generation == sessionGen else { return nil }
             do {
                 let fetched = try await performAuthedCloudCall {
                     try await self.api.fetchWhitePaperAssetData(reportId: reportId, assetId: trimmedAssetId)
                 }
-                guard !fetched.data.isEmpty, let image = UIImage(data: fetched.data) else { return nil }
+                guard !fetched.data.isEmpty, accountSession.generation == sessionGen else { return nil }
+                guard let image = await DecodedImageCache.shared.image(
+                    namespace: "wp-thumb",
+                    id: cacheKey,
+                    data: fetched.data,
+                    maxPixelDimension: maxPx
+                ) else {
+                    return nil
+                }
+                guard accountSession.generation == sessionGen else { return nil }
                 let payload = WhitePaperAssetPayload(mimeType: fetched.contentType, data: fetched.data)
                 setWhitePaperAssetPayload(payload, forKey: cacheKey)
                 if let assetMeta {
@@ -11238,16 +11393,24 @@ final class MeekerAppModel {
         discardPendingRetryAudio()
 
         // 4. Wipe all confidential on-disk caches (White Paper, Audio, Parallax, Video, Infographics, Exports).
+        mediaDiskGeneration.advance()
         wpCache.clearAll()
         AudioBriefPlayer.shared.clearAll()
         ParallaxStoryCache.shared.clearAll()
-        let fm = FileManager.default
-        try? fm.removeItem(at: videoMediaDirectoryURL())
-        try? fm.removeItem(at: videoThumbnailDirectoryURL())
-        try? fm.removeItem(at: fullAudioRootDirectoryURL())
-        try? fm.removeItem(at: infographicImageDirectoryURL())
-        try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent("meeker-exports", isDirectory: true))
-        _ = AccountBoundaryCleanup.purgeTransientAudioFiles(in: fm.temporaryDirectory, fileManager: fm)
+        let videoDir = videoMediaDirectoryURL()
+        let thumbDir = videoThumbnailDirectoryURL()
+        let audioDir = fullAudioRootDirectoryURL()
+        let infographicDir = infographicImageDirectoryURL()
+        let exportsDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-exports", isDirectory: true)
+        mediaDiskQueue.async {
+            let fm = FileManager.default
+            try? fm.removeItem(at: videoDir)
+            try? fm.removeItem(at: thumbDir)
+            try? fm.removeItem(at: audioDir)
+            try? fm.removeItem(at: infographicDir)
+            try? fm.removeItem(at: exportsDir)
+            _ = AccountBoundaryCleanup.purgeTransientAudioFiles(in: fm.temporaryDirectory, fileManager: fm)
+        }
         SpotlightIndexer.shared.purgeAll()
         MeekerNotificationManager.shared.clearAllAccountNotifications()
         WKWebsiteDataStore.default().removeData(
@@ -12289,20 +12452,37 @@ final class MeekerAppModel {
     }
 
     /// Fetches and caches a persisted Live Companion visual (graph, camera remix, or generated image)
-    /// attached to a saved Memory session.
+    /// attached to a saved Memory session, downsampled off `@MainActor` via `DecodedImageCache`.
     func loadSessionVisualImage(sessionId: String, assetId: String) async -> UIImage? {
         let trimmedAsset = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAsset.isEmpty else { return nil }
+        let sessionGen = accountSession.generation
         let cacheKey = "sess_vis::\(sessionId)::\(trimmedAsset)"
-        if let cached = whitePaperAssetPayloads[cacheKey], let image = UIImage(data: cached.data) {
-            return image
+        let maxPx = ThumbnailDecodePolicy.sessionVisualMaxPixelDimension
+        if let cached = whitePaperAssetPayloads[cacheKey], !cached.data.isEmpty {
+            return await DecodedImageCache.shared.image(
+                namespace: "session-visual",
+                id: cacheKey,
+                data: cached.data,
+                maxPixelDimension: maxPx
+            )
         }
         await ensureFirebaseAuthSession()
+        guard accountSession.generation == sessionGen else { return nil }
         do {
             let fetched = try await performAuthedCloudCall {
                 try await self.api.fetchSessionAssetData(sessionId: sessionId, assetId: trimmedAsset)
             }
-            guard !fetched.data.isEmpty, let image = UIImage(data: fetched.data) else { return nil }
+            guard !fetched.data.isEmpty, accountSession.generation == sessionGen else { return nil }
+            guard let image = await DecodedImageCache.shared.image(
+                namespace: "session-visual",
+                id: cacheKey,
+                data: fetched.data,
+                maxPixelDimension: maxPx
+            ) else {
+                return nil
+            }
+            guard accountSession.generation == sessionGen else { return nil }
             setWhitePaperAssetPayload(
                 WhitePaperAssetPayload(mimeType: fetched.contentType, data: fetched.data),
                 forKey: cacheKey
