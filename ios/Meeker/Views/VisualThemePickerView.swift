@@ -319,13 +319,14 @@ struct VisualThemePickerSheet: View {
 // MARK: - Category Filter Bar
 
 private struct VisualThemeCategoryBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var selectedCategory: VisualThemeCategory?
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 categoryPill(title: "All", iconName: "square.grid.2x2.fill", isSelected: selectedCategory == nil) {
-                    withAnimation(.snappy(duration: 0.2)) {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
                         selectedCategory = nil
                     }
                 }
@@ -336,7 +337,7 @@ private struct VisualThemeCategoryBar: View {
                         iconName: category.iconName,
                         isSelected: selectedCategory == category
                     ) {
-                        withAnimation(.snappy(duration: 0.2)) {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
                             selectedCategory = (selectedCategory == category) ? nil : category
                         }
                     }
@@ -374,8 +375,12 @@ private struct VisualThemeCategoryBar: View {
                 Capsule()
                     .stroke(isSelected ? Color.clear : Color.primary.opacity(0.10), lineWidth: 0.85)
             )
+            .higTouchTarget(minWidth: nil)
         }
         .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

@@ -340,8 +340,9 @@ struct ReportStyleThumbnail: View {
 }
 
 /// Interactive dropdown row for Settings that displays the selected style's miniature thumbnail
-/// and expands smoothly to show all 5 publication styles with stylized visual previews.
+/// and expands smoothly to show all 6 publication styles with stylized visual previews.
 struct ReportStyleDropdownPicker: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var selection: ReportStyle
     @State private var isExpanded = false
 
@@ -349,7 +350,7 @@ struct ReportStyleDropdownPicker: View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
                 MeekerHaptics.lightTap()
-                withAnimation(.snappy(duration: 0.24)) {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
                     isExpanded.toggle()
                 }
             } label: {
@@ -386,7 +387,10 @@ struct ReportStyleDropdownPicker: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Publication Style: \(selection.displayName). Tap to change style.")
+            .hoverEffect(.highlight)
+            .accessibilityLabel("Publication Style: \(selection.displayName)")
+            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+            .accessibilityHint("Double-tap to choose a publication style")
 
             if isExpanded {
                 VStack(spacing: 8) {
@@ -395,7 +399,7 @@ struct ReportStyleDropdownPicker: View {
                         Button {
                             MeekerHaptics.lightTap()
                             selection = style
-                            withAnimation(.snappy(duration: 0.2)) {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
                                 isExpanded = false
                             }
                         } label: {
@@ -439,17 +443,25 @@ struct ReportStyleDropdownPicker: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel(
+                            SelectionAccessibilityFormatter.combinedLabel(
+                                title: style.displayName,
+                                detail: style.tagline
+                            )
+                        )
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
                 .padding(.top, 4)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
         }
         .padding(.vertical, 4)
     }
 }
 
-/// Compact sheet picker used inside ResearchReportSheet to export a PDF in any of the 5 styles on demand.
+/// Compact sheet picker used inside ResearchReportSheet to export a PDF in any of the 6 styles on demand.
 struct ReportStyleChooserSheet: View {
     @Environment(\.dismiss) private var dismiss
     let selectedStyle: ReportStyle
@@ -500,6 +512,14 @@ struct ReportStyleChooserSheet: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel(
+                            SelectionAccessibilityFormatter.combinedLabel(
+                                title: style.displayName,
+                                detail: style.tagline
+                            )
+                        )
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
                 .padding(16)

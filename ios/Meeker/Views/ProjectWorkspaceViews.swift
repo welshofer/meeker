@@ -2677,31 +2677,53 @@ extension PeerArtifactKind {
 private struct WorkspaceSegmentedTabBar: View {
     @Binding var selectedTab: ProjectWorkspaceTab
     let hasRunningJobs: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var tabNamespace
 
     var body: some View {
         HStack(spacing: 3) {
             ForEach([ProjectWorkspaceTab.brief, .sources, .artifacts, .studio]) { tab in
                 let selected = selectedTab == tab
-                Button { selectedTab = tab } label: {
+                Button {
+                    MeekerHaptics.lightTap()
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                        selectedTab = tab
+                    }
+                } label: {
                     HStack(spacing: 4) {
                         Text(tab.rawValue.capitalized)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1).minimumScaleFactor(0.75)
                         if tab == .artifacts && hasRunningJobs {
-                            Circle().frame(width: 6, height: 6)
+                            Circle()
+                                .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
                         }
                     }
                     .foregroundStyle(selected ? MeekerTheme.onAccent : Color.primary)
-                    .frame(maxWidth: .infinity, minHeight: 36)
-                    .background(selected ? MeekerTheme.amber : .clear, in: RoundedRectangle(cornerRadius: 10))
-                    .contentShape(Rectangle())
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background {
+                        if selected {
+                            if reduceMotion {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(MeekerTheme.amber)
+                            } else {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(MeekerTheme.amber)
+                                    .matchedGeometryEffect(id: "workspaceActiveTab", in: tabNamespace)
+                            }
+                        }
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
+                .accessibilityValue(tab == .artifacts && hasRunningJobs ? "Running jobs" : "")
             }
         }
         .padding(3)
-        .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 13))
+        .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
 }
 
@@ -5125,8 +5147,11 @@ private struct WorkspaceShareSheet: View {
                                     .padding(.vertical, 10)
                                     .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                     .foregroundStyle(.primary)
+                                    .higTouchTarget()
                             }
                             .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
+                            .accessibilityLabel("Share link")
 
                             Link(destination: shareURL) {
                                 Image(systemName: "safari.fill")
@@ -5135,7 +5160,10 @@ private struct WorkspaceShareSheet: View {
                                     .padding(.vertical, 10)
                                     .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                     .foregroundStyle(.primary)
+                                    .higTouchTarget()
                             }
+                            .hoverEffect(.highlight)
+                            .accessibilityLabel("Open share link in Safari")
                         }
 
                         Button(role: .destructive) {
