@@ -51,22 +51,14 @@ enum VideoPhotoLibrarySaver {
             .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         let slug = rawSlug.isEmpty ? "meeker-video-overview" : String(rawSlug.prefix(56))
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("meeker-exports", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let destURL = dir.appendingPathComponent("\(slug)-video.mp4")
-        if destURL.standardizedFileURL == sourceURL.standardizedFileURL {
+        let filename = "\(slug)-video.mp4"
+        let exportsRootPath = TemporaryExport.exportsRootDirectory.standardizedFileURL.path
+        let exportsPrefix = exportsRootPath.hasSuffix("/") ? exportsRootPath : exportsRootPath + "/"
+        if sourceURL.standardizedFileURL.path.hasPrefix(exportsPrefix),
+           sourceURL.lastPathComponent == filename {
             return sourceURL
         }
-        do {
-            if FileManager.default.fileExists(atPath: destURL.path) {
-                try FileManager.default.removeItem(at: destURL)
-            }
-            try FileManager.default.copyItem(at: sourceURL, to: destURL)
-            return destURL
-        } catch {
-            return sourceURL
-        }
+        return (try? TemporaryExport.copy(from: sourceURL, filename: filename)) ?? sourceURL
     }
 }
 

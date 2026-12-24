@@ -96,15 +96,7 @@ enum InfographicPhotoSaver {
             .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         let slug = rawSlug.isEmpty ? "meeker-infographic" : String(rawSlug.prefix(56))
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-exports", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent("\(slug)-infographic.\(ext)")
-        do {
-            try data.write(to: url, options: [.atomic])
-            return url
-        } catch {
-            return nil
-        }
+        return try? TemporaryExport.write(data, filename: "\(slug)-infographic.\(ext)")
     }
 }
 

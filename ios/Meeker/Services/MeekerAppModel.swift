@@ -11441,7 +11441,8 @@ final class MeekerAppModel {
         let thumbDir = videoThumbnailDirectoryURL()
         let audioDir = fullAudioRootDirectoryURL()
         let infographicDir = infographicImageDirectoryURL()
-        let exportsDir = FileManager.default.temporaryDirectory.appendingPathComponent("meeker-exports", isDirectory: true)
+        let exportsDir = TemporaryExport.exportsRootDirectory
+        let backupsDir = MeekerBackupCodec.backupsRootDirectory
         mediaDiskQueue.async {
             let fm = FileManager.default
             try? fm.removeItem(at: videoDir)
@@ -11449,6 +11450,7 @@ final class MeekerAppModel {
             try? fm.removeItem(at: audioDir)
             try? fm.removeItem(at: infographicDir)
             try? fm.removeItem(at: exportsDir)
+            try? fm.removeItem(at: backupsDir)
             _ = AccountBoundaryCleanup.purgeTransientAudioFiles(in: fm.temporaryDirectory, fileManager: fm)
         }
         SpotlightIndexer.shared.purgeAll()

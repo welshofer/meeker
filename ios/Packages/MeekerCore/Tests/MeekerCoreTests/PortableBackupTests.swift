@@ -55,4 +55,30 @@ struct PortableBackupTests {
         #expect(decoded.sessions.first?.rawText == session.rawText)
         #expect(session.liveSummary == "private-recall-result")
     }
+
+    @Test func defaultTemporaryBackupsAreIsolatedAndExcludedFromBackup() throws {
+        let fixedDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = try MeekerBackupCodec.writeTemporaryBackupFile(
+            sessions: [MeekerSession(id: "s1", rawText: "First export")],
+            actionItems: [],
+            preferences: UserPreferences(),
+            exportedAt: fixedDate
+        )
+        defer { try? FileManager.default.removeItem(at: first.deletingLastPathComponent()) }
+        let second = try MeekerBackupCodec.writeTemporaryBackupFile(
+            sessions: [MeekerSession(id: "s2", rawText: "Second export")],
+            actionItems: [],
+            preferences: UserPreferences(),
+            exportedAt: fixedDate
+        )
+        defer { try? FileManager.default.removeItem(at: second.deletingLastPathComponent()) }
+
+        #expect(first != second)
+        #expect(first.lastPathComponent == second.lastPathComponent)
+        #expect(first.path.hasPrefix(MeekerBackupCodec.backupsRootDirectory.path))
+        #expect(try MeekerBackupCodec.decode(Data(contentsOf: first)).sessions.first?.id == "s1")
+        #expect(try MeekerBackupCodec.decode(Data(contentsOf: second)).sessions.first?.id == "s2")
+        let values = try first.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        #expect(values.isExcludedFromBackup == true)
+    }
 }
