@@ -11,17 +11,41 @@ private func notifyWidgetsAndApp() {
     AppleDarwinNotifier.postStateDidChange()
 }
 
-private func syncFocusLiveActivities(_ session: FocusSessionState?) async {
+private func reloadFocusControlCenter() {
+    #if !targetEnvironment(macCatalyst)
+    ControlCenter.shared.reloadControls(ofKind: FocusWidgetTimeline.controlKind)
+    #endif
+}
+
+func syncFocusLiveActivities(_ session: FocusSessionState?) async {
     #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
-    let state = session.map(FocusActivityState.init)
-    for activity in Activity<MeekerFocusAttributes>.activities where activity.activityState == .active || activity.activityState == .stale {
-        if let state {
-            await activity.update(ActivityContent(state: state, staleDate: state.staleDate))
-        } else {
-            await activity.end(nil, dismissalPolicy: .immediate)
+    let activities = Activity<MeekerFocusAttributes>.activities.filter {
+        $0.activityState == .active || $0.activityState == .stale
+    }
+    let plan = FocusActivityPlan(
+        existing: activities.map { ($0.id, $0.attributes.sessionID, $0.content.state) },
+        current: session,
+        allowStart: false
+    )
+    for change in plan.changes {
+        switch change {
+        case .end(let id):
+            await activities.first(where: { $0.id == id })?.end(nil, dismissalPolicy: .immediate)
+        case .update(let id, let state):
+            await activities.first(where: { $0.id == id })?.update(
+                ActivityContent(state: state, staleDate: state.staleDate)
+            )
+        case .request:
+            break
         }
     }
     #endif
+}
+
+private func syncAllFocusSurfaces(_ session: FocusSessionState?) async {
+    await syncFocusLiveActivities(session)
+    notifyWidgetsAndApp()
+    reloadFocusControlCenter()
 }
 
 // MARK: - Authenticated Cloud Intent Helper
@@ -950,7 +974,7 @@ struct StartFocusTimerIntent: AppIntent {
         guard let session = SharedStore.shared.startFocusTimer(itemId: task?.id, minutes: minutes) else {
             return .result(dialog: "You don’t have an open task ready to focus on in Meeker.")
         }
-        notifyWidgetsAndApp()
+        await syncAllFocusSurfaces(session)
         return .result(dialog: IntentDialog(stringLiteral: "Started a \(session.totalDurationSeconds / 60)-minute focus sprint on \"\(session.itemTitle)\"."))
     }
 }
@@ -969,11 +993,7 @@ struct ToggleFocusTimerIntent: AppIntent {
         guard let updated = SharedStore.shared.toggleActiveFocusTimer() else {
             return .result(dialog: "There’s no active Meeker Focus timer right now.")
         }
-        await syncFocusLiveActivities(updated)
-        notifyWidgetsAndApp()
-        #if !targetEnvironment(macCatalyst)
-        ControlCenter.shared.reloadControls(ofKind: "com.meeker.control.focustimer")
-        #endif
+        await syncAllFocusSurfaces(updated)
         let status = updated.isPaused ? "Paused" : "Resumed"
         return .result(dialog: IntentDialog(stringLiteral: "\(status) your Meeker Focus timer with \(updated.formattedRemaining()) left."))
     }
@@ -997,8 +1017,7 @@ struct ExtendFocusTimerIntent: AppIntent {
         guard let updated = SharedStore.shared.extendActiveFocusTimer(minutes: minutes) else {
             return .result(dialog: "There’s no active Meeker Focus timer to extend.")
         }
-        await syncFocusLiveActivities(updated)
-        notifyWidgetsAndApp()
+        await syncAllFocusSurfaces(updated)
         return .result(dialog: IntentDialog(stringLiteral: "Added \(minutes) minutes to your Meeker Focus timer."))
     }
 }
@@ -1060,16 +1079,14 @@ struct SetFocusRunningControlIntent: SetValueIntent {
 
     func perform() async throws -> some IntentResult {
         guard !isAppBiometricLockEnabled() else {
-            #if !targetEnvironment(macCatalyst)
-            ControlCenter.shared.reloadControls(ofKind: "com.meeker.control.focustimer")
-            #endif
+            reloadFocusControlCenter()
             return .result()
         }
-        _ = SharedStore.shared.setFocusTimerRunning(value)
-        notifyWidgetsAndApp()
-        #if !targetEnvironment(macCatalyst)
-        ControlCenter.shared.reloadControls(ofKind: "com.meeker.control.focustimer")
-        #endif
+        if let updated = SharedStore.shared.setFocusTimerRunning(value) {
+            await syncAllFocusSurfaces(updated)
+        } else {
+            reloadFocusControlCenter()
+        }
         return .result()
     }
 }

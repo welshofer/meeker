@@ -65,4 +65,29 @@ struct FocusActivityTests {
         let dismissed = FocusActivityPlan(existing: [], current: paused, allowStart: false, now: start)
         #expect(dismissed.changes.isEmpty)
     }
+
+    @Test func controlKindAndExtensionReconciliationPlan() {
+        #expect(FocusWidgetTimeline.kind == "MeekerFocusWidget")
+        #expect(FocusWidgetTimeline.controlKind == "com.meeker.control.focustimer")
+
+        let prior = timer
+        let fresh = timer
+        let existing = [
+            ("old-1", prior.id, FocusActivityState(prior)),
+            ("old-2", prior.id, FocusActivityState(prior)),
+        ]
+        // Negative control: background/extension reconciliation (allowStart: false) must end
+        // mismatched activities without emitting a `.request` for the newly started session.
+        let replaced = FocusActivityPlan(existing: existing, current: fresh, allowStart: false, now: start)
+        #expect(replaced.changes == [.end("old-1"), .end("old-2")])
+        #expect(!replaced.changes.contains {
+            if case .request = $0 { return true }
+            return false
+        })
+
+        // Extending the matching session updates the primary activity and trims any duplicate.
+        let extended = prior.extended(bySeconds: 300, at: start.addingTimeInterval(600))
+        let extendedPlan = FocusActivityPlan(existing: existing, current: extended, allowStart: false, now: start.addingTimeInterval(600))
+        #expect(extendedPlan.changes == [.update("old-1", FocusActivityState(extended)), .end("old-2")])
+    }
 }

@@ -184,25 +184,35 @@ final class MeekerNotificationManager: NSObject {
 
     /// Permission is requested only by the bell button. Restoring a timer or
     /// changing its clock must never produce a system permission prompt.
-    func syncFocusAlert(_ timer: FocusSessionState?, unavailable: @escaping @MainActor (String) -> Void) {
+    @discardableResult
+    func syncFocusAlert(_ timer: FocusSessionState?, unavailable: @escaping @MainActor (String) -> Void) -> Task<Bool, Never> {
         let alert = FocusFinishAlert(timer)
         let enabled = timer?.alertEnabled == true && timer?.isFinished() == false
-        _ = focusSchedule.replace(committed: true) {
+        return focusSchedule.replace(committed: true) {
             let center = UNUserNotificationCenter.current()
             let identifier = FocusFinishAlert.identifier
-            center.removePendingNotificationRequests(withIdentifiers: [identifier])
-            if !enabled || alert != nil {
+            guard enabled else {
+                center.removePendingNotificationRequests(withIdentifiers: [identifier])
                 center.removeDeliveredNotifications(withIdentifiers: [identifier])
+                return true
             }
-            guard enabled else { return true }
+            if alert != nil {
+                center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            } else {
+                center.removePendingNotificationRequests(withIdentifiers: [identifier])
+            }
             let status = await self.authorizationStatus()
             guard !Task.isCancelled else { return false }
             guard status == .authorized || status == .provisional || status == .ephemeral else {
+                center.removePendingNotificationRequests(withIdentifiers: [identifier])
                 unavailable("Finish alert unavailable. Allow notifications in Settings.")
                 return false
             }
             // A paused session remembers the choice without scheduling anything.
-            guard let delay = alert?.delay(at: .now) else { return true }
+            guard let delay = alert?.delay(at: .now) else {
+                center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                return true
+            }
             let content = UNMutableNotificationContent()
             content.title = FocusFinishAlert.title
             content.body = FocusFinishAlert.body
@@ -211,6 +221,8 @@ final class MeekerNotificationManager: NSObject {
             content.sound = .default
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
             do {
+                // Reusing the fixed identifier atomically replaces any existing pending alert
+                // without leaving an unscheduled gap if iOS suspends across authorizationStatus().
                 try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
                 return true
             } catch {
@@ -493,13 +505,25 @@ extension MeekerNotificationManager: UNUserNotificationCenterDelegate {
                     await MainActor.run { completionHandler() }
                     return
                 }
+                var extendedFocus: FocusSessionState?
                 switch command {
                 case .extendFocus(let minutes):
-                    _ = SharedStore.shared.extendActiveFocusTimer(minutes: minutes)
+                    extendedFocus = SharedStore.shared.extendActiveFocusTimer(minutes: minutes)
                 case .completeTask(let id):
                     _ = SharedStore.shared.toggleTaskCompletion(itemId: id)
                 case .snoozeTask(let id):
                     _ = SharedStore.shared.snoozeTask(itemId: id)
+                }
+                if let extendedFocus {
+                    await syncFocusLiveActivities(extendedFocus)
+                    let alertTask = await MainActor.run { () -> Task<Bool, Never> in
+                        FocusLiveActivityManager.shared.reconcile(extendedFocus, allowStart: false)
+                        return MeekerNotificationManager.shared.syncFocusAlert(extendedFocus) { _ in }
+                    }
+                    #if !targetEnvironment(macCatalyst)
+                    ControlCenter.shared.reloadControls(ofKind: FocusWidgetTimeline.controlKind)
+                    #endif
+                    _ = await alertTask.value
                 }
                 WidgetCenter.shared.reloadAllTimelines()
                 AppleDarwinNotifier.postStateDidChange()

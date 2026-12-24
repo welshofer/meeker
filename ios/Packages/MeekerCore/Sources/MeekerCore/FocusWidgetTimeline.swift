@@ -4,6 +4,7 @@ import Foundation
 /// current entry and the finish line without waking the extension every second.
 public struct FocusWidgetTimeline: Sendable {
     public static let kind = "MeekerFocusWidget"
+    public static let controlKind = "com.meeker.control.focustimer"
 
     public struct Moment: Equatable, Sendable {
         public let date: Date
