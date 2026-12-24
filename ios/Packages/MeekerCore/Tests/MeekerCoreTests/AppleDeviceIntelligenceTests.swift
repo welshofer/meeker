@@ -223,6 +223,13 @@ struct AppleDeviceIntelligenceTests {
                 lastTime = pulse.relativeTime
             }
         }
+
+        // CoreHaptics playback must honor both user preference and hardware support.
+        #expect(AppleHapticSignature.shouldPlay(hapticsEnabled: true, hardwareSupportsHaptics: true))
+        // Negative controls: disabled preference or unsupported hardware blocks playback.
+        #expect(!AppleHapticSignature.shouldPlay(hapticsEnabled: false, hardwareSupportsHaptics: true))
+        #expect(!AppleHapticSignature.shouldPlay(hapticsEnabled: true, hardwareSupportsHaptics: false))
+        #expect(!AppleHapticSignature.shouldPlay(hapticsEnabled: false, hardwareSupportsHaptics: false))
     }
 
     @Test func actionableNotificationCommandsValidateIdentifiersAndItemIDs() {
