@@ -431,7 +431,7 @@ struct ActionItemCard: View {
 
     @ViewBuilder
     private var metadataRow: some View {
-        HStack(spacing: 6) {
+        MeekerFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
             if item.effectivePriority == .urgent {
                 PillBadge("Urgent", systemImage: "flame.fill", color: MeekerTheme.coral)
             } else if item.effectivePriority == .high {

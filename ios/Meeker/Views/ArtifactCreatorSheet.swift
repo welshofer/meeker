@@ -910,6 +910,14 @@ private struct CreatorReportStyleStrip: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel(
+                            SelectionAccessibilityFormatter.combinedLabel(
+                                title: style.displayName,
+                                detail: style.tagline
+                            )
+                        )
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
             }
@@ -970,8 +978,17 @@ private struct CreatorEditorialVoiceStrip: View {
                                     .stroke(isSelected ? accent.opacity(0.50) : Color.primary.opacity(0.08), lineWidth: 1)
                             )
                             .foregroundStyle(isSelected ? accent : .primary)
+                            .higTouchTarget(minWidth: nil)
                         }
                         .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel(
+                            SelectionAccessibilityFormatter.combinedLabel(
+                                title: voice.displayName,
+                                detail: voice.tagline
+                            )
+                        )
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
             }
@@ -1030,8 +1047,17 @@ private struct CreatorWhitePaperLengthCard: View {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .stroke(isSelected ? accent.opacity(0.48) : Color.primary.opacity(0.08), lineWidth: 1)
                         )
+                        .higTouchTarget(minWidth: nil)
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
+                    .accessibilityLabel(
+                        SelectionAccessibilityFormatter.combinedLabel(
+                            title: preset.displayName,
+                            detail: preset.detailLabel
+                        )
+                    )
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
         }
@@ -1265,8 +1291,12 @@ private struct AudioCreatorOptionsView: View {
                                         .stroke(isSelected ? accent.opacity(0.5) : Color.primary.opacity(0.08), lineWidth: 1)
                                 )
                                 .foregroundStyle(isSelected ? accent : .primary)
+                                .higTouchTarget(minWidth: nil)
                             }
                             .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
+                            .accessibilityLabel(style.displayName)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
                     }
                 }
@@ -1596,8 +1626,17 @@ private struct InfographicCreatorOptionsView: View {
                                     .stroke(isSelected ? accent.opacity(0.5) : Color.primary.opacity(0.08), lineWidth: 1)
                             )
                             .foregroundStyle(isSelected ? accent : .primary)
+                            .higTouchTarget(minWidth: nil)
                         }
                         .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel(
+                            SelectionAccessibilityFormatter.combinedLabel(
+                                title: orientation.shortName,
+                                detail: orientation == .landscape ? "16:9 Widescreen" : "3:4 Poster"
+                            )
+                        )
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
             }

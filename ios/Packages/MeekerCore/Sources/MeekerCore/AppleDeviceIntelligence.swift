@@ -450,6 +450,133 @@ public enum LightboxZoomGeometry: Sendable {
     }
 }
 
+/// Pure left-to-right wrapping flow-row layout solver powering `MeekerFlowLayout` for responsive
+/// metadata chip rows across compact iPhones, iPads, Macs, and Accessibility Dynamic Type sizes.
+public enum WrappingRowLayoutPolicy: Sendable {
+    public struct ItemSize: Equatable, Sendable {
+        public let width: Double
+        public let height: Double
+
+        public init(width: Double, height: Double) {
+            self.width = width
+            self.height = height
+        }
+    }
+
+    public struct Placement: Equatable, Sendable {
+        public let x: Double
+        public let y: Double
+        public let width: Double
+        public let height: Double
+
+        public init(x: Double, y: Double, width: Double, height: Double) {
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+        }
+    }
+
+    public struct LayoutResult: Equatable, Sendable {
+        public let totalWidth: Double
+        public let totalHeight: Double
+        public let placements: [Placement]
+
+        public init(totalWidth: Double, totalHeight: Double, placements: [Placement]) {
+            self.totalWidth = totalWidth
+            self.totalHeight = totalHeight
+            self.placements = placements
+        }
+    }
+
+    private struct PendingRowItem {
+        let x: Double
+        let width: Double
+        let height: Double
+    }
+
+    public static func layout(
+        itemSizes: [ItemSize],
+        maxWidth: Double,
+        horizontalSpacing: Double = 6,
+        verticalSpacing: Double = 6
+    ) -> LayoutResult {
+        guard !itemSizes.isEmpty else {
+            return LayoutResult(totalWidth: 0, totalHeight: 0, placements: [])
+        }
+        let hSpace = (horizontalSpacing.isFinite && horizontalSpacing > 0) ? horizontalSpacing : 0
+        let vSpace = (verticalSpacing.isFinite && verticalSpacing > 0) ? verticalSpacing : 0
+        let hasFiniteBound = maxWidth.isFinite && maxWidth > 0
+        let forceStack = maxWidth.isFinite && maxWidth <= 0
+
+        var placements: [Placement] = []
+        placements.reserveCapacity(itemSizes.count)
+
+        var currentRow: [PendingRowItem] = []
+        var cursorX: Double = 0
+        var cursorY: Double = 0
+        var rowHeight: Double = 0
+        var maxUsedWidth: Double = 0
+
+        func flushRow(advanceY: Bool) {
+            guard !currentRow.isEmpty else { return }
+            for item in currentRow {
+                let centeredY = cursorY + (rowHeight - item.height) / 2.0
+                placements.append(Placement(x: item.x, y: centeredY, width: item.width, height: item.height))
+            }
+            maxUsedWidth = max(maxUsedWidth, cursorX)
+            if advanceY {
+                cursorY += rowHeight + vSpace
+            }
+            currentRow.removeAll(keepingCapacity: true)
+            cursorX = 0
+            rowHeight = 0
+        }
+
+        for raw in itemSizes {
+            let safeW = (raw.width.isFinite && raw.width > 0) ? raw.width : 0
+            let safeH = (raw.height.isFinite && raw.height > 0) ? raw.height : 0
+            let placedW = hasFiniteBound ? min(safeW, maxWidth) : safeW
+
+            let shouldWrap: Bool
+            if currentRow.isEmpty {
+                shouldWrap = false
+            } else if forceStack {
+                shouldWrap = true
+            } else if hasFiniteBound {
+                shouldWrap = (cursorX + hSpace + placedW) > maxWidth
+            } else {
+                shouldWrap = false
+            }
+
+            if shouldWrap {
+                flushRow(advanceY: true)
+            }
+
+            let itemX = currentRow.isEmpty ? 0 : (cursorX + hSpace)
+            currentRow.append(PendingRowItem(x: itemX, width: placedW, height: safeH))
+            cursorX = itemX + placedW
+            rowHeight = max(rowHeight, safeH)
+        }
+
+        let finalHeight = cursorY + rowHeight
+        flushRow(advanceY: false)
+        return LayoutResult(totalWidth: maxUsedWidth, totalHeight: finalHeight, placements: placements)
+    }
+}
+
+/// Formats clean VoiceOver labels combining a primary option title with an optional subtitle/tagline
+/// without ever emitting dangling separators for blank or whitespace-only inputs.
+public enum SelectionAccessibilityFormatter: Sendable {
+    public static func combinedLabel(title: String, detail: String? = nil) -> String {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDetail = (detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanTitle.isEmpty { return cleanDetail }
+        if cleanDetail.isEmpty { return cleanTitle }
+        return "\(cleanTitle), \(cleanDetail)"
+    }
+}
+
 /// Apple Human Interface Guidelines layout metrics shared across iOS, iPadOS, and Mac Catalyst.
 public enum AppleHIGMetrics: Sendable {
     /// Minimum interactive touch target dimension on iOS/iPadOS (44×44 pt per Apple HIG).

@@ -1194,4 +1194,70 @@ struct AppleDeviceIntelligenceTests {
         #expect(LightboxZoomGeometry.stepVariantIndex(current: 0, delta: 1, count: 1) == nil)
         #expect(LightboxZoomGeometry.stepVariantIndex(current: 1, delta: 0, count: 3) == nil)
     }
+
+    @Test func wrappingRowLayoutPolicyAndSelectionAccessibilityFormatterHandleEdgeCases() {
+        // Negative control: empty items produce zero bounds and no placements.
+        let empty = WrappingRowLayoutPolicy.layout(itemSizes: [], maxWidth: 300)
+        #expect(empty == WrappingRowLayoutPolicy.LayoutResult(totalWidth: 0, totalHeight: 0, placements: []))
+
+        // Multi-row wrapping with variable row heights centers shorter items vertically within their row.
+        let wrapped = WrappingRowLayoutPolicy.layout(
+            itemSizes: [
+                .init(width: 80, height: 20),
+                .init(width: 90, height: 24),
+                .init(width: 60, height: 20),
+            ],
+            maxWidth: 200,
+            horizontalSpacing: 6,
+            verticalSpacing: 8
+        )
+        // Row 1: 80 + 6 + 90 = 176 (<= 200), height 24 -> item0 y = 2, item1 y = 0.
+        // Row 2: 60 (> 200 if appended: 176 + 6 + 60 = 242), y = 24 + 8 = 32, height 20.
+        #expect(wrapped.placements.count == 3)
+        #expect(wrapped.placements[0] == .init(x: 0, y: 2, width: 80, height: 20))
+        #expect(wrapped.placements[1] == .init(x: 86, y: 0, width: 90, height: 24))
+        #expect(wrapped.placements[2] == .init(x: 0, y: 32, width: 60, height: 20))
+        #expect(wrapped.totalWidth == 176)
+        #expect(wrapped.totalHeight == 52)
+
+        // Oversized single item clamps cleanly to maxWidth so AX5 chips never overflow cards.
+        let oversized = WrappingRowLayoutPolicy.layout(
+            itemSizes: [.init(width: 340, height: 28)],
+            maxWidth: 220,
+            horizontalSpacing: 6,
+            verticalSpacing: 6
+        )
+        #expect(oversized.totalWidth == 220)
+        #expect(oversized.placements.first?.width == 220)
+
+        // Unconstrained (.infinity) width keeps all items on a single row.
+        let singleRow = WrappingRowLayoutPolicy.layout(
+            itemSizes: [.init(width: 100, height: 20), .init(width: 100, height: 20)],
+            maxWidth: .infinity,
+            horizontalSpacing: 8,
+            verticalSpacing: 6
+        )
+        #expect(singleRow.totalWidth == 208)
+        #expect(singleRow.totalHeight == 20)
+        #expect(singleRow.placements[1].y == 0)
+
+        // Negative controls: NaN / negative item dimensions and negative spacing clamp safely to 0.
+        let sanitized = WrappingRowLayoutPolicy.layout(
+            itemSizes: [.init(width: .nan, height: -5), .init(width: .infinity, height: 18)],
+            maxWidth: 150,
+            horizontalSpacing: -10,
+            verticalSpacing: .nan
+        )
+        #expect(sanitized.totalWidth.isFinite && sanitized.totalWidth == 0)
+        #expect(sanitized.totalHeight.isFinite && sanitized.totalHeight == 18)
+
+        // SelectionAccessibilityFormatter positive & negative controls.
+        #expect(
+            SelectionAccessibilityFormatter.combinedLabel(title: "Editorial", detail: "Magazine serif layout")
+                == "Editorial, Magazine serif layout"
+        )
+        #expect(SelectionAccessibilityFormatter.combinedLabel(title: "Editorial", detail: nil) == "Editorial")
+        #expect(SelectionAccessibilityFormatter.combinedLabel(title: "  Tufte  ", detail: "   \n ") == "Tufte")
+        #expect(SelectionAccessibilityFormatter.combinedLabel(title: "   ", detail: "Subtitle only") == "Subtitle only")
+    }
 }

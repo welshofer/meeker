@@ -235,6 +235,73 @@ extension View {
     }
 }
 
+/// Reusable wrapping flow layout backed by `MeekerCore.WrappingRowLayoutPolicy` so metadata chip
+/// rows wrap cleanly on compact iPhones and Accessibility Dynamic Type sizes without horizontal clipping.
+struct MeekerFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let childProposal = ProposedViewSize(width: proposal.width, height: nil)
+        let sizes = subviews.map { subview -> WrappingRowLayoutPolicy.ItemSize in
+            let measured = subview.sizeThatFits(childProposal)
+            return WrappingRowLayoutPolicy.ItemSize(
+                width: Double(measured.width),
+                height: Double(measured.height)
+            )
+        }
+        let maxWidth = proposal.width.map { Double($0) } ?? .infinity
+        let solved = WrappingRowLayoutPolicy.layout(
+            itemSizes: sizes,
+            maxWidth: maxWidth,
+            horizontalSpacing: Double(horizontalSpacing),
+            verticalSpacing: Double(verticalSpacing)
+        )
+        return CGSize(width: CGFloat(solved.totalWidth), height: CGFloat(solved.totalHeight))
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard !subviews.isEmpty else { return }
+        let childProposal = ProposedViewSize(width: bounds.width, height: nil)
+        let sizes = subviews.map { subview -> WrappingRowLayoutPolicy.ItemSize in
+            let measured = subview.sizeThatFits(childProposal)
+            return WrappingRowLayoutPolicy.ItemSize(
+                width: Double(measured.width),
+                height: Double(measured.height)
+            )
+        }
+        let solved = WrappingRowLayoutPolicy.layout(
+            itemSizes: sizes,
+            maxWidth: Double(bounds.width),
+            horizontalSpacing: Double(horizontalSpacing),
+            verticalSpacing: Double(verticalSpacing)
+        )
+        for (subview, placement) in zip(subviews, solved.placements) {
+            subview.place(
+                at: CGPoint(
+                    x: bounds.minX + CGFloat(placement.x),
+                    y: bounds.minY + CGFloat(placement.y)
+                ),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(
+                    width: CGFloat(placement.width),
+                    height: CGFloat(placement.height)
+                )
+            )
+        }
+    }
+}
+
 /// Render adjacent controls together, keeping their shapes separate at rest.
 struct ComposerControls: ViewModifier {
     func body(content: Content) -> some View {
