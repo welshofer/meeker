@@ -116,6 +116,47 @@ public struct WidgetAgenda: Sendable {
             return comps.url ?? URL(string: "meeker://today")!
         }
 
+        /// Natural VoiceOver description for a widget task row, combining priority, pinned state,
+        /// title, optional deadline, recurrence, and tag/list metadata without raw SF Symbol names.
+        public func accessibilitySummary(
+            due: WidgetTiming.Deadline? = nil,
+            includeMetadata: Bool = true
+        ) -> String {
+            var parts: [String] = []
+            switch priority {
+            case .urgent:
+                parts.append("Urgent priority")
+            case .high:
+                parts.append("High priority")
+            case .normal, .low:
+                break
+            }
+            if pinned {
+                parts.append("Pinned")
+            }
+            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTitle.isEmpty {
+                parts.append(cleanTitle)
+            }
+            if let due {
+                let cleanDue = due.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanDue.isEmpty {
+                    parts.append(due.overdue ? "Overdue, \(cleanDue)" : "Due \(cleanDue)")
+                }
+            }
+            if includeMetadata {
+                if recurrence != nil {
+                    parts.append("Repeating")
+                }
+                if let tag = tags.first?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty {
+                    parts.append("Tagged \(tag)")
+                } else if let list = listName?.trimmingCharacters(in: .whitespacesAndNewlines), !list.isEmpty {
+                    parts.append("List \(list)")
+                }
+            }
+            return parts.joined(separator: ", ")
+        }
+
         /// Presentation-only `ActionItem` bridge for legacy snapshot/Siri consumers.
         /// Never written back to `SharedStore.PersistedState`.
         public var snapshotActionItem: ActionItem {

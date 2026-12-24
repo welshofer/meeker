@@ -238,4 +238,81 @@ struct WidgetAgendaTests {
         #expect(WidgetAgenda(.init(actionItems: [activeEvent])).smartStackRelevance(at: now, includeCalendar: false) == .none)
         #expect(WidgetAgenda(.init(actionItems: [activeEvent, overdueTask])).smartStackRelevance(at: now, includeCalendar: false).score == 75)
     }
+
+    @Test func taskAccessibilitySummaryFormatsSemanticVoiceOverLabelsAndOmitsDefaultNoise() throws {
+        let now = try #require(DateFormatting.parseISO("2026-12-24T12:00:00Z"))
+        let urgentPinned = ActionItem(
+            id: "t_urg",
+            kind: .task,
+            title: "Submit quarterly tax",
+            status: .created,
+            dueDate: "2026-12-23",
+            pinned: true,
+            priority: .urgent,
+            tags: ["finance"],
+            recurrence: .monthly
+        )
+        let highWithList = ActionItem(
+            id: "t_high",
+            kind: .task,
+            title: "Book flights",
+            status: .created,
+            dueDate: "2026-12-24",
+            suggestedReminderListName: "Travel",
+            priority: .high
+        )
+        let normalPlain = ActionItem(
+            id: "t_norm",
+            kind: .task,
+            title: "Water plants",
+            status: .created,
+            priority: .normal
+        )
+        let lowBlankMeta = ActionItem(
+            id: "t_low",
+            kind: .task,
+            title: "Organize cables",
+            status: .created,
+            suggestedReminderListName: "   \n ",
+            priority: .low,
+            tags: ["  \t "]
+        )
+
+        let agenda = WidgetAgenda(.init(actionItems: [urgentPinned, highWithList, normalPlain, lowBlankMeta], widgetFilter: .all))
+        let tasks = agenda.visibleAgendaTasks(at: now)
+        let urgTask = try #require(tasks.first { $0.id == "t_urg" })
+        let highTask = try #require(tasks.first { $0.id == "t_high" })
+        let normTask = try #require(tasks.first { $0.id == "t_norm" })
+        let lowTask = try #require(tasks.first { $0.id == "t_low" })
+
+        let overdueDue = WidgetTiming.Deadline(text: "Yesterday", overdue: true)
+        #expect(
+            urgTask.accessibilitySummary(due: overdueDue, includeMetadata: true)
+            == "Urgent priority, Pinned, Submit quarterly tax, Overdue, Yesterday, Repeating, Tagged finance"
+        )
+        #expect(
+            urgTask.accessibilitySummary(due: overdueDue, includeMetadata: false)
+            == "Urgent priority, Pinned, Submit quarterly tax, Overdue, Yesterday"
+        )
+
+        let todayDue = WidgetTiming.Deadline(text: "Today", overdue: false)
+        #expect(
+            highTask.accessibilitySummary(due: todayDue, includeMetadata: true)
+            == "High priority, Book flights, Due Today, List Travel"
+        )
+
+        // Negative controls: normal/low priority, unpinned, non-repeating, and blank tag/list/due produce clean title-only summary.
+        #expect(normTask.accessibilitySummary(due: nil, includeMetadata: true) == "Water plants")
+        #expect(!normTask.accessibilitySummary(due: nil, includeMetadata: true).contains("priority"))
+        #expect(!normTask.accessibilitySummary(due: nil, includeMetadata: true).contains("Pinned"))
+        #expect(!normTask.accessibilitySummary(due: nil, includeMetadata: true).contains("Repeating"))
+
+        let blankDue = WidgetTiming.Deadline(text: "   \n", overdue: true)
+        let lowSummary = lowTask.accessibilitySummary(due: blankDue, includeMetadata: true)
+        #expect(lowSummary == "Organize cables")
+        #expect(!lowSummary.contains("priority"))
+        #expect(!lowSummary.contains("Overdue"))
+        #expect(!lowSummary.contains("Tagged"))
+        #expect(!lowSummary.contains("List"))
+    }
 }
