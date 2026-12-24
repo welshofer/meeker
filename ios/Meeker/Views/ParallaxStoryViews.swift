@@ -417,6 +417,7 @@ private struct ParallaxStoryHeaderView: View {
 }
 
 private struct ParallaxStoryProgressBanner: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let statusRaw: String?
     let progress: Int
     let stageText: String
@@ -450,7 +451,7 @@ private struct ParallaxStoryProgressBanner: View {
 
             ProgressView(value: Double(progress), total: 100)
                 .tint(accent)
-                .animation(.easeInOut(duration: 0.35), value: progress)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: progress)
 
             Text(stageText)
                 .font(.caption2.weight(.semibold))
@@ -985,6 +986,7 @@ struct ParallaxStoryPlayerSheet: View {
     let onShare: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var bundleState: ParallaxStoryBundleState = .loading
@@ -1105,13 +1107,13 @@ struct ParallaxStoryPlayerSheet: View {
     }
 
     private func showTransientFeedback(_ text: String) {
-        withAnimation(.snappy(duration: 0.2)) {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
             statusFeedback = text
         }
         Task {
             try? await Task.sleep(for: .seconds(1.4))
             if statusFeedback == text {
-                withAnimation(.easeOut(duration: 0.25)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
                     statusFeedback = nil
                 }
             }

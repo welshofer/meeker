@@ -519,6 +519,7 @@ private struct TranscriptView: View {
     }
 
     let entry: Archive.Entry
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let reading: ReadingPreferences
     let narration: ReadAloud
     let searchQuery: String
@@ -559,11 +560,11 @@ private struct TranscriptView: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         copyResetTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.15)) { copiedTarget = target }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { copiedTarget = target }
         copyResetTask = Task {
             try? await Task.sleep(for: .milliseconds(1_800))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.2)) { copiedTarget = nil }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { copiedTarget = nil }
         }
     }
 

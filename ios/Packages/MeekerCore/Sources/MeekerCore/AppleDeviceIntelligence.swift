@@ -313,6 +313,20 @@ public enum AppleHapticSignature: String, CaseIterable, Sendable, Equatable {
     }
 }
 
+/// Centralized policy for honoring Apple's system-wide Reduce Motion accessibility preference.
+public enum AppleMotionPolicy {
+    public static func shouldAnimate(reduceMotion: Bool) -> Bool {
+        !reduceMotion
+    }
+
+    public static func effectiveDuration(_ defaultDuration: Double, reduceMotion: Bool) -> Double {
+        guard !reduceMotion, defaultDuration.isFinite, defaultDuration > 0 else {
+            return 0
+        }
+        return defaultDuration
+    }
+}
+
 /// Interactive `UNNotificationAction` identifiers handled from iPhone Lock Screen,
 /// Apple Watch wrist alerts, iPad, and macOS Notification Center.
 public enum AppleNotificationQuickAction: String, CaseIterable, Sendable, Equatable {
