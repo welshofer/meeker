@@ -287,11 +287,11 @@ struct RecentArtifactsShelfView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "sparkles.rectangle.stack.fill")
-                            .font(.system(size: 10.5, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(MeekerTheme.amber)
 
                         Text("JUMP BACK INTO ARTIFACTS")
-                            .font(.system(size: 10.5, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .tracking(0.8)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -299,11 +299,11 @@ struct RecentArtifactsShelfView: View {
                         Spacer(minLength: 4)
 
                         Text("1-tap open")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(.tertiary)
 
                         Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(.secondary)
                     }
                     .contentShape(Rectangle())
@@ -345,6 +345,8 @@ private struct RecentArtifactShelfCard: View {
     let onTap: () -> Void
 
     @State private var thumbnail: UIImage?
+    @ScaledMetric(relativeTo: .caption) private var rawCardWidth: CGFloat = 132
+    @ScaledMetric(relativeTo: .caption) private var rawCardHeight: CGFloat = 80
 
     private var accent: Color {
         PeerArtifactPalette.accent(for: artifact.kind)
@@ -361,6 +363,10 @@ private struct RecentArtifactShelfCard: View {
     }
 
     var body: some View {
+        let cardSize = ProjectsLibraryLayout.shelfCardSize(
+            scaledWidth: Double(rawCardWidth),
+            scaledHeight: Double(rawCardHeight)
+        )
         Button(action: onTap) {
             ZStack {
                 if let thumbnail {
@@ -395,9 +401,9 @@ private struct RecentArtifactShelfCard: View {
                     HStack(spacing: 4) {
                         HStack(spacing: 3) {
                             Image(systemName: artifact.kind.iconName)
-                                .font(.system(size: 8.5, weight: .bold))
+                                .font(.caption2.weight(.bold))
                             Text(artifact.kind.shortLabel)
-                                .font(.system(size: 9, weight: .bold))
+                                .font(.caption2.weight(.bold))
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, 6)
@@ -407,7 +413,7 @@ private struct RecentArtifactShelfCard: View {
 
                         if showDistinctBadge {
                             Text(artifact.badge)
-                                .font(.system(size: 8.5, weight: .bold))
+                                .font(.caption2.weight(.bold))
                                 .lineLimit(1)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2.5)
@@ -422,19 +428,19 @@ private struct RecentArtifactShelfCard: View {
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(artifact.title)
-                            .font(.system(size: 11.5, weight: .bold))
+                            .font(.caption.weight(.bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
 
                         Text(artifact.projectTitle)
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(.caption2.weight(.medium))
                             .foregroundStyle(.white.opacity(0.76))
                             .lineLimit(1)
                     }
                 }
                 .padding(8)
             }
-            .frame(width: 132, height: 80)
+            .frame(width: cardSize.width, height: cardSize.height)
             .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
@@ -3476,7 +3482,7 @@ private struct WorkspaceBriefHeroCard: View {
                                     .tint(MeekerTheme.amber)
                             } else {
                                 Image(systemName: isSpeaking ? "stop.fill" : "speaker.wave.2.fill")
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.caption2.weight(.bold))
                             }
                             Text(isSpeaking ? "Stop" : "Listen").font(.subheadline.weight(.semibold))
                         }
@@ -3569,7 +3575,7 @@ private struct WorkspaceKeyMetricsGrid: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("KEY METRICS", systemImage: "chart.bar.xaxis")
-                .font(.system(size: 10, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .tracking(0.8)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 2)
@@ -3904,12 +3910,12 @@ private struct StudioLiveProgressStrip: View {
                     .controlSize(.mini)
                     .tint(MeekerTheme.amber)
                 Text("In progress (\(jobs.count))")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .tracking(0.8)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text("Safe to leave")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
                     .background(MeekerTheme.amber.opacity(0.14), in: Capsule())
@@ -4332,7 +4338,7 @@ private struct WorkspaceUserSourcesSection: View {
                     Button(action: onTapImportSource) {
                         HStack(spacing: 4) {
                             Image(systemName: "plus")
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.caption2.weight(.bold))
                             Text("Import Source")
                                 .font(.caption2.weight(.bold))
                         }
@@ -4491,7 +4497,7 @@ private struct WorkspaceUserSourceRow: View {
                         VStack(alignment: .leading, spacing: 2.5) {
                             HStack(spacing: 5) {
                                 Text(badge.label)
-                                    .font(.system(size: 9, weight: .bold))
+                                    .font(.caption2.weight(.bold))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(badge.color.opacity(0.14), in: Capsule())

@@ -63,4 +63,25 @@ public struct ProjectsLibraryLayout: Equatable, Sendable {
 
         searchFieldWidth = min(360, max(220, (available * 0.28).rounded()))
     }
+
+    public struct ShelfCardSize: Equatable, Sendable {
+        public let width: Double
+        public let height: Double
+
+        public init(width: Double, height: Double) {
+            self.width = width
+            self.height = height
+        }
+    }
+
+    /// Clamps Dynamic Type-scaled recent artifact shelf card dimensions so text scales smoothly
+    /// without clipping at Accessibility sizes or overflowing the horizontal shelf.
+    public static func shelfCardSize(scaledWidth: Double, scaledHeight: Double) -> ShelfCardSize {
+        let safeW = scaledWidth.isFinite ? scaledWidth : 132
+        let safeH = scaledHeight.isFinite ? scaledHeight : 80
+        return ShelfCardSize(
+            width: min(210, max(132, safeW.rounded())),
+            height: min(128, max(80, safeH.rounded()))
+        )
+    }
 }

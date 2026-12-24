@@ -378,7 +378,7 @@ private struct ParallaxStoryHeaderView: View {
                                 .controlSize(.mini)
                                 .tint(accent)
                             Text("\(progress)%")
-                                .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                                .font(.caption2.weight(.bold).monospacedDigit())
                         }
                         .padding(.horizontal, 6.5)
                         .padding(.vertical, 2)
@@ -386,7 +386,7 @@ private struct ParallaxStoryHeaderView: View {
                         .foregroundStyle(accent)
                     } else {
                         Text("Vertex 4K RGBA")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .lineLimit(1)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -395,7 +395,7 @@ private struct ParallaxStoryHeaderView: View {
 
                         if variantCount > 1 {
                             Text("\(variantCount)")
-                                .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                                .font(.caption2.weight(.bold).monospacedDigit())
                                 .padding(.horizontal, 5.5)
                                 .padding(.vertical, 2)
                                 .background(Color.primary.opacity(0.07), in: Capsule())
@@ -458,15 +458,17 @@ private struct ParallaxStoryProgressBanner: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 5) {
-                ForEach(Self.stages, id: \.0) { label, key in
-                    let isActive = statusRaw == key
-                    Text(label)
-                        .font(.system(size: 9.5, weight: isActive ? .bold : .medium))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(isActive ? accent : Color.primary.opacity(0.06), in: Capsule())
-                        .foregroundStyle(isActive ? .white : .secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Self.stages, id: \.0) { label, key in
+                        let isActive = statusRaw == key
+                        Text(label)
+                            .font(.caption2.weight(isActive ? .bold : .medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(isActive ? accent : Color.primary.opacity(0.06), in: Capsule())
+                            .foregroundStyle(isActive ? .white : .secondary)
+                    }
                 }
             }
 
@@ -609,7 +611,7 @@ private struct ParallaxStoryFeaturedPreviewCard: View {
             HStack(spacing: 4) {
                 ParallaxThemeTriSwatch(theme: theme, dotSize: 7.5)
                 Text(theme.shortName)
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .lineLimit(1)
             }
             .padding(.horizontal, 8)
@@ -619,9 +621,9 @@ private struct ParallaxStoryFeaturedPreviewCard: View {
 
             HStack(spacing: 3.5) {
                 Image(systemName: "square.3.layers.3d")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.caption2.weight(.bold))
                 Text(badgeText)
-                    .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                    .font(.caption2.weight(.bold).monospacedDigit())
                     .lineLimit(1)
             }
             .padding(.horizontal, 7.5)
@@ -655,11 +657,11 @@ private struct ParallaxStoryFeaturedPreviewCard: View {
             HStack(spacing: 6) {
                 HStack(spacing: 5) {
                     Image(systemName: "square.3.layers.3d.top.filled")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.caption2.weight(.bold))
                     Text("Open 2.5D Story")
                         .font(.caption.weight(.bold))
                     Image(systemName: "arrow.up.right")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.caption2.weight(.bold))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
@@ -738,7 +740,7 @@ private struct ParallaxStoryVariantGalleryStrip: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Label("STORY VARIANTS (\(variants.count))", systemImage: "square.3.layers.3d")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .tracking(0.8)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -820,7 +822,7 @@ private struct ParallaxStoryVariantTile: View {
                 }
                 .overlay(alignment: .bottomLeading) {
                     Text("\(max(1, variant.sceneCount))×\(max(1, variant.layerCount))")
-                        .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+                        .font(.caption2.weight(.bold).monospacedDigit())
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(Color.black.opacity(0.68), in: Capsule())
@@ -838,7 +840,7 @@ private struct ParallaxStoryVariantTile: View {
                 HStack(spacing: 4) {
                     ParallaxThemePaletteDot(theme: theme, size: 8)
                     Text(theme.shortName)
-                        .font(.system(size: 10, weight: isSelected ? .bold : .semibold))
+                        .font(.caption2.weight(isSelected ? .bold : .semibold))
                         .foregroundStyle(isSelected ? .primary : .secondary)
                         .lineLimit(1)
                 }
@@ -1269,7 +1271,7 @@ private struct ParallaxStoryPlayerChromeOverlay: View {
                             Image(systemName: "gyroscope")
                                 .font(.system(size: 13, weight: .bold))
                             Text(gyroEnabled ? "Tilt" : "Off")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.caption2.weight(.bold))
                         }
                         .padding(.horizontal, 10)
                         .frame(height: 34)

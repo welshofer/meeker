@@ -726,7 +726,7 @@ private struct VideoStudioHeaderView: View {
                                 .controlSize(.mini)
                                 .tint(accent)
                             Text("\(max(4, min(99, state.progress)))%")
-                                .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                                .font(.caption2.weight(.bold).monospacedDigit())
                         }
                         .padding(.horizontal, 6.5)
                         .padding(.vertical, 2)
@@ -734,7 +734,7 @@ private struct VideoStudioHeaderView: View {
                         .foregroundStyle(accent)
                     } else {
                         Text(modeBadgeLabel)
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .lineLimit(1)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -743,7 +743,7 @@ private struct VideoStudioHeaderView: View {
 
                         if state.hasCompletedVideo, let dur = state.formattedDuration {
                             Text(dur)
-                                .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                                .font(.caption2.weight(.bold).monospacedDigit())
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Color.primary.opacity(0.07), in: Capsule())
@@ -837,7 +837,7 @@ private struct VideoStudioProgressBanner: View {
                     ForEach(Self.stagePipeline, id: \.0) { label, stage in
                         let isActive = status == stage
                         Text(label)
-                            .font(.system(size: 9.5, weight: isActive ? .bold : .medium))
+                            .font(.caption2.weight(isActive ? .bold : .medium))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
                             .background(isActive ? accent : Color.primary.opacity(0.06), in: Capsule())
@@ -1033,7 +1033,7 @@ private struct VideoPosterPreviewCard: View {
             HStack(spacing: 4) {
                 VideoThemeTriSwatch(theme: theme, dotSize: 7.5)
                 Text(theme.shortName)
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .lineLimit(1)
             }
             .padding(.horizontal, 8)
@@ -1043,9 +1043,9 @@ private struct VideoPosterPreviewCard: View {
             if variant.mode == .parallax {
                 HStack(spacing: 3.5) {
                     Image(systemName: variant.mode.iconName)
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.caption2.weight(.bold))
                     Text(variant.mode.studioBadgeLabel)
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.caption2.weight(.bold))
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4.5)
@@ -1058,9 +1058,9 @@ private struct VideoPosterPreviewCard: View {
             } else {
                 HStack(spacing: 3) {
                     Image(systemName: variant.mode.iconName)
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.caption2.weight(.bold))
                     Text(variant.mode.studioBadgeLabel)
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.caption2.weight(.bold))
                 }
                 .padding(.horizontal, 7.5)
                 .padding(.vertical, 4.5)
@@ -1075,9 +1075,9 @@ private struct VideoPosterPreviewCard: View {
         HStack(spacing: 5) {
             HStack(spacing: 3) {
                 Image(systemName: variant.aspectRatio.iconName)
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.caption2.weight(.bold))
                 Text(variant.aspectRatio.shortName)
-                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                    .font(.caption2.weight(.bold).monospacedDigit())
             }
             .padding(.horizontal, 7.5)
             .padding(.vertical, 4)
@@ -1085,9 +1085,9 @@ private struct VideoPosterPreviewCard: View {
 
             HStack(spacing: 3) {
                 Image(systemName: "captions.bubble.fill")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.caption2.weight(.bold))
                 Text(variant.burnCaptions ? "Burned CC" : "CC")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.caption2.weight(.bold))
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 4)
@@ -1101,14 +1101,14 @@ private struct VideoPosterPreviewCard: View {
         HStack(spacing: 5) {
             if totalCount > 1 {
                 Text("\(variantIndex + 1)/\(totalCount)")
-                    .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                    .font(.caption2.weight(.bold).monospacedDigit())
                     .padding(.horizontal, 7)
                     .padding(.vertical, 4)
                     .background(.ultraThinMaterial, in: Capsule())
             }
             if let duration = variant.formattedDuration {
                 Text(duration)
-                    .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                    .font(.caption2.weight(.bold).monospacedDigit())
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(Color.black.opacity(0.72), in: Capsule())
@@ -1322,7 +1322,7 @@ private struct VideoVariantFilmstripView: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 Label("RENDERED VIDEOS (\(variants.count))", systemImage: "film.stack")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .tracking(0.8)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1399,7 +1399,7 @@ private struct VideoVariantFilmstripView: View {
                         .font(.title3)
                         .foregroundStyle(accent)
                     Text("Another\nStyle")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(accent)
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
@@ -1409,11 +1409,11 @@ private struct VideoVariantFilmstripView: View {
             .frame(width: 82, height: 64)
 
             Text("+ Render")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(accent)
                 .lineLimit(1)
             Text("20 styles")
-                .font(.system(size: 9, weight: .medium))
+                .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
@@ -1497,7 +1497,7 @@ private struct VideoVariantThumb: View {
                 .overlay(alignment: .bottomTrailing) {
                     if let dur = variant.formattedDuration {
                         Text(dur)
-                            .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+                            .font(.caption2.weight(.bold).monospacedDigit())
                             .padding(.horizontal, 4.5)
                             .padding(.vertical, 1.5)
                             .background(Color.black.opacity(0.72), in: Capsule())
@@ -1522,14 +1522,14 @@ private struct VideoVariantThumb: View {
             HStack(spacing: 3.5) {
                 VideoThemePaletteDot(theme: theme, size: 8)
                 Text(theme.shortName)
-                    .font(.system(size: 10, weight: isSelected ? .bold : .semibold))
+                    .font(.caption2.weight(isSelected ? .bold : .semibold))
                     .foregroundStyle(isSelected ? .primary : .secondary)
                     .lineLimit(1)
             }
             .frame(maxWidth: thumbSize.width + 6)
 
             Text(variant.aspectRatio.shortName)
-                .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                .font(.caption2.weight(.semibold).monospacedDigit())
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1.5)
                 .background(
@@ -1570,7 +1570,7 @@ private struct VideoVariantModeThumbBadge: View {
                 Image(systemName: mode.iconName)
                     .font(.system(size: 7.5, weight: .bold))
                 Text(mode.filmstripBadgeLabel)
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.caption2.weight(.bold))
             }
             .padding(.horizontal, 5.5)
             .padding(.vertical, 2)
@@ -1582,7 +1582,7 @@ private struct VideoVariantModeThumbBadge: View {
             .foregroundStyle(.white)
         } else {
             Text(mode.filmstripBadgeLabel)
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .padding(.horizontal, 5)
                 .padding(.vertical, 2)
                 .background(Color.black.opacity(0.68), in: Capsule())
@@ -1611,12 +1611,12 @@ private struct VideoProductionModeSelector: View {
             HStack(alignment: .top, spacing: 5) {
                 if mode != .explainer {
                     Image(systemName: mode.iconName)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(mode.badgeColor(defaultAccent: accent))
                         .padding(.top, 1.5)
                 }
                 Text(mode.helperDescription)
-                    .font(.system(size: 10.5, weight: mode == .explainer ? .regular : .medium))
+                    .font(.caption2.weight(mode == .explainer ? .regular : .medium))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1681,12 +1681,12 @@ private struct VideoStudioConfigBar: View {
             if hasExistingVideo {
                 HStack(spacing: 6) {
                     Text("STYLE & NEW RENDER")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .tracking(0.8)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Text("Adds new variant")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(accent.opacity(0.12), in: Capsule())
@@ -1730,7 +1730,7 @@ private struct VideoStudioConfigBar: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                     Text("Off = clean video with toggleable CC track built in")
-                        .font(.system(size: 10))
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1814,7 +1814,7 @@ private struct VideoAspectRatioPills: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: ratio.iconName)
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
                 Text(label)
                     .font(.caption2.weight(.semibold))
                     .lineLimit(1)
@@ -1858,7 +1858,7 @@ private struct VideoNarrationPills: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: format.iconName)
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
                 Text(label)
                     .font(.caption2.weight(.semibold))
                     .lineLimit(1)
@@ -2108,13 +2108,13 @@ private struct VideoPlayerChapterStrip: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 Label("CHAPTERS (\(chapters.count))", systemImage: "list.bullet.rectangle")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .tracking(0.8)
                     .foregroundStyle(.white.opacity(0.62))
                 Spacer(minLength: 6)
                 if let active = activeChapter {
                     Text("\(active.formattedStart) · \(active.title)")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(MeekerTheme.warmGold)
                         .lineLimit(1)
                 }
@@ -2131,7 +2131,7 @@ private struct VideoPlayerChapterStrip: View {
                             } label: {
                                 HStack(spacing: 6) {
                                     Text(chapter.formattedStart)
-                                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                                        .font(.caption2.weight(.bold).monospacedDigit())
                                         .padding(.horizontal, 5.5)
                                         .padding(.vertical, 2)
                                         .background(
@@ -2289,9 +2289,9 @@ private struct VideoPlayerModeBadge: View {
     var body: some View {
         HStack(spacing: 3) {
             Image(systemName: mode.iconName)
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.caption2.weight(.bold))
             Text(mode.studioBadgeLabel)
-                .font(.system(size: 9.5, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .lineLimit(1)
         }
         .padding(.horizontal, 6.5)
@@ -2726,11 +2726,11 @@ private struct RefineVideoModeSelectorGrid: View {
             if let overrideMode = modeChoice.modeOverride {
                 HStack(alignment: .top, spacing: 5) {
                     Image(systemName: overrideMode.iconName)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(overrideMode.badgeColor(defaultAccent: accent))
                         .padding(.top, 1.5)
                     Text(overrideMode.helperDescription)
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -2748,7 +2748,7 @@ private struct RefineVideoModeSelectorGrid: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: option.iconName)
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
                 Text(option.label)
                     .font(.caption2.weight(.semibold))
                     .lineLimit(1)
